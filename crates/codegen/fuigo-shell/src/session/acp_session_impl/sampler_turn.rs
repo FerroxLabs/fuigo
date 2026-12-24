@@ -84,6 +84,8 @@ pub(super) fn transient_backoff_delay(attempts_used: u32) -> std::time::Duration
 pub(super) fn transient_retry_eligible(error: &fuigo_sampler::SamplingErrorInfo) -> bool {
     use fuigo_sampler::SamplingErrorKind;
     if error.upstream().classification().is_terminal() || error.should_retry == Some(false)
+        // The sampler already spent this Flux refusal's few attempts
+        || fuigo_sampling_types::refusal::bounded_attempts(&error.upstream()).is_some()
         || fuigo_sampling_types::is_context_length_error(&error.message)
         // Deterministic rejection however the proxy wrapped it (400 or 500); the sampler's own classifier already stripped images and gave up
         || matches!(
@@ -965,6 +967,12 @@ impl SessionActor {
                 .for_subagent(self.startup_hints.is_subagent)
                 .with_launch_token(self.auth_manager.as_ref(), model_facts.byok),
             )),
+            stated_wait_cap: self
+                .refusal_prompt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wait_capped
+                .then_some(fuigo_sampling_types::refusal::STATED_WAIT_CAP),
             mtls_cert_dir: cfg.mtls_cert_dir,
             prompt_cache_ttl: cfg.prompt_cache_ttl,
             rate_limit_retry_threshold: cfg.rate_limit_retry_threshold,
@@ -1658,7 +1666,10 @@ impl SessionActor {
                 return Err(crate::acp_error::internal_error(error.to_string()));
             }
             if upstream.http_status == Some(401) {
-                let message = if launch.api_key.is_some() {
+                // Flux names a revoked or malformed home key itself; keep its words.
+                let message = if classification.reason == "homeKey" {
+                    error.message.as_str()
+                } else if launch.api_key.is_some() {
                     "Request failed. Restart with a valid key."
                 } else {
                     "Request failed. Restart with a new token."
@@ -1682,7 +1693,7 @@ impl SessionActor {
         let refreshable = classification
             .refresh_eligible(error.upstream().http_status.unwrap_or(0), true)
             && self.auth_gate(&failed_model_id, &failed_base_url).active();
-        let terminal = {
+        let (terminal, wake_exempt) = {
             let mut prompt = self.refusal_prompt.lock().unwrap();
             prompt.refreshable = refreshable;
             prompt.respond(
@@ -1694,10 +1705,13 @@ impl SessionActor {
             if prompt.refreshes > 0 {
                 prompt.state = fuigo_sampling_types::refusal::PromptState::Terminal;
             }
-            prompt.state == fuigo_sampling_types::refusal::PromptState::Terminal
+            (
+                prompt.state == fuigo_sampling_types::refusal::PromptState::Terminal,
+                prompt.wake_exempt,
+            )
         };
 
-        if terminal {
+        if terminal && !wake_exempt {
             self.persist_terminal_prompt();
         }
 
@@ -1965,8 +1979,11 @@ impl SessionActor {
                 return Ok(self.park_uncharged_401(error.credential, false));
             }
             if error.upstream().flux_routed {
-                self.refusal_prompt.lock().unwrap().state =
-                    fuigo_sampling_types::refusal::PromptState::Terminal;
+                {
+                    let mut prompt = self.refusal_prompt.lock().unwrap();
+                    prompt.state = fuigo_sampling_types::refusal::PromptState::Terminal;
+                    prompt.wake_exempt = false;
+                }
                 self.persist_terminal_prompt();
             }
         }
@@ -2064,7 +2081,7 @@ impl SessionActor {
         let client_version = fuigo_version::VERSION;
 
         // 5c. Legacy WebLogin auth: always show a deprecation message regardless of error type.
-        if auth_mode == crate::auth::AuthMode::WebLogin {
+        if auth_mode == crate::auth::AuthMode::WebLogin && classification.reason != "homeKey" {
             let msg = format!(
                 "{detailed_message}\n\n\
                  You are using a deprecated authentication method (WebLogin).\n\
@@ -2167,11 +2184,13 @@ impl SessionActor {
                     diagnostics.as_deref().unwrap_or_default(),
                 ),
             ),
-            Some(auth_manager) if error_type == "auth" => self.apply_auth_remedy(
-                &auth_manager.auth_remedy(),
-                detailed_message,
-                error.status_code,
-            ),
+            Some(auth_manager) if error_type == "auth" && classification.reason != "homeKey" => {
+                self.apply_auth_remedy(
+                    &auth_manager.auth_remedy(),
+                    detailed_message,
+                    error.status_code,
+                )
+            }
             _ => (error_type, detailed_message),
         };
         self.log_terminal_failure(error_type, error.status_code, &detailed_message);
@@ -2345,11 +2364,17 @@ impl SessionActor {
             };
             gate_span.close();
             let _sampling_span = region!("turn.sampling", Parent::Inherit);
+            self.unaccepted_output.begin_request(request_id.clone());
             self.sampler_handle
                 .submit_and_collect_with_metadata(request_id.clone(), request)
                 .await
         };
         let terminal_event_queued = collected.terminal_event_queued;
+        self.unaccepted_output
+            .note_accounting(&request_id, collected.accounting);
+        if collected.result.is_err() {
+            self.record_cut_request();
+        }
         let attempts = collected.attempts;
         let recovery_attempts = collected.doom_loop_recovery_attempts;
         let recovery_attempt_count = u32::try_from(recovery_attempts.len()).unwrap_or(u32::MAX);
@@ -2798,6 +2823,19 @@ impl SessionActor {
         key
     }
 
+    /// Record the request in flight, for a request that ends without a response: failed or cancelled. It counts as cut
+    /// if it was sent and not refused, or if a reply that was not accepted reported usage; that usage is recorded too.
+    pub(super) fn record_cut_request(&self) {
+        if let Some(accounting) = self.unaccepted_output.take_request()
+            && (accounting.unknown_liability
+                || accounting.usage.is_some()
+                || accounting.cost_usd_ticks.is_some())
+        {
+            self.chat_state_handle
+                .record_cut_model_call(None, Some(accounting));
+        }
+    }
+
     /// Propagate the model-reported token usage from a turn response into chat state, the per-prompt usage ledger, and per-turn signals.
     ///
     /// This is the only place per-turn `total_tokens` is refreshed in the post-sampler-refactor path.
@@ -2833,7 +2871,15 @@ impl SessionActor {
             self.chat_state_handle
                 .mark_usage_incomplete_nowait(true, true);
         }
-        // TODO: a `None` usage outside these contexts is left unmarked, so a genuine mid-turn omission understates spend with no incomplete flag
+        // After the call itself: an attempt of this request was cut, or the stream ended without usage
+        if let Some(accounting) = self.unaccepted_output.take_request()
+            && accounting.unknown_liability
+        {
+            self.chat_state_handle.record_cut_model_call(
+                response.assistant().and_then(|a| a.model_id.clone()),
+                response.usage.is_none().then_some(accounting),
+            );
+        }
     }
 
     /// Persist one response's items without re-estimating model output when provider usage already includes it.
@@ -3025,11 +3071,14 @@ impl fuigo_sampling_types::DispatchGate for ParkGate {
                 );
             if !eligible && (result.is_terminal() || prompt.refreshes > 0) {
                 prompt.state = fuigo_sampling_types::refusal::PromptState::Terminal;
+                prompt.wake_exempt = !result.holds_wakes();
                 TERMINAL_REFUSALS.lock().unwrap().insert(
                     self.session_id.clone(),
                     fuigo_sampler::SamplingErrorInfo::from(error),
                 );
-                if let Some((queue, writer)) = &self.durable {
+                if !prompt.wake_exempt
+                    && let Some((queue, writer)) = &self.durable
+                {
                     let mut queue = queue.lock().unwrap();
                     queue.terminal = true;
                     if let Err(error) = queue.save(writer) {
@@ -3224,6 +3273,22 @@ static REFUSAL_PROMPTS: std::sync::LazyLock<
 static TERMINAL_REFUSALS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, fuigo_sampler::SamplingErrorInfo>>,
 > = std::sync::LazyLock::new(Default::default);
+/// Whether a session opened by `client` caps stated waits: every client but our own terminal screen does.
+pub(crate) fn client_caps_stated_waits(client: fuigo_workspace::permission::ClientType) -> bool {
+    use fuigo_workspace::permission::ClientType;
+    !matches!(client, ClientType::FuigoTUI | ClientType::FuigoPager)
+}
+
+/// Whether the session `id` caps stated waits (see `PromptSM::wait_capped`).
+pub(crate) fn session_wait_capped(id: &str) -> bool {
+    REFUSAL_PROMPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .and_then(std::sync::Weak::upgrade)
+        .is_some_and(|prompt| prompt.lock().unwrap_or_else(|e| e.into_inner()).wait_capped)
+}
+
 pub(crate) fn bind_refusal_prompt(id: &str, prompt: &std::sync::Arc<RefusalPrompt>) {
     TERMINAL_REFUSALS.lock().unwrap().remove(id);
     let mut entries = REFUSAL_PROMPTS.lock().unwrap();

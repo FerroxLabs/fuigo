@@ -74,7 +74,8 @@ pub struct TurnUsage {
 impl UsageSummary {
     pub fn from_ledger(ledger: &UsageLedger) -> Self {
         let mut model_usage = IndexMap::new();
-        for (model, totals) in &ledger.by_model {
+        // Cut calls are not stored, so a model that has nothing else gets no row
+        for (model, totals) in ledger.by_model.iter().filter(|(_, t)| !t.is_only_cut()) {
             model_usage.insert(model.clone(), Self::from_totals(totals, ledger.incomplete));
         }
         let mut summary = Self::from_totals(&ledger.totals, ledger.incomplete);

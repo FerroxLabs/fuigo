@@ -1,3 +1,4 @@
+pub(crate) mod guarded_fs;
 pub mod local;
 pub(crate) mod task_log;
 /// Contains the computer implementation

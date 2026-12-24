@@ -147,6 +147,117 @@ impl From<ServerMessage> for ClientOutbound {
         Self::Message(msg)
     }
 }
+impl ClientOutbound {
+    /// The bytes this message holds in a client's queue (a non-ACP message is small; it counts as a fixed size).
+    fn queued_bytes(&self) -> usize {
+        match self {
+            Self::Acp(payload) => payload.len(),
+            Self::Message(_) => 256,
+        }
+    }
+}
+
+/// Most bytes queued for one client before it is disconnected. A client that stops reading (a stopped terminal) while
+/// its sessions stream would otherwise grow the leader without bound. Far above a session load's whole replay, which
+/// is what a live client receives at once.
+const CLIENT_QUEUE_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+/// The sending half of a client's outbound queue: unbounded in count, bounded in bytes. Past
+/// [`CLIENT_QUEUE_MAX_BYTES`] a send fails as on a closed channel and the client's handler drops the connection.
+#[derive(Clone)]
+struct ClientTx {
+    tx: mpsc::UnboundedSender<ClientOutbound>,
+    queued: Arc<AtomicUsize>,
+    overflow: CancellationToken,
+    limit: usize,
+}
+
+/// The receiving half of [`ClientTx`], owned by the client's handler.
+struct ClientRx {
+    rx: mpsc::UnboundedReceiver<ClientOutbound>,
+    queued: Arc<AtomicUsize>,
+    overflow: CancellationToken,
+}
+
+fn client_channel(limit: usize) -> (ClientTx, ClientRx) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let overflow = CancellationToken::new();
+    (
+        ClientTx {
+            tx,
+            queued: Arc::clone(&queued),
+            overflow: overflow.clone(),
+            limit,
+        },
+        ClientRx {
+            rx,
+            queued,
+            overflow,
+        },
+    )
+}
+
+impl ClientTx {
+    fn send(&self, msg: ClientOutbound) -> Result<(), mpsc::error::SendError<ClientOutbound>> {
+        let bytes = msg.queued_bytes();
+        if self.overflow.is_cancelled()
+            || self
+                .queued
+                .fetch_add(bytes, Ordering::AcqRel)
+                .saturating_add(bytes)
+                > self.limit
+        {
+            if !self.overflow.is_cancelled() {
+                warn!(
+                    limit_bytes = self.limit,
+                    "A client stopped reading and its queue is full; disconnecting it"
+                );
+                self.overflow.cancel();
+            }
+            return Err(mpsc::error::SendError(msg));
+        }
+        self.tx.send(msg).inspect_err(|_| {
+            self.queued.fetch_sub(bytes, Ordering::AcqRel);
+        })
+    }
+}
+
+impl ClientRx {
+    async fn recv(&mut self) -> Option<ClientOutbound> {
+        let msg = self.rx.recv().await?;
+        self.queued.fetch_sub(msg.queued_bytes(), Ordering::AcqRel);
+        Some(msg)
+    }
+
+    fn try_recv(&mut self) -> Option<ClientOutbound> {
+        let msg = self.rx.try_recv().ok()?;
+        self.queued.fetch_sub(msg.queued_bytes(), Ordering::AcqRel);
+        Some(msg)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rx.is_empty()
+    }
+}
+
+/// Write one message unless the client's queue overflowed, which drops the connection instead of waiting on a client
+/// that does not read. `false` ends the session.
+async fn write_queued<W>(
+    writer: &mut W,
+    msg: &ClientOutbound,
+    partial_cost: bool,
+    overflow: &CancellationToken,
+) -> bool
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    tokio::select! {
+        result = write_outbound(writer, msg, partial_cost) => result.is_ok(),
+        () = overflow.cancelled() => false,
+    }
+}
+
 /// Serialize-only mirror of [`ServerMessage`]'s `Acp` variant that borrows the payload.
 /// It lets the per-client writer frame a shared `Arc<str>` without copying it into an owned `ServerMessage`.
 /// It must stay wire-identical to `ServerMessage::Acp`; the `server_message_ref_is_wire_identical` test asserts that.
@@ -156,19 +267,28 @@ enum ServerMessageRef<'a> {
     Acp { payload: &'a str },
 }
 /// Write one [`ClientOutbound`] to a client connection.
-async fn write_outbound<W>(writer: &mut W, msg: &ClientOutbound) -> Result<(), ProtocolError>
+///
+/// `partial_cost`: whether this client reads partial costs. Every frame of a client passes here (broadcast, replayed,
+/// held or answered), so its usage is fitted here and nowhere else.
+async fn write_outbound<W>(
+    writer: &mut W,
+    msg: &ClientOutbound,
+    partial_cost: bool,
+) -> Result<(), ProtocolError>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
     match msg {
         ClientOutbound::Acp(payload) => {
+            let fitted = crate::extensions::notification::fit_partial_cost(payload, partial_cost);
+            let payload = fitted.as_deref().unwrap_or(payload);
             write_message(writer, &ServerMessageRef::Acp { payload }).await
         }
         ClientOutbound::Message(m) => write_message(writer, m).await,
     }
 }
 struct ClientState {
-    tx: mpsc::UnboundedSender<ClientOutbound>,
+    tx: ClientTx,
     mode: ClientMode,
     capabilities: ClientCapabilities,
     /// The client type string from IPC registration (e.g., "fuigo-tui", "fuigo-code-extension").
@@ -1083,6 +1203,22 @@ fn initialize_over_cap_data(json: &serde_json::Value) -> Option<bool> {
             .and_then(|m| m.as_object()),
     ))
 }
+/// Whether an `initialize` says its client reads partial costs
+/// (`clientCapabilities._meta["fuigo/partialCost"] == true`); `None` for any other message.
+fn initialize_partial_cost(payload: &str) -> Option<bool> {
+    // Prompts and answers are not parsed here
+    if !payload.contains("\"initialize\"") {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(payload).ok()?;
+    if method_of(&json) != Some(AGENT_METHOD_NAMES.initialize) {
+        return None;
+    }
+    Some(crate::extensions::notification::partial_cost_wanted(
+        json.pointer("/params/clientCapabilities/_meta")
+            .and_then(|m| m.as_object()),
+    ))
+}
 /// Take the over-cap facts out of an agent error response, for a client that did not ask for them.
 fn strip_over_cap_response(json: &mut serde_json::Value) -> bool {
     crate::sampling::error::strip_over_cap_data(
@@ -1090,8 +1226,9 @@ fn strip_over_cap_response(json: &mut serde_json::Value) -> bool {
     )
 }
 /// [`strip_over_cap_response`] for a raw agent line bound for the relay, which is never sent the over-cap facts. A
-/// line without them is passed on as the same bytes.
+/// line without them is passed on as the same bytes. Nor is it sent partial costs.
 pub(crate) fn strip_over_cap_line_for_relay(line: String) -> String {
+    let line = crate::extensions::notification::fit_partial_cost(&line, false).unwrap_or(line);
     if !(line.contains("\"response_headers\"") || line.contains("\"provider_specific_fields\"")) {
         return line;
     }
@@ -1842,9 +1979,22 @@ fn extract_model_id_from_set_model(json: &serde_json::Value) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
 }
+/// A client's [`crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD`] notice (the protocol crate prefixes one `_`).
+pub(super) fn is_previews_on_notification(json: &serde_json::Value) -> bool {
+    json.get("id").is_none()
+        && json
+            .get("method")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| {
+                m.strip_prefix('_').unwrap_or(m)
+                    == crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD
+            })
+}
 /// A request whose response decides who owns a session.
 struct DriverReq {
     client: ClientId,
+    /// Whether the request was stamped as coming from a client that draws MCP thumbnails.
+    previews_stamped: bool,
     kind: DriverReqKind,
 }
 enum DriverReqKind {
@@ -1993,6 +2143,25 @@ fn drop_unadmitted_answers(
     who: super::drivers::Claimer,
 ) -> AnswerFilter {
     let refused = |item: &serde_json::Value| {
+        // Only JSON-RPC objects go on: a positional array or a scalar slips past every key check below, and the agent's
+        // reader would still decode it.
+        if !item.is_object() {
+            warn!(answerer = ?who, "Dropped a JSON-RPC message that is not an object");
+            return true;
+        }
+        // `fuigo/internal/*` is the leader's own channel to the agent. A client may ask for a model reload (the TUI does
+        // after a subscription sign-in or sign-out); nothing else under that prefix comes from a client or the relay.
+        if item
+            .get("method")
+            .and_then(|m| m.as_str())
+            .map(|m| m.strip_prefix('_').unwrap_or(m))
+            .is_some_and(|m| {
+                m.starts_with("fuigo/internal/") && m != "fuigo/internal/reload_models"
+            })
+        {
+            warn!(answerer = ?who, "Dropped an inbound fuigo/internal message");
+            return true;
+        }
         if !is_answer(item) {
             return false;
         }
@@ -2004,11 +2173,17 @@ fn drop_unadmitted_answers(
         true
     };
     match json {
+        // The agent's reader has no batch decode; an array with a non-object element is the positional form of a message,
+        // so the whole line goes, not the remainder.
+        serde_json::Value::Array(items) if items.iter().any(|item| !item.is_object()) => {
+            warn!(answerer = ?who, "Dropped a JSON-RPC array with a non-object element");
+            AnswerFilter::DropAll
+        }
         serde_json::Value::Array(items) => {
             let before = items.len();
             items.retain(|item| !refused(item));
             match (items.len(), before) {
-                (0, b) if b > 0 => AnswerFilter::DropAll,
+                (0, _) => AnswerFilter::DropAll,
                 (n, b) if n != b => AnswerFilter::Changed,
                 _ => AnswerFilter::Keep,
             }
@@ -2423,6 +2598,7 @@ async fn handle_workspace_start(
             upload_queue_enabled,
             project_lsp_trusted,
             sandbox: Some(sandbox),
+            env_policy: crate::util::config::effective_shell_env_policy(),
             ..Default::default()
         },
     )
@@ -3002,7 +3178,7 @@ pub async fn run_leader_server(
                 Ok(stream) => {
                     had_clients = true;
                     let client_id = ClientId::new();
-                    let (tx, rx) = mpsc::unbounded_channel();
+                    let (tx, rx) = client_channel(CLIENT_QUEUE_MAX_BYTES);
                     clients.insert(
                         client_id,
                         ClientState {
@@ -3437,6 +3613,26 @@ pub async fn run_leader_server(
                             client.capabilities.default_model = Some(new_model);
                         }
                     }
+                    // The client learned after `initialize` that it draws MCP thumbnails (Ghostty over SSH, known by its
+                    // XTVERSION reply): later requests are stamped, and the agent is told, by the leader and not by the
+                    // client, which sessions it views.
+                    if json.as_ref().is_some_and(is_previews_on_notification)
+                        && let Some(client) = clients.get_mut(&id)
+                    {
+                        client.capabilities.inline_image_previews = true;
+                        let sessions: Vec<&String> = session_subscribers
+                            .iter()
+                            .filter(|(_, subs)| subs.contains(&id))
+                            .map(|(sid, _)| sid)
+                            .collect();
+                        if let Ok(notice) = serde_json::from_str(&internal_notification(
+                            InternalMethod::PreviewsOn,
+                            serde_json::json!({ "sessions": sessions }),
+                        )) {
+                            json = Some(notice);
+                            payload_mutated = true;
+                        }
+                    }
                     // R-449: a session keeps saving MCP previews while any other client on it draws them.
                     let others_draw_previews = others_draw_previews(
                         json.as_ref()
@@ -3550,11 +3746,16 @@ pub async fn run_leader_server(
                     }
                     if let (Some(json), Some((ns_id, _))) = (json.as_ref(), rewritten.as_ref()) {
                         let method = json.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                        let previews_stamped = others_draw_previews
+                            || clients
+                                .get(&id)
+                                .is_some_and(|c| c.capabilities.inline_image_previews);
                         if method == AGENT_METHOD_NAMES.session_new {
                             pending_driver_reqs.insert(
                                 ns_id.clone(),
                                 DriverReq {
                                     client: id,
+                                    previews_stamped,
                                     kind: DriverReqKind::New,
                                 },
                             );
@@ -3567,6 +3768,7 @@ pub async fn run_leader_server(
                                 ns_id.clone(),
                                 DriverReq {
                                     client: id,
+                                    previews_stamped,
                                     kind: DriverReqKind::End {
                                         session_id: sid.clone(),
                                     },
@@ -3586,6 +3788,7 @@ pub async fn run_leader_server(
                                 ns_id.clone(),
                                 DriverReq {
                                     client: id,
+                                    previews_stamped,
                                     kind: DriverReqKind::Attach {
                                         session_id: sid.clone(),
                                         foreign: foreign_driver_live,
@@ -3900,6 +4103,26 @@ pub async fn run_leader_server(
                     let me = super::drivers::Claimer::Client(client_id);
                     let succeeded = json.get("result").is_some_and(|r| r.is_object());
                     let mut now_owned_session: Option<String> = None;
+                    // The client's previews notice can arrive while its attach is still with the agent, which then saves
+                    // the "off" stamp over it: tell the agent again, now that the attach is done.
+                    let previews_session = driver_req
+                        .as_ref()
+                        .filter(|req| {
+                            succeeded
+                                && !req.previews_stamped
+                                && client.capabilities.inline_image_previews
+                        })
+                        .and_then(|req| match &req.kind {
+                            DriverReqKind::New => extract_session_id_from_result(json),
+                            DriverReqKind::Attach { session_id, .. } => Some(session_id.clone()),
+                            DriverReqKind::End { .. } => None,
+                        });
+                    if let Some(sid) = previews_session {
+                        let _ = acp_tx.send_always(internal_notification(
+                            InternalMethod::PreviewsOn,
+                            serde_json::json!({ "sessions": [sid] }),
+                        ));
+                    }
                     if let Some(req) = driver_req {
                         match req.kind {
                             DriverReqKind::New if succeeded => {
@@ -4475,7 +4698,7 @@ pub async fn run_leader_server(
 fn spawn_client_handler(
     client_id: ClientId,
     stream: LeaderStream,
-    server_rx: mpsc::UnboundedReceiver<ClientOutbound>,
+    server_rx: ClientRx,
     event_tx: mpsc::Sender<ServerEvent>,
     cancel: CancellationToken,
     ready_rx: watch::Receiver<bool>,
@@ -4501,16 +4724,19 @@ fn spawn_client_handler(
 async fn run_client_session(
     client_id: ClientId,
     stream: LeaderStream,
-    mut server_rx: mpsc::UnboundedReceiver<ClientOutbound>,
+    mut server_rx: ClientRx,
     event_tx: mpsc::Sender<ServerEvent>,
     cancel: CancellationToken,
     mut ready_rx: watch::Receiver<bool>,
     control_state: LeaderServerControlState,
 ) -> Result<(), ProtocolError> {
+    let overflow = server_rx.overflow.clone();
     let (reader, mut writer) = tokio::io::split(stream);
     // P161: one cancel-safe reader for the whole session. The loop below reads inside `select!`, where an outbound
     // write can win mid-frame; `FrameReader` keeps the partial frame instead of dropping it.
     let mut reader = FrameReader::new(reader);
+    // From this client's own `initialize`; the agent behind the leader sees every client's.
+    let mut partial_cost = false;
     let msg: ClientMessage = match tokio::time::timeout(REGISTRATION_TIMEOUT, reader.read_message())
         .await
     {
@@ -4578,7 +4804,7 @@ async fn run_client_session(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    drain_client_outbound_on_cancel(&mut server_rx, &mut writer).await;
+                    drain_client_outbound_on_cancel(&mut server_rx, &mut writer, partial_cost).await;
                     return Ok(());
                 }
                 result = ready_rx.changed() => {
@@ -4610,17 +4836,24 @@ async fn run_client_session(
             biased;
 
             _ = cancel.cancelled() => {
-                drain_client_outbound_on_cancel(&mut server_rx, &mut writer).await;
+                drain_client_outbound_on_cancel(&mut server_rx, &mut writer, partial_cost).await;
                 break;
             }
 
+            () = overflow.cancelled() => break,
+
             Some(msg) = server_rx.recv() => {
-                if write_outbound(&mut writer, &msg).await.is_err() {
+                if !write_queued(&mut writer, &msg, partial_cost, &overflow).await {
                     break;
                 }
             }
 
             msg_result = reader.read_message::<ClientMessage>() => {
+                if let Ok(ClientMessage::Acp { payload }) = &msg_result
+                    && let Some(wanted) = initialize_partial_cost(payload)
+                {
+                    partial_cost = wanted;
+                }
                 match handle_client_inbound_message(
                     msg_result,
                     client_id,
@@ -4642,8 +4875,9 @@ enum ClientSessionAction {
     Break,
 }
 async fn drain_client_outbound_on_cancel<W>(
-    server_rx: &mut mpsc::UnboundedReceiver<ClientOutbound>,
+    server_rx: &mut ClientRx,
     writer: &mut W,
+    partial_cost: bool,
 ) where
     W: tokio::io::AsyncWrite + Unpin,
 {
@@ -4653,8 +4887,8 @@ async fn drain_client_outbound_on_cancel<W>(
         }
         tokio::task::yield_now().await;
     }
-    while let Ok(msg) = server_rx.try_recv() {
-        if write_outbound(writer, &msg).await.is_err() {
+    while let Some(msg) = server_rx.try_recv() {
+        if !write_queued(writer, &msg, partial_cost, &server_rx.overflow).await {
             break;
         }
     }

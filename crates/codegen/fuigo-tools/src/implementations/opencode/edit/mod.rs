@@ -296,13 +296,16 @@ async fn handle_new_file_creation(
     {
         return Ok(SearchReplaceOutput::InvalidInput(msg));
     }
-    let file_exists = read.is_ok_and(|bytes| !bytes.is_empty());
+    let file_exists = read.as_ref().is_ok_and(|bytes| !bytes.is_empty());
 
     if file_exists {
         return Ok(SearchReplaceOutput::FileAlreadyExists(
             "oldString is empty, which is only allowed when creating a new file or when the file is empty.".to_string(),
         ));
     }
+
+    // An empty or unreadable file is not a new one: an undo of a new file deletes it.
+    let prior = crate::notification::types::PriorContent::from_read(read);
 
     // Create parent directories if needed.
     ensure_parent_dirs(path).await?;
@@ -323,8 +326,8 @@ async fn handle_new_file_creation(
         tool_call_id: tool_call_id.to_string(),
         absolute_path: path.to_path_buf(),
         content: input.new_string.clone(),
-        previous_content: None,
-        is_new_file: true,
+        previous_content: prior.previous_content(),
+        is_new_file: prior.is_new_file(),
         identity,
     });
 
@@ -349,6 +352,8 @@ async fn handle_new_file_creation(
         context_before: String::new(),
         context_after: String::new(),
         line_prefix: String::new(),
+        old_ends_without_newline: SearchReplaceEditDetail::ends_without_newline(&input.old_string),
+        new_ends_without_newline: SearchReplaceEditDetail::ends_without_newline(&input.new_string),
     }];
 
     Ok(SearchReplaceOutput::EditsApplied(
@@ -494,10 +499,11 @@ async fn handle_replacement(
 
     // Build edit details using shared helpers.
     let edits = build_edit_details(
-        &new_text,
-        &input.old_string,
-        &input.new_string,
+        (&old_text, &old_text),
+        (&new_text, &new_text),
         &new_positions,
+        &vec![input.old_string.len(); new_positions.len()],
+        input.new_string.len(),
         CONTEXT_LINES,
     );
 
@@ -1259,5 +1265,132 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(std::fs::read(tmp.path().join("l.txt")).unwrap(), original);
+    }
+
+    /// The local files, except that `unreadable.txt` exists and cannot be read.
+    struct OneUnreadable;
+
+    #[async_trait::async_trait]
+    impl AsyncFileSystem for OneUnreadable {
+        async fn read_file(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<Vec<u8>, crate::computer::types::ComputerError> {
+            if path.ends_with("unreadable.txt") {
+                return Err(crate::computer::types::ComputerError::io_with_kind(
+                    "permission denied",
+                    std::io::ErrorKind::PermissionDenied,
+                ));
+            }
+            LocalFs.read_file(path).await
+        }
+        async fn write_file(
+            &self,
+            path: &std::path::Path,
+            data: &[u8],
+        ) -> Result<(), crate::computer::types::ComputerError> {
+            LocalFs.write_file(path, data).await
+        }
+        async fn delete_file(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<(), crate::computer::types::ComputerError> {
+            LocalFs.delete_file(path).await
+        }
+    }
+
+    /// Run the write tool `tool` once on `file` and return what it reported: the old content and whether the file is new.
+    async fn reported(
+        tool: &str,
+        cwd: &std::path::Path,
+        file: &str,
+        old: &str,
+    ) -> Option<(Option<String>, bool)> {
+        use crate::implementations::{
+            codex::apply_patch, fuigo_build::search_replace, fuigo_build_hashline, opencode,
+        };
+        use fuigo_tool_runtime::Tool;
+        let (handle, mut rx) = ToolNotificationHandle::channel();
+        let mut resources = test_resources(cwd);
+        resources.insert(FileSystem(Arc::new(OneUnreadable)));
+        resources.insert(NotificationHandle(handle));
+        resources.insert(crate::types::resources::Params(
+            search_replace::SearchReplaceParams {
+                skip_read_before_edit: true,
+                ..Default::default()
+            },
+        ));
+        let ctx = test_ctx(resources.into_shared());
+        let edit = serde_json::json!({ "file_path": file, "old_string": old, "new_string": "x" });
+        match tool {
+            "search_replace" => {
+                let input = serde_json::from_value(edit).unwrap();
+                let _ = Tool::run(&search_replace::SearchReplaceTool, ctx, input).await;
+            }
+            "opencode edit" => {
+                let _ = Tool::run(&EditTool, ctx, make_input(file, old, "x")).await;
+            }
+            "opencode write" => {
+                let input = opencode::write::WriteInput {
+                    file_path: file.to_owned(),
+                    content: "x".to_owned(),
+                };
+                let _ = Tool::run(&opencode::write::WriteTool, ctx, input).await;
+            }
+            "hashline_edit" => {
+                let input = fuigo_build_hashline::edit::HashlineEditInput {
+                    file_path: file.to_owned(),
+                    edits: vec![fuigo_build_hashline::edit::HashlineOp::Write {
+                        content: "x".to_owned(),
+                    }],
+                };
+                let _ = Tool::run(&fuigo_build_hashline::edit::HashlineEditTool, ctx, input).await;
+            }
+            "apply_patch" => {
+                let patch = format!("*** Begin Patch\n*** Add File: {file}\n+x\n*** End Patch");
+                let input = apply_patch::ApplyPatchInput { patch };
+                let _ = Tool::run(&apply_patch::ApplyPatchTool, ctx, input).await;
+            }
+            other => panic!("{other}"),
+        }
+        std::iter::from_fn(|| rx.try_recv().ok()).find_map(|n| match n {
+            crate::notification::types::ToolNotification::FileWritten(w) => {
+                Some((w.previous_content, w.is_new_file))
+            }
+            _ => None,
+        })
+    }
+
+    /// A reject deletes a file reported as new, so only a path that held nothing may be.
+    #[tokio::test]
+    async fn every_write_tool_reports_only_an_absent_file_as_new_to_a_reject() {
+        let known = |text: &str| Some((Some(text.to_owned()), false));
+        let mut wrong = Vec::new();
+        for tool in [
+            "search_replace",
+            "opencode edit",
+            "opencode write",
+            "hashline_edit",
+            "apply_patch",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            std::fs::write(tmp.path().join("empty.txt"), "").unwrap();
+            std::fs::write(tmp.path().join("full.txt"), "old\n").unwrap();
+            std::fs::write(tmp.path().join("unreadable.txt"), "old\n").unwrap();
+            // This tool reads the file before any write, and refuses when it cannot.
+            let unreadable = (tool != "hashline_edit").then_some((None, false));
+            for (file, old, expected) in [
+                ("new.txt", "", Some((None, true))),
+                ("empty.txt", "", known("")),
+                ("full.txt", "old", known("old\n")),
+                ("unreadable.txt", "", unreadable),
+            ] {
+                let got = reported(tool, tmp.path(), file, old).await;
+                if got != expected {
+                    wrong.push(format!("{tool} {file}: {got:?}, expected {expected:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

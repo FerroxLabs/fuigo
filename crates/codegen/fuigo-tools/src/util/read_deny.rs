@@ -638,13 +638,17 @@ impl RgNullStream {
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(i) = self.buf.iter().position(|b| *b == 0) {
-            let path: Vec<u8> = self.buf.drain(..=i).take(i).collect();
-            if !self.results.denies_bytes(&path) {
-                out.extend_from_slice(&path);
+        let mut start = 0;
+        while let Some(rel) = self.buf[start..].iter().position(|b| *b == 0) {
+            let path = &self.buf[start..start + rel];
+            if !self.results.denies_bytes(path) {
+                out.extend_from_slice(path);
                 out.push(b'\n');
             }
+            start += rel + 1;
         }
+        // One drain for the whole chunk, not one per record.
+        self.buf.drain(..start);
         out
     }
 

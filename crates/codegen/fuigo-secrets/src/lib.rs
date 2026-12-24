@@ -1,6 +1,7 @@
 pub mod at_rest;
 mod at_rest_schema;
 pub mod child_env;
+pub mod in_place;
 pub mod owner_only;
 mod sanitizer;
 pub mod sent_credentials;

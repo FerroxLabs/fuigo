@@ -48,7 +48,7 @@ pub(crate) fn skill_source_label(skill_path: &str, cwd: &str) -> &'static str {
     let p = canon(std::path::Path::new(skill_path));
     let depth_if_under =
         |base: std::path::PathBuf| p.starts_with(&base).then(|| base.components().count());
-    let project = depth_if_under(canon(std::path::Path::new(cwd)));
+    let project = depth_if_under(canon(&fuigo_paths::path_from_key(cwd)));
     let user = crate::util::fuigo_home::fuigo_home()
         .parent()
         .and_then(|home| depth_if_under(canon(home)));
@@ -174,8 +174,9 @@ impl SessionHarnessMetrics {
         }
         let hook_names: Vec<String> = hooks.into_iter().map(|h| h.name).collect();
 
-        let project_trusted =
-            crate::agent::folder_trust::project_scope_allowed(std::path::Path::new(&self.cwd));
+        let project_trusted = crate::agent::folder_trust::project_scope_allowed(
+            &fuigo_paths::path_from_key(&self.cwd),
+        );
         let agents_md_dir_names = fuigo_agent::prompt::agents_md::read_agents_config_with_paths(
             &self.cwd,
             self.compat,

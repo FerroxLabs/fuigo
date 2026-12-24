@@ -345,6 +345,25 @@ fn three_wrong_codes_burn_the_pairing_without_a_device_write() {
     assert!(!store.root.exists());
 }
 
+#[test]
+fn a_phone_name_with_a_bidi_control_is_refused_at_pairing() {
+    let now = 1_800_000_000;
+    let (host, phone) = keys();
+    let offer = vector_offer(&host, seed("psk"));
+    let endpoint = [1; 8];
+    let mut phone = Handshake::pairing(&phone, &offer, true).unwrap();
+    let ik1 = phone.write().unwrap();
+    let mut pending = PendingPair::new(offer, uuid::Uuid::from_u128(42), 7);
+    let ik2 = pending.start(now, endpoint, &host, &ik1).unwrap();
+    phone.read(&ik2).unwrap();
+    let (mut phone, _, _) = phone.finish().unwrap();
+    let chunks = Fragmenter::default()
+        .message("{\"op\":\"hello\",\"device_name\":\"Ph\u{202E}one\"}".as_bytes())
+        .unwrap();
+    let cipher = phone.encrypt(&chunks[0]).unwrap();
+    assert!(pending.prove(now, endpoint, &cipher).is_err());
+}
+
 // --- Machines: the peer role's own handshake domain (W-XPEER §§2.2, 2.3, 3.1). ---
 
 fn peer_keys() -> (PeerKey, PeerKey) {

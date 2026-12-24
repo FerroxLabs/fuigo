@@ -69,7 +69,7 @@ pub(crate) use session::lifecycle::{
 };
 pub(crate) use session::load::{apply_reported_permission_mode, fail_agent_after_failed_reconnect};
 pub(crate) use settings::ui::refresh_open_settings_modals;
-pub(crate) use status::commit_minimal_update_notice;
+pub(crate) use status::{commit_minimal_manual_update_notice, commit_minimal_update_notice};
 pub(crate) use turn::{
     StaleKind, StaleRequestKey, cancel_resend_due, reconcile_overdue_cancels,
     reconcile_overdue_turn_ends, stale_request_keys, turn_end_reconcile_due,

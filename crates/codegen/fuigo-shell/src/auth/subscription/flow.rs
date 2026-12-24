@@ -697,39 +697,58 @@ impl LoginAttempt {
     /// cannot hold up the real one; requests that are not this attempt's callback are
     /// answered and ignored, never fatal. The caller's deadline bounds the whole wait.
     async fn callback(&self) -> Result<String> {
-        use futures::StreamExt;
         let expected = url::Url::parse(&self.redirect).map_err(|_| SubscriptionError::Callback)?;
-        let expected_path = expected.path();
-        let mut pending = futures::stream::FuturesUnordered::new();
-        loop {
-            let accept = async {
-                match &self.listener.ipv6 {
-                    Some(ipv6) => tokio::select! {
-                        accepted = self.listener.inner.accept() => accepted,
-                        accepted = ipv6.accept() => accepted,
-                    },
-                    None => self.listener.inner.accept().await,
-                }
-            };
-            tokio::select! {
-                accepted = accept, if pending.len() < MAX_PENDING_CALLBACKS => match accepted {
-                    Ok((stream, _)) => pending.push(read_callback(stream, expected_path, &self.state)),
-                    // A peer that connected and reset before the accept is its own failure,
-                    // not the listener's; any peer could otherwise end the login this way.
-                    Err(error) if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::Interrupted
-                    ) => {}
-                    Err(_) => return Err(SubscriptionError::Listener),
+        serve_callback(
+            &self.listener.inner,
+            self.listener.ipv6.as_ref(),
+            expected.path(),
+            &self.state,
+        )
+        .await
+    }
+}
+
+/// Serves a callback port until the callback for `state` at `path` arrives. Connections are
+/// read concurrently (see [`MAX_PENDING_CALLBACKS`]), so an idle or slow connection cannot
+/// hold up the real one; requests that are not this callback are answered and ignored, never
+/// fatal. The caller's deadline bounds the whole wait; the caller keeps the listeners.
+pub(in crate::auth) async fn serve_callback(
+    v4: &TcpListener,
+    v6: Option<&TcpListener>,
+    path: &str,
+    state: &str,
+) -> Result<String> {
+    use futures::StreamExt;
+    let expected_path = path;
+    let mut pending = futures::stream::FuturesUnordered::new();
+    loop {
+        let accept = async {
+            match v6 {
+                Some(ipv6) => tokio::select! {
+                    accepted = v4.accept() => accepted,
+                    accepted = ipv6.accept() => accepted,
                 },
-                Some(request) = pending.next() => match request {
-                    CallbackRequest::Ignored => {}
-                    CallbackRequest::Code(code) => return Ok(code),
-                    CallbackRequest::Rejected => return Err(SubscriptionError::Callback),
-                },
+                None => v4.accept().await,
             }
+        };
+        tokio::select! {
+            accepted = accept, if pending.len() < MAX_PENDING_CALLBACKS => match accepted {
+                Ok((stream, _)) => pending.push(read_callback(stream, expected_path, state)),
+                // A peer that connected and reset before the accept is its own failure,
+                // not the listener's; any peer could otherwise end the login this way.
+                Err(error) if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+                Err(_) => return Err(SubscriptionError::Listener),
+            },
+            Some(request) = pending.next() => match request {
+                CallbackRequest::Ignored => {}
+                CallbackRequest::Code(code) => return Ok(code),
+                CallbackRequest::Rejected => return Err(SubscriptionError::Callback),
+            },
         }
     }
 }
@@ -742,7 +761,7 @@ pub async fn cli_login(provider: SubscriptionProvider) -> Result<()> {
         provider.name(),
         fuigo_tty_utils::untrusted(&attempt.authorization_url())
     );
-    if webbrowser::open(attempt.authorization_url()).is_err() {
+    if crate::auth::open_browser(attempt.authorization_url()).is_err() {
         fuigo_tty_utils::cli_eprintln!("Open the URL above in your browser.");
     }
     let cancel = CancellationToken::new();
@@ -841,6 +860,6 @@ pub async fn sign_in_for_tui(
     )
     .await?;
     publish(attempt.authorization_url().to_owned());
-    let _ = webbrowser::open(attempt.authorization_url());
+    let _ = crate::auth::open_browser(attempt.authorization_url());
     finish_for_tui(attempt, &store, code_rx, true).await
 }

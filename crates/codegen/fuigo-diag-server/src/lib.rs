@@ -460,12 +460,46 @@ mod test_uid_override {
     }
 }
 
+/// Take the instance lock beside the socket (`<path>.lock`, 0600, kept on disk). It is held as long as the listener
+/// and the kernel releases it when the process ends, so a socket whose lock is free belongs to no running server and
+/// may be replaced, while a running server's socket is refused.
+#[cfg(unix)]
+fn lock_socket_instance(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    if fs::symlink_metadata(&lock_path).is_ok_and(|meta| !meta.file_type().is_file()) {
+        return Err(io::Error::other(
+            "the socket lock path exists and is not a regular file",
+        ));
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "socket is in use by a running server (its lock is held)",
+        )),
+        // A filesystem without locks still gets a server, as before the lock existed
+        Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(lock),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 #[cfg(unix)]
 fn bind_unix_private(
     path: &Path,
     set_mode: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<std::os::unix::net::UnixListener> {
+) -> io::Result<(std::os::unix::net::UnixListener, fs::File)> {
     use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
+    let instance_lock = lock_socket_instance(path)?;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -506,7 +540,8 @@ fn bind_unix_private(
                         "path is a socket owned by another user (refusing to replace it)",
                     ));
                 }
-                // A socket of ours: stale after a crash, or an older instance. Replaced by the rename below.
+                // A socket of ours that no running server holds (its lock was free): stale after a crash or an exit.
+                // Replaced by the rename below.
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -526,7 +561,7 @@ fn bind_unix_private(
     })();
     let _ = fs::remove_file(dir.join("s"));
     let _ = fs::remove_dir(&dir);
-    result
+    result.map(|listener| (listener, instance_lock))
 }
 
 /// Bind the listener and spawn the server task.
@@ -546,11 +581,13 @@ pub async fn serve(
         #[cfg(unix)]
         DiagListener::Unix(path) => {
             // Fail closed: any error here (including a failed chmod) is a bind failure and nothing listens.
-            let std_listener = bind_unix_private(&path, set_owner_only)
+            let (std_listener, instance_lock) = bind_unix_private(&path, set_owner_only)
                 .map_err(|e| anyhow!("bind {}: {e}", path.display()))?;
             std_listener.set_nonblocking(true)?;
             let listener = UnixListener::from_std(std_listener)?;
             let task = tokio::spawn(async move {
+                // Held while the server serves
+                let _instance_lock = instance_lock;
                 if let Err(e) = axum::serve(listener, router(ctx)).await {
                     tracing::warn!(error = %e, "diagnostics server exited");
                 }
@@ -603,10 +640,12 @@ mod tests {
 
         use super::super::*;
 
+        /// Entries left in `dir`, the instance lock files aside (they are kept on purpose).
         fn leftovers(dir: &Path) -> Vec<String> {
             fs::read_dir(dir)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.ends_with(".lock"))
                 .collect()
         }
 
@@ -719,6 +758,24 @@ mod tests {
             let mut names = leftovers(tmp.path());
             names.sort();
             assert_eq!(names, vec!["link.sock", "real.sock"]);
+        }
+
+        /// A socket a live server still holds is not taken over; once that server is gone it is.
+        #[test]
+        fn live_socket_of_a_running_server_is_not_replaced() {
+            use std::os::unix::fs::MetadataExt as _;
+            let tmp = tempfile::tempdir().unwrap();
+            let sock = tmp.path().join("d.sock");
+            let first = bind_unix_private(&sock, set_owner_only).unwrap();
+            let before = fs::symlink_metadata(&sock).unwrap().ino();
+            let err = bind_unix_private(&sock, set_owner_only)
+                .expect_err("a live server's socket must not be replaced");
+            assert!(err.to_string().contains("in use"), "{err}");
+            assert_eq!(fs::symlink_metadata(&sock).unwrap().ino(), before);
+            assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+            drop(first);
+            let _second = bind_unix_private(&sock, set_owner_only).unwrap();
+            assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
         }
 
         #[test]

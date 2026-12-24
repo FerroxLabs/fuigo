@@ -209,6 +209,9 @@ pub(crate) fn update_index_stats(
         );
         return Ok(());
     }
+    if let Some(damaged) = super::status::damaged_index(&git_dir, gix::hash::Kind::Sha1) {
+        return Err(damaged);
+    }
 
     // Open the index file directly for modification
     let mut index = gix::index::File::at(

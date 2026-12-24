@@ -52,10 +52,15 @@ fn hub_connect_failure_log_message(class: ErrorClass) -> &'static str {
 async fn report_hub_connect_failure(diag: &DiagHandle, err: &WorkspaceError) {
     let err_msg = err.to_string();
     let class = classify_hub_connect_failure(&err_msg);
-    diag.set_failed(class, hub_connect_error_detail(&err_msg));
+    diag.set_failed(
+        class,
+        fuigo_secrets::sent_credentials::scrub(hub_connect_error_detail(&err_msg)).into_owned(),
+    );
     tracing::error!(error = %err_msg, "{}", hub_connect_failure_log_message(class));
     dwell_after_hub_connect_failed().await;
 }
+/// How long shutdown waits for the preview supervisor to stop its proxy.
+const PREVIEW_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 async fn dwell_after_hub_connect_failed() {
     tokio::time::sleep(HUB_CONNECT_FAILED_DWELL).await;
 }
@@ -100,9 +105,9 @@ struct Args {
     /// Only for a mesh-secured transport; the bearer crosses the network otherwise.
     #[arg(long)]
     allow_insecure_ws: bool,
-    /// Route per-turn uploads through the durable on-disk upload queue (retries and spill-to-disk) instead of the legacy `gcs::upload_bytes` path.
+    /// Route per-turn uploads through the durable on-disk upload queue (retries and spill-to-disk).
     /// Enabled by default. Accepts `true`/`false`.
-    /// Pass `--upload-queue-enabled false` (or set `FUIGO_WORKSPACE_UPLOAD_QUEUE_ENABLED=false`) to fall back to the legacy inline path.
+    /// The queue is the only upload path: `--upload-queue-enabled false` (or `FUIGO_WORKSPACE_UPLOAD_QUEUE_ENABLED=false`) skips per-turn uploads.
     #[arg(
         long,
         env = "FUIGO_WORKSPACE_UPLOAD_QUEUE_ENABLED",
@@ -451,7 +456,12 @@ async fn run(
     let donating = fuigo_computer_hub_sdk::DonatingLogLayer::new_inert();
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(tracing_subscriber::fmt::layer())
+        // A log is a sink: credentials this process sent are scrubbed from every record
+        .with(
+            tracing_subscriber::fmt::layer().with_writer(|| {
+                fuigo_secrets::sent_credentials::ScrubWriter::new(std::io::stdout())
+            }),
+        )
         .with(donating.clone())
         .init();
     if oom_protect_log_active(oom_protect_applied, oom_protection.is_ok()) {
@@ -585,13 +595,14 @@ async fn run(
         "Workspace server starting — sessions created dynamically via server bind"
     );
     let server_id = args.server_id.clone();
+    let mut preview_supervisor = None;
     let preview_shutdown = if args.preview.preview_enabled {
         let control_port = args.preview.preview_control_port;
         let cfg = args
             .preview
             .into_preview_args(cwd.clone(), status_config.preview_discovery_refresh_ms());
         let (tx, rx) = tokio::sync::watch::channel(false);
-        tokio::spawn(preview_supervisor::supervise_preview(cfg, rx));
+        preview_supervisor = Some(tokio::spawn(preview_supervisor::supervise_preview(cfg, rx)));
         Some((tx, control_port))
     } else {
         None
@@ -684,6 +695,10 @@ async fn run(
     tokio::signal::ctrl_c().await?;
     if let Some((tx, _)) = &preview_shutdown {
         let _ = tx.send(true);
+    }
+    // The supervisor kills and reaps the preview proxy; returning first would leave the child to the runtime's teardown
+    if let Some(supervisor) = preview_supervisor.take() {
+        let _ = tokio::time::timeout(PREVIEW_STOP_WAIT, supervisor).await;
     }
     diag_handle.set_shutting_down();
     tracing::info!("Received shutdown signal, draining...");
@@ -1192,6 +1207,26 @@ mod tests {
         assert_eq!(body["error_class"], "hub_auth");
         assert_eq!(body["error_detail"], "handshake auth failed: HTTP 401");
         assert_eq!(body["launch_id"], "nonce-auth");
+    }
+    /// The `/ready` failure detail is scrubbed of credentials this process sent, like its logs.
+    #[tokio::test(start_paused = true)]
+    async fn report_hub_connect_failure_scrubs_the_ready_detail() {
+        let secret = "ready-scrub-Zq81xVm4Pt";
+        fuigo_secrets::sent_credentials::record(secret);
+        let handle = DiagHandle::new(None);
+        let bound = diag_server::serve(diag_server::DiagListener::Tcp(0), handle.clone(), None)
+            .await
+            .expect("bind");
+        let port = bound.port.expect("tcp port");
+        let err = WorkspaceError::HubError(format!("network error: bearer {secret} refused"));
+        let _ = report_with_captured_messages(&handle, &err).await;
+        let response = reqwest::get(format!("http://127.0.0.1:{port}/ready"))
+            .await
+            .expect("request");
+        let body: serde_json::Value = response.json().await.expect("json");
+        let detail = body["error_detail"].as_str().unwrap_or_default();
+        assert!(!detail.contains(secret), "{detail}");
+        assert!(detail.contains("refused"), "{detail}");
     }
     #[tokio::test(start_paused = true)]
     async fn report_hub_connect_failure_sets_ready_failed_hub_connect() {

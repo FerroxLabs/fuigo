@@ -598,6 +598,10 @@ pub fn attach_prompt_usage(
     };
     // Normalize first so the usage rides typed data even when the incoming error had a bare string or none
     let mut data = crate::acp_error::typed_error_data(err.data.clone(), &err.message);
+    // Usage that some clients will not get must not change the shape of the error they do get
+    if usage.clone().into_stored().is_none() && err.data.as_ref() != Some(&data) {
+        return err;
+    }
     if let Some(map) = data.as_object_mut() {
         map.insert(PROMPT_USAGE_DATA_KEY.into(), usage_val);
     }
@@ -725,6 +729,7 @@ mod tests {
             model_usage: Default::default(),
             num_turns: 1,
             usage_is_incomplete: false,
+            cut_calls: None,
         };
         let free = "subscription:free-usage-exhausted quota hit";
         let err = attach_prompt_usage(

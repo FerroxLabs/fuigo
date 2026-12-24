@@ -96,6 +96,8 @@ struct ResolvedStorageConfig {
     attribution: Option<Arc<dyn Auth401AttributionCallback>>,
     credentials: Option<Arc<dyn AuthCredentialProvider>>,
     http_client: Option<reqwest::Client>,
+    /// Set by the queue worker, which retries the whole item: its client then retries once inside.
+    in_queue_worker: bool,
 }
 impl ResolvedStorageConfig {
     /// Resolve config with fresh auth via `resolve_async`.
@@ -105,6 +107,7 @@ impl ResolvedStorageConfig {
             attribution: resolver.proxy_attribution(),
             credentials: resolver.proxy_credentials(),
             http_client: resolver.proxy_http_client(),
+            in_queue_worker: false,
         }
     }
     /// Bearer this resolved config puts on the wire — `snapshot()` mirrors
@@ -141,6 +144,13 @@ impl StorageConfig for ResolvedStorageConfig {
     }
     fn proxy_http_client(&self) -> Option<reqwest::Client> {
         self.http_client.clone()
+    }
+    fn proxy_retry_config(&self) -> crate::storage_client::RetryConfig {
+        if self.in_queue_worker {
+            crate::storage_client::RetryConfig::nested_in_queue()
+        } else {
+            crate::storage_client::RetryConfig::conservative()
+        }
     }
 }
 /// Default max age for upload queue items (2 hours).
@@ -185,7 +195,7 @@ fn auth_park_probe_override(secs: u64) -> Option<Duration> {
 impl Default for UploadRetryPolicy {
     fn default() -> Self {
         Self {
-            max_attempts: 10,
+            max_attempts: 25,
             initial_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(120),
             multiplier: 2.0,
@@ -193,6 +203,10 @@ impl Default for UploadRetryPolicy {
             auth_park_probe_interval: DEFAULT_AUTH_PARK_PROBE_INTERVAL,
         }
     }
+}
+/// The error for an artifact [`UploadQueue::spawn_inline_upload`] refused.
+fn inline_budget_full() -> anyhow::Error {
+    anyhow::anyhow!("inline fallback budget is full")
 }
 impl UploadRetryPolicy {
     fn backoff_delay(&self, attempt: u32) -> Duration {
@@ -317,6 +331,9 @@ struct UploadQueueItem {
     /// Un-marks this item's `gcs_path` from the in-flight set on drop (any
     /// terminal outcome). `None` when not dedup-tracked; held only for its `Drop`.
     _in_flight: Option<InFlightGuard>,
+    /// Ownership of the pair on disk, held from spill until the item settles, so another process's startup
+    /// recovery or opt-out purge leaves it alone. Released by dropping the item, after its files are removed.
+    _pair_lock: Option<PairLock>,
 }
 /// Completion info returned by the upload worker after a successful upload.
 #[derive(Debug)]
@@ -436,6 +453,60 @@ pub fn try_remove_temp(path: &Path, stats: Option<&UploadQueueStats>) {
 /// directly), so this always removes the file.
 fn remove_owned_source(source: &UploadSource, stats: Option<&UploadQueueStats>) {
     try_remove_temp(source.path(), stats);
+}
+/// Filename suffix of a spilled pair's lock file (`<temp>.lock`).
+pub const PAIR_LOCK_SUFFIX: &str = ".lock";
+/// The lock file of the pair whose temp file is `temp_path`.
+pub fn pair_lock_path(temp_path: &Path) -> PathBuf {
+    let mut name = temp_path.as_os_str().to_owned();
+    name.push(PAIR_LOCK_SUFFIX);
+    PathBuf::from(name)
+}
+/// Inverse of [`pair_lock_path`]: the temp file a lock file guards, or `None` if `lock` does not carry the suffix.
+pub fn temp_path_for_pair_lock(lock: &Path) -> Option<PathBuf> {
+    let stem = lock.file_name()?.to_str()?.strip_suffix(PAIR_LOCK_SUFFIX)?;
+    Some(lock.with_file_name(stem))
+}
+/// Advisory ownership of one spilled pair: an exclusive lock on its `<temp>.lock` sibling, held by the process that
+/// owns the pair. Never on the temp file itself: on Windows a file lock is mandatory, so the owner's own upload and
+/// recovery could not read a locked temp file. The OS releases the lock when that process exits, so a crashed owner's
+/// pair becomes recoverable at once. `None` inside means the lock could not be taken for a reason other than
+/// contention.
+pub struct PairLock(Option<(std::fs::File, PathBuf, PathBuf)>);
+impl Drop for PairLock {
+    fn drop(&mut self) {
+        if let Some((file, lock, temp)) = &self.0 {
+            // The pair is gone: remove its lock file while still holding it, so no later owner can lock the old file.
+            if matches!(std::fs::symlink_metadata(temp), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                let _ = std::fs::remove_file(lock);
+            }
+            // Unlock explicitly: a child another thread is forking right now inherits a copy of the descriptor and
+            // would otherwise keep the lock until it execs.
+            let _ = file.unlock();
+        }
+    }
+}
+/// Take ownership of the pair whose temp file is `temp_path`, or `None` when another holder (this process or
+/// another) has it. A missing temp file or a filesystem that cannot lock is not contention: the pair then has no
+/// owner to protect and the caller proceeds as before.
+pub fn try_lock_pair(temp_path: &Path) -> Option<PairLock> {
+    if std::fs::symlink_metadata(temp_path).is_err() {
+        return Some(PairLock(None));
+    }
+    let lock = pair_lock_path(temp_path);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let Ok(file) = options.open(&lock) else {
+        return Some(PairLock(None));
+    };
+    match file.try_lock() {
+        Ok(()) => Some(PairLock(Some((file, lock, temp_path.to_path_buf())))),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(std::fs::TryLockError::Error(_)) => Some(PairLock(None)),
+    }
 }
 /// Delete a queue item's temp file and sidecar (if any) as a pair on every
 /// terminal outcome, so a done item never leaves a `.meta.json` for the
@@ -580,7 +651,8 @@ impl UploadQueue {
         max_concurrent: usize,
     ) -> Self {
         let queue_dir = fuigo_home.join("upload_queue");
-        if let Err(e) = std::fs::create_dir_all(&queue_dir) {
+        // Owner-only like the session folders: queued artifacts hold what the model saw.
+        if let Err(e) = create_private_dir(&queue_dir) {
             tracing::warn!(error = %e, "Failed to create upload queue dir");
         }
         if let Some(raw_secs) = std::env::var("FUIGO_UPLOAD_QUEUE_AUTH_PROBE_SECS")
@@ -696,7 +768,9 @@ impl UploadQueue {
             EnqueueAttempt::ChannelClosed => {
                 tracing::debug!("Upload queue closed, falling back to inline upload");
                 self.stats.enqueue_fallbacks.fetch_add(1, Ordering::Relaxed);
-                self.spawn_inline_upload(content, gcs_path, content_type);
+                if !self.spawn_inline_upload(content, gcs_path, content_type) {
+                    return Err(inline_budget_full());
+                }
                 Ok(())
             }
         }
@@ -773,6 +847,12 @@ impl UploadQueue {
                 reason: "over disk budget".to_string(),
             };
         }
+        // Another live process may own this pair; it deletes the files itself when it settles.
+        let Some(pair_lock) = try_lock_pair(temp_path) else {
+            return EnqueueOutcome::Skipped {
+                reason: "pair is owned by another process".to_string(),
+            };
+        };
         let item = UploadQueueItem {
             source: UploadSource::OwnedTemp(temp_path.to_path_buf()),
             gcs_path: sidecar.gcs_path.clone(),
@@ -786,6 +866,7 @@ impl UploadQueue {
             compress: false,
             parent_span: tracing::Span::current(),
             _in_flight: None,
+            _pair_lock: Some(pair_lock),
         };
         self.stats.pending.fetch_add(1, Ordering::Relaxed);
         self.stats.pending_bytes.fetch_add(size, Ordering::Relaxed);
@@ -848,9 +929,16 @@ impl UploadQueue {
         if self.over_disk_budget(size) {
             try_remove_temp(&temp_path, Some(&self.stats));
             self.stats.enqueue_fallbacks.fetch_add(1, Ordering::Relaxed);
-            self.spawn_inline_upload(content, gcs_path, content_type);
+            if !self.spawn_inline_upload(content, gcs_path, content_type) {
+                return EnqueueAttempt::WriteError(inline_budget_full());
+            }
             return EnqueueAttempt::InlineFallback;
         }
+        let pair_lock = if write_sidecar {
+            try_lock_pair(&temp_path)
+        } else {
+            None
+        };
         let sidecar_path = if write_sidecar {
             match self.write_sidecar_file(
                 &temp_path,
@@ -883,6 +971,7 @@ impl UploadQueue {
             compress: false,
             parent_span: tracing::Span::current(),
             _in_flight: in_flight,
+            _pair_lock: pair_lock,
         };
         self.stats.pending.fetch_add(1, Ordering::Relaxed);
         self.stats.pending_bytes.fetch_add(size, Ordering::Relaxed);
@@ -904,8 +993,11 @@ impl UploadQueue {
                     EnqueueAttempt::ChannelClosed
                 } else {
                     self.stats.enqueue_fallbacks.fetch_add(1, Ordering::Relaxed);
-                    self.spawn_inline_upload(content, gcs_path, content_type);
-                    EnqueueAttempt::InlineFallback
+                    if self.spawn_inline_upload(content, gcs_path, content_type) {
+                        EnqueueAttempt::InlineFallback
+                    } else {
+                        EnqueueAttempt::WriteError(inline_budget_full())
+                    }
                 }
             }
         }
@@ -933,6 +1025,7 @@ impl UploadQueue {
         diverted_inline: Option<&std::sync::atomic::AtomicBool>,
     ) -> anyhow::Result<String> {
         let temp_path = self.write_temp_file(content, artifact_name, session_id, turn_number)?;
+        let pair_lock = try_lock_pair(&temp_path);
         let sidecar_path = match self.write_sidecar_file(
             &temp_path,
             content,
@@ -963,6 +1056,7 @@ impl UploadQueue {
             compress: false,
             parent_span: tracing::Span::current(),
             _in_flight: None,
+            _pair_lock: pair_lock,
         };
         self.stats.pending.fetch_add(1, Ordering::Relaxed);
         self.stats.pending_bytes.fetch_add(size, Ordering::Relaxed);
@@ -1052,6 +1146,7 @@ impl UploadQueue {
             compress: false,
             parent_span: tracing::Span::current(),
             _in_flight: in_flight,
+            _pair_lock: None,
         };
         self.stats.pending.fetch_add(1, Ordering::Relaxed);
         self.stats.pending_bytes.fetch_add(size, Ordering::Relaxed);
@@ -1141,6 +1236,7 @@ impl UploadQueue {
             compress,
             parent_span: tracing::Span::current(),
             _in_flight: in_flight,
+            _pair_lock: None,
         };
         self.stats.pending.fetch_add(1, Ordering::Relaxed);
         self.stats
@@ -1285,6 +1381,7 @@ impl UploadQueue {
             compress: false,
             parent_span: tracing::Span::current(),
             _in_flight: in_flight,
+            _pair_lock: None,
         };
         self.stats.pending.fetch_add(1, Ordering::Relaxed);
         self.stats
@@ -1437,7 +1534,7 @@ impl UploadQueue {
     ) -> anyhow::Result<PathBuf> {
         let name = temp_file_name(artifact_name, session_id, turn_number);
         let path = self.queue_dir.join(name);
-        std::fs::write(&path, content)
+        write_private(&path, content)
             .with_context(|| format!("Failed to write temp file {}", path.display()))?;
         Ok(path)
     }
@@ -1634,39 +1731,38 @@ impl UploadQueue {
     /// spawn (the borrow can't cross it), so the semaphore bounds only upload
     /// concurrency, not memory — acceptable because this path carries only small
     /// in-memory artifacts; multi-GB files use the path-streaming variants above.
-    fn spawn_inline_upload(&self, content: &[u8], gcs_path: &str, content_type: &str) {
+    fn spawn_inline_upload(&self, content: &[u8], gcs_path: &str, content_type: &str) -> bool {
         use tracing::Instrument;
         let resolver = self.resolver.clone();
         let semaphore = self.inline_fallback_semaphore.clone();
         let permits = inline_fallback_permits(content.len() as u64);
+        // Take the byte budget before copying the bytes, so waiting uploads never hold memory outside it.
+        let permit = match semaphore.clone().try_acquire_many_owned(permits) {
+            Ok(permit) => Some(permit),
+            Err(tokio::sync::TryAcquireError::Closed) => None,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                tracing::warn!(
+                    gcs_path,
+                    "inline fallback budget is full; dropping the artifact"
+                );
+                return false;
+            }
+        };
         let content = content.to_vec();
         let gcs_path = gcs_path.to_string();
         let content_type = content_type.to_string();
         let parent_span = tracing::Span::current();
         tokio::spawn(
             async move {
-                let _permit = semaphore
-                    .acquire_many_owned(permits)
-                    .await
-                    .map_err(|e| {
-                        tracing::warn!(error = %e, "inline-fallback semaphore closed; proceeding ungated")
-                    })
-                    .ok();
-                let wrapped = ResolvedStorageConfig::from_resolver_async(&resolver)
-                    .await;
-                if let Err(e) = upload_bytes(
-                        &wrapped,
-                        &gcs_path,
-                        &content,
-                        &content_type,
-                    )
-                    .await
-                {
+                let _permit = permit;
+                let wrapped = ResolvedStorageConfig::from_resolver_async(&resolver).await;
+                if let Err(e) = upload_bytes(&wrapped, &gcs_path, &content, &content_type).await {
                     tracing::warn!(gcs_path, error = %e, "Inline fallback upload failed");
                 }
             }
-                .instrument(parent_span),
+            .instrument(parent_span),
         );
+        true
     }
 }
 /// A worker concurrency slot paired with its semaphore so a parked item can
@@ -1983,6 +2079,21 @@ async fn process_item(
             );
         }
         Err(e) => {
+            // A durable item that a drain interrupted while it waited on auth did not fail: its files stay for the
+            // next start's recovery instead of being deleted with the process.
+            if draining.load(Ordering::Relaxed)
+                && item.sidecar_path.is_some()
+                && matches!(upload_disposition(&e), Disposition::AuthRefresh)
+            {
+                tracing::info!(
+                    attempts = item.attempts,
+                    outcome = "deferred",
+                    "Draining while parked on auth; leaving the durable item on disk for recovery"
+                );
+                settle_pending(stats, accounted_bytes);
+                notify_completion(&mut item, Err(e));
+                return;
+            }
             let terminal = matches!(upload_disposition(&e), Disposition::Terminal);
             if !terminal {
                 consecutive_failures.fetch_add(1, Ordering::Relaxed);
@@ -2085,7 +2196,8 @@ async fn upload_with_retries(
     let mut parked = false;
     loop {
         item.attempts += 1;
-        let wrapped = ResolvedStorageConfig::from_resolver_async(resolver).await;
+        let mut wrapped = ResolvedStorageConfig::from_resolver_async(resolver).await;
+        wrapped.in_queue_worker = true;
         let last_wire_attempt = Instant::now();
         let attempt_bearer = wrapped.wire_bearer();
         let source = filtered.as_ref().map_or(item.source.path(), |c| c.path());
@@ -2198,6 +2310,18 @@ async fn upload_with_retries(
                     continue;
                 }
                 Disposition::Retryable => {
+                    // The item's own file is gone, most likely uploaded and removed by another Fuigo process: waiting
+                    // cannot bring it back, so end the item now with the error it would end with.
+                    let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+                    if e.chain().any(|c| c.downcast_ref().is_some_and(missing))
+                        && std::fs::symlink_metadata(item.source.path()).is_err_and(|e| missing(&e))
+                    {
+                        tracing::info!(
+                            attempt = item.attempts,
+                            "upload queue: the item's file is gone; ending it"
+                        );
+                        return Err(e);
+                    }
                     if item.attempts >= policy.max_attempts {
                         return Err(e);
                     }
@@ -2254,11 +2378,12 @@ fn temp_file_name(artifact_name: &str, session_id: &str, turn_number: u64) -> St
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let short_id = if session_id.len() > 8 {
-        &session_id[session_id.len() - 8..]
-    } else {
-        session_id
-    };
+    // The last 8 characters, counted as characters: a byte slice can land inside one.
+    let short_id = session_id
+        .char_indices()
+        .rev()
+        .nth(7)
+        .map_or(session_id, |(start, _)| &session_id[start..]);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!(
         "{}_turn{}_{}_{}_{}",
@@ -2285,13 +2410,41 @@ pub fn temp_path_for_sidecar(sidecar: &Path) -> Option<PathBuf> {
 /// Write `bytes` to `path` atomically: write to `<path>.tmp`, fsync, then
 /// rename over `path`. A crash mid-write leaves at most a `<path>.tmp` partial
 /// (swept by the orphan janitor), never a torn `path`.
+/// `std::fs::write`, with the file born owner-only (0600) on Unix.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    private_file_options().open(path)?.write_all(bytes)
+}
+/// Write-create-truncate options that make the file 0600 on Unix.
+fn private_file_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+/// `create_dir_all` with directories born 0700 on Unix, and an existing queue directory tightened to match.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp_path = PathBuf::from(tmp_name);
     {
-        let mut file = std::fs::File::create(&tmp_path)
+        let mut file = private_file_options()
+            .open(&tmp_path)
             .with_context(|| format!("Failed to create {}", tmp_path.display()))?;
         file.write_all(bytes)
             .with_context(|| format!("Failed to write {}", tmp_path.display()))?;
@@ -2467,7 +2620,10 @@ fn pair_age(
     name: &std::ffi::OsStr,
     all_names: &HashSet<std::ffi::OsString>,
 ) -> Option<Duration> {
-    let name_str = name.to_string_lossy();
+    // A pair's lock file ages with its pair.
+    let guarded = temp_path_for_pair_lock(path);
+    let path = guarded.as_deref().unwrap_or(path);
+    let name_str = path.file_name().unwrap_or(name).to_string_lossy();
     let sidecar_path = if name_str.ends_with(SIDECAR_SUFFIX) {
         path.to_path_buf()
     } else {
@@ -2492,7 +2648,9 @@ fn is_mismatched_queue_file(
     all_names: &HashSet<std::ffi::OsString>,
 ) -> bool {
     let name_str = name.to_string_lossy();
-    if let Some(stem) = name_str.strip_suffix(SIDECAR_SUFFIX) {
+    if name_str.ends_with(PAIR_LOCK_SUFFIX) {
+        false
+    } else if let Some(stem) = name_str.strip_suffix(SIDECAR_SUFFIX) {
         !all_names.contains(std::ffi::OsStr::new(stem))
     } else {
         let sidecar = format!("{name_str}{SIDECAR_SUFFIX}");

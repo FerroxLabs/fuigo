@@ -440,7 +440,20 @@ pub fn save_local_bundle(
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
 
-    std::fs::write(&output_path, archive)
+    // Owner-only, like the session files the bundle packs
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&output_path)
+        .and_then(|mut file| {
+            #[cfg(unix)]
+            file.set_permissions(
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+            )?;
+            std::io::Write::write_all(&mut file, archive)
+        })
         .with_context(|| format!("Failed to write {}", output_path.display()))?;
 
     tracing::info!(
@@ -1107,5 +1120,28 @@ mod p149_export_scrub {
         for secret in [PASS, QUERY] {
             assert!(!shown.contains(secret), "{secret} shown: {shown}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bundle_mode {
+    /// The bundle packs owner-only session files, so it is owner-only too, also when it replaces an older file.
+    #[test]
+    fn a_saved_bundle_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out").join("b.tar.gz");
+        let saved = super::save_local_bundle(b"bundle", "s", Some(&path)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::save_local_bundle(b"again", "s", Some(&path)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"again");
     }
 }

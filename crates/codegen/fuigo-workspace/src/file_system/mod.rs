@@ -46,15 +46,16 @@ mod fsmonitor;
 pub use fsmonitor::{FsmonitorOverride, probe_fsmonitor_override};
 
 mod git_status;
-pub use git_status::{git_status, git_status_short_pinned};
+pub use git_status::{git_command_pinned, git_status, git_status_short_pinned};
 
 mod jj_status;
 pub use jj_status::jj_status;
 
 mod attach_file;
 pub use attach_file::{
-    FileIdentity, FileReference, file_identity, open_before_check, read_same_file,
-    render_embedded_resource, render_file_bytes, render_file_reference,
+    FileIdentity, FileReference, file_identity, open_before_check, oversize_stub, read_same_file,
+    read_same_file_lines, render_embedded_resource, render_file_bytes, render_file_reference,
+    same_file_len,
 };
 
 pub use fuigo_fuzzy_file_search::{
@@ -252,7 +253,7 @@ impl FuzzySearchManager {
         }
 
         ctx.daemon.set_query(query, dirs_only);
-        ctx.min_generation += 1;
+        ctx.min_generation = ctx.daemon.sent();
         ctx.has_query = !query.is_empty();
         ctx.query_version += 1;
         Some((ctx.min_generation, ctx.has_query, ctx.query_version))
@@ -289,7 +290,7 @@ impl FuzzySearchManager {
 
         let results = ctx.daemon.get();
 
-        if results.generation < min_gen {
+        if results.answered < min_gen {
             return None;
         }
 
@@ -319,6 +320,12 @@ impl FuzzySearchManager {
         self.searches.remove(search_id).is_some()
     }
 
+    /// Close every search a session opened (the session is gone, so nobody will poll or close them).
+    pub fn close_session(&mut self, session_id: &str) {
+        self.searches
+            .retain(|_, ctx| ctx.session_id.as_deref() != Some(session_id));
+    }
+
     pub fn cleanup_stale(&mut self) {
         let timeout = self.timeout;
         self.searches.retain(|_, ctx| !ctx.is_stale(timeout));
@@ -332,5 +339,58 @@ impl FuzzySearchManager {
 impl Default for FuzzySearchManager {
     fn default() -> Self {
         Self::new(Duration::from_secs(DEFAULT_SEARCH_TIMEOUT_SECS))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(manager: &mut FuzzySearchManager, id: &str, min: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !manager
+            .get_results_filtered(id, min, true)
+            .is_some_and(|data| data.done)
+        {
+            assert!(Instant::now() < deadline, "no answer in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open(root: &Path) -> (FuzzySearchManager, FuzzySearchId) {
+        let mut manager = FuzzySearchManager::new(Duration::from_secs(60));
+        let id = manager.open(root, None, false, None, Default::default());
+        (manager, id)
+    }
+
+    #[test]
+    fn the_fence_counts_requests_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, id) = open(dir.path());
+        // The walk at open, the walk for the empty query, and the query
+        let (min, ..) = manager.change(&id, "", false).unwrap();
+        assert_eq!(min, 3);
+    }
+
+    #[test]
+    fn an_older_answer_is_not_returned_for_a_new_query() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha_marker"), "").unwrap();
+        std::fs::write(dir.path().join("zeta_marker"), "").unwrap();
+        let (mut manager, id) = open(dir.path());
+        for round in 0..20 {
+            let (query, other) = [("alpha", "zeta"), ("zeta", "alpha")][round % 2];
+            let (min, ..) = manager.change(&id, query, false).unwrap();
+            // Asked at once, while the previous finished answer is still the published one
+            if let Some(early) = manager.get_results_filtered(&id, min, true) {
+                for m in &early.matches {
+                    assert!(
+                        !m.path.to_string().contains(other),
+                        "round {round}: old answer"
+                    );
+                }
+            }
+            answer(&mut manager, &id, min);
+        }
     }
 }

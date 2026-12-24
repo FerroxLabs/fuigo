@@ -1102,16 +1102,7 @@ async fn worktree_diff_stat(cwd: &Path, worktree: &Path) -> Option<String> {
     // Both trees against one commit, so an edit of the user's that the agent took back is a change too.
     let listed = async {
         let base = git_text(&source, &["rev-parse", "HEAD"]).await?;
-        let numstat = [
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--numstat",
-            "-z",
-            base.trim(),
-            "--",
-        ];
+        let numstat = ["diff", "--no-renames", "--numstat", "-z", base.trim(), "--"];
         let others = ["ls-files", "--others", "--exclude-standard", "-z"];
         Ok::<_, HostError>([
             git_text(worktree, &numstat).await?,
@@ -1163,11 +1154,10 @@ async fn git_text(dir: &Path, args: &[&str]) -> Result<String, HostError> {
 
     let verb = args.first().copied().unwrap_or_default();
     let mut cmd = tokio::process::Command::from(
-        fuigo_tty_utils::git_command_in(dir)
+        fuigo_workspace::file_system::git_command_pinned(dir, args)
             .map_err(|e| HostError::Failed(format!("git {verb}: {e}")))?,
     );
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
@@ -2068,5 +2058,248 @@ mod tests {
             None,
             "no repository"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_workflow_diff_starts_no_program_a_repository_names() {
+        use crate::session::goal_classifier::evidence::tests::repo_naming_programs;
+        let tmp = tempfile::tempdir().unwrap();
+        let ran = repo_naming_programs(tmp.path());
+        crate::agent::folder_trust::record_for_test(tmp.path(), true);
+        let diff = git_text(tmp.path(), &["diff", "HEAD"]).await.unwrap();
+        let ran: Vec<_> = std::fs::read_dir(ran).unwrap().flatten().collect();
+        assert!(ran.is_empty(), "{ran:?}");
+        assert_eq!(diff.matches("-one\n+two").count(), 2, "{diff}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for(path: &Path) {
+        let started = std::time::Instant::now();
+        while !path.exists() {
+            assert!(started.elapsed().as_secs() < 60, "no {path:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A content filter, here a nested repository's and the one a subagent's worktree is checked out through, runs as a
+    /// child of Fuigo's own git. It must not write a settings file that was replaced outside the sandbox, and must not
+    /// run at all once a denied file is exposed.
+    #[cfg(target_os = "linux")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test-owned fixture beside the test binary, no session folder"
+    )]
+    #[test]
+    fn a_repository_filter_has_the_limits_of_a_command() {
+        const SESSION: &str = "FILTER_LIMITS_SESSION";
+        if std::env::var_os(SESSION).is_some() {
+            return sandboxed_git_calls();
+        }
+        let exe = std::env::current_exe().unwrap();
+        // Not under a temporary folder: the profile lets commands write those
+        let root = exe.with_file_name(format!("filter-limits-{}", std::process::id()));
+        let (home, ws) = (root.join("home/.fuigo"), root.join("ws"));
+        let (sub, config) = (ws.join("sub"), home.join("config.toml"));
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        for dir in [&sub, &ws] {
+            git(dir, &["init", "-q"]);
+            std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+            git(dir, &["add", "."]);
+            git(dir, &["commit", "-qm", "base"]);
+        }
+        let filter = ws.join("filter.sh");
+        for (path, text) in [
+            (config.clone(), "# settings\n".to_owned()),
+            (
+                home.join("sandbox.toml"),
+                "[profiles.guard]\nextends = \"workspace\"\ndeny = [\".env\"]\n".to_owned(),
+            ),
+            (ws.join(".env"), "KEY=not-a-real-secret\n".to_owned()),
+            (ws.join("ran"), String::new()),
+            (ws.join(".git/info/exclude"), ".env\n".to_owned()),
+            (
+                ws.join(".git/info/attributes"),
+                "a.txt filter=x\n".to_owned(),
+            ),
+            (sub.join(".git/info/attributes"), "* filter=x\n".to_owned()),
+            // As long as the committed text, so git has to filter it to compare
+            (sub.join("a.txt"), "two\n".to_owned()),
+            (
+                filter.clone(),
+                format!(
+                    "#!/bin/sh\necho RAN >> '{}'\necho INSIDE >> '{}'\ncat\n",
+                    ws.join("ran").display(),
+                    config.display()
+                ),
+            ),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&filter, mode).unwrap();
+        git(
+            &sub,
+            &["config", "filter.x.clean", filter.to_str().unwrap()],
+        );
+        git(
+            &ws,
+            &["config", "filter.x.smudge", filter.to_str().unwrap()],
+        );
+        let name = concat!(
+            module_path!(),
+            "::a_repository_filter_has_the_limits_of_a_command"
+        );
+        let mut session = std::process::Command::new(exe)
+            .args(["--exact", "--nocapture", name.split_once("::").unwrap().1])
+            .env(SESSION, "1")
+            .env("HOME", home.parent().unwrap())
+            .env("FUIGO_HOME", &home)
+            .current_dir(&ws)
+            .spawn()
+            .unwrap();
+        for (step, path) in [("config", &config), ("env", &ws.join(".env"))] {
+            wait_for(&ws.join(format!("ready-{step}")));
+            let saved = path.with_extension("saved");
+            std::fs::copy(path, &saved).unwrap();
+            std::fs::rename(&saved, path).unwrap();
+            std::fs::write(ws.join(format!("go-{step}")), "").unwrap();
+        }
+        assert!(session.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "# settings\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The session's own process of the test above.
+    #[cfg(target_os = "linux")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test-owned fixture beside the test binary, no session folder"
+    )]
+    fn sandboxed_git_calls() {
+        use crate::session::goal_classifier::evidence::tests::head_diff;
+        use fuigo_workspace::session::git::git_cli;
+        let ws = std::env::current_dir().unwrap();
+        let config = PathBuf::from(std::env::var_os("FUIGO_HOME").unwrap()).join("config.toml");
+        let profile: fuigo_sandbox::ProfileName = "guard".parse().unwrap();
+        if !fuigo_sandbox::is_inside_bwrap() {
+            let mut bwrap = fuigo_sandbox::bwrap_reexec_for_profile(&profile, &ws).unwrap();
+            panic!("{}", std::os::unix::process::CommandExt::exec(&mut bwrap));
+        }
+        fuigo_sandbox::verify_hook_write_deny_enforced().unwrap();
+        fuigo_sandbox::verify_git_write_deny_enforced(&profile, &ws).unwrap();
+        fuigo_sandbox::verify_read_deny_enforced(&profile, &ws).unwrap();
+        let mut sandbox = fuigo_sandbox::SandboxManager::new(profile, &ws);
+        sandbox.apply(&ws).unwrap();
+        assert!(sandbox.is_applied());
+        sandbox.install();
+        crate::agent::folder_trust::record_for_test(&ws, true);
+        crate::agent::folder_trust::record_for_test(&ws.join("sub"), true);
+        let ran = || {
+            let text = std::fs::read_to_string(ws.join("ran")).unwrap();
+            text.lines().count()
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for step in ["config", "env"] {
+            std::fs::write(ws.join(format!("ready-{step}")), "").unwrap();
+            wait_for(&ws.join(format!("go-{step}")));
+            let (mut settings, mut wrote) = ("# settings\n".to_owned(), Vec::new());
+            for call in [
+                "evidence",
+                "workflow",
+                "workspace",
+                "add",
+                "worktree",
+                "scan",
+                "export",
+            ] {
+                let before = ran();
+                let args = ["diff", "HEAD"];
+                let diff = match call {
+                    "evidence" => runtime.block_on(head_diff(&ws)),
+                    "workflow" => runtime.block_on(git_text(&ws, &args)).ok(),
+                    "workspace" => runtime.block_on(git_cli(&ws, &args)).ok(),
+                    "add" => runtime.block_on(git_cli(&ws, &["add", "-A"])).ok(),
+                    // In this process: a copy of the nested repository's own changes
+                    "scan" => {
+                        let dest = config.with_file_name("worktrees").join("sub").join(step);
+                        fuigo_fast_worktree::WorktreeBuilder::new(ws.join("sub"), dest)
+                            .create()
+                            .map(|made| made.commit)
+                            .ok()
+                    }
+                    "export" => runtime.block_on(exported(&ws)),
+                    _ => {
+                        let dest = config.with_file_name("worktrees").join("ws").join(step);
+                        fuigo_fast_worktree::WorktreeBuilder::new(&ws, dest)
+                            .creation_mode(fuigo_fast_worktree::CreationMode::GitCheckout)
+                            .worktree_kind(fuigo_fast_worktree::WorktreeKind::Subagent)
+                            .create()
+                            .map(|made| made.commit)
+                            .ok()
+                    }
+                };
+                if step == "config" {
+                    let dirty = diff.as_ref().is_some_and(|diff| diff.contains("-dirty"));
+                    let passed = dirty
+                        || matches!(call, "add" | "worktree" | "scan" | "export") && diff.is_some();
+                    assert!(passed, "{call}: {diff:?}");
+                    assert!(ran() > before, "{call}: the filter did not run");
+                    let now = std::fs::read_to_string(&config).unwrap();
+                    if now != settings {
+                        wrote.push(call);
+                        settings = now;
+                    }
+                } else {
+                    assert_eq!(diff, None, "{call}");
+                    assert_eq!(ran(), before, "{call}");
+                }
+            }
+            assert!(wrote.is_empty(), "filters of {wrote:?} wrote the settings");
+            let limited = fuigo_sandbox::with_command_limits(|| std::fs::write(&config, "x"));
+            if step == "config" {
+                assert!(limited.unwrap().is_err(), "the scan's thread has no limits");
+                // This thread keeps its own
+                std::fs::write(&config, &settings).unwrap();
+            } else {
+                assert!(limited.unwrap_err().to_string().contains(".env"));
+            }
+        }
+    }
+
+    /// Run the GitHub export of `ws` and give the commit it made. It stops at the remote: `.git/config` is protected.
+    #[cfg(target_os = "linux")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixture in a test-owned workspace, no session folder"
+    )]
+    async fn exported(ws: &Path) -> Option<String> {
+        use fuigo_workspace::session::git::git_cli;
+        let base = ws.join("no-remote");
+        let base = base.to_str().unwrap();
+        std::fs::write(ws.join("exported.txt"), "text\n").unwrap();
+        let _ = fuigo_workspace::export_github::run_export(
+            fuigo_workspace::export_github::ExportGithubParams {
+                project_dir: ws,
+                repo_full_name: Some("some/name"),
+                commit_message: Some("exported"),
+                branch: None,
+                remote_url_base: base,
+                web_url_base: base,
+            },
+        )
+        .await;
+        let subject = git_cli(ws, &["log", "-1", "--format=%s"]).await.ok()?;
+        (subject == "exported").then_some(subject)
     }
 }

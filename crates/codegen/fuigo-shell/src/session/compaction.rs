@@ -26,7 +26,6 @@ use agent_client_protocol as acp;
 use fuigo_chat_state::compaction_utils::{
     CompactedHistoryInput, CompactionAttempt, build_compacted_history, is_degenerate_summary,
     prepare_conversation_for_verbatim_summarization, sanitize_compacted_history,
-    validate_compacted_history,
 };
 use fuigo_sampling_types::{ApiBackend, ConversationItem, SamplingConfig};
 use std::sync::Arc;
@@ -83,6 +82,24 @@ fn fingerprint_prefix(items: &[ConversationItem]) -> u64 {
         };
         tag.hash(&mut h);
         it.text_content().hash(&mut h);
+        // The text leaves out tool-call arguments and images; an edit to either changes the prefix too.
+        let images: &[fuigo_sampling_types::conversation::ContentPart] = match it {
+            ConversationItem::Assistant(a) => {
+                for call in &a.tool_calls {
+                    call.name.hash(&mut h);
+                    call.arguments.hash(&mut h);
+                }
+                &[]
+            }
+            ConversationItem::User(u) => &u.content,
+            ConversationItem::ToolResult(t) => &t.images,
+            _ => &[],
+        };
+        for part in images {
+            if let fuigo_sampling_types::conversation::ContentPart::Image { url } = part {
+                url.hash(&mut h);
+            }
+        }
     }
     h.finish()
 }
@@ -2372,14 +2389,14 @@ impl SessionActor {
             .load(std::sync::atomic::Ordering::Relaxed);
         let apply_start = std::time::Instant::now();
         let raw_compacted = build_compacted_history(CompactedHistoryInput {
-            system_message: system_message.clone(),
-            user_message_prefix: user_message_prefix.clone(),
-            agents_md_reminder: agents_md_reminder.clone(),
+            system_message,
+            user_message_prefix,
+            agents_md_reminder,
             state_context: compaction_state_context,
             compaction_summary: generate_session_compact.clone(),
-            system_reminder: system_reminder.clone(),
+            system_reminder,
             summary_before_recent: use_short_prompt,
-            transcript_hint: transcript_hint.clone(),
+            transcript_hint,
             summary_count,
         });
         let sanitize_result = sanitize_compacted_history(raw_compacted);
@@ -2394,29 +2411,8 @@ impl SessionActor {
             );
             sanitize_result.items
         };
-        let remaining_violations = validate_compacted_history(&compacted_history);
-        let compacted_history = if remaining_violations.is_empty() {
-            compacted_history
-        } else {
-            tracing::error!(
-                session_id = %self.session_info.id,
-                violation_count = remaining_violations.len(),
-                violation_ids = ?remaining_violations,
-                "compaction: sanitized history still has invalid ToolResults -- \
-                 falling back to minimal compacted history (no recent_messages)"
-            );
-            build_compacted_history(CompactedHistoryInput {
-                system_message,
-                user_message_prefix,
-                agents_md_reminder,
-                state_context: compaction_state_context,
-                compaction_summary: generate_session_compact.clone(),
-                system_reminder,
-                summary_before_recent: use_short_prompt,
-                transcript_hint,
-                summary_count,
-            })
-        };
+        // The head holds no tool call or result (`for_compaction` keeps only state markers of the working tail), and the
+        // retained tail is repaired on its own (`split_unseen_tail`), so the sanitized head is already valid.
         let mut compacted_history = compacted_history;
         let pending_exchange = unseen.items;
         let mut withheld = false;

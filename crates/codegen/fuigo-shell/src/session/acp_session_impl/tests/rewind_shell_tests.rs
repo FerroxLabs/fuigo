@@ -13,6 +13,7 @@ use std::sync::Arc;
 use super::*;
 use crate::sampling::ConversationItem;
 use crate::session::{RewindMode, RewindRequest, RewindResponse};
+use fuigo_workspace::session::file_state::BlobState;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -80,6 +81,18 @@ impl Fixture {
         >,
     ) -> SessionActor {
         let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.actor_on(prompts, persistence_tx, gateway_tx).await
+    }
+
+    /// [`Self::actor_with`] whose client requests go to `gateway_tx`.
+    async fn actor_on(
+        &self,
+        prompts: usize,
+        persistence_tx: tokio::sync::mpsc::UnboundedSender<
+            crate::session::persistence::PersistenceMsg,
+        >,
+        gateway_tx: tokio::sync::mpsc::UnboundedSender<fuigo_acp_lib::AcpClientMessage>,
+    ) -> SessionActor {
         let mut actor =
             super::super::support::create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx)
                 .await;
@@ -113,19 +126,8 @@ impl Fixture {
     /// its flag.
     async fn shell_actor(&self, prompts: usize) -> SessionActor {
         let actor = self.actor(prompts).await;
-        *actor.agent.borrow_mut() = super::super::support::test_agent_with_tools(vec![
-            fuigo_tools::registry::types::ToolConfig {
-                id: "FuigoBuild:run_terminal_cmd".into(),
-                params: Some(serde_json::json!({ "enabled_background": false }))
-                    .map(|v| serde_json::from_value(v).unwrap()),
-                name_override: None,
-                params_name_overrides: None,
-                description_override: None,
-                behavior_version: None,
-                kind: None,
-            },
-        ])
-        .await;
+        *actor.agent.borrow_mut() =
+            super::super::support::test_agent_with_tools(vec![shell_tool()]).await;
         actor
             .workspace_ops
             .bind_local_session(
@@ -141,8 +143,24 @@ impl Fixture {
     }
 }
 
+/// The shell tool, foreground only.
+fn shell_tool() -> fuigo_tools::registry::types::ToolConfig {
+    fuigo_tools::registry::types::ToolConfig {
+        id: "FuigoBuild:run_terminal_cmd".into(),
+        params: Some(serde_json::json!({ "enabled_background": false }))
+            .map(|v| serde_json::from_value(v).unwrap()),
+        name_override: None,
+        params_name_overrides: None,
+        description_override: None,
+        behavior_version: None,
+        kind: None,
+    }
+}
+
 /// One command through the shipped batch path (`execute_tool_calls`): the first batch of a prompt joins its start pass.
 async fn command(actor: &SessionActor, command: &str) {
+    // In the session's folder, as the agent's commands run.
+    let command = format!("cd '{}' && {command}", actor.session_info.cwd);
     let call = crate::sampling::types::ToolCallResponse {
         id: format!("cmd-{}", uuid::Uuid::new_v4()),
         kind: "function".into(),
@@ -172,11 +190,18 @@ fn start_delay(actor: &SessionActor, delay: Option<std::time::Duration>) {
 async fn turn(actor: &SessionActor, prompt: usize, ran: bool, tools: impl AsyncFnOnce()) {
     actor.file_state_tracker.begin_prompt(prompt).await;
     actor.shell_snapshot_begin().await;
-    actor.shell_snapshot_join().await;
-    if ran {
+    actor.join_shell_windows().await;
+    // `ran`: the tools are one batch that runs a command, so they get one window.
+    let window = if ran {
         actor.note_shell_ran().await;
-    }
+        actor.open_shell_window(true).await
+    } else {
+        None
+    };
     tools().await;
+    if let Some(window) = window {
+        actor.close_shell_window(window).await;
+    }
     actor
         .file_state_tracker
         .end_prompt(&actor.tool_context.fs, prompt)
@@ -191,6 +216,9 @@ async fn file_tool_write(actor: &SessionActor, fx: &Fixture, rel: &str, bytes: &
     let before = std::fs::read(&path)
         .ok()
         .map(|b| String::from_utf8(b).unwrap());
+    let before_blob = std::fs::read(&path)
+        .ok()
+        .map_or(BlobState::Absent, |b| BlobState::of(&b));
     let identity = fuigo_tools::computer::types::AsyncFileSystem::write_file_identity(
         &fuigo_tools::computer::local::LocalFs,
         &path,
@@ -206,6 +234,10 @@ async fn file_tool_write(actor: &SessionActor, fx: &Fixture, rel: &str, bytes: &
     actor
         .file_state_tracker
         .add_written_snapshot_for_prompt(prompt, &path, &fx.repo, before, identity)
+        .await;
+    actor
+        .file_state_tracker
+        .record_tool_write(prompt, &path, &fx.repo, before_blob, BlobState::of(bytes))
         .await;
 }
 
@@ -235,8 +267,9 @@ async fn rewind(
     force: bool,
 ) -> RewindResponse {
     actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: target,
             force,
             mode,
@@ -593,19 +626,8 @@ fn r11_an_inner_call_that_resolves_to_a_command_sets_the_flag() {
     local.block_on(&rt, async {
         let fx = Fixture::new(&[]);
         let actor = fx.actor(1).await;
-        *actor.agent.borrow_mut() = super::super::support::test_agent_with_tools(vec![
-            fuigo_tools::registry::types::ToolConfig {
-                id: "FuigoBuild:run_terminal_cmd".into(),
-                params: Some(serde_json::json!({ "enabled_background": false }))
-                    .map(|v| serde_json::from_value(v).unwrap()),
-                name_override: None,
-                params_name_overrides: None,
-                description_override: None,
-                behavior_version: None,
-                kind: None,
-            },
-        ])
-        .await;
+        *actor.agent.borrow_mut() =
+            super::super::support::test_agent_with_tools(vec![shell_tool()]).await;
         actor.file_state_tracker.begin_prompt(0).await;
         actor.shell_snapshot_begin().await;
         // No batch joined: a call reaching `prepare_tool_call` directly (an inner call) still sets the flag.
@@ -631,7 +653,6 @@ fn r11_an_inner_call_that_resolves_to_a_command_sets_the_flag() {
                 .await
                 .shell_ran
         );
-        actor.shell_snapshot_join().await;
         write(&fx.path("gen.txt"), b"g");
         actor
             .file_state_tracker
@@ -639,8 +660,8 @@ fn r11_an_inner_call_that_resolves_to_a_command_sets_the_flag() {
             .await;
         actor.shell_snapshot_end(0).await;
         let point = actor.file_state_tracker.get_rewind_point(0).await.unwrap();
-        assert!(point.shell_ran);
-        assert_eq!(point.shell_windows.len(), 1, "the window is kept");
+        // No batch opened a window over it, so the prompt is unknown, never shown as known.
+        assert!(point.shell_ran && point.shell_partial, "{point:?}");
     });
 }
 
@@ -1158,7 +1179,9 @@ fn r42_a_target_swapped_for_a_link_is_never_written_through_with_or_without_a_wi
             }
             actor.file_state_tracker.begin_prompt(0).await;
             actor.shell_snapshot_begin().await;
-            command(&actor, "true").await;
+            // The edit and the command are one batch: its window, when it opens, starts before both.
+            let batch = actor.open_shell_window(true).await;
+            assert_eq!(batch.is_some(), window);
             file_tool_write(&actor, &fx, "cfg.json", b"by the file tool").await;
             command(
                 &actor,
@@ -1169,6 +1192,9 @@ fn r42_a_target_swapped_for_a_link_is_never_written_through_with_or_without_a_wi
                 ),
             )
             .await;
+            if let Some(batch) = batch {
+                actor.close_shell_window(batch).await;
+            }
             start_delay(&actor, None);
             actor
                 .file_state_tracker
@@ -1485,8 +1511,9 @@ fn r45_a_pre_compact_command_hook_marks_the_turn_unknown() {
             compact().await
         })
         .await;
+        // Turn 1 ran no batch, so it has no window: the hook's changes are unknown, never shown as known.
         let point = actor.file_state_tracker.get_rewind_point(1).await.unwrap();
-        assert_eq!(point.shell_windows.len(), 1, "{point:?}");
+        assert!(point.shell_windows.is_empty(), "{point:?}");
         let points = actor.get_rewind_points().await.rewind_points;
         for p in &points[..2] {
             assert!(p.shell_unknown && p.shell_note.is_some(), "{points:?}");
@@ -2176,10 +2203,10 @@ fn r65_a_target_below_a_delete_the_restore_keeps_is_a_not_restored_line() {
     })
 }
 
-/// R-65 (3), Fable R4 M2: a turn where only a command hook ran (no tool joined the start pass) still gets its window,
-/// so what the hook changed inside the turn can be rewound; the turn keeps its unknown note (R-45 (b)).
+/// A turn where only a command hook ran has no batch, so no window: the hook ran outside the tools, and the turn
+/// shows as unknown, never as known.
 #[test]
-fn r65_a_turn_where_only_a_hook_ran_keeps_a_window() {
+fn a_turn_where_only_a_hook_ran_is_unknown() {
     local(async {
         let fx = Fixture::new(&[("a.txt", b"a")]);
         let mut actor = fx.actor(0).await;
@@ -2198,7 +2225,7 @@ fn r65_a_turn_where_only_a_hook_ran_keeps_a_window() {
         )
         .await;
         let point = actor.file_state_tracker.get_rewind_point(0).await.unwrap();
-        assert_eq!(point.shell_windows.len(), 1, "{point:?}");
+        assert!(point.shell_windows.is_empty(), "{point:?}");
         let points = actor.get_rewind_points().await.rewind_points;
         assert!(
             points[0].shell_unknown && points[0].shell_note.is_some(),
@@ -2549,6 +2576,7 @@ async fn rewind_approved(
     actor
         .handle_rewind(RewindRequest {
             approved_conflicts: Some(approved.iter().map(|p| (*p).to_owned()).collect()),
+            keep_conflicts: vec![],
             target_prompt_index: target,
             force: true,
             mode,
@@ -2806,5 +2834,1964 @@ fn a_file_tool_turn_between_two_command_turns_is_not_a_conflict() {
         let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
         assert!(resp.success, "{resp:?}");
         assert_eq!(std::fs::read(fx.path("a.txt")).unwrap(), b"a0");
+    })
+}
+
+// ── One window per batch of tool calls, the continuity chain, save first and undo ──────────────────────────────────
+
+/// One prompt as the shell runs it, its batches driven through `execute_tool_calls` by `body`.
+async fn prompt(actor: &SessionActor, i: usize, body: impl AsyncFnOnce()) {
+    actor.file_state_tracker.begin_prompt(i).await;
+    actor.shell_snapshot_begin().await;
+    body().await;
+    actor
+        .file_state_tracker
+        .end_prompt(&actor.tool_context.fs, i)
+        .await;
+    actor.shell_snapshot_end(i).await;
+}
+
+fn read(fx: &Fixture, rel: &str) -> Vec<u8> {
+    std::fs::read(fx.path(rel)).unwrap()
+}
+
+async fn undo(actor: &SessionActor, run: bool) -> crate::session::acp_types::RewindUndoResponse {
+    actor.handle_rewind_undo(run).await
+}
+
+/// A forced execute that names no approved list overwrites no conflict: it stops with nothing changed. A
+/// conversation-only execute with no list still runs.
+#[test]
+fn a_forced_execute_without_an_approved_list_overwrites_no_conflict() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await
+        })
+        .await;
+        write(&fx.path("a.txt"), b"the user's edit");
+        let forced = |mode| RewindRequest {
+            approved_conflicts: None,
+            keep_conflicts: vec![],
+            target_prompt_index: 0,
+            force: true,
+            mode,
+        };
+        let resp = actor
+            .handle_rewind(forced(RewindMode::FilesOnly))
+            .await
+            .unwrap();
+        assert!(!resp.success, "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"the user's edit");
+        let resp = actor
+            .handle_rewind(forced(RewindMode::ConversationOnly))
+            .await
+            .unwrap();
+        assert!(resp.success, "{resp:?}");
+    })
+}
+
+/// The user saves a new file while the model replies, between two command messages: it is in neither window, so the
+/// rewind keeps it.
+#[test]
+fn a_plain_write_between_two_shell_messages_is_kept() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await;
+            // The model replies: the batch's end pass has run.
+            actor.join_shell_windows().await;
+            write(&fx.path("notes.md"), b"the user's notes");
+            command(&actor, "printf a2 > a.txt").await;
+        })
+        .await;
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"a0");
+        assert_eq!(read(&fx, "notes.md"), b"the user's notes");
+    })
+}
+
+/// The user saves a file while the command's permission prompt waits: the window opens after the prompt is answered,
+/// so the rewind keeps the edit.
+#[test]
+fn an_edit_while_a_permission_prompt_waits_is_kept() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0"), ("notes.md", b"n0")]);
+        let mut actor = fx.shell_actor(1).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        super::super::support::install_permission_manager(
+            &mut actor,
+            false,
+            fuigo_acp_lib::AcpAgentGatewaySender::new(tx),
+        );
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen, notes) = (asked.clone(), fx.path("notes.md"));
+        tokio::task::spawn_local(async move {
+            while let Some(msg) = rx.recv().await {
+                if let fuigo_acp_lib::AcpClientMessage::RequestPermission(args) = msg {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    write(&notes, b"the user's edit while Fuigo asked");
+                    let _ = args
+                        .response_tx
+                        .send(Ok(acp::RequestPermissionResponse::new(
+                            acp::RequestPermissionOutcome::Selected(
+                                acp::SelectedPermissionOutcome::new(acp::PermissionOptionId::new(
+                                    "allow-once",
+                                )),
+                            ),
+                        )));
+                }
+            }
+        });
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await
+        })
+        .await;
+        assert!(
+            asked.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "premise: the command asked for permission"
+        );
+        assert_eq!(read(&fx, "a.txt"), b"a1", "premise: the command ran");
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"a0");
+        assert_eq!(read(&fx, "notes.md"), b"the user's edit while Fuigo asked");
+    })
+}
+
+/// The user saves a file while Fuigo waits for plan approval, after a command batch: the approval batch runs no
+/// command, so it has no window, and the rewind keeps the edit.
+#[test]
+fn an_edit_during_plan_approval_after_a_command_is_kept() {
+    local(async {
+        use fuigo_tools::implementations::fuigo_build::enter_plan_mode::EnterPlanModeTool;
+        use fuigo_tools::implementations::fuigo_build::exit_plan_mode::ExitPlanModeTool;
+        let fx = Fixture::new(&[("a.txt", b"a0"), ("notes.md", b"n0")]);
+        let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (persistence_tx, _) = super::super::support::answering_persistence();
+        let actor = fx.actor_on(1, persistence_tx, gateway_tx).await;
+        *actor.agent.borrow_mut() = super::super::support::test_agent_with_tools(vec![
+            shell_tool(),
+            fuigo_tools::registry::types::ToolConfig::for_tool::<EnterPlanModeTool>(),
+            fuigo_tools::registry::types::ToolConfig::for_tool::<ExitPlanModeTool>(),
+        ])
+        .await;
+        actor
+            .workspace_ops
+            .bind_local_session(
+                &actor.session_id_string(),
+                fx.repo.clone(),
+                actor.tool_context.hunk_tracker_handle.clone(),
+                actor.agent.borrow().tool_bridge().toolset(),
+                None,
+                actor.tool_context.peer_influence.clone(),
+            )
+            .expect("bind_local_session must succeed");
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen, notes) = (asked.clone(), fx.path("notes.md"));
+        tokio::task::spawn_local(async move {
+            while let Some(msg) = gateway_rx.recv().await {
+                match msg {
+                    fuigo_acp_lib::AcpClientMessage::ExtMethod(args)
+                        if args.request.method.as_ref() == "fuigo/exit_plan_mode" =>
+                    {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        write(&notes, b"the user's edit while the plan waited");
+                        let approved: Arc<serde_json::value::RawValue> =
+                            serde_json::value::to_raw_value(
+                                &serde_json::json!({ "outcome": "approved" }),
+                            )
+                            .unwrap()
+                            .into();
+                        let _ = args.response_tx.send(Ok(acp::ExtResponse::new(approved)));
+                    }
+                    fuigo_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                        let _ = args.response_tx.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let plan_dir = fx.repo.parent().unwrap().join("plans");
+        write(&plan_dir.join("plan.md"), b"# the plan");
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await;
+            {
+                let mut tracker = actor.plan_mode.lock();
+                *tracker = crate::session::plan_mode::PlanModeTracker::new(plan_dir.clone());
+                tracker.activate_from_tool();
+            }
+            actor
+                .tool_bridge_handle()
+                .update_resource(fuigo_tools::types::resources::PlanFilePath(
+                    plan_dir.join("plan.md"),
+                ))
+                .await;
+            let exit = crate::sampling::types::ToolCallResponse {
+                id: "exit-plan".into(),
+                kind: "function".into(),
+                function: crate::sampling::types::ToolCallFunction::new("exit_plan_mode", "{}"),
+            };
+            let _ = actor.execute_tool_calls(vec![exit]).await;
+        })
+        .await;
+        assert!(
+            asked.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "premise: the plan asked for approval"
+        );
+        assert_eq!(read(&fx, "a.txt"), b"a1", "premise: the command ran");
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"a0");
+        assert_eq!(
+            read(&fx, "notes.md"),
+            b"the user's edit while the plan waited"
+        );
+    })
+}
+
+/// A file tool and a formatter in one message: the edit runs inside the batch's window, so the rewind restores the
+/// bytes from before the edit and asks nothing.
+#[test]
+fn edit_and_command_in_one_message_restore_the_pre_edit_bytes() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"A")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            let window = actor.open_shell_window(true).await.expect("a window opens");
+            file_tool_write(&actor, &fx, "a.txt", b"B").await;
+            command(&actor, "printf D > a.txt").await;
+            actor.close_shell_window(window).await;
+        })
+        .await;
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(preview.conflicts.is_empty(), "{preview:?}");
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"A");
+    })
+}
+
+/// A batch run inside an open window (a recursive call, a skill fork, a script's inner group) neither opens nor closes
+/// one: the prompt keeps one window holding both commands.
+#[test]
+fn a_nested_call_does_not_close_the_window() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            let window = actor.open_shell_window(true).await.expect("a window opens");
+            command(&actor, "printf 1 > one.txt").await;
+            assert!(
+                actor
+                    .file_state_tracker
+                    .shell_snapshots()
+                    .lock()
+                    .await
+                    .start
+                    .is_some(),
+                "the nested batch left the window open"
+            );
+            command(&actor, "printf 2 > two.txt").await;
+            actor.close_shell_window(window).await;
+        })
+        .await;
+        let point = actor.file_state_tracker.get_rewind_point(0).await.unwrap();
+        assert_eq!(point.shell_windows.len(), 1, "{point:?}");
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert!(!fx.path("one.txt").exists() && !fx.path("two.txt").exists());
+    })
+}
+
+/// A batch dropped with its window open (a cancel, an error return) keeps no window and marks the prompt unknown at
+/// once, without waiting for the prompt's end.
+#[test]
+fn a_cancelled_batch_closes_its_window_and_marks_the_prompt() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.shell_actor(1).await;
+        actor.file_state_tracker.begin_prompt(0).await;
+        actor.shell_snapshot_begin().await;
+        let window = actor.open_shell_window(true).await.expect("a window opens");
+        write(&fx.path("gen.txt"), b"made while the batch ran");
+        drop(window);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            actor
+                .file_state_tracker
+                .shell_snapshots()
+                .lock()
+                .await
+                .start
+                .is_none()
+        );
+        let point = actor.file_state_tracker.get_rewind_point(0).await.unwrap();
+        assert!(
+            point.shell_partial && point.shell_windows.is_empty(),
+            "{point:?}"
+        );
+    })
+}
+
+/// The user presses Esc while the model replies after a command: the turn's end never runs, but the window's end
+/// pass stores the window itself, so the rewind still removes the command's file.
+#[test]
+fn a_cancel_while_the_model_replies_keeps_or_marks_the_last_window() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.shell_actor(1).await;
+        actor.file_state_tracker.begin_prompt(0).await;
+        actor.shell_snapshot_begin().await;
+        command(&actor, "printf x > gen.txt").await;
+        // Cancelled here: neither `end_prompt` nor `shell_snapshot_end` runs.
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert!(!fx.path("gen.txt").exists(), "{resp:?}");
+    })
+}
+
+/// A Code Mode script sends each group of its inner calls through the batch path with no window open (the script runs
+/// while its own call is prepared): that group takes its own window.
+#[test]
+fn a_code_mode_script_command_is_in_a_window_or_marks_the_prompt() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            let group = vec![crate::sampling::types::ToolCallResponse {
+                id: "inner-1".into(),
+                kind: "function".into(),
+                function: crate::sampling::types::ToolCallFunction::new(
+                    "run_terminal_cmd",
+                    serde_json::json!({ "command": "printf s > script.txt", "description": "inner" })
+                        .to_string(),
+                ),
+            }];
+            let (mut followups, mut outcome) = (Vec::new(), None);
+            actor
+                .execute_tool_calls_batch(group, &mut followups, &mut outcome, None)
+                .await
+                .unwrap();
+        })
+        .await;
+        let point = actor.file_state_tracker.get_rewind_point(0).await.unwrap();
+        assert!(
+            point.shell_windows.len() == 1 || point.shell_partial,
+            "{point:?}"
+        );
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert!(!fx.path("script.txt").exists());
+    })
+}
+
+/// A second batch whose start pass misses its bound takes no window: the prompt is marked unknown, not shown as known.
+#[test]
+fn one_missing_window_marks_the_prompt_unknown() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.shell_actor(1).await;
+        let id = actor.session_info.id.0.to_string();
+        prompt(&actor, 0, async || {
+            command(&actor, "printf 1 > one.txt").await;
+            super::PRODUCTION_START_JOIN
+                .lock()
+                .unwrap()
+                .push(id.clone());
+            start_delay(&actor, Some(std::time::Duration::from_secs(5)));
+            command(&actor, "printf 2 > two.txt").await;
+            start_delay(&actor, None);
+        })
+        .await;
+        super::PRODUCTION_START_JOIN
+            .lock()
+            .unwrap()
+            .retain(|s| *s != id);
+        let points = actor.get_rewind_points().await.rewind_points;
+        assert!(points[0].shell_unknown, "{points:?}");
+    })
+}
+
+/// The user edits a file between two commands of one turn: the second window starts from bytes the first did not
+/// leave, so the rewind asks.
+#[test]
+fn a_user_edit_between_two_commands_of_one_turn_is_a_conflict() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await;
+            // The model replies: the batch's end pass has run.
+            actor.join_shell_windows().await;
+            write(&fx.path("a.txt"), b"the user's text");
+            command(&actor, "printf a2 > a.txt").await;
+        })
+        .await;
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(
+            preview
+                .conflicts
+                .iter()
+                .any(|c| c.path == "a.txt" && c.conflict_type == "modified_externally"),
+            "{preview:?}"
+        );
+    })
+}
+
+/// A command, then the user's edit, then a file-tool edit on top of it: the tool write starts from bytes the window did
+/// not leave, so the rewind asks.
+#[test]
+fn a_gap_edit_then_an_edit_tool_is_a_conflict() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await;
+            // The model replies: the batch's end pass has run.
+            actor.join_shell_windows().await;
+            write(&fx.path("a.txt"), b"the user's text");
+            file_tool_write(&actor, &fx, "a.txt", b"the user's text, edited").await;
+        })
+        .await;
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(
+            preview
+                .conflicts
+                .iter()
+                .any(|c| c.path == "a.txt" && c.conflict_type == "modified_externally"),
+            "{preview:?}"
+        );
+    })
+}
+
+/// A command, the user's edit, a file-tool edit and a formatter: byte ids, not times, decide, so the rewind asks.
+#[test]
+fn a_gap_edit_then_edit_then_formatter_is_a_conflict() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await;
+            // The model replies: the batch's end pass has run.
+            actor.join_shell_windows().await;
+            write(&fx.path("a.txt"), b"the user's text");
+            file_tool_write(&actor, &fx, "a.txt", b"the user's text, edited").await;
+            command(&actor, "printf formatted > a.txt").await;
+        })
+        .await;
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(
+            preview
+                .conflicts
+                .iter()
+                .any(|c| c.path == "a.txt" && c.conflict_type == "modified_externally"),
+            "{preview:?}"
+        );
+    })
+}
+
+/// A command, a file-tool edit and a formatter, each starting from what the step before left: one step, nothing to ask.
+#[test]
+fn command_edit_formatter_in_one_turn_asks_nothing() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await;
+            // The model replies: the batch's end pass has run.
+            actor.join_shell_windows().await;
+            file_tool_write(&actor, &fx, "a.txt", b"a2").await;
+            command(&actor, "printf a3 > a.txt").await;
+        })
+        .await;
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(preview.conflicts.is_empty(), "{preview:?}");
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"a0");
+    })
+}
+
+/// Only Fuigo's own commands changed the files, across two turns: nothing to ask.
+#[test]
+fn rewinding_only_fuigos_own_command_changes_asks_nothing() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(2).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await
+        })
+        .await;
+        prompt(&actor, 1, async || {
+            command(&actor, "printf a2 > a.txt; printf n > new.txt").await
+        })
+        .await;
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(preview.conflicts.is_empty(), "{preview:?}");
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"a0");
+        assert!(!fx.path("new.txt").exists());
+    })
+}
+
+/// A file saved while a command runs is in the window and is reverted (the residual risk): its copy was saved first,
+/// and undo brings it back.
+#[test]
+fn a_file_saved_while_a_command_runs_comes_back_with_undo() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            // The command and the user's editor both write while the command runs.
+            command(&actor, "printf a1 > a.txt; printf mine > notes.md").await
+        })
+        .await;
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success && resp.undo_available, "{resp:?}");
+        assert!(
+            resp.deleted_files.contains(&"notes.md".to_owned()),
+            "{resp:?}"
+        );
+        assert!(!fx.path("notes.md").exists());
+        let preview = undo(&actor, false).await;
+        assert!(
+            preview.write_back.contains(&"notes.md".to_owned()),
+            "{preview:?}"
+        );
+        assert!(!fx.path("notes.md").exists(), "a preview changes nothing");
+        let done = undo(&actor, true).await;
+        assert!(done.success, "{done:?}");
+        assert_eq!(read(&fx, "notes.md"), b"mine");
+        assert_eq!(read(&fx, "a.txt"), b"a1");
+    })
+}
+
+/// Two rewinds keep two records: undo walks back the newest first, then the older one, then there is nothing left.
+#[test]
+fn a_second_rewind_keeps_the_first_copy() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(2).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await
+        })
+        .await;
+        prompt(&actor, 1, async || {
+            command(&actor, "printf b1 > b.txt").await
+        })
+        .await;
+        assert!(
+            rewind_approved(&actor, 1, RewindMode::FilesOnly, &[])
+                .await
+                .success
+        );
+        assert!(
+            rewind_approved(&actor, 0, RewindMode::FilesOnly, &[])
+                .await
+                .success
+        );
+        assert_eq!(read(&fx, "a.txt"), b"a0");
+        assert!(!fx.path("b.txt").exists());
+        assert!(undo(&actor, true).await.success);
+        assert_eq!(read(&fx, "a.txt"), b"a1");
+        assert!(!fx.path("b.txt").exists());
+        assert!(undo(&actor, true).await.success);
+        assert_eq!(read(&fx, "b.txt"), b"b1");
+        let none = undo(&actor, true).await;
+        assert!(!none.success && !none.available, "{none:?}");
+    })
+}
+
+/// The undo record is on disk, flushed before the rewind changed anything: a session opened again still undoes.
+#[test]
+fn undo_works_after_a_restart() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf x > gen.txt").await
+        })
+        .await;
+        assert!(
+            rewind_approved(&actor, 0, RewindMode::FilesOnly, &[])
+                .await
+                .success
+        );
+        // A new process: the session's store is opened again from disk.
+        actor
+            .file_state_tracker
+            .shell_snapshots()
+            .lock()
+            .await
+            .store = None;
+        let session = actor.session_info.clone();
+        drop(actor);
+        let again = fx.shell_actor(1).await;
+        let mut again = again;
+        again.session_info = session;
+        assert!(again.get_rewind_points().await.undo_available);
+        assert!(undo(&again, true).await.success);
+        assert_eq!(read(&fx, "gen.txt"), b"x");
+    })
+}
+
+/// A path changed after the rewind is never overwritten by undo: it is listed, and its saved copy goes beside it.
+#[test]
+fn undo_skips_a_path_changed_since() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await
+        })
+        .await;
+        assert!(
+            rewind_approved(&actor, 0, RewindMode::FilesOnly, &[])
+                .await
+                .success
+        );
+        write(&fx.path("a.txt"), b"newer work");
+        let preview = undo(&actor, false).await;
+        assert!(preview.write_back.is_empty(), "{preview:?}");
+        assert_eq!(
+            preview.skipped[0].copy.as_deref(),
+            Some("a.txt.fuigo-undo-1")
+        );
+        let done = undo(&actor, true).await;
+        assert!(done.success, "{done:?}");
+        assert_eq!(read(&fx, "a.txt"), b"newer work");
+    })
+}
+
+/// The saved copy of a skipped path is written beside it under a new name, never over anything.
+#[test]
+fn undo_of_a_changed_path_writes_the_copy_beside_it() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await
+        })
+        .await;
+        assert!(
+            rewind_approved(&actor, 0, RewindMode::FilesOnly, &[])
+                .await
+                .success
+        );
+        write(&fx.path("a.txt"), b"newer work");
+        write(&fx.path("a.txt.fuigo-undo-1"), b"an older copy");
+        let done = undo(&actor, true).await;
+        assert_eq!(
+            done.skipped[0].copy.as_deref(),
+            Some("a.txt.fuigo-undo-2"),
+            "{done:?}"
+        );
+        assert_eq!(read(&fx, "a.txt"), b"newer work");
+        assert_eq!(read(&fx, "a.txt.fuigo-undo-1"), b"an older copy");
+        assert_eq!(read(&fx, "a.txt.fuigo-undo-2"), b"a1");
+    })
+}
+
+/// After an undo the records hold what it wrote, so a later rewind still finds the file it wrote (not "replaced").
+#[test]
+fn a_later_rewind_after_undo_still_matches() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(2).await;
+        prompt(&actor, 0, async || {
+            file_tool_write(&actor, &fx, "a.txt", b"a1").await
+        })
+        .await;
+        prompt(&actor, 1, async || {
+            command(&actor, "printf a2 > a.txt").await
+        })
+        .await;
+        assert!(
+            rewind_approved(&actor, 1, RewindMode::FilesOnly, &[])
+                .await
+                .success
+        );
+        assert_eq!(read(&fx, "a.txt"), b"a1");
+        assert!(undo(&actor, true).await.success);
+        assert_eq!(read(&fx, "a.txt"), b"a2");
+        let resp = rewind(&actor, 0, RewindMode::FilesOnly, true).await;
+        assert!(resp.success && resp.not_restored.is_empty(), "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"a0");
+    })
+}
+
+/// A file over the snapshot's size limit cannot be saved: the rewind leaves it and lists it.
+#[test]
+fn a_file_over_the_byte_cap_is_left_and_listed() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "head -c 17000000 /dev/zero > big.bin").await
+        })
+        .await;
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(fx.path("big.bin").exists(), "{resp:?}");
+        assert!(
+            resp.not_restored.iter().any(|n| n.path == "big.bin"),
+            "{resp:?}"
+        );
+    })
+}
+
+/// A path that changes after its copy was saved, before the rewind reaches it, is left and listed.
+#[test]
+fn a_path_changed_after_its_save_is_left() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf x > gen.txt").await
+        })
+        .await;
+        let id = actor.session_info.id.0.to_string();
+        super::AFTER_SAVE_FIRST.lock().unwrap().push((
+            id.clone(),
+            fx.path("gen.txt"),
+            b"saved by the user just now".to_vec(),
+        ));
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        super::AFTER_SAVE_FIRST
+            .lock()
+            .unwrap()
+            .retain(|(s, _, _)| *s != id);
+        assert_eq!(
+            read(&fx, "gen.txt"),
+            b"saved by the user just now",
+            "{resp:?}"
+        );
+        assert!(
+            resp.not_restored.iter().any(|n| n.path == "gen.txt"),
+            "{resp:?}"
+        );
+    })
+}
+
+/// A copy whose bytes the user's git already holds is still written to the session's own store: the user's gc cannot
+/// take it.
+#[test]
+fn a_blob_git_already_has_is_still_copied() {
+    local(async {
+        let fx = Fixture::new(&[("same.txt", b"shared bytes")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf 'shared bytes' > copy.txt").await
+        })
+        .await;
+        assert!(
+            rewind_approved(&actor, 0, RewindMode::FilesOnly, &[])
+                .await
+                .success
+        );
+        let blob = git(&fx.repo, &["hash-object", "same.txt"]);
+        let objects = crate::session::persistence::session_dir(&actor.session_info)
+            .join(fuigo_workspace::session::shell_snapshot::STORE_DIR)
+            .join("objects");
+        assert!(
+            objects.join(&blob[..2]).join(&blob[2..]).exists(),
+            "the copy is in the session's own store"
+        );
+    })
+}
+
+/// No snapshot store (not a git folder): a file-tool rewind runs as before, with no undo for it.
+#[test]
+fn file_tool_rewind_works_in_a_non_git_folder() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        std::fs::remove_dir_all(fx.repo.join(".git")).unwrap();
+        let actor = fx.actor(1).await;
+        prompt(&actor, 0, async || {
+            file_tool_write(&actor, &fx, "a.txt", b"a1").await
+        })
+        .await;
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"a0");
+        assert!(
+            !resp.undo_available && resp.no_undo == vec!["a.txt".to_owned()],
+            "{resp:?}"
+        );
+    })
+}
+
+/// A file tool's edit of a secret-named file still rewinds, as in 1.0.53; only its undo copy is skipped.
+#[test]
+fn a_file_tool_edit_to_a_secret_named_file_still_rewinds() {
+    local(async {
+        let fx = Fixture::new(&[(".env", b"KEY=old")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            file_tool_write(&actor, &fx, ".env", b"KEY=new").await
+        })
+        .await;
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(read(&fx, ".env"), b"KEY=old");
+        assert!(resp.no_undo.contains(&".env".to_owned()), "{resp:?}");
+    })
+}
+
+/// A record with no identity is never written through a link the path became.
+#[cfg(unix)]
+#[test]
+fn a_file_tool_restore_never_writes_through_a_link() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let outside = fx.repo.parent().unwrap().join("outside.txt");
+        write(&outside, b"not Fuigo's");
+        let actor = fx.actor(1).await;
+        prompt(&actor, 0, async || {
+            legacy_file_tool_write(&actor, &fx, "a.txt", b"a1").await
+        })
+        .await;
+        std::fs::remove_file(fx.path("a.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, fx.path("a.txt")).unwrap();
+        let conflicts: Vec<String> = rewind(&actor, 0, RewindMode::FilesOnly, false)
+            .await
+            .conflicts
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        let approved: Vec<&str> = conflicts.iter().map(String::as_str).collect();
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &approved).await;
+        assert_eq!(std::fs::read(&outside).unwrap(), b"not Fuigo's", "{resp:?}");
+    })
+}
+
+/// What a file tool left is not UTF-8 by the prompt's end: its after-state is unknown, never absent.
+#[test]
+fn a_non_utf8_file_tool_target_is_unknown() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.actor(1).await;
+        prompt(&actor, 0, async || {
+            file_tool_write(&actor, &fx, "a.txt", b"a1").await;
+            write(&fx.path("a.txt"), &[0xff, 0xfe, 0x00]);
+        })
+        .await;
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(
+            preview
+                .conflicts
+                .iter()
+                .any(|c| c.path == "a.txt" && c.conflict_type == STATE_UNKNOWN),
+            "{preview:?}"
+        );
+    })
+}
+
+/// A file the tool deleted and the user recreated after a clean preview stays: the execute stops.
+#[test]
+fn a_recreated_file_stays_created_externally() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.actor(1).await;
+        prompt(&actor, 0, async || {
+            file_tool_write(&actor, &fx, "a.txt", b"a1").await
+        })
+        .await;
+        std::fs::remove_file(fx.path("a.txt")).unwrap();
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        // Absent before the turn and absent now: the rewind changes nothing there.
+        assert!(preview.conflicts.is_empty(), "{preview:?}");
+        write(&fx.path("a.txt"), b"the user's new file");
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(!resp.success, "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"the user's new file");
+    })
+}
+
+/// An undo whose saved copy is gone from the store changes nothing.
+#[test]
+fn an_undo_whose_saved_copy_is_gone_changes_nothing() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf only-here > gen.txt").await
+        })
+        .await;
+        assert!(
+            rewind_approved(&actor, 0, RewindMode::FilesOnly, &[])
+                .await
+                .success
+        );
+        let blob = {
+            let out = Command::new("git")
+                .args(["hash-object", "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    use std::io::Write as _;
+                    c.stdin.take().unwrap().write_all(b"only-here")?;
+                    c.wait_with_output()
+                })
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let objects = crate::session::persistence::session_dir(&actor.session_info)
+            .join(fuigo_workspace::session::shell_snapshot::STORE_DIR)
+            .join("objects");
+        std::fs::remove_file(objects.join(&blob[..2]).join(&blob[2..])).unwrap();
+        let done = undo(&actor, true).await;
+        assert!(!done.success, "{done:?}");
+        assert!(!fx.path("gen.txt").exists());
+    })
+}
+
+/// Conflicts the user keeps are restored in neither domain and listed; the rest of the rewind runs.
+#[test]
+fn kept_conflicts_are_left_and_the_rest_is_restored() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0"), ("b.txt", b"b0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt; printf b1 > b.txt").await
+        })
+        .await;
+        write(&fx.path("a.txt"), b"the user's edit");
+        let resp = actor
+            .handle_rewind(RewindRequest {
+                approved_conflicts: Some(vec![]),
+                keep_conflicts: vec!["a.txt".into()],
+                target_prompt_index: 0,
+                force: true,
+                mode: RewindMode::FilesOnly,
+            })
+            .await
+            .unwrap();
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(read(&fx, "a.txt"), b"the user's edit");
+        assert_eq!(read(&fx, "b.txt"), b"b0");
+        assert!(
+            resp.not_restored.iter().any(|n| n.path == "a.txt"),
+            "{resp:?}"
+        );
+    })
+}
+
+/// A batch with no shell-class call takes no pass and stores no window.
+#[test]
+fn a_batch_without_a_shell_call_takes_no_pass() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            let call = crate::sampling::types::ToolCallResponse {
+                id: "not-a-command".into(),
+                kind: "function".into(),
+                function: crate::sampling::types::ToolCallFunction::new(
+                    "no_such_tool",
+                    "{}".to_owned(),
+                ),
+            };
+            let _ = actor.execute_tool_calls(vec![call]).await;
+            let s = actor.file_state_tracker.shell_snapshots().lock().await;
+            assert!(s.start.is_none() && s.outstanding.is_empty() && s.pending_end.is_none());
+        })
+        .await;
+        let point = actor.file_state_tracker.get_rewind_point(0).await.unwrap();
+        assert!(
+            point.shell_windows.is_empty() && !point.shell_ran,
+            "{point:?}"
+        );
+    })
+}
+
+/// An undo that cannot put every path back keeps its record and says so; a retry finishes it, writes back nothing twice
+/// and makes no second copy beside a path that already has one. The copy beside a file is owner-only.
+#[cfg(unix)]
+#[test]
+fn an_undo_that_cannot_finish_keeps_its_record_and_a_retry_makes_no_second_copy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    local(async {
+        let fx = Fixture::new(&[("x.txt", b"x0"), ("y.txt", b"y0"), ("d/a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(
+                &actor,
+                "printf x1 > x.txt; printf y1 > y.txt; printf a1 > d/a.txt",
+            )
+            .await
+        })
+        .await;
+        assert!(
+            rewind_approved(&actor, 0, RewindMode::FilesOnly, &[])
+                .await
+                .success
+        );
+        assert_eq!(read(&fx, "d/a.txt"), b"a0");
+        write(&fx.path("x.txt"), b"x newer");
+        // `d` is now a link: its file's copy cannot be written beside it.
+        std::fs::rename(fx.path("d"), fx.path("d2")).unwrap();
+        std::os::unix::fs::symlink(fx.path("d2"), fx.path("d")).unwrap();
+        let first = undo(&actor, true).await;
+        assert!(first.success && first.error.is_some(), "{first:?}");
+        assert!(first.available, "{first:?}");
+        assert_eq!(read(&fx, "y.txt"), b"y1");
+        assert_eq!(read(&fx, "x.txt.fuigo-undo-1"), b"x1");
+        let mode = std::fs::metadata(fx.path("x.txt.fuigo-undo-1"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(actor.get_rewind_points().await.undo_available);
+
+        std::fs::remove_file(fx.path("d")).unwrap();
+        std::fs::rename(fx.path("d2"), fx.path("d")).unwrap();
+        let second = undo(&actor, true).await;
+        assert!(second.success && second.error.is_none(), "{second:?}");
+        assert_eq!(read(&fx, "d/a.txt"), b"a1");
+        assert_eq!(read(&fx, "y.txt"), b"y1");
+        assert!(!fx.path("x.txt.fuigo-undo-2").exists(), "{second:?}");
+        assert_eq!(
+            second.skipped[0].copy.as_deref(),
+            Some("x.txt.fuigo-undo-1")
+        );
+        assert!(!actor.get_rewind_points().await.undo_available);
+    })
+}
+
+/// A file-tool path reported with native separators (`src\a.rs` on Windows) still matches its saved copy, so the undo
+/// record and the "no saved copy" list keep it.
+#[test]
+fn the_undo_record_keeps_a_subfolder_path_given_with_native_separators() {
+    let mut copies = SavedFirst::default();
+    copies
+        .saved
+        .insert("src/a.rs".to_owned(), Some((0o100644, "0".repeat(40))));
+    copies.left.insert("src/a.rs".to_owned(), None);
+    copies.no_undo = vec!["src/b.rs".to_owned()];
+    copies.done(&["src\\a.rs".to_owned(), "src\\b.rs".to_owned()]);
+    assert!(copies.changed_any);
+    assert_eq!(copies.deleted, vec!["src/a.rs".to_owned()]);
+    assert_eq!(copies.no_undo, vec!["src/b.rs".to_owned()]);
+}
+
+/// With snapshots off, opening the picker in a session that never saved anything runs no git and makes no store folder.
+#[test]
+fn with_snapshots_off_the_picker_makes_no_store() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.actor(1).await;
+        let id = actor.session_info.id.0.to_string();
+        super::SNAPSHOTS_ON.lock().unwrap().retain(|s| *s != id);
+        assert!(!actor.get_rewind_points().await.undo_available);
+        let store = crate::session::persistence::session_dir(&actor.session_info)
+            .join(fuigo_workspace::session::shell_snapshot::STORE_DIR);
+        assert!(!store.exists(), "{}", store.display());
+        assert!(!undo(&actor, false).await.available);
+        assert!(!store.exists(), "{}", store.display());
+    })
+}
+
+/// Undo does not run while a turn is running: its tools may be writing the same files.
+#[test]
+fn undo_waits_while_a_turn_runs() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            command(&actor, "printf a1 > a.txt").await
+        })
+        .await;
+        assert!(
+            rewind_approved(&actor, 0, RewindMode::FilesOnly, &[])
+                .await
+                .success
+        );
+        actor
+            .file_state_tracker
+            .shell_snapshots()
+            .lock()
+            .await
+            .turn_open = true;
+        let refused = undo(&actor, true).await;
+        assert!(!refused.success, "{refused:?}");
+        assert_eq!(read(&fx, "a.txt"), b"a0");
+        actor
+            .file_state_tracker
+            .shell_snapshots()
+            .lock()
+            .await
+            .turn_open = false;
+        assert!(undo(&actor, true).await.success);
+        assert_eq!(read(&fx, "a.txt"), b"a1");
+    })
+}
+
+/// A window guard dropped outside a runtime (teardown) does not panic.
+#[test]
+fn a_window_guard_dropped_outside_a_runtime_does_not_panic() {
+    let guard = ShellWindowGuard {
+        tracker: Arc::new(fuigo_workspace::session::file_state::FileStateTracker::new()),
+        prompt: 0,
+        armed: true,
+    };
+    drop(guard);
+}
+
+/// A record of an older session can name a file outside the session folder: it gets no saved copy, and is listed so.
+#[test]
+fn a_file_tool_target_outside_the_folder_is_listed_without_a_copy() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a1")]);
+        let actor = fx.shell_actor(1).await;
+        let outside = fx.repo.parent().unwrap().join("outside.txt");
+        write(&outside, b"o1");
+        let mut files = HashMap::from([
+            (
+                FlexiblePath::Absolute(outside.clone()),
+                Some("o0".to_owned()),
+            ),
+            (
+                FlexiblePath::Absolute(fx.path("a.txt")),
+                Some("a0".to_owned()),
+            ),
+        ]);
+        let mut copies = actor
+            .save_before_rewind(&mut ShellRewindPlan::default(), &mut files, &fx.repo)
+            .await;
+        let outside = outside.to_str().unwrap().to_owned();
+        copies.done(std::slice::from_ref(&outside));
+        assert_eq!(copies.no_undo, vec![outside.replace('\\', "/")]);
+        assert!(copies.saved.contains_key("a.txt"));
+    })
+}
+
+/// A shell target whose window tree cannot be read when its copy is saved is left and listed, not recorded as deleted.
+#[test]
+fn a_shell_target_whose_tree_cannot_be_read_is_left_and_listed() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        let mut plan = ShellRewindPlan {
+            store: Some(actor.shell_store().await.unwrap()),
+            ..Default::default()
+        };
+        plan.writes.insert(
+            ("1".repeat(40), chrono::Utc::now()),
+            vec!["a.txt".to_owned()],
+        );
+        let saved = actor
+            .save_before_rewind(&mut plan, &mut HashMap::new(), &fx.repo)
+            .await;
+        assert!(saved.saved.is_empty() && saved.id.is_none());
+        assert!(plan.writes.values().all(|paths| paths.is_empty()));
+        assert_eq!(plan.not_restored[0].path, "a.txt");
+        assert_eq!(read(&fx, "a.txt"), b"a0");
+    })
+}
+
+/// `actor` with its hunk tracker wired as a spawned session wires it, `snapshots` on or off.
+async fn with_rejects(mut actor: SessionActor, fx: &Fixture, snapshots: bool) -> SessionActor {
+    if !snapshots {
+        let id = actor.session_info.id.0.to_string();
+        super::SNAPSHOTS_ON.lock().unwrap().retain(|s| *s != id);
+    }
+    actor.tool_context.hunk_tracker_handle = super::super::spawn::with_reject_writer(
+        actor.tool_context.hunk_tracker_handle.clone(),
+        fx.repo.clone(),
+        actor.file_state_tracker.clone(),
+        actor.notifications.persistence_tx.clone(),
+    );
+    actor
+        .tool_context
+        .hunk_tracker_handle
+        .set_working_dir(fx.repo.clone())
+        .await;
+    actor
+        .workspace_ops
+        .bind_local_session(
+            &actor.session_id_string(),
+            fx.repo.clone(),
+            actor.tool_context.hunk_tracker_handle.clone(),
+            actor.agent.borrow().tool_bridge().toolset(),
+            None,
+            actor.tool_context.peer_influence.clone(),
+        )
+        .expect("bind_local_session must succeed");
+    actor
+}
+
+/// The tracker the reject requests use: the bound workspace session's.
+fn session_hunks(actor: &SessionActor) -> fuigo_hunk_tracker::HunkTrackerHandle {
+    actor
+        .workspace_ops
+        .workspace_handle()
+        .expect("local workspace")
+        .session(&actor.session_id_string())
+        .expect("bound session")
+        .hunk_tracker()
+        .clone()
+}
+
+/// A file tool's write, reported to the rewind records and the hunk tracker as the bridge reports it.
+async fn agent_write(actor: &SessionActor, fx: &Fixture, rel: &str, text: &str) {
+    let path = fx.path(rel);
+    let previous = std::fs::read_to_string(&path).ok();
+    let is_new_file = previous.is_none();
+    file_tool_write(actor, fx, rel, text.as_bytes()).await;
+    let prompt = actor.file_state_tracker.current_prompt_index().await;
+    actor.tool_context.hunk_tracker_handle.record_agent_write(
+        path,
+        text.to_owned(),
+        prompt.unwrap(),
+        previous,
+        is_new_file,
+    );
+}
+
+async fn reject_all(actor: &SessionActor) {
+    session_hunks(actor)
+        .all_action(fuigo_hunk_tracker::HunkAction::Reject)
+        .await
+        .expect("reject");
+}
+
+fn text(fx: &Fixture, rel: &str) -> String {
+    std::fs::read_to_string(fx.path(rel)).unwrap()
+}
+
+/// A rewind to the first prompt asks about nothing and puts `rel` back to `start`.
+async fn rewinds_clean(actor: &SessionActor, fx: &Fixture, rel: &str, start: &str) {
+    let ask = rewind(actor, 0, RewindMode::All, false).await;
+    assert!(ask.conflicts.is_empty(), "{ask:?}");
+    let done = rewind(actor, 0, RewindMode::All, true).await;
+    assert!(done.success, "{done:?}");
+    assert_eq!(text(fx, rel), start);
+}
+
+/// Prompt 0: with `window`, a command changes line 1 first; prompt 1: the agent changes line 3. Returns the text the
+/// agent started from.
+async fn command_then_agent(actor: &SessionActor, fx: &Fixture, window: bool) -> &'static str {
+    let base = if window {
+        "cmd\n2\n3\n4\n5\n6\n"
+    } else {
+        "1\n2\n3\n4\n5\n6\n"
+    };
+    turn(actor, 0, window, async || {
+        if window {
+            write(&fx.path("a.txt"), base.as_bytes());
+        }
+    })
+    .await;
+    turn(actor, 1, false, async || {
+        agent_write(actor, fx, "a.txt", &base.replace("3\n", "THREE\n")).await;
+    })
+    .await;
+    base
+}
+
+const SIX: &str = "1\n2\n3\n4\n5\n6\n";
+
+#[test]
+fn a_reject_is_not_an_outside_edit_to_a_later_rewind() {
+    for window in [false, true] {
+        local(async {
+            let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+            let actor = with_rejects(fx.actor(3).await, &fx, window).await;
+            let base = command_then_agent(&actor, &fx, window).await;
+            reject_all(&actor).await;
+            assert_eq!(text(&fx, "a.txt"), base);
+            rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+        })
+    }
+}
+
+#[test]
+fn a_reject_keeps_the_users_edit_and_a_later_rewind_asks_about_it() {
+    for window in [false, true] {
+        local(async {
+            let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+            let actor = with_rejects(fx.actor(3).await, &fx, window).await;
+            let base = command_then_agent(&actor, &fx, window).await;
+            let user = text(&fx, "a.txt").replace("6\n", "USER\n");
+            write(&fx.path("a.txt"), user.as_bytes());
+            reject_all(&actor).await;
+            let kept = base.replace("6\n", "USER\n");
+            assert_eq!(text(&fx, "a.txt"), kept);
+            let ask = rewind(&actor, 0, RewindMode::All, false).await;
+            assert_eq!(ask.conflicts.len(), 1, "window {window}: {ask:?}");
+            assert_eq!(ask.conflicts[0].path, "a.txt");
+            assert_eq!(text(&fx, "a.txt"), kept);
+        })
+    }
+}
+
+#[test]
+fn an_agent_write_after_a_reject_rewinds_without_a_question() {
+    for window in [false, true] {
+        local(async {
+            let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+            let actor = with_rejects(fx.actor(3).await, &fx, window).await;
+            let base = command_then_agent(&actor, &fx, window).await;
+            reject_all(&actor).await;
+            turn(&actor, 2, false, async || {
+                agent_write(&actor, &fx, "a.txt", &base.replace("5\n", "FIVE\n")).await;
+            })
+            .await;
+            rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+        })
+    }
+}
+
+#[test]
+fn a_reject_while_the_prompt_runs_rewinds_without_a_question() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(1).await, &fx, false).await;
+        turn(&actor, 0, false, async || {
+            agent_write(&actor, &fx, "a.txt", "agent\n").await;
+            reject_all(&actor).await;
+        })
+        .await;
+        rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+    })
+}
+
+#[test]
+fn a_rejected_new_file_is_gone_and_rewinds_without_a_question() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(1).await, &fx, false).await;
+        turn(&actor, 0, false, async || {
+            agent_write(&actor, &fx, "new.txt", "new\n").await;
+        })
+        .await;
+        reject_all(&actor).await;
+        assert!(!fx.path("new.txt").exists());
+        let ask = rewind(&actor, 0, RewindMode::All, false).await;
+        assert!(ask.conflicts.is_empty(), "{ask:?}");
+    })
+}
+
+#[test]
+fn a_forced_reject_after_a_formatter_rewinds_without_a_question() {
+    for window in [false, true] {
+        local(async {
+            let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+            let actor = with_rejects(fx.actor(3).await, &fx, window).await;
+            let base = command_then_agent(&actor, &fx, window).await;
+            write(&fx.path("a.txt"), b"formatted\nwhole\nfile\n");
+            let hunks = session_hunks(&actor);
+            let refused = hunks
+                .all_action(fuigo_hunk_tracker::HunkAction::Reject)
+                .await;
+            let Err(fuigo_hunk_tracker::HunkActionError::Refused { conflicts, .. }) = refused
+            else {
+                panic!("the formatted file must be asked about: {refused:?}");
+            };
+            hunks.force_reject(conflicts).await.expect("forced reject");
+            assert_eq!(text(&fx, "a.txt"), base);
+            rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+        })
+    }
+}
+
+#[test]
+fn a_forced_reject_of_a_file_changed_since_the_question_asks_again() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(3).await, &fx, false).await;
+        command_then_agent(&actor, &fx, false).await;
+        write(&fx.path("a.txt"), b"formatted\n");
+        let hunks = session_hunks(&actor);
+        let refused = hunks
+            .all_action(fuigo_hunk_tracker::HunkAction::Reject)
+            .await;
+        let Err(fuigo_hunk_tracker::HunkActionError::Refused { conflicts, .. }) = refused else {
+            panic!("{refused:?}");
+        };
+        write(&fx.path("a.txt"), b"changed again\n");
+        let again = hunks.force_reject(conflicts.clone()).await;
+        match again {
+            Err(fuigo_hunk_tracker::HunkActionError::Refused { conflicts: now, .. }) => {
+                assert_eq!(now.len(), 1);
+                assert_ne!(now[0].hash, conflicts[0].hash);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(text(&fx, "a.txt"), "changed again\n");
+    })
+}
+
+#[test]
+fn a_reject_survives_a_resume_before_the_rewind() {
+    for window in [false, true] {
+        local(async {
+            let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+            let actor = with_rejects(saved_actor(&fx, 3, None).await, &fx, window).await;
+            command_then_agent(&actor, &fx, window).await;
+            save_point(&actor, 0).await;
+            save_point(&actor, 1).await;
+            reject_all(&actor).await;
+            flush(&actor).await;
+            let actor = resume(actor, &fx, 3).await;
+            rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+        })
+    }
+}
+
+/// The reject itself, where the rewind records cannot help: no git, no snapshot store, a file outside the folder, a
+/// linked folder.
+#[test]
+fn a_reject_needs_no_git_and_reaches_files_outside_the_folder() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(1).await, &fx, false).await;
+        std::fs::rename(fx.path(".git"), fx.path("not-git")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("dir")).unwrap();
+        let away = outside.path().join("away.txt");
+        let linked = fx.path("link/in.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path().join("dir"), fx.path("link")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir(fx.path("link")).unwrap();
+        let files = [fx.path("a.txt"), away, linked];
+        for path in &files {
+            write(path, b"agent\n");
+            actor.tool_context.hunk_tracker_handle.record_agent_write(
+                path.clone(),
+                "agent\n".to_owned(),
+                0,
+                Some("base\n".to_owned()),
+                false,
+            );
+        }
+        reject_all(&actor).await;
+        for path in &files {
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                b"base\n",
+                "{}",
+                path.display()
+            );
+        }
+    })
+}
+
+/// The OpenCode `edit` tool run for real, its report passed on as the bridge passes it.
+async fn opencode_edit(actor: &SessionActor, fx: &Fixture, rel: &str, text: &str) {
+    use fuigo_tools::types::resources::{Cwd, FileSystem, NotificationHandle, Resources};
+    let (handle, mut rx) = fuigo_tools::notification::types::ToolNotificationHandle::channel();
+    let mut resources = Resources::new();
+    resources.insert(Cwd(fx.repo.clone()));
+    resources.insert(FileSystem(Arc::new(fuigo_tools::computer::local::LocalFs)));
+    resources.insert(NotificationHandle(handle));
+    let input = serde_json::json!({ "filePath": rel, "oldString": "", "newString": text });
+    fuigo_tool_runtime::Tool::run(
+        &fuigo_tools::implementations::opencode::edit::EditTool,
+        fuigo_tools::types::tool_metadata::test_ctx(resources.into_shared()),
+        serde_json::from_value(input).unwrap(),
+    )
+    .await
+    .unwrap();
+    let Ok(fuigo_tools::notification::types::ToolNotification::FileWritten(w)) = rx.try_recv()
+    else {
+        panic!("the edit is reported");
+    };
+    actor.tool_context.hunk_tracker_handle.record_agent_write(
+        w.absolute_path,
+        w.content,
+        0,
+        w.previous_content,
+        w.is_new_file,
+    );
+}
+
+#[test]
+fn a_rejected_edit_of_a_committed_empty_file_gives_the_empty_file_back() {
+    local(async {
+        let fx = Fixture::new(&[("pkg/__init__.py", b"")]);
+        let actor = with_rejects(fx.actor(1).await, &fx, false).await;
+        opencode_edit(&actor, &fx, "pkg/__init__.py", "import os\n").await;
+        assert_eq!(text(&fx, "pkg/__init__.py"), "import os\n");
+        reject_all(&actor).await;
+        assert_eq!(
+            std::fs::read(fx.path("pkg/__init__.py")).ok().as_deref(),
+            Some(&b""[..])
+        );
+        opencode_edit(&actor, &fx, "pkg/new.py", "import os\n").await;
+        reject_all(&actor).await;
+        assert!(!fx.path("pkg/new.py").exists());
+    })
+}
+
+/// A subagent's edit in the running prompt: the shared tracker learns of it, this session's rewind records do not.
+async fn subagent_write(actor: &SessionActor, fx: &Fixture, rel: &str, text: &str) {
+    let path = fx.path(rel);
+    let previous = std::fs::read_to_string(&path).unwrap();
+    write(&path, text.as_bytes());
+    let prompt = actor.file_state_tracker.current_prompt_index().await;
+    actor.tool_context.hunk_tracker_handle.record_agent_write(
+        path,
+        text.to_owned(),
+        prompt.unwrap(),
+        Some(previous),
+        false,
+    );
+}
+
+/// Prompt 0: with `parent`, the agent changes line 1 of `a.txt`; prompt 1: a subagent changes line 3; prompt 2: a
+/// command changes another file. Every prompt is saved.
+async fn subagent_turns(actor: &SessionActor, fx: &Fixture, parent: bool) {
+    turn(actor, 0, false, async || {
+        if parent {
+            agent_write(actor, fx, "a.txt", &SIX.replace("1\n", "ONE\n")).await;
+        }
+    })
+    .await;
+    turn(actor, 1, true, async || {
+        let edited = text(fx, "a.txt").replace("3\n", "THREE\n");
+        subagent_write(actor, fx, "a.txt", &edited).await;
+    })
+    .await;
+    turn(actor, 2, true, async || {
+        write(&fx.path("other.txt"), b"command\n");
+    })
+    .await;
+    for prompt in 0..3 {
+        save_point(actor, prompt).await;
+    }
+}
+
+#[test]
+fn a_rejected_subagent_edit_rewinds_without_a_question() {
+    for (parent, resumed) in [(false, false), (true, false), (false, true), (true, true)] {
+        local(async {
+            let fx = Fixture::new(&[("a.txt", SIX.as_bytes()), ("mine.txt", b"mine\n")]);
+            let mut actor = with_rejects(saved_actor(&fx, 4, None).await, &fx, true).await;
+            subagent_turns(&actor, &fx, parent).await;
+            write(&fx.path("mine.txt"), b"my edit\n");
+            reject_all(&actor).await;
+            assert_eq!(text(&fx, "a.txt"), SIX);
+            if resumed {
+                flush(&actor).await;
+                actor = resume(actor, &fx, 4).await;
+            }
+            rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+            assert_eq!(text(&fx, "mine.txt"), "my edit\n");
+        })
+    }
+}
+
+#[test]
+fn a_user_edit_beside_a_rejected_subagent_edit_is_still_asked_about() {
+    for parent in [false, true] {
+        local(async {
+            let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+            let actor = with_rejects(saved_actor(&fx, 4, None).await, &fx, true).await;
+            subagent_turns(&actor, &fx, parent).await;
+            write(
+                &fx.path("a.txt"),
+                text(&fx, "a.txt").replace("6\n", "USER\n").as_bytes(),
+            );
+            reject_all(&actor).await;
+            let kept = SIX.replace("6\n", "USER\n");
+            assert_eq!(text(&fx, "a.txt"), kept);
+            let ask = rewind(&actor, 0, RewindMode::All, false).await;
+            assert!(
+                ask.conflicts.iter().any(|c| c.path == "a.txt"),
+                "parent {parent}: {ask:?}"
+            );
+            assert_eq!(text(&fx, "a.txt"), kept);
+        })
+    }
+}
+
+/// A user edit no command window saw stays a question, also when a later prompt ran a command on another file.
+#[test]
+fn a_user_edit_kept_by_a_reject_is_asked_about_after_an_unrelated_command() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(2).await, &fx, true).await;
+        turn(&actor, 0, false, async || {
+            agent_write(&actor, &fx, "a.txt", &SIX.replace("3\n", "THREE\n")).await;
+        })
+        .await;
+        turn(&actor, 1, true, async || {
+            write(&fx.path("other.txt"), b"command\n");
+        })
+        .await;
+        write(
+            &fx.path("a.txt"),
+            text(&fx, "a.txt").replace("6\n", "USER\n").as_bytes(),
+        );
+        reject_all(&actor).await;
+        let ask = rewind(&actor, 0, RewindMode::All, false).await;
+        assert_eq!(ask.conflicts.len(), 1, "{ask:?}");
+        assert_eq!(ask.conflicts[0].path, "a.txt");
+        assert_eq!(text(&fx, "a.txt"), SIX.replace("6\n", "USER\n"));
+    })
+}
+
+#[test]
+fn a_reject_after_a_later_prompts_command_rewinds_without_a_question() {
+    for formatter in [false, true] {
+        local(async {
+            let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+            let actor = with_rejects(fx.actor(2).await, &fx, true).await;
+            turn(&actor, 0, false, async || {
+                agent_write(&actor, &fx, "a.txt", &SIX.replace("3\n", "THREE\n")).await;
+            })
+            .await;
+            turn(&actor, 1, true, async || {
+                let changed = if formatter {
+                    "formatted\nwhole\nfile\n".to_owned()
+                } else {
+                    text(&fx, "a.txt").replace("6\n", "CMD\n")
+                };
+                write(&fx.path("a.txt"), changed.as_bytes());
+            })
+            .await;
+            let hunks = session_hunks(&actor);
+            let rejected = hunks
+                .all_action(fuigo_hunk_tracker::HunkAction::Reject)
+                .await;
+            match rejected {
+                Err(fuigo_hunk_tracker::HunkActionError::Refused { conflicts, .. })
+                    if formatter =>
+                {
+                    hunks.force_reject(conflicts).await.expect("forced reject");
+                    assert_eq!(text(&fx, "a.txt"), SIX);
+                }
+                Ok(_) if !formatter => {
+                    assert_eq!(text(&fx, "a.txt"), SIX.replace("6\n", "CMD\n"))
+                }
+                other => panic!("{other:?}"),
+            }
+            rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+        })
+    }
+}
+
+/// The user saves by rename while the turn runs, then rejects: a rewind that would delete the file still sees that it
+/// is not the one the agent left.
+#[cfg(unix)]
+#[test]
+fn a_reject_does_not_hide_a_file_the_user_replaced_during_the_turn() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a\n")]);
+        let actor = with_rejects(fx.actor(2).await, &fx, false).await;
+        turn(&actor, 0, false, async || {
+            agent_write(&actor, &fx, "new.txt", SIX).await;
+        })
+        .await;
+        session_hunks(&actor)
+            .all_action(fuigo_hunk_tracker::HunkAction::Accept)
+            .await
+            .expect("accept");
+        turn(&actor, 1, false, async || {
+            agent_write(&actor, &fx, "new.txt", &SIX.replace("3\n", "THREE\n")).await;
+            let user = text(&fx, "new.txt").replace("6\n", "USER\n");
+            write(&fx.path("new.tmp"), user.as_bytes());
+            std::fs::rename(fx.path("new.tmp"), fx.path("new.txt")).unwrap();
+            reject_all(&actor).await;
+        })
+        .await;
+        let kept = SIX.replace("6\n", "USER\n");
+        assert_eq!(text(&fx, "new.txt"), kept);
+        let ask = rewind(&actor, 0, RewindMode::All, false).await;
+        assert!(
+            ask.conflicts.iter().any(|c| c.path == "new.txt")
+                || ask.not_restored.iter().any(|n| n.path == "new.txt"),
+            "{ask:?}"
+        );
+        rewind(&actor, 0, RewindMode::All, true).await;
+        assert_eq!(text(&fx, "new.txt"), kept);
+    })
+}
+
+/// Prompts 0 and 1: the agent changes lines 1 and 3. Then the user changes line 6, seen by the tracker or `missed`,
+/// and rejects all sources.
+async fn reject_every_source(actor: &SessionActor, fx: &Fixture, missed: bool) {
+    let first = SIX.replace("1\n", "ONE\n");
+    turn(actor, 0, false, async || {
+        agent_write(actor, fx, "a.txt", &first).await;
+    })
+    .await;
+    turn(actor, 1, false, async || {
+        agent_write(actor, fx, "a.txt", &first.replace("3\n", "THREE\n")).await;
+    })
+    .await;
+    let user = text(fx, "a.txt").replace("6\n", "USER\n");
+    write(&fx.path("a.txt"), user.as_bytes());
+    let hunks = session_hunks(actor);
+    if !missed {
+        hunks.handle_file_change(fx.path("a.txt"));
+        let _ = hunks.get_all_hunks().await;
+    }
+    hunks.reject_all_sources(None).await.expect("reject");
+}
+
+#[test]
+fn a_reject_of_all_sources_rewinds_without_a_question() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(2).await, &fx, false).await;
+        reject_every_source(&actor, &fx, false).await;
+        assert_eq!(text(&fx, "a.txt"), SIX);
+        let ask = rewind(&actor, 1, RewindMode::All, false).await;
+        assert!(ask.conflicts.is_empty(), "{ask:?}");
+    })
+}
+
+#[test]
+fn a_reject_of_all_sources_that_keeps_a_missed_save_is_asked_about() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(2).await, &fx, false).await;
+        reject_every_source(&actor, &fx, true).await;
+        assert_eq!(text(&fx, "a.txt"), SIX.replace("6\n", "USER\n"));
+        let ask = rewind(&actor, 1, RewindMode::All, false).await;
+        assert!(ask.conflicts.iter().any(|c| c.path == "a.txt"), "{ask:?}");
+    })
+}
+
+/// A reject made before its window is stored leaves no record on it: the window holds the change and the file is back.
+/// The end pass runs on its own, so that state is made here by hand.
+#[test]
+fn a_change_a_window_holds_and_no_record_covers_is_not_asked_about_once_undone() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(1).await, &fx, true).await;
+        turn(&actor, 0, true, async || {
+            write(&fx.path("a.txt"), SIX.replace("3\n", "THREE\n").as_bytes());
+        })
+        .await;
+        write(&fx.path("a.txt"), SIX.as_bytes());
+        rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+    })
+}
+
+#[test]
+fn a_forced_reject_over_a_user_edit_of_a_commands_change_rewinds_without_a_question() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(2).await, &fx, true).await;
+        turn(&actor, 0, false, async || {
+            agent_write(&actor, &fx, "a.txt", &SIX.replace("3\n", "THREE\n")).await;
+        })
+        .await;
+        turn(&actor, 1, true, async || {
+            write(&fx.path("a.txt"), b"formatted\nwhole\nfile\n");
+        })
+        .await;
+        write(&fx.path("a.txt"), b"mine\n");
+        let hunks = session_hunks(&actor);
+        match hunks
+            .all_action(fuigo_hunk_tracker::HunkAction::Reject)
+            .await
+        {
+            Err(fuigo_hunk_tracker::HunkActionError::Refused { conflicts, .. }) => {
+                hunks.force_reject(conflicts).await.expect("forced reject");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(text(&fx, "a.txt"), SIX);
+        rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+    })
+}
+
+#[test]
+fn a_second_rewind_past_a_rejected_subagent_edit_asks_nothing() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(2).await, &fx, true).await;
+        turn(&actor, 0, true, async || {
+            subagent_write(&actor, &fx, "a.txt", &SIX.replace("3\n", "THREE\n")).await;
+        })
+        .await;
+        turn(&actor, 1, true, async || {
+            write(&fx.path("other.txt"), b"command\n");
+        })
+        .await;
+        reject_all(&actor).await;
+        let done = rewind(&actor, 1, RewindMode::All, true).await;
+        assert!(done.success, "{done:?}");
+        rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+    })
+}
+
+#[test]
+fn a_file_tool_change_put_back_by_hand_rewinds_without_a_question() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(1).await, &fx, false).await;
+        turn(&actor, 0, false, async || {
+            agent_write(&actor, &fx, "a.txt", &SIX.replace("3\n", "THREE\n")).await;
+        })
+        .await;
+        write(&fx.path("a.txt"), SIX.as_bytes());
+        rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+    })
+}
+
+#[test]
+fn a_file_absent_before_and_now_is_not_asked_about() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(1).await, &fx, true).await;
+        turn(&actor, 0, true, async || {
+            write(&fx.path("gen.txt"), b"generated\n");
+        })
+        .await;
+        std::fs::remove_file(fx.path("gen.txt")).unwrap();
+        rewinds_clean(&actor, &fx, "a.txt", SIX).await;
+        assert!(!fx.path("gen.txt").exists());
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restored_content_with_another_mode_is_still_asked_about() {
+    use std::os::unix::fs::PermissionsExt;
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(1).await, &fx, true).await;
+        turn(&actor, 0, true, async || {
+            write(&fx.path("a.txt"), b"command\n");
+        })
+        .await;
+        write(&fx.path("a.txt"), SIX.as_bytes());
+        std::fs::set_permissions(fx.path("a.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ask = rewind(&actor, 0, RewindMode::All, false).await;
+        assert!(ask.conflicts.iter().any(|c| c.path == "a.txt"), "{ask:?}");
+    })
+}
+
+#[test]
+fn a_user_edit_of_a_commands_change_is_still_asked_about() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", SIX.as_bytes())]);
+        let actor = with_rejects(fx.actor(1).await, &fx, true).await;
+        turn(&actor, 0, true, async || {
+            write(&fx.path("a.txt"), b"command\n");
+        })
+        .await;
+        write(&fx.path("a.txt"), b"mine\n");
+        let ask = rewind(&actor, 0, RewindMode::All, false).await;
+        assert!(ask.conflicts.iter().any(|c| c.path == "a.txt"), "{ask:?}");
+    })
+}
+
+/// The reject's own write can free the replacing file's inode, and a later save by rename can get it back: stood in
+/// for here by a record whose `found` is the file still on disk.
+#[cfg(unix)]
+#[test]
+fn a_reject_of_a_replaced_file_does_not_remember_the_replacing_files_identity() {
+    use fuigo_tools::notification::types::FileIdentity;
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a\n")]);
+        let actor = with_rejects(fx.actor(1).await, &fx, false).await;
+        turn(&actor, 0, false, async || {
+            agent_write(&actor, &fx, "new.txt", SIX).await;
+        })
+        .await;
+        write(&fx.path("new.tmp"), b"user\n");
+        std::fs::rename(fx.path("new.tmp"), fx.path("new.txt")).unwrap();
+        let found = FileIdentity::of(&fx.path("new.txt")).unwrap();
+        actor
+            .file_state_tracker
+            .record_reject_write(
+                &fx.repo,
+                &fuigo_hunk_tracker::RejectWrite {
+                    path: fx.path("new.txt"),
+                    expected: Some(b"user\n".to_vec()),
+                    new: Some("user\n".to_owned()),
+                    approved: false,
+                },
+                Some(found),
+                found,
+            )
+            .await;
+        let ask = rewind(&actor, 0, RewindMode::All, false).await;
+        assert!(
+            ask.not_restored.iter().any(|n| n.path == "new.txt"),
+            "{ask:?}"
+        );
+    })
+}
+
+/// A command only makes a script executable. Rewind takes the bit off, and undo must give it back: the bytes already
+/// match, but the mode does not, so the file is not "already put back".
+#[cfg(unix)]
+#[test]
+fn undo_puts_back_an_executable_bit() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |fx: &Fixture| {
+        std::fs::metadata(fx.path("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    local(async {
+        let fx = Fixture::new(&[("run.sh", b"echo 0\n")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || command(&actor, "chmod +x run.sh").await).await;
+        assert_eq!(mode(&fx), 0o755);
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(mode(&fx), 0o644);
+        let undone = undo(&actor, true).await;
+        assert!(undone.success && undone.error.is_none(), "{undone:?}");
+        assert_eq!(mode(&fx), 0o755, "{undone:?}");
+    })
+}
+
+/// The saved copy of a link, put beside a path that changed after the rewind, is a link too.
+#[cfg(unix)]
+#[test]
+fn the_saved_copy_of_a_link_is_a_link() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || command(&actor, "ln -s a.txt l").await).await;
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert!(fx.path("l").symlink_metadata().is_err(), "{resp:?}");
+        write(&fx.path("l"), b"the user's own");
+        let undone = undo(&actor, true).await;
+        assert!(undone.success && undone.error.is_none(), "{undone:?}");
+        assert_eq!(read(&fx, "l"), b"the user's own");
+        assert_eq!(
+            std::fs::read_link(fx.path("l.fuigo-undo-1")).unwrap(),
+            Path::new("a.txt")
+        );
+    })
+}
+
+/// A file tool's edit in a subfolder is in the undo record under the platform's own separators: undo brings it back.
+#[test]
+fn undo_brings_back_a_file_tool_edit_in_a_subfolder() {
+    local(async {
+        let fx = Fixture::new(&[("src/a.rs", b"a0")]);
+        let actor = fx.shell_actor(1).await;
+        prompt(&actor, 0, async || {
+            file_tool_write(&actor, &fx, "src/a.rs", b"a1").await
+        })
+        .await;
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success && resp.undo_available, "{resp:?}");
+        assert_eq!(read(&fx, "src/a.rs"), b"a0");
+        assert!(undo(&actor, true).await.success);
+        assert_eq!(read(&fx, "src/a.rs"), b"a1");
     })
 }

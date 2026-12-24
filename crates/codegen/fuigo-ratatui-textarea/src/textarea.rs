@@ -189,7 +189,7 @@ impl ClickTracker {
 #[derive(Debug)]
 pub struct TextArea {
     text: EditBuffer,
-    wrap_cache: RefCell<Option<WrapCache>>,
+    wrap_cache: RefCell<[Option<WrapCache>; 2]>,
     preferred_col: Option<usize>,
     elements: Vec<TextElement>,
     next_element_id: u64,
@@ -442,7 +442,7 @@ impl TextArea {
     pub fn new() -> Self {
         Self {
             text: EditBuffer::new(),
-            wrap_cache: RefCell::new(None),
+            wrap_cache: RefCell::default(),
             preferred_col: None,
             elements: Vec::new(),
             next_element_id: 0,
@@ -487,7 +487,7 @@ impl TextArea {
     pub fn set_tab_width(&mut self, tab_width: u8) {
         if self.tab_width != tab_width {
             self.tab_width = tab_width;
-            self.wrap_cache.replace(None);
+            self.wrap_cache.take();
         }
     }
 
@@ -586,35 +586,37 @@ impl TextArea {
     /// edited line, not the buffer. A cache that was never built, or a buffer with display elements (which wrap as
     /// atoms across lines), is simply dropped for the next read to rebuild.
     fn patch_wrap_cache(&self, replaced: &Range<usize>, inserted_len: usize) {
-        let mut slot = self.wrap_cache.borrow_mut();
-        let Some(cache) = slot.as_mut() else { return };
+        let mut slots = self.wrap_cache.borrow_mut();
         let text: &str = self.text.text();
         let new_end = replaced.start + inserted_len;
         if self.elements.iter().any(|e| e.display.is_some()) || new_end > text.len() {
-            *slot = None;
+            *slots = Default::default();
             return;
         }
-        let line_start = text[..replaced.start].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = text[new_end..]
-            .find('\n')
-            .map_or(text.len(), |i| new_end + i);
-        let old_line_end = line_end + replaced.len() - inserted_len;
-        let first = cache.lines.partition_point(|r| r.start < line_start);
-        let last = cache.lines.partition_point(|r| r.start <= old_line_end);
-        #[cfg(test)]
-        perf_counters::WRAP_BYTES.with(|c| c.set(c.get() + (line_end - line_start)));
-        let fresh: Vec<Range<usize>> = crate::wrapping::wrap_ranges(
-            &text[line_start..line_end],
-            Options::new(cache.width as usize).wrap_algorithm(textwrap::WrapAlgorithm::FirstFit),
-        )
-        .into_iter()
-        .map(|r| r.start + line_start..r.end + line_start)
-        .collect();
-        for row in &mut cache.lines[last..] {
-            row.start = row.start + inserted_len - replaced.len();
-            row.end = row.end + inserted_len - replaced.len();
+        for cache in slots.iter_mut().flatten() {
+            let line_start = text[..replaced.start].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = text[new_end..]
+                .find('\n')
+                .map_or(text.len(), |i| new_end + i);
+            let old_line_end = line_end + replaced.len() - inserted_len;
+            let first = cache.lines.partition_point(|r| r.start < line_start);
+            let last = cache.lines.partition_point(|r| r.start <= old_line_end);
+            #[cfg(test)]
+            perf_counters::WRAP_BYTES.with(|c| c.set(c.get() + (line_end - line_start)));
+            let fresh: Vec<Range<usize>> = crate::wrapping::wrap_ranges(
+                &text[line_start..line_end],
+                Options::new(cache.width as usize)
+                    .wrap_algorithm(textwrap::WrapAlgorithm::FirstFit),
+            )
+            .into_iter()
+            .map(|r| r.start + line_start..r.end + line_start)
+            .collect();
+            for row in &mut cache.lines[last..] {
+                row.start = row.start + inserted_len - replaced.len();
+                row.end = row.end + inserted_len - replaced.len();
+            }
+            cache.lines.splice(first..last, fresh);
         }
-        cache.lines.splice(first..last, fresh);
     }
 
     fn try_apply_edit_plan(
@@ -688,7 +690,7 @@ impl TextArea {
         self.mark = 0;
         let len = self.text.len();
         self.set_cursor_inner(cursor.min(len));
-        self.wrap_cache.replace(None);
+        self.wrap_cache.take();
         self.preferred_col = None;
         // Kill buffer intentionally survives: yank is independent of buffer
         // content, so a cut can be pasted into a fresh prompt after send.
@@ -806,7 +808,7 @@ impl TextArea {
     }
 
     pub fn desired_height(&self, width: u16) -> u16 {
-        self.wrapped_lines(width).len() as u16
+        row_count(self.wrapped_lines(width).len())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2311,7 +2313,7 @@ impl TextArea {
         self.text = EditBuffer::from_parts(entry.text, entry.cursor);
         self.elements = entry.elements;
         self.mark = entry.mark;
-        self.wrap_cache.replace(None);
+        self.wrap_cache.take();
         self.preferred_col = None;
         // Note: next_element_id is intentionally NOT restored — it only increases.
         // Note: kill_buffer is intentionally NOT restored — yank is separate from undo.
@@ -2629,7 +2631,7 @@ impl TextArea {
         // If we have a wrapping cache, prefer navigating across wrapped (visual) lines.
         if let Some((target_col, maybe_line)) = {
             let cache_ref = self.wrap_cache.borrow();
-            if let Some(cache) = cache_ref.as_ref() {
+            if let Some(cache) = cache_ref[0].as_ref() {
                 let lines = &cache.lines;
                 if let Some(idx) = Self::wrapped_line_index_by_start(lines, self.cursor()) {
                     let cur_range = &lines[idx];
@@ -2693,7 +2695,7 @@ impl TextArea {
         // If we have a wrapping cache, prefer navigating across wrapped (visual) lines.
         if let Some((target_col, move_to_last)) = {
             let cache_ref = self.wrap_cache.borrow();
-            if let Some(cache) = cache_ref.as_ref() {
+            if let Some(cache) = cache_ref[0].as_ref() {
                 let lines = &cache.lines;
                 if let Some(idx) = Self::wrapped_line_index_by_start(lines, self.cursor()) {
                     let cur_range = &lines[idx];
@@ -2788,7 +2790,7 @@ impl TextArea {
 
     fn beginning_of_current_visual_line(&self) -> Option<usize> {
         let cache = self.wrap_cache.borrow();
-        let cache = cache.as_ref()?;
+        let cache = cache[0].as_ref()?;
         let idx = Self::wrapped_line_index_by_start(&cache.lines, self.cursor())?;
         Some(cache.lines[idx].start)
     }
@@ -2797,7 +2799,7 @@ impl TextArea {
     /// next row's start). Final segment of a logical line uses exclusive end.
     fn end_of_current_visual_line(&self) -> Option<usize> {
         let cache = self.wrap_cache.borrow();
-        let cache = cache.as_ref()?;
+        let cache = cache[0].as_ref()?;
         let idx = Self::wrapped_line_index_by_start(&cache.lines, self.cursor())?;
         let line = &cache.lines[idx];
         let end = line.end.min(self.text.len());
@@ -2883,7 +2885,7 @@ impl TextArea {
         };
         self.elements.push(elem);
         self.elements.sort_by_key(|e| e.range.start);
-        self.wrap_cache.replace(None);
+        self.wrap_cache.take();
         id
     }
 
@@ -2917,7 +2919,7 @@ impl TextArea {
     pub fn set_element_display(&mut self, id: ElementId, display: Option<Line<'static>>) {
         if let Some(e) = self.elements.iter_mut().find(|e| e.id == id) {
             e.display = display;
-            self.wrap_cache.replace(None);
+            self.wrap_cache.take();
         }
     }
 
@@ -2942,7 +2944,7 @@ impl TextArea {
             }
             self.add_element(range, kind, display);
         }
-        self.wrap_cache.replace(None);
+        self.wrap_cache.take();
     }
 
     /// Register one element over existing buffer text without editing. `None` when `range` is not a valid slice or
@@ -2983,7 +2985,7 @@ impl TextArea {
         self.elements.remove(idx);
         self.set_cursor_inner(end);
         self.preferred_col = None;
-        self.wrap_cache.replace(None);
+        self.wrap_cache.take();
         self.undo.last_kind = None; // always discrete
 
         true
@@ -3171,11 +3173,13 @@ impl TextArea {
         let width = width.max(1);
         // Ensure cache is ready (potentially mutably borrow, then drop)
         {
-            let mut cache = self.wrap_cache.borrow_mut();
-            let needs_recalc = match cache.as_ref() {
-                Some(c) => c.width != width,
-                None => true,
-            };
+            let mut slots = self.wrap_cache.borrow_mut();
+            // Two widths are asked for on every draw once the scrollbar shows (with and without its column).
+            // The one asked for last sits first.
+            if slots[0].as_ref().is_none_or(|c| c.width != width) {
+                slots.swap(0, 1);
+            }
+            let needs_recalc = slots[0].as_ref().is_none_or(|c| c.width != width);
             if needs_recalc {
                 #[cfg(test)]
                 perf_counters::WRAP_BYTES.with(|c| c.set(c.get() + self.text.len()));
@@ -3188,12 +3192,12 @@ impl TextArea {
                             .wrap_algorithm(textwrap::WrapAlgorithm::FirstFit),
                     )
                 };
-                *cache = Some(WrapCache { width, lines });
+                slots[0] = Some(WrapCache { width, lines });
             }
         }
 
         let cache = self.wrap_cache.borrow();
-        Ref::map(cache, |c| &c.as_ref().unwrap().lines)
+        Ref::map(cache, |c| &c[0].as_ref().unwrap().lines)
     }
 
     /// Element-display-aware greedy wrapping.
@@ -3371,7 +3375,7 @@ impl TextArea {
         lines: &[Range<usize>],
         current_scroll: u16,
     ) -> u16 {
-        let total_lines = lines.len() as u16;
+        let total_lines = row_count(lines.len());
         if area_height >= total_lines {
             return 0;
         }
@@ -3414,7 +3418,7 @@ impl TextArea {
         }
         // First shot — wrap at full width to check if content overflows.
         let lines = self.wrapped_lines(area_width);
-        let needs = lines.len() as u16 > area_height;
+        let needs = row_count(lines.len()) > area_height;
         if needs {
             // 1 for scrollbar track + padding gap
             let reserved = 1 + self.scrollbar_padding;
@@ -3437,7 +3441,7 @@ impl WidgetRef for &TextArea {
         let lines = self.wrapped_lines(cw);
         self.render_lines(content_area, buf, &lines, 0..lines.len());
         if needs_sb {
-            self.render_scrollbar(area, buf, lines.len() as u16, area.height, 0);
+            self.render_scrollbar(area, buf, row_count(lines.len()), area.height, 0);
         }
     }
 }
@@ -3453,10 +3457,12 @@ impl StatefulWidgetRef for &TextArea {
         state.scroll = scroll;
 
         let start = scroll as usize;
-        let end = (scroll + area.height).min(lines.len() as u16) as usize;
+        let end = scroll
+            .saturating_add(area.height)
+            .min(row_count(lines.len())) as usize;
         self.render_lines(content_area, buf, &lines, start..end);
         if needs_sb {
-            self.render_scrollbar(area, buf, lines.len() as u16, area.height, scroll);
+            self.render_scrollbar(area, buf, row_count(lines.len()), area.height, scroll);
         }
     }
 }
@@ -3795,6 +3801,11 @@ pub(crate) mod perf_counters {
     pub fn take(counter: &'static std::thread::LocalKey<Cell<usize>>) -> usize {
         counter.with(|c| c.replace(0))
     }
+}
+
+/// Row count as a `u16`, clamped: past 65,535 rows a plain cast would wrap and give a wrong height and scroll.
+fn row_count(rows: usize) -> u16 {
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]

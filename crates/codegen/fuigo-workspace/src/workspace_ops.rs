@@ -47,9 +47,9 @@ pub use fuigo_workspace_types::rpc::hooks::{
 pub use fuigo_workspace_types::rpc::hunks::{
     BulkHunkActionResponse, FileContentEntryWire, FileContentStatusWire, FileContentViewWire,
     FileSummary, FilteredHunksResponse, HunkActionKind, HunkActionReq, HunkActionResponse,
-    HunkAllActionReq, HunkFileActionReq, HunkGetAllFileContentsReq, HunkGetAllHunksReq,
-    HunkGetFileSummariesReq, HunkGetFilteredHunksReq, HunkGetSessionSummaryReq,
-    HunkGetStagedFilesReq, HunkLineInfoWire, HunkSingleActionReq, HunkSourceWire,
+    HunkAllActionReq, HunkConflictWire, HunkFileActionReq, HunkGetAllFileContentsReq,
+    HunkGetAllHunksReq, HunkGetFileSummariesReq, HunkGetFilteredHunksReq, HunkGetSessionSummaryReq,
+    HunkGetStagedFilesReq, HunkLineInfoWire, HunkRejectSource, HunkSingleActionReq, HunkSourceWire,
     HunkTurnActionReq, HunkWire, SessionStatsWire, SessionSummaryWire, TurnSummaryWire,
 };
 pub use fuigo_workspace_types::rpc::repos::{
@@ -246,6 +246,107 @@ fn tracker_action(kind: HunkActionKind) -> fuigo_hunk_tracker::types::HunkAction
         HunkActionKind::Reject => fuigo_hunk_tracker::types::HunkAction::Reject,
     }
 }
+/// A tracker action's outcome as sent over the wire.
+struct HunkOutcome {
+    affected: Vec<String>,
+    conflicts: Vec<HunkConflictWire>,
+    unknown_base: Vec<String>,
+    failed: Vec<String>,
+}
+
+/// A refusal becomes response fields only for a caller that reads them;
+/// for any other it stays an error, so it is never taken for success.
+fn hunk_outcome(
+    result: Result<Vec<fuigo_hunk_tracker::types::HunkId>, fuigo_hunk_tracker::HunkActionError>,
+    report_conflicts: bool,
+) -> WorkspaceResult<HunkOutcome> {
+    let ids = |ids: Vec<fuigo_hunk_tracker::types::HunkId>| {
+        ids.iter().map(|id| id.as_str().to_owned()).collect()
+    };
+    let path = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+    let refused = |conflicts: Vec<fuigo_hunk_tracker::RejectConflict>,
+                   unknown_base: Vec<std::path::PathBuf>,
+                   affected,
+                   failed| HunkOutcome {
+        affected: ids(affected),
+        conflicts: conflicts
+            .into_iter()
+            .map(|c| HunkConflictWire {
+                path: path(c.path),
+                hash: c.hash,
+            })
+            .collect(),
+        unknown_base: unknown_base.into_iter().map(path).collect(),
+        failed,
+    };
+    match result {
+        Ok(affected) => Ok(HunkOutcome {
+            affected: ids(affected),
+            conflicts: Vec::new(),
+            unknown_base: Vec::new(),
+            failed: Vec::new(),
+        }),
+        Err(fuigo_hunk_tracker::HunkActionError::Refused {
+            conflicts,
+            unknown_base,
+            affected,
+        }) if report_conflicts => Ok(refused(conflicts, unknown_base, affected, Vec::new())),
+        Err(fuigo_hunk_tracker::HunkActionError::Failed {
+            failures,
+            conflicts,
+            unknown_base,
+            affected,
+        }) if report_conflicts => {
+            let reasons = failures.into_iter().map(|(_, reason)| reason).collect();
+            Ok(refused(conflicts, unknown_base, affected, reasons))
+        }
+        Err(e) => Err(WorkspaceError::HunkActionFailed(e.to_string())),
+    }
+}
+
+/// Reject anyway. Only approved files are written, so writing none and refusing none is a failure.
+async fn force_reject(
+    tracker: &fuigo_hunk_tracker::HunkTrackerHandle,
+    action: HunkActionKind,
+    approved: &[HunkConflictWire],
+    report_conflicts: bool,
+) -> WorkspaceResult<HunkOutcome> {
+    if action != HunkActionKind::Reject {
+        return Err(WorkspaceError::InvalidHunkAction(
+            "force applies only to reject".into(),
+        ));
+    }
+    let approved = approved
+        .iter()
+        .map(|c| fuigo_hunk_tracker::RejectConflict {
+            path: std::path::PathBuf::from(&c.path),
+            hash: c.hash.clone(),
+        })
+        .collect();
+    let outcome = hunk_outcome(tracker.force_reject(approved).await, report_conflicts)?;
+    if outcome.affected.is_empty()
+        && outcome.conflicts.is_empty()
+        && outcome.unknown_base.is_empty()
+        && outcome.failed.is_empty()
+    {
+        return Err(WorkspaceError::HunkActionFailed(
+            "Nothing was rejected: the approved files have no pending agent changes".into(),
+        ));
+    }
+    Ok(outcome)
+}
+
+impl From<HunkOutcome> for BulkHunkActionResponse {
+    fn from(o: HunkOutcome) -> Self {
+        Self {
+            affected: o.affected,
+            conflicts: o.conflicts,
+            unknown_base: o.unknown_base,
+            failed: o.failed,
+        }
+    }
+}
+
 /// Access the per-session hunk tracker; the op must carry a session.
 fn session_tracker(
     ws: &WorkspaceHandle,
@@ -744,7 +845,10 @@ impl WorkspaceOp for WorktreeDbRebuildReq {
         _ws: &WorkspaceHandle,
         _session_id: Option<&str>,
     ) -> WorkspaceResult<Self::Response> {
-        let report = crate::worktree::worktree_db_rebuild()
+        // SQLite and file I/O: off the async worker threads
+        let report = tokio::task::spawn_blocking(crate::worktree::worktree_db_rebuild)
+            .await
+            .map_err(|e| WorkspaceError::HubError(e.to_string()))?
             .map_err(|e| WorkspaceError::HubError(e.to_string()))?;
         serde_json::to_value(report).map_err(|e| WorkspaceError::HubError(e.to_string()))
     }
@@ -772,11 +876,15 @@ impl WorkspaceOp for HunkSingleActionReq {
     ) -> WorkspaceResult<Self::Response> {
         let hunk_id = fuigo_hunk_tracker::types::HunkId::from_string(self.action.hunk_id.clone());
         let hunk_action = tracker_action(self.action.action);
-        session_tracker(ws, session_id)?
+        let result = session_tracker(ws, session_id)?
             .hunk_action(hunk_id, hunk_action)
-            .await
-            .map_err(|e| WorkspaceError::HunkActionFailed(e.to_string()))?;
-        Ok(HunkActionResponse {})
+            .await;
+        let outcome = hunk_outcome(result.map(|()| Vec::new()), self.report_conflicts)?;
+        Ok(HunkActionResponse {
+            conflicts: outcome.conflicts,
+            unknown_base: outcome.unknown_base,
+            failed: outcome.failed,
+        })
     }
 }
 #[async_trait]
@@ -786,14 +894,20 @@ impl WorkspaceOp for HunkFileActionReq {
         ws: &WorkspaceHandle,
         session_id: Option<&str>,
     ) -> WorkspaceResult<Self::Response> {
-        let hunk_action = tracker_action(self.action);
-        let affected = session_tracker(ws, session_id)?
-            .file_action(std::path::PathBuf::from(&self.path), hunk_action)
-            .await
-            .map_err(|e| WorkspaceError::HunkActionFailed(e.to_string()))?;
-        Ok(BulkHunkActionResponse {
-            affected: affected.iter().map(|id| id.as_str().to_owned()).collect(),
-        })
+        let tracker = session_tracker(ws, session_id)?;
+        if self.force {
+            return force_reject(&tracker, self.action, &self.approved, self.report_conflicts)
+                .await
+                .map(Into::into);
+        }
+        let path = std::path::PathBuf::from(&self.path);
+        let result =
+            if self.action == HunkActionKind::Reject && self.source == HunkRejectSource::All {
+                tracker.reject_all_sources(Some(path)).await
+            } else {
+                tracker.file_action(path, tracker_action(self.action)).await
+            };
+        hunk_outcome(result, self.report_conflicts).map(Into::into)
     }
 }
 #[async_trait]
@@ -803,14 +917,16 @@ impl WorkspaceOp for HunkTurnActionReq {
         ws: &WorkspaceHandle,
         session_id: Option<&str>,
     ) -> WorkspaceResult<Self::Response> {
-        let hunk_action = tracker_action(self.action);
-        let affected = session_tracker(ws, session_id)?
-            .turn_action(self.prompt_index, hunk_action)
-            .await
-            .map_err(|e| WorkspaceError::HunkActionFailed(e.to_string()))?;
-        Ok(BulkHunkActionResponse {
-            affected: affected.iter().map(|id| id.as_str().to_owned()).collect(),
-        })
+        let tracker = session_tracker(ws, session_id)?;
+        if self.force {
+            return force_reject(&tracker, self.action, &self.approved, self.report_conflicts)
+                .await
+                .map(Into::into);
+        }
+        let result = tracker
+            .turn_action(self.prompt_index, tracker_action(self.action))
+            .await;
+        hunk_outcome(result, self.report_conflicts).map(Into::into)
     }
 }
 #[async_trait]
@@ -820,14 +936,19 @@ impl WorkspaceOp for HunkAllActionReq {
         ws: &WorkspaceHandle,
         session_id: Option<&str>,
     ) -> WorkspaceResult<Self::Response> {
-        let hunk_action = tracker_action(self.action);
-        let affected = session_tracker(ws, session_id)?
-            .all_action(hunk_action)
-            .await
-            .map_err(|e| WorkspaceError::HunkActionFailed(e.to_string()))?;
-        Ok(BulkHunkActionResponse {
-            affected: affected.iter().map(|id| id.as_str().to_owned()).collect(),
-        })
+        let tracker = session_tracker(ws, session_id)?;
+        if self.force {
+            return force_reject(&tracker, self.action, &self.approved, self.report_conflicts)
+                .await
+                .map(Into::into);
+        }
+        let result =
+            if self.action == HunkActionKind::Reject && self.source == HunkRejectSource::All {
+                tracker.reject_all_sources(None).await
+            } else {
+                tracker.all_action(tracker_action(self.action)).await
+            };
+        hunk_outcome(result, self.report_conflicts).map(Into::into)
     }
 }
 #[async_trait]
@@ -1165,7 +1286,14 @@ fn resolve_index_for_workspace(
     std::path::PathBuf,
 )> {
     let index_root = index_root_for(ws, root)?;
-    let (handle, _was_new) = ws.get_or_create_codebase_index(index_root.clone());
+    let (handle, _was_new) = ws
+        .get_or_create_codebase_index(index_root.clone())
+        .ok_or_else(|| {
+            WorkspaceError::HubError(format!(
+                "code navigation waits for folder trust: {}",
+                index_root.display()
+            ))
+        })?;
     Ok((handle, index_root))
 }
 fn resolve_index_for_file(
@@ -1368,9 +1496,14 @@ impl WorkspaceOp for WorktreeListReq {
         _ws: &WorkspaceHandle,
         _session_id: Option<&str>,
     ) -> WorkspaceResult<Self::Response> {
-        let records =
-            crate::worktree::list_worktrees(self.repo.as_deref(), &self.types, self.include_all)
-                .map_err(|e| WorkspaceError::HubError(e.to_string()))?;
+        let (repo, types, include_all) = (self.repo.clone(), self.types.clone(), self.include_all);
+        // SQLite and file I/O: off the async worker threads
+        let records = tokio::task::spawn_blocking(move || {
+            crate::worktree::list_worktrees(repo.as_deref(), &types, include_all)
+        })
+        .await
+        .map_err(|e| WorkspaceError::HubError(e.to_string()))?
+        .map_err(|e| WorkspaceError::HubError(e.to_string()))?;
         serde_json::to_value(records).map_err(|e| WorkspaceError::HubError(e.to_string()))
     }
 }
@@ -1381,7 +1514,10 @@ impl WorkspaceOp for WorktreeShowReq {
         _ws: &WorkspaceHandle,
         _session_id: Option<&str>,
     ) -> WorkspaceResult<Self::Response> {
-        let record = crate::worktree::show_worktree(&self.id_or_path)
+        let id = self.id_or_path.clone();
+        let record = tokio::task::spawn_blocking(move || crate::worktree::show_worktree(&id))
+            .await
+            .map_err(|e| WorkspaceError::HubError(e.to_string()))?
             .map_err(|e| WorkspaceError::HubError(e.to_string()))?;
         serde_json::to_value(record).map_err(|e| WorkspaceError::HubError(e.to_string()))
     }
@@ -1461,7 +1597,9 @@ impl WorkspaceOp for WorktreeDbStatsReq {
         _ws: &WorkspaceHandle,
         _session_id: Option<&str>,
     ) -> WorkspaceResult<Self::Response> {
-        let stats = crate::worktree::worktree_db_stats()
+        let stats = tokio::task::spawn_blocking(crate::worktree::worktree_db_stats)
+            .await
+            .map_err(|e| WorkspaceError::HubError(e.to_string()))?
             .map_err(|e| WorkspaceError::HubError(e.to_string()))?;
         serde_json::to_value(stats).map_err(|e| WorkspaceError::HubError(e.to_string()))
     }
@@ -1869,6 +2007,7 @@ mod tests {
         assert!(flag.is_set(), "the bind leaves the flag as it was");
     }
     use super::*;
+    use std::path::PathBuf;
     /// Pins these workspace methods' `workspace.*` wire names.
     /// The request types live in `fuigo-workspace-types`, re-exported here for existing call sites.
     /// The gateway's typed dispatch in `workspace_typed/` consumes them without depending on this crate.
@@ -2147,15 +2286,16 @@ mod tests {
     }
     #[test]
     fn hunk_action_response_round_trip() {
-        let resp = HunkActionResponse {};
+        let resp = HunkActionResponse::default();
         let json = serde_json::to_value(&resp).unwrap();
         let recovered: HunkActionResponse = serde_json::from_value(json).unwrap();
-        assert_eq!(format!("{recovered:?}"), "HunkActionResponse");
+        assert!(recovered.conflicts.is_empty() && recovered.unknown_base.is_empty());
     }
     #[test]
     fn bulk_hunk_action_response_round_trip() {
         let resp = BulkHunkActionResponse {
             affected: vec!["hunk-1".into(), "hunk-2".into()],
+            ..Default::default()
         };
         let json = serde_json::to_value(&resp).unwrap();
         let recovered: BulkHunkActionResponse = serde_json::from_value(json).unwrap();
@@ -2853,5 +2993,206 @@ mod tests {
         assert_eq!(index_root_for(&handle, Some(window_a)).unwrap(), window_a);
         assert_eq!(index_root_for(&handle, Some(window_b)).unwrap(), window_b);
         assert_ne!(index_root_for(&handle, None).unwrap(), window_a);
+    }
+
+    // ── hunk reject over the RPC ──────────────────────────────────────
+
+    /// A tracker on a temp dir, bound as session `hunks`. `a.txt` held `before`, then the agent wrote `after`.
+    fn agent_edit(before: Option<&str>, after: &str) -> (tempfile::TempDir, WorkspaceOps, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dunce::canonicalize(dir.path()).expect("canonicalize");
+        let path = cwd.join("a.txt");
+        std::fs::write(&path, after).expect("write");
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let tracker = fuigo_hunk_tracker::HunkTrackerActor::spawn(
+            "hunks".into(),
+            cwd.clone(),
+            event_tx,
+            fuigo_hunk_tracker::TrackingMode::AgentOnly,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        tracker.record_agent_write(
+            path.clone(),
+            after.into(),
+            0,
+            before.map(str::to_owned),
+            false,
+        );
+        let ops = WorkspaceOps::for_test_in(&cwd);
+        ops.bind_local_session(
+            "hunks",
+            cwd,
+            tracker,
+            std::sync::Arc::new(fuigo_tools::registry::types::FinalizedToolset::empty_for_test()),
+            None,
+            crate::permission::PeerInfluence::new(),
+        )
+        .expect("bind");
+        (dir, ops, path)
+    }
+
+    fn reject_file(path: &std::path::Path, approved: Vec<HunkConflictWire>) -> HunkFileActionReq {
+        HunkFileActionReq {
+            path: path.to_string_lossy().into_owned(),
+            action: HunkActionKind::Reject,
+            source: HunkRejectSource::Agent,
+            force: !approved.is_empty(),
+            approved,
+            report_conflicts: true,
+        }
+    }
+
+    async fn run<Op: WorkspaceOp>(ops: &WorkspaceOps, op: Op) -> WorkspaceResult<Op::Response> {
+        ops.dispatch(&op, Some("hunks")).await
+    }
+
+    fn read(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).expect("read")
+    }
+
+    #[tokio::test]
+    async fn refused_reject_reports_conflicts_and_reject_anyway_replaces_what_was_shown() {
+        let (_dir, ops, path) = agent_edit(Some("one\ntwo\n"), "agent\ntwo\n");
+        std::fs::write(&path, "mine\ntwo\n").expect("user edit");
+
+        // A caller that cannot read conflicts must see a failure, never success.
+        let old = HunkFileActionReq {
+            report_conflicts: false,
+            ..reject_file(&path, vec![])
+        };
+        assert!(matches!(
+            run(&ops, old).await,
+            Err(WorkspaceError::HunkActionFailed(_))
+        ));
+
+        let refused = run(&ops, reject_file(&path, vec![]))
+            .await
+            .expect("conflicts");
+        assert!(refused.affected.is_empty());
+        assert_eq!(refused.conflicts.len(), 1);
+        assert_eq!(refused.conflicts[0].path, path.to_string_lossy());
+        assert_eq!(read(&path), "mine\ntwo\n");
+
+        // The file moved between the ask and the answer: ask again, with the new hash.
+        std::fs::write(&path, "mine again\ntwo\n").expect("second edit");
+        let again = run(&ops, reject_file(&path, refused.conflicts.clone()))
+            .await
+            .expect("conflicts");
+        assert_eq!(again.conflicts.len(), 1);
+        assert_ne!(again.conflicts[0].hash, refused.conflicts[0].hash);
+        assert_eq!(read(&path), "mine again\ntwo\n");
+
+        let done = run(&ops, reject_file(&path, again.conflicts))
+            .await
+            .expect("forced");
+        assert!(!done.affected.is_empty() && done.conflicts.is_empty());
+        assert_eq!(read(&path), "one\ntwo\n");
+
+        // Nothing left to reject, so a repeat wrote nothing and says exactly that.
+        let repeat = run(&ops, reject_file(&path, refused.conflicts))
+            .await
+            .expect("answered");
+        assert!(repeat.affected.is_empty() && repeat.unknown_base.is_empty());
+        assert_eq!(repeat.failed.len(), 1, "{:?}", repeat.failed);
+        assert!(repeat.failed[0].contains("no agent change is left"));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_does_not_hide_the_conflict_in_another() {
+        let (_dir, ops, path) = agent_edit(Some("one\n"), "agent\n");
+        let broken = path.with_file_name("b.txt");
+        std::fs::write(&broken, "agent\n").expect("write");
+        let WorkspaceOps::Local { handle } = &ops else {
+            panic!("local ops");
+        };
+        session_tracker(handle, Some("hunks"))
+            .expect("tracker")
+            .record_agent_write(
+                broken.clone(),
+                "agent\n".into(),
+                0,
+                Some("one\n".into()),
+                false,
+            );
+        run(&ops, HunkGetAllHunksReq {}).await.expect("recorded");
+        std::fs::write(&path, "mine\n").expect("user edit");
+        // A directory in the file's place: reading it fails, even for root.
+        std::fs::remove_file(&broken).expect("remove");
+        std::fs::create_dir(&broken).expect("dir");
+
+        let answer = run(
+            &ops,
+            HunkAllActionReq {
+                action: HunkActionKind::Reject,
+                source: HunkRejectSource::Agent,
+                force: false,
+                approved: vec![],
+                report_conflicts: true,
+            },
+        )
+        .await
+        .expect("answered");
+        assert_eq!(answer.conflicts.len(), 1);
+        assert_eq!(answer.failed.len(), 1, "{:?}", answer.failed);
+        assert!(answer.failed[0].contains("b.txt"), "{:?}", answer.failed);
+    }
+
+    #[tokio::test]
+    async fn refused_single_hunk_reports_the_conflict() {
+        let (_dir, ops, path) = agent_edit(Some("one\ntwo\n"), "agent\ntwo\n");
+        let hunk_id = run(&ops, HunkGetAllHunksReq {}).await.expect("hunks")[0]
+            .id
+            .clone();
+        std::fs::write(&path, "mine\ntwo\n").expect("user edit");
+        let op = HunkSingleActionReq {
+            action: HunkActionReq {
+                hunk_id,
+                action: HunkActionKind::Reject,
+            },
+            report_conflicts: true,
+        };
+        let refused = run(&ops, op).await.expect("conflicts");
+        assert_eq!(refused.conflicts.len(), 1);
+        assert_eq!(read(&path), "mine\ntwo\n");
+    }
+
+    /// An agent overwrite of a file whose old content nobody has (not text, not in git).
+    #[tokio::test]
+    async fn unknown_base_is_reported_and_the_file_left_alone() {
+        let (_dir, ops, path) = agent_edit(None, "agent\n");
+        let refused = run(&ops, reject_file(&path, vec![]))
+            .await
+            .expect("unknown base");
+        assert_eq!(
+            refused.unknown_base,
+            vec![path.to_string_lossy().into_owned()]
+        );
+        assert!(refused.affected.is_empty() && refused.conflicts.is_empty());
+        assert_eq!(read(&path), "agent\n");
+    }
+
+    #[tokio::test]
+    async fn reject_source_all_undoes_the_users_hunks_too() {
+        let before = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+        for (source, expected) in [
+            (HunkRejectSource::Agent, "1\n2\n3\n4\n5\n6\n7\n8\nmine\n"),
+            (HunkRejectSource::All, before),
+        ] {
+            let (_dir, ops, path) = agent_edit(Some(before), "agent\n2\n3\n4\n5\n6\n7\n8\n9\n");
+            std::fs::write(&path, "agent\n2\n3\n4\n5\n6\n7\n8\nmine\n").expect("user edit");
+            let op = HunkAllActionReq {
+                action: HunkActionKind::Reject,
+                source,
+                force: false,
+                approved: vec![],
+                report_conflicts: true,
+            };
+            // Tell the tracker about the save, as the file watcher does.
+            let local = ops.workspace_handle().expect("local");
+            let tracker = session_tracker(local, Some("hunks")).expect("tracker");
+            tracker.handle_file_change(path.clone());
+            run(&ops, op).await.expect("reject");
+            assert_eq!(read(&path), expected, "{source:?}");
+        }
     }
 }

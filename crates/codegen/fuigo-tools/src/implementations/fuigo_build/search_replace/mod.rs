@@ -161,7 +161,7 @@ pub(crate) async fn run_search_replace(
         .get::<fuigo_tool_runtime::BehaviorVersion>()
         .map(|v| v.0.clone());
     let tool_call_id = ctx.call_id.as_str().to_owned();
-    let (cwd, display_cwd, fs, notification_handle, hints_enabled);
+    let (cwd, display_cwd, fs, notification_handle, hints_enabled, hint_deny_globs);
     {
         let res = resources.lock().await;
         cwd = match cwd_override {
@@ -172,6 +172,7 @@ pub(crate) async fn run_search_replace(
         fs = res.require::<FileSystem>()?.0.clone();
         notification_handle = res.require::<NotificationHandle>()?.0.clone();
         hints_enabled = res.get::<PathNotFoundHints>().is_some_and(|h| h.0);
+        hint_deny_globs = crate::types::resources::deny_read_globs_for_call(ctx, &res);
     }
     let resolved = resolve_model_path(&cwd, display_cwd.as_deref(), &input.file_path);
     let logical = resolved.clone();
@@ -247,6 +248,7 @@ pub(crate) async fn run_search_replace(
             &cwd,
             display_cwd.as_deref(),
             hints_enabled,
+            &hint_deny_globs,
             empty_old_string_does_not_override,
         )
         .await?
@@ -261,6 +263,7 @@ pub(crate) async fn run_search_replace(
             &cwd,
             display_cwd.as_deref(),
             hints_enabled,
+            &hint_deny_globs,
             is_legacy,
             include_user_edit_hint,
         )
@@ -337,6 +340,7 @@ async fn handle_new_file_creation(
     cwd: &std::path::Path,
     display_cwd: Option<&std::path::Path>,
     hints_enabled: bool,
+    hint_deny_globs: &[String],
     empty_old_string_does_not_override: bool,
 ) -> Result<SearchReplaceOutput, fuigo_tool_runtime::ToolError> {
     // One bounded read serves both the exists check and the prior-state snapshot (audit S4-F7).
@@ -351,7 +355,13 @@ async fn handle_new_file_creation(
     {
         return Ok(SearchReplaceOutput::InvalidInput(msg));
     }
-    let file_exists = read.as_ref().is_ok_and(|bytes| !bytes.is_empty());
+    // Under the guard only an empty or missing file counts as absent: one that cannot be read may hold content.
+    let file_exists = match &read {
+        Ok(bytes) => !bytes.is_empty(),
+        Err(e) => e
+            .io_error_kind()
+            .is_some_and(|k| k != std::io::ErrorKind::NotFound),
+    };
     // Snapshot the true prior state: an empty or non-UTF-8 file is not a new file (audit S4-F3).
     let prior = crate::notification::types::PriorContent::from_read(read);
     if file_exists && empty_old_string_does_not_override {
@@ -384,6 +394,7 @@ async fn handle_new_file_creation(
                         cwd,
                         &display_dcwd,
                         hints_enabled,
+                        hint_deny_globs,
                     )
                     .await;
                     SearchReplaceOutput::FileNotFound(msg)
@@ -428,6 +439,8 @@ async fn handle_new_file_creation(
         context_before: String::new(),
         context_after: String::new(),
         line_prefix: String::new(),
+        old_ends_without_newline: SearchReplaceEditDetail::ends_without_newline(&input.old_string),
+        new_ends_without_newline: SearchReplaceEditDetail::ends_without_newline(&input.new_string),
     }];
     Ok(SearchReplaceOutput::EditsApplied(
         SearchReplaceEditsApplied {
@@ -625,6 +638,7 @@ async fn handle_replacement(
     cwd: &std::path::Path,
     display_cwd: Option<&std::path::Path>,
     hints_enabled: bool,
+    hint_deny_globs: &[String],
     is_legacy: bool,
     include_user_edit_hint: bool,
 ) -> Result<SearchReplaceOutput, fuigo_tool_runtime::ToolError> {
@@ -647,6 +661,7 @@ async fn handle_replacement(
                             cwd,
                             &display_dcwd,
                             hints_enabled,
+                            hint_deny_globs,
                         )
                         .await;
                         SearchReplaceOutput::FileNotFound(msg)
@@ -795,7 +810,7 @@ async fn handle_replacement(
             replace_all_name
         )));
     }
-    let (new_text, new_positions) = if used_normalized_fallback {
+    let (new_text, new_positions, old_lens) = if used_normalized_fallback {
         let normalized_matches =
             match find_normalized_match_positions(&match_text, &input.old_string) {
                 NormalizedMatchResult::Matches(m) => m,
@@ -811,14 +826,18 @@ async fn handle_replacement(
                     ));
                 }
             };
-        replace_normalized_matches(&match_text, &normalized_matches, &input.new_string)
+        let (text, at) =
+            replace_normalized_matches(&match_text, &normalized_matches, &input.new_string);
+        let lens: Vec<usize> = normalized_matches.iter().map(|m| m.original_len).collect();
+        (text, at, lens)
     } else {
-        replace_using_positions(
+        let (text, at) = replace_using_positions(
             &match_text,
             &positions,
             &input.old_string,
             &input.new_string,
-        )
+        );
+        (text, at, vec![input.old_string.len(); positions.len()])
     };
     let write_text = if has_crlf {
         restore_mixed_line_endings(&old_text, &match_text, &new_text)
@@ -855,11 +874,13 @@ async fn handle_replacement(
         is_new_file: false,
         identity,
     });
+    // The raw texts keep the file's own line endings, which a copied patch needs in order to apply.
     let edits = build_edit_details(
-        &new_text,
-        &input.old_string,
-        &input.new_string,
+        (&match_text, &old_text),
+        (&new_text, &write_text),
         &new_positions,
+        &old_lens,
+        input.new_string.len(),
         CONTEXT_LINES,
     );
     let (tool_output_for_prompt, tool_output_for_prompt_concise) = if new_positions.len() == 1 {
@@ -1714,6 +1735,62 @@ mod tests {
             }
             other => panic!("Expected FileAlreadyExists, got {:?}", other),
         }
+    }
+    /// A file system that cannot read any file (e.g. a write-only file), to check the guard below.
+    struct Unreadable;
+    #[async_trait::async_trait]
+    impl crate::computer::types::AsyncFileSystem for Unreadable {
+        async fn read_file(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<Vec<u8>, crate::computer::types::ComputerError> {
+            Err(crate::computer::types::ComputerError::io_with_kind(
+                "injected read failure",
+                std::io::ErrorKind::PermissionDenied,
+            ))
+        }
+        async fn write_file(
+            &self,
+            path: &std::path::Path,
+            data: &[u8],
+        ) -> Result<(), crate::computer::types::ComputerError> {
+            LocalFs.write_file(path, data).await
+        }
+        async fn delete_file(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<(), crate::computer::types::ComputerError> {
+            LocalFs.delete_file(path).await
+        }
+    }
+    /// Under the guard, a file that cannot be read is not taken for an absent one and overwritten.
+    #[tokio::test]
+    async fn empty_old_string_guard_does_not_overwrite_an_unreadable_file() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("existing.txt"), "existing content\n").unwrap();
+        let mut resources = test_resources(tmp.path());
+        resources.insert(FileSystem(Arc::new(Unreadable)));
+        resources.insert(Params(SearchReplaceParams {
+            skip_read_before_edit: true,
+            empty_old_string_does_not_override: true,
+            ..Default::default()
+        }));
+        let input = make_input("existing.txt", "", "replacement content\n");
+        let result = fuigo_tool_runtime::Tool::run(
+            &SearchReplaceTool,
+            test_ctx(resources.into_shared()),
+            input,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, SearchReplaceOutput::FileAlreadyExists(_)),
+            "{result:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("existing.txt")).unwrap(),
+            "existing content\n"
+        );
     }
     #[tokio::test]
     async fn empty_old_string_creates_new_file_even_with_override_guard() {

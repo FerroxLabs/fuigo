@@ -48,6 +48,7 @@ pub const IDLE_TIMEOUT_MAX_ATTEMPTS: u32 = 2;
 
 /// The attempt budget [`classify_error`] applies to `err`.
 /// It is the configured `max_retries`, lowered to [`EMPTY_RESPONSE_MAX_ATTEMPTS`] for `SamplingError::EmptyResponse`.
+/// A Flux refusal in `refusal::BOUNDED` is lowered to `refusal::BOUNDED_ATTEMPTS`.
 /// Like `max_retries` it counts attempts including the original, so `Retrying` events report `attempt/effective`.
 /// A lower configured budget (`FUIGO_MAX_RETRIES`, `max_retries`) always wins; the cap never raises it.
 /// The one budget it does not bound is a think-only reply's on Chat Completions ([`THINK_ONLY_MAX_ATTEMPTS`]).
@@ -55,7 +56,8 @@ pub fn effective_max_retries(err: &SamplingError, max_retries: u32) -> u32 {
     match err {
         SamplingError::EmptyResponse { .. } => max_retries.min(EMPTY_RESPONSE_MAX_ATTEMPTS),
         SamplingError::IdleTimeout { .. } => max_retries.min(IDLE_TIMEOUT_MAX_ATTEMPTS),
-        _ => max_retries,
+        _ => fuigo_sampling_types::refusal::bounded_attempts(&err.upstream())
+            .map_or(max_retries, |cap| max_retries.min(cap)),
     }
 }
 
@@ -235,6 +237,25 @@ pub enum RetryDecision {
     Fatal(SamplingError),
 }
 
+/// The attempt cap for a 429: the lower of `max_retries` and the rate-limit threshold, which Flux's
+/// `provider_rate_limited` raises to `BOUNDED_ATTEMPTS` unless rate-limit retries are off.
+pub fn rate_limit_attempts(
+    err: &SamplingError,
+    max_retries: u32,
+    rate_limit_threshold: u32,
+) -> u32 {
+    let threshold = if rate_limit_threshold > RATE_LIMIT_RETRY_DISABLED
+        && fuigo_sampling_types::refusal::named_code(&err.upstream())
+            == Some("provider_rate_limited")
+    {
+        // Never lowers a count the user raised.
+        rate_limit_threshold.max(fuigo_sampling_types::refusal::BOUNDED_ATTEMPTS)
+    } else {
+        rate_limit_threshold
+    };
+    max_retries.min(threshold)
+}
+
 pub fn classify_error(
     err: &SamplingError,
     retry_count: u32,
@@ -296,7 +317,9 @@ pub fn classify_error(
 
     if err.is_rate_limited() {
         let next_attempt = retry_count + 1;
-        if next_attempt >= max_retries.min(rate_limit_threshold) {
+        // Flux expects `provider_rate_limited` to clear within its Retry-After, so it gets a few tries
+        // unless rate-limit retries were turned off.
+        if next_attempt >= rate_limit_attempts(err, max_retries, rate_limit_threshold) {
             return RetryDecision::Fatal(clone_error(err));
         }
         // `> 0` is a floor, not a formality: a zero backoff here is an
@@ -305,10 +328,12 @@ pub fn classify_error(
         // that reaches this. `retry_after_or_backoff` filters the same way; the
         // raw value is kept (not jittered or capped at `MAX_RETRY_BACKOFF`)
         // because a rate limit's server-stated wait must be honoured in full.
-        let backoff = err
-            .retry_after()
-            .filter(|secs| *secs > 0)
-            .map(Duration::from_secs)
+        let backoff = fuigo_sampling_types::refusal::stated_wait(&err.upstream())
+            .or_else(|| {
+                err.retry_after()
+                    .filter(|secs| *secs > 0)
+                    .map(Duration::from_secs)
+            })
             .unwrap_or_else(|| retry_backoff_with_jitter(next_attempt));
         return RetryDecision::RetryWithBackoff {
             backoff,
@@ -318,19 +343,21 @@ pub fn classify_error(
 
     if err.is_retryable() {
         let next_attempt = retry_count + 1;
-        if next_attempt >= max_retries {
+        if next_attempt >= effective_max_retries(err, max_retries) {
             return RetryDecision::Fatal(clone_error(err));
         }
+        let wait = || {
+            fuigo_sampling_types::refusal::stated_wait(&err.upstream())
+                .unwrap_or_else(|| retry_after_or_backoff(next_attempt, err.retry_after()))
+        };
         if next_attempt == 1 {
             let backoff = match err {
                 SamplingError::Http(_) => jitter_backoff(TRANSPORT_REBUILD_BACKOFF),
-                _ => retry_after_or_backoff(next_attempt, err.retry_after()),
+                _ => wait(),
             };
             return RetryDecision::RetryWithClientRebuild { backoff };
         }
-        return RetryDecision::Retry {
-            backoff: retry_after_or_backoff(next_attempt, err.retry_after()),
-        };
+        return RetryDecision::Retry { backoff: wait() };
     }
 
     RetryDecision::Fatal(clone_error(err))
@@ -461,6 +488,24 @@ pub fn format_sampling_error(err: &SamplingError, retry_count: Option<u32>) -> S
         }
         SamplingError::Cancelled => format!("{}Request cancelled.", retry_prefix),
     }
+}
+
+/// `err` ended because its next stated wait would pass the session's cap: the same error, final.
+pub(crate) fn wait_over_error(err: &SamplingError) -> SamplingError {
+    let mut ended = clone_error(err);
+    match &mut ended {
+        SamplingError::Api {
+            upstream_details, ..
+        } => {
+            *upstream_details =
+                fuigo_sampling_types::refusal::end_wait_over(std::mem::take(upstream_details))
+        }
+        SamplingError::StreamError { upstream, .. } => {
+            *upstream = fuigo_sampling_types::refusal::end_wait_over(std::mem::take(upstream))
+        }
+        _ => {}
+    }
+    ended
 }
 
 pub(crate) fn clone_error(err: &SamplingError) -> SamplingError {

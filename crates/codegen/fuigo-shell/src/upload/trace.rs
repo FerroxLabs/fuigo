@@ -279,7 +279,7 @@ pub(crate) fn strip_url_credentials(url_str: &str) -> String {
 pub(crate) async fn resolve_git_repo_info(cwd: &str) -> (Option<String>, Option<String>) {
     let cwd = cwd.to_owned();
     tokio::task::spawn_blocking(move || {
-        let repo = git2::Repository::discover(&cwd).ok()?;
+        let repo = git2::Repository::discover(fuigo_paths::path_from_key(&cwd)).ok()?;
         let repo_root = repo.workdir().map(|p| p.to_string_lossy().to_string());
         let remote_url = repo
             .find_remote("origin")
@@ -293,7 +293,7 @@ pub(crate) async fn resolve_git_repo_info(cwd: &str) -> (Option<String>, Option<
     .unwrap_or((None, None))
 }
 fn classify_workspace(cwd: &str) -> String {
-    let path = std::path::Path::new(cwd);
+    let path: &std::path::Path = &fuigo_paths::path_from_key(cwd);
     if path.ancestors().any(|p| p.join(".git").exists()) {
         "git".to_owned()
     } else if fuigo_file_utils::workspace_classifier::is_project_dir(path) {

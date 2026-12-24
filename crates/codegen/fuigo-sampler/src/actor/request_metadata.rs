@@ -1,9 +1,12 @@
 //! Bounded detector metadata collected across one sampling request.
 
+use std::sync::{Arc, Mutex};
+
 use tokio::sync::oneshot;
 
 use fuigo_sampling_types::{ConversationResponse, SamplingError};
 
+use super::request_task::AccountingLedger;
 use crate::doom_loop::{MAX_COLLECTED_DOOM_LOOP_SIGNALS, MAX_DOOM_LOOP_SIGNAL_BYTES};
 use crate::handle::{CollectedSamplingResult, DoomLoopRecoveryAttempt};
 use crate::metrics::InferenceLatencyStats;
@@ -34,6 +37,7 @@ pub(crate) struct CompletionState {
     doom_loop_signals: Vec<String>,
     doom_loop_recovery_attempts: Vec<DoomLoopRecoveryAttempt>,
     attempts: u32,
+    pub(crate) accounting: Arc<Mutex<AccountingLedger>>,
 }
 
 impl CompletionState {
@@ -43,6 +47,7 @@ impl CompletionState {
             doom_loop_signals: Vec::new(),
             doom_loop_recovery_attempts: Vec::new(),
             attempts: 0,
+            accounting: Arc::default(),
         }
     }
 
@@ -80,6 +85,11 @@ impl CompletionState {
                 doom_loop_signals: std::mem::take(&mut self.doom_loop_signals),
                 doom_loop_recovery_attempts: std::mem::take(&mut self.doom_loop_recovery_attempts),
                 attempts: self.attempts,
+                accounting: self
+                    .accounting
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot(),
             });
         }
     }

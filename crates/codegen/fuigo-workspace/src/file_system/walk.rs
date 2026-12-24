@@ -125,16 +125,17 @@ pub(super) fn build_glob_overrides(
     exclude: &[String],
 ) -> ignore::overrides::Override {
     let mut ob = OverrideBuilder::new(base);
+    // In an override set a bare glob keeps matching paths and drops the rest; a `!` glob drops its matches
     for pat in include {
+        let _ = ob.add(pat);
+    }
+    for pat in exclude {
         let patt = if pat.starts_with('!') {
             pat.clone()
         } else {
-            format!("!{}", pat)
+            format!("!{pat}")
         };
         let _ = ob.add(&patt);
-    }
-    for pat in exclude {
-        let _ = ob.add(pat);
     }
     ob.build().unwrap_or_else(|_| {
         OverrideBuilder::new(base)
@@ -293,6 +294,19 @@ mod tests {
         // When max_bytes exceeds the hard server limit, the hard limit wins
         assert_eq!(clamp_read_length(None, u64::MAX), MAX_READ_BYTES);
         assert_eq!(clamp_read_length(Some(u64::MAX), u64::MAX), MAX_READ_BYTES);
+    }
+
+    /// An include glob keeps matching files and drops the rest; an exclude glob drops its matches.
+    #[test]
+    fn glob_overrides_include_keeps_and_exclude_drops() {
+        let base = Path::new("/base");
+        let include = build_glob_overrides(base, &["*.rs".to_owned()], &[]);
+        assert!(include.matched("a.rs", false).is_whitelist());
+        assert!(include.matched("b.txt", false).is_ignore());
+
+        let exclude = build_glob_overrides(base, &[], &["*.rs".to_owned()]);
+        assert!(exclude.matched("a.rs", false).is_ignore());
+        assert!(!exclude.matched("b.txt", false).is_ignore());
     }
 
     #[test]

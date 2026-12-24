@@ -155,19 +155,21 @@ fn trust_boundary_sources_are_not_discovery() {
     let dir = tmp.path().join("fuigo");
     std::fs::create_dir_all(&dir).unwrap();
     ensure_fuigo_trust_boundary_slots(&dir).unwrap();
+    // `lsp.json` and `mcp.json` are made too, so the set does not grow during a session
+    let files = TRUST_BOUNDARY_FILENAMES.len() + 2;
     // R-396(1): a missing or linked Remote slot is no source and no error.
     let sources = resolve_trust_boundary_sources(&dir).unwrap();
-    assert_eq!(sources.len(), TRUST_BOUNDARY_FILENAMES.len());
+    assert_eq!(sources.len(), files);
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(tmp.path(), dir.join(REMOTE_PAIRING_DIR)).unwrap();
         let sources = resolve_trust_boundary_sources(&dir).unwrap();
-        assert_eq!(sources.len(), TRUST_BOUNDARY_FILENAMES.len());
+        assert_eq!(sources.len(), files);
         std::fs::remove_file(dir.join(REMOTE_PAIRING_DIR)).unwrap();
     }
     std::fs::create_dir(dir.join(REMOTE_PAIRING_DIR)).unwrap();
     let sources = resolve_trust_boundary_sources(&dir).unwrap();
-    assert_eq!(sources.len(), TRUST_BOUNDARY_FILENAMES.len() + 1);
+    assert_eq!(sources.len(), files + 1);
     for name in TRUST_BOUNDARY_FILENAMES {
         let path = dir.join(name);
         let source = sources
@@ -185,6 +187,71 @@ fn trust_boundary_sources_are_not_discovery() {
     assert_eq!(remote.kind, GlobalHookSourceKind::TrustBoundaryDir);
     assert!(remote.is_dir());
     assert!(!remote.is_discovery_source());
+}
+
+/// A missing LSP or MCP server config is made holding an empty object, owner-only, so it can be write-denied from the
+/// start; an existing one keeps its bytes, and a linked one is left alone and skipped, never a refusal.
+#[test]
+fn missing_server_configs_are_seeded_and_existing_ones_kept() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("fuigo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let named = |name: &str| {
+        resolve_trust_boundary_sources(&dir)
+            .unwrap()
+            .iter()
+            .any(|s| s.path == dir.join(name) && s.kind == GlobalHookSourceKind::TrustBoundaryFile)
+    };
+    ensure_fuigo_hook_slots(&dir).unwrap();
+    for name in ["lsp.json", "mcp.json"] {
+        let text = std::fs::read_to_string(dir.join(name)).expect(name);
+        assert_eq!(text, "{}\n", "{name}");
+        assert!(named(name), "{name}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+    }
+    let own = r#"{"rust":{"command":"rust-analyzer"}}"#;
+    std::fs::write(dir.join("lsp.json"), own).unwrap();
+    std::fs::write(dir.join("mcp.json"), "").unwrap();
+    ensure_fuigo_hook_slots(&dir).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("lsp.json")).unwrap(), own);
+    assert_eq!(std::fs::read_to_string(dir.join("mcp.json")).unwrap(), "");
+    #[cfg(unix)]
+    {
+        let dotfile = tmp.path().join("dotfiles.json");
+        std::fs::remove_file(dir.join("lsp.json")).unwrap();
+        std::os::unix::fs::symlink(&dotfile, dir.join("lsp.json")).unwrap();
+        std::fs::hard_link(dir.join("mcp.json"), tmp.path().join("mcp-alias.json")).unwrap();
+        ensure_fuigo_hook_slots(&dir).unwrap();
+        assert!(
+            !dotfile.exists(),
+            "a dangling link is never written through"
+        );
+        assert!(!named("lsp.json") && !named("mcp.json"));
+    }
+}
+
+/// Only Fuigo's own untouched seed in the Fuigo home counts as no server config.
+#[test]
+fn only_the_seed_in_the_fuigo_home_is_an_empty_server_config() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join(".fuigo");
+    let other = tmp.path().join("repo/.fuigo");
+    std::fs::create_dir_all(&other).unwrap();
+    ensure_fuigo_hook_slots(&home).unwrap();
+    std::fs::write(other.join("lsp.json"), "{}\n").unwrap();
+    assert!(is_seeded_server_config(&home.join("lsp.json"), &home));
+    assert!(!is_seeded_server_config(&other.join("lsp.json"), &home));
+    assert!(!is_seeded_server_config(&other.join("mcp.json"), &home));
+    std::fs::write(home.join("lsp.json"), r#"{"x":{"command":"x"}}"#).unwrap();
+    assert!(!is_seeded_server_config(&home.join("lsp.json"), &home));
 }
 
 #[test]

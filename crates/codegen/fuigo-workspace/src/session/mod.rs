@@ -4,6 +4,7 @@ pub mod file_state;
 pub mod git;
 pub(crate) mod git_gate;
 pub mod jj;
+pub mod reject_write;
 pub mod shell_snapshot;
 pub(crate) mod swap_policy;
 pub mod tool_config;
@@ -317,6 +318,18 @@ impl WorkspaceSession {
         };
         let async_fs = AsyncFsWrapper::new(Arc::new(LocalFs::new(cwd.clone())));
         let file_state_tracker = Arc::new(FileStateTracker::new());
+        // A tracker shared with the shell brings the shell's writer, which tells
+        // the records its rewind reads.
+        let hunk_tracker = if hunk_tracker.has_reject_writer() {
+            hunk_tracker
+        } else {
+            let fs = async_fs.clone();
+            hunk_tracker.with_reject_writer(reject_write::reject_writer(
+                move || fs.root().to_path_buf(),
+                file_state_tracker.clone(),
+                |_| {},
+            ))
+        };
         let checkpoint_store =
             crate::session::checkpoint_store::CheckpointStore::new(&cwd, &session_id);
         Self {
@@ -667,6 +680,8 @@ pub struct WorkspaceShared {
     pub(crate) confine_fs_to_workspace_root: bool,
     /// See [`crate::config::WorkspaceConfig::sandbox`].
     pub(crate) sandbox: Option<Arc<crate::sandbox::WorkspaceSandbox>>,
+    /// See [`crate::config::WorkspaceConfig::env_policy`].
+    pub(crate) env_policy: Option<fuigo_tools::util::ShellEnvironmentPolicy>,
     /// Workspace root directory. Independent of any session; stored here so it survives session creation/deletion.
     pub(crate) root_cwd: std::path::PathBuf,
     pub(crate) sessions: RwLock<HashMap<String, Arc<WorkspaceSession>>>,
@@ -1073,7 +1088,7 @@ pub(crate) fn get_or_open_session_writer(
     }
     // at-rest: outside-roots the workspace server's own <workspace_home>/sessions tree (not <fuigo_home>; never retargeted); written through EventWriter/SessionWriter
     let sessions_root = workspace_home.join("sessions");
-    let dir = sessions_root.join(session_id);
+    let dir = sessions_root.join(tool_config::sanitize_session_id(session_id));
     let create = fuigo_config::create_dir_all_owner_only(&dir);
     fuigo_config::set_dir_owner_only(&sessions_root);
     if let Err(e) = create {
@@ -1213,5 +1228,19 @@ mod tests {
         assert_eq!(first["tool_name"], "before-restart");
         let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(second["tool_name"], "after-restart");
+    }
+    /// A session id is one path segment under `<home>/sessions`: `..` and `/` never reach outside it.
+    #[test]
+    fn session_writer_dir_stays_under_the_sessions_root() {
+        let home = tempfile::tempdir().unwrap();
+        let writers = dashmap::DashMap::new();
+        let _ = get_or_open_session_writer(true, &writers, home.path(), "../escaped");
+        assert!(!home.path().join("escaped").exists());
+        let names: Vec<_> = std::fs::read_dir(home.path().join("sessions"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(!names[0].contains(".."), "{names:?}");
     }
 }

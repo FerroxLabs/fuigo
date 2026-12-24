@@ -170,7 +170,8 @@ pub async fn commit(cwd: &Path, message: &str) -> Result<CommitResult> {
 pub async fn discard(cwd: &Path, paths: Option<Vec<String>>) -> Result<()> {
     match paths {
         Some(paths) if !paths.is_empty() => {
-            let mut args: Vec<&str> = vec!["restore"];
+            // `--`: a path that starts with `-` is a path, not an option
+            let mut args: Vec<&str> = vec!["restore", "--"];
             let refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
             args.extend(refs);
             jj_cli_mut(cwd, &args).await?;
@@ -221,4 +222,46 @@ pub async fn list_bookmarks(cwd: &Path) -> Result<GitBranchListData> {
         repo_root: root,
         branches,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Paths are passed after `--`, so a path that looks like an option is never read as one.
+    #[cfg(unix)]
+    #[test]
+    fn discard_passes_paths_after_a_separator() {
+        use std::os::unix::fs::PermissionsExt;
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.path().join("jj-calls.log");
+        let fake = bin.join("jj");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join(".jj")).unwrap();
+        let _env = crate::LockedTestEnv::lock().set("PATH", &bin);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(super::discard(
+                &repo,
+                Some(vec!["--from=@--".to_owned(), "a.txt".to_owned()]),
+            ))
+            .unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            calls.lines().any(|l| l == "restore -- --from=@-- a.txt"),
+            "calls: {calls:?}"
+        );
+    }
 }

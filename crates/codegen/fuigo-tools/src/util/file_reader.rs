@@ -83,6 +83,12 @@ pub async fn read_regular_file(path: &Path, max_bytes: Option<usize>) -> io::Res
     let mut file = options.open(path).await?;
     // The opened object decides, not the earlier stat.
     require_regular(&file.metadata().await?)?;
+    #[cfg(target_os = "linux")]
+    if fuigo_sandbox::watches_files() {
+        use std::os::fd::AsRawFd as _;
+        let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        crate::computer::guarded_fs::check_resolved(&opened, false)?;
+    }
     let expected = usize::try_from(metadata.len()).unwrap_or(0);
     match max_bytes {
         Some(max) => read_capped(file, max, expected).await,
@@ -90,6 +96,29 @@ pub async fn read_regular_file(path: &Path, max_bytes: Option<usize>) -> io::Res
             let mut bytes = Vec::with_capacity(expected);
             file.read_to_end(&mut bytes).await?;
             Ok(bytes)
+        }
+    }
+}
+
+/// [`read_regular_file`] through the session's file system where that can bound a read, so what it refuses is refused
+/// here too. A client's file system reads text only, so an image is read directly once it does not object.
+pub(crate) async fn read_reference(
+    fs: Option<&dyn crate::computer::types::AsyncFileSystem>,
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    match fs {
+        Some(fs) if fs.supports_bounded_read() => fs
+            .read_file_bounded(path, max_bytes)
+            .await
+            .map_err(|e| e.to_string()),
+        _ => {
+            if let Some(fs) = fs {
+                fs.check_direct_read(path).map_err(|e| e.to_string())?;
+            }
+            read_regular_file(path, Some(max_bytes))
+                .await
+                .map_err(|e| e.to_string())
         }
     }
 }

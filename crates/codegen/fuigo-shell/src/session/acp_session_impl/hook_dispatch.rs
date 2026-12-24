@@ -143,14 +143,37 @@ pub(super) fn hook_agent_prompt_refusal() -> (
     (PromptHook(Arc::new(refuse)), PermissionHookSlot::default())
 }
 
+/// The model of a `prompt` hook's call that was sent and whose usage is not recorded.
+type UnrecordedCall = Arc<parking_lot::Mutex<Option<String>>>;
+
+/// Records such a call as cut when the hook ends. The hook side holds it, so a timeout or a cancelled turn records it
+/// at once, before the turn's usage is read.
+struct RecordCutHookCall {
+    call: UnrecordedCall,
+    chat_state: fuigo_chat_state::ChatStateHandle,
+}
+
+impl Drop for RecordCutHookCall {
+    fn drop(&mut self) {
+        if let Some(model) = self.call.lock().take() {
+            self.chat_state
+                .record_cut_model_call(Some(model), Some(Default::default()));
+        }
+    }
+}
+
 type ModelHookJob = (
     ModelHookRequest,
+    UnrecordedCall,
     tokio::sync::oneshot::Sender<Result<String, ModelHookError>>,
 );
 
 /// The session's models, lent to `prompt` and `agent` hooks: a channel to a worker on the session's own thread, since
 /// the runner needs a `Send` handle and the actor is not one.
-struct ShellModelCaller(tokio::sync::mpsc::UnboundedSender<ModelHookJob>);
+struct ShellModelCaller {
+    jobs: tokio::sync::mpsc::UnboundedSender<ModelHookJob>,
+    chat_state: fuigo_chat_state::ChatStateHandle,
+}
 
 impl fuigo_hooks::runner::prompt::HookModelCaller for ShellModelCaller {
     fn scrub(&self, text: String) -> String {
@@ -161,7 +184,14 @@ impl fuigo_hooks::runner::prompt::HookModelCaller for ShellModelCaller {
         Box::pin(async move {
             let gone = || ModelHookError::Failed("the session has ended".to_string());
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            self.0.send((request, reply_tx)).map_err(|_| gone())?;
+            let call = UnrecordedCall::default();
+            let _record = RecordCutHookCall {
+                call: call.clone(),
+                chat_state: self.chat_state.clone(),
+            };
+            self.jobs
+                .send((request, call, reply_tx))
+                .map_err(|_| gone())?;
             reply_rx.await.map_err(|_| gone())?
         })
     }
@@ -230,7 +260,7 @@ impl SessionActor {
             return;
         }
         watch.session = Arc::downgrade(self);
-        watch.cwd = self.session_info.cwd.as_str().into();
+        watch.cwd = self.session_info.cwd_path();
         caps.file_changed_hooks = self.has_enabled_hooks_for(FileChanged);
         if caps.file_changed_hooks {
             watch.refresh(self.hook_registry.borrow().as_deref());
@@ -297,7 +327,7 @@ impl SessionActor {
             return;
         }
         let mut envelope = self.make_hook_envelope(event, None, payload);
-        envelope.cwd = cwd.to_string_lossy().into_owned();
+        envelope.cwd = fuigo_paths::path_key(&cwd);
         self.notify_client_hooks(&envelope);
         let Some(registry) = self.hook_registry.borrow().clone() else {
             return;
@@ -472,7 +502,7 @@ impl SessionActor {
         access: &AccessKind,
         input: &fuigo_tools::types::ToolInput,
     ) -> bool {
-        let cwd = std::path::PathBuf::from(self.session_info.cwd.as_str());
+        let cwd = self.session_info.cwd_path();
         let files = fuigo_workspace::permission::read_targets_for(input)
             .map(|targets| targets.paths)
             .unwrap_or_default();
@@ -503,14 +533,14 @@ impl SessionActor {
         })?;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ModelHookJob>();
         tokio::task::spawn_local(async move {
-            while let Some((request, mut reply)) = rx.recv().await {
+            while let Some((request, call, mut reply)) = rx.recv().await {
                 let Some(session) = session.upgrade() else {
                     return;
                 };
                 let mut answer = tokio::select! {
                     biased;
                     () = reply.closed() => continue,
-                    answer = session.run_model_hook(request) => answer,
+                    answer = session.run_model_hook(request, &call) => answer,
                 };
                 let (Ok(text)
                 | Err(
@@ -522,15 +552,22 @@ impl SessionActor {
                 let _ = reply.send(answer);
             }
         });
-        Some(Arc::new(ShellModelCaller(tx)))
+        Some(Arc::new(ShellModelCaller {
+            jobs: tx,
+            chat_state: self.chat_state_handle.clone(),
+        }))
     }
 
-    async fn run_model_hook(&self, request: ModelHookRequest) -> Result<String, ModelHookError> {
+    async fn run_model_hook(
+        &self,
+        request: ModelHookRequest,
+        call: &UnrecordedCall,
+    ) -> Result<String, ModelHookError> {
         let route = self.model_hook_route(request.model.as_deref()).await?;
         if request.agent {
             self.run_agent_hook(request, route).await
         } else {
-            self.run_prompt_hook(request, route).await
+            self.run_prompt_hook(request, route, call).await
         }
     }
 
@@ -615,6 +652,7 @@ impl SessionActor {
         &self,
         request: ModelHookRequest,
         route: ModelHookRoute,
+        call: &UnrecordedCall,
     ) -> Result<String, ModelHookError> {
         let failed = |error: String| ModelHookError::Failed(error);
         self.refresh_token_if_expired().await;
@@ -656,8 +694,10 @@ impl SessionActor {
             .hook_model_takes_effort(&model)
             .then_some(fuigo_sampling_types::ReasoningEffort::Low);
         warn_hook_output_limit(client.subscription_kind());
-        let response = client
-            .conversation_collect(ConversationRequest {
+        let sent = (call.clone(), model.clone());
+        let response = fuigo_sampler::watch_liability(
+            move |unknown| *sent.0.lock() = unknown.then(|| sent.1.clone()),
+            client.conversation_collect(ConversationRequest {
                 items,
                 model: Some(model.clone()),
                 max_output_tokens: Some(MODEL_HOOK_MAX_OUTPUT_TOKENS),
@@ -668,9 +708,10 @@ impl SessionActor {
                 x_fuigo_session_id: Some(self.session_info.id.to_string()),
                 x_fuigo_agent_id: Some(fuigo_telemetry::id::agent_id()),
                 ..ConversationRequest::default()
-            })
-            .await
-            .map_err(|error| failed(error.to_string()))?;
+            }),
+        )
+        .await
+        .map_err(|error| failed(error.to_string()))?;
         // Billed to the session, but never to its context totals: the call is not part of the conversation.
         if let Some(usage) = response.usage.clone() {
             self.chat_state_handle.record_model_call_usage(
@@ -679,6 +720,7 @@ impl SessionActor {
                 None,
                 response.cost_usd_ticks,
             );
+            call.lock().take();
         }
         Ok(response.assistant_text())
     }

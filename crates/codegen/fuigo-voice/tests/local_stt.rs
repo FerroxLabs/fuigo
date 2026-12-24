@@ -136,11 +136,10 @@ async fn local_request_sends_no_user_agent() {
 /// R-133 (3): a refused connection names `[voice].local_stt_url`.
 #[tokio::test]
 async fn local_connect_error_names_the_local_key() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Bound for the whole test but never listening: it refuses, and no other test's server can be given the port.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = reserved.local_addr().unwrap().port();
     let config = local_config(format!("http://127.0.0.1:{port}/inference"));
     let client = BatchSttClient::local().unwrap();
     let err = client

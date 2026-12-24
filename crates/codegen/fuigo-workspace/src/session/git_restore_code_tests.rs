@@ -807,6 +807,7 @@ async fn git_checkpoint_store_record_first_wins_and_truncate() {
     let mk = |h: &str| GitStateRef {
         head: h.to_owned(),
         staged: vec![],
+        index_tree: None,
     };
     store.record(0, mk("aaaaaaa")).await;
     store.record(1, mk("bbbbbbb")).await;
@@ -830,6 +831,7 @@ async fn git_checkpoint_get_at_or_before_falls_back_to_nearest_earlier() {
     let mk = |h: &str| GitStateRef {
         head: h.to_owned(),
         staged: vec![],
+        index_tree: None,
     };
     store.record(0, mk("aaaaaaa")).await;
     store.record(2, mk("ccccccc")).await;
@@ -967,6 +969,7 @@ async fn soft_restore_restores_stash_when_reset_fails() {
     let bogus = GitStateRef {
         head: "0".repeat(40),
         staged: Vec::new(),
+        index_tree: None,
     };
     let outcome = soft_restore_git_state(tmp.path(), &bogus, "sess-reset-fail").await;
     assert!(
@@ -2019,4 +2022,157 @@ async fn checkout_commit_with_fetch_hook_failure_keeps_changes_stashed() {
             .count(),
         1
     );
+}
+/// Stage one version of README.md and leave another in the working tree.
+async fn partly_staged_readme(dir: &Path) {
+    std::fs::write(dir.join("README.md"), "staged\n").unwrap();
+    git_cli(dir, &["add", "README.md"]).await.unwrap();
+    std::fs::write(dir.join("README.md"), "worktree\n").unwrap();
+}
+async fn staged_readme(dir: &Path) -> String {
+    git_cli(dir, &["show", ":README.md"]).await.unwrap()
+}
+#[tokio::test]
+async fn checkout_commit_with_fetch_never_checks_out_a_path() {
+    if bazel_skip("checkout_commit_with_fetch_never_checks_out_a_path") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_commit(tmp.path()).await;
+    std::fs::write(tmp.path().join("README.md"), "local edit\n").unwrap();
+    // no ref is named README.md, so this must fail rather than check the file out over the edit
+    let response = checkout_commit_with_fetch(tmp.path(), "README.md", false).await;
+    assert!(!response.checked_out, "{response:?}");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("README.md")).unwrap(),
+        "local edit\n"
+    );
+}
+#[tokio::test]
+async fn checkout_commit_with_fetch_stashes_untracked_files_and_never_pops_an_older_stash() {
+    if bazel_skip(
+        "checkout_commit_with_fetch_stashes_untracked_files_and_never_pops_an_older_stash",
+    ) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_commit(tmp.path()).await;
+    std::fs::write(tmp.path().join("README.md"), "older work\n").unwrap();
+    git_cli(tmp.path(), &["stash", "push", "-m", "older"])
+        .await
+        .unwrap();
+    std::fs::write(tmp.path().join("new.txt"), "untracked\n").unwrap();
+    let response = checkout_commit_with_fetch(tmp.path(), "no-such-branch", true).await;
+    assert!(!response.checked_out, "{response:?}");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("README.md")).unwrap(),
+        "hello\n",
+        "the older stash must not be popped"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("new.txt")).unwrap(),
+        "untracked\n"
+    );
+    let list = git_cli(tmp.path(), &["stash", "list"]).await.unwrap();
+    assert_eq!(list.lines().count(), 1, "{list}");
+    assert!(list.contains("older"), "{list}");
+}
+#[tokio::test]
+async fn a_failed_restore_gives_back_the_staged_version() {
+    if bazel_skip("a_failed_restore_gives_back_the_staged_version") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_commit(tmp.path()).await;
+    partly_staged_readme(tmp.path()).await;
+    let outcome = checkout_session_commit(tmp.path(), &"1".repeat(40), true, "sess-index").await;
+    assert!(!outcome.checked_out);
+    assert!(outcome.stash_ref.is_none(), "the stash is given back");
+    assert_eq!(staged_readme(tmp.path()).await, "staged");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("README.md")).unwrap(),
+        "worktree\n"
+    );
+}
+#[tokio::test]
+async fn a_failed_soft_reset_gives_back_its_own_stash_with_the_index() {
+    if bazel_skip("a_failed_soft_reset_gives_back_its_own_stash_with_the_index") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_commit(tmp.path()).await;
+    partly_staged_readme(tmp.path()).await;
+    let bogus = GitStateRef {
+        head: "0".repeat(40),
+        staged: Vec::new(),
+        index_tree: None,
+    };
+    let outcome = soft_restore_git_state(tmp.path(), &bogus, "sess-reset-index").await;
+    assert!(!outcome.restored);
+    assert!(outcome.stash_ref.is_none(), "the stash is given back");
+    assert_eq!(staged_readme(tmp.path()).await, "staged");
+}
+#[tokio::test]
+async fn git_rewind_restores_a_partly_staged_file_exactly() {
+    if bazel_skip("git_rewind_restores_a_partly_staged_file_exactly") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_commit(tmp.path()).await;
+    partly_staged_readme(tmp.path()).await;
+    let state = capture_git_state(tmp.path()).await.unwrap();
+    let outcome = soft_restore_git_state(tmp.path(), &state, "sess-partial").await;
+    assert!(outcome.restored && outcome.index_reset, "{outcome:?}");
+    // the file revert puts the working-tree version back, then the index is restored
+    std::fs::write(tmp.path().join("README.md"), "worktree\n").unwrap();
+    assert!(restage_git_paths(tmp.path(), &state, "sess-partial").await);
+    assert_eq!(staged_readme(tmp.path()).await, "staged");
+}
+#[tokio::test]
+async fn git_rewind_keeps_skip_worktree_bits() {
+    if bazel_skip("git_rewind_keeps_skip_worktree_bits") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_commit(tmp.path()).await;
+    std::fs::write(tmp.path().join("hidden.txt"), "hidden\n").unwrap();
+    git_cli(tmp.path(), &["add", "hidden.txt"]).await.unwrap();
+    git_cli(tmp.path(), &["commit", "-q", "-m", "hidden"])
+        .await
+        .unwrap();
+    git_cli(
+        tmp.path(),
+        &["update-index", "--skip-worktree", "hidden.txt"],
+    )
+    .await
+    .unwrap();
+    partly_staged_readme(tmp.path()).await;
+    let state = capture_git_state(tmp.path()).await.unwrap();
+    assert!(restage_git_paths(tmp.path(), &state, "sess-skip").await);
+    let flags = git_cli(tmp.path(), &["ls-files", "-v", "hidden.txt"])
+        .await
+        .unwrap();
+    assert!(flags.starts_with('S'), "skip-worktree bit lost: {flags:?}");
+    assert_eq!(staged_readme(tmp.path()).await, "staged");
+}
+
+/// The persisted folder is a key; for a folder whose name is not UTF-8 it must still match the real folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn restore_code_checkout_allowed_non_utf8_cwd_compares_the_real_folder() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let worktrees = Path::new("/home/u/.fuigo/worktrees");
+    let real = Path::new(std::ffi::OsStr::from_bytes(b"/home/u/a\xffb"));
+    let twin = Path::new(std::ffi::OsStr::from_bytes(b"/home/u/a\xfeb"));
+    let key = fuigo_paths::path_key(real);
+    assert!(restore_code_checkout_allowed_in(
+        real,
+        Some(&key),
+        worktrees
+    ));
+    assert!(!restore_code_checkout_allowed_in(
+        twin,
+        Some(&key),
+        worktrees
+    ));
 }

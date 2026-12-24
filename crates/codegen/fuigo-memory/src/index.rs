@@ -120,6 +120,15 @@ pub struct MemoryIndex {
     /// Per-open memo of source checks, keyed by path and raw-content hash: one search
     /// validates ~54 chunks that mostly share one file, so screen each file once.
     source_checks: std::cell::RefCell<HashMap<String, SourceCheck>>,
+    /// The reindex claim value this instance wrote, so release never clears another process's claim.
+    own_claim: std::cell::RefCell<Option<String>>,
+}
+
+impl Drop for MemoryIndex {
+    /// A cancelled search drops its index; give the claim back instead of leaking it until it goes stale.
+    fn drop(&mut self) {
+        self.release_claim();
+    }
 }
 
 /// One screened source file: raw-content hash, then the filtered-text revision and its
@@ -128,6 +137,22 @@ type SourceCheck = (
     String,
     Option<(String, std::collections::HashSet<(usize, String)>)>,
 );
+
+/// Columns: rowid, id, path, start_line, end_line, text, hash, source, access_count, created_at.
+fn chunk_from_row(row: &rusqlite::Row<'_>) -> Result<ChunkRecord, rusqlite::Error> {
+    Ok(ChunkRecord {
+        rowid: row.get(0)?,
+        id: row.get(1)?,
+        path: row.get(2)?,
+        start_line: row.get::<_, i64>(3)? as usize,
+        end_line: row.get::<_, i64>(4)? as usize,
+        text: row.get(5)?,
+        hash: row.get(6)?,
+        source: row.get(7)?,
+        access_count: row.get(8)?,
+        created_at: row.get(9)?,
+    })
+}
 
 impl MemoryIndex {
     /// Open or create the index database at `db_path`.
@@ -255,6 +280,7 @@ impl MemoryIndex {
             embedding_dimensions: dimensions,
             embedding_identity: None,
             source_checks: Default::default(),
+            own_claim: Default::default(),
         })
     }
 
@@ -302,10 +328,20 @@ impl MemoryIndex {
 
     /// Bind the indexed excerpt to the same immutable source bytes used to validate it.
     pub fn chunk_source_revision(&self, chunk: &ChunkRecord) -> Option<String> {
-        let raw = self.storage.read_unfiltered(Path::new(&chunk.path)).ok()?;
+        if !self.refresh_source_check(&chunk.path) {
+            return None;
+        }
+        self.checked_revision(chunk)
+    }
+
+    /// Read and hash `path`, re-screening it if its bytes changed. False when it cannot be read.
+    fn refresh_source_check(&self, path: &str) -> bool {
+        let Ok(raw) = self.storage.read_unfiltered(Path::new(path)) else {
+            return false;
+        };
         let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
         let mut checks = self.source_checks.borrow_mut();
-        let (cached_hash, check) = checks.entry(chunk.path.clone()).or_default();
+        let (cached_hash, check) = checks.entry(path.to_string()).or_default();
         if *cached_hash != raw_hash {
             let text = super::safety::filter_memory_lines(&raw);
             *check = super::safety::is_safe_memory(&text).then(|| {
@@ -318,7 +354,15 @@ impl MemoryIndex {
             });
             *cached_hash = raw_hash;
         }
-        check
+        true
+    }
+
+    /// Verdict for `chunk` against what `refresh_source_check` last read.
+    fn checked_revision(&self, chunk: &ChunkRecord) -> Option<String> {
+        self.source_checks
+            .borrow()
+            .get(&chunk.path)?
+            .1
             .as_ref()
             .filter(|(_, valid)| valid.contains(&(chunk.start_line, chunk.hash.clone())))
             .map(|(revision, _)| revision.clone())
@@ -329,22 +373,31 @@ impl MemoryIndex {
     pub fn latest_fact_versions(
         &self,
     ) -> Result<std::collections::HashMap<String, (i64, String)>, rusqlite::Error> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT id FROM chunks ORDER BY created_at, path, start_line")?;
-        let ids = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = self.db.prepare(
+            "SELECT rowid, id, path, start_line, end_line, text, hash, source, access_count, \
+             created_at FROM chunks ORDER BY created_at, path, start_line",
+        )?;
+        let mut facts = Vec::new();
+        for row in stmt.query_map([], chunk_from_row)? {
+            let chunk = match row {
+                Ok(chunk) => chunk,
+                Err(e @ rusqlite::Error::SqliteFailure(..)) => return Err(e),
+                // A row that does not decode is skipped, as `get_chunk` does.
+                Err(_) => continue,
+            };
+            if let Some(key) = super::safety::fact_key(&chunk.text) {
+                facts.push((key, chunk));
+            }
+        }
         let mut latest: std::collections::HashMap<String, (i64, String, String)> =
             std::collections::HashMap::new();
-        for id in ids {
-            let Some(chunk) = self.get_chunk(&id)? else {
-                continue;
-            };
-            let Some(key) = super::safety::fact_key(&chunk.text) else {
-                continue;
-            };
-            if !self.chunk_is_current(&chunk) {
+        // Each source is read and hashed once per call, not once per chunk.
+        let mut readable = std::collections::HashMap::new();
+        for (key, chunk) in facts {
+            let read = *readable
+                .entry(chunk.path.clone())
+                .or_insert_with(|| self.refresh_source_check(&chunk.path));
+            if !read || self.checked_revision(&chunk).is_none() {
                 continue;
             }
             let winner = match latest.get(&key) {
@@ -454,22 +507,24 @@ impl MemoryIndex {
                 Some(old) if old.hash == hash => {
                     // Rebuild/migration must retain source time, not indexing time.
                     tx.execute(
-                        "UPDATE chunks SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
-                        params![now, chunk_id],
+                        "UPDATE chunks SET created_at = ?1, updated_at = ?1, start_line = ?3, \
+                         end_line = ?4, source = ?5 WHERE id = ?2",
+                        params![now, chunk_id, chunk.start_line, chunk.end_line, source],
                     )?;
                 }
                 Some(old) => {
                     // Changed: update chunk, delete stale FTS entry, insert new one
                     tx.execute(
                         "UPDATE chunks SET text = ?1, hash = ?2, start_line = ?3, \
-                         end_line = ?4, updated_at = ?5, created_at = ?5 WHERE id = ?6",
+                         end_line = ?4, updated_at = ?5, created_at = ?5, source = ?7 WHERE id = ?6",
                         params![
                             chunk.text,
                             hash,
                             chunk.start_line,
                             chunk.end_line,
                             now,
-                            chunk_id
+                            chunk_id,
+                            source
                         ],
                     )?;
                     // Delete old FTS entry and insert new one
@@ -676,22 +731,7 @@ impl MemoryIndex {
             "SELECT rowid, id, path, start_line, end_line, text, hash, source, access_count, \
              created_at FROM chunks WHERE id = ?1",
         )?;
-        let result = stmt
-            .query_row(params![id], |row| {
-                Ok(ChunkRecord {
-                    rowid: row.get(0)?,
-                    id: row.get(1)?,
-                    path: row.get(2)?,
-                    start_line: row.get::<_, i64>(3)? as usize,
-                    end_line: row.get::<_, i64>(4)? as usize,
-                    text: row.get(5)?,
-                    hash: row.get(6)?,
-                    source: row.get(7)?,
-                    access_count: row.get(8)?,
-                    created_at: row.get(9)?,
-                })
-            })
-            .ok();
+        let result = stmt.query_row(params![id], chunk_from_row).ok();
         Ok(result)
     }
 
@@ -850,14 +890,22 @@ impl MemoryIndex {
                 0
             });
 
+        if rows == 1 {
+            *self.own_claim.borrow_mut() = Some(claim_value);
+        }
         rows == 1
     }
 
     /// Release the reindex claim. Call after reindex completes.
+    /// Only a claim this instance wrote is cleared; another process's claim is left alone.
     pub fn release_claim(&self) {
-        let _ = self
-            .db
-            .execute("UPDATE meta SET value = '' WHERE key = 'reindex_claim'", []);
+        let Some(own) = self.own_claim.borrow_mut().take() else {
+            return;
+        };
+        let _ = self.db.execute(
+            "UPDATE meta SET value = '' WHERE key = 'reindex_claim' AND value = ?1",
+            params![own],
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1114,6 +1162,51 @@ mod tests {
         std::fs::write(&file_path, "## Only Section\n\nSmall.").unwrap();
         let r2 = idx.reindex_file(&file_path, "workspace").unwrap();
         assert!(r2.removed > 0, "should remove old chunks");
+    }
+
+    #[test]
+    fn reindex_refreshes_line_numbers_of_unchanged_chunks() {
+        let tmp = TempDir::new().unwrap();
+        let mut idx = test_index(&tmp);
+        let file_path = tmp.path().join("memory/test_ws/test.md");
+        let section =
+            |name: &str, c: char| format!("## {name}\n\n{}\n\n", c.to_string().repeat(800));
+        let before = format!(
+            "{}{}{}",
+            section("A", 'a'),
+            section("B", 'b'),
+            section("C", 'c')
+        );
+        std::fs::write(&file_path, &before).unwrap();
+        idx.reindex_file(&file_path, "workspace").unwrap();
+        // Grow the first section: later chunks keep their text but move down.
+        let after = before.replacen("## A\n\n", "## A\n\nnew line\n\nanother line\n\n", 1);
+        std::fs::write(&file_path, &after).unwrap();
+        idx.reindex_file(&file_path, "workspace").unwrap();
+        let path = file_path.to_string_lossy().to_string();
+        let expected = chunk_markdown(&after, &MemoryIndexConfig::default());
+        assert!(expected.len() >= 3);
+        for (i, chunk) in expected.iter().enumerate() {
+            let row = idx.get_chunk(&format!("{path}:{i}")).unwrap().unwrap();
+            assert_eq!(
+                (row.start_line, row.end_line),
+                (chunk.start_line, chunk.end_line),
+                "chunk {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn reindex_rewrites_source_label_on_existing_rows() {
+        let tmp = TempDir::new().unwrap();
+        let mut idx = test_index(&tmp);
+        let file_path = tmp.path().join("memory/test_ws/test.md");
+        std::fs::write(&file_path, "# Static\n\nContent.").unwrap();
+        idx.reindex_file(&file_path, "dream").unwrap();
+        idx.reindex_file(&file_path, "workspace").unwrap();
+        let path = file_path.to_string_lossy().to_string();
+        let row = idx.get_chunk(&format!("{path}:0")).unwrap().unwrap();
+        assert_eq!(row.source, "workspace");
     }
 
     #[test]
@@ -1449,6 +1542,24 @@ mod tests {
         assert!(
             after.is_empty(),
             "orphaned chunks must be removed after reindex maintenance"
+        );
+    }
+
+    #[test]
+    fn release_claim_leaves_another_owners_claim() {
+        let tmp = TempDir::new().unwrap();
+        let a = test_index(&tmp);
+        let b = test_index(&tmp);
+        assert!(a.try_claim_reindex(60));
+        b.release_claim();
+        assert!(
+            !b.try_claim_reindex(60),
+            "a's claim must survive b's release"
+        );
+        drop(a);
+        assert!(
+            b.try_claim_reindex(60),
+            "dropping the owner gives the claim back"
         );
     }
 

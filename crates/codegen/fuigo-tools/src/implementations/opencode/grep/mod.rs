@@ -23,6 +23,47 @@ use crate::types::tool::{ToolKind, ToolNamespace};
 
 const RESULT_LIMIT: usize = 100;
 const MAX_LINE_LENGTH: usize = 2000;
+/// Most bytes read from ripgrep's stdout; past it ripgrep is stopped and the count is a lower bound.
+const MAX_STDOUT_BYTES: usize = 5_000_000;
+/// Most bytes kept from ripgrep's stderr.
+const MAX_STDERR_BYTES: u64 = 1_000_000;
+
+/// Read ripgrep's stdout (up to `cap` bytes, cut back to the last whole line if there is one) and stderr at the same
+/// time. Reading one to the end before the other would leave ripgrep blocked on the full pipe of the other. When stdout passes `cap` ripgrep
+/// is killed, so neither read waits on it. Returns `(stdout, stderr, capped)`.
+async fn read_rg_output(child: &mut tokio::process::Child, cap: usize) -> (Vec<u8>, Vec<u8>, bool) {
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let (out_pipe, err_pipe) = (child.stdout.take(), child.stderr.take());
+    let mut capped = false;
+    tokio::join!(
+        async {
+            if let Some(pipe) = out_pipe {
+                let _ = pipe.take(cap as u64 + 1).read_to_end(&mut stdout_buf).await;
+                if stdout_buf.len() > cap {
+                    capped = true;
+                    let _ = child.start_kill();
+                    let whole = stdout_buf
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(cap, |i| i + 1);
+                    stdout_buf.truncate(whole);
+                }
+            }
+        },
+        async {
+            if let Some(mut pipe) = err_pipe {
+                let _ = (&mut pipe)
+                    .take(MAX_STDERR_BYTES)
+                    .read_to_end(&mut stderr_buf)
+                    .await;
+                // The rest is drained unread, so ripgrep never blocks on stderr.
+                let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+            }
+        },
+    );
+    (stdout_buf, stderr_buf, capped)
+}
 
 // ───────────────────────────────────────────────────────────────────────────
 // Description
@@ -191,6 +232,7 @@ impl fuigo_tool_runtime::Tool for GrepTool {
         let rg_exec = rg_path()?;
         let mut cmd = Command::new(rg_exec);
         cmd.args([
+            "--no-config",
             "-n",
             "-H",
             "--hidden",
@@ -206,8 +248,14 @@ impl fuigo_tool_runtime::Tool for GrepTool {
             cmd.arg("--glob").arg(include);
         }
         // Managed Read-deny globs become excludes, after the caller's include so they win (as in the fuigo-build grep).
-        let deny_read_globs =
-            crate::types::resources::deny_read_globs_for_call(&ctx, &*resources.lock().await);
+        let (deny_read_globs, env_policy) = {
+            let res = resources.lock().await;
+            (
+                crate::types::resources::deny_read_globs_for_call(&ctx, &res),
+                res.get::<crate::types::resources::SearchEnvPolicy>()
+                    .map(|p| p.0.clone()),
+            )
+        };
         // P198: ripgrep reads an explicit file despite an exclude, so a denied search path is refused before it runs.
         if input.path.as_deref().is_some_and(|p| !p.is_empty())
             && crate::util::read_deny::explicit_search_path_denied(
@@ -249,7 +297,7 @@ impl fuigo_tool_runtime::Tool for GrepTool {
 
         cmd.arg(search_path.to_string_lossy().as_ref());
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        crate::util::detach_search_command(&mut cmd);
+        crate::util::detach_search_command(&mut cmd, env_policy.as_ref());
 
         // Spawn.
         #[allow(clippy::disallowed_methods)] // search helper, waited on below
@@ -266,15 +314,8 @@ impl fuigo_tool_runtime::Tool for GrepTool {
             }
         };
 
-        // Read stdout + stderr.
-        let mut stdout_buf = Vec::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            let _ = pipe.read_to_end(&mut stdout_buf).await;
-        }
-        let mut stderr_buf = Vec::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_end(&mut stderr_buf).await;
-        }
+        let (mut stdout_buf, mut stderr_buf, stdout_capped) =
+            read_rg_output(&mut child, MAX_STDOUT_BYTES).await;
 
         if filtering {
             let mut kept = result_filter.feed(&stdout_buf);
@@ -326,7 +367,14 @@ impl fuigo_tool_runtime::Tool for GrepTool {
         }
 
         let mut matches: Vec<RawMatch> = Vec::new();
+        let mut total_matches = 0usize;
         let mut mtime_cache: HashMap<String, u64> = HashMap::new();
+        // Most recent first. The sort is stable, so trimming to the newest RESULT_LIMIT as the list grows keeps exactly
+        // the matches one sort of every match would show, in the same order.
+        let keep_newest = |matches: &mut Vec<RawMatch>| {
+            matches.sort_by_key(|b| std::cmp::Reverse(b.mtime_ms));
+            matches.truncate(RESULT_LIMIT);
+        };
 
         for line in stdout_str.lines() {
             if line.is_empty() {
@@ -369,18 +417,21 @@ impl fuigo_tool_runtime::Tool for GrepTool {
                 line_text: line_text.to_string(),
                 mtime_ms,
             });
+            total_matches += 1;
+            if matches.len() >= 2 * RESULT_LIMIT {
+                keep_newest(&mut matches);
+            }
         }
+        keep_newest(&mut matches);
 
-        // Sort by mtime (most recent first).
-        matches.sort_by_key(|b| std::cmp::Reverse(b.mtime_ms));
-
-        let total_matches = matches.len();
-        let truncated = total_matches > RESULT_LIMIT;
-        let final_matches = if truncated {
-            &matches[..RESULT_LIMIT]
+        let truncated = stdout_capped || total_matches > RESULT_LIMIT;
+        // Past the stdout cap ripgrep was stopped, so the count is only what was read.
+        let total_label = if stdout_capped {
+            format!("at least {total_matches}")
         } else {
-            &matches[..]
+            total_matches.to_string()
         };
+        let final_matches = &matches[..];
 
         if final_matches.is_empty() {
             let formatted = "No files found".to_string();
@@ -397,7 +448,8 @@ impl fuigo_tool_runtime::Tool for GrepTool {
         let mut output_lines: Vec<String> = Vec::new();
         if truncated {
             output_lines.push(format!(
-                "Found {total_matches} matches (showing first {RESULT_LIMIT})"
+                "Found {total_label} matches (showing first {})",
+                final_matches.len()
             ));
         } else {
             output_lines.push(format!("Found {total_matches} matches"));
@@ -421,7 +473,10 @@ impl fuigo_tool_runtime::Tool for GrepTool {
                 output_lines.push(format!("{}:", m.path));
             }
             let display_text = if m.line_text.len() > MAX_LINE_LENGTH {
-                format!("{}...", &m.line_text[..MAX_LINE_LENGTH])
+                format!(
+                    "{}...",
+                    &m.line_text[..m.line_text.floor_char_boundary(MAX_LINE_LENGTH)]
+                )
             } else {
                 m.line_text.clone()
             };
@@ -442,7 +497,8 @@ impl fuigo_tool_runtime::Tool for GrepTool {
         if truncated {
             output_lines.push(String::new());
             output_lines.push(format!(
-                "(Results truncated: showing {RESULT_LIMIT} of {total_matches} matches. Consider using a more specific path or pattern.)"
+                "(Results truncated: showing {} of {total_label} matches. Consider using a more specific path or pattern.)",
+                final_matches.len()
             ));
         }
 
@@ -947,6 +1003,162 @@ mod tests {
             displayed, 100,
             "expected 100 displayed lines, got {displayed}: {text}"
         );
+    }
+
+    /// More stderr than a pipe holds, written before any stdout, must not stall the read of either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_full_stderr_pipe_does_not_stall_the_read() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "head -c 300000 /dev/zero >&2; echo done"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (out, err, capped) = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            read_rg_output(&mut child, MAX_STDOUT_BYTES),
+        )
+        .await
+        .expect("the read stalled on a full stderr pipe");
+        assert_eq!(out, b"done\n");
+        assert_eq!(err.len(), 300_000);
+        assert!(!capped);
+        let _ = child.wait().await;
+    }
+
+    /// Endless output stops at the byte cap, at a whole line, and the producer is killed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdout_is_cut_at_the_byte_cap_on_a_line_boundary() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "yes a-match-line"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (out, _err, capped) = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            read_rg_output(&mut child, 100_000),
+        )
+        .await
+        .expect("the capped read did not return");
+        assert!(capped);
+        assert!(out.len() <= 100_000 && out.len() > 90_000, "{}", out.len());
+        assert!(out.ends_with(b"a-match-line\n"));
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("the producer was not killed")
+            .unwrap();
+        assert!(!status.success());
+    }
+
+    /// One line longer than the cap is still a match, not an empty result.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_single_line_past_the_byte_cap_is_kept_cut() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "head -c 300000 /dev/zero | tr '\\0' a"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (out, _err, capped) = read_rg_output(&mut child, 100_000).await;
+        assert!(capped);
+        assert_eq!(out.len(), 100_000);
+        let _ = child.wait().await;
+    }
+
+    /// A long line is cut between characters, never inside one.
+    #[tokio::test]
+    async fn a_long_multibyte_line_is_cut_at_a_character() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("long.txt"),
+            format!("pattern{}\n", "\u{e9}".repeat(1500)),
+        )
+        .unwrap();
+        let output = fuigo_tool_runtime::Tool::run(
+            &GrepTool,
+            test_ctx(test_resources(tmp.path()).into_shared()),
+            GrepInput {
+                pattern: "pattern".to_string(),
+                path: None,
+                include: None,
+            },
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("\u{e9}..."), "{text}");
+    }
+
+    /// The user's own ripgrep configuration file does not change what the tool runs.
+    #[tokio::test]
+    async fn the_users_ripgrep_config_is_not_read() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("file.txt"), "pattern here\n").unwrap();
+        let config = tmp.path().join("ripgreprc");
+        std::fs::write(&config, "--no-such-flag\n").unwrap();
+        let policy = crate::util::ShellEnvironmentPolicy {
+            set: [(
+                "RIPGREP_CONFIG_PATH".to_string(),
+                config.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mut resources = test_resources(tmp.path());
+        resources.insert(crate::types::resources::SearchEnvPolicy(policy));
+        let output = fuigo_tool_runtime::Tool::run(
+            &GrepTool,
+            test_ctx(resources.into_shared()),
+            GrepInput {
+                pattern: "pattern here".to_string(),
+                path: None,
+                include: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.match_count, 1);
+    }
+
+    /// Keeping only the newest matches while reading shows what one sort of every match shows.
+    #[tokio::test]
+    async fn newest_matches_win_across_many_older_ones() {
+        let tmp = TempDir::new().unwrap();
+        let old: String = (0..450).map(|i| format!("pattern old {i}\n")).collect();
+        std::fs::write(tmp.path().join("old.txt"), &old).unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(tmp.path().join("old.txt"))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        std::fs::write(tmp.path().join("new.txt"), "pattern new 0\npattern new 1\n").unwrap();
+
+        let output = fuigo_tool_runtime::Tool::run(
+            &GrepTool,
+            test_ctx(test_resources(tmp.path()).into_shared()),
+            GrepInput {
+                pattern: "pattern".to_string(),
+                path: None,
+                include: None,
+            },
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.match_count, 452, "{text}");
+        assert!(text.contains("showing 100 of 452"), "{text}");
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("  Line ")).collect();
+        assert_eq!(lines.len(), 100);
+        assert_eq!(lines[0], "  Line 1: pattern new 0");
+        assert_eq!(lines[1], "  Line 2: pattern new 1");
+        assert_eq!(lines[2], "  Line 1: pattern old 0");
+        assert_eq!(lines[99], "  Line 98: pattern old 97");
     }
 
     // ── line_truncation_2000_chars ──────────────────────────────────

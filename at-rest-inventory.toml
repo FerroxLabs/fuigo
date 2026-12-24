@@ -35,6 +35,7 @@
 "crates/codegen/fuigo-session-events/src/tracker.rs new_at open_at 1" = "writer"
 "crates/codegen/fuigo-session-search/src/db.rs db_path_in sessions_root_in 1" = "read-only"
 "crates/codegen/fuigo-session-search/src/db.rs search_db_path sessions_root_in 1" = "read-only"
+"crates/codegen/fuigo-session-search/src/manager.rs drop_vanished_sessions sessions_cwd_dir_in 1" = "read-only"
 "crates/codegen/fuigo-shared/src/session/mod.rs session_dir sessions_cwd_dir 1" = "read-only"
 "crates/codegen/fuigo-shell-terminal/src/output_recorder.rs append OutputLog::ByPath 1" = "outside-roots"
 "crates/codegen/fuigo-shell-terminal/src/output_recorder.rs initialize OutputLog::ByPath 1" = "outside-roots"

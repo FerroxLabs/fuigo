@@ -19,5 +19,12 @@ serde_json = { workspace = true }
 # One warning when a tool call's `raw_output` fails to deserialize.
 tracing = { workspace = true }
 
+[dev-dependencies]
+# The copied-patch test applies the patch in a scratch directory.
+tempfile = { workspace = true }
+# The CRLF copied-patch test runs the real edit tool.
+fuigo-tool-runtime = { workspace = true }
+tokio = { workspace = true }
+
 [lints]
 workspace = true

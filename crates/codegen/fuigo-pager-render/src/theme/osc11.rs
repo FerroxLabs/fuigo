@@ -102,10 +102,12 @@ pub(crate) fn parse_osc11_rgb(response: &str) -> Option<(u8, u8, u8)> {
 fn parse_channel(s: &str) -> Option<u8> {
     let trimmed = s.trim();
     let val = u16::from_str_radix(trimmed, 16).ok()?;
-    Some(if trimmed.len() > 2 {
-        (val >> 8) as u8
-    } else {
-        val as u8
+    // X11 scales an n-digit channel to its own full range: `f` and `fff` are white, not 0x0f
+    Some(match trimmed.len() {
+        1 => (val * 17) as u8,
+        2 => val as u8,
+        3 => ((u32::from(val) * 255 + 2047) / 4095) as u8,
+        _ => (val >> 8) as u8,
     })
 }
 
@@ -286,16 +288,16 @@ mod tests {
 
     #[test]
     fn parse_1digit_channel() {
-        // Edge case: single digit per channel (treated as 2-digit path).
+        // Single digit per channel scales to the full range: f is white.
         let response = "\x1b]11;rgb:f/f/f\x07";
-        assert_eq!(parse_osc11_rgb(response), Some((15, 15, 15)));
+        assert_eq!(parse_osc11_rgb(response), Some((255, 255, 255)));
     }
 
     #[test]
     fn parse_3digit_channel() {
-        // 3-digit hex is uncommon but possible; with more than 2 digits the high byte is extracted
+        // 3-digit hex is uncommon but possible; it scales to the full range: fff is white.
         let response = "\x1b]11;rgb:fff/fff/fff\x07";
-        assert_eq!(parse_osc11_rgb(response), Some((15, 15, 15)));
+        assert_eq!(parse_osc11_rgb(response), Some((255, 255, 255)));
     }
 
     // -- parse_channel -------------------------------------------------------

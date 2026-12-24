@@ -1,11 +1,11 @@
 import type { FuigoClient, VsLike } from './types';
-import { IDE_SERVER_ID, IDE_SERVER_NAME, IDE_TOOL_NAMES, sdkCallHandler } from './mcp';
+import { IDE_SERVER_ID, IDE_SERVER_NAME, IDE_TOOL_NAMES, pinIdeServerName, sdkCallHandler } from './mcp';
 import { addPending, MAX_CONTEXT_TEXT } from './pending';
 
 export { getPendingContext, consumePendingContext, clearPendingContext, onDidChangePendingContext } from './pending';
-export { IDE_SERVER_ID, IDE_SERVER_NAME, IDE_TOOL_NAMES };
+export { IDE_SERVER_ID, IDE_SERVER_NAME, IDE_TOOL_NAMES, pinIdeServerName };
 /** L1: put this in `session/new` `_meta["fuigo/mcp/servers"]`. */
-export const IDE_MCP_SERVERS = [{ name: IDE_SERVER_NAME, serverId: IDE_SERVER_ID }];
+export const ideMcpServers = () => [{ name: IDE_SERVER_NAME, serverId: IDE_SERVER_ID }];
 export const ADD_SELECTION_COMMAND = 'fuigo.addSelectionToContext';
 
 /** The wire method is `_fuigo/mcp/sdk_call`; register both spellings so it works whichever way L1's client normalises. */

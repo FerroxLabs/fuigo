@@ -16,6 +16,18 @@ pub(crate) fn resolve_catalog_key(
         .map(|(key, _)| acp::ModelId::new(key.clone()))
 }
 
+/// The model id a new session saves as its model: the catalog key of the row it starts on.
+pub(crate) fn session_start_key(
+    models: &IndexMap<String, ModelEntry>,
+    id: &acp::ModelId,
+    is_effort_variant: bool,
+) -> acp::ModelId {
+    if is_effort_variant || models.contains_key(id.0.as_ref()) {
+        return id.clone();
+    }
+    resolve_catalog_key(models, id).unwrap_or_else(|| id.clone())
+}
+
 /// Whether `models` has `id` as a model of its own, by key or by the id it sends.
 pub(crate) fn catalog_names_model(models: &IndexMap<String, ModelEntry>, id: &str) -> bool {
     models.contains_key(id) || models.values().any(|entry| entry.info.model == id)
@@ -189,7 +201,8 @@ pub(crate) fn resolve_default_model(
             // subscription, start on its best model instead of a Flux default nobody can reach.
             // An explicit default (`Some(pref)`) never reaches this arm.
             if let Some(implicit) =
-                crate::auth::provider_status::ProviderStatus::current(false).implicit_default_key()
+                crate::auth::provider_status::ProviderStatus::current_with(false, cfg)
+                    .implicit_default_key()
                 && let Some((key, entry)) = visible.get_key_value(&implicit)
             {
                 return (key.clone(), entry.clone(), config::ConfigSource::Default);

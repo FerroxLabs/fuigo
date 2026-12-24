@@ -129,7 +129,7 @@ pub async fn run_voice_pipeline(
     // POSTing the user's microphone audio after they turned voice off.
     let mut in_flight: Vec<(u64, JoinHandle<()>)> = Vec::new();
 
-    while let Some(cmd) = cmd_rx.recv().await {
+    'commands: while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             VoiceCommand::Shutdown => break,
             VoiceCommand::PttPress { session } => {
@@ -156,28 +156,35 @@ pub async fn run_voice_pipeline(
                 // `biased` polls the start first so a just-completed session is always kept (dropping it would leak its reader)
                 // Dropping an unfinished start cancels the connect
                 // The concurrent mic-open still completes, but its handle is then dropped, releasing the device right away
-                tokio::select! {
-                    biased;
-                    opened = open_session(&config, &auth, &event_tx, &batch, session) => {
-                        active = opened;
+                let mut starting = session;
+                loop {
+                    tokio::select! {
+                        biased;
+                        opened = open_session(&config, &auth, &event_tx, &batch, starting) => {
+                            active = opened;
+                            break;
+                        }
+                        next = cmd_rx.recv() => match next {
+                            // Released before capture was ready; cancel the start
+                            // The consumer is waiting for this session to end, so say it did
+                            Some(VoiceCommand::PttRelease { session: releasing }) if releasing == starting => {
+                                let _ = event_tx.send(VoiceEvent::SessionEnded { session: starting }).await;
+                                break;
+                            }
+                            // A release naming an older session must not cancel this
+                            // start. Winning this `select!` arm has already dropped
+                            // the in-progress connect, so the start is re-issued
+                            // rather than resumed; the abandoned mic-open completes
+                            // and releases the device as its handle drops.
+                            // Re-issued inside the loop so a later release or shutdown can still cancel it.
+                            Some(VoiceCommand::PttRelease { .. }) => {}
+                            Some(VoiceCommand::Shutdown) | None => break 'commands,
+                            // The pager normally sends a release between presses, so this is not the expected path; a shed release can reach it, so start fresh rather than assuming
+                            Some(VoiceCommand::PttPress { session: next_session }) => {
+                                starting = next_session;
+                            }
+                        },
                     }
-                    next = cmd_rx.recv() => match next {
-                        // Released before capture was ready; cancel the start
-                        Some(VoiceCommand::PttRelease { session: releasing }) if releasing == session => {}
-                        // A release naming an older session must not cancel this
-                        // start. Winning this `select!` arm has already dropped
-                        // the in-progress connect, so the start is re-issued
-                        // rather than resumed; the abandoned mic-open completes
-                        // and releases the device as its handle drops.
-                        Some(VoiceCommand::PttRelease { .. }) => {
-                            active = open_session(&config, &auth, &event_tx, &batch, session).await;
-                        }
-                        Some(VoiceCommand::Shutdown) | None => break,
-                        // The pager normally sends a release between presses, so this is not the expected path; a shed release can reach it, so start fresh rather than assuming
-                        Some(VoiceCommand::PttPress { session: next_session }) => {
-                            active = open_session(&config, &auth, &event_tx, &batch, next_session).await;
-                        }
-                    },
                 }
             }
             VoiceCommand::PttRelease { session } => {
@@ -365,12 +372,18 @@ const NO_SPEECH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 pub(crate) trait CaptureControl: Send + 'static {
     /// Release the device. Blocking; callers run it on the blocking pool.
     fn stop(self);
+    /// PCM chunks the producer dropped because the channel was full; read it after the channel closes.
+    fn shed_counter(&self) -> Arc<std::sync::atomic::AtomicUsize>;
 }
 
 #[cfg(feature = "audio")]
 impl CaptureControl for crate::audio::CaptureHandle {
     fn stop(self) {
         crate::audio::CaptureHandle::stop(self);
+    }
+
+    fn shed_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        crate::audio::CaptureHandle::shed_counter(self)
     }
 }
 
@@ -737,6 +750,8 @@ async fn run_streaming_reader<S: StreamingControl, C: CaptureControl>(
                         let _ = out.send(VoiceEvent::Error { session, message, hint: None }).await;
                         return;
                     }
+                    // A clean close after the turn ended with its text committed has nothing to report
+                    None if finishing && committed_text.is_some() => return,
                     Some(StreamingSttEvent::Ready) | None => {
                         // The socket closed (or restated `transcript.created`)
                         // without ever finishing this turn. Returning silently
@@ -905,11 +920,10 @@ async fn start_batch_session(
 /// backends use `try_send` and **shed** a chunk when the 64-slot channel is
 /// full (`audio/pipe.rs`), deliberately, so that teardown can never hang on a
 /// stalled consumer. For streaming that is correct load-shedding; for a
-/// recording it splices a gap out of the middle. This consumer is a memcpy and
-/// cannot stall, so in practice the channel does not fill -- but a long enough
-/// runtime stall would, and the only signal today is a `warn!` from the
-/// producer. The check below turns that into something the user's own numbers
-/// can show.
+/// recording it splices a gap out of the middle. The channel is not read while
+/// the session is still being prepared (the bearer fetch), so it can fill; the
+/// producer counts what it sheds, and such a recording is returned with
+/// `stopped` false so its text is delivered as interrupted.
 #[cfg(feature = "audio")]
 async fn record_utterance<C: CaptureControl>(
     capture: C,
@@ -919,6 +933,7 @@ async fn record_utterance<C: CaptureControl>(
     session: u64,
     out: &mpsc::Sender<VoiceEvent>,
 ) -> Option<Recording> {
+    let shed = capture.shed_counter();
     let mut capture = Some(capture);
 
     let max_bytes = recording_max_bytes(sample_rate);
@@ -1011,6 +1026,9 @@ async fn record_utterance<C: CaptureControl>(
     }
 
     warn_if_audio_was_shed(&pcm, sample_rate, first_chunk_at, last_chunk_at);
+    if shed.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        stopped = false;
+    }
     Some(Recording {
         pcm,
         truncated,
@@ -1216,6 +1234,7 @@ mod tests {
     /// the microphone. Stopping drops the sender clone the producer holds,
     /// which is exactly what closing the real device does to `mic_rx`.
     struct FakeCapture {
+        shed: Arc<std::sync::atomic::AtomicUsize>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
         _mic_tx: mpsc::Sender<Vec<u8>>,
     }
@@ -1225,6 +1244,10 @@ mod tests {
             self.stopped
                 .store(true, std::sync::atomic::Ordering::Release);
             // `self` drops here, releasing the producer's sender clone.
+        }
+
+        fn shed_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+            Arc::clone(&self.shed)
         }
     }
 
@@ -1415,6 +1438,7 @@ mod tests {
         let capture = FakeCapture {
             stopped: Arc::clone(&stopped),
             _mic_tx: mic_tx.clone(),
+            shed: Arc::default(),
         };
         FakeSession {
             capture,
@@ -1455,6 +1479,33 @@ mod tests {
             speechlike(0.1).len() * 4,
             "every queued chunk must survive the drain"
         );
+    }
+
+    /// Audio shed on the way in leaves a hole, so the user's release must not yield an ordinary final.
+    #[tokio::test]
+    async fn a_recording_with_shed_audio_is_handed_over_as_interrupted() {
+        let FakeSession {
+            capture,
+            mic_tx,
+            mic_rx,
+            ..
+        } = fake_session();
+        capture.shed.store(1, std::sync::atomic::Ordering::Relaxed);
+        mic_tx.send(speechlike(0.1)).await.unwrap();
+        drop(mic_tx);
+        let (finish_tx, mut finish_rx) = mpsc::channel(1);
+        finish_tx.send(()).await.unwrap();
+        let (out, _out_rx) = mpsc::channel(8);
+
+        // The channel closes only once stop() drops the fake's own sender, so the release is seen first.
+        let recording = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            record_utterance(capture, mic_rx, &mut finish_rx, 16_000, 1, &out),
+        )
+        .await
+        .expect("a released recording must finish")
+        .expect("keep the audio that did arrive");
+        assert!(!recording.stopped);
     }
 
     #[tokio::test]
@@ -1697,5 +1748,126 @@ mod tests {
             other => panic!("expected a connect error, got {other:?}"),
         }
         assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Supplies a credential never: a streaming start stays pending, like a slow connect.
+    #[derive(Debug)]
+    struct HangingAuth;
+
+    impl crate::auth::VoiceAuthProvider for HangingAuth {
+        fn bearer_for(
+            &self,
+            _endpoint: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>>
+        {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn streaming_config() -> VoiceConfig {
+        VoiceConfig {
+            api_base: "https://api.example.com/v1".into(),
+            stt_mode: SttMode::Streaming,
+            ..VoiceConfig::default()
+        }
+    }
+
+    /// Releasing during startup cancels the start; the consumer waits for the end of that session, so it must get one.
+    #[tokio::test]
+    async fn a_release_during_startup_ends_the_session() {
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let auth: SharedVoiceAuth = Arc::new(HangingAuth);
+        let pipeline = tokio::spawn(run_voice_pipeline(
+            streaming_config(),
+            auth,
+            cmd_rx,
+            event_tx,
+        ));
+        cmd_tx
+            .send(VoiceCommand::PttPress { session: 5 })
+            .await
+            .unwrap();
+        cmd_tx
+            .send(VoiceCommand::PttRelease { session: 5 })
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv())
+            .await
+            .expect("no event after a release during startup");
+        assert!(
+            matches!(ended, Some(VoiceEvent::SessionEnded { session: 5 })),
+            "{ended:?}"
+        );
+        cmd_tx.send(VoiceCommand::Shutdown).await.unwrap();
+        pipeline.await.unwrap();
+    }
+
+    /// A release for an older session restarts the pending start; shutdown must still be heard while it runs.
+    #[tokio::test]
+    async fn shutdown_is_heard_while_a_restarted_start_is_pending() {
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let auth: SharedVoiceAuth = Arc::new(HangingAuth);
+        let pipeline = tokio::spawn(run_voice_pipeline(
+            streaming_config(),
+            auth,
+            cmd_rx,
+            event_tx,
+        ));
+        cmd_tx
+            .send(VoiceCommand::PttPress { session: 2 })
+            .await
+            .unwrap();
+        cmd_tx
+            .send(VoiceCommand::PttRelease { session: 1 })
+            .await
+            .unwrap();
+        cmd_tx.send(VoiceCommand::Shutdown).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), pipeline)
+            .await
+            .expect("shutdown ignored while a restarted start was pending")
+            .unwrap();
+    }
+
+    /// The socket closing cleanly after the turn ended with its text delivered is a normal end, not an error.
+    #[tokio::test]
+    async fn a_clean_close_after_committed_text_reports_no_error() {
+        let (ev_tx, ev_rx) = mpsc::channel::<StreamingSttEvent>(8);
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream = FakeStream {
+            events: ev_rx,
+            finished: Arc::clone(&finished),
+        };
+        let FakeSession { capture, .. } = fake_session();
+        let (finish_tx, finish_rx) = mpsc::channel::<()>(1);
+        let (out, mut out_rx) = mpsc::channel::<VoiceEvent>(8);
+        let reader = tokio::spawn(run_streaming_reader(stream, capture, finish_rx, 3, out));
+        ev_tx.send(speech_final("hello there")).await.unwrap();
+        finish_tx.send(()).await.unwrap();
+        // The reader has seen the release once it asks the socket to finish; only then does the socket close
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !finished.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader never saw the release"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(ev_tx);
+        let mut seen = Vec::new();
+        while let Some(ev) = out_rx.recv().await {
+            seen.push(ev);
+        }
+        reader.await.unwrap();
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, VoiceEvent::UtteranceFinal { .. })),
+            "{seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|e| matches!(e, VoiceEvent::Error { .. })),
+            "{seen:?}"
+        );
     }
 }

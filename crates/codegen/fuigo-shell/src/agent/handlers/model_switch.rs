@@ -419,6 +419,7 @@ pub(crate) async fn apply_pick(
         supported_context_windows,
         auto,
         origin_auto,
+        catalog_key: variant.is_none().then(|| to_model.clone()),
         responds_to: tx,
     });
     let updated_model = rx
@@ -519,6 +520,7 @@ pub(crate) async fn apply_reasoning_effort(
     let _ = handle.cmd_tx.send(SessionCommand::SetReasoningEffort {
         effort,
         stands_in: agent.stands_in(&session_id),
+        catalog_key: model_id.0.to_string(),
         responds_to: tx,
     });
     rx.await

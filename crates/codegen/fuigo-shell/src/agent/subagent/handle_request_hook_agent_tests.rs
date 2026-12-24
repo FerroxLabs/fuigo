@@ -410,7 +410,9 @@ async fn a_cancelled_hook_agent_is_billed_for_what_it_used() {
         hooks: Default::default(),
         parent_max_turns: None,
         edit: Some(Box::new(move |ctx| {
-            ctx.parent_cmd_tx = Some(parent_tx.clone())
+            ctx.parent_cmd_tx = Some(parent_tx.clone());
+            // The name the mock answers with: the cut second call is booked under the configured one
+            ctx.sampling_config.model = "test".into();
         })),
     };
     let request = request(cwd.path());

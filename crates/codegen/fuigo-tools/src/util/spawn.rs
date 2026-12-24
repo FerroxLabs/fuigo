@@ -13,12 +13,14 @@ pub use fuigo_tty_utils::{
 /// [`fuigo_tty_utils::detach_search_command`]. P113 (Astra r2 #4): the search tools spawned their child with the
 /// agent's whole environment, so a credential the denylist keeps from every other child (a provider key, Fuigo's own
 /// secrets, a configured `env_key` or MCP token) reached `rg`, or a wrapper named by `RG_BIN_PATH`. Clears the
-/// command's environment: call it before setting any variable on `cmd`.
-pub fn detach_search_command(cmd: &mut tokio::process::Command) {
-    crate::util::shell_env_policy::install_policy_base_env(
-        cmd,
-        Some(&crate::util::ShellEnvironmentPolicy::default()),
-    );
+/// command's environment: call it before setting any variable on `cmd`. `policy` is the session's
+/// `[shell_environment_policy]` ([`crate::types::resources::SearchEnvPolicy`]); `None` is the default policy.
+pub fn detach_search_command(
+    cmd: &mut tokio::process::Command,
+    policy: Option<&crate::util::ShellEnvironmentPolicy>,
+) {
+    let default = crate::util::ShellEnvironmentPolicy::default();
+    crate::util::shell_env_policy::install_policy_base_env(cmd, Some(policy.unwrap_or(&default)));
     fuigo_tty_utils::detach_search_command(cmd);
 }
 
@@ -295,5 +297,25 @@ mod u35_winenv_tests {
         let failure = ShellSpawnFailure::for_command("test", &cmd, &std::io::Error::other("x"));
         assert_eq!(failure.os_error, None);
         assert!(failure.to_string().contains("PATH NOT set"));
+    }
+
+    /// A search child gets the session's environment policy, not the default one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_children_get_the_session_env_policy() {
+        let policy = crate::util::ShellEnvironmentPolicy {
+            set: [("SEARCH_POLICY_MARK".to_string(), "on".to_string())].into(),
+            ..Default::default()
+        };
+        let run = |policy: Option<crate::util::ShellEnvironmentPolicy>| async move {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", "printf %s \"$SEARCH_POLICY_MARK\""]);
+            super::detach_search_command(&mut cmd, policy.as_ref());
+            #[allow(clippy::disallowed_methods)] // test child, waited on here
+            let out = cmd.output().await.unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(run(Some(policy)).await, "on");
+        assert_eq!(run(None).await, "");
     }
 }

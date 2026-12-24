@@ -3,7 +3,9 @@
 //!
 //! The children are real `fuigo-pager` processes on a PTY (the pager, leader off or behind a leader, is the only
 //! host whose sessions are opted in on this base). A raw client in this test speaks the inbox wire protocol
-//! (4-byte big-endian length + JSON: hello each way, one op, one reply) on the real unix socket of the child.
+//! (4-byte big-endian length + JSON: hello each way, one op, one reply) on the real unix socket of the child. A raw
+//! client is not the process that listens on the socket of the host it names, so its messages are held for the human;
+//! a real window's model sending through `send_message` is delivered.
 //! Model endpoints are the loopback mock of the PTY harness with fake keys. Every child uses a temp HOME.
 //!
 //! Needs the binary: set `PAGER_BINARY=<target>/debug/fuigo-pager` (built with `-p fuigo-pager-bin`).
@@ -170,14 +172,19 @@ fn connect(sock: &Path, to: Duration) -> std::io::Result<UnixStream> {
     Ok(s)
 }
 
-fn hello() -> Value {
-    serde_json::to_value(Hello::new(HostId::new(OUR_HOST).unwrap())).unwrap()
+fn hello(host: &str) -> Value {
+    serde_json::to_value(Hello::new(HostId::new(host).unwrap())).unwrap()
 }
 
 /// hello each way, one op, one reply.
 fn exchange(sock: &Path, op: &Op, to: Duration) -> std::io::Result<Value> {
+    exchange_as(sock, OUR_HOST, op, to)
+}
+
+/// [`exchange`] with the hello naming `host`.
+fn exchange_as(sock: &Path, host: &str, op: &Op, to: Duration) -> std::io::Result<Value> {
     let mut s = connect(sock, to)?;
-    write_frame(&mut s, &hello())?;
+    write_frame(&mut s, &hello(host))?;
     let _theirs = read_frame(&mut s)?;
     write_frame(&mut s, &serde_json::to_value(op).unwrap())?;
     read_frame(&mut s)
@@ -189,8 +196,9 @@ fn list(sock: &Path, to: Duration) -> std::io::Result<Vec<Value>> {
     Ok(r["rows"].as_array().cloned().unwrap_or_default())
 }
 
-fn envelope(to: &Address, n: u64, body: &str) -> (Address, Envelope) {
-    let from = Address::new(OUR_HOST, "raw-sender", 1).unwrap();
+/// A raw client's envelope: `from` on `host`, mode `default`, operator human, no denials.
+fn envelope_as(host: &str, to: &Address, n: u64, body: &str) -> (Address, Envelope) {
+    let from = Address::new(host, "raw-sender", 1).unwrap();
     let env = Envelope {
         message_id: format!("raw-msg-{n}-{}", std::process::id()),
         seq: n,
@@ -209,9 +217,22 @@ fn envelope(to: &Address, n: u64, body: &str) -> (Address, Envelope) {
 }
 
 fn send(sock: &Path, to: &Address, n: u64, body: &str, tmo: Duration) -> std::io::Result<Value> {
-    let (to, envelope) = envelope(to, n, body);
-    exchange(
+    send_as(sock, OUR_HOST, to, n, body, tmo)
+}
+
+/// A raw send whose hello and `from` both name `host`.
+fn send_as(
+    sock: &Path,
+    host: &str,
+    to: &Address,
+    n: u64,
+    body: &str,
+    tmo: Duration,
+) -> std::io::Result<Value> {
+    let (to, envelope) = envelope_as(host, to, n, body);
+    exchange_as(
         sock,
+        host,
         &Op::Send {
             to,
             envelope,
@@ -447,7 +468,7 @@ const REMOTE_LIST_TOTAL: Duration = Duration::from_secs(3);
 const SLACK: Duration = Duration::from_secs(8);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_processes_list_send_kill9_and_sigstop() {
+async fn two_processes_list_raw_send_held_kill9_and_sigstop() {
     let wd = Watchdog::start(Duration::from_secs(900));
     let c = ContentController::start().await.expect("content");
     c.set_response("PEERBOOT ok");
@@ -472,26 +493,27 @@ async fn two_processes_list_send_kill9_and_sigstop() {
         "A's list offers B before the kill\n{}",
         t.screen
     );
+    // A raw client (a host with no socket) claiming `default` + human is held for B's human, and B's model never sees it.
     let marker = "PEERMSG-from-raw-1";
     c.set_response("PEERREPLY ok");
     let r = send(&b_sock, &b_session, 1, marker, Duration::from_secs(15)).expect("send to B");
     assert_eq!(r["reply"], "send", "{r}");
-    assert_eq!(r["outcome"]["outcome"], "delivered", "send to B: {r}");
-    let end = Instant::now() + Duration::from_secs(60);
-    loop {
+    assert_eq!(r["outcome"]["outcome"], "held", "raw send to B: {r}");
+    assert_eq!(
+        r["outcome"]["reason"], "mode_mismatch",
+        "raw send to B: {r}"
+    );
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
         b.update(Duration::from_millis(250));
-        if c.request_bodies()
-            .iter()
-            .any(|v| v.to_string().contains(marker))
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < end,
-            "B never acted on the message\n{}",
-            b.screen_contents()
-        );
     }
+    assert!(
+        !c.request_bodies()
+            .iter()
+            .any(|v| v.to_string().contains(marker)),
+        "a held raw message reached B's model\n{}",
+        b.screen_contents()
+    );
 
     // (b) kill -9 B (through its pidfd).
     b_fd.signal(libc::SIGKILL).expect("SIGKILL B");
@@ -735,7 +757,7 @@ async fn socket_flood_against_a_real_session() {
 
     // 3. valid messages above the per-pair limit (10/min): the answers are typed and the excess is rejected.
     let (mut accepted, mut limited, mut other) = (0u32, 0u32, Vec::new());
-    let mut accepted_ids = Vec::new();
+    let mut delivered_ids = Vec::new();
     for n in 0..40u64 {
         let r = send(
             &sock,
@@ -750,9 +772,10 @@ async fn socket_flood_against_a_real_session() {
             r["outcome"]["outcome"].as_str(),
             r["outcome"]["reason"].as_str(),
         ) {
-            (Some("send"), Some("delivered" | "held" | "watching"), _) => {
+            (Some("send"), Some("held"), _) => accepted += 1,
+            (Some("send"), Some("delivered" | "watching"), _) => {
                 accepted += 1;
-                accepted_ids.push(n);
+                delivered_ids.push(n);
             }
             (Some("send"), Some("rejected"), Some("rate_limited")) => limited += 1,
             (Some("send"), Some("rejected"), Some("saturated")) => limited += 1,
@@ -774,7 +797,12 @@ async fn socket_flood_against_a_real_session() {
         40,
         "every send is either accepted or typed-rejected"
     );
-    // the messages that reach the mock model are exactly the accepted ones (accepted ones may take a turn to arrive)
+    // a raw client does not run the inbox of the host it names, so every accepted message is held for the human
+    assert!(
+        delivered_ids.is_empty(),
+        "raw messages were delivered: {delivered_ids:?}"
+    );
+    // the messages that reach the mock model are exactly the delivered ones (none): a held message reaches no model
     // `FLOODMSG-1` must not match `FLOODMSG-10`: the character after the tag must not be a digit.
     let has_tag = |text: &str, n: u64| {
         let tag = format!("FLOODMSG-{n}");
@@ -787,14 +815,14 @@ async fn socket_flood_against_a_real_session() {
             .filter(|n| bodies.iter().any(|b| has_tag(b, *n)))
             .collect()
     };
-    let end = Instant::now() + Duration::from_secs(60);
-    while reached(&c) != accepted_ids && Instant::now() < end {
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
         p.update(Duration::from_millis(500));
     }
     assert_eq!(
         reached(&c),
-        accepted_ids,
-        "the messages that reached the model are not exactly the accepted ones"
+        delivered_ids,
+        "the messages that reached the model are not exactly the delivered ones"
     );
 
     // 4. still alive, still answering, fds back near the baseline.
@@ -970,8 +998,34 @@ fn sid8(row: &Value) -> String {
         .collect()
 }
 
+/// A terminal session is on other dashboards by default, with peer messaging off too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn leader_with_two_windows_list_each_other_and_receive_messages() {
+async fn a_terminal_serves_the_registry_by_default() {
+    let wd = Watchdog::start(Duration::from_secs(300));
+    let c = ContentController::start().await.expect("content");
+    c.set_response("PEERBOOT ok");
+    let home = fuigo_home(&c);
+    let bin = pager_binary().expect("pager binary (set PAGER_BINARY)");
+    let mut h = PtyHarness::spawn_with_content_env(
+        &bin,
+        ROWS,
+        COLS,
+        &c,
+        &["--no-leader"],
+        &[("FUIGO_PEER_MESSAGING", "0")],
+    )
+    .expect("spawn pager");
+    let _fd = wd.register(&h);
+    h.wait_for_text("Quit", T).expect("welcome");
+    submit_turn(&mut h, "go", "PEERBOOT", T);
+    let row = host_row(&home, 60).expect("the terminal opened no peer socket");
+    let sock = sock_of(&home, &row);
+    let roster = exchange(&sock, &Op::Roster { page: 0 }, Duration::from_secs(10)).expect("roster");
+    assert_eq!(roster["rows"].as_array().map(Vec::len), Some(1), "{roster}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_with_two_windows_list_each_other_and_hold_raw_messages() {
     let wd = Watchdog::start(Duration::from_secs(1200));
 
     // (a) a plain leader with two windows. (b)/(c) remote attach and detach are NOT covered here: see the receipt.
@@ -1001,6 +1055,10 @@ async fn leader_with_two_windows_list_each_other_and_receive_messages() {
         w2.update(Duration::from_millis(200));
     };
     assert_eq!(rows.len(), 2, "two windows, two sessions: {rows:?}");
+    // The leader serves the registry by default.
+    let roster =
+        exchange(&inbox, &Op::Roster { page: 0 }, Duration::from_secs(10)).expect("roster");
+    assert_eq!(roster["rows"].as_array().map(Vec::len), Some(2), "{roster}");
     let (p1, p2) = (sid8(&rows[0]), sid8(&rows[1]));
     assert_ne!(p1, p2);
     // each window's `/peers list` names itself and the other session
@@ -1017,36 +1075,412 @@ async fn leader_with_two_windows_list_each_other_and_receive_messages() {
             t.screen
         );
     }
-    // a message to each session reaches a model request; the send outcome is exactly `delivered` for both
+    // a raw client's message to each session is held (it does not run the inbox of the host it names), and reaches no model
     c.set_response("PEERREPLY ok");
     for (n, (row, tag)) in rows.iter().zip(["LEADMSG-ONE", "LEADMSG-TWO"]).enumerate() {
         let to: Address = row["address"].as_str().unwrap().parse().expect("address");
         let r = send(&inbox, &to, 1 + n as u64, tag, Duration::from_secs(15))
             .expect("send to the leader");
         assert_eq!(r["reply"], "send", "{r}");
-        // both windows are idle and in the same (default) mode, so the exact outcome is `delivered`
         assert_eq!(
-            r["outcome"]["outcome"], "delivered",
-            "send to session {n}: {r}"
+            r["outcome"]["outcome"], "held",
+            "raw send to session {n}: {r}"
         );
     }
-    let end = Instant::now() + Duration::from_secs(90);
-    loop {
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
         w1.update(Duration::from_millis(250));
         w2.update(Duration::from_millis(250));
-        let bodies = c.request_bodies();
-        if ["LEADMSG-ONE", "LEADMSG-TWO"]
+    }
+    let bodies = c.request_bodies();
+    assert!(
+        !["LEADMSG-ONE", "LEADMSG-TWO"]
             .iter()
-            .all(|m| bodies.iter().any(|v| v.to_string().contains(m)))
-        {
-            break;
+            .any(|m| bodies.iter().any(|v| v.to_string().contains(m))),
+        "a held raw message reached a model request\n{}\n{}",
+        w1.screen_contents(),
+        w2.screen_contents()
+    );
+    drop((w1, w2, leader));
+}
+
+// ---- trusted path: a real window's model sends through the peer tool -----------------------------------------------
+
+/// The next foreground model request (whichever process makes it) is answered with ONE `send_message` tool call to `to`.
+fn script_send_message(c: &ContentController, call_id: &str, to: &str, message: &str) {
+    use fuigo_test_support::{ScriptedResponse, SseEvent};
+    let args = serde_json::json!({ "to": to, "message": message }).to_string();
+    let chunk = |delta: Value, finish: Value| {
+        SseEvent::data(
+            serde_json::json!({"id": "chatcmpl-peer", "object": "chat.completion.chunk", "created": 1234567890,
+                "model": "test-model", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}})
+            .to_string(),
+        )
+    };
+    let events = vec![
+        chunk(
+            serde_json::json!({"role": "assistant", "content": null, "tool_calls": [{"index": 0, "id": call_id,
+                "type": "function", "function": {"name": "send_message", "arguments": args}}]}),
+            Value::Null,
+        ),
+        chunk(serde_json::json!({}), Value::from("tool_calls")),
+        SseEvent::data("[DONE]".to_string()),
+    ];
+    let _ = c.expect_agent_turn_with_responses(
+        format!("peer send {call_id}"),
+        ScriptedResponse::sse(events.clone()),
+        ScriptedResponse::sse(events),
+    );
+}
+
+/// The content of the tool result for `call_id` in any model request so far.
+fn tool_result(c: &ContentController, call_id: &str) -> Option<String> {
+    c.request_bodies().iter().find_map(|b| {
+        b["messages"].as_array()?.iter().find_map(|m| {
+            (m["role"] == "tool" && m["tool_call_id"] == call_id).then(|| m["content"].to_string())
+        })
+    })
+}
+
+/// After a scripted `send_message` (`call_id`) whose body is `marker`: the sender's follow-up request carries the tool result
+/// `Delivered.`, and the receiver's model gets the message (a request that carries `marker` and is not the sender's own).
+fn wait_delivered_and_acted(
+    c: &ContentController,
+    call_id: &str,
+    marker: &str,
+    pump: &mut dyn FnMut(),
+    what: &str,
+) {
+    let end = Instant::now() + Duration::from_secs(120);
+    loop {
+        pump();
+        if let Some(r) = tool_result(c, call_id) {
+            assert!(
+                r.contains("Delivered."),
+                "{what}: the tool result is not `Delivered.`: {r}"
+            );
+            let bodies: Vec<String> = c.request_bodies().iter().map(Value::to_string).collect();
+            if bodies
+                .iter()
+                .any(|b| b.contains(marker) && !b.contains(call_id))
+            {
+                return;
+            }
         }
         assert!(
             Instant::now() < end,
-            "a message never reached a model request\n{}\n{}",
-            w1.screen_contents(),
-            w2.screen_contents()
+            "{what}: no delivered send and receiver turn within the bound"
         );
     }
-    drop((w1, w2, leader));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_real_windows_deliver_without_a_hold() {
+    let wd = Watchdog::start(Duration::from_secs(900));
+    let c = ContentController::start().await.expect("content");
+    c.set_response("PEERBOOT ok");
+    let home = fuigo_home(&c);
+    let (mut a, a_row, _a_fd) = start_host(&c, &wd, &[]);
+    let (mut b, b_row, _b_fd) = start_host(&c, &wd, std::slice::from_ref(&a_row));
+    let b_sock = sock_of(&home, &b_row);
+    let b_session = first_address(&list(&b_sock, Duration::from_secs(10)).unwrap());
+
+    // A raw client that names live window A (hello and `from`) is not A's process: held.
+    let r = send_as(
+        &b_sock,
+        a_row.host_id.as_str(),
+        &b_session,
+        1,
+        "PEERMSG-posing-as-A",
+        Duration::from_secs(15),
+    )
+    .expect("raw send posing as A");
+    assert_eq!(r["outcome"]["outcome"], "held", "posing as live A: {r}");
+
+    // A's model sends to B through the peer tool: A's process dials and also listens on A's socket, so it is delivered.
+    let marker = "PEERMSG-A-to-B-trusted";
+    script_send_message(&c, "call_peer_ab", &b_session.to_string(), marker);
+    c.set_response("PEERSENT ok");
+    submit_turn(&mut a, "send it", "PEERSENT", T);
+    wait_delivered_and_acted(
+        &c,
+        "call_peer_ab",
+        marker,
+        &mut || {
+            a.update(Duration::from_millis(150));
+            b.update(Duration::from_millis(150));
+        },
+        "A to B",
+    );
+    drop((a, b));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_window_delivers_to_a_separate_window_without_a_hold() {
+    let wd = Watchdog::start(Duration::from_secs(900));
+    let c = ContentController::start().await.expect("content");
+    c.set_response("PEERBOOT ok");
+    let home = fuigo_home(&c);
+    let sock = home.join("leader-p14a.sock");
+    let mut leader = spawn_leader(&c, &wd, &sock, false, &[]);
+    wait_for_path(&sock, "leader socket", 60);
+    let mut w1 = spawn_window(&c, &wd, &sock, false, &[]);
+    let leader_row =
+        host_row(&home, 60).unwrap_or_else(|| panic!("no host row\n{}", leader.log_text()));
+    let (mut b, b_row, _b_fd) = start_host(&c, &wd, std::slice::from_ref(&leader_row));
+    let b_session = first_address(&list(&sock_of(&home, &b_row), Duration::from_secs(10)).unwrap());
+    // The leader process dials B for window 1's session and listens on the leader host's socket: proven.
+    let marker = "PEERMSG-leader-to-B";
+    script_send_message(&c, "call_peer_lb", &b_session.to_string(), marker);
+    c.set_response("PEERSENT ok");
+    submit_turn(&mut w1, "send it", "PEERSENT", T);
+    wait_delivered_and_acted(
+        &c,
+        "call_peer_lb",
+        marker,
+        &mut || {
+            w1.update(Duration::from_millis(150));
+            b.update(Duration::from_millis(150));
+        },
+        "leader window to B",
+    );
+    assert!(leader.alive(), "leader died\n{}", leader.log_text());
+    drop((w1, b, leader));
+}
+
+// ---- an ACP client running `fuigo agent` (stdio), attached to the leader or on its own -----------------------------
+
+/// A `fuigo agent ... stdio` child spoken to with line-delimited JSON-RPC (ACP). Killed and reaped on drop.
+struct StdioAgent {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl StdioAgent {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the child is held in StdioAgent and killed by its own handle on drop"
+    )]
+    fn spawn(c: &ContentController, wd: &Watchdog, args: &[&str]) -> Self {
+        let bin = pager_binary().expect("pager binary (set PAGER_BINARY)");
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args).current_dir(c.sandbox().workspace());
+        c.sandbox().apply_to_std_command(&mut cmd);
+        cmd.env("FUIGO_PEER_MESSAGING", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("spawn fuigo agent");
+        let _ = wd.register_pid(child.id());
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    /// One request; agent-to-client requests meanwhile are refused (none is expected: `send_message` asks no permission).
+    fn request(&mut self, id: u64, method: &str, params: Value, tmo: Duration) -> Value {
+        let line =
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(self.stdin, "{line}").expect("write request");
+        self.stdin.flush().expect("flush");
+        let end = Instant::now() + tmo;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("{method}: no reply within {tmo:?}"));
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if msg.get("method").is_some() {
+                if let Some(rid) = msg.get("id") {
+                    let refuse = serde_json::json!({"jsonrpc": "2.0", "id": rid,
+                        "error": {"code": -32601, "message": "not supported by this test"}});
+                    writeln!(self.stdin, "{refuse}").expect("write refusal");
+                    self.stdin.flush().expect("flush");
+                }
+                continue;
+            }
+            if msg.get("id") == Some(&Value::from(id)) {
+                return msg;
+            }
+        }
+    }
+
+    /// initialize, authenticate, session/new; the new session id.
+    fn open_session(&mut self, cwd: &Path) -> String {
+        let r = self.request(
+            1,
+            "initialize",
+            serde_json::json!({"protocolVersion": 1,
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
+            T,
+        );
+        assert!(r.get("result").is_some(), "initialize: {r}");
+        let r = self.request(
+            2,
+            "authenticate",
+            serde_json::json!({"methodId": "fuigo.api_key"}),
+            T,
+        );
+        assert!(r.get("result").is_some(), "authenticate: {r}");
+        let r = self.request(
+            3,
+            "session/new",
+            serde_json::json!({"cwd": cwd, "mcpServers": []}),
+            T,
+        );
+        r["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("session/new: {r}"))
+            .to_owned()
+    }
+
+    fn prompt(&mut self, id: u64, session: &str, text: &str) -> Value {
+        self.request(
+            id,
+            "session/prompt",
+            serde_json::json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
+            T,
+        )
+    }
+}
+
+impl Drop for StdioAgent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The address of the listed session that is not in `known`.
+fn new_address(sock: &Path, known: &[Address]) -> Address {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let rows = list(sock, Duration::from_secs(5)).unwrap_or_default();
+        if let Some(a) = rows
+            .iter()
+            .filter_map(|r| r["address"].as_str()?.parse::<Address>().ok())
+            .find(|a| !known.contains(a))
+        {
+            return a;
+        }
+        assert!(Instant::now() < end, "no new session listed: {rows:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// An embedder's `fuigo agent` stdio process attached to the leader: its sessions run inside the leader, so a send to
+/// another session of that leader stays in process and a send to a separate window is dialed by the leader, which also
+/// listens on the leader host's socket. Both are delivered with no hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_attached_fuigo_agent_send_is_delivered() {
+    let wd = Watchdog::start(Duration::from_secs(1200));
+    let c = ContentController::start().await.expect("content");
+    c.set_response("PEERBOOT ok");
+    let home = fuigo_home(&c);
+    let sock = home.join("leader-p14a.sock");
+    let mut leader = spawn_leader(&c, &wd, &sock, false, &[]);
+    wait_for_path(&sock, "leader socket", 60);
+    let mut w1 = spawn_window(&c, &wd, &sock, false, &[]);
+    let leader_row =
+        host_row(&home, 60).unwrap_or_else(|| panic!("no host row\n{}", leader.log_text()));
+    let w1_session = new_address(&sock_of(&home, &leader_row), &[]);
+    let (mut b, b_row, _b_fd) = start_host(&c, &wd, std::slice::from_ref(&leader_row));
+    let b_session = first_address(&list(&sock_of(&home, &b_row), Duration::from_secs(10)).unwrap());
+
+    let sock_arg = sock.to_str().expect("utf-8 socket path");
+    let mut agent = StdioAgent::spawn(
+        &c,
+        &wd,
+        &["--leader-socket", sock_arg, "agent", "--leader", "stdio"],
+    );
+    let session = agent.open_session(c.sandbox().workspace());
+    assert_eq!(
+        rows_of(&home).len(),
+        2,
+        "the agent's session runs in the leader (no new host)"
+    );
+
+    // (a) to window 1's session in the same leader
+    let marker = "PEERMSG-agent-to-w1";
+    script_send_message(&c, "call_peer_aw", &w1_session.to_string(), marker);
+    c.set_response("PEERSENT ok");
+    let r = agent.prompt(10, &session, "send to the window");
+    assert!(r.get("result").is_some(), "prompt (a): {r}");
+    wait_delivered_and_acted(
+        &c,
+        "call_peer_aw",
+        marker,
+        &mut || {
+            w1.update(Duration::from_millis(150));
+            b.update(Duration::from_millis(150));
+        },
+        "agent to a session of its leader",
+    );
+    // (b) to the separate window B
+    let marker = "PEERMSG-agent-to-B";
+    script_send_message(&c, "call_peer_ab2", &b_session.to_string(), marker);
+    let r = agent.prompt(11, &session, "send to the other window");
+    assert!(r.get("result").is_some(), "prompt (b): {r}");
+    wait_delivered_and_acted(
+        &c,
+        "call_peer_ab2",
+        marker,
+        &mut || {
+            w1.update(Duration::from_millis(150));
+            b.update(Duration::from_millis(150));
+        },
+        "agent to a separate window",
+    );
+    assert!(leader.alive(), "leader died\n{}", leader.log_text());
+    drop((agent, w1, b, leader));
+}
+
+/// When the bridge cannot join a leader (an older leader won the respawn race), it runs the agent in its own process: the
+/// same in-process path as `agent --no-leader stdio`, which this test drives (making an older leader win the race needs an
+/// older binary). Such a process starts no peer inbox unless its client opts in, so `send_message` is refused before anything
+/// reaches a socket; the sender check cannot change that. Pinned: the send is never held, and the answer says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_leader_fallback_bridge_send_is_never_held() {
+    let wd = Watchdog::start(Duration::from_secs(900));
+    let c = ContentController::start().await.expect("content");
+    c.set_response("PEERBOOT ok");
+    let home = fuigo_home(&c);
+    let (b, b_row, _b_fd) = start_host(&c, &wd, &[]);
+    let b_session = first_address(&list(&sock_of(&home, &b_row), Duration::from_secs(10)).unwrap());
+    let mut agent = StdioAgent::spawn(&c, &wd, &["agent", "--no-leader", "stdio"]);
+    let session = agent.open_session(c.sandbox().workspace());
+    let marker = "PEERMSG-standalone-agent-to-B";
+    script_send_message(&c, "call_peer_sb", &b_session.to_string(), marker);
+    c.set_response("PEERSENT ok");
+    let r = agent.prompt(10, &session, "send to the window");
+    assert!(r.get("result").is_some(), "prompt: {r}");
+    let result = tool_result(&c, "call_peer_sb").expect("the tool result reached the model");
+    assert!(
+        !result.contains("held"),
+        "a fallback send was held: {result}"
+    );
+    assert!(
+        result.contains("the peer inbox has not been started in this process"),
+        "expected the \"not started\" answer, got: {result}"
+    );
+    drop((agent, b));
 }

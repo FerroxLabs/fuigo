@@ -335,6 +335,8 @@ pub(crate) async fn run_monitor_pipeline(
         }
 
         if rate_limiter.lock().await.is_killed() {
+            // Reading stops here, so stop the process too: it would otherwise run on to its timeout.
+            terminal.kill_task(task_id).await;
             break;
         }
 
@@ -517,6 +519,68 @@ mod tests {
         assert!(
             reclaimed,
             "monitor pipeline leaked the terminal backend past session end"
+        );
+    }
+
+    /// A monitor stopped for flooding also stops its process, instead of leaving it to run on to its timeout.
+    /// (The flood has to last past the auto-kill threshold, so this test takes about half a minute.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_killed_monitor_ends_its_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output_file = tmp.path().join("monitor.log");
+        let backend: Arc<dyn TerminalBackend> = Arc::new(LocalTerminalBackend::new());
+        let handle = backend
+            .run_background(TerminalRunRequest {
+                request_cwd: None,
+                approved_without_grant: false,
+                command: "while true; do echo spam; sleep 0.01; done".to_string(),
+                working_directory: tmp.path().to_path_buf(),
+                env: std::collections::HashMap::new(),
+                timeout: Duration::from_secs(600),
+                output_byte_limit: 10 * 1024 * 1024,
+                output_file: output_file.clone(),
+                output_log: Default::default(),
+                notification_handle: ToolNotificationHandle::noop(),
+                tool_call_id: "tc-flood".to_string(),
+                display_command: Some("[monitor] spam".to_string()),
+                auto_background_on_timeout: false,
+                foreground_block_budget: None,
+                kind: TaskKind::Monitor,
+                owner_session_id: Some("session-A".to_string()),
+                description: None,
+            })
+            .await
+            .expect("spawn monitor");
+        let task_id = handle.task_id.clone();
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            run_monitor_pipeline(
+                &task_id,
+                "spam",
+                Arc::downgrade(&backend),
+                &ToolNotificationHandle::noop(),
+                &output_file,
+                None,
+                0,
+            ),
+        )
+        .await
+        .expect("the flood was never auto-killed");
+        let mut ended = false;
+        for _ in 0..50 {
+            let snapshot = backend.get_task(&task_id).await;
+            if snapshot.is_none_or(|s| s.completed) {
+                ended = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !ended {
+            backend.kill_task(&task_id).await;
+        }
+        assert!(
+            ended,
+            "the flooding process kept running after its monitor stopped"
         );
     }
 

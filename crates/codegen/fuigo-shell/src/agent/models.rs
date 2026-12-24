@@ -58,7 +58,9 @@ pub(crate) enum ModelFetchAuth {
 }
 
 impl ModelFetchAuth {
-    /// Precedence: custom_endpoint, then session, then deployment, then API key.
+    /// Precedence: custom_endpoint, then session, then API key, then deployment.
+    /// The API key goes before the deployment key: the list fetch for a deployment authenticates with a login only, so
+    /// without one it sends nothing and the key's list would never load.
     pub(crate) fn resolve(endpoints: &config::EndpointsConfig, has_cached_session: bool) -> Self {
         if endpoints.has_custom_endpoint() {
             Self::CustomEndpoint
@@ -66,10 +68,10 @@ impl ModelFetchAuth {
             Self::ApiKey
         } else if has_cached_session {
             Self::Session
-        } else if endpoints.deployment_key.is_some() {
-            Self::Deployment
         } else if crate::agent::auth_method::has_fuigo_api_key_env() {
             Self::ApiKey
+        } else if endpoints.deployment_key.is_some() {
+            Self::Deployment
         } else {
             Self::Session
         }

@@ -88,6 +88,8 @@ struct ServerState {
     /// Monotonic id for each boot attempt.
     /// Reclaim/fail/drop must match it or a stale waiter can clobber a newer `Booting` and spawn a second agent.
     boot_gen: AtomicU64,
+    /// Runs on the task of [`run_agent_server`], to start an agent from there.
+    starts: mpsc::UnboundedSender<Box<dyn FnOnce() + Send>>,
 }
 
 /// Lifecycle of the persistent agent OS thread.
@@ -222,14 +224,23 @@ async fn ensure_persistent_agent(
                     rx: boot_rx,
                 };
                 let agent_config = state.agent_config.clone();
+                let server = tokio::runtime::Handle::current();
                 drop(slot);
                 // Drop of this future (client gone mid-ready) must leave the slot, or later callers spin forever on a dead watch
                 let mut boot = BootSlotGuard::new(&state.agent_slot, boot_tx, boot_id);
-                if let Err(e) = thread::Builder::new()
-                    .name("agent-persistent".into())
-                    .spawn(move || persistent_agent_thread(agent_config, conn_rx, ready_tx))
-                {
-                    warn!(error = %e, "Failed to spawn persistent agent thread");
+                // A failure drops `ready_tx`, which ends the boot below
+                let start = move || {
+                    if let Err(e) = thread::Builder::new()
+                        .name("agent-persistent".into())
+                        .stack_size(8 * 1024 * 1024) // as the session threads
+                        .spawn(move || {
+                            persistent_agent_thread(agent_config, conn_rx, ready_tx, server)
+                        })
+                    {
+                        warn!(error = %e, "Failed to spawn persistent agent thread");
+                    }
+                };
+                if state.starts.send(Box::new(start)).is_err() {
                     return fail_boot(&state.agent_slot, boot_id).await;
                 }
                 match ready_rx.await {
@@ -330,13 +341,35 @@ async fn fail_boot(
     None
 }
 
+/// Build the agent's runtime on a blocking thread of the `server` runtime, for the calling agent thread.
+///
+/// A thread has the sandbox of the thread that started it, and `build_with_blocking_pool` starts the whole blocking pool
+/// from the thread that builds. Built by the agent thread, the pool could not save Fuigo's own files under a strict
+/// profile.
+fn build_agent_runtime(server: tokio::runtime::Handle) -> std::io::Result<tokio::runtime::Runtime> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Through a worker: `spawn_blocking` may start its thread from the caller
+    server.spawn(async move {
+        tokio::task::spawn_blocking(move || {
+            let mut builder = tokio::runtime::Builder::new_current_thread();
+            // Over the channel, not as the task's result: a runtime dropped by an async thread panics
+            let _ = tx.send(fuigo_tty_utils::runtime::build_with_blocking_pool(
+                builder.enable_all(),
+            ));
+        });
+    });
+    // No answer: the server is shutting down
+    rx.recv()
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::Interrupted.into()))
+}
+
 fn persistent_agent_thread(
     agent_config: AgentConfig,
     conn_rx: mpsc::UnboundedReceiver<NewConnectionChannels>,
     ready_tx: tokio::sync::oneshot::Sender<Result<(), std::io::ErrorKind>>,
+    server: tokio::runtime::Handle,
 ) -> std::io::Result<()> {
-    let mut builder = tokio::runtime::Builder::new_current_thread();
-    let rt = match fuigo_tty_utils::runtime::build_with_blocking_pool(builder.enable_all()) {
+    let rt = match build_agent_runtime(server) {
         Ok(rt) => {
             if ready_tx.send(Ok(())).is_err() {
                 // The boot was cancelled; drop `rt` so its keep-alive pool does not overlap a respawn's 16-wide pre-warm (EAGAIN)
@@ -363,7 +396,12 @@ fn persistent_agent_thread(
         || agent_config.endpoints.has_custom_endpoint()
         || fetch_auth != ModelFetchAuth::Session
     {
-        prefetch_models_blocking(&agent_config.endpoints, auth.as_ref(), fetch_auth)
+        // On the pool, which may save the list
+        let endpoints = agent_config.endpoints.clone();
+        rt.block_on(rt.spawn_blocking(move || {
+            prefetch_models_blocking(&endpoints, auth.as_ref(), fetch_auth)
+        }))
+        .unwrap_or(None)
     } else {
         None
     };
@@ -528,8 +566,8 @@ async fn run_persistent_agent(
     // F2-SHARE: this host closes the pool on every exit below; a drop on unwind kills shared children.
     let share = crate::agent::HostShare::new();
     agent.set_share_pool(share.pool());
-    // F1 lane A: `fuigo agent serve` is listed and stoppable from same-user dashboards; no driver, so its sessions are
-    // never admitted for inbound messages.
+    // Same-user dashboards list `fuigo agent serve` only when `dashboard_registry` was turned on by name; no driver, so its
+    // sessions are never admitted for inbound messages.
     crate::peer_inbox::host::arm_peer_host();
     agent.serve_session_registry();
 
@@ -665,7 +703,9 @@ pub async fn run_agent_server(
     config: ServerConfig,
     agent_config: AgentConfig,
 ) -> anyhow::Result<()> {
+    let (starts, mut to_start) = mpsc::unbounded_channel::<Box<dyn FnOnce() + Send>>();
     let state = Arc::new(ServerState {
+        starts,
         agent_config,
         secret: config.secret,
         agent_slot: tokio::sync::Mutex::new(AgentSlot::Down),
@@ -684,11 +724,21 @@ pub async fn run_agent_server(
         config.bind_addr.port()
     );
 
-    axum::serve(
+    let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    );
+    // A thread has the sandbox of the thread that started it. This task runs on the one that applied it, while the
+    // runtime's workers, which serve the connections, are older than the sandbox.
+    let start_agents = async {
+        while let Some(start) = to_start.recv().await {
+            start();
+        }
+    };
+    tokio::select! {
+        served = serve.into_future() => served?,
+        () = start_agents => {}
+    }
 
     Ok(())
 }

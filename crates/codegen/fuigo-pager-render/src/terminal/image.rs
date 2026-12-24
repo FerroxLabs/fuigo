@@ -76,13 +76,42 @@ pub fn detect_graphics_protocol() -> GraphicsProtocol {
     if let Some(p) = TEST_PROTOCOL_OVERRIDE.with(|c| c.get()) {
         return p;
     }
-    *GRAPHICS_PROTOCOL.get_or_init(|| {
+    let from_env = *GRAPHICS_PROTOCOL.get_or_init(|| {
         let ctx = terminal_context();
         if ctx.graphics_protocol_skip_reason().is_some() {
             return GraphicsProtocol::None;
         }
         protocol_for_brand(ctx.brand, cfg!(target_os = "windows"))
+    });
+    if from_env != GraphicsProtocol::None {
+        return from_env;
+    }
+    // Not cached: the self-report arrives after startup
+    graphics_brand(terminal_context()).map_or(GraphicsProtocol::None, |brand| {
+        protocol_for_brand(brand, cfg!(target_os = "windows"))
     })
+}
+
+/// The terminal brand for graphics: the environment's, or for an unknown terminal outside any multiplexer its
+/// XTVERSION self-report, so Ghostty, Kitty and WezTerm reached over SSH (where TERM_PROGRAM is gone) still draw images.
+fn graphics_brand(ctx: &super::TerminalContext) -> Option<TerminalName> {
+    graphics_brand_with(ctx, super::xtversion::reported_brand())
+}
+
+fn graphics_brand_with(
+    ctx: &super::TerminalContext,
+    reported: Option<TerminalName>,
+) -> Option<TerminalName> {
+    if ctx.brand != TerminalName::Unknown {
+        return Some(ctx.brand);
+    }
+    // A multiplexer answers for itself or passes the outer reply through without passing images
+    if ctx.multiplexer != super::MultiplexerKind::Undetected
+        || ctx.graphics_protocol_skip_reason().is_some()
+    {
+        return None;
+    }
+    reported
 }
 
 /// Whether the current terminal can safely host scrollback inline-media overlays.
@@ -100,7 +129,8 @@ pub fn scrollback_inline_overlay_active() -> bool {
     if test_protocol_override_active() {
         return protocol == GraphicsProtocol::Kitty;
     }
-    scrollback_inline_overlay_active_for_brand(protocol, terminal_context().brand)
+    graphics_brand(terminal_context())
+        .is_some_and(|brand| scrollback_inline_overlay_active_for_brand(protocol, brand))
 }
 
 #[cfg(any(test, feature = "test-support"))]

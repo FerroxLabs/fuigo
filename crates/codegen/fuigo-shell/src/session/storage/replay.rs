@@ -205,7 +205,7 @@ fn try_fast_replay_updates_path(
         return None;
     }
     for cwd in [hint.child_cwd, hint.parent_cwd].into_iter().flatten() {
-        let encoded = fuigo_config::encode_cwd_dirname(&cwd.to_string_lossy());
+        let encoded = fuigo_config::encode_cwd_dirname(&fuigo_paths::path_key(cwd));
         let candidate = fuigo_config::sessions_root_in(fuigo_home)
             .join(encoded)
             .join(session_id);

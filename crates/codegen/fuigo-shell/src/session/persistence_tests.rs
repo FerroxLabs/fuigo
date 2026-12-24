@@ -1911,6 +1911,9 @@ async fn reset_title_to_auto_adopts_in_flight_generation_as_auto() {
 
     let actor = test_actor_inner(info.clone(), storage.clone(), None, false, None);
 
+    // Unpin disk first: the unpin yields, so a generation started before it could finish while the manual title still
+    // stands and be rightly rejected. The actor hears of the unpin only after the generation has started.
+    assert!(storage.reset_title_to_auto(&info).await.unwrap());
     actor
         .handle
         .tx
@@ -1918,7 +1921,6 @@ async fn reset_title_to_auto_adopts_in_flight_generation_as_auto() {
             vec![acp::ContentBlock::Text(acp::TextContent::new(CHUNK))],
         )))
         .unwrap();
-    assert!(storage.reset_title_to_auto(&info).await.unwrap());
     actor
         .handle
         .tx

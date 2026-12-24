@@ -420,6 +420,18 @@ impl SandboxNetworkDecider {
         answer: HoldAnswer,
         domains: &WebFetchDomains,
     ) -> Option<HoldAnswer> {
+        self.settle_hold_then(hold_id, answer, domains, |_| {})
+    }
+
+    /// [`Self::settle_hold`], calling `before_release` with the answer applied before the parked requests hear it (and
+    /// outside the decider's lock).
+    pub fn settle_hold_then(
+        &self,
+        hold_id: &str,
+        answer: HoldAnswer,
+        domains: &WebFetchDomains,
+        before_release: impl FnOnce(HoldAnswer),
+    ) -> Option<HoldAnswer> {
         let settled = {
             let mut books = self.pending.lock();
             // Only a hold settles: nothing is parked under an informational card (it stays to
@@ -437,6 +449,7 @@ impl SandboxNetworkDecider {
             })
         };
         let applied = settled.map(|(hold, applied)| {
+            before_release(applied);
             release(hold, applied);
             applied
         });

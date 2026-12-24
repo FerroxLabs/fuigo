@@ -180,6 +180,18 @@ impl ChatStateHandle {
         });
     }
 
+    /// Record a cut model call. `unrecorded`: what it reported, `None` when its usage is already recorded.
+    pub fn record_cut_model_call(
+        &self,
+        model_id: Option<String>,
+        unrecorded: Option<fuigo_sampling_types::AttemptAccounting>,
+    ) {
+        let _ = self.cmd_tx.send(ChatStateCommand::RecordCutModelCall {
+            model_id,
+            unrecorded,
+        });
+    }
+
     /// Apply subagent usage; returns false if the actor did not acknowledge.
     pub async fn record_subagent_usage(
         &self,

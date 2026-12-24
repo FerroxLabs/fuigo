@@ -74,8 +74,8 @@ async fn cleanup_keeps_an_older_binary_marked_in_use() {
 async fn cleanup_sweeps_a_stale_tmp_staging_dir_and_keeps_a_fresh_one() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let stale = d.join("fuigo-0.1.145-macos-aarch64.tmp-stale");
-    let fresh = d.join("fuigo-0.1.145-macos-aarch64.tmp-fresh");
+    let stale = d.join("fuigo-0.1.145-macos-aarch64.4242-1.tmp");
+    let fresh = d.join("fuigo-0.1.145-macos-aarch64.4242-2.tmp");
     for s in [&stale, &fresh] {
         std::fs::create_dir(s).unwrap();
         std::fs::write(s.join("fuigo-0.1.145-macos-aarch64"), "partial").unwrap();
@@ -90,4 +90,43 @@ async fn cleanup_sweeps_a_stale_tmp_staging_dir_and_keeps_a_fresh_one() {
 
     assert!(!stale.exists(), "stale staging dir is removed");
     assert!(fresh.exists(), "in-progress staging dir is kept");
+}
+
+/// Only names the updater generates are swept: a stale directory the user keeps that merely contains `.tmp` survives.
+#[tokio::test]
+async fn cleanup_keeps_a_stale_dir_the_updater_did_not_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let theirs = d.join("fuigo-notes.tmp-backup");
+    std::fs::create_dir(&theirs).unwrap();
+    std::fs::write(theirs.join("keep.txt"), "mine").unwrap();
+    let old = std::time::SystemTime::now() - (STALE_TMP_AGE + Duration::from_secs(60));
+    std::fs::File::open(&theirs)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(old))
+        .unwrap();
+
+    cleanup_old_downloads_with(d, "fuigo", "0.1.145", |_| false).await;
+
+    assert!(theirs.join("keep.txt").exists());
+}
+
+#[test]
+fn updater_temp_names_are_recognised() {
+    for yes in [
+        "fuigo-0.1.145-linux-x64.4242-1.tmp",
+        "fuigo-0.1.145-linux-x64.4242-17.sha256.tmp",
+        "fuigo-0.1.145-linux-x64.4242-3.sha256sums.tmp",
+    ] {
+        assert!(is_updater_temp_name(yes), "{yes}");
+    }
+    for no in [
+        "fuigo-notes.tmp-backup",
+        "fuigo-x.tmp",
+        "fuigo-1.2.3.tmp",
+        "fuigo-a-b.tmp",
+        "fuigo-1.4242-1",
+    ] {
+        assert!(!is_updater_temp_name(no), "{no}");
+    }
 }

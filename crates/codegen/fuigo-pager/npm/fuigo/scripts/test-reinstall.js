@@ -70,19 +70,28 @@ test('destination is a symlink: untouched', (d) => {
     const s = setup(d, 'NEW');
     const target = path.join(d, 'elsewhere'); fs.writeFileSync(target, 'KEEP');
     fs.symlinkSync(target, s.dest);
-    assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), true);
+    assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), 'kept');
     assert.ok(fs.lstatSync(s.dest).isSymbolicLink());
     assert.strictEqual(fs.readFileSync(target, 'utf8'), 'KEEP');
 }, isWin && 'symlinks need privileges');
 test('replace fails (read-only dir): old file kept, launch continues', (d) => {
     const s = setup(d, 'NEW', 'OLD');
     fs.chmodSync(s.bin, 0o555);
-    assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), true);
+    assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), 'kept');
     assert.strictEqual(fs.readFileSync(s.dest, 'utf8'), 'OLD');
 }, isWin ? 'unix permissions' : isRoot && 'running as root: a read-only dir does not stop root');
+test('a replacement that fails (a running Windows binary) keeps the old file and says so: kept, not true', (d) => {
+    const s = setup(d, 'NEW', 'OLD');
+    const realRename = fs.renameSync;
+    fs.renameSync = (a, b) => { if (b === s.dest) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); return realRename(a, b); };
+    try {
+        assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), 'kept');
+    } finally { fs.renameSync = realRename; }
+    assert.strictEqual(fs.readFileSync(s.dest, 'utf8'), 'OLD');
+});
 test('missing vendored binary with an existing file: kept; with none: false', (d) => {
     const s = setup(d, 'x', 'OLD'); fs.rmSync(s.br);
-    assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), true);
+    assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), 'kept');
     assert.strictEqual(fs.readFileSync(s.dest, 'utf8'), 'OLD');
     fs.rmSync(s.dest);
     assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), false);
@@ -90,11 +99,11 @@ test('missing vendored binary with an existing file: kept; with none: false', (d
 test('empty vendored binary never replaces a good one; with none installed: false', (d) => {
     const s = setup(d, '', 'OLD');
     const ino = fs.statSync(s.dest).ino;
-    assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), true);
+    assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), 'kept');
     assert.strictEqual(fs.readFileSync(s.dest, 'utf8'), 'OLD');
     assert.strictEqual(fs.statSync(s.dest).ino, ino);
     fs.rmSync(s.br); fs.writeFileSync(s.raw, '');
-    assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), true);
+    assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), 'kept');
     assert.strictEqual(fs.readFileSync(s.dest, 'utf8'), 'OLD');
     fs.rmSync(s.dest);
     assert.strictEqual(installVendorBinary(s.br, s.raw, s.dest), false);

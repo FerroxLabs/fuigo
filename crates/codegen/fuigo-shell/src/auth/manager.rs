@@ -1310,7 +1310,8 @@ impl AuthManager {
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Default::default(),
             Err(error) => {
                 self.detach_store(error.kind());
-                let auth = self.save_new_login_holding_lock(auth, &flock, &snapshot, false)?;
+                let auth =
+                    self.save_new_login_holding_lock(auth, &flock, &snapshot, false, false)?;
                 return Ok((auth, false));
             }
         };
@@ -1332,9 +1333,9 @@ impl AuthManager {
             return Err(Self::login_changed());
         }
         if purge {
-            self.purge_holding_lock(&flock);
+            self.clear_inner();
         }
-        let auth = self.save_new_login_holding_lock(auth, &flock, &snapshot, true)?;
+        let auth = self.save_new_login_holding_lock(auth, &flock, &snapshot, true, purge)?;
         Ok((auth, true))
     }
 
@@ -1644,6 +1645,7 @@ impl AuthManager {
         flock: &AuthFileLock,
         snapshot: &LoginSnapshot,
         persist: bool,
+        purge: bool,
     ) -> std::io::Result<FuigoAuth> {
         let destination = snapshot.destination.as_deref().unwrap_or(snapshot);
         auth.login_generation = Some(uuid::Uuid::new_v4().to_string());
@@ -1660,7 +1662,7 @@ impl AuthManager {
             let auth = self.reconcile_credential(auth, CredentialChange::Install);
             return Ok(auth);
         }
-        self.save_holding_lock(auth, flock, true)
+        self.save_holding_lock(auth, flock, true, purge)
     }
 
     /// Persist to disk and cache without spawning the background `/user` task (already merged inline, or a stale fetch must not race a fresh write).
@@ -1692,7 +1694,7 @@ impl AuthManager {
         auth: FuigoAuth,
         flock: &AuthFileLock,
     ) -> std::io::Result<FuigoAuth> {
-        self.save_holding_lock(auth, flock, false)
+        self.save_holding_lock(auth, flock, false, false)
     }
 
     fn save_holding_lock(
@@ -1700,6 +1702,7 @@ impl AuthManager {
         mut auth: FuigoAuth,
         _flock: &AuthFileLock,
         new_login: bool,
+        purge: bool,
     ) -> std::io::Result<FuigoAuth> {
         let started = std::time::Instant::now();
         // See `auth_state_lock`; held to the end of this function, which has no `.await`.
@@ -1721,7 +1724,8 @@ impl AuthManager {
                 return Ok(auth);
             }
         };
-        let mut map = map;
+        // A purge keeps no other entry; one write, so a kill never leaves the user with no store
+        let mut map = if purge { AuthStore::new() } else { map };
         let scope = auth
             .login_snapshot
             .as_ref()
@@ -1778,17 +1782,8 @@ impl AuthManager {
         Ok(auth)
     }
 
-    /// Devbox recovery's purge: delete auth.json and save `auth` as its only entry, all under the cross-process lock.
-    /// Never purges unlocked; a lock it cannot get is an error and leaves both disk and memory untouched.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
-    )]
-    fn purge_holding_lock(&self, _flock: &AuthFileLock) {
-        let _ = std::fs::remove_file(&self.path);
-        self.clear_inner();
-    }
-
+    /// Devbox recovery: save `auth` as the only entry of auth.json, in one write under the cross-process lock (a lock it
+    /// cannot get is an error and leaves both disk and memory untouched).
     pub(super) async fn purge_and_save(
         &self,
         auth: FuigoAuth,

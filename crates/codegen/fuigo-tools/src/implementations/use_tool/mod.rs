@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::output::{MCPOutput, ToolOutput};
 use crate::types::tool::{ToolKind, ToolNamespace};
-use crate::util::mcp_truncate::{McpTruncateContext, truncate_tool_output};
 
 /// Wire name of the MCP dispatch tool. UIs special-case it: while its
 /// arguments stream, the target tool's name is still inside them, so the
@@ -379,11 +378,8 @@ impl fuigo_tool_runtime::Tool for UseTool {
             });
         }
 
-        let output =
-            dispatch_mcp_tool(&ctx, &input.tool_name, input.tool_input, "use_tool").await?;
-
-        let trunc_ctx = McpTruncateContext::from_tool_ctx(&ctx, "use_tool").await;
-        Ok(truncate_tool_output(output, &trunc_ctx).await)
+        // The toolset caps the output (`FinalizedToolset::finalize_output`).
+        dispatch_mcp_tool(&ctx, &input.tool_name, input.tool_input, "use_tool").await
     }
 }
 
@@ -659,11 +655,20 @@ mod tests {
         result: serde_json::Value,
         expected_call_id: Option<&'static str>,
     ) -> crate::types::resources::SharedResources {
+        let mut resources = crate::types::resources::Resources::new();
+        insert_gateway(&mut resources, captured, result, expected_call_id);
+        resources.into_shared()
+    }
+
+    fn insert_gateway(
+        resources: &mut crate::types::resources::Resources,
+        captured: SharedArgs,
+        result: serde_json::Value,
+        expected_call_id: Option<&'static str>,
+    ) {
         use crate::types::resources::{
             ManagedGatewayToolCatalog, ManagedGatewayToolClient, ManagedGatewayToolSource,
-            Resources,
         };
-        let mut resources = Resources::new();
         resources.insert(ManagedGatewayToolCatalog(std::collections::HashMap::from(
             [
                 (
@@ -703,7 +708,6 @@ mod tests {
             result,
             expected_call_id,
         })));
-        resources.into_shared()
     }
 
     #[tokio::test]
@@ -1031,6 +1035,172 @@ mod tests {
         ctx
     }
 
+    /// An MCP tool that answers every call with one output.
+    #[derive(Debug)]
+    struct FixedMcpTool(ToolOutput);
+
+    impl crate::types::tool_metadata::ToolMetadata for FixedMcpTool {
+        fn kind(&self) -> ToolKind {
+            ToolKind::Other
+        }
+        fn tool_namespace(&self) -> ToolNamespace {
+            ToolNamespace::MCP
+        }
+        fn description_template(&self) -> &str {
+            "fixed"
+        }
+    }
+
+    impl fuigo_tool_runtime::Tool for FixedMcpTool {
+        type Args = serde_json::Value;
+        type Output = ToolOutput;
+        fn id(&self) -> fuigo_tool_protocol::ToolId {
+            fuigo_tool_protocol::ToolId::new("server__tool").unwrap()
+        }
+        fn description(
+            &self,
+            _ctx: &::fuigo_tool_runtime::ListToolsContext,
+        ) -> fuigo_tool_types::ToolDescription {
+            fuigo_tool_types::ToolDescription::new("server__tool", "fixed")
+        }
+        async fn run(
+            &self,
+            _ctx: fuigo_tool_runtime::ToolCallContext,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, fuigo_tool_runtime::ToolError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Call `server__tool`, which answers `output`, as the model does: by its own name, or through `use_tool`. With a
+    /// gateway catalog in `resources`, `use_tool` calls a gateway tool instead.
+    async fn call_through_toolset(
+        called: &str,
+        output: ToolOutput,
+        resources: crate::types::resources::Resources,
+    ) -> ToolOutput {
+        let target = if resources
+            .get::<crate::types::resources::ManagedGatewayToolCatalog>()
+            .is_some()
+        {
+            "grafana__search_dashboards"
+        } else {
+            "server__tool"
+        };
+        let toolset = Arc::new(crate::registry::types::FinalizedToolset::empty_for_test());
+        *toolset.resources.lock().await = resources;
+        toolset
+            .register_tool(USE_TOOL_NAME.into(), UseTool, None)
+            .unwrap();
+        toolset
+            .register_tool("server__tool".into(), FixedMcpTool(output), None)
+            .unwrap();
+        let args = if called == USE_TOOL_NAME {
+            serde_json::json!({"tool_name": target, "tool_input": {}})
+        } else {
+            serde_json::json!({})
+        };
+        toolset
+            .call(called, args, "call-big", None)
+            .await
+            .unwrap()
+            .output
+    }
+
+    /// A result over the limit that carries an image: capped once, the image kept, the full text saved once and the
+    /// model told where.
+    async fn assert_capped_once(called: &str, gateway: bool) {
+        use crate::types::context::TruncationConfig;
+        use crate::types::output::MCPOutputDetails;
+        use crate::types::resources::{
+            Resources, SessionFolder, SessionFolderWriter, TruncationCfg,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut resources = Resources::new();
+        resources.insert(SessionFolder(tmp.path().to_path_buf()));
+        resources.insert(SessionFolderWriter(
+            fuigo_session_writer::SessionWriter::try_claim(
+                uuid::Uuid::now_v7().to_string(),
+                tmp.path(),
+            )
+            .unwrap(),
+        ));
+        resources.insert(TruncationCfg(TruncationConfig {
+            mcp_max_output_bytes: Some(5_000),
+            ..Default::default()
+        }));
+        let lines: String = (0..5_000).map(|n| format!("line {n}\n")).collect();
+        let full = format!("data:image/png;base64,{}\n{lines}", "A".repeat(4096));
+        let output = ToolOutput::MCP(MCPOutput::okay_output(
+            "tool".into(),
+            "server".into(),
+            full.clone(),
+        ));
+        if gateway {
+            // The same result as the gateway sends it: content blocks, which join back into `full`.
+            let result = serde_json::json!({"content": [
+                {"type": "image", "mimeType": "image/png", "data": "A".repeat(4096)},
+                {"type": "text", "text": lines},
+            ]});
+            insert_gateway(
+                &mut resources,
+                Arc::default(),
+                result,
+                Some("grafana.searchDashboards"),
+            );
+        }
+
+        let ToolOutput::MCP(mcp) = call_through_toolset(called, output, resources).await else {
+            panic!("expected MCP output");
+        };
+        let MCPOutputDetails::OkayOutput(text) = mcp.output() else {
+            panic!("expected OkayOutput");
+        };
+        assert!(text.len() < 6_000, "{} bytes reach the model", text.len());
+        assert_eq!(text.matches("[MCP output truncated:").count(), 1);
+        assert_eq!(mcp.extracted_images.len(), 1, "the image is kept");
+        let saved: Vec<_> = std::fs::read_dir(tmp.path().join("mcp"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(saved, [tmp.path().join("mcp/call-big.txt")]);
+        assert!(text.contains(&saved[0].display().to_string()), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(&saved[0]).unwrap(),
+            crate::util::base64_images::extract_base64_images(full).text,
+            "the saved file is the whole output"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_huge_direct_mcp_result_is_capped_and_saved() {
+        assert_capped_once("server__tool", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_huge_use_tool_result_is_capped_once() {
+        assert_capped_once(USE_TOOL_NAME, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_huge_gateway_result_is_capped_once() {
+        assert_capped_once(USE_TOOL_NAME, true).await;
+    }
+
+    /// Only MCP results take the MCP cap: a session tool registered beside them keeps its text.
+    #[tokio::test]
+    async fn a_text_result_of_a_directly_called_tool_is_not_capped() {
+        let big = "x".repeat(50_000);
+        let out = call_through_toolset(
+            "server__tool",
+            ToolOutput::Text(big.clone().into()),
+            crate::types::resources::Resources::new(),
+        )
+        .await;
+        assert!(matches!(out, ToolOutput::Text(t) if t.text == big));
+    }
+
     #[tokio::test]
     async fn truncates_large_mcp_output() {
         use crate::types::context::TruncationConfig;
@@ -1047,29 +1217,12 @@ mod tests {
             .insert("use_tool".to_string(), limit);
         resources.insert(TruncationCfg(cfg));
 
-        let tool = UseTool;
-        let ctx = ctx_with_dispatch_and_resources(
-            MockToolDispatch {
-                expected_tool_name: "server__tool".into(),
-                return_output: ToolOutput::MCP(MCPOutput::okay_output(
-                    "server__tool".into(),
-                    "server".into(),
-                    big,
-                )),
-            },
-            resources.into_shared(),
-        );
-
-        let result = fuigo_tool_runtime::Tool::run(
-            &tool,
-            ctx,
-            UseToolInput {
-                tool_name: "server__tool".into(),
-                tool_input: serde_json::json!({}),
-            },
-        )
-        .await
-        .unwrap();
+        let output = ToolOutput::MCP(MCPOutput::okay_output(
+            "server__tool".into(),
+            "server".into(),
+            big,
+        ));
+        let result = call_through_toolset("use_tool", output, resources).await;
 
         if let ToolOutput::MCP(mcp) = &result {
             if let MCPOutputDetails::OkayOutput(text) = mcp.output() {
@@ -1106,29 +1259,12 @@ mod tests {
             .insert("use_tool".to_string(), custom_limit);
         resources.insert(TruncationCfg(cfg));
 
-        let tool = UseTool;
-        let ctx = ctx_with_dispatch_and_resources(
-            MockToolDispatch {
-                expected_tool_name: "server__tool".into(),
-                return_output: ToolOutput::MCP(MCPOutput::okay_output(
-                    "server__tool".into(),
-                    "server".into(),
-                    big,
-                )),
-            },
-            resources.into_shared(),
-        );
-
-        let result = fuigo_tool_runtime::Tool::run(
-            &tool,
-            ctx,
-            UseToolInput {
-                tool_name: "server__tool".into(),
-                tool_input: serde_json::json!({}),
-            },
-        )
-        .await
-        .unwrap();
+        let output = ToolOutput::MCP(MCPOutput::okay_output(
+            "server__tool".into(),
+            "server".into(),
+            big,
+        ));
+        let result = call_through_toolset("use_tool", output, resources).await;
 
         if let ToolOutput::MCP(mcp) = &result {
             if let MCPOutputDetails::OkayOutput(text) = mcp.output() {
@@ -1162,29 +1298,12 @@ mod tests {
             .insert("use_tool".to_string(), limit);
         resources.insert(TruncationCfg(cfg));
 
-        let tool = UseTool;
-        let ctx = ctx_with_dispatch_and_resources(
-            MockToolDispatch {
-                expected_tool_name: "server__tool".into(),
-                return_output: ToolOutput::MCP(MCPOutput::errored(
-                    "server__tool".into(),
-                    "server".into(),
-                    big_error,
-                )),
-            },
-            resources.into_shared(),
-        );
-
-        let result = fuigo_tool_runtime::Tool::run(
-            &tool,
-            ctx,
-            UseToolInput {
-                tool_name: "server__tool".into(),
-                tool_input: serde_json::json!({}),
-            },
-        )
-        .await
-        .unwrap();
+        let output = ToolOutput::MCP(MCPOutput::errored(
+            "server__tool".into(),
+            "server".into(),
+            big_error,
+        ));
+        let result = call_through_toolset("use_tool", output, resources).await;
 
         if let ToolOutput::MCP(mcp) = &result {
             if let MCPOutputDetails::Error(text) = mcp.output() {
@@ -1429,7 +1548,7 @@ mod tests {
     // `util::query_tools::tests`; here we only test the steer's own behavior
     // (which kind steers, presence-gating, no-hedge).
 
-    // ── run() wiring: extension, file, and the gated steer ──
+    // ── call wiring: extension, file, and the gated steer ──
 
     #[tokio::test]
     async fn json_dump_written_as_json_with_query_steer() {
@@ -1455,28 +1574,12 @@ mod tests {
             .insert("use_tool".to_string(), limit);
         resources.insert(TruncationCfg(cfg));
 
-        let ctx = ctx_with_dispatch_and_resources(
-            MockToolDispatch {
-                expected_tool_name: "server__tool".into(),
-                return_output: ToolOutput::MCP(MCPOutput::okay_output(
-                    "server__tool".into(),
-                    "server".into(),
-                    big_json,
-                )),
-            },
-            resources.into_shared(),
-        );
-
-        let result = fuigo_tool_runtime::Tool::run(
-            &UseTool,
-            ctx,
-            UseToolInput {
-                tool_name: "server__tool".into(),
-                tool_input: serde_json::json!({}),
-            },
-        )
-        .await
-        .unwrap();
+        let output = ToolOutput::MCP(MCPOutput::okay_output(
+            "server__tool".into(),
+            "server".into(),
+            big_json,
+        ));
+        let result = call_through_toolset("use_tool", output, resources).await;
 
         // dump saved as .json
         let files: Vec<_> = std::fs::read_dir(tmp.path().join("mcp"))
@@ -1541,28 +1644,12 @@ mod tests {
             .insert("use_tool".to_string(), limit);
         resources.insert(TruncationCfg(cfg));
 
-        let ctx = ctx_with_dispatch_and_resources(
-            MockToolDispatch {
-                expected_tool_name: "server__tool".into(),
-                return_output: ToolOutput::MCP(MCPOutput::okay_output(
-                    "server__tool".into(),
-                    "server".into(),
-                    big_json,
-                )),
-            },
-            resources.into_shared(),
-        );
-
-        let result = fuigo_tool_runtime::Tool::run(
-            &UseTool,
-            ctx,
-            UseToolInput {
-                tool_name: "server__tool".into(),
-                tool_input: serde_json::json!({}),
-            },
-        )
-        .await
-        .unwrap();
+        let output = ToolOutput::MCP(MCPOutput::okay_output(
+            "server__tool".into(),
+            "server".into(),
+            big_json,
+        ));
+        let result = call_through_toolset("use_tool", output, resources).await;
 
         if let ToolOutput::MCP(mcp) = &result {
             if let MCPOutputDetails::OkayOutput(text) = mcp.output() {

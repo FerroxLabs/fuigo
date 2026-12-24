@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock};
 
 use agent_client_protocol as acp;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt, BufReader},
     process::{ChildStderr, Command},
     sync::{Mutex, Notify},
 };
@@ -2356,6 +2356,7 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
         let mut auth_retry_attempted = false;
         let mut reconnect_attempted = false;
         let mut is_timeout = false;
+        let mut auth_rejected = false;
         let ew = &event_writer;
         let progress_binding = progress_sink.map(|sink| crate::progress::ProgressBinding {
             registry: Arc::clone(client.progress_registry()),
@@ -2370,13 +2371,16 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
                     &raw,
                     &mut reconnect_attempted,
                     &mut is_timeout,
+                    &mut auth_rejected,
                     ew,
                     shared,
                 )
                 .await
             {
                 Ok(result) => Ok(result),
-                Err(first_err) if !client.pooled && client.has_auth() => {
+                // Only a credential refusal is sent again after re-auth: the server refused it unrun. Any other error
+                // (a timeout above all) may have run the tool, and a second send would repeat its side effects.
+                Err(first_err) if !client.pooled && client.has_auth() && auth_rejected => {
                     // R-144 (3): a server removed or restarted since `run` looked it up gets no re-auth retry; the
                     // retry would send on the old client.
                     let still_published = self
@@ -2443,7 +2447,7 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
         call_span.span().record("auth_retry", auth_retry_attempted);
         call_span.close();
 
-        let call_result = match dispatch_result {
+        let mut call_result = match dispatch_result {
             Ok(result) => result,
             Err(e) => {
                 ew.emit(fuigo_session_events::Event::McpToolCallCompleted {
@@ -2478,6 +2482,7 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
                 || client.expose_image_base64(),
                 |own| own.expose_image_base64,
             );
+            let structured = call_result.structured_content.take();
             let parts: Vec<String> = call_result
                 .content
                 .into_iter()
@@ -2503,7 +2508,13 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
                     _ => None,
                 })
                 .collect();
-            let text = parts.join("\n");
+            let mut text = parts.join("\n");
+            // A result carrying only `structuredContent` would otherwise reach the model as an empty success.
+            if text.is_empty()
+                && let Some(json) = structured.and_then(|v| serde_json::to_string(&v).ok())
+            {
+                text = json;
+            }
             ToolOutput::MCP(MCPOutput::okay_output(tool.clone(), server.clone(), text))
         };
 
@@ -2512,8 +2523,6 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
             mcp_out.reconnect_attempted = reconnect_attempted;
             mcp_out.is_timeout = is_timeout;
         }
-        // R-449: a TUI that draws thumbnails shows the result's first image; it finds the file by call id.
-        fuigo_tools::util::mcp_truncate::attach_preview_image(&output, &ctx).await;
 
         let success = !is_error;
         let duration_ms = mcp_call_start.elapsed().as_millis() as u64;
@@ -2551,7 +2560,7 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
 }
 
 /// Render an MCP image content block.
-/// The data URI is consumed by the session-layer `extract_base64_images` and rendered as vision tokens.
+/// `extract_base64_images` takes the data URI out of the result text and it is rendered as vision tokens.
 /// When `expose_base64`, also emit a `<mcp_image_base64>` wrapper exposing the raw bytes to the agent for path-based forwarding.
 /// The wrapper survives extraction: it has no `data:image/` prefix, so the regex skips it.
 fn format_mcp_image(mime: &str, base64_data: &str, expose_base64: bool) -> String {
@@ -2609,6 +2618,66 @@ fn should_recover_service_error(
         )
 }
 
+/// True when the server refused this client's credentials: an HTTP 401, the OAuth client's own token step failing
+/// before the request went out, or a JSON-RPC error worded as an auth rejection. 403 is a policy refusal, not a
+/// stale credential, and is left out as in [`is_auth_rejection_message`].
+fn is_auth_service_error(err: &ServiceError) -> bool {
+    use rmcp::transport::streamable_http_client::StreamableHttpError;
+    match err {
+        ServiceError::TransportSend(e) => {
+            match e
+                .error
+                .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+            {
+                Some(StreamableHttpError::AuthRequired(_) | StreamableHttpError::Auth(_)) => true,
+                Some(StreamableHttpError::Client(c)) => {
+                    c.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
+                }
+                // The transport's own text for a 401 that carried no challenge.
+                Some(StreamableHttpError::UnexpectedServerResponse(m)) => {
+                    m.starts_with("HTTP 401 ")
+                }
+                _ => false,
+            }
+        }
+        ServiceError::McpError(e) => is_auth_rejection_message(e.message.as_ref()),
+        _ => false,
+    }
+}
+
+/// True only when a failed request provably did not run on the server, so sending it again cannot repeat a side
+/// effect:
+///
+/// | error | ran? |
+/// |---|---|
+/// | credential refusal ([`is_auth_service_error`]) | no: refused before dispatch |
+/// | session refused: HTTP 404, or [`crate::mcp_http_client`]'s wording match (the transport's own re-initialize already failed) | no: unknown session |
+/// | HTTP connect failure | no: nothing reached the server |
+/// | pipe write failure (stdio, in-process bridge) | no: the line never reached a live reader |
+/// | anything else: closed transport, lost reply, other HTTP status, other JSON-RPC error, timeout | unknown |
+///
+/// A request that never left the client (its queue was already closed) is the caller's `sent == false`.
+fn request_never_executed(err: &ServiceError) -> bool {
+    use rmcp::transport::streamable_http_client::StreamableHttpError;
+    if is_auth_service_error(err) {
+        return true;
+    }
+    let ServiceError::TransportSend(e) = err else {
+        return false;
+    };
+    if e.error.is::<std::io::Error>() {
+        return true;
+    }
+    match e
+        .error
+        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+    {
+        Some(StreamableHttpError::SessionExpired) => true,
+        Some(StreamableHttpError::Client(c)) => c.is_connect(),
+        _ => false,
+    }
+}
+
 /// How long a tool call may stay parked on `requestState`-only `input_required` rounds while an
 /// out-of-band URL elicitation completes in the browser. Matches the crate's browser OAuth
 /// deadline ([`crate::oauth`]'s `BROWSER_AUTH_TIMEOUT`): both wait on the same kind of user
@@ -2642,17 +2711,28 @@ impl McpErasedTool {
         is_timeout: &mut bool,
         ew: &fuigo_session_events::EventWriter,
     ) -> Result<rmcp::model::CallToolResult, fuigo_tool_runtime::ToolError> {
-        self.try_call_tool_with(client, raw, reconnect_attempted, is_timeout, ew, None)
-            .await
+        self.try_call_tool_with(
+            client,
+            raw,
+            reconnect_attempted,
+            is_timeout,
+            &mut false,
+            ew,
+            None,
+        )
+        .await
     }
 
     /// [`Self::try_call_tool`]; `shared` is the counted call and its deadline for a pooled client (F2-SHARE).
+    /// `auth_rejected` is set when the error is a credential refusal of a request the server did not run.
+    #[allow(clippy::too_many_arguments)]
     async fn try_call_tool_with(
         &self,
         client: &Arc<McpClient>,
         raw: &serde_json::Value,
         reconnect_attempted: &mut bool,
         is_timeout: &mut bool,
+        auth_rejected: &mut bool,
         ew: &fuigo_session_events::EventWriter,
         shared: Option<(&crate::share_pool::ShareCall, tokio::time::Instant)>,
     ) -> Result<rmcp::model::CallToolResult, fuigo_tool_runtime::ToolError> {
@@ -2683,6 +2763,7 @@ impl McpErasedTool {
                     tool_timeout,
                     reconnect_attempted,
                     is_timeout,
+                    auth_rejected,
                     ew,
                     shared,
                 )
@@ -2772,6 +2853,7 @@ impl McpErasedTool {
         tool_timeout: u64,
         reconnect_attempted: &mut bool,
         is_timeout: &mut bool,
+        auth_rejected: &mut bool,
         ew: &fuigo_session_events::EventWriter,
         shared: Option<(&crate::share_pool::ShareCall, tokio::time::Instant)>,
     ) -> Result<rmcp::model::CallToolResponse, fuigo_tool_runtime::ToolError> {
@@ -2796,10 +2878,11 @@ impl McpErasedTool {
                 "Shared calls require a live lease",
             ));
         }
-        let mcp_service = client
-            .ensure_initialized()
-            .await
-            .map_err(|e| fuigo_tool_runtime::ToolError::custom("process_manager", e.to_string()))?;
+        let mcp_service = client.ensure_initialized().await.map_err(|e| {
+            // Nothing was sent yet, so a refused handshake may be retried after re-auth.
+            *auth_rejected = e.is_auth_rejection();
+            fuigo_tool_runtime::ToolError::custom("process_manager", e.to_string())
+        })?;
         if watch && !published().await {
             return Err(fuigo_tool_runtime::ToolError::custom(
                 "process_manager",
@@ -2813,12 +2896,16 @@ impl McpErasedTool {
         // from a bounded task; `CancelOnDrop` does the same when the turn drops this future first.
         let service_id = mcp_service.service().service_id();
         call.begin_send();
+        let mut sent = false;
         let result = send_tool_call(
             &mcp_service,
             params.clone(),
             Some(timeout_duration),
             shared,
-            |request_id| call.bind_send(service_id, request_id),
+            |request_id| {
+                sent = true;
+                call.bind_send(service_id, request_id)
+            },
         )
         .await;
 
@@ -2840,8 +2927,10 @@ impl McpErasedTool {
                     timeout_duration,
                     tool_timeout,
                     service_err,
+                    !sent,
                     reconnect_attempted,
                     is_timeout,
+                    auth_rejected,
                     ew,
                 )
                 .await
@@ -2861,10 +2950,13 @@ impl McpErasedTool {
                     ),
                 ))
             }
-            Err(e) => Err(fuigo_tool_runtime::ToolError::custom(
-                "process_manager",
-                e.to_string(),
-            )),
+            Err(e) => {
+                *auth_rejected = is_auth_service_error(&e);
+                Err(fuigo_tool_runtime::ToolError::custom(
+                    "process_manager",
+                    e.to_string(),
+                ))
+            }
         }
     }
 
@@ -2930,6 +3022,8 @@ impl McpErasedTool {
     }
 
     /// On `recover()` failure surface the original error, else the retry error (preserves the auth signal managed re-auth reads from the string).
+    /// The call is sent again only when it was `unsent` or [`request_never_executed`] proves the server did not run
+    /// it; otherwise the reconnect serves the next call and this one returns its original error.
     #[allow(clippy::too_many_arguments)]
     async fn recover_and_retry(
         &self,
@@ -2939,8 +3033,10 @@ impl McpErasedTool {
         timeout_duration: std::time::Duration,
         tool_timeout: u64,
         original_err: ServiceError,
+        unsent: bool,
         reconnect_attempted: &mut bool,
         is_timeout: &mut bool,
+        auth_rejected: &mut bool,
         ew: &fuigo_session_events::EventWriter,
     ) -> Result<rmcp::model::CallToolResponse, fuigo_tool_runtime::ToolError> {
         *reconnect_attempted = true;
@@ -2970,12 +3066,19 @@ impl McpErasedTool {
                     success: false,
                     error: Some(e.to_string()),
                 });
+                *auth_rejected = is_auth_service_error(&original_err);
                 return Err(fuigo_tool_runtime::ToolError::custom(
                     "process_manager",
                     original_err.to_string(),
                 ));
             }
         };
+        if !unsent && !request_never_executed(&original_err) {
+            return Err(fuigo_tool_runtime::ToolError::custom(
+                "process_manager",
+                original_err.to_string(),
+            ));
+        }
         let service_id = mcp_service.service().service_id();
         call.begin_send();
         match send_tool_call(
@@ -2998,10 +3101,13 @@ impl McpErasedTool {
                     ),
                 ))
             }
-            Err(retry_err) => Err(fuigo_tool_runtime::ToolError::custom(
-                "process_manager",
-                retry_err.to_string(),
-            )),
+            Err(retry_err) => {
+                *auth_rejected = is_auth_service_error(&retry_err);
+                Err(fuigo_tool_runtime::ToolError::custom(
+                    "process_manager",
+                    retry_err.to_string(),
+                ))
+            }
         }
     }
 }
@@ -3556,6 +3662,9 @@ where
 /// Max bytes of an offending line copied into the decode-error event.
 const DECODE_ERROR_SAMPLE_LEN: usize = 200;
 
+/// Largest stdio message accepted from a server; a longer line closes the transport.
+const MAX_STDIO_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 /// A line that failed to deserialize but is a JSON *notification* (an object with a `method` and no `id`) is benign.
 /// Many servers emit non-MCP / unknown notifications (e.g. LSP-style).
 /// Skip those quietly instead of flagging a decode error, mirroring rmcp's compatibility handling.
@@ -3737,7 +3846,25 @@ where
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
         loop {
-            match self.read.read_until(b'\n', &mut self.partial_line).await {
+            // At most one byte past the cap is buffered, so a line that never ends cannot grow without bound.
+            let budget = (MAX_STDIO_FRAME_BYTES + 1).saturating_sub(self.partial_line.len()) as u64;
+            match (&mut self.read)
+                .take(budget)
+                .read_until(b'\n', &mut self.partial_line)
+                .await
+            {
+                Ok(_) if self.partial_line.len() > MAX_STDIO_FRAME_BYTES => {
+                    if let Some(failure) = &self.shared_failure {
+                        failure.cancel();
+                    }
+                    tracing::warn!(
+                        server = %self.server_name,
+                        limit = MAX_STDIO_FRAME_BYTES,
+                        "MCP stdio message exceeds the size limit; closing transport",
+                    );
+                    self.partial_line = Vec::new();
+                    return None;
+                }
                 Ok(0) => {
                     if let Some(failure) = &self.shared_failure {
                         failure.cancel();
@@ -4397,8 +4524,9 @@ impl McpClientEvent {
 struct InitGuard<'a> {
     state: &'a Mutex<ClientState>,
     init_done: &'a Notify,
-    /// `Some` until [`Self::disarm`] is called.
-    /// Holds the restorable transport (HTTP / HttpAuth) or `None` for Stdio (whose child process is consumed by `client.serve` and cannot be reused).
+    /// True until [`Self::disarm`] is called.
+    armed: bool,
+    /// The restorable transport (HTTP / HttpAuth), or `None` for Stdio (whose child process is consumed by `client.serve` and cannot be reused).
     restore: Option<PendingTransport>,
 }
 
@@ -4406,21 +4534,26 @@ impl InitGuard<'_> {
     /// Mark the guard as having published a result.
     /// Subsequent `Drop` becomes a no-op so it doesn't fight the holder's own state store under the lock or wake waiters twice.
     fn disarm(&mut self) {
+        self.armed = false;
         self.restore = None;
     }
 }
 
 impl Drop for InitGuard<'_> {
     fn drop(&mut self) {
-        let Some(restore) = self.restore.take() else {
+        if !self.armed {
             return;
-        };
+        }
         // Best-effort restore: `try_lock` cannot block the runtime from inside Drop
         // On contention the slot stays Initializing and the inflight-wait timeout becomes the recovery path
+        // A Stdio child cannot be restored, so the slot becomes `Empty`, as a failed Stdio handshake leaves it
         if let Ok(mut guard) = self.state.try_lock()
             && matches!(&*guard, ClientState::Initializing)
         {
-            *guard = ClientState::Pending(restore);
+            *guard = match self.restore.take() {
+                Some(restore) => ClientState::Pending(restore),
+                None => ClientState::Empty,
+            };
         }
         // Notify whether or not we managed to restore
         // Parked waiters need to wake up and either retry against the restored transport or hit the wait-timeout error path
@@ -5475,6 +5608,7 @@ impl McpClient {
         let mut init_guard = InitGuard {
             state: &self.state,
             init_done: &self.init_done,
+            armed: true,
             restore: restore_for_guard,
         };
 
@@ -6210,13 +6344,17 @@ impl McpClient {
         server_id: String,
         invoker: &Arc<dyn crate::acp_transport::AcpReverseInvoker>,
     ) -> crate::acp_transport::AcpBridgeTransport {
-        // Per-reverse-call backstop on `fuigo/mcp/sdk_call`: the larger of the startup and tool timeouts
+        // Per-reverse-call backstop on `fuigo/mcp/sdk_call`: the largest of the startup, tool and per-tool timeouts
         // It never undercuts the real outer bound: the handshake is bounded per phase in `try_handshake`
         // Tool calls are bounded by `tool_timeout_for` in `try_call_tool`
-        // The bridge forwards raw JSON-RPC without the tool name, so per-TOOL overrides aren't applied here in v1
-        // The HTTP path still honors them
+        // The bridge forwards raw JSON-RPC without the tool name, so it must allow the longest per-tool override
+        let longest_tool = self
+            .tool_timeouts
+            .values()
+            .copied()
+            .fold(self.tool_timeout_sec, u64::max);
         let invoke_timeout =
-            std::time::Duration::from_secs(self.startup_timeout_sec.max(self.tool_timeout_sec));
+            std::time::Duration::from_secs(self.startup_timeout_sec.max(longest_tool));
         crate::acp_transport::acp_bridge_transport(server_id, Arc::clone(invoker), invoke_timeout)
     }
 
@@ -7042,9 +7180,17 @@ fn sanitize_mcp_log_filename(name: &str) -> String {
 /// Copy an MCP server's stderr to `~/.fuigo/logs/mcp/<server>.stderr.log`
 /// in a background task. Truncated per spawn.
 fn drain_mcp_stderr_to_log(server_name: &str, mut stderr: tokio::process::ChildStderr) {
+    // Without a log the pipe is still read to the end: a dropped pipe would fail the server's next stderr write.
+    let discard = |mut stderr: tokio::process::ChildStderr| {
+        tokio::spawn(async move {
+            // at-rest: outside-roots discarded into a sink, nothing is stored
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        });
+    };
     let log_dir = fuigo_config::logs_dir().join("mcp");
     if let Err(e) = std::fs::create_dir_all(&log_dir) {
         tracing::warn!("MCP stderr drain: failed to create log dir: {e}");
+        discard(stderr);
         return;
     }
     let log_path = log_dir.join(format!(
@@ -7065,6 +7211,7 @@ fn drain_mcp_stderr_to_log(server_name: &str, mut stderr: tokio::process::ChildS
                 "MCP stderr drain: failed to open {}: {e}",
                 log_path.display()
             );
+            discard(stderr);
             return;
         }
     };
@@ -7672,6 +7819,7 @@ fn prepare_pooled_stdio(
             !id.is_empty() && !id.eq_ignore_ascii_case("unknown") && !account.endpoint.is_empty()
         })
         .ok_or(PrivateReason::Account)?;
+    // The key hashes the session folder and the child inherits the process folder: they must be one folder.
     let cwd = std::env::current_dir()
         .ok()
         .filter(|cwd| cwd == &launch.trusted_cwd)

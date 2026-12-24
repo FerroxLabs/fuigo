@@ -1658,6 +1658,7 @@ async fn set_session_model_invalidates_byok_memo_for_same_model_id() {
                 subscription: None,
                 subscription_resolver: None,
                 header_injector: None,
+                stated_wait_cap: None,
                 dispatch_gate: None,
                 mtls_cert_dir: None,
                 prompt_cache_ttl: None,
@@ -1673,6 +1674,7 @@ async fn set_session_model_invalidates_byok_memo_for_same_model_id() {
                     true,
                     85.into(),
                     Default::default(),
+                    None,
                 )
                 .await;
 
@@ -1771,6 +1773,7 @@ async fn switch_to_first_party_model_drops_minted_provider_token() {
                 subscription: None,
                 subscription_resolver: None,
                 header_injector: None,
+                stated_wait_cap: None,
                 dispatch_gate: None,
                 mtls_cert_dir: None,
                 prompt_cache_ttl: None,
@@ -1786,6 +1789,7 @@ async fn switch_to_first_party_model_drops_minted_provider_token() {
                     true,
                     85.into(),
                     Default::default(),
+                    None,
                 )
                 .await;
 
@@ -3635,4 +3639,291 @@ async fn limit_stop_and_pager_share_one_typed_reset() {
             panic!("no stop notification");
         })
         .await;
+}
+
+/// A launch key the home refuses keeps Flux's own words; any other 401 on a launch key gets the restart advice.
+/// The launch credential is process-wide, so the case runs in a fresh process.
+#[tokio::test(flavor = "current_thread")]
+async fn launch_key_401_keeps_flux_text_for_a_refused_home_key() {
+    let name = "session::acp_session::auth_error_no_retry_tests::launch_key_401_keeps_flux_text_for_a_refused_home_key";
+    if fuigo_test_support::env::fresh_process_home(name).is_none() {
+        return;
+    }
+    crate::auth::set_launch_credential(
+        crate::auth::LaunchCredential::from_launch_values(
+            Some(uuid::Uuid::new_v4().to_string()),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let refused = |code: &str, text: &str| {
+        fuigo_sampler::SamplingErrorInfo {
+        message: text.to_string(),
+        upstream_details: fuigo_sampling_types::error::UpstreamError {
+            flux_routed: true,
+            ..Default::default()
+        }
+        .with_body(
+            401,
+            serde_json::json!({"error": {"message": text, "type": "authentication_error", "code": code}})
+                .to_string()
+                .as_bytes(),
+        ),
+        ..auth_error()
+    }
+    };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for (code, text, want) in [
+                (
+                    "cloud_home_key_revoked",
+                    "Your home key was revoked. Make a new one in the dashboard.",
+                    "Your home key was revoked. Make a new one in the dashboard.",
+                ),
+                (
+                    "cloud_home_key_malformed",
+                    "Your home key is not well formed.",
+                    "Your home key is not well formed.",
+                ),
+                (
+                    "something_else",
+                    "Unauthorized",
+                    "Request failed. Restart with a valid key.",
+                ),
+            ] {
+                let (actor, _rx) = make_actor_with_auth_manager(None).await;
+                let err = match actor
+                    .handle_sampling_failure(
+                        refused(code, text),
+                        0,
+                        transient_state(0, true),
+                        false,
+                        TurnParkState::Fresh,
+                    )
+                    .await
+                {
+                    Err(e) => e,
+                    Ok(_) => panic!("{code}: expected the turn to fail"),
+                };
+                assert_eq!(err.data.unwrap()["message"], want, "{code}");
+            }
+        })
+        .await;
+}
+
+/// A flux-routed refusal as the sampler hands it to the shell: `body` is Flux's own error object.
+fn flux_refusal(
+    kind: fuigo_sampler::SamplingErrorKind,
+    status: u16,
+    code: &str,
+    text: &str,
+) -> fuigo_sampler::SamplingErrorInfo {
+    let body = serde_json::json!({"error": {
+        "message": text, "type": "api_error", "code": code,
+        "provider_specific_fields": {"code": code}
+    }});
+    fuigo_sampler::SamplingErrorInfo {
+        kind,
+        message: text.to_string(),
+        status_code: Some(status),
+        upstream_details: {
+            let upstream = fuigo_sampling_types::error::UpstreamError {
+                flux_routed: true,
+                ..Default::default()
+            }
+            .with_body(status, body.to_string().as_bytes());
+            // A reply cut short arrives after a 200, the way the stream parser reports it.
+            if status == 200 {
+                fuigo_sampling_types::refusal::end_mid_reply(upstream)
+            } else {
+                upstream
+            }
+        },
+        ..auth_error()
+    }
+}
+
+/// A reply Flux ends for its own reasons is final for that request, but must not freeze the session's later wakes.
+/// A stop for the account or the home (`cloud_home_stopped`) still does.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reply_ended_by_flux_does_not_hold_later_wakes() {
+    use fuigo_sampler::SamplingErrorKind::Api;
+    for (code, status, text, held) in [
+        (
+            "provider_silent",
+            200,
+            "Flux had to stop this reply early.",
+            false,
+        ),
+        (
+            "reply_time_limit",
+            200,
+            "This reply reached the 2-hour limit.",
+            false,
+        ),
+        (
+            "billing_system_degraded",
+            200,
+            "Flux billing is briefly unavailable.",
+            false,
+        ),
+        (
+            "cloud_home_stopped",
+            403,
+            "Flux access for this home was stopped.",
+            true,
+        ),
+    ] {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut rx) = make_actor_with_auth_and_credentials(
+                    None,
+                    fuigo_chat_state::AuthType::ApiKey,
+                    "static-test-key".into(),
+                )
+                .await;
+                let server = fuigo_test_support::MockInferenceServer::start()
+                    .await
+                    .unwrap();
+                let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                config.base_url = server.url();
+                actor.chat_state_handle.update_sampling_config(config);
+                actor.sampler_handle.update_config(
+                    actor
+                        .reconstruct_full_config(crate::session::acp_session::CallRole::Main)
+                        .await,
+                );
+                let dir = tempfile::tempdir().unwrap();
+                let writer =
+                    fuigo_session_writer::SessionWriter::try_claim("wake-r1", dir.path()).unwrap();
+                tokio::task::spawn_local(async move {
+                    while let Some(message) = rx.recv().await {
+                        match message {
+                            PersistenceMsg::HeldWakes { queue, respond_to } => {
+                                let _ = respond_to.send(queue.save(&writer));
+                            }
+                            PersistenceMsg::FlushAndAck { respond_to } => {
+                                let _ = respond_to.send(Ok(()));
+                            }
+                            _ => (),
+                        }
+                    }
+                });
+                let error = flux_refusal(Api, status, code, text);
+                assert!(
+                    error.upstream().classification().is_terminal(),
+                    "{code}: final"
+                );
+                assert!(
+                    actor
+                        .handle_sampling_failure(
+                            error,
+                            0,
+                            transient_state(0, true),
+                            false,
+                            TurnParkState::Fresh,
+                        )
+                        .await
+                        .is_err(),
+                    "{code}: the request ends"
+                );
+                assert_eq!(
+                    actor.held_wakes.lock().unwrap().terminal,
+                    held,
+                    "{code}: the durable hold"
+                );
+                let request = super::turn_task::TurnInputRequest {
+                    prompt_id: "wake".into(),
+                    input_origin: InputOrigin::new(crate::session::PromptOrigin::SchedulerFired),
+                    prompt_blocks: vec![acp::ContentBlock::Text(acp::TextContent::new("tick"))],
+                    prompt_mode: PromptMode::Agent,
+                    trace_gcs_config: None,
+                    artifact_tracker: None,
+                    client_identifier: None,
+                    screen_mode: None,
+                    verbatim: false,
+                    send_now: false,
+                    json_schema: None,
+                    persist_ack: None,
+                    parsed_prompt_tx: None,
+                    traceparent: None,
+                };
+                let _ = actor.handle_turn_input(request).await;
+                assert_eq!(
+                    actor.held_wakes.lock().unwrap().wakes.len(),
+                    usize::from(held),
+                    "{code}: the wake is held only after a stop that holds"
+                );
+                let history =
+                    serde_json::to_string(&actor.chat_state_handle.get_conversation().await)
+                        .unwrap();
+                assert_eq!(
+                    history.contains("tick"),
+                    !held,
+                    "{code}: the wake reaches the conversation only when it is not held"
+                );
+            })
+            .await;
+    }
+}
+
+/// A coded home-key 401 keeps Flux's own words under session-token sign-in too, and takes neither a token
+/// refresh nor the sign-in advice that would send the user to log in again.
+#[tokio::test(flavor = "current_thread")]
+async fn coded_home_key_401_keeps_flux_text_under_session_token_sign_in() {
+    const TEXT: &str = "Your home key was revoked. Make a new one in the dashboard.";
+    for mode in [AuthMode::Oidc, AuthMode::WebLogin] {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let called = Arc::new(AtomicBool::new(false));
+                let (_dir, am) = auth_manager_with_refresher(Arc::new(AlwaysSucceedRefresher {
+                    called: called.clone(),
+                }));
+                am.hot_swap(FuigoAuth {
+                    key: "session-token".into(),
+                    auth_mode: mode.clone(),
+                    refresh_token: Some("rt".into()),
+                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                    ..FuigoAuth::test_default()
+                });
+                let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+                let error = flux_refusal(
+                    fuigo_sampler::SamplingErrorKind::Auth,
+                    401,
+                    "cloud_home_key_revoked",
+                    TEXT,
+                );
+                let Err(err) = actor
+                    .handle_sampling_failure(
+                        error,
+                        0,
+                        transient_state(0, true),
+                        false,
+                        TurnParkState::Fresh,
+                    )
+                    .await
+                else {
+                    panic!("{mode:?}: the turn must end");
+                };
+                let message = err.data.as_ref().unwrap()["message"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(message.starts_with(TEXT), "{mode:?}: {message}");
+                for advice in [
+                    "temporarily unavailable",
+                    "recover automatically",
+                    "fuigo login",
+                ] {
+                    assert!(
+                        !message.contains(advice),
+                        "{mode:?}: sign-in advice {advice:?}: {message}"
+                    );
+                }
+                assert!(!called.load(Ordering::SeqCst), "{mode:?}: no token refresh");
+            })
+            .await;
+    }
 }

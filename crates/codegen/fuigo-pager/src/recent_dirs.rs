@@ -27,7 +27,7 @@ pub async fn collect_recent_dirs(limit: usize) -> Vec<(PathBuf, DateTime<Utc>)> 
     let mut projects: Vec<(PathBuf, DateTime<Utc>)> = latest
         .into_iter()
         .filter_map(|(cwd, ts)| {
-            let p = PathBuf::from(&cwd);
+            let p = fuigo_paths::path_from_key(&cwd);
             if p.is_dir() && is_project_dir(&p) {
                 Some((p, ts))
             } else {

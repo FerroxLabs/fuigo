@@ -74,6 +74,8 @@ mod tests {
             },
             env_keys: vec![],
             sso_configured: false,
+            flux_operated: false,
+            flux_browser_signin: false,
         }
     }
 

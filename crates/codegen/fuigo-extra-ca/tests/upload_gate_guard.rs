@@ -86,12 +86,13 @@ const GATE: &str = "crates/codegen/fuigo-file-utils/src/destination_gate.rs";
 
 /// Every production function of the sink files, sorted; `pub ` marks any `pub` visibility. A new
 /// function, or a change of visibility, is a new way to reach storage: gate it (or show it moves no
-/// content), then update the list.
+/// content), then update the list. `proxy_retry_config` and
+/// `nested_in_queue` return retry settings only; `s3_sdk_config` is the part of `build_s3_client` that reads credentials.
 #[rustfmt::skip]
 const SINK_FUNCTIONS: &[(&str, &[&str])] = &[
     (GCS, &[
         "bucket_url", "bucket_url", "build_gcs_client", "build_proxy_client_with_fallback",
-        "proxy_attribution", "proxy_credentials", "proxy_http_client", "pub upload_bytes",
+        "proxy_attribution", "proxy_credentials", "proxy_http_client", "proxy_retry_config", "pub upload_bytes",
         "pub upload_bytes_signed", "pub upload_bytes_via_signed_url", "pub upload_file", "pub upload_stream",
         "upload_bytes_direct", "upload_bytes_via_proxy", "upload_file_direct", "upload_file_via_proxy",
         "upload_method", "upload_method", "upload_stream_direct",
@@ -100,7 +101,8 @@ const SINK_FUNCTIONS: &[(&str, &[&str])] = &[
         "abort", "classify_head_error", "disarm", "drop", "fmt", "multipart_upload_bytes",
         "parse_aws_credentials", "pub batch_check_exists", "pub batch_upload", "pub bucket_name",
         "pub build_s3_client", "pub check_exists", "pub new", "pub presign_get_url", "pub presign_put_url",
-        "pub upload_bytes", "pub upload_file", "pub upload_stream", "to_credentials_content",
+        "pub upload_bytes", "pub upload_file", "pub upload_stream", "s3_sdk_config",
+        "to_credentials_content",
     ]),
     (STORAGE_CLIENT, &[
         // audit S11-F9, review M2 and the delta review M2 residual / D4: `check_signed_url`, `check_signed_url_with`,
@@ -122,7 +124,8 @@ const SINK_FUNCTIONS: &[(&str, &[&str])] = &[
         "lookup_addrs",
         "multipart_complete", "multipart_init", "parse_retry_after", "proxy_carries_signed_url",
         "pub batch_check_exists", "pub batch_upload", "pub batch_upload_json", "pub bearer_destination",
-        "pub check_exists", "pub conservative", "pub download_blob", "pub get_upload_limits", "pub new", "pub new",
+        "pub check_exists", "pub conservative", "pub download_blob", "pub get_upload_limits", "pub nested_in_queue",
+        "pub new", "pub new",
         "pub new", "pub new", "pub service_session_destination", "pub set_signed_url_user_agent",
         "pub signed_url_user_agent", "pub storage_breaker_is_open", "pub upload",
         "pub upload_bytes_signed", "pub upload_file", "pub upload_multipart", "pub upload_stream", "pub wire_bearer",

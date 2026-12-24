@@ -805,21 +805,18 @@ fn t10_windows_held_ancestor_cannot_be_renamed() {
 /// directory link as a file) and both, and leaves the linked folder and its files alone.
 #[cfg(windows)]
 #[test]
-fn windows_directory_link_made_in_a_turn_is_removed_as_a_link() {
+fn a_directory_link_a_command_made_is_removed_not_followed() {
     rt().block_on(async {
         let f = fixture(&[("d/inner.txt", b"inner")]);
         let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
-        let mut linked = true;
+        let mut linked = Ok(());
         let w = window(&store, || {
             write(&f.repo.join("a.txt"), b"made");
-            // Needs Developer Mode or the symlink privilege; without it there is nothing to test.
-            linked = std::os::windows::fs::symlink_dir("d", f.repo.join("lnk")).is_ok();
+            linked = std::os::windows::fs::symlink_dir("d", f.repo.join("lnk"));
         })
         .await;
-        if !linked {
-            eprintln!("skipped: this account cannot create directory links");
-            return;
-        }
+        // Error 1314: this account lacks the symlink privilege. CI runs as an administrator, so fail, never skip.
+        linked.expect("create a directory link (error 1314 = no symlink privilege)");
         all_ok(&restore_all(&store, &w).await);
         assert!(f.repo.join("lnk").symlink_metadata().is_err());
         assert!(!f.repo.join("a.txt").exists());
@@ -987,6 +984,38 @@ fn r11_file_swapped_for_a_link_between_lstat_and_hash_is_unknown() {
             end.skipped
         );
     });
+}
+
+/// A file that goes away while a pass hashes (an editor's or a build's temporary file) is unknown on its own: the pass
+/// still saves the others.
+#[test]
+fn a_file_gone_while_a_pass_hashes_does_not_fail_the_pass() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    for hook in [&BEFORE_HASH, &BEFORE_WRITE] {
+        rt().block_on(async {
+            let f = fixture(&[("a.txt", b"one")]);
+            let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+            let started_at = Utc::now();
+            let start = store.snapshot().await.unwrap();
+            write(&f.repo.join("a.txt"), b"two, longer");
+            let gone = f.repo.join(".a.txt.tmp");
+            write(&gone, b"short-lived");
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                let _ = std::fs::remove_file(&gone);
+            }));
+            let end = store.snapshot().await;
+            *hook.lock().unwrap() = None;
+            let end = end.expect("the pass finishes");
+            let skipped: Vec<&str> = end.skipped.iter().map(|s| s.path.as_str()).collect();
+            assert_eq!(skipped, [".a.txt.tmp"]);
+            let w = shell_window(&start, started_at, Some((&end, Utc::now())), store.scope());
+            let changes = store.changed(&w).await.unwrap();
+            let changed: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+            assert_eq!(changed, ["a.txt"]);
+        });
+    }
 }
 
 /// Fable H2: a window keeps only skips that changed between its two passes, so unchanged skips cost nothing.
@@ -1419,7 +1448,13 @@ fn r23_a_failed_write_batch_keeps_no_object() {
         }));
         let r = store.snapshot().await;
         *BEFORE_WRITE.lock().unwrap() = None;
-        assert!(r.is_err(), "{r:?}");
+        let end = r.expect("the pass goes on without the files that moved");
+        let paths = ["f1.txt".to_owned(), "f2.txt".to_owned()];
+        for path in &paths {
+            assert_eq!(skip_reason(&end, path), Some(SkipReason::Unknown));
+        }
+        let held = store.tree_entries(&end.tree, &paths).await.unwrap();
+        assert!(held.iter().all(Option::is_none), "{held:?}");
         assert!(
             !loose(&f, &secret_id).exists(),
             "the outside secret was kept"
@@ -1430,6 +1465,45 @@ fn r23_a_failed_write_batch_keeps_no_object() {
             .filter(|e| e.file_name().to_string_lossy().starts_with("incoming-"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    });
+}
+
+/// A write batch that fails with no file moved fails the pass, and keeps no object it created.
+#[test]
+fn a_write_error_with_no_file_moved_fails_the_pass_and_keeps_no_object() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    rt().block_on(async {
+        let f = fixture(&[("f1.txt", b"one"), ("f2.txt", b"two")]);
+        let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+        store.snapshot().await.unwrap();
+        write(&f.repo.join("f1.txt"), b"one, changed");
+        write(&f.repo.join("f2.txt"), b"two, changed");
+        let id1 = git(&f.repo, &["hash-object", "f1.txt"]);
+        let id2 = git(&f.repo, &["hash-object", "f2.txt"]);
+        assert_ne!(id1[..2], id2[..2]);
+        let store_dir = f.session.join(STORE_DIR);
+        let incoming = move || -> Vec<PathBuf> {
+            std::fs::read_dir(&store_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("incoming-"))
+                .map(|e| e.path())
+                .collect()
+        };
+        let folders = incoming.clone();
+        // A plain file where the second object's folder goes: git stores the first object, then stops.
+        *BEFORE_WRITE.lock().unwrap() = Some(Box::new(move || {
+            let folders = folders();
+            assert_eq!(folders.len(), 1);
+            std::fs::write(folders[0].join(&id2[..2]), b"").unwrap();
+        }));
+        let r = store.snapshot().await;
+        *BEFORE_WRITE.lock().unwrap() = None;
+        assert!(r.is_err(), "{r:?}");
+        assert!(!loose(&f, &id1).exists(), "the first object was kept");
+        assert!(incoming().is_empty(), "{:?}", incoming());
     });
 }
 
@@ -1788,5 +1862,309 @@ mod r432 {
                 Err(nix::errno::Errno::ESRCH)
             );
         });
+    }
+}
+
+/// Windows keeps a file's birth time when a file of the same name is deleted and made again within seconds
+/// (tunnelling). A file a command made, removed and made again is still saved before restore deletes it.
+#[cfg(windows)]
+#[test]
+fn a_tunnelled_birth_time_file_is_saved_before_delete() {
+    rt().block_on(async {
+        let f = fixture(&[("keep.txt", b"k")]);
+        let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+        let w = window(&store, || {
+            write(&f.repo.join("t.txt"), b"first");
+            std::fs::remove_file(f.repo.join("t.txt")).unwrap();
+            write(&f.repo.join("t.txt"), b"second");
+        })
+        .await;
+        let saved = store.save_copies(&["t.txt".to_owned()]).await.unwrap();
+        let (_, id) = saved[0].clone().unwrap().expect("t.txt was there to save");
+        all_ok(&restore_all(&store, &w).await);
+        assert!(!f.repo.join("t.txt").exists());
+        assert_eq!(
+            store.read_blobs(&[id.as_str()]).await.unwrap()[&id],
+            b"second"
+        );
+        assert_eq!(std::fs::read(f.repo.join("keep.txt")).unwrap(), b"k");
+    });
+}
+
+/// A restore over a file keeps that file's permission bits (a 0600 file stays 0600).
+#[cfg(unix)]
+#[test]
+fn restore_keeps_the_permission_bits_of_the_file_it_replaces() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fixture(&[("a.txt", b"a0")]);
+    let p = f.repo.join("a.txt");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    rt().block_on(async {
+        let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+        let w = window(&store, || write(&p, b"a1")).await;
+        let results = store
+            .restore(&w.start_tree, &["a.txt".to_owned()], w.started_at)
+            .await
+            .unwrap();
+        all_ok(&results);
+    });
+    assert_eq!(std::fs::read(&p).unwrap(), b"a0");
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// One file git cannot open costs only its own copy, not the copies of the files saved with it.
+#[cfg(unix)]
+#[test]
+fn one_unreadable_file_does_not_cost_the_others_their_copy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fixture(&[("a.txt", b"a"), ("b.txt", b"b")]);
+    let locked = f.repo.join("a.txt");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&locked).is_ok() {
+        eprintln!("skipped: this user reads every file");
+        return;
+    }
+    rt().block_on(async {
+        let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+        let saved = store
+            .save_copies(&["a.txt".to_owned(), "b.txt".to_owned()])
+            .await
+            .unwrap();
+        assert!(saved[0].is_err(), "{saved:?}");
+        assert!(matches!(&saved[1], Ok(Some(_))), "{saved:?}");
+    });
+}
+
+/// A start pass right after a full pass, with nothing changed in between, is that pass (HEAD read again); every change a
+/// full pass would see makes it a full pass, with the tree a full pass makes.
+#[cfg(unix)]
+#[test]
+fn a_pass_with_nothing_changed_reuses_the_last_and_any_change_is_seen() {
+    let f = fixture(&[
+        ("a.txt", b"a0"),
+        ("d/b.txt", b"b0"),
+        (".gitignore", b"*.log\nbuild/\n"),
+    ]);
+    std::fs::create_dir_all(f.repo.join("empty")).unwrap();
+    write(&f.repo.join("build/out.o"), b"o");
+    let reused = |store: &ShellSnapshotStore| {
+        store
+            .state
+            .try_lock()
+            .map(|st| st.reused)
+            .unwrap_or_default()
+    };
+    type Change = Box<dyn Fn(&Path)>;
+    let changes: Vec<(&str, Change)> = vec![
+        (
+            "a new file in a folder that was empty",
+            Box::new(|r| write(&r.join("empty/new.txt"), b"n")),
+        ),
+        (
+            "a new file at the top",
+            Box::new(|r| write(&r.join("top.txt"), b"t")),
+        ),
+        (
+            "a new folder holding a file",
+            Box::new(|r| write(&r.join("e/f/g.txt"), b"g")),
+        ),
+        (
+            "a file rewritten with its old size and mtime",
+            Box::new(|r| {
+                let p = r.join("a.txt");
+                let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+                std::fs::write(&p, b"a9").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(mtime)
+                    .unwrap();
+            }),
+        ),
+        (
+            "a file deleted",
+            Box::new(|r| std::fs::remove_file(r.join("d/b.txt")).unwrap()),
+        ),
+        (
+            "an ignored file added to the index",
+            Box::new(|r| {
+                write(&r.join("y.log"), b"y");
+                git(r, &["add", "-f", "y.log"]);
+            }),
+        ),
+        (
+            "a file replaced by a link",
+            Box::new(|r| {
+                std::fs::remove_file(r.join("top.txt")).unwrap();
+                std::os::unix::fs::symlink("a.txt", r.join("top.txt")).unwrap();
+            }),
+        ),
+    ];
+    rt().block_on(async {
+        let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+        let first = store.snapshot().await.unwrap();
+        // Churn inside an ignored folder is no change, as for a full pass.
+        write(&f.repo.join("build/out.o"), b"o2");
+        let again = store.snapshot_reusing().await.unwrap();
+        assert_eq!(again, first);
+        assert_eq!(reused(&store), 1);
+        for (what, change) in changes {
+            let before = store.snapshot().await.unwrap();
+            change(&f.repo);
+            let n = reused(&store);
+            let now = store.snapshot_reusing().await.unwrap();
+            assert_eq!(reused(&store), n, "{what}: not reused");
+            let full = store.snapshot().await.unwrap();
+            assert_eq!(now.tree, full.tree, "{what}");
+            assert_ne!(now.tree, before.tree, "{what}");
+        }
+    });
+}
+
+/// A folder git shows as ignored only because all it holds is ignored can gain a file git lists: the next start pass
+/// sees it.
+#[cfg(unix)]
+#[test]
+fn a_new_file_in_a_folder_of_ignored_files_is_seen() {
+    // Each case alone, so one folder no rule names cannot hide the other: (rules, an ignored file, the file that appears).
+    // `bar/*` names the folder's contents, not the folder, and its exception lists a new file there.
+    for (rules, ignored, new) in [
+        (&b"*.log\nbuild/\n"[..], "logs/a.log", "logs/new.rs"),
+        (&b"bar/*\n!bar/keep.rs\n"[..], "bar/out.o", "bar/keep.rs"),
+    ] {
+        let f = fixture(&[(".gitignore", rules)]);
+        // One ignored folder a rule names (the first case), and one no rule names.
+        write(&f.repo.join("build/out.o"), b"o");
+        write(&f.repo.join(ignored), b"l");
+        rt().block_on(async {
+            let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            store.snapshot().await.unwrap();
+            write(&f.repo.join(new), b"n");
+            let now = store.snapshot_reusing().await.unwrap();
+            assert!(
+                tree_paths(&f, &now.tree).contains(&new.to_owned()),
+                "{new}: {:?}",
+                tree_paths(&f, &now.tree)
+            );
+        });
+    }
+}
+
+/// Ignore rules also come from files the walk does not see as listed ones: one above the session folder, one that is
+/// itself ignored, `info/exclude`, and the file `core.excludesFile` names. A change to any is a full pass.
+#[cfg(unix)]
+#[test]
+fn a_change_to_an_ignore_rule_anywhere_is_seen() {
+    let f = fixture(&[("sub/a.txt", b"a"), (".gitignore", b"*.log\n")]);
+    let global = f.repo.parent().unwrap().join("my-ignores");
+    write(&global, b"*.glob\n");
+    git(
+        &f.repo,
+        &["config", "core.excludesFile", global.to_str().unwrap()],
+    );
+    write(&f.repo.join("sub/.gitignore"), b".gitignore\n*.own\n");
+    for name in ["x.log", "x.glob", "x.own", "x.info"] {
+        write(&f.repo.join("sub").join(name), b"x");
+    }
+    write(&f.repo.join(".git/info/exclude"), b"*.info\n");
+    rt().block_on(async {
+        let store = ShellSnapshotStore::open(&f.session, &f.repo.join("sub"))
+            .await
+            .unwrap();
+        for (rules, text, shown) in [
+            (f.repo.join(".gitignore"), "#\n", "sub/x.log"),
+            (global.clone(), "#\n", "sub/x.glob"),
+            (f.repo.join("sub/.gitignore"), ".gitignore\n", "sub/x.own"),
+            (f.repo.join(".git/info/exclude"), "#\n", "sub/x.info"),
+        ] {
+            // Past the timestamp tick of the last write, so the pass can be proven.
+            std::thread::sleep(Duration::from_millis(20));
+            let last = store.snapshot().await.unwrap();
+            let n = store.state.lock().await.reused;
+            assert_eq!(store.snapshot_reusing().await.unwrap(), last);
+            assert_eq!(store.state.lock().await.reused, n + 1, "{shown}");
+            assert!(!tree_paths(&f, &last.tree).contains(&shown.to_owned()));
+            write(&rules, text.as_bytes());
+            let now = store.snapshot_reusing().await.unwrap();
+            assert!(
+                tree_paths(&f, &now.tree).contains(&shown.to_owned()),
+                "{shown}"
+            );
+        }
+    });
+}
+
+/// A file saved while a pass was reading it is unknown to that pass only: the next start pass reads it, and never
+/// reuses the pass that missed it.
+#[cfg(unix)]
+#[test]
+fn a_file_saved_while_a_pass_read_it_is_read_by_the_next_start_pass() {
+    // The hook is process-wide.
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let f = fixture(&[("a.txt", b"a"), ("notes.md", b"n0")]);
+    rt().block_on(async {
+        let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+        let notes = f.repo.join("notes.md");
+        *BEFORE_HASH.lock().unwrap() = Some(Box::new(move || write(&notes, b"the user's edit")));
+        let first = store.snapshot().await.unwrap();
+        *BEFORE_HASH.lock().unwrap() = None;
+        assert!(first.skipped.iter().any(|s| s.path == "notes.md"));
+        let next = store.snapshot_reusing().await.unwrap();
+        assert!(next.skipped.is_empty(), "{:?}", next.skipped);
+        assert!(tree_paths(&f, &next.tree).contains(&"notes.md".to_owned()));
+    });
+}
+
+/// A file left out because an attribute names a filter for it is read once the attribute is gone, wherever it was set.
+#[cfg(unix)]
+#[test]
+fn a_file_no_longer_filtered_is_read_by_the_next_start_pass() {
+    let f = fixture(&[("a.txt", b"a"), ("x.bin", b"x")]);
+    let attributes = f.repo.join(".git/info/attributes");
+    write(&attributes, b"*.bin filter=other\n");
+    rt().block_on(async {
+        let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+        let first = store.snapshot().await.unwrap();
+        assert!(first.skipped.iter().any(|s| s.path == "x.bin"));
+        write(&attributes, b"");
+        let next = store.snapshot_reusing().await.unwrap();
+        assert!(tree_paths(&f, &next.tree).contains(&"x.bin".to_owned()));
+    });
+}
+
+/// A restore of more files than one git call reads brings every one back.
+#[test]
+fn a_restore_of_many_files_brings_every_one_back() {
+    let names: Vec<String> = (0..RESTORE_READ_GROUP + 6)
+        .map(|i| format!("f{i:03}.txt"))
+        .collect();
+    let f = fixture(&[]);
+    for n in &names {
+        write(&f.repo.join(n), format!("{n} before").as_bytes());
+    }
+    rt().block_on(async {
+        let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+        let w = window(&store, || {
+            for n in &names {
+                write(&f.repo.join(n), b"after");
+            }
+        })
+        .await;
+        let results = store
+            .restore(&w.start_tree, &names, w.started_at)
+            .await
+            .unwrap();
+        all_ok(&results);
+    });
+    for n in &names {
+        assert_eq!(
+            std::fs::read(f.repo.join(n)).unwrap(),
+            format!("{n} before").as_bytes()
+        );
     }
 }

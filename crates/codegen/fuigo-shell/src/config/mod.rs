@@ -538,11 +538,12 @@ impl Default for ManagedMcpsConfig {
     }
 }
 impl ManagedMcpsConfig {
-    /// Priority: env var > TOML > remote > default (enabled interactive, disabled headless).
+    /// Priority: requirements pin (`enabled` only) > env var > TOML > remote > default (enabled interactive, disabled headless).
     pub fn resolve(
         config: &toml::Value,
         remote: Option<&crate::util::config::RemoteSettings>,
         is_headless: bool,
+        pinned: Option<bool>,
     ) -> Self {
         let mut result: Self = config
             .get("managed_mcps")
@@ -561,7 +562,7 @@ impl ManagedMcpsConfig {
             remote.and_then(|r| r.managed_mcps_enabled),
             !is_headless,
         );
-        result.enabled = resolved.value;
+        result.enabled = pinned.unwrap_or(resolved.value);
         let has_local_gateway_tools =
             managed_mcps_table.is_some_and(|t| t.contains_key("gateway_tools_enabled"));
         let gateway_resolved = crate::agent::config::resolve_enabled(
@@ -1434,6 +1435,19 @@ fn apply_requirements_inner(
     enforce_opt!("memory", "enabled", config.memory.enabled);
     enforce_val!("subagents", "enabled", config.subagents.enabled);
     enforce_val!("managed_mcps", "enabled", config.managed_mcps.enabled);
+    // These switches also have an environment variable, so the value above is not enough: keep the pin itself.
+    for (section, pin) in [
+        ("memory", &mut config.requirements.memory_enabled),
+        ("subagents", &mut config.requirements.subagents_enabled),
+        (
+            "managed_mcps",
+            &mut config.requirements.managed_mcps_enabled,
+        ),
+    ] {
+        if let Some(val) = req_bool(req, section, "enabled") {
+            pin.pin(val, source.clone());
+        }
+    }
     if let Some(val) = req_bool(req, "tools", "respect_gitignore") {
         config
             .requirements
@@ -1810,6 +1824,30 @@ pub(crate) const BLOCK_OUTSIDE_EXPLICIT_OFF: &str = "warning: permission.block_w
 pub(crate) const BLOCK_OUTSIDE_SWITCH_UNAPPLIED: &str = "The workspace sandbox that \
      permission.block_writes_outside_working_directories turned on is not fully in effect; Fuigo keeps running and \
      still blocks the shell and file-tool writes it parses.";
+/// Whether git in `workspace` signs commits or tags with GnuPG: `gpg` (or `gpgsm` for X.509), which keeps its keys and
+/// locks in `~/.gnupg`. An SSH format or another signing program (gitsign, a hardware wrapper) does not.
+fn gpg_signing_configured(workspace: &std::path::Path) -> bool {
+    let Ok(config) = git2::Repository::discover(workspace).and_then(|repo| repo.config()) else {
+        return false;
+    };
+    let on = |key| config.get_bool(key).unwrap_or(false);
+    let programs: &[&str] = match config.get_string("gpg.format").as_deref() {
+        Ok("ssh") => return false,
+        Ok("x509") => &["gpg.x509.program"],
+        _ => &["gpg.openpgp.program", "gpg.program"],
+    };
+    let gnupg = programs
+        .iter()
+        .find_map(|key| config.get_string(key).ok())
+        .is_none_or(|program| {
+            let name = std::path::Path::new(&program)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned());
+            matches!(name.as_deref(), Some("gpg" | "gpg2" | "gpgsm"))
+        });
+    (on("commit.gpgsign") || on("tag.gpgsign")) && gnupg
+}
+
 /// A required sandbox protection is missing: refuse to start, unless the profile came from the block-outside switch,
 /// which warns on stderr and in the banner and keeps running (R-70(a): never quit).
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
@@ -1859,6 +1897,7 @@ pub fn apply_sandbox(
     cli_profile: Option<&str>,
     cwd: Option<&std::path::Path>,
 ) {
+    fuigo_sandbox::pin_inherited_auth_store();
     let owned;
     let config = match sandbox_config {
         Some(c) => c,
@@ -1945,6 +1984,10 @@ pub fn apply_sandbox(
             fuigo_sandbox::ProfileName::Minimal | fuigo_sandbox::ProfileName::Custom(_)
         ) && sandbox_profile
             .denies_workspace_write(&fuigo_sandbox::load_sandbox_config(&workspace)));
+    // Set once the mounts pass the check below, which runs before the sandbox is applied: it rereads the git and home
+    // files the deny set comes from, which strict and minimal make unreadable once applied.
+    #[cfg(target_os = "linux")]
+    let mut hook_mounts_verified = false;
     #[cfg(target_os = "linux")]
     {
         let refuse_unprotected = |cause: &str| {
@@ -1983,25 +2026,22 @@ pub fn apply_sandbox(
                 );
             }
             BwrapStartup::Verify => {
-                if requires_hook_write_deny
-                    && let Err(e) =
-                        fuigo_sandbox::verify_hook_write_deny_enforced().and_then(|()| {
-                            fuigo_sandbox::verify_git_write_deny_enforced(
-                                &sandbox_profile,
-                                &workspace,
-                            )
-                        })
-                {
-                    refuse_or_warn(
-                        switched,
-                        "the hook write-deny mounts are not in effect",
-                        format!(
-                            "error: sandbox reports bwrap but required hook write-deny \
-                             mounts are missing or writable ({}); refusing to start \
-                             (possible __FUIGO_INSIDE_BWRAP spoof)",
-                            fuigo_tty_utils::untrusted(&e)
+                if requires_hook_write_deny {
+                    match fuigo_sandbox::verify_hook_write_deny_enforced().and_then(|()| {
+                        fuigo_sandbox::verify_git_write_deny_enforced(&sandbox_profile, &workspace)
+                    }) {
+                        Ok(()) => hook_mounts_verified = true,
+                        Err(e) => refuse_or_warn(
+                            switched,
+                            "the hook write-deny mounts are not in effect",
+                            format!(
+                                "error: sandbox reports bwrap but required hook write-deny \
+                                 mounts are missing or writable ({}); refusing to start \
+                                 (possible __FUIGO_INSIDE_BWRAP spoof)",
+                                fuigo_tty_utils::untrusted(&e)
+                            ),
                         ),
-                    );
+                    }
                 }
                 if requires_read_deny
                     && let Err(e) =
@@ -2010,12 +2050,20 @@ pub fn apply_sandbox(
                     refuse_or_warn(
                         switched,
                         "the read-deny mounts are not in effect",
-                        format!(
-                            "error: sandbox reports bwrap but required read-deny mounts \
+                        if fuigo_sandbox::has_sandbox_mounts() {
+                            format!(
+                                "error: a file on the sandbox's deny list is readable here ({}). It was probably \
+                                 replaced after the outer sandbox started. Refusing to start; restart the outer Fuigo.",
+                                fuigo_tty_utils::untrusted(&e)
+                            )
+                        } else {
+                            format!(
+                                "error: sandbox reports bwrap but required read-deny mounts \
                              are not in effect ({}); refusing to start \
                              (possible __FUIGO_INSIDE_BWRAP spoof)",
-                            fuigo_tty_utils::untrusted(&e)
-                        ),
+                                fuigo_tty_utils::untrusted(&e)
+                            )
+                        },
                     );
                 }
                 if requires_data_write_deny
@@ -2050,11 +2098,25 @@ pub fn apply_sandbox(
             let needs_hooks = fuigo_sandbox::requires_hook_write_deny(&sandbox_profile, &workspace);
             is_custom || needs_hooks
         };
+        // Read before apply, while the repository config is readable from anywhere; nothing commits under read-only
+        let gpg_signing = sandbox_profile != fuigo_sandbox::ProfileName::ReadOnly
+            && gpg_signing_configured(&workspace);
         let mut sandbox = fuigo_sandbox::SandboxManager::new(sandbox_profile, &workspace);
+        // Load the extra CA bundle while it is still readable from anywhere.
+        fuigo_extra_ca::extra_root_ders();
         if let Err(e) = sandbox.apply(&workspace) {
             fuigo_tty_utils::cli_eprintln!(
                 "warning: sandbox could not be applied: {}",
                 fuigo_tty_utils::untrusted(&e)
+            );
+        }
+        // The applied sandbox keeps ~/.gnupg read-only, where gpg takes its locks
+        if gpg_signing && sandbox.is_applied() {
+            fuigo_sandbox::warn_once(
+                "gpg-signing-in-sandbox".into(),
+                "warning: git here signs commits or tags with GnuPG, but the sandbox keeps ~/.gnupg read-only, so \
+                 signing may fail inside it; commit outside the sandbox, or sign with an SSH key (gpg.format = ssh)."
+                    .into(),
             );
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2072,8 +2134,10 @@ pub fn apply_sandbox(
                     ),
                 );
             }
+            // Mounts already verified before apply cannot change since: that check installed the namespace lockdown.
             #[cfg(target_os = "linux")]
             if requires_hook_write_deny
+                && !hook_mounts_verified
                 && fuigo_sandbox::is_inside_bwrap()
                 && let Err(e) = fuigo_sandbox::verify_hook_write_deny_enforced().and_then(|()| {
                     fuigo_sandbox::verify_git_write_deny_enforced(sandbox.profile(), &workspace)

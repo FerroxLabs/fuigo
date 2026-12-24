@@ -652,6 +652,8 @@ pub(crate) fn compaction_fixture_persistence_in(
                 PersistenceMsg::FlushAndAck { respond_to } => {
                     let _ = respond_to.send(Ok(()));
                 }
+                // This fixture keeps no execution record: dropping the responder answers the read with "none".
+                PersistenceMsg::ExecutionState { .. } => {}
                 other => {
                     let _ = observed.send(other);
                 }
@@ -1252,7 +1254,8 @@ pub fn resumed_pin_is_default() -> bool {
 /// The profile a resume pins from a saved summary (R-90). A saved `off` nobody chose (old sessions included) is not
 /// pinned while `permission.block_writes_outside_working_directories` is on, so the switch starts `workspace`.
 pub fn resume_sandbox_pin(summary: &Summary, cwd: Option<&str>) -> Option<String> {
-    let block_outside = crate::config::block_outside_switch_on(Path::new(cwd.unwrap_or(".")));
+    let block_outside =
+        crate::config::block_outside_switch_on(&fuigo_paths::path_from_key(cwd.unwrap_or(".")));
     let pin = resume_sandbox_pin_for(
         summary.sandbox_profile.as_deref(),
         summary.sandbox_profile_explicit,
@@ -1760,7 +1763,7 @@ impl Summary {
     pub(crate) fn new(info: &Info, model_id: acp::ModelId) -> std::io::Result<Self> {
         let git_metadata =
             fuigo_workspace::session::git::resolve_persisted_session_git_metadata_sync(
-                std::path::Path::new(&info.cwd),
+                &info.cwd_path(),
             );
         let created_at = chrono::Utc::now();
         let mut summary = Self {

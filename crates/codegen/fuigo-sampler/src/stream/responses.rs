@@ -508,8 +508,10 @@ pub(crate) fn stream_responses_tracked<'a>(
                     }
                 }
 
+                // The terminal event ends the read, like Incomplete
                 ResponseStreamEvent::ResponseCompleted(completed_event) => {
                     final_response = Some(completed_event.response);
+                    should_break = true;
                 }
 
                 ResponseStreamEvent::ResponseIncomplete(incomplete_event) => {
@@ -686,6 +688,7 @@ pub(crate) fn stream_responses_tracked<'a>(
             }
 
             if should_break {
+                super::messages::drain_after_terminal(&mut stream).await;
                 break;
             }
         }
@@ -814,10 +817,18 @@ pub(crate) fn stream_responses_tracked<'a>(
                 None
             };
 
-        // NOTE: tool calls win even over an Incomplete status, the opposite precedence from the Messages backend
-        // On the Messages backend Length wins, so the `LengthPolicy` gate can refuse a possibly argument-truncated trailing call
-        // The difference is deliberate; don't "fix" it here
-        let (stop_reason, raw_stop_reason) = if has_tool_calls {
+        // Tool calls win over an Incomplete status while every call's arguments are whole
+        // A call cut mid-arguments keeps `Length`, so the `LengthPolicy` gate decides instead of tool validation
+        // Freeform (custom) tool input is raw text, not JSON, so it is never judged by a parse
+        let cut_tool_call = matches!(incomplete_classification, Some((StopReason::Length, _)))
+            && items.iter().any(|i| match i {
+                ConversationItem::Assistant(a) => a.tool_calls.iter().any(|tc| {
+                    !custom_tools.contains(&tc.name)
+                        && !fuigo_sampling_types::tool_arguments_complete(&tc.arguments)
+                }),
+                _ => false,
+            });
+        let (stop_reason, raw_stop_reason) = if has_tool_calls && !cut_tool_call {
             if matches!(incomplete_classification, Some((StopReason::Length, _))) {
                 tracing::warn!(
                     request_id = %request_id,
@@ -1152,18 +1163,29 @@ mod tests {
         }
     }
 
-    /// Pins the precedence where tool calls beat an Incomplete status.
-    /// A truncated response that still carries a function call reports ToolCalls, not Length.
+    /// Tool calls beat an Incomplete status while every call's arguments parse.
     /// The pair stays coherent: no raw length reason rides along, so the headless output keeps reporting `tool_use` for tool-bearing turns.
+    /// A call cut mid-arguments keeps `Length` (and its raw reason), so the `LengthPolicy` gate decides.
     #[tokio::test]
     async fn incomplete_with_tool_calls_maps_to_tool_calls() {
+        assert_eq!(
+            incomplete_with_tool_args("{\"x\":1}").await,
+            (Some(StopReason::ToolCalls), None)
+        );
+        assert_eq!(
+            incomplete_with_tool_args("{\"x\":1").await,
+            (Some(StopReason::Length), Some("max_tokens".to_string()))
+        );
+    }
+
+    async fn incomplete_with_tool_args(arguments: &str) -> (Option<StopReason>, Option<String>) {
         let mut response = build_response(rs_types::Status::Incomplete);
         response.incomplete_details = Some(rs_types::IncompleteDetails {
             reason: "max_output_tokens".into(),
         });
         response.output = vec![rs_types::OutputItem::FunctionCall(
             rs_types::FunctionToolCall {
-                arguments: "{\"x\":1".into(),
+                arguments: arguments.into(),
                 call_id: "call_1".into(),
                 name: "do_thing".into(),
                 id: None,
@@ -1186,10 +1208,10 @@ mod tests {
         ))
         .await;
         match events.last().unwrap() {
-            SamplingEvent::Completed { response, .. } => {
-                assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
-                assert_eq!(response.raw_stop_reason, None);
-            }
+            SamplingEvent::Completed { response, .. } => (
+                response.stop_reason,
+                response.raw_stop_reason.as_deref().map(str::to_owned),
+            ),
             other => panic!("expected Completed, got {other:?}"),
         }
     }
@@ -2107,5 +2129,26 @@ mod tests {
             }
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    /// A server that holds the body open after `response.completed` must not turn a finished answer into an idle timeout.
+    #[tokio::test(start_paused = true)]
+    async fn completed_ends_the_stream_even_if_the_body_stays_open() {
+        let raw = stream::iter(vec![Ok(text_delta_event("hello")), Ok(completed_event())])
+            .chain(stream::pending())
+            .boxed();
+        let events = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_millis(100),
+            None,
+            Default::default(),
+        ))
+        .await;
+        assert!(
+            matches!(events.last().unwrap(), SamplingEvent::Completed { .. }),
+            "{events:?}"
+        );
     }
 }

@@ -77,11 +77,29 @@ fn outside(path: &Path, target: &Path, root: &Path) -> io::Error {
     )
 }
 
+/// `\\?\C:\x` as `C:\x` and `\\?\UNC\s\x` as `\\s\x`, so two spellings of one path compare equal: `dunce` leaves a
+/// path over 260 characters verbatim while the pinned root is spelled the short way.
+fn without_verbatim(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{rest}"))
+    } else {
+        std::borrow::Cow::Borrowed(s.strip_prefix(r"\\?\").unwrap_or(s))
+    }
+}
+
+/// `path.starts_with(root)`, comparing both in one spelling on Windows.
+fn is_within(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+        || (cfg!(windows)
+            && Path::new(&*without_verbatim(&path.to_string_lossy()))
+                .starts_with(&*without_verbatim(&root.to_string_lossy())))
+}
+
 /// Whether `path` resolves (all links followed) inside the pinned `root`. Fails closed: a path that cannot be
 /// resolved is not contained.
 pub fn is_contained(path: &Path, root: &PinnedRoot) -> bool {
     match dunce::canonicalize(path) {
-        Ok(path) => path.starts_with(root.path()),
+        Ok(path) => is_within(&path, root.path()),
         Err(_) => false,
     }
 }
@@ -94,7 +112,7 @@ pub fn is_contained(path: &Path, root: &PinnedRoot) -> bool {
 pub fn open_contained(path: &Path, root: &PinnedRoot) -> io::Result<File> {
     let root = root.path();
     let resolved = dunce::canonicalize(path)?;
-    if !resolved.starts_with(root) {
+    if !is_within(&resolved, root) {
         return Err(outside(path, &resolved, root));
     }
     let file = open_no_follow(&resolved)?;
@@ -106,7 +124,7 @@ pub fn open_contained(path: &Path, root: &PinnedRoot) -> io::Result<File> {
         ));
     }
     let opened = confirm_opened(handle_path(&file), &resolved)?;
-    if !opened.starts_with(root) {
+    if !is_within(&opened, root) {
         return Err(outside(path, &opened, root));
     }
     Ok(file)
@@ -241,6 +259,31 @@ fn handle_path(_file: &File) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_prefix_is_dropped_for_comparison() {
+        assert_eq!(without_verbatim(r"\\?\C:\repo\a"), r"C:\repo\a");
+        assert_eq!(without_verbatim(r"\\?\UNC\srv\share\a"), r"\\srv\share\a");
+        assert_eq!(without_verbatim(r"C:\repo"), r"C:\repo");
+        assert_eq!(without_verbatim("/a/b"), "/a/b");
+    }
+
+    /// Unproven off Windows: a target over 260 chars stays verbatim-prefixed while the root is spelled `C:\...`.
+    #[cfg(windows)]
+    #[test]
+    fn long_path_inside_the_root_is_contained() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut deep = tmp.path().to_path_buf();
+        for _ in 0..6 {
+            deep.push("d".repeat(60));
+        }
+        let long = std::path::PathBuf::from(format!(r"\\?\{}", deep.display()));
+        std::fs::create_dir_all(&long).unwrap();
+        std::fs::write(long.join("a.md"), "inside").unwrap();
+        let root = pin(tmp.path());
+        assert!(is_contained(&deep.join("a.md"), &root));
+        assert_eq!(read_contained(&deep.join("a.md"), &root).unwrap(), "inside");
+    }
 
     fn pin(p: &Path) -> PinnedRoot {
         PinnedRoot::pin(p).unwrap()

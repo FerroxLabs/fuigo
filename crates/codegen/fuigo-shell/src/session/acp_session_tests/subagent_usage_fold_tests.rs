@@ -855,3 +855,38 @@ async fn drain_timeout_forfeits_background_and_sticky() {
         })
         .await;
 }
+
+/// A child whose only calls were cut reports after its prompt ended: clients that do not ask for cut calls must not see
+/// that prompt marked incomplete.
+#[tokio::test(flavor = "current_thread")]
+async fn cut_calls_alone_do_not_count_as_usage_not_applied() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let actor = make_actor().await;
+            *actor.current_prompt_id.lock().unwrap() = Some("p-live".into());
+            let mut child = fuigo_chat_state::UsageLedger::default();
+            child.record_cut_call("m", None);
+            let cut_only: Vec<_> = child.by_model.into_iter().collect();
+            let with_a_finished_call = [cut_only.clone(), usage_rows()].concat();
+            for (rows, applied) in [
+                (
+                    cut_only,
+                    super::updates::SubagentUsageApply::AttributedToPrompt,
+                ),
+                (
+                    with_a_finished_call,
+                    super::updates::SubagentUsageApply::SessionOnly,
+                ),
+            ] {
+                assert_eq!(
+                    actor
+                        .record_subagent_usage(&rows, Some("p-stamped"), false)
+                        .await,
+                    Ok(applied)
+                );
+            }
+            let session = actor.chat_state_handle.try_get_session_usage().await;
+            assert!(session.unwrap().totals.cut.is_some());
+        })
+        .await;
+}

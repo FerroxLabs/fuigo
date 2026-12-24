@@ -33,6 +33,8 @@ mod git_write_deny;
 mod home_write_deny;
 mod hook_write_deny;
 mod logging;
+#[cfg(target_os = "linux")]
+mod mount_watch;
 mod network_policy;
 mod paths;
 mod profiles;
@@ -46,7 +48,7 @@ pub use startup_warnings::{consume_startup_warnings, sandbox_config_warnings, wa
 mod test_util;
 mod types;
 mod workspace_write;
-pub use git_write_deny::{GitPathKind, GitProtectedPath};
+pub use git_write_deny::{GitPathKind, GitProtectedPath, canonical_path as real_path};
 #[cfg(target_os = "linux")]
 pub use hook_write_deny::path_is_effectively_readonly;
 pub use hook_write_deny::{
@@ -64,6 +66,80 @@ pub use profiles::{
 };
 pub use read_deny_verify::{verify_data_write_deny_enforced, verify_read_deny_enforced};
 pub use types::{SandboxEvent, SandboxEventType, SandboxMetrics};
+/// Whether this session has files its sandbox protects one by one (Linux). False without a sandbox.
+pub fn watches_files() -> bool {
+    #[cfg(target_os = "linux")]
+    return mount_watch::is_watching();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+/// Why a file tool must not read (or, with `write`, change) `path`, whether or not its protecting mount still holds.
+pub fn file_tool_refusal(path: &Path, write: bool) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return mount_watch::file_tool_refusal(path, write);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, write);
+        None
+    }
+}
+/// Run `write`, which writes the file at the path it is given, with the write limits of a command, so that they hold
+/// wherever the folders of `target` lead by then. Just `write` without a sandbox, and on non-Linux targets.
+pub fn write_limited<T: Send>(
+    target: std::path::PathBuf,
+    write: impl FnOnce(std::path::PathBuf) -> std::io::Result<T> + Send,
+) -> std::io::Result<T> {
+    #[cfg(all(feature = "enforce", target_os = "linux"))]
+    return mount_watch::write_limited(target, write);
+    #[cfg(not(all(feature = "enforce", target_os = "linux")))]
+    write(target)
+}
+/// Run `work`, which may start programs a repository names, on a thread with the file limits of a command. They hold
+/// for the threads and programs it starts too. An error, without running it, while commands are refused. Just `work`
+/// without a sandbox, and on non-Linux targets.
+pub fn with_command_limits<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    #[cfg(all(feature = "enforce", target_os = "linux"))]
+    return mount_watch::with_command_limits(work);
+    #[cfg(not(all(feature = "enforce", target_os = "linux")))]
+    Ok(work())
+}
+/// Called before `git worktree add` of `dest` in `repository`: its first worktree needs a folder that git may not make
+/// itself in a sandbox that keeps the `.git` folder closed. Until the result is dropped, Fuigo's own git on this thread
+/// may also write `dest`, if that is an empty folder now and no link that a command could have made leads to it. Pass
+/// only a `dest` that the user or the client chose. Does nothing without a sandbox, and on non-Linux targets.
+#[must_use = "git may write the destination only until this is dropped"]
+pub fn prepare_worktree_add(
+    repository: &std::path::Path,
+    dest: Option<&std::path::Path>,
+) -> impl Sized + use<> {
+    #[cfg(all(feature = "enforce", target_os = "linux"))]
+    return mount_watch::prepare_worktree_add(repository, dest);
+    #[cfg(not(all(feature = "enforce", target_os = "linux")))]
+    let _ = (repository, dest);
+}
+/// The read-denied paths that are readable now because they were replaced outside the sandbox.
+pub fn exposed_read_denies() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    return mount_watch::exposed_paths();
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+/// What to tell the user about protected files that lost their protection since startup: one text per file, the same
+/// each time.
+pub fn protection_notices() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    return mount_watch::notices();
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+/// Whether this process really is inside a sandbox Fuigo built, by a mount only that sandbox has.
+#[cfg(target_os = "linux")]
+pub fn has_sandbox_mounts() -> bool {
+    #[cfg(feature = "enforce")]
+    return read_deny_verify::verify_bwrap_sentinel().is_ok();
+    #[cfg(not(feature = "enforce"))]
+    false
+}
 /// Whether this profile requires direct-hook write protection (non-devbox enforcing profiles).
 /// Shell fails closed when protection cannot be applied.
 pub fn requires_hook_write_deny(profile: &ProfileName, workspace: &Path) -> bool {
@@ -113,6 +189,8 @@ struct GlobalSandboxState {
     profile: String,
     logger: SandboxLogger,
     applied: bool,
+    /// The resolved profile's `restrict_network`, the one setting every platform backend reads.
+    net_restricted: bool,
     restrict_network_at_known_linux_launches: bool,
 }
 /// The per-spawn seccomp filter is self-contained: it needs neither Landlock nor bwrap, so it keys on the resolved `restrict_network` alone.
@@ -126,6 +204,21 @@ pub fn should_restrict_child_network() -> bool {
     SANDBOX
         .get()
         .is_some_and(|state| state.restrict_network_at_known_linux_launches)
+}
+/// Whether the sandbox profile blocks the network for the commands it runs, on this platform.
+/// Seatbelt (macOS) and Landlock (Linux) enforce the profile's `restrict_network` once the sandbox is applied; the Linux seccomp filter does not need it applied.
+/// Where nothing enforces the setting (Windows, unsupported hosts) this is `false`.
+pub fn command_network_restricted() -> bool {
+    SANDBOX.get().is_some_and(|state| {
+        command_network_restricted_for(
+            state.net_restricted,
+            state.applied,
+            cfg!(target_os = "linux"),
+        )
+    })
+}
+fn command_network_restricted_for(configured: bool, applied: bool, linux: bool) -> bool {
+    configured && (applied || linux)
 }
 /// Whether bash commands should be auto-approved when the sandbox is active.
 pub fn should_auto_allow_bash() -> bool {
@@ -278,6 +371,19 @@ pub fn flush() {
 pub fn metrics() -> Option<&'static SandboxMetrics> {
     SANDBOX.get().map(|s| s.logger.metrics())
 }
+/// The login store's pin ([`paths::pin_auth_store`]), held until this confined process exits; an unconfined one has none.
+#[cfg(all(feature = "enforce", target_os = "linux"))]
+static AUTH_STORE_PIN: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+/// Keep other windows from replacing the login store while this process, started inside a sandboxed session, can only
+/// rewrite it. Call once at startup, whatever the profile. Does nothing outside a sandbox.
+pub fn pin_inherited_auth_store() {
+    #[cfg(all(feature = "enforce", target_os = "linux"))]
+    if is_inside_bwrap()
+        && let Some(pin) = paths::pin_inherited_auth_store()
+    {
+        let _ = AUTH_STORE_PIN.set(pin);
+    }
+}
 /// Manages the OS-level sandbox. Call `apply()` then `install()`.
 pub struct SandboxManager {
     profile: ProfileName,
@@ -300,24 +406,40 @@ impl SandboxManager {
     /// Degrades gracefully if the platform doesn't support it.
     #[cfg(all(feature = "enforce", unix))]
     pub fn apply(&mut self, workspace: &Path) -> anyhow::Result<()> {
+        self.apply_on(workspace, Sandbox::support_info())
+    }
+    /// [`Self::apply`] on a platform with `support`.
+    #[cfg(all(feature = "enforce", unix))]
+    fn apply_on(&mut self, workspace: &Path, support: nono::SupportInfo) -> anyhow::Result<()> {
         if self.profile == ProfileName::Off {
             tracing::info!("Sandbox disabled (profile: off)");
             return Ok(());
         }
+        // Also where only the mounts take effect: an exposed file then still stops these commands
+        fuigo_tty_utils::repo_exec::install_repo_exec_limits(child_net::restrict_repo_exec_std);
         if requires_hook_write_deny(&self.profile, workspace) {
             fuigo_config::ensure_fuigo_hook_slots(paths::fuigo_home().as_path())
                 .map_err(|e| anyhow::anyhow!("hook write-deny ensure failed: {e}"))?;
         }
         hook_write_deny::maybe_install_namespace_lockdown_inside_bwrap(&self.profile, workspace)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Asked before the rules apply, while the profile files are readable
+        #[cfg(target_os = "linux")]
+        let guards_home = is_inside_bwrap() && requires_hook_write_deny(&self.profile, workspace);
         let config = profiles::load_sandbox_config(workspace);
         let mut resolved = self.profile.resolve_profile(workspace, &config)?;
         self.net_restricted = resolved.restrict_network;
-        let support = Sandbox::support_info();
         if !support.is_supported {
             tracing::warn!(
                 details = %support.details,
                 "Sandbox not supported on this platform, continuing without sandbox"
+            );
+            warn_once(
+                "sandbox-unsupported".to_owned(),
+                format!(
+                    "warning: the {} sandbox profile is not supported here ({}), so it is not in effect",
+                    self.profile, support.details
+                ),
             );
             self.logger.log(SandboxEvent::apply_failed(
                 &self.profile.to_string(),
@@ -328,6 +450,9 @@ impl SandboxManager {
         }
         #[cfg(target_os = "linux")]
         workspace_write::verify_boundary(&self.profile, workspace, &config)?;
+        // Before the rules are built from the paths, so they are bound to the pinned file
+        #[cfg(target_os = "linux")]
+        let pin = paths::pin_auth_store(&resolved.read_write);
         let mut caps = ProfileName::capability_set_from_profile(
             workspace,
             &resolved,
@@ -345,6 +470,23 @@ impl SandboxManager {
             Ok(_) => {
                 self.applied = true;
                 mark_confined();
+                #[cfg(target_os = "linux")]
+                if let Some(pin) = pin {
+                    let _ = AUTH_STORE_PIN.set(pin);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let grants: Vec<PathBuf> = caps
+                        .fs_capabilities()
+                        .iter()
+                        .filter(|cap| cap.access.contains(nono::AccessMode::Write))
+                        .map(|cap| cap.resolved.clone())
+                        .collect();
+                    if guards_home {
+                        mount_watch::guard_home(&paths::fuigo_home(), &grants);
+                    }
+                    mount_watch::record_own_writes(workspace, grants);
+                }
                 self.logger.log(SandboxEvent::profile_applied(
                     &self.profile.to_string(),
                     workspace,
@@ -397,6 +539,7 @@ impl SandboxManager {
             profile: self.profile.to_string(),
             logger: self.logger,
             applied: self.applied,
+            net_restricted: self.net_restricted,
             restrict_network_at_known_linux_launches: restrict_network_at_known_linux_launches(
                 self.net_restricted,
             ),
@@ -867,49 +1010,94 @@ fn bwrap_blocked_source_for_path(path: &Path) -> Option<PathBuf> {
 fn bwrap_blocked_source_for_path(_path: &Path) -> Option<PathBuf> {
     None
 }
-/// chmod a placeholder to mode 000 so a bwrap bind-over yields EPERM on read.
+/// Whether `path` is a placeholder this user made: the wanted kind, not a link, mode 000, owned by this user.
 #[cfg(all(feature = "enforce", target_os = "linux"))]
-fn chmod_000(path: &Path) -> Option<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(path).ok()?.permissions();
-    perms.set_mode(0o000);
-    std::fs::set_permissions(path, perms).ok()?;
-    Some(())
+fn is_blocked_placeholder(path: &Path, want_dir: bool) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        let kind = meta.file_type();
+        let right_kind = if want_dir {
+            kind.is_dir()
+        } else {
+            kind.is_file()
+        };
+        // SAFETY: geteuid has no preconditions.
+        right_kind && meta.mode() & 0o7777 == 0 && meta.uid() == unsafe { libc::geteuid() }
+    })
 }
-/// Zero-permission placeholder (file or dir) under `fuigo_home` used by bwrap bind-over.
-///
-/// The placeholder name is suffixed with the current PID so concurrent fuigo processes don't race each other's create/remove/chmod on a shared path.
-/// A lost race could yield `None`, silently dropping the bind and failing open.
+/// Zero-permission placeholder (file or dir) under `fuigo_home` used by bwrap bind-over: one fixed name per kind, shared
+/// by every start. A valid one is reused, never replaced, since another start may be binding it. Anything else at the
+/// name (a link, another kind or mode) is removed as itself, never followed, and the placeholder is created mode 000
+/// with `O_EXCL`; a concurrent start that wins the create is verified and reused.
 #[cfg(all(feature = "enforce", target_os = "linux"))]
 fn bwrap_blocked_placeholder(name: &str, want_dir: bool) -> Option<PathBuf> {
-    use std::fs::OpenOptions;
-    let path = paths::fuigo_home().join(format!("{name}.{}", std::process::id()));
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok()?;
-    }
-    if path.exists() {
-        if path.is_dir() == want_dir {
-            chmod_000(&path)?;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let home = paths::fuigo_home();
+    std::fs::create_dir_all(&home).ok()?;
+    remove_stale_pid_placeholders(&home, name);
+    let path = home.join(name);
+    for _ in 0..2 {
+        if is_blocked_placeholder(&path, want_dir) {
             return Some(path);
         }
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path).ok()?;
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.is_dir() {
+                // An empty mode-000 directory cannot be listed, only removed
+                std::fs::remove_dir(&path)
+                    .or_else(|_| std::fs::remove_dir_all(&path))
+                    .ok()?;
+            } else {
+                std::fs::remove_file(&path).ok()?;
+            }
+        }
+        let created = if want_dir {
+            std::fs::DirBuilder::new().mode(0o000).create(&path)
         } else {
-            std::fs::remove_file(&path).ok()?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o000)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+                .map(drop)
+        };
+        match created {
+            Ok(()) => return is_blocked_placeholder(&path, want_dir).then_some(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
         }
     }
-    if want_dir {
-        std::fs::create_dir(&path).ok()?;
-    } else {
-        OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)
-            .ok()?;
+    None
+}
+/// Removes the per-process `<name>.<pid>` placeholders earlier versions left behind, once their process is gone.
+#[cfg(all(feature = "enforce", target_os = "linux"))]
+fn remove_stale_pid_placeholders(home: &Path, name: &str) {
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid) = file_name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        // SAFETY: signal 0 only checks that the process exists.
+        let gone = unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if !gone {
+            continue;
+        }
+        let path = entry.path();
+        // Removed as itself: a link is unlinked, never followed; an emptied directory only
+        let _ = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir(&path),
+            _ => std::fs::remove_file(&path),
+        };
     }
-    chmod_000(&path)?;
-    Some(path)
 }
 /// Whether a profile write-denies `/data` via the devbox bwrap bind (built-in `devbox` or a custom profile that `extends = "devbox"`).
 /// This is a pure mount, so it applies even WITHOUT the `enforce` feature.
@@ -1203,6 +1391,70 @@ mod tests {
                  commands and file tools run unsandboxed. The sandbox is optional and off by default. \
                  To use one, run Fuigo inside WSL2 with bubblewrap installed (sudo apt install bubblewrap)."
             )
+        );
+    }
+    /// A host that cannot enforce the profile is a startup warning, on stderr and the welcome screen, and no refusal here.
+    #[test]
+    #[cfg(all(feature = "enforce", unix))]
+    fn an_unsupported_platform_is_a_startup_warning() {
+        let Some(home) = fuigo_test_support::env::fresh_process_home(
+            "tests::an_unsupported_platform_is_a_startup_warning",
+        ) else {
+            return;
+        };
+        let mut sandbox = SandboxManager::new(ProfileName::Workspace, &home);
+        let support = nono::SupportInfo {
+            is_supported: false,
+            platform: "test",
+            details: "this kernel is too old".to_owned(),
+        };
+        sandbox.apply_on(&home, support).unwrap();
+        assert!(!sandbox.is_applied());
+        let warnings = sandbox_config_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("workspace")
+                && w.contains("not supported")
+                && w.contains("this kernel is too old")),
+            "{warnings:?}"
+        );
+    }
+    /// The read-deny placeholder is one fixed file per kind, reused across starts. A link planted at that name, or at the
+    /// per-process name earlier versions used, is never followed, and the leftover of a process that is gone is removed.
+    #[test]
+    #[serial]
+    #[cfg(all(feature = "enforce", target_os = "linux"))]
+    fn the_read_deny_placeholder_is_one_fixed_file_and_never_follows_a_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = paths::fuigo_home();
+        std::fs::create_dir_all(&home).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let own = home.join(format!("sandbox-blocked.{}", std::process::id()));
+        let stale = home.join("sandbox-blocked.999999999");
+        let fixed = home.join("sandbox-blocked");
+        for path in [&own, &stale, &fixed] {
+            let _ = std::fs::remove_file(path);
+        }
+        std::os::unix::fs::symlink(&victim, &own).unwrap();
+        std::os::unix::fs::symlink(&victim, &fixed).unwrap();
+        std::fs::write(&stale, "").unwrap();
+
+        let first = bwrap_blocked_placeholder("sandbox-blocked", false);
+        let second = bwrap_blocked_placeholder("sandbox-blocked", false);
+
+        let victim_mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&own);
+        assert_eq!(first.as_ref(), Some(&fixed));
+        assert_eq!(second.as_ref(), Some(&fixed));
+        let meta = std::fs::symlink_metadata(&fixed).unwrap();
+        assert!(meta.file_type().is_file(), "{meta:?}");
+        assert_eq!(meta.permissions().mode() & 0o7777, 0);
+        assert_eq!(victim_mode, 0o644, "a planted link is never followed");
+        assert!(
+            std::fs::symlink_metadata(&stale).is_err(),
+            "stale placeholder removed"
         );
     }
     #[cfg(target_os = "linux")]
@@ -1707,6 +1959,17 @@ mod tests {
         assert!(super::profile_confines("my-custom-profile"));
     }
     #[test]
+    fn command_network_is_restricted_wherever_the_profile_is_enforced() {
+        // macOS: Seatbelt enforces it once applied, and there is no seccomp fallback
+        assert!(command_network_restricted_for(true, true, false));
+        assert!(!command_network_restricted_for(true, false, false));
+        // Linux: the per-spawn seccomp filter holds even when Landlock did not apply
+        assert!(command_network_restricted_for(true, false, true));
+        // Not configured is never restricted; Windows and unsupported hosts apply nothing
+        assert!(!command_network_restricted_for(false, true, false));
+        assert!(!command_network_restricted_for(false, false, true));
+    }
+    #[test]
     fn known_launch_guard_keys_on_config_not_apply_state() {
         assert_eq!(
             restrict_network_at_known_linux_launches(true),
@@ -1881,7 +2144,7 @@ mod tests {
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         let blocked_dir = paths::fuigo_home()
-            .join(format!("sandbox-blocked-dir.{}", std::process::id()))
+            .join("sandbox-blocked-dir")
             .to_string_lossy()
             .to_string();
         let has_dir_bind = args

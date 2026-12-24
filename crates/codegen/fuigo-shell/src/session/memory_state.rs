@@ -117,11 +117,16 @@ impl SessionMemory {
             .as_ref()
             .and_then(|p| p.embed_config.as_ref())
             .map_or(1024, |c| c.dimensions);
+        let index_config = self
+            .backend_params
+            .as_ref()
+            .map(|p| p.index_config.clone())
+            .unwrap_or_default();
         let db_path = storage.workspace_dir().join("index.sqlite");
         crate::session::memory::MemoryIndex::open_or_create(
             &db_path,
             storage.clone(),
-            Default::default(),
+            index_config,
             embed_dims,
         )
         .ok()

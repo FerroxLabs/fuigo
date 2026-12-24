@@ -417,6 +417,8 @@ pub(super) fn handle_session_notification_with_origin(
     let mut status_snapshot_applied = false;
     let mut drain_after_plan_review = false;
     let mut terminal_outcome: Option<super::super::turn_completion::TerminalApply> = None;
+    // A startup notice for the hidden home session, to show on the welcome screen too.
+    let mut welcome_notice: Option<String> = None;
     let mut deferred_subagent_finish: Option<SessionNotification> = None;
     let root_session_id: &str = session_notif.session_id.0.as_ref();
     let changed = match session_notif.update {
@@ -451,6 +453,12 @@ pub(super) fn handle_session_notification_with_origin(
             }
             let idle_completed = matches!(update, FuigoSessionUpdate::AutoCompactCompleted { .. })
                 && unannounced_compaction(&agent.session);
+            if let FuigoSessionUpdate::ConfigNotice { message } = update
+                && !meta.is_replay
+                && !agent.session.loading_replay
+            {
+                welcome_notice = Some(message.clone());
+            }
             let changed = apply_session_event(
                 update,
                 &mut agent.session,
@@ -1096,6 +1104,12 @@ pub(super) fn handle_session_notification_with_origin(
                 return false;
             }
             tracing::debug!("Hook annotation: {message}");
+            if !meta.is_replay
+                && !agent.session.loading_replay
+                && message.ends_with(HOOK_HEALTH_NOTICE_END)
+            {
+                welcome_notice = Some(message.clone());
+            }
             agent
                 .scrollback
                 .push_block(RenderBlock::session_event(SessionEvent::HookAnnotation {
@@ -1502,6 +1516,8 @@ pub(super) fn handle_session_notification_with_origin(
         }
     };
     let mut changed = changed;
+    let welcome_changed =
+        welcome_notice.is_some_and(|message| show_notice_on_welcome(app, parent_id, &message));
     if drain_after_plan_review {
         let effects = super::super::dispatch::maybe_drain_queue_and_note_peek(app, parent_id);
         changed |= !effects.is_empty();
@@ -1558,7 +1574,58 @@ pub(super) fn handle_session_notification_with_origin(
             outcome, app, parent_id, is_active,
         );
     }
-    changed && is_active
+    (changed && is_active) || welcome_changed
+}
+/// How every hook health notice ends (`fuigo_hooks::health`). A hook's own `systemMessage` is not one, and a working hook
+/// must not show as a warning on the welcome screen.
+const HOOK_HEALTH_NOTICE_END: &str = "/hooks for details.";
+/// The action line [`show_notice_on_welcome`] puts on the newest notice of the welcome banner.
+const WELCOME_NOTICE_ACTION: &str = "Start typing to see";
+/// The home session is created behind the welcome screen, so a startup notice for it (a config file or hook that did
+/// not load) lands in a scrollback that is off screen until the first keystroke. Put each one on the welcome banner too,
+/// the newest ending with how many there are. Returns whether the banner changed; a no-op once a session is on screen.
+fn show_notice_on_welcome(app: &mut AppView, id: AgentId, message: &str) -> bool {
+    if app.home_session_agent != Some(id) || !matches!(app.active_view, ActiveView::Welcome) {
+        return false;
+    }
+    let count = app.agents.get(&id).map_or(1, |agent| {
+        (0..agent.scrollback.len())
+            .filter(|&i| {
+                matches!(
+                    agent.scrollback.get(i).map(|e| &e.block),
+                    Some(RenderBlock::System(_))
+                ) || matches!(
+                    agent.scrollback.get(i).map(|e| &e.block),
+                    Some(RenderBlock::SessionEvent(b)) if matches!(&b.event, SessionEvent::HookAnnotation { message } if message.ends_with(HOOK_HEALTH_NOTICE_END))
+                )
+            })
+            .count()
+            .max(1)
+    });
+    let action = if count == 1 {
+        format!("{WELCOME_NOTICE_ACTION} it in the session.")
+    } else {
+        format!("{WELCOME_NOTICE_ACTION} all {count} notices in the session.")
+    };
+    if app.startup_warnings.iter().any(|w| w.message == message) {
+        return false;
+    }
+    for entry in &mut app.startup_warnings {
+        if entry
+            .action
+            .as_deref()
+            .is_some_and(|a| a.starts_with(WELCOME_NOTICE_ACTION))
+        {
+            entry.action = None;
+        }
+    }
+    // The banner wraps each entry to the screen.
+    app.startup_warnings.push(crate::startup::StartupWarning {
+        severity: crate::startup::WarningSeverity::Warning,
+        message: message.to_owned(),
+        action: Some(action),
+    });
+    true
 }
 /// Handle an Ferrox Labs session notification that targets a child (subagent) session.
 ///

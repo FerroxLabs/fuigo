@@ -48,7 +48,9 @@ While the dashboard is open, it checks other Fuigo processes every two seconds.
 Select a live row to see its status, pending question and up to 40 recent
 transcript items. Scroll the read-only peek with `PgUp` and `PgDn`. Answer questions in the owning window.
 `Enter` shows the process ID. Older Fuigo hosts show names only.
-Set `FUIGO_DASHBOARD_REGISTRY=0` to hide a process from other dashboards.
+Set `FUIGO_DASHBOARD_REGISTRY=0` to hide a process from other dashboards. Headless runs and sessions that an
+application or editor drives are not shown unless that process has `FUIGO_DASHBOARD_REGISTRY=1` or
+`dashboard_registry = true` under `[features]`.
 
 To keep **Idle** scannable, only the most recent idle agents stay visible —
 the 8 freshest, plus any active within the last hour. The rest fold into a

@@ -184,19 +184,7 @@ impl Journal {
         let mut entries = Vec::new();
         let versioned = content.starts_with(V2_HEADER);
         let dispatched = if versioned {
-            let dispatch = read_journal_bounded(&path.with_extension("dispatch-v2.jsonl"))?;
-            dispatch
-                .split(|b| *b == b'\n')
-                .filter(|line| !line.is_empty())
-                .map(|line| {
-                    serde_json::from_slice::<DispatchIntent>(line).map_err(|error| {
-                        JournalError::Parse {
-                            line: 0,
-                            error: format!("dispatch journal: {error}"),
-                        }
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?
+            load_dispatched(&path.with_extension("dispatch-v2.jsonl"))?
         } else {
             Vec::new()
         };
@@ -738,6 +726,40 @@ fn validate_sequence(entries: &[JournalEntry], entry: &JournalEntry) -> Result<(
         });
     }
     Ok(())
+}
+
+/// Intents are synced before dispatch, so an unterminated tail that does not parse never reached the host.
+fn load_dispatched(sidecar: &Path) -> Result<Vec<DispatchIntent>, JournalError> {
+    let content = read_journal_bounded(sidecar)?;
+    let mut intents = Vec::new();
+    let mut offset = 0u64;
+    for fragment in content.split_inclusive(|byte| *byte == b'\n') {
+        let line = fragment.strip_suffix(b"\n");
+        let terminated = line.is_some();
+        let line = line.unwrap_or(fragment);
+        if !line.is_empty() {
+            match serde_json::from_slice::<DispatchIntent>(line) {
+                Ok(intent) => {
+                    intents.push(intent);
+                    if !terminated {
+                        terminate_line(sidecar)?;
+                    }
+                }
+                Err(error) if !terminated => {
+                    tracing::warn!(%error, "truncating torn workflow dispatch journal tail");
+                    truncate_tail(sidecar, offset)?;
+                }
+                Err(error) => {
+                    return Err(JournalError::Parse {
+                        line: 0,
+                        error: format!("dispatch journal: {error}"),
+                    });
+                }
+            }
+        }
+        offset += fragment.len() as u64;
+    }
+    Ok(intents)
 }
 
 fn truncate_tail(path: &Path, len: u64) -> std::io::Result<()> {
@@ -1282,6 +1304,58 @@ mod tests {
             .record(0, "spawn_agent", hash, serde_json::json!({"ok": true}))
             .unwrap();
         assert_eq!(journal.len(), 1);
+    }
+
+    #[test]
+    fn torn_dispatch_tail_is_truncated_before_the_next_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let sidecar = path.with_extension("dispatch-v2.jsonl");
+        Journal::create(path.clone())
+            .unwrap()
+            .dispatch(0, "log", "x")
+            .unwrap();
+        let first = std::fs::read_to_string(&sidecar).unwrap();
+        std::fs::write(&sidecar, format!("{first}{{\"seq\":1,\"ki")).unwrap();
+
+        let mut journal = Journal::load(path.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), first);
+        journal.dispatch(1, "log", "y").unwrap();
+        Journal::load(path).unwrap();
+    }
+
+    #[test]
+    fn valid_unterminated_dispatch_tail_is_kept_and_terminated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let sidecar = path.with_extension("dispatch-v2.jsonl");
+        Journal::create(path.clone())
+            .unwrap()
+            .dispatch(0, "log", "x")
+            .unwrap();
+        let first = std::fs::read_to_string(&sidecar).unwrap();
+        std::fs::write(&sidecar, first.trim_end()).unwrap();
+
+        let journal = Journal::load(path).unwrap();
+        assert_eq!(journal.dispatched.len(), 1);
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), first);
+    }
+
+    #[test]
+    fn malformed_complete_dispatch_line_is_still_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let sidecar = path.with_extension("dispatch-v2.jsonl");
+        Journal::create(path.clone())
+            .unwrap()
+            .dispatch(0, "log", "x")
+            .unwrap();
+        let first = std::fs::read_to_string(&sidecar).unwrap();
+        std::fs::write(&sidecar, format!("not-json\n{first}")).unwrap();
+        assert!(matches!(
+            Journal::load(path),
+            Err(JournalError::Parse { .. })
+        ));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use url::Url;
@@ -73,10 +73,8 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
             if octets[0] == 100 && (64..=127).contains(&octets[1]) {
                 return true;
             }
-            if v4.is_unspecified() {
-                return true;
-            }
-            false
+            // 0.0.0.0/8 ("this network") reaches this host on Linux.
+            octets[0] == 0
         }
         IpAddr::V6(v6) => {
             if v6.is_loopback() {
@@ -89,6 +87,16 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
                 return is_blocked_ip(&IpAddr::V4(v4));
             }
             let segments = v6.segments();
+            // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) carry the IPv4 address a gateway dials.
+            let embedded = match segments {
+                [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => {
+                    Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+                }
+                _ => None,
+            };
+            if let Some(v4) = embedded {
+                return v4.is_loopback() || is_blocked_ip(&IpAddr::V4(v4));
+            }
             if segments[0] & 0xffc0 == 0xfe80 {
                 return true;
             }
@@ -129,10 +137,9 @@ pub(crate) fn check_hook_url_shape(url: &str) -> Result<(), String> {
     }
 }
 
-async fn validate_hook_url(url: &str) -> Result<(), String> {
+async fn validate_hook_url(url: &str) -> Result<Url, String> {
     check_hook_url_shape(url)?;
     let parsed = Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
-    let plain_http = parsed.scheme() == "http";
 
     let host = parsed
         .host_str()
@@ -146,12 +153,12 @@ async fn validate_hook_url(url: &str) -> Result<(), String> {
         if is_blocked_ip(&ip) {
             return Err(format!("URL resolves to blocked private/internal IP: {ip}"));
         }
-        return Ok(());
+        return Ok(parsed);
     }
 
     let port = parsed.port_or_known_default().unwrap_or(443);
     let addr_str = format!("{host}:{port}");
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&addr_str)
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&addr_str)
         .await
         .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
         .collect();
@@ -160,10 +167,15 @@ async fn validate_hook_url(url: &str) -> Result<(), String> {
         return Err(format!("DNS resolved no addresses for {host}"));
     }
 
-    // SECURITY: resolution-time check only; DNS rebinding can still swap in a blocked IP at send time.
-    for addr in &addrs {
+    check_addresses(&parsed, host, &addrs)?;
+    Ok(parsed)
+}
+
+/// Whether the hook at `url` may connect to `addrs`, what `host` resolved to.
+fn check_addresses(url: &Url, host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
+    for addr in addrs {
         // A plain-http hook is allowed because its name is local: a name that resolves anywhere else is not.
-        if plain_http && !addr.ip().is_loopback() {
+        if url.scheme() == "http" && !addr.ip().is_loopback() {
             return Err(format!(
                 "http:// is only allowed for loopback addresses, but {host} resolves to {}",
                 addr.ip()
@@ -176,17 +188,31 @@ async fn validate_hook_url(url: &str) -> Result<(), String> {
             ));
         }
     }
-
     Ok(())
 }
 
-fn build_hook_client(timeout_ms: u64) -> reqwest::Client {
-    fuigo_extra_ca::build_reqwest_client(|builder| {
-        builder
-            .timeout(Duration::from_millis(timeout_ms))
-            // SECURITY: only the initial URL is SSRF-validated; do not follow redirects.
-            .redirect(reqwest::redirect::Policy::none())
-    })
+/// [`check_addresses`] on the answer the client is about to dial, so a name that resolves differently at send time (DNS
+/// rebinding) is refused. Only the hook's own host is judged: any other name is a configured proxy.
+fn check_dialed(url: &Url, host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
+    let bare = |name: &str| name.trim_end_matches('.').to_ascii_lowercase();
+    if url.host_str().is_some_and(|own| bare(own) == bare(host)) {
+        check_addresses(url, host, addrs)
+    } else {
+        Ok(())
+    }
+}
+
+fn build_hook_client(url: &Url, timeout: Duration) -> reqwest::Client {
+    let url = url.clone();
+    fuigo_extra_ca::build_reqwest_client_checked(
+        |builder| {
+            builder
+                .timeout(timeout)
+                // SECURITY: only the initial URL is SSRF-validated; do not follow redirects.
+                .redirect(reqwest::redirect::Policy::none())
+        },
+        std::sync::Arc::new(move |host, addrs| check_dialed(&url, host, addrs)),
+    )
     .expect("hook HTTP client config is valid")
 }
 
@@ -217,9 +243,22 @@ pub async fn run_http_hook(
     ] {
         url_env.insert(k.to_string(), v);
     }
-    let expanded_url = crate::env_expand::expand_env_vars_with_extra(raw_url, &url_env);
+    let may_name_credentials = crate::config::may_name_credentials(spec);
+    let expanded_url =
+        crate::env_expand::expand_env_vars_for_url(raw_url, &url_env, &[], may_name_credentials);
     let url: &str = &expanded_url;
     let log_url: &str = spec.url_raw.as_deref().unwrap_or(url);
+
+    if !may_name_credentials
+        && let Some(kept) = crate::env_expand::iter_env_var_references(url)
+            .find(|r| fuigo_secrets::child_env::is_provider_credential(r.name))
+    {
+        tracing::warn!(
+            hook_name = %spec.name,
+            variable = kept.name,
+            "HTTP hook URL names a credential variable; only a user-level hook may send one, so it is left as written"
+        );
+    }
 
     let make_info = |status: Option<u16>, preview: Option<String>| -> HttpInfo {
         HttpInfo {
@@ -230,12 +269,9 @@ pub async fn run_http_hook(
         }
     };
 
-    let Ok(validation) = tokio::time::timeout(
-        Duration::from_millis(spec.timeout_ms),
-        validate_hook_url(url),
-    )
-    .await
-    else {
+    // One deadline covers the URL check, the request and the body.
+    let deadline = Duration::from_millis(spec.timeout_ms);
+    let Ok(validation) = tokio::time::timeout(deadline, validate_hook_url(url)).await else {
         return (
             HookRunnerResult::TimedOut(format!(
                 "blocked by SSRF protection: URL validation timed out after {}ms",
@@ -246,20 +282,23 @@ pub async fn run_http_hook(
             None,
         );
     };
-    if let Err(reason) = validation {
-        tracing::warn!(
-            hook_name = %spec.name,
-            url = %log_url,
-            %reason,
-            "SSRF protection: blocked HTTP hook URL"
-        );
-        return (
-            HookRunnerResult::Failed(format!("blocked by SSRF protection: {reason}")),
-            start.elapsed(),
-            Some(make_info(None, None)),
-            None,
-        );
-    }
+    let parsed_url = match validation {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            tracing::warn!(
+                hook_name = %spec.name,
+                url = %log_url,
+                %reason,
+                "SSRF protection: blocked HTTP hook URL"
+            );
+            return (
+                HookRunnerResult::Failed(format!("blocked by SSRF protection: {reason}")),
+                start.elapsed(),
+                Some(make_info(None, None)),
+                None,
+            );
+        }
+    };
 
     let body = match serde_json::to_string(&envelope.to_hook_json()) {
         Ok(j) => j,
@@ -273,7 +312,7 @@ pub async fn run_http_hook(
         }
     };
 
-    let client = build_hook_client(spec.timeout_ms);
+    let client = build_hook_client(&parsed_url, deadline.saturating_sub(start.elapsed()));
 
     let response = match fuigo_extra_ca::dispatch::send(
         client
@@ -331,7 +370,7 @@ pub async fn run_http_hook(
             };
             return (
                 result,
-                elapsed,
+                start.elapsed(),
                 Some(make_info(Some(status_code), None)),
                 None,
             );
@@ -383,7 +422,7 @@ pub async fn run_http_hook(
         super::gate_output_flaw(mode, &response_bytes, true, body_truncated),
         (!status.is_success()).then(|| format!("HTTP status {status}")),
     );
-    (result, elapsed, http_info, system_message)
+    (result, start.elapsed(), http_info, system_message)
 }
 
 fn parse_http_stop_result(
@@ -1046,6 +1085,102 @@ mod tests {
         }
     }
 
+    /// At run time too, a provider key reaches the URL only of a hook the user or an administrator configured.
+    #[test]
+    fn http_hook_url_gets_a_provider_key_only_from_a_user_level_hook() {
+        with_env_var("OPENAI_API_KEY", Some("sk-test-not-for-urls"), || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            for (name, sent) in [
+                ("project/guard", false),
+                ("plugin/acme/guard", false),
+                ("agent:reviewer", false),
+                ("global/guard", true),
+            ] {
+                let mut spec = http_pre_tool_use_spec(
+                    "https://10.0.0.1/hook?k=${OPENAI_API_KEY}",
+                    1000,
+                    Default::default(),
+                );
+                spec.name = name.into();
+                let (_, _, info, _) = rt.block_on(run_http_hook(
+                    &spec,
+                    &http_pre_tool_use_envelope(),
+                    &http_test_ctx(),
+                    GateKind::Tool,
+                ));
+                let expanded = info.expect("HttpInfo on the blocked path").expanded_url;
+                assert_eq!(expanded.contains("sk-test"), sent, "{name}: {expanded}");
+            }
+        });
+    }
+
+    #[test]
+    fn is_blocked_ip_sees_this_network_and_embedded_ipv4() {
+        for ip in [
+            "0.1.2.3",
+            "64:ff9b::a00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
+            "2002:a00:1::1",
+            "2002:c0a8:101::",
+        ] {
+            assert!(
+                is_blocked_ip(&ip.parse::<IpAddr>().unwrap()),
+                "{ip} must be blocked"
+            );
+        }
+        for ip in ["64:ff9b::808:808", "2002:808:808::1"] {
+            assert!(
+                !is_blocked_ip(&ip.parse::<IpAddr>().unwrap()),
+                "{ip} must be allowed"
+            );
+        }
+    }
+
+    /// The reported time covers the whole exchange, body included, not just the headers.
+    #[tokio::test]
+    async fn http_hook_elapsed_includes_the_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head =
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n";
+            let _ = sock.write_all(head).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = sock.write_all(b"{}").await;
+        });
+        let spec = http_pre_tool_use_spec(&format!("http://{addr}/hook"), 5000, Default::default());
+        let (_, elapsed, _, _) = run_http_hook(
+            &spec,
+            &http_pre_tool_use_envelope(),
+            &http_test_ctx(),
+            GateKind::Tool,
+        )
+        .await;
+        assert!(elapsed >= Duration::from_millis(350), "{elapsed:?}");
+    }
+
+    /// The send-time check holds the hook's own host to the URL rules and leaves any other name alone: with a proxy
+    /// configured the client dials the proxy, which may well be on a private address.
+    #[test]
+    fn dialed_addresses_are_checked_for_the_hook_host_only() {
+        let private = ["10.0.0.1:443".parse().unwrap()];
+        let public = ["1.1.1.1:443".parse().unwrap()];
+        let local = ["127.0.0.1:80".parse().unwrap()];
+        let https = Url::parse("https://Hooks.Example.com/x").unwrap();
+        assert!(check_dialed(&https, "hooks.example.com", &private).is_err());
+        assert!(check_dialed(&https, "hooks.example.com", &public).is_ok());
+        assert!(check_dialed(&https, "hooks.example.com.", &private).is_err());
+        assert!(check_dialed(&https, "proxy.corp", &private).is_ok());
+        let http = Url::parse("http://localhost/x").unwrap();
+        assert!(check_dialed(&http, "localhost", &public).is_err());
+        assert!(check_dialed(&http, "localhost", &local).is_ok());
+    }
+
     #[tokio::test]
     async fn validate_hook_url_accepts_and_rejects() {
         validate_hook_url("https://1.1.1.1/hook")
@@ -1380,7 +1515,8 @@ mod tests {
             }
         });
 
-        let client = build_hook_client(5000);
+        let url = Url::parse(&format!("http://{addr}/hook")).unwrap();
+        let client = build_hook_client(&url, Duration::from_millis(5000));
         let resp = client
             .post(format!("http://{addr}/hook"))
             .body("{}")

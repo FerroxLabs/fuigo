@@ -125,12 +125,24 @@ impl Shown {
 
 /// How many rows `text` needs when painted char-by-char at `width` (no wrap-inserted spaces); same layout as [`render_url`].
 fn wrapped_char_rows(text: &str, width: u16, shown: Shown) -> u16 {
-    let width = width.max(1) as usize;
-    let chars = shown.of(text).chars().count();
-    if chars == 0 {
-        return 1;
+    let width = width.max(1);
+    let (mut rows, mut col) = (1u16, 0u16);
+    for ch in shown.of(text).chars() {
+        let w = cell_width(ch, width);
+        if col + w > width {
+            rows = rows.saturating_add(1);
+            col = 0;
+        }
+        col += w;
     }
-    chars.div_ceil(width) as u16
+    rows
+}
+
+/// Columns `ch` takes on the terminal (2 for a wide glyph, at most `width`); 0 for a mark that joins the cell before it.
+fn cell_width(ch: char, width: u16) -> u16 {
+    let mut utf8 = [0u8; 4];
+    let w = Span::raw(&*ch.encode_utf8(&mut utf8)).width();
+    u16::try_from(w).unwrap_or(1).min(width)
 }
 
 /// Parse the device-flow `user_code` from a verification URL (`None` if absent or malformed).
@@ -175,10 +187,23 @@ fn render_url(
     };
     let mut col = 0u16;
     let mut y = start_y;
+    let mut last = None;
     // Control characters and invisible format characters show as percent bytes: no escape reaches the terminal, and a
     // copy of the painted text keeps what the original said
     for ch in shown.of(url).chars() {
-        if col >= width {
+        let w = cell_width(ch, width);
+        if w == 0 {
+            // A mark with nothing before it has no cell to join and is not drawn.
+            if let Some(cell) = last.and_then(|at| buf.cell_mut(at)) {
+                let joined = format!("{}{ch}", cell.symbol());
+                // A mark that would widen the glyph is left out: the painter would skip the next cell.
+                if Span::raw(joined.as_str()).width() <= Span::raw(cell.symbol()).width() {
+                    cell.set_symbol(&joined);
+                }
+            }
+            continue;
+        }
+        if col + w > width {
             col = 0;
             y = y.saturating_add(1);
         }
@@ -187,9 +212,11 @@ fn render_url(
         }
         let x = area.x + col;
         if x < max_x && y < max_y {
-            buf[(x, y)].set_char(ch).set_style(style);
+            let mut utf8 = [0u8; 4];
+            buf.set_stringn(x, y, &*ch.encode_utf8(&mut utf8), usize::from(w), style);
+            last = Some((x, y));
         }
-        col += 1;
+        col += w;
     }
     y.saturating_add(1)
 }
@@ -429,6 +456,21 @@ mod tests {
         );
         let row: String = (0..60).map(|x| buf[(x, 0)].symbol().to_string()).collect();
         assert_eq!(row.trim_end(), shown);
+    }
+
+    /// A wide glyph takes two columns and wraps whole, so nothing after it overlaps it or is dropped.
+    #[test]
+    fn url_painting_steps_by_display_width() {
+        let url = "ab\u{4F8B}cd";
+        assert_eq!(wrapped_char_rows(url, 3, Shown::UrlBytes), 3);
+        let area = Rect::new(0, 0, 3, 3);
+        let mut buf = Buffer::empty(area);
+        let next = render_url(&mut buf, area, 0, 3, url, Style::default(), Shown::UrlBytes);
+        assert_eq!(next, 3);
+        let cell = |x: u16, y: u16| buf[(x, y)].symbol().to_string();
+        assert_eq!((cell(0, 0), cell(1, 0)), ("a".into(), "b".into()));
+        assert_eq!((cell(0, 1), cell(2, 1)), ("\u{4F8B}".into(), "c".into()));
+        assert_eq!(cell(0, 2), "d");
     }
 
     /// P181 (Astra round 2): a path or message is not a URL; its hidden characters show as one placeholder each, never as
@@ -673,5 +715,41 @@ mod tests {
             text.push('\n');
         }
         text
+    }
+
+    #[test]
+    fn a_mark_that_would_widen_a_glyph_does_not_hide_the_next_one() {
+        let area = Rect::new(0, 0, 8, 1);
+        let mut buf = Buffer::empty(area);
+        let text = "y\u{2764}\u{fe0f}repo";
+        render_url(
+            &mut buf,
+            area,
+            0,
+            1,
+            text,
+            Style::default(),
+            Shown::UrlBytes,
+        );
+        assert_eq!(buffer_text(&buf, area), "y\u{2764}repo  \n");
+    }
+
+    #[test]
+    fn a_combining_mark_stays_on_the_letter_it_follows() {
+        let area = Rect::new(0, 0, 4, 3);
+        let mut buf = Buffer::empty(area);
+        // The mark follows the last cell of a full row.
+        let text = "abce\u{301}f";
+        let next = render_url(
+            &mut buf,
+            area,
+            0,
+            3,
+            text,
+            Style::default(),
+            Shown::UrlBytes,
+        );
+        assert_eq!(buffer_text(&buf, area), "abce\u{301}\nf   \n    \n");
+        assert_eq!(next, wrapped_char_rows(text, 4, Shown::UrlBytes));
     }
 }

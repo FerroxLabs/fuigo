@@ -661,11 +661,22 @@ pub struct PendingFeedbackTraceUpload {
     pub agent_id: AgentId,
     pub session_id: acp::SessionId,
 }
+/// Which sign-in is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SignInKind {
+    /// The login the shell runs itself (or none).
+    #[default]
+    Shell,
+    /// A ChatGPT or Grok subscription, run in the TUI.
+    Subscription(fuigo_shell::auth::subscription::SubscriptionProvider),
+    /// The Flux Router browser sign-in, run in the TUI.
+    Flux,
+}
+
 /// A sign-in the user left with Esc (W-TUI-77).
 pub struct CancelledSignIn {
     pub request_seq: u64,
-    /// `None` for the login the shell runs itself.
-    pub provider: Option<fuigo_shell::auth::subscription::SubscriptionProvider>,
+    pub provider: SignInKind,
     pub abort: tokio::task::AbortHandle,
 }
 
@@ -1236,8 +1247,8 @@ pub struct AppView {
     pub pick_make_default: bool,
     /// A model picked for this session only: the next completed switch to it is not saved as the default.
     pub session_only_model: Option<agent_client_protocol::ModelId>,
-    /// The subscription sign-in in progress, if any.
-    pub subscription_signin: Option<fuigo_shell::auth::subscription::SubscriptionProvider>,
+    /// The TUI-run sign-in in progress (`Shell` when none).
+    pub subscription_signin: SignInKind,
     /// W-TUI-77: the sign-in Esc hid, still waiting for the browser. Dropping it stops it.
     pub cancelled_sign_in: Option<CancelledSignIn>,
     /// One neutral line under the picker heading, or the welcome tip slot after a sign-in.
@@ -1326,6 +1337,8 @@ pub struct AppView {
     /// Latest version string from a background update check.
     /// Set when a newer version is detected; rendered as a notification on the welcome screen.
     pub pending_update_version: Option<String>,
+    /// (version, command) for an install a package manager owns: shown on the welcome screen, never installed or restarted for.
+    pub manual_update: Option<(String, String)>,
     /// When true, the event loop should exit so the user can relaunch to pick up the downloaded update.
     pub quit_for_update: bool,
     /// Generation and state for detecting a foreign session to resume, run once per launch.
@@ -1911,7 +1924,7 @@ impl AppView {
             picker_page: crate::app::pending_menu::PickerPage::Main,
             pick_make_default: false,
             session_only_model: None,
-            subscription_signin: None,
+            subscription_signin: SignInKind::Shell,
             cancelled_sign_in: None,
             sign_in_notice: None,
             login_method_id: None,
@@ -1951,6 +1964,7 @@ impl AppView {
             startup_warnings: Vec::new(),
             is_api_key_auth: false,
             pending_update_version: None,
+            manual_update: None,
             foreign_resume_launch_generation: 0,
             foreign_resume_launch: None,
             quit_for_update: false,
@@ -3576,7 +3590,7 @@ impl AppView {
                     pending_entries: &pending_entries,
                     flux_env_var: flux_env_var.as_deref(),
                     picker_modal: self.picker_modal,
-                    subscription_signin: self.subscription_signin.is_some(),
+                    subscription_signin: self.subscription_signin != SignInKind::Shell,
                     menu_count: if zdr_blocked {
                         2
                     } else {
@@ -5316,6 +5330,8 @@ fn dispatch_pending_menu_action(
             None => InputOutcome::Unchanged,
         },
         Some(PendingMenuRow::EnterApiKey) => InputOutcome::Action(Action::EnterApiKey),
+        Some(PendingMenuRow::FluxSignIn) => InputOutcome::Action(Action::SignInFlux),
+        Some(PendingMenuRow::SignOutFlux) => InputOutcome::Action(Action::SignOutFlux),
         Some(PendingMenuRow::SignIn(provider)) => {
             InputOutcome::Action(Action::SignInSubscription(provider))
         }
@@ -5938,7 +5954,14 @@ impl AppView {
                             compact,
                             pending_hint,
                             startup_warnings: &self.startup_warnings,
-                            pending_update_version: self.pending_update_version.as_deref(),
+                            pending_update_version: self
+                                .pending_update_version
+                                .as_deref()
+                                .or(self.manual_update.as_ref().map(|(v, _)| v.as_str())),
+                            pending_update_command: self
+                                .manual_update
+                                .as_ref()
+                                .map(|(_, c)| c.as_str()),
                             foreign_resume_hint: foreign_resume_hint.as_ref(),
                             session_picker_content_results: self
                                 .session_picker_content_results

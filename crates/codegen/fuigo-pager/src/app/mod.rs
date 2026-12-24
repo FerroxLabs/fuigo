@@ -509,6 +509,66 @@ pub fn resolve_leader_mode<'p>(
     )
 }
 
+/// [`resolve_leader_mode`] for the TUI, where `--deny` on the command line keeps this process out of a shared leader,
+/// as an overlay deny does (a leader judges tools by its own environment, so the client's `--deny` would not hold there).
+/// `--allow` only removes prompts, so it keeps the leader. The flag is true when the leader would have been used but for `--deny`.
+pub(crate) fn resolve_leader_for_cli<'p>(
+    leader_flag: bool,
+    no_leader_flag: bool,
+    has_deny: bool,
+    raw_config: &toml::Value,
+    remote_settings: Option<&fuigo_shell::util::config::RemoteSettings>,
+    eligible: bool,
+    requested_confinement: Option<&'p str>,
+) -> (LeaderMode<'p>, bool) {
+    let mode = resolve_leader_mode(
+        leader_flag,
+        no_leader_flag || has_deny,
+        raw_config,
+        remote_settings,
+        eligible,
+        requested_confinement,
+    );
+    let skipped_by_deny = has_deny
+        && !no_leader_flag
+        && resolve_leader_mode_policy(
+            leader_flag,
+            false,
+            raw_config,
+            remote_settings,
+            eligible,
+            requested_confinement,
+        )
+        .use_leader;
+    (mode, skipped_by_deny)
+}
+
+const LEADER_SKIPPED_BY_DENY: &str = "leader mode is off: --deny rules are not applied by a shared leader, so this process runs standalone.";
+static LEADER_SKIPPED_BY_DENY_SET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The one-line note for `--deny` keeping the leader out: on stderr (same stream as [`warn_leader_disabled_by_sandbox`],
+/// read on exit) and, because the TUI paints over that, on the welcome banner via [`leader_skipped_by_deny_warning`].
+pub fn warn_leader_skipped_by_deny() {
+    LEADER_SKIPPED_BY_DENY_SET.store(true, std::sync::atomic::Ordering::Relaxed);
+    fuigo_shell::util::with_locked_stderr(|stderr| {
+        let _ = writeln!(stderr, "fuigo: {}", LEADER_SKIPPED_BY_DENY);
+    });
+}
+
+/// The welcome-banner entry for the `--deny` note, when [`warn_leader_skipped_by_deny`] ran in this process.
+pub(crate) fn leader_skipped_by_deny_warning() -> Option<crate::startup::StartupWarning> {
+    banner_note_for(LEADER_SKIPPED_BY_DENY_SET.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub(crate) fn banner_note_for(skipped: bool) -> Option<crate::startup::StartupWarning> {
+    skipped.then(|| crate::startup::StartupWarning {
+        severity: crate::startup::WarningSeverity::Warning,
+        message: format!("Leader{}", &LEADER_SKIPPED_BY_DENY[6..]),
+        action: None,
+    })
+}
+
 /// Why the config overlay keeps this process out of a shared leader, if it does.
 pub fn overlay_denies_need_no_leader() -> Option<String> {
     let source = fuigo_config::overlay_denies().first()?.source;
@@ -860,20 +920,27 @@ pub async fn run(
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
     let prefetch_elapsed = startup_start.elapsed();
     let requested_confinement = fuigo_sandbox::requested_confinement_profile();
-    let LeaderMode {
-        use_leader,
-        policy_disable_reason,
-        disabled_by_confinement,
-        disabled_by_launch_policy,
-        launch_policy_conflict,
-    } = resolve_leader_mode(
+    let (
+        LeaderMode {
+            use_leader,
+            policy_disable_reason,
+            disabled_by_confinement,
+            disabled_by_launch_policy,
+            launch_policy_conflict,
+        },
+        deny_skipped_leader,
+    ) = resolve_leader_for_cli(
         args.leader,
         args.no_leader,
+        !args.deny_rules.is_empty(),
         &raw_config,
         remote_settings.as_ref(),
         true,
         requested_confinement,
     );
+    if deny_skipped_leader {
+        warn_leader_skipped_by_deny();
+    }
     tracing::info!(
         use_leader,
         ?policy_disable_reason,
@@ -1001,6 +1068,11 @@ pub async fn run(
         env_hunk_tracker_mode.as_deref(),
         config_hunk_tracker_mode,
     );
+    // stderr is gone once the TUI owns the screen: rules the lenient parse below skips are told at session open.
+    fuigo_workspace::permission::resolution::note_cli_rule_problems(
+        &args.allow_rules,
+        &args.deny_rules,
+    );
     let remote_permission_mode = remote_settings
         .as_ref()
         .and_then(|s| s.permission_mode.as_deref());
@@ -1040,10 +1112,14 @@ pub async fn run(
             &args.allow_rules,
             &args.deny_rules,
         ),
+        cli_permission_flags: !args.allow_rules.is_empty() || !args.deny_rules.is_empty(),
         cli_tools: crate::headless::parse_comma_list(Some(&args.cli_tools.join(","))),
-        cli_disallowed_tools: crate::headless::parse_comma_list(Some(
-            &args.cli_disallowed_tools.join(","),
-        )),
+        // A shared leader takes no tool denies; its sessions keep the built-in profile these two flags pick.
+        cli_disallowed_tools: crate::headless::cli_denied_tools(
+            Some(&args.cli_disallowed_tools.join(",")),
+            args.no_subagents && !use_leader,
+            args.no_plan && !use_leader,
+        ),
         default_yolo_mode: launch_yolo.yolo,
         default_auto_mode: launch_auto && !launch_yolo.yolo,
         status_line: false,
@@ -2170,6 +2246,27 @@ mod tests {
             resolve_hunk_tracker_mode(None, Some("disabled"), None),
             Some("disabled".to_string()),
         );
+    }
+    #[test]
+    fn cli_deny_runs_standalone_and_says_so() {
+        let cfg = config_with_leader(true);
+        let (mode, skipped) = resolve_leader_for_cli(false, false, true, &cfg, None, true, None);
+        assert!(!mode.use_leader && skipped, "--deny keeps the leader out");
+        let (mode, skipped) = resolve_leader_for_cli(true, false, true, &cfg, None, true, None);
+        assert!(
+            !mode.use_leader && skipped,
+            "also against an explicit --leader"
+        );
+        let (mode, skipped) = resolve_leader_for_cli(false, false, false, &cfg, None, true, None);
+        assert!(
+            mode.use_leader && !skipped,
+            "--allow alone keeps the leader"
+        );
+        let (mode, skipped) = resolve_leader_for_cli(false, true, true, &cfg, None, true, None);
+        assert!(!mode.use_leader && !skipped, "--no-leader already said it");
+        let off = config_with_leader(false);
+        let (mode, skipped) = resolve_leader_for_cli(false, false, true, &off, None, true, None);
+        assert!(!mode.use_leader && !skipped, "no leader to skip, no note");
     }
     #[test]
     fn no_leader_flag_wins_over_leader_flag_and_config() {

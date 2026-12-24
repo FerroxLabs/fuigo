@@ -571,12 +571,26 @@ fn marker_fragment(s: &str) -> Option<String> {
     plausible.then(|| tail.to_string())
 }
 
-/// The end of the first END marker of a private key in `s`, as a byte offset.
+/// The end of the first END marker of a private key in `s`, as a byte offset. The marker is one line:
+/// `-----END ` + capitals and spaces + `PRIVATE KEY-----`, so an `END CERTIFICATE` line followed by a `BEGIN ... PRIVATE KEY`
+/// line is not an end.
 fn end_marker_end(s: &str) -> Option<usize> {
+    const HEAD: &str = "-----END ";
     const TAIL: &str = "PRIVATE KEY-----";
-    let at = s.find("-----END ")?;
-    let tail = s[at..].find(TAIL)?;
-    Some(at + tail + TAIL.len())
+    let mut from = 0;
+    while let Some(found) = s[from..].find(HEAD) {
+        let start = from + found + HEAD.len();
+        let line = &s[start..][..s[start..].find('\n').unwrap_or(s.len() - start)];
+        if let Some(tail) = line.find(TAIL)
+            && line[..tail]
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b' ')
+        {
+            return Some(start + tail + TAIL.len());
+        }
+        from = start;
+    }
+    None
 }
 
 /// Replace the leading lines of `s` that are base64 by [`REDACTED`]; `true` when there were any.
@@ -1975,6 +1989,19 @@ mod frozen_1045;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_marker_is_one_private_key_line() {
+        let crossed = "-----END CERTIFICATE-----\n-----BEGIN EC PRIVATE KEY-----\nMIIBabc";
+        assert_eq!(end_marker_end(crossed), None);
+        let s = "tail\n-----END RSA PRIVATE KEY-----\nrest";
+        assert_eq!(
+            &s[..end_marker_end(s).unwrap()],
+            "tail\n-----END RSA PRIVATE KEY-----"
+        );
+        let s = "-----END CERTIFICATE-----\n-----END PRIVATE KEY-----";
+        assert_eq!(end_marker_end(s), Some(s.len()));
+    }
 
     /// `redact_secrets` with an empty credential registry. The registry is process-wide and the
     /// `sent_credentials` tests leave short values in it, so a shape test takes the registry lock and clears it

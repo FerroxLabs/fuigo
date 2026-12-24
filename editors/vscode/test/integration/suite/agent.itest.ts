@@ -44,7 +44,7 @@ describe('Fuigo extension against the real agent', function () {
 
   after(() => api?.agent.stop());
 
-  it('edit in ask mode: reads the dirty buffer, holds the write in a diff, Accept writes buffer and disk', async () => {
+  it('edit in ask mode: reads the dirty buffer, holds the write in a diff, Accept puts it in the buffer unsaved', async () => {
     const doc = await vscode.workspace.openTextDocument(hello);
     const ed = await vscode.window.showTextDocument(doc);
     await ed.edit((e) => e.insert(doc.lineAt(1).range.end, ' (unsaved)'));
@@ -56,10 +56,13 @@ describe('Fuigo extension against the real agent', function () {
     assert.strictEqual(fs.readFileSync(hello, 'utf8'), 'hello world\nsecond line\n', 'nothing written before Accept');
     await vscode.commands.executeCommand('fuigo.edits.accept', { path: hello });
     await turn;
+    // The extension never saves: the edit is in the buffer, the disk is unchanged, and the agent is told so.
     assert.strictEqual(doc.getText(), 'howdy world\nsecond line (unsaved)\n');
-    assert.strictEqual(fs.readFileSync(hello, 'utf8'), 'howdy world\nsecond line (unsaved)\n');
+    assert.ok(doc.isDirty);
+    assert.strictEqual(fs.readFileSync(hello, 'utf8'), 'hello world\nsecond line\n');
     assert.ok(updates.some((u) => u.sessionUpdate === 'agent_message_chunk' && u.content?.text === 'edited'), 'agent text streamed');
-    assert.ok(updates.some((u) => u.sessionUpdate === 'tool_call_update' && u.status === 'completed'));
+    assert.ok(updates.some((u) => u.sessionUpdate === 'tool_call_update' && u.status === 'failed'), 'the write is not reported as done');
+    assert.ok(await doc.save(), 'the user saves'); // the state the next test starts from
     assert.deepStrictEqual(prompts.filter((p) => p.kind === 'permission'), [], 'edit permission went to the diff, not a QuickPick');
   });
 

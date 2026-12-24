@@ -734,12 +734,14 @@ async fn prepare_grep(
     use crate::types::tool_metadata::{resolve_cwd, shared_resources};
     let resources = shared_resources(ctx)?;
     let cwd = resolve_cwd(ctx, &resources).await?;
-    let (display_cwd, hints_enabled, deny_read_globs) = {
+    let (display_cwd, hints_enabled, deny_read_globs, env_policy) = {
         let res = resources.lock().await;
         (
             res.get::<DisplayCwd>().map(|d| d.0.clone()),
             res.get::<PathNotFoundHints>().is_some_and(|h| h.0),
             crate::types::resources::deny_read_globs_for_call(ctx, &res),
+            res.get::<crate::types::resources::SearchEnvPolicy>()
+                .map(|p| p.0.clone()),
         )
     };
 
@@ -820,6 +822,7 @@ async fn prepare_grep(
             &cwd,
             &display_base,
             hints_enabled,
+            &deny_read_globs,
         )
         .await;
         return Ok(GrepStep::Early(GrepSearchOutput {
@@ -843,7 +846,9 @@ async fn prepare_grep(
     let rg_exec = rg_path()?;
 
     let mut cmd = Command::new(rg_exec);
-    cmd.arg("--heading")
+    // A user's RIPGREP_CONFIG_PATH must not change the output this tool parses.
+    cmd.arg("--no-config")
+        .arg("--heading")
         .arg("--with-filename")
         .arg("--line-number")
         .arg("--color=never")
@@ -943,7 +948,7 @@ async fn prepare_grep(
     cmd.arg("--max-filesize").arg("5M");
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    crate::util::detach_search_command(&mut cmd);
+    crate::util::detach_search_command(&mut cmd, env_policy.as_ref());
 
     #[allow(clippy::disallowed_methods)]
     // search helper; killed and reaped with a bound on timeout/truncation,
@@ -1228,6 +1233,9 @@ fn grep_partial_timeout_output(
     output
 }
 
+/// Ends the results of a search that could not read every file.
+pub(crate) const SKIPPED_FILES_NOTE: &str = "Some files could not be read and were skipped.";
+
 /// Build the authoritative terminal card from the fully-read rg output.
 /// Single source of truth; the streamed body is a faithful prefix of it.
 fn finalize_grep(
@@ -1259,6 +1267,12 @@ fn finalize_grep(
             file_matches: Vec::new(),
         };
     }
+
+    // Some files could not be read, but others match
+    let (exit_code, skipped) = match exit_code {
+        2 if !stdout.is_empty() => (0, format!("\n{SKIPPED_FILES_NOTE}")),
+        code => (code, String::new()),
+    };
 
     if exit_code == 2 {
         let error_msg = format!(
@@ -1343,7 +1357,7 @@ fn finalize_grep(
 
     GrepSearchOutput {
         stdout: format!(
-            "<workspace_result workspace_path=\"{}\">\n{}\n</workspace_result>",
+            "<workspace_result workspace_path=\"{}\">\n{}{skipped}\n</workspace_result>",
             config.cwd_display, formatted_output
         )
         .into_bytes(),
@@ -2727,6 +2741,38 @@ mod tests {
             max_output_bytes,
             cwd_display: "/ws".to_string(),
             filtered: false,
+        }
+    }
+
+    /// ripgrep exits with 2 when it could not read a file, whether or not other files match.
+    #[test]
+    fn a_search_that_could_not_read_a_file_keeps_its_matches() {
+        let denied = b"rg: /ws/b.txt: Permission denied (os error 13)\n";
+        for (mode, raw, count) in [
+            (OutputMode::Content, "a.txt\n1:one\n2:two\n", 2),
+            (OutputMode::FilesWithMatches, "a.txt\nc.txt\n", 2),
+            (OutputMode::Count, "a.txt:2\n", 2),
+        ] {
+            let config = grep_config(mode, DEFAULT_TOOL_OUTPUT_BYTES, None);
+            let card = |stderr: &[u8], code| {
+                finalize_grep(raw.into(), false, stderr.to_vec(), code, &config)
+            };
+            let (whole, partial) = (card(b"", 0), card(denied, 2));
+            assert_eq!((partial.exit_code, partial.match_count), (0, count));
+            let whole = String::from_utf8(whole.stdout).unwrap();
+            assert_eq!(
+                String::from_utf8(partial.stdout).unwrap(),
+                whole.replace(
+                    "\n</workspace_result>",
+                    "\nSome files could not be read and were skipped.\n</workspace_result>"
+                )
+            );
+            let none = finalize_grep(Vec::new(), false, denied.to_vec(), 2, &config);
+            assert_eq!(none.exit_code, 2);
+            assert!(
+                none.stdout
+                    .starts_with(b"Error calling tool: rg: /ws/b.txt")
+            );
         }
     }
 

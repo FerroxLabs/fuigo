@@ -107,6 +107,14 @@ pub(crate) fn parse_toml_permission_section_for_test(
 fn parse_toml_permission_section(
     permission_value: &toml::Value,
 ) -> Result<Vec<PermissionRule>, String> {
+    parse_toml_permission_section_noting(permission_value, &mut Vec::new())
+}
+
+/// [`parse_toml_permission_section`], also collecting each entry it skips into `problems` for the session-open notice.
+fn parse_toml_permission_section_noting(
+    permission_value: &toml::Value,
+    problems: &mut Vec<String>,
+) -> Result<Vec<PermissionRule>, String> {
     let mut rules = Vec::new();
     let mut found_compact = false;
 
@@ -122,6 +130,10 @@ fn parse_toml_permission_section(
                     "permission.{key}: expected an array of rule strings, got {} -- ignored",
                     toml_type_name(value)
                 );
+                problems.push(format!(
+                    "permission.{key}: expected a list of rules, got {}",
+                    toml_type_name(value)
+                ));
                 continue;
             };
             found_compact = true;
@@ -129,13 +141,24 @@ fn parse_toml_permission_section(
                 if let Some(s) = item.as_str() {
                     match parse_permission_rule(s, action) {
                         Ok(rule) => rules.push(rule),
-                        Err(e) => warn!("permission.{key}[{i}]: \"{s}\" -- {e}"),
+                        Err(e) => {
+                            warn!("permission.{key}[{i}]: \"{s}\" -- {e}");
+                            problems.push(format!(
+                                "`{}` ({})",
+                                printable(s),
+                                printable(&e.to_string())
+                            ));
+                        }
                     }
                 } else {
                     warn!(
                         "permission.{key}[{i}]: expected string, got {}",
                         toml_type_name(item)
                     );
+                    problems.push(format!(
+                        "permission.{key}[{i}]: expected a string, got {}",
+                        toml_type_name(item)
+                    ));
                 }
             }
         }
@@ -148,7 +171,10 @@ fn parse_toml_permission_section(
             // A bad `rules` list must not take the compact rules down with it (startup refuses it in an admin layer)
             match verbose.clone().try_into::<Vec<PermissionRule>>() {
                 Ok(verbose) => rules.extend(verbose),
-                Err(e) => warn!("permission.rules: {e} -- ignored"),
+                Err(e) => {
+                    warn!("permission.rules: {e} -- ignored");
+                    problems.push(format!("permission.rules ({})", printable(&e.to_string())));
+                }
             }
         }
         return Ok(rules);
@@ -375,6 +401,183 @@ fn overlay_deny_rules(
         rules.extend(rule.map(|value| Sourced { value, source }));
     }
     (rules, bad)
+}
+
+/// One note per Fuigo config file whose `[permission]` rules did not all load, for the session-open notice: a file that
+/// cannot be loaded, a section that does not parse, the entries that were skipped, and each path rule that can never
+/// match. The files and the trust gate are those of [`load_config_toml_permissions`], then the managed config and
+/// requirements layers ([`admin_permission_warnings`]). A warning only: every rule that loaded still applies.
+pub(crate) fn config_permission_warnings(cwd: &Path, project_trusted: bool) -> Vec<String> {
+    let mut files: Vec<(PathBuf, bool)> = fuigo_config::user_fuigo_home()
+        .map(|g| g.join("config.toml"))
+        .filter(|p| p.is_file())
+        .map(|p| (p, false))
+        .into_iter()
+        .collect();
+    if project_trusted {
+        for path in crate::project_config::find_project_configs(cwd) {
+            if !files.iter().any(|(seen, _)| *seen == path) {
+                files.push((path, true));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (path, project) in files {
+        let shown = printable(&path.display().to_string());
+        let place = format!("in {shown}");
+        let loaded = if project {
+            fuigo_config::load_project_config_file(&path)
+        } else {
+            fuigo_config::load_config_file(&path)
+        };
+        let value = match loaded {
+            Ok(value) => value,
+            Err(e) => {
+                out.push(format!(
+                    "The config file {shown} could not be loaded ({}), so its permission rules did not load.",
+                    first_line(&e.to_string())
+                ));
+                continue;
+            }
+        };
+        out.extend(permission_section_warnings(&value, &place));
+    }
+    out.extend(admin_permission_warnings(
+        &fuigo_config::managed_config_layers(),
+        &fuigo_config::requirements_layers(),
+    ));
+    if let Some(home) = fuigo_config::user_fuigo_home() {
+        out.extend(user_admin_file_warnings(&home));
+    }
+    out
+}
+
+/// The user-tier managed config and requirements files under `home` that exist but do not load: the loader drops them
+/// with only a log line, and their permission rules with them. (A broken system file is the lock-down, told elsewhere.)
+pub(crate) fn user_admin_file_warnings(home: &Path) -> Vec<String> {
+    let managed = home.join(fuigo_config::MANAGED_CONFIG_FILENAME);
+    let managed_error = managed
+        .is_file()
+        .then(|| fuigo_config::load_config_file(&managed).err())
+        .flatten()
+        .map(|e| e.to_string());
+    let requirements = home.join("requirements.toml");
+    let requirements_error = fuigo_config::requirements_file_load_error(&requirements);
+    [(managed, managed_error), (requirements, requirements_error)]
+        .into_iter()
+        .filter_map(|(path, error)| {
+            Some(format!(
+                "The config file {} could not be loaded ({}), so its permission rules did not load.",
+                printable(&path.display().to_string()),
+                first_line(&error?)
+            ))
+        })
+        .collect()
+}
+
+/// [`config_permission_warnings`] for the managed config and requirements layers, which the loader has already read.
+pub(crate) fn admin_permission_warnings(
+    managed: &[fuigo_config::ManagedConfigLayer],
+    requirements: &[fuigo_config::RequirementsLayer],
+) -> Vec<String> {
+    let managed = managed
+        .iter()
+        .map(|layer| (printable(&layer.path.display().to_string()), &layer.value));
+    let requirements = requirements
+        .iter()
+        .map(|layer| (printable(&layer.source.label()), &layer.value));
+    managed
+        .chain(requirements)
+        .flat_map(|(shown, value)| permission_section_warnings(value, &format!("in {shown}")))
+        .collect()
+}
+
+/// The notes for one config file's `[permission]` section found `place`: a section that does not parse, the entries
+/// that were skipped, and each path rule that can never match.
+fn permission_section_warnings(value: &toml::Value, place: &str) -> Vec<String> {
+    let Some(section) = value.get("permission") else {
+        return Vec::new();
+    };
+    let mut bad = Vec::new();
+    match parse_toml_permission_section_noting(section, &mut bad) {
+        Ok(rules) => skipped_rules_note(bad, place)
+            .into_iter()
+            .chain(
+                rules
+                    .iter()
+                    .filter_map(|rule| invalid_path_glob_note(rule, place)),
+            )
+            .collect(),
+        Err(e) => vec![format!(
+            "[permission] {place} is not valid ({}), so its permission rules did not load.",
+            first_line(&e)
+        )],
+    }
+}
+
+/// The first line of an error, made printable: parser errors quote the offending source line below it.
+fn first_line(text: &str) -> String {
+    printable(text.lines().next().unwrap_or_default())
+}
+
+/// A Read/Edit/Grep rule whose pattern is no valid glob: `CompiledPolicy::new` drops its matcher, so the rule matches
+/// no path at all. One note per such rule; `place` says where it came from ("in <file>", "on the command line").
+pub(crate) fn invalid_path_glob_note(rule: &PermissionRule, place: &str) -> Option<String> {
+    let tool = match rule.tool {
+        ToolFilter::Read => "Read",
+        ToolFilter::Edit => "Edit",
+        ToolFilter::Grep => "Grep",
+        _ => return None,
+    };
+    let pattern = rule.pattern.as_deref().filter(|p| *p != "*")?;
+    let error = glob::Pattern::new(pattern).err()?;
+    let action = match rule.action {
+        RuleAction::Allow => "allow",
+        RuleAction::Deny => "deny",
+        RuleAction::Ask => "ask",
+    };
+    Some(format!(
+        "The {action} rule {tool}({}) {place} has an invalid path pattern ({}), so it matches nothing.",
+        printable(pattern),
+        printable(&error.to_string())
+    ))
+}
+
+/// The `--allow`/`--deny` notes of this process: the interactive TUI has no stderr, so they are told at session open.
+static CLI_RULE_NOTES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Record what the interactive `--allow`/`--deny` rules lose (a rule that does not parse is skipped; a path rule with an
+/// invalid pattern matches nothing), for every session-open notice of this process. Headless refuses instead.
+pub fn note_cli_rule_problems(allow: &[String], deny: &[String]) {
+    let _ = CLI_RULE_NOTES.set(cli_rule_notes(allow, deny));
+}
+
+/// The notes [`note_cli_rule_problems`] recorded; empty when it was never called.
+pub(crate) fn cli_rule_warnings() -> Vec<String> {
+    CLI_RULE_NOTES.get().cloned().unwrap_or_default()
+}
+
+pub(crate) fn cli_rule_notes(allow: &[String], deny: &[String]) -> Vec<String> {
+    const PLACE: &str = "on the command line";
+    let (mut bad, mut globs) = (Vec::new(), Vec::new());
+    for (flag, action, list) in [
+        ("--deny", RuleAction::Deny, deny),
+        ("--allow", RuleAction::Allow, allow),
+    ] {
+        for text in list {
+            match parse_permission_rule(text, action) {
+                Ok(rule) => globs.extend(invalid_path_glob_note(&rule, PLACE)),
+                Err(e) => bad.push(format!(
+                    "{flag} `{}` ({})",
+                    printable(text),
+                    printable(&e.to_string())
+                )),
+            }
+        }
+    }
+    let mut out: Vec<String> = skipped_rules_note(bad, PLACE).into_iter().collect();
+    out.extend(globs);
+    out
 }
 
 /// One note for everything the config overlay loses, malformed deny rules included: names and places, never a value.

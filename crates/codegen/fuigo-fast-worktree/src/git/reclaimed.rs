@@ -155,18 +155,22 @@ pub fn collect_reclaimed_names(repo: &Path, lifetime: Duration) -> std::io::Resu
     let still_alone = commits_nothing_else_reaches(repo, &named)?;
     let expired = expiry(lifetime);
     let mut drops = Vec::new();
-    let mut dropped = 0usize;
+    let mut names = Vec::new();
     for (id, at, name) in &named {
         if still_alone.contains(id) && *at >= expired {
             continue;
         }
         let _ = writeln!(drops, "delete {name} {id}");
-        dropped += 1;
+        names.push(name.as_str());
     }
     if drops.is_empty() {
         return Ok(0);
     }
-    run_git(repo, &["update-ref", "--stdin"], drops)?;
+    let mut delete = fuigo_tty_utils::git_command_delete_refs_in(repo, &names)?;
+    super::probe::forget_inherited_git_environment(&mut delete);
+    delete.arg("--stdin");
+    run_command(repo, delete, drops, "update-ref")?;
+    let dropped = names.len();
     tracing::info!(
         path = %repo.display(),
         dropped,
@@ -244,6 +248,15 @@ fn run_git(at: &Path, args: &[&str], stdin: Vec<u8>) -> std::io::Result<Vec<u8>>
     let what = args.first().copied().unwrap_or_default();
     let mut command = safety::probe_command(at).map_err(std::io::Error::from)?;
     command.args(args);
+    run_command(at, command, stdin, what)
+}
+
+fn run_command(
+    at: &Path,
+    command: std::process::Command,
+    stdin: Vec<u8>,
+    what: &str,
+) -> std::io::Result<Vec<u8>> {
     match run_probe(at, command, stdin, what) {
         Ok(output) => Ok(output.stdout),
         Err(ProbeError::DidNotRun(error)) => Err(error),

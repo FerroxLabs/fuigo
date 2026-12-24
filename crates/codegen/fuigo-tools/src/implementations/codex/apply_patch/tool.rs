@@ -178,6 +178,8 @@ enum FileChange {
         path: PathBuf,
         original_content: String,
         new_content: String,
+        /// A case-only `Move to` of this same file: the spelling to rename it to after the write.
+        rename_to: Option<PathBuf>,
     },
     Move {
         source_path: PathBuf,
@@ -193,9 +195,10 @@ impl FileChange {
     /// Every path this change writes or deletes.
     fn written_paths(&self) -> Vec<&PathBuf> {
         match self {
-            Self::Add { path, .. } | Self::Delete { path, .. } | Self::Update { path, .. } => {
-                vec![path]
-            }
+            Self::Add { path, .. } | Self::Delete { path, .. } => vec![path],
+            Self::Update {
+                path, rename_to, ..
+            } => std::iter::once(path).chain(rename_to).collect(),
             Self::Move {
                 source_path,
                 dest_path,
@@ -368,11 +371,18 @@ async fn compute_all_changes(
                     if same_file(&resolved, &resolved_dest).await {
                         // A Move onto the file itself (same spelling, or a case-only rename on a case-insensitive
                         // volume) is an in-place update: writing the destination and then deleting the source would
-                        // delete the file just written (audit S4-F4).
+                        // delete the file just written (audit S4-F4). A case-only rename still renames afterwards.
+                        let case_only = norm_path(&resolved) != norm_path(&resolved_dest)
+                            && resolved
+                                .as_os_str()
+                                .eq_ignore_ascii_case(resolved_dest.as_os_str());
+                        let rename_to = (case_only && !may_have_exact_entry(&resolved_dest).await)
+                            .then_some(resolved_dest);
                         changes.push(FileChange::Update {
                             path: resolved,
                             original_content,
                             new_content,
+                            rename_to,
                         });
                     } else {
                         let dest_prior = PriorContent::from_read(
@@ -391,6 +401,7 @@ async fn compute_all_changes(
                         path: resolved,
                         original_content,
                         new_content,
+                        rename_to: None,
                     });
                 }
             }
@@ -430,8 +441,15 @@ fn partial_failure_message(
             let _ = writeln!(msg, "  {} ({})", r.path.display(), r.action);
         }
     }
-    msg.push_str("Not applied:\n");
-    for change in &changes[failed..] {
+    // The failed change is applied if its content was written and only a later step (a case rename) failed.
+    let pending: Vec<_> = changes[failed..]
+        .iter()
+        .filter(|c| !applied.iter().any(|r| r.path == change_path(c)))
+        .collect();
+    if !pending.is_empty() {
+        msg.push_str("Not applied:\n");
+    }
+    for change in pending {
         let _ = writeln!(msg, "  {}", change_path(change).display());
     }
     if matches!(changes[failed], FileChange::Move { .. }) {
@@ -457,24 +475,127 @@ async fn read_file_as_string(
     })
 }
 
+/// `p` without its `.` components.
+fn norm_path(p: &std::path::Path) -> PathBuf {
+    p.components()
+        .filter(|c| *c != std::path::Component::CurDir)
+        .collect()
+}
+
 /// Whether two paths name the same file: the same path once `.` components are dropped, or, when both exist, the
-/// same device and inode (which also catches a case-only rename on a case-insensitive volume and a symlink).
+/// same file identity (device and inode on Unix, volume and file index on Windows), which also catches a case-only
+/// rename on a case-insensitive volume and a symlink.
 async fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::path::Component;
-    let norm = |p: &std::path::Path| -> PathBuf {
-        p.components().filter(|c| *c != Component::CurDir).collect()
-    };
-    if norm(a) == norm(b) {
+    if norm_path(a) == norm_path(b) {
         return true;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (tokio::fs::metadata(a).await, tokio::fs::metadata(b).await) {
-            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+    let (a, b) = (a.to_path_buf(), b.to_path_buf());
+    tokio::task::spawn_blocking(move || same_file::is_same_file(a, b).unwrap_or(false))
+        .await
+        .unwrap_or(false)
+}
+
+/// Whether `p`'s directory may hold an entry spelled exactly like `p` (a case-sensitive volume where `Foo` links to
+/// `foo`); then a case-only rename onto it would replace that file. An unreadable directory counts as yes.
+async fn may_have_exact_entry(p: &std::path::Path) -> bool {
+    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+        return true;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return true;
+    };
+    loop {
+        match entries.next_entry().await {
+            Ok(Some(entry)) if entry.file_name() == name => return true,
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(_) => return true,
         }
     }
-    false
+}
+
+/// Give `from` the spelling `to`, which differs only in case. A direct rename is one atomic step on NTFS and APFS;
+/// where it leaves the spelling unchanged (Linux casefold) the file goes through a temporary sibling name instead.
+/// The content is already written when this runs, so every error says so and says where the file now is.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "file tool rename of a model/user-chosen path (user content); not inside a session folder"
+)]
+async fn rename_case(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let wrap = |e: std::io::Error, at: &std::path::Path| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "{e}. The new content was written; only the case rename failed, and the file is at {}",
+                at.display()
+            ),
+        )
+    };
+    tokio::fs::rename(from, to)
+        .await
+        .map_err(|e| wrap(e, from))?;
+    if may_have_exact_entry(to).await {
+        return Ok(());
+    }
+    let mut tmp = from.as_os_str().to_owned();
+    tmp.push(format!(".fuigo-rename-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    tokio::fs::rename(from, &tmp)
+        .await
+        .map_err(|e| wrap(e, from))?;
+    if let Err(e) = tokio::fs::rename(&tmp, to).await {
+        let at = if tokio::fs::rename(&tmp, from).await.is_ok() {
+            from
+        } else {
+            &tmp
+        };
+        return Err(wrap(e, at));
+    }
+    Ok(())
+}
+
+/// The first path that two sections of one patch both use, where the later one would read it. Every section is
+/// computed from the file on disk, so the later write would silently drop the earlier change. A path an earlier
+/// section only vacated (a delete, a move's source) may be written whole once more (an add, a move's destination).
+/// Windows and macOS volumes usually ignore case, so there two spellings of one name are the same path.
+fn first_repeated_target(
+    resolve: &(dyn Fn(&std::path::Path) -> PathBuf + Sync),
+    hunks: &[Hunk],
+) -> Option<PathBuf> {
+    let key = |p: &std::path::Path| {
+        let p = norm_path(&resolve(p)).into_os_string();
+        if cfg!(any(windows, target_os = "macos")) {
+            p.to_ascii_lowercase()
+        } else {
+            p
+        }
+    };
+    // (path, written whole without a read, vacated by this section)
+    let mut seen = std::collections::HashSet::new();
+    let mut vacated = std::collections::HashSet::new();
+    for hunk in hunks {
+        let uses = match hunk {
+            Hunk::AddFile { path, .. } => vec![(key(path), true, false)],
+            Hunk::DeleteFile { path } => vec![(key(path), false, true)],
+            Hunk::UpdateFile {
+                path, move_path, ..
+            } => match move_path.as_deref().map(key) {
+                Some(dest) if dest != key(path) => {
+                    vec![(key(path), false, true), (dest, true, false)]
+                }
+                _ => vec![(key(path), false, false)],
+            },
+        };
+        for (k, whole, vacates) in uses {
+            if !(seen.insert(k.clone()) || (whole && vacated.remove(&k))) {
+                return Some(k.into());
+            }
+            if vacates {
+                vacated.insert(k);
+            }
+        }
+    }
+    None
 }
 
 /// Build the codex-style summary string.
@@ -581,6 +702,13 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
             .iter()
             .map(|p| resolve(std::path::Path::new(p)))
             .collect();
+        if let Some(repeated) = first_repeated_target(&resolve, &parsed.hunks) {
+            return Ok(ApplyPatchOutput::ApplicationError(format!(
+                "apply_patch changed nothing: {} is written by more than one file section of this patch; \
+                 put all of its changes in one section",
+                repeated.display()
+            )));
+        }
         let _edit_locks = crate::util::lock_path::lock_edit_paths(&target_paths, &cwd).await;
         let changes = match compute_all_changes(&resolve, &fs, &parsed.hunks).await {
             Ok(c) => c,
@@ -684,6 +812,7 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                         path,
                         original_content,
                         new_content,
+                        rename_to,
                     } => {
                         let identity = fs
                             .write_file_identity(path, new_content.as_bytes())
@@ -698,13 +827,31 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             is_new_file: false,
                             identity,
                         });
+                        if let Some(dest) = rename_to
+                            && let Err(e) = rename_case(path, dest).await
+                        {
+                            // The content landed, so the file counts as applied.
+                            file_results.push(ApplyPatchFileResult {
+                                path: path.clone(),
+                                action: "modified".to_string(),
+                                old_text: Some(original_content.clone()),
+                                new_text: new_content.clone(),
+                                move_to: None,
+                            });
+                            return Err((idx, e.to_string()));
+                        }
 
                         file_results.push(ApplyPatchFileResult {
                             path: path.clone(),
-                            action: "modified".to_string(),
+                            action: if rename_to.is_some() {
+                                "moved"
+                            } else {
+                                "modified"
+                            }
+                            .to_string(),
                             old_text: Some(original_content.clone()),
                             new_text: new_content.clone(),
-                            move_to: None,
+                            move_to: rename_to.clone(),
                         });
                     }
                     FileChange::Move {
@@ -722,11 +869,8 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             .write_file_identity(dest_path, new_content.as_bytes())
                             .await
                             .map_err(|e| (idx, e.to_string()))?;
-                        fs.delete_file(source_path)
-                            .await
-                            .map_err(|e| (idx, e.to_string()))?;
-
-                        // Notify destination (new file at new location).
+                        // Notify destination (new file at new location) before the source delete, so a failed delete
+                        // still leaves rewind what the destination held before.
                         notification_handle.send_file_written(FileWritten {
                             tool_call_id: tool_call_id.clone(),
                             absolute_path: dest_path.clone(),
@@ -735,6 +879,9 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             is_new_file: dest_prior.is_new_file(),
                             identity,
                         });
+                        fs.delete_file(source_path)
+                            .await
+                            .map_err(|e| (idx, e.to_string()))?;
                         // Notify source (deleted).
                         notification_handle.send_file_written(FileWritten {
                             tool_call_id: tool_call_id.clone(),
@@ -1486,5 +1633,233 @@ mod tests {
         );
         assert!(!tmp.path().join("old/new").exists());
         assert!(!tmp.path().join("gone").exists());
+    }
+
+    /// A case-only `Move to` on a case-insensitive volume renames the file and keeps its new text: it must not write
+    /// the destination and then delete the source, which is the same file. Runs wherever the temp dir (or
+    /// `FUIGO_TEST_CASEFOLD_DIR`, e.g. a Linux casefold mount) ignores case; Windows must always run it.
+    #[tokio::test]
+    async fn case_only_move_renames_the_file_on_a_case_insensitive_volume() {
+        let tmp = match std::env::var_os("FUIGO_TEST_CASEFOLD_DIR") {
+            Some(dir) => TempDir::new_in(dir).unwrap(),
+            None => TempDir::new().unwrap(),
+        };
+        std::fs::write(tmp.path().join("Probe"), "").unwrap();
+        let folds_case = tmp.path().join("probe").exists();
+        std::fs::remove_file(tmp.path().join("Probe")).unwrap();
+        assert!(
+            folds_case || !cfg!(windows),
+            "NTFS temp dir should ignore case"
+        );
+        if !folds_case {
+            eprintln!("skipped: {} is case-sensitive", tmp.path().display());
+            return;
+        }
+        std::fs::write(tmp.path().join("Readme.md"), "old\n").unwrap();
+        let shared = test_resources(tmp.path()).into_shared();
+        let patch =
+            wrap_patch("*** Update File: Readme.md\n*** Move to: readme.md\n@@\n-old\n+new");
+        let result =
+            fuigo_tool_runtime::Tool::run(&ApplyPatchTool, test_ctx(shared), make_input(&patch))
+                .await
+                .unwrap();
+        assert!(
+            matches!(result, ApplyPatchOutput::Success { .. }),
+            "{result:?}"
+        );
+        let names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["readme.md"]);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("readme.md")).unwrap(),
+            "new\n"
+        );
+    }
+
+    /// A failed case rename tells the caller the content was written and where the file is.
+    #[tokio::test]
+    async fn failed_case_rename_says_content_was_written_and_where_the_file_is() {
+        let tmp = TempDir::new().unwrap();
+        let from = tmp.path().join("Readme.md");
+        let err = rename_case(&from, &tmp.path().join("readme.md"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("new content was written"), "{err}");
+        assert!(err.contains("only the case rename failed"), "{err}");
+        assert!(err.contains(&from.display().to_string()), "{err}");
+    }
+
+    /// Two sections that write one path (two updates, a move chain, or two spellings on a case-insensitive OS) are
+    /// refused before anything is written: each is computed from the file on disk, so the later write would drop the
+    /// earlier change.
+    #[tokio::test]
+    async fn a_patch_that_writes_one_path_twice_is_refused_unchanged() {
+        let mut cases = vec![
+            "*** Update File: f.txt\n@@\n-one\n+ONE\n*** Update File: ./f.txt\n@@\n-two\n+TWO",
+            "*** Update File: f.txt\n*** Move to: g.txt\n@@\n-one\n+ONE\n*** Update File: g.txt\n*** Move to: h.txt\n@@\n-two\n+TWO",
+        ];
+        if cfg!(any(windows, target_os = "macos")) {
+            cases.push("*** Add File: new.md\n+a\n*** Add File: NEW.md\n+b");
+        }
+        for body in cases {
+            let tmp = TempDir::new().unwrap();
+            std::fs::write(tmp.path().join("f.txt"), "one\ntwo\n").unwrap();
+            std::fs::write(tmp.path().join("g.txt"), "two\n").unwrap();
+            let shared = test_resources(tmp.path()).into_shared();
+            let result = fuigo_tool_runtime::Tool::run(
+                &ApplyPatchTool,
+                test_ctx(shared),
+                make_input(&wrap_patch(body)),
+            )
+            .await
+            .unwrap();
+            let ApplyPatchOutput::ApplicationError(msg) = result else {
+                panic!("{body}: expected a refusal, got {result:?}");
+            };
+            assert!(msg.contains("more than one"), "{msg}");
+            let mut names: Vec<String> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["f.txt", "g.txt"], "{body}");
+            assert_eq!(
+                std::fs::read_to_string(tmp.path().join("f.txt")).unwrap(),
+                "one\ntwo\n"
+            );
+        }
+    }
+
+    /// A path an earlier section only vacated (a delete, a move's source) may be written whole again (an add, a move's
+    /// destination), as before: nothing is read from it.
+    #[tokio::test]
+    async fn a_vacated_path_may_be_written_whole_again() {
+        for (body, want_f, want_g) in [
+            (
+                "*** Delete File: f.txt\n*** Add File: f.txt\n+new",
+                "new\n",
+                "g\n",
+            ),
+            (
+                "*** Update File: f.txt\n*** Move to: g.txt\n@@\n-old\n+moved\n*** Add File: f.txt\n+new",
+                "new\n",
+                "moved\n",
+            ),
+            (
+                "*** Delete File: f.txt\n*** Update File: g.txt\n*** Move to: f.txt\n@@\n-g\n+moved",
+                "moved\n",
+                "",
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            std::fs::write(tmp.path().join("f.txt"), "old\n").unwrap();
+            std::fs::write(tmp.path().join("g.txt"), "g\n").unwrap();
+            let shared = test_resources(tmp.path()).into_shared();
+            let result = fuigo_tool_runtime::Tool::run(
+                &ApplyPatchTool,
+                test_ctx(shared),
+                make_input(&wrap_patch(body)),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(result, ApplyPatchOutput::Success { .. }),
+                "{body}: {result:?}"
+            );
+            let read = |n: &str| std::fs::read_to_string(tmp.path().join(n)).unwrap_or_default();
+            assert_eq!(read("f.txt"), want_f, "{body}");
+            assert_eq!(read("g.txt"), want_g, "{body}");
+        }
+    }
+
+    /// On a case-sensitive volume, `Foo` may be a link to `foo`: a "case-only" move between them updates the file and
+    /// renames nothing, so the link never replaces the real file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn case_only_move_onto_a_link_to_the_same_file_keeps_both_names() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("foo"), "old\n").unwrap();
+        std::os::unix::fs::symlink("foo", tmp.path().join("Foo")).unwrap();
+        if !tmp.path().join("Foo").is_symlink() {
+            eprintln!("skipped: {} ignores case", tmp.path().display());
+            return;
+        }
+        let shared = test_resources(tmp.path()).into_shared();
+        let patch = wrap_patch("*** Update File: Foo\n*** Move to: foo\n@@\n-old\n+new");
+        let result =
+            fuigo_tool_runtime::Tool::run(&ApplyPatchTool, test_ctx(shared), make_input(&patch))
+                .await
+                .unwrap();
+        assert!(
+            matches!(result, ApplyPatchOutput::Success { .. }),
+            "{result:?}"
+        );
+        assert!(tmp.path().join("Foo").is_symlink());
+        assert!(!tmp.path().join("foo").is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("foo")).unwrap(),
+            "new\n"
+        );
+    }
+
+    /// A file system whose deletes fail, to stop a move after its destination write.
+    struct DeleteFails;
+    #[async_trait::async_trait]
+    impl AsyncFileSystem for DeleteFails {
+        async fn read_file(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<Vec<u8>, crate::computer::types::ComputerError> {
+            LocalFs.read_file(path).await
+        }
+        async fn write_file(
+            &self,
+            path: &std::path::Path,
+            data: &[u8],
+        ) -> Result<(), crate::computer::types::ComputerError> {
+            LocalFs.write_file(path, data).await
+        }
+        async fn delete_file(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<(), crate::computer::types::ComputerError> {
+            Err(crate::computer::types::ComputerError::io_with_kind(
+                "injected delete failure",
+                std::io::ErrorKind::PermissionDenied,
+            ))
+        }
+    }
+
+    /// A move whose source delete fails still reports what it overwrote at the destination, so rewind can restore it.
+    #[tokio::test]
+    async fn a_failed_source_delete_still_reports_the_overwritten_destination() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "old\n").unwrap();
+        std::fs::write(tmp.path().join("b.txt"), "theirs\n").unwrap();
+        let (handle, mut rx) = ToolNotificationHandle::channel();
+        let mut resources = test_resources(tmp.path());
+        resources.insert(NotificationHandle(handle));
+        resources.insert(FileSystem(Arc::new(DeleteFails)));
+        let patch = wrap_patch("*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new");
+        let result = fuigo_tool_runtime::Tool::run(
+            &ApplyPatchTool,
+            test_ctx(resources.into_shared()),
+            make_input(&patch),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, ApplyPatchOutput::ApplicationError(_)),
+            "{result:?}"
+        );
+        let dest = written(&mut rx)
+            .into_iter()
+            .find(|w| w.absolute_path.ends_with("b.txt"))
+            .expect("the destination write is reported");
+        assert_eq!(dest.previous_content.as_deref(), Some("theirs\n"));
+        assert_eq!(dest.content, "new\n");
     }
 }

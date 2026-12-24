@@ -14,8 +14,9 @@ use fuigo_hunk_tracker::{
 };
 use fuigo_workspace::workspace_ops::{
     FileContentEntryWire, FileContentStatusWire, FileContentViewWire, HunkActionKind,
-    HunkActionReq, HunkAllActionReq, HunkFileActionReq, HunkGetAllFileContentsReq,
-    HunkGetSessionSummaryReq, HunkSingleActionReq, HunkTurnActionReq,
+    HunkActionReq, HunkAllActionReq, HunkConflictWire, HunkFileActionReq,
+    HunkGetAllFileContentsReq, HunkGetSessionSummaryReq, HunkRejectSource, HunkSingleActionReq,
+    HunkTurnActionReq,
 };
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -57,6 +58,13 @@ pub(crate) struct FileActionRequest {
     pub session_id: Option<acp::SessionId>,
     pub path: String,
     pub action: String, // "accept" | "reject"
+    #[serde(default)]
+    pub source: HunkRejectSource,
+    #[serde(default)]
+    pub force: bool,
+    /// The `conflicts` entries the user chose to replace, echoed back.
+    #[serde(default)]
+    pub approved: Vec<HunkConflictWire>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +74,11 @@ pub(crate) struct TurnActionRequest {
     pub session_id: Option<acp::SessionId>,
     pub prompt_index: usize,
     pub action: String, // "accept" | "reject"
+    #[serde(default)]
+    pub force: bool,
+    /// The `conflicts` entries the user chose to replace, echoed back.
+    #[serde(default)]
+    pub approved: Vec<HunkConflictWire>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +87,13 @@ pub(crate) struct AllActionRequest {
     #[serde(default)]
     pub session_id: Option<acp::SessionId>,
     pub action: String, // "accept" | "reject"
+    #[serde(default)]
+    pub source: HunkRejectSource,
+    #[serde(default)]
+    pub force: bool,
+    /// The `conflicts` entries the user chose to replace, echoed back.
+    #[serde(default)]
+    pub approved: Vec<HunkConflictWire>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,6 +160,15 @@ pub(crate) struct ActionResponse {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub affected_count: Option<usize>,
+    /// Files left unchanged because they changed where the agent edited them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<HunkConflictWire>,
+    /// Files left unchanged because their content before the agent is unknown.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unknown_base: Vec<String>,
+    /// Why each file that could not be read or written was left unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -192,12 +221,111 @@ impl HunkTrackerContext {
     /// Rewrite a worktree path to the display path for client-facing output.
     fn display_path(&self, path: &std::path::Path) -> PathBuf {
         if let Some(ref display) = self.display_cwd {
-            let real = std::path::Path::new(&self.real_cwd);
+            let real: &std::path::Path = &fuigo_paths::path_from_key(&self.real_cwd);
             if let Ok(suffix) = path.strip_prefix(real) {
                 return PathBuf::from(display).join(suffix);
             }
         }
         path.to_path_buf()
+    }
+
+    /// The inverse of [`Self::display_path`], for a path the client sends back.
+    fn real_path(&self, path: &str) -> String {
+        if let Some(ref display) = self.display_cwd
+            && let Ok(suffix) = std::path::Path::new(path).strip_prefix(display)
+        {
+            return std::path::Path::new(&self.real_cwd)
+                .join(suffix)
+                .to_string_lossy()
+                .into_owned();
+        }
+        path.to_string()
+    }
+
+    /// The tracked file a client's path means. A fork shows a file of the original project and its
+    /// worktree copy under one name: the unmapped one only when the tracker has it and not the copy.
+    /// When both are agent files, an approval (`approved` is the hash it was given for) goes to the
+    /// one whose bytes on disk hash to it.
+    async fn tracked_path(&self, path: &str, approved: Option<&str>) -> String {
+        let real = self.real_path(path);
+        if real == path {
+            return real;
+        }
+        let real_agent = self.handle.is_agent_file(PathBuf::from(&real)).await;
+        let orig_agent = self.handle.is_agent_file(PathBuf::from(path)).await;
+        let disk_hash = |p: String| async move {
+            fuigo_hunk_tracker::content_hash(tokio::fs::read(p).await.ok().as_deref())
+        };
+        let orig_approved = match approved {
+            Some(hash) if real_agent && orig_agent => {
+                disk_hash(path.to_string()).await == hash && disk_hash(real.clone()).await != hash
+            }
+            _ => false,
+        };
+        if orig_approved || (!real_agent && orig_agent) {
+            return path.to_string();
+        }
+        real
+    }
+
+    async fn real_conflicts(&self, mut approved: Vec<HunkConflictWire>) -> Vec<HunkConflictWire> {
+        for c in &mut approved {
+            c.path = self.tracked_path(&c.path, Some(&c.hash)).await;
+        }
+        approved
+    }
+
+    /// The answer to a completed action: any file left unchanged makes it a failure.
+    fn action_response(
+        &self,
+        affected_count: usize,
+        conflicts: Vec<HunkConflictWire>,
+        unknown_base: Vec<String>,
+        failed: Vec<String>,
+    ) -> ActionResponse {
+        let shown = |p: &str| {
+            self.display_path(std::path::Path::new(p))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let conflicts: Vec<HunkConflictWire> = conflicts
+            .into_iter()
+            .map(|c| HunkConflictWire {
+                path: shown(&c.path),
+                hash: c.hash,
+            })
+            .collect();
+        let unknown_base: Vec<String> = unknown_base.iter().map(|p| shown(p)).collect();
+        // A reason may hold the worktree path the tracker knows: show the one the user sees.
+        let failed: Vec<String> = match &self.display_cwd {
+            Some(display) => failed
+                .into_iter()
+                .map(|f| f.replace(&self.real_cwd, display))
+                .collect(),
+            None => failed,
+        };
+        let mut errors = failed.clone();
+        if !conflicts.is_empty() {
+            let paths: Vec<&str> = conflicts.iter().map(|c| c.path.as_str()).collect();
+            errors.push(format!(
+                "Not rejected, because the file changed where the agent edited it and a reject would also undo your edits: {}",
+                paths.join(", ")
+            ));
+        }
+        if !unknown_base.is_empty() {
+            errors.push(format!(
+                "Fuigo does not know this file's content before the agent's first edit, so it cannot undo only the agent's changes. Use Undo in the editor or git. The file was left unchanged; if git does not track it, restore it from your own copy: {}",
+                unknown_base.join(", ")
+            ));
+        }
+        ActionResponse {
+            success: errors.is_empty(),
+            error: (!errors.is_empty()).then(|| errors.join(". ")),
+            affected_count: Some(affected_count),
+            conflicts,
+            unknown_base,
+            failed,
+        }
     }
 
     /// Rewrite paths in a list of hunks for display.
@@ -222,6 +350,7 @@ impl HunkTrackerContext {
                     patch: h.patch.clone(),
                     created_at: h.created_at,
                     selected: h.selected,
+                    user_touched: h.user_touched,
                 })
             })
             .collect()
@@ -309,7 +438,10 @@ pub async fn handle(
             // If path is specified, use get_file_hunk_data to get hunks and content together
             let (hunks, baseline, current, baseline_content, current_content) =
                 if let Some(path) = req.path {
-                    let data = ctx.handle.get_file_hunk_data(PathBuf::from(path)).await;
+                    let data = ctx
+                        .handle
+                        .get_file_hunk_data(PathBuf::from(ctx.tracked_path(&path, None).await))
+                        .await;
                     (
                         data.hunks,
                         Some(data.baseline),
@@ -404,6 +536,7 @@ pub async fn handle(
         // ───────────────────────────────────────────────────────────────
         "fuigo/hunk-tracker/hunk-action" => {
             let req = parse_params::<HunkActionRequest>(args)?;
+            let ctx = get_hunk_tracker(agent, req.session_id.as_ref())?;
 
             let action_kind = match req.action.as_str() {
                 "accept" => HunkActionKind::Accept,
@@ -419,18 +552,28 @@ pub async fn handle(
                     hunk_id: req.hunk_id.clone(),
                     action: action_kind,
                 },
+                report_conflicts: true,
             };
             let sid = req.session_id.as_ref().map(|s| s.0.as_ref());
             match ops.dispatch(&op, sid).await {
-                Ok(_) => to_ext_response(Ok(ActionResponse {
-                    success: true,
-                    error: None,
-                    affected_count: Some(1),
-                })),
+                Ok(resp) => {
+                    let refused = !resp.conflicts.is_empty()
+                        || !resp.unknown_base.is_empty()
+                        || !resp.failed.is_empty();
+                    to_ext_response(Ok(ctx.action_response(
+                        usize::from(!refused),
+                        resp.conflicts,
+                        resp.unknown_base,
+                        resp.failed,
+                    )))
+                }
                 Err(e) => to_ext_response(Ok(ActionResponse {
                     success: false,
                     error: Some(e.to_string()),
                     affected_count: None,
+                    conflicts: Vec::new(),
+                    unknown_base: Vec::new(),
+                    failed: Vec::new(),
                 })),
             }
         }
@@ -440,6 +583,7 @@ pub async fn handle(
         // ───────────────────────────────────────────────────────────────
         "fuigo/hunk-tracker/file-action" => {
             let req = parse_params::<FileActionRequest>(args)?;
+            let ctx = get_hunk_tracker(agent, req.session_id.as_ref())?;
 
             let action_kind = match req.action.as_str() {
                 "accept" => HunkActionKind::Accept,
@@ -451,26 +595,35 @@ pub async fn handle(
                 }
             };
             let op = HunkFileActionReq {
-                path: req.path.clone(),
+                path: ctx.tracked_path(&req.path, None).await,
                 action: action_kind,
+                source: req.source,
+                force: req.force,
+                approved: ctx.real_conflicts(req.approved).await,
+                report_conflicts: true,
             };
             let sid = req.session_id.as_ref().map(|s| s.0.as_ref());
             match ops.dispatch(&op, sid).await {
-                Ok(resp) => to_ext_response(Ok(ActionResponse {
-                    success: true,
-                    error: None,
-                    affected_count: Some(resp.affected.len()),
-                })),
+                Ok(resp) => to_ext_response(Ok(ctx.action_response(
+                    resp.affected.len(),
+                    resp.conflicts,
+                    resp.unknown_base,
+                    resp.failed,
+                ))),
                 Err(e) => to_ext_response(Ok(ActionResponse {
                     success: false,
                     error: Some(e.to_string()),
                     affected_count: None,
+                    conflicts: Vec::new(),
+                    unknown_base: Vec::new(),
+                    failed: Vec::new(),
                 })),
             }
         }
 
         "fuigo/hunk-tracker/turn-action" => {
             let req = parse_params::<TurnActionRequest>(args)?;
+            let ctx = get_hunk_tracker(agent, req.session_id.as_ref())?;
 
             let action_kind = match req.action.as_str() {
                 "accept" => HunkActionKind::Accept,
@@ -484,24 +637,32 @@ pub async fn handle(
             let op = HunkTurnActionReq {
                 prompt_index: req.prompt_index,
                 action: action_kind,
+                force: req.force,
+                approved: ctx.real_conflicts(req.approved).await,
+                report_conflicts: true,
             };
             let sid = req.session_id.as_ref().map(|s| s.0.as_ref());
             match ops.dispatch(&op, sid).await {
-                Ok(resp) => to_ext_response(Ok(ActionResponse {
-                    success: true,
-                    error: None,
-                    affected_count: Some(resp.affected.len()),
-                })),
+                Ok(resp) => to_ext_response(Ok(ctx.action_response(
+                    resp.affected.len(),
+                    resp.conflicts,
+                    resp.unknown_base,
+                    resp.failed,
+                ))),
                 Err(e) => to_ext_response(Ok(ActionResponse {
                     success: false,
                     error: Some(e.to_string()),
                     affected_count: None,
+                    conflicts: Vec::new(),
+                    unknown_base: Vec::new(),
+                    failed: Vec::new(),
                 })),
             }
         }
 
         "fuigo/hunk-tracker/all-action" => {
             let req = parse_params::<AllActionRequest>(args)?;
+            let ctx = get_hunk_tracker(agent, req.session_id.as_ref())?;
 
             let action_kind = match req.action.as_str() {
                 "accept" => HunkActionKind::Accept,
@@ -514,18 +675,26 @@ pub async fn handle(
             };
             let op = HunkAllActionReq {
                 action: action_kind,
+                source: req.source,
+                force: req.force,
+                approved: ctx.real_conflicts(req.approved).await,
+                report_conflicts: true,
             };
             let sid = req.session_id.as_ref().map(|s| s.0.as_ref());
             match ops.dispatch(&op, sid).await {
-                Ok(resp) => to_ext_response(Ok(ActionResponse {
-                    success: true,
-                    error: None,
-                    affected_count: Some(resp.affected.len()),
-                })),
+                Ok(resp) => to_ext_response(Ok(ctx.action_response(
+                    resp.affected.len(),
+                    resp.conflicts,
+                    resp.unknown_base,
+                    resp.failed,
+                ))),
                 Err(e) => to_ext_response(Ok(ActionResponse {
                     success: false,
                     error: Some(e.to_string()),
                     affected_count: None,
+                    conflicts: Vec::new(),
+                    unknown_base: Vec::new(),
+                    failed: Vec::new(),
                 })),
             }
         }
@@ -569,6 +738,7 @@ mod tests {
             patch: None,
             created_at: Utc::now(),
             selected: false,
+            user_touched: false,
         })
     }
 
@@ -1015,5 +1185,157 @@ mod tests {
         // Second file: not agent, not staged
         assert!(!files[1].get("isAgentFile").unwrap().as_bool().unwrap());
         assert!(!files[1].get("staged").unwrap().as_bool().unwrap());
+    }
+
+    #[test]
+    fn older_clients_send_no_reject_fields() {
+        let req: super::FileActionRequest =
+            serde_json::from_value(serde_json::json!({ "path": "/a", "action": "reject" }))
+                .expect("old shape");
+        assert_eq!(req.source, super::HunkRejectSource::Agent);
+        assert!(!req.force && req.approved.is_empty());
+    }
+
+    #[tokio::test]
+    async fn forked_session_keeps_a_path_that_only_the_original_project_tracks() {
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = fuigo_hunk_tracker::HunkTrackerActor::spawn(
+            "fork".into(),
+            "/work/tree".into(),
+            event_tx,
+            fuigo_hunk_tracker::TrackingMode::AgentOnly,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        handle.record_agent_write(
+            "/repo/a".into(),
+            "after\n".into(),
+            0,
+            Some("before\n".into()),
+            false,
+        );
+        let ctx = super::HunkTrackerContext {
+            handle,
+            real_cwd: "/work/tree".into(),
+            display_cwd: Some("/repo".into()),
+        };
+        assert_eq!(ctx.tracked_path("/repo/a", None).await, "/repo/a");
+        assert_eq!(ctx.tracked_path("/repo/b", None).await, "/work/tree/b");
+    }
+
+    #[tokio::test]
+    async fn forked_session_maps_display_paths_both_ways_and_refusals_are_not_success() {
+        let ctx = super::HunkTrackerContext {
+            handle: super::HunkTrackerHandle::noop(),
+            real_cwd: "/work/tree".into(),
+            display_cwd: Some("/repo".into()),
+        };
+        let conflict = |path: &str| super::HunkConflictWire {
+            path: path.into(),
+            hash: "h".into(),
+        };
+        assert_eq!(ctx.real_path("/repo/src/a.rs"), "/work/tree/src/a.rs");
+        assert_eq!(ctx.real_path("/elsewhere/a.rs"), "/elsewhere/a.rs");
+        assert_eq!(
+            ctx.real_conflicts(vec![conflict("/repo/a")]).await,
+            vec![conflict("/work/tree/a")]
+        );
+
+        let refused = ctx.action_response(
+            0,
+            vec![conflict("/work/tree/a")],
+            vec!["/work/tree/b".into()],
+            vec!["Failed to write file".into()],
+        );
+        let json = serde_json::to_value(&refused).expect("json");
+        assert_eq!(json["success"], false);
+        assert_eq!(json["conflicts"][0]["path"], "/repo/a");
+        assert_eq!(json["unknownBase"][0], "/repo/b");
+        assert_eq!(json["failed"][0], "Failed to write file");
+        assert!(
+            json["error"]
+                .as_str()
+                .expect("error")
+                .starts_with("Failed to write file. ")
+        );
+        assert!(
+            !json["error"]
+                .as_str()
+                .expect("error")
+                .contains("/work/tree")
+        );
+
+        let done =
+            serde_json::to_value(ctx.action_response(2, vec![], vec![], vec![])).expect("json");
+        assert_eq!(
+            done,
+            serde_json::json!({ "success": true, "affectedCount": 2 })
+        );
+    }
+
+    // Test fixture: two files in a temp dir, not a session folder.
+    #[allow(clippy::disallowed_methods)]
+    #[tokio::test]
+    async fn forked_session_sends_an_approval_to_the_file_it_was_given_for() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (real, shown) = (dir.path().join("work"), dir.path().join("repo"));
+        std::fs::create_dir_all(&real).expect("mkdir");
+        std::fs::create_dir_all(&shown).expect("mkdir");
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = fuigo_hunk_tracker::HunkTrackerActor::spawn(
+            "fork".into(),
+            real.clone(),
+            event_tx,
+            fuigo_hunk_tracker::TrackingMode::AgentOnly,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        for (dir, text) in [(&shown, "original\n"), (&real, "copy\n")] {
+            std::fs::write(dir.join("a"), text).expect("write");
+            handle.record_agent_write(
+                dir.join("a"),
+                text.into(),
+                0,
+                Some("before\n".into()),
+                false,
+            );
+        }
+        let ctx = super::HunkTrackerContext {
+            handle,
+            real_cwd: real.to_string_lossy().into_owned(),
+            display_cwd: Some(shown.to_string_lossy().into_owned()),
+        };
+        let name = shown.join("a").to_string_lossy().into_owned();
+        let approval = |text: &[u8]| super::HunkConflictWire {
+            path: name.clone(),
+            hash: fuigo_hunk_tracker::content_hash(Some(text)),
+        };
+        let paths = |c: Vec<super::HunkConflictWire>| -> Vec<String> {
+            c.into_iter().map(|c| c.path).collect()
+        };
+        assert_eq!(
+            paths(ctx.real_conflicts(vec![approval(b"original\n")]).await),
+            vec![name.clone()]
+        );
+        assert_eq!(
+            paths(ctx.real_conflicts(vec![approval(b"copy\n")]).await),
+            vec![real.join("a").to_string_lossy().into_owned()]
+        );
+    }
+
+    #[test]
+    fn forked_session_failure_reasons_show_the_path_the_user_sees() {
+        let ctx = super::HunkTrackerContext {
+            handle: super::HunkTrackerHandle::noop(),
+            real_cwd: "/work/tree".into(),
+            display_cwd: Some("/repo".into()),
+        };
+        let resp = ctx.action_response(
+            0,
+            vec![],
+            vec![],
+            vec!["Cannot write /work/tree/b: denied".into()],
+        );
+        let json = serde_json::to_value(&resp).expect("json");
+        assert_eq!(json["failed"][0], "Cannot write /repo/b: denied");
+        assert_eq!(json["error"], "Cannot write /repo/b: denied");
     }
 }

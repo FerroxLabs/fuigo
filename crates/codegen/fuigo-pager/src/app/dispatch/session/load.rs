@@ -347,7 +347,7 @@ pub(in crate::app::dispatch) fn dispatch_pick_session(
     if chat_kind {
         return dispatch_load_session(app, session_id, None, true);
     }
-    let local_cwd = app.cwd.to_string_lossy().to_string();
+    let local_cwd = fuigo_paths::path_key(&app.cwd);
     if fuigo_shell::session::resolve_local_session(&session_id, &local_cwd).is_some() {
         return dispatch_load_session(app, session_id, None, false);
     }
@@ -355,7 +355,7 @@ pub(in crate::app::dispatch) fn dispatch_pick_session(
         return dispatch_load_session(
             app,
             session_id,
-            Some(std::path::PathBuf::from(original_cwd)),
+            Some(fuigo_paths::path_from_key(&original_cwd)),
             false,
         );
     }
@@ -946,7 +946,7 @@ pub(in crate::app::dispatch) fn dispatch_pick_content_session(
     if chat_kind {
         return dispatch_load_session(app, session_id, None, true);
     }
-    let local_cwd = app.cwd.to_string_lossy().to_string();
+    let local_cwd = fuigo_paths::path_key(&app.cwd);
     if fuigo_shell::session::resolve_local_session(&session_id, &local_cwd).is_some() {
         return dispatch_load_session(app, session_id, None, false);
     }
@@ -954,7 +954,7 @@ pub(in crate::app::dispatch) fn dispatch_pick_content_session(
         return dispatch_load_session(
             app,
             session_id,
-            Some(std::path::PathBuf::from(original_cwd)),
+            Some(fuigo_paths::path_from_key(&original_cwd)),
             false,
         );
     }
@@ -1240,7 +1240,7 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
         }
         effects.push(Effect::RegisterActiveSession {
             session_id: hydrate_sid,
-            cwd: agent.session.cwd.display().to_string(),
+            cwd: fuigo_paths::path_key(&agent.session.cwd),
         });
         notify_session_ready(&app.notification_service, agent);
         crate::memory_release::release_retained_memory("session-load-replay");
@@ -1696,9 +1696,9 @@ pub(in crate::app::dispatch) fn dispatch_resume_by_query(
     if is_uuid_shaped(&query) {
         return dispatch_load_session(app, query, None, false);
     }
-    let fallback_cwd = app.cwd.to_string_lossy().into_owned();
+    let fallback_cwd = fuigo_paths::path_key(&app.cwd);
     let cwd = get_active_agent_mut(app).map_or(fallback_cwd, |agent| {
-        agent.session.cwd.to_string_lossy().into_owned()
+        fuigo_paths::path_key(&agent.session.cwd)
     });
     let summaries = fuigo_shell::session::persistence::local_summaries_for_cwd_sync(
         &cwd,

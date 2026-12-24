@@ -3645,8 +3645,9 @@ fn tool_media_overlay_exposes_filepath_click_rect() {
     assert_eq!(rect.height, 1);
     assert!(rect.width > 0, "non-degenerate width");
     assert_eq!(
-        rect.x, media.screen_rect.x,
-        "shares the image's content-column x"
+        rect.x + 4,
+        media.screen_rect.x,
+        "the frame starts in the content column (accent and padding to its left), the image one column inside it"
     );
     assert!(
         media.screen_rect.y > rect.y,

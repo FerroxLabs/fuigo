@@ -58,7 +58,12 @@ impl fmt::Display for PathNotFoundHint {
 /// `path` is the resolved (real) filesystem path that failed.
 /// `display_cwd` is the model-facing working directory (for the CWD note).
 #[tracing::instrument(name = "fs.path_not_found_hint", skip_all)]
-pub async fn path_not_found_hint(path: &Path, cwd: &Path, display_cwd: &Path) -> PathNotFoundHint {
+pub async fn path_not_found_hint(
+    path: &Path,
+    cwd: &Path,
+    display_cwd: &Path,
+    deny_globs: &[String],
+) -> PathNotFoundHint {
     let cwd_note = format!(
         "Note: your current working directory is {}",
         display_cwd.display()
@@ -67,10 +72,21 @@ pub async fn path_not_found_hint(path: &Path, cwd: &Path, display_cwd: &Path) ->
     // All filesystem probing runs in a single spawn_blocking.
     let path_owned = path.to_path_buf();
     let cwd_owned = cwd.to_path_buf();
+    let deny_globs = deny_globs.to_vec();
 
     let result = tokio::time::timeout(
         HINT_TIMEOUT,
-        tokio::task::spawn_blocking(move || collect_hints(&path_owned, &cwd_owned)),
+        tokio::task::spawn_blocking(move || {
+            let (suggestion, mut similar) = collect_hints(&path_owned, &cwd_owned);
+            // A name a Read rule hides is not suggested, as list_dir does not list it.
+            let Some(deny) = crate::util::read_deny::ReadDenyFilter::new(&cwd_owned, &deny_globs)
+            else {
+                return (suggestion, similar);
+            };
+            let suggestion = suggestion.filter(|p| !deny.denies(p, p.is_dir()));
+            similar.retain(|p| !deny.denies(p, p.is_dir()));
+            (suggestion, similar)
+        }),
     )
     .await;
 
@@ -116,12 +132,13 @@ pub async fn format_not_found_error(
     cwd: &Path,
     display_cwd: &Path,
     hints_enabled: bool,
+    deny_globs: &[String],
 ) -> String {
     let base = format!("Error: {} does not exist.", display_path.display());
     if !hints_enabled {
         return base;
     }
-    let hint = path_not_found_hint(resolved_path, cwd, display_cwd).await;
+    let hint = path_not_found_hint(resolved_path, cwd, display_cwd, deny_globs).await;
     format!("{base}{hint}")
 }
 
@@ -232,7 +249,7 @@ mod tests {
         let cwd = tmp.path();
         let missing = cwd.join("nonexistent");
 
-        let hint = path_not_found_hint(&missing, cwd, cwd).await;
+        let hint = path_not_found_hint(&missing, cwd, cwd, &[]).await;
 
         assert!(hint.cwd_note.contains(&cwd.display().to_string()));
         assert!(hint.suggestion.is_none());
@@ -249,7 +266,7 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
 
         let bad_path = tmp.path().join("src");
-        let hint = path_not_found_hint(&bad_path, &repo, &repo).await;
+        let hint = path_not_found_hint(&bad_path, &repo, &repo, &[]).await;
 
         assert_eq!(hint.suggestion.as_deref(), Some(target.as_path()));
     }
@@ -260,7 +277,7 @@ mod tests {
         let cwd = tmp.path().to_path_buf();
         let path = cwd.join("some_missing_file.rs");
 
-        let hint = path_not_found_hint(&path, &cwd, &cwd).await;
+        let hint = path_not_found_hint(&path, &cwd, &cwd, &[]).await;
 
         assert!(hint.suggestion.is_none());
     }
@@ -276,7 +293,7 @@ mod tests {
         std::fs::write(repo.join("repo_backup/config"), b"").unwrap();
 
         let bad_path = repo_backup.join("config");
-        let hint = path_not_found_hint(&bad_path, &repo, &repo).await;
+        let hint = path_not_found_hint(&bad_path, &repo, &repo, &[]).await;
 
         assert!(
             hint.suggestion.is_none(),
@@ -292,7 +309,7 @@ mod tests {
         std::fs::create_dir(tmp.path().join("src_old")).unwrap();
 
         let bad_path = tmp.path().join("src");
-        let hint = path_not_found_hint(&bad_path, &repo, &repo).await;
+        let hint = path_not_found_hint(&bad_path, &repo, &repo, &[]).await;
 
         assert!(hint.suggestion.is_some());
         assert!(hint.similar.is_empty());
@@ -307,7 +324,7 @@ mod tests {
         std::fs::write(tmp.path().join("helper_test.rs"), b"").unwrap();
 
         let missing = tmp.path().join("helper");
-        let hint = path_not_found_hint(&missing, tmp.path(), tmp.path()).await;
+        let hint = path_not_found_hint(&missing, tmp.path(), tmp.path(), &[]).await;
 
         let names: Vec<String> = hint
             .similar
@@ -329,7 +346,7 @@ mod tests {
         }
 
         let missing = tmp.path().join("test");
-        let hint = path_not_found_hint(&missing, tmp.path(), tmp.path()).await;
+        let hint = path_not_found_hint(&missing, tmp.path(), tmp.path(), &[]).await;
 
         assert_eq!(hint.similar.len(), MAX_SIMILAR);
     }
@@ -341,7 +358,7 @@ mod tests {
         std::fs::write(tmp.path().join("rs"), b"").unwrap();
 
         let missing = tmp.path().join("helpers_test");
-        let hint = path_not_found_hint(&missing, tmp.path(), tmp.path()).await;
+        let hint = path_not_found_hint(&missing, tmp.path(), tmp.path(), &[]).await;
 
         assert!(
             hint.similar.is_empty(),

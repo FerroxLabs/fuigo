@@ -156,6 +156,8 @@ before logout keeps working until it expires or you sign the session out in your
 ChatGPT or xAI account settings. Other applications, configured API keys, and
 environment variables are unchanged. Logging into another account keeps
 sibling records and selects the new account; configure `account` to pin a model.
+Signing in to Flux Router again replaces the saved key but does not cancel the old one:
+delete it on the [Keys page](https://fluxrouter.ai/home/keys) if you no longer want it to work.
 
 While a subscription model is active, Fuigo's helper models (image description,
 session titles, the auto-mode classifier) also use the subscription unless you chose

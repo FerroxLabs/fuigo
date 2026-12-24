@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -205,6 +205,9 @@ pub struct FileSnapshot {
     /// What the prompt's newest file-tool write left at the path (R-42); `None` = a legacy record, restored as 1.0.50.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<FileIdentity>,
+    /// The path could not be read, or did not hold UTF-8 text: what it held is unknown, never taken for absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
 }
 
 impl FileSnapshot {
@@ -214,6 +217,7 @@ impl FileSnapshot {
             content,
             captured_at: Utc::now(),
             identity: None,
+            unknown: false,
         }
     }
 
@@ -223,6 +227,7 @@ impl FileSnapshot {
             content,
             captured_at: Utc::now(),
             identity: None,
+            unknown: false,
         }
     }
 
@@ -242,6 +247,7 @@ impl FileSnapshot {
             content: self.content.clone(),
             captured_at: self.captured_at,
             identity: self.identity,
+            unknown: self.unknown,
         }
     }
 
@@ -273,6 +279,42 @@ pub struct RewindPoint {
     /// outside the tools. The picker shows the unknown note.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shell_partial: bool,
+    /// Every file-tool write of this prompt, in order, with the git blob ids of what the path held before and after
+    /// it, so a rewind can tell a change made between two writes or windows from Fuigo's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_writes: Vec<ToolWrite>,
+}
+
+/// What a path held, as a git blob id of its raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlobState {
+    Id(String),
+    Absent,
+    /// Unreadable, or not text the tool reported: never equal to anything, never a restore image.
+    Unknown,
+}
+
+impl BlobState {
+    /// The git blob id of `bytes` (the id `git hash-object --no-filters` gives).
+    pub fn of(bytes: &[u8]) -> BlobState {
+        git2::Oid::hash_object(git2::ObjectType::Blob, bytes)
+            .map_or(BlobState::Unknown, |id| BlobState::Id(id.to_string()))
+    }
+
+    /// Whether `self` is known to be the same state as `other` (Unknown never is).
+    pub fn same(&self, other: &BlobState) -> bool {
+        !matches!(self, BlobState::Unknown) && self == other
+    }
+}
+
+/// One file-tool write: when, and what the path held before and after it (session-relative path).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolWrite {
+    pub path: String,
+    pub at: DateTime<Utc>,
+    pub before: BlobState,
+    pub after: BlobState,
 }
 
 /// One workspace tree snapshot window: the trees before and after a prompt's tools ran (F3 §3.1).
@@ -333,6 +375,7 @@ impl RewindPoint {
             shell_windows: Vec::new(),
             shell_ran: false,
             shell_partial: false,
+            tool_writes: Vec::new(),
         }
     }
 
@@ -1021,37 +1064,56 @@ fn scan_rewind_point_metas(path: &Path) -> io::Result<Vec<RewindPointMeta>> {
         #[serde(default)]
         shell_partial: bool,
     }
-    Ok(read_rewind_jsonl_lines::<MetaRow>(path)?
-        .into_iter()
-        .map(|r| RewindPointMeta {
+    let mut metas: Vec<RewindPointMeta> = Vec::new();
+    for r in read_rewind_jsonl_lines::<MetaRow>(path)? {
+        let meta = RewindPointMeta {
             prompt_index: r.prompt_index,
             created_at: r.created_at,
             num_file_snapshots: r.file_snapshots.0,
             num_shell_windows: r.shell_windows.map_or(0, |c| c.0),
             shell_ran: r.shell_ran,
             shell_partial: r.shell_partial,
-        })
-        .collect())
+        };
+        // Rows of one index fold as the full load folds them (shared paths count once there, so this is a lower bound).
+        match metas
+            .iter_mut()
+            .find(|m| m.prompt_index == meta.prompt_index)
+        {
+            Some(m) => {
+                m.num_file_snapshots = m.num_file_snapshots.max(meta.num_file_snapshots);
+                m.num_shell_windows += meta.num_shell_windows;
+                m.shell_ran |= meta.shell_ran;
+                m.shell_partial |= meta.shell_partial;
+            }
+            None => metas.push(meta),
+        }
+    }
+    Ok(metas)
 }
 
 /// Fold rewind points at indices `>= target_index` into the point at `target_index - 1` (the first folded point takes
 /// that index when that prompt saved none), drop the folded points, and return the survivors.
 /// Before-snapshots keep the earliest (via `or_insert`), after-snapshots the latest; shell windows concatenate in prompt
 /// order and `shell_ran` is ORed.
-/// `target_index == 0` clears everything (no predecessor).
+/// `target_index == 0` folds everything into one point with index 0, so a later rewind still undoes those effects.
 ///
 /// Pure (no I/O), so the in-memory tracker and the persistence path that treats the disk as authoritative share it and can't diverge.
 pub fn merge_rewind_points_from(
     mut points: Vec<RewindPoint>,
     target_index: usize,
 ) -> Vec<RewindPoint> {
+    points = fold_same_index(points);
     if target_index == 0 {
-        return Vec::new();
+        let mut all = points.into_iter();
+        let Some(mut first) = all.next() else {
+            return Vec::new();
+        };
+        first.prompt_index = 0;
+        for merged in all {
+            fold_point(&mut first, merged);
+        }
+        return vec![first];
     }
-    points.sort_by_key(|p| p.prompt_index);
-    // Enforce one point per prompt_index, guarding a corrupt/legacy file with duplicate-index lines
-    // The normal append-once-per-prompt flow never hits this
-    points.dedup_by_key(|p| p.prompt_index);
     let split = points.partition_point(|p| p.prompt_index < target_index);
     // Indices >= target_index, ascending (so after-snapshots keep the latest).
     let mut to_merge = points.split_off(split).into_iter();
@@ -1071,26 +1133,60 @@ pub fn merge_rewind_points_from(
     {
         // Consume `to_merge` by value: the large file-content snapshots move into `previous` instead of being cloned
         for merged in to_merge {
-            for (path, snapshot) in merged.file_snapshots {
-                // The earliest before-image wins; the newest write's identity is what a rewind must find (R-42).
-                match previous.file_snapshots.entry(path) {
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        e.get_mut().identity = snapshot.identity
-                    }
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(snapshot);
-                    }
-                }
-            }
-            for (path, snapshot) in merged.after_snapshots {
-                previous.after_snapshots.insert(path, snapshot);
-            }
-            previous.shell_windows.extend(merged.shell_windows);
-            previous.shell_ran |= merged.shell_ran;
-            previous.shell_partial |= merged.shell_partial;
+            fold_point(previous, merged);
         }
     }
     points
+}
+
+/// Sort by prompt index and fold rows that share one (a prompt saved twice, or a folded point a new prompt reused)
+/// into the first of them.
+fn fold_same_index(mut points: Vec<RewindPoint>) -> Vec<RewindPoint> {
+    // Stable: rows of one index stay in file order.
+    points.sort_by_key(|p| p.prompt_index);
+    let mut out: Vec<RewindPoint> = Vec::with_capacity(points.len());
+    for p in points {
+        match out.last_mut() {
+            Some(last) if last.prompt_index == p.prompt_index => fold_point(last, p),
+            _ => out.push(p),
+        }
+    }
+    out
+}
+
+/// Fold the later point `merged` into `previous`: the earliest before-image wins (a later row only fills a vacant
+/// one), the newest write's identity is what a rewind must find, and a later after-image replaces an earlier
+/// one only when the later row wrote that path (a re-read at a later prompt's end is not the agent's write).
+fn fold_point(previous: &mut RewindPoint, merged: RewindPoint) {
+    let wrote: HashSet<String> = merged.tool_writes.iter().map(|w| w.path.clone()).collect();
+    let legacy = merged.tool_writes.is_empty() && previous.tool_writes.is_empty();
+    for (path, snapshot) in merged.file_snapshots {
+        match previous.file_snapshots.entry(path) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if snapshot.identity.is_some() {
+                    e.get_mut().identity = snapshot.identity
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(snapshot);
+            }
+        }
+    }
+    for (path, snapshot) in merged.after_snapshots {
+        let rewrote = path.is_relative() && wrote.contains(path.as_str());
+        if legacy || rewrote || !previous.after_snapshots.contains_key(&path) {
+            previous.after_snapshots.insert(path, snapshot);
+        }
+    }
+    previous.shell_windows.extend(merged.shell_windows);
+    previous.shell_ran |= merged.shell_ran;
+    previous.shell_partial |= merged.shell_partial;
+    // A reject between a prompt's end and its save is in the prompt's row and in its own.
+    for write in merged.tool_writes {
+        if !previous.tool_writes.contains(&write) {
+            previous.tool_writes.push(write);
+        }
+    }
 }
 
 /// The tracker maintains a list of rewind points, one per user prompt.
@@ -1117,6 +1213,8 @@ pub struct FileStateTracker {
     damaged_rows: Arc<Mutex<Vec<DamagedRewindRow>>>,
     /// The session's workspace tree snapshot lifecycle (F3 §3.3), driven by the shell at prompt start, first tool and end.
     shell: Arc<Mutex<super::shell_snapshot::ShellSnapshotSession>>,
+    /// When the running prompt began: a before-image older than this was folded in from an earlier prompt.
+    begun_at: Arc<std::sync::Mutex<Option<DateTime<Utc>>>>,
 }
 
 impl Default for FileStateTracker {
@@ -1133,6 +1231,7 @@ impl FileStateTracker {
             lazy_source: Arc::new(Mutex::new(None)),
             damaged_rows: Arc::new(Mutex::new(Vec::new())),
             shell: Arc::default(),
+            begun_at: Arc::default(),
         }
     }
 
@@ -1145,6 +1244,7 @@ impl FileStateTracker {
             lazy_source: Arc::new(Mutex::new(Some(lazy_path))),
             damaged_rows: Arc::new(Mutex::new(Vec::new())),
             shell: Arc::default(),
+            begun_at: Arc::default(),
         }
     }
 
@@ -1187,10 +1287,15 @@ impl FileStateTracker {
         let damaged = damaged_rewind_rows(&path, &lines);
         {
             let mut points = self.rewind_points.lock().await;
-            for line in lines {
-                if let RewindPointsLine::Point(p) = line {
-                    points.entry(p.prompt_index).or_insert(p);
-                }
+            let rows = lines
+                .into_iter()
+                .filter_map(|line| match line {
+                    RewindPointsLine::Point(p) => Some(p),
+                    RewindPointsLine::Damaged { .. } => None,
+                })
+                .collect();
+            for p in fold_same_index(rows) {
+                points.entry(p.prompt_index).or_insert(p);
             }
         }
         self.damaged_rows.lock().await.extend(damaged);
@@ -1202,6 +1307,7 @@ impl FileStateTracker {
     pub async fn begin_prompt(&self, prompt_index: usize) {
         let mut current = self.current_prompt_index.lock().await;
         *current = Some(prompt_index);
+        *self.begun_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Utc::now());
 
         // Create a new rewind point for this prompt if it doesn't exist
         let mut points = self.rewind_points.lock().await;
@@ -1244,29 +1350,47 @@ impl FileStateTracker {
             *current = None;
         }
 
-        // Capture after-snapshots for all files that were touched
+        let begun_at = self
+            .begun_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        // Capture after-snapshots for all files that were touched. A path folded in from an earlier prompt keeps the
+        // after-image that prompt's writes left: re-reading it now would take a later outside edit for the agent's.
         let paths_to_capture: Vec<FlexiblePath> = {
             let points = self.rewind_points.lock().await;
             if let Some(point) = points.get(&prompt_index) {
-                point.file_snapshots.keys().cloned().collect()
+                point
+                    .file_snapshots
+                    .iter()
+                    .filter(|(path, snap)| {
+                        // A path this prompt wrote is read again, even in a reused point that holds an older row.
+                        let wrote_now = point.tool_writes.iter().any(|w| {
+                            begun_at.is_some_and(|at| w.at >= at)
+                                && path.is_relative()
+                                && w.path == path.as_str().replace('\\', "/")
+                        });
+                        wrote_now
+                            || !(begun_at.is_some_and(|at| snap.captured_at < at)
+                                && point.after_snapshots.contains_key(*path))
+                    })
+                    .map(|(path, _)| path.clone())
+                    .collect()
             } else {
                 vec![]
             }
         };
 
         for flex_path in paths_to_capture {
-            let content = match &flex_path {
-                FlexiblePath::Relative(rel_path) => fs
-                    .try_read_file(rel_path)
-                    .await
-                    .and_then(|opt| opt.map(bytes_to_string).transpose())
-                    .unwrap_or(None),
-                FlexiblePath::Absolute(abs_path) => {
-                    fs.try_read_to_string(abs_path).await.unwrap_or(None)
-                }
+            // Raw bytes: a read error or bytes that are not UTF-8 are unknown, never absent.
+            let read = fs.try_read_file(&flex_path).await;
+            let (content, unknown) = match read.map(|opt| opt.map(bytes_to_string).transpose()) {
+                Ok(Ok(content)) => (content, false),
+                _ => (None, true),
             };
 
-            let snapshot = FileSnapshot::new_flexible(flex_path, content);
+            let mut snapshot = FileSnapshot::new_flexible(flex_path, content);
+            snapshot.unknown = unknown;
 
             let mut points = self.rewind_points.lock().await;
             if let Some(point) = points.get_mut(&prompt_index) {
@@ -1402,6 +1526,33 @@ impl FileStateTracker {
             .identity = identity;
     }
 
+    /// A file tool's write (absolute `path`): what the path held before and after it, for the rewind's continuity
+    /// check. Files outside the CWD are skipped, as their before-images are.
+    pub async fn record_tool_write(
+        &self,
+        prompt_index: usize,
+        path: &Path,
+        cwd: &Path,
+        before: BlobState,
+        after: BlobState,
+    ) {
+        let Ok(rel_path) = RelPathBuf::from_absolute(cwd, path) else {
+            return;
+        };
+        let mut points = self.rewind_points.lock().await;
+        points
+            .entry(prompt_index)
+            .or_insert_with(|| RewindPoint::new(prompt_index))
+            .tool_writes
+            .push(ToolWrite {
+                // Session form (`a/b.rs`) on every platform, as the chain and the saved copies key paths.
+                path: rel_path.as_str().replace('\\', "/"),
+                at: Utc::now(),
+                before,
+                after,
+            });
+    }
+
     /// R-55 (a): a rewind wrote or deleted `now` (absolute paths): every record of them with a known identity now holds
     /// what the rewind left there, so a later rewind (or a retry) still finds the file. R-71 (2): each identity comes
     /// from the rewind's own write (its temp file before the rename) or delete (`Absent`), never a later look at the
@@ -1435,6 +1586,142 @@ impl FileStateTracker {
             }
         }
         rewound
+    }
+
+    /// The user rejected the agent's change and `write` was placed over the file `found`, leaving `identity`: the
+    /// newest prompt that holds the path records it as Fuigo's own write, so a rewind does not take it for an outside
+    /// edit. A change that prompt did not leave (a subagent's, a later command's) is in no before-image, only in a
+    /// command window: the newest prompt with one records the reject then, and the rewind checks it against the window.
+    ///
+    /// A file Fuigo created and someone replaced since stays a replaced one: its identity is all that keeps a rewind
+    /// from deleting it.
+    ///
+    /// An edit of the user's in the file stays one: `before` is what the reject found, and the after-image moves only
+    /// when that was what the prompt left. After an approved whole-file reject nothing of the user's is left in it, so
+    /// the record goes on from the prompt's last known state.
+    ///
+    /// Returns the rows to append to the saved points: none when no prompt has a record of the path (outside the cwd
+    /// too). A prompt still running is saved at its end.
+    pub async fn record_reject_write(
+        &self,
+        cwd: &Path,
+        write: &fuigo_hunk_tracker::RejectWrite,
+        found: Option<FileIdentity>,
+        identity: FileIdentity,
+    ) -> Vec<RewindPoint> {
+        let Ok(rel_path) = RelPathBuf::from_absolute(cwd, &write.path) else {
+            return vec![];
+        };
+        self.ensure_historical_loaded().await;
+        let session_path = rel_path.as_str().replace('\\', "/");
+        let key = FlexiblePath::Relative(rel_path);
+        let replaced = {
+            let points = self.rewind_points.lock().await;
+            let holders = || {
+                points
+                    .values()
+                    .filter_map(|p| Some((p.prompt_index, p.file_snapshots.get(&key)?)))
+            };
+            holders().any(|(_, s)| s.content.is_none())
+                && holders()
+                    .max_by_key(|(prompt, _)| *prompt)
+                    .is_some_and(|(_, s)| s.identity != found)
+        };
+        // A replaced file is recorded as nobody's, not as `found`: the reject's file can get the inode the agent's
+        // had, and a later save by rename the inode the reject frees.
+        let left = if write.approved || !replaced {
+            identity
+        } else {
+            FileIdentity::deleted()
+        };
+        self.note_rewind_writes(cwd, &[(write.path.clone(), left)])
+            .await;
+        let blob = |bytes: Option<&[u8]>| bytes.map_or(BlobState::Absent, BlobState::of);
+        let running = *self.current_prompt_index.lock().await;
+
+        let mut points = self.rewind_points.lock().await;
+        let expected = blob(write.expected.as_deref());
+        let newest = |of: &dyn Fn(&RewindPoint) -> bool| {
+            let prompts = points.values().filter(|p| of(p));
+            prompts.map(|p| p.prompt_index).max()
+        };
+        let holder = newest(&|p| p.file_snapshots.contains_key(&key));
+        let window = newest(&|p| !p.shell_windows.is_empty());
+        // The holder's after-image, and the last state it is known to have left.
+        let (after, last) = match holder.and_then(|prompt| points.get(&prompt)) {
+            None => (None, None),
+            Some(point) => {
+                let after = point.after_snapshots.get(&key).map(|s| {
+                    if s.unknown {
+                        BlobState::Unknown
+                    } else {
+                        blob(s.content.as_deref().map(str::as_bytes))
+                    }
+                });
+                let write = point
+                    .tool_writes
+                    .iter()
+                    .filter(|w| w.path == session_path)
+                    .max_by_key(|w| w.at);
+                let window_end = point.shell_windows.iter().filter_map(|w| w.ended_at).max();
+                let last = match write {
+                    Some(w) if window_end.is_none_or(|end| end < w.at) => Some(w.after.clone()),
+                    _ => after.clone(),
+                };
+                (after, last)
+            }
+        };
+        let left = [&after, &last]
+            .into_iter()
+            .flatten()
+            .any(|s| s.same(&expected));
+        let Some(prompt) = (if left { holder } else { holder.max(window) }) else {
+            return vec![];
+        };
+        let before = match last {
+            Some(last) if write.approved && holder == Some(prompt) => last,
+            _ => expected.clone(),
+        };
+        let Some(point) = points.get_mut(&prompt) else {
+            return vec![];
+        };
+        let tool_write = ToolWrite {
+            path: session_path,
+            at: Utc::now(),
+            before,
+            after: blob(write.new.as_deref().map(str::as_bytes)),
+        };
+        point.tool_writes.push(tool_write.clone());
+        if write.approved || after.is_some_and(|a| a.same(&expected)) {
+            point.set_after_snapshot(FileSnapshot::new_flexible(key.clone(), write.new.clone()));
+        }
+        // The holder too: its record has the new identity.
+        let mut rows = Vec::new();
+        for point in points.values() {
+            let index = point.prompt_index;
+            if running == Some(index) || (index != prompt && holder != Some(index)) {
+                continue;
+            }
+            let mut row = RewindPoint::new(index);
+            row.created_at = point.created_at;
+            row.file_snapshots.extend(
+                point
+                    .file_snapshots
+                    .get_key_value(&key)
+                    .map(|(k, s)| (k.clone(), s.clone())),
+            );
+            row.after_snapshots.extend(
+                point
+                    .after_snapshots
+                    .get_key_value(&key)
+                    .map(|(k, s)| (k.clone(), s.clone())),
+            );
+            if index == prompt {
+                row.tool_writes.push(tool_write.clone());
+            }
+            rows.push(row);
+        }
+        rows
     }
 
     /// The rewind points a file rewind to `target` restores from, or why they cannot all be read.
@@ -1518,7 +1805,12 @@ impl FileStateTracker {
                 .collect()
         };
         if let Some(path) = source.as_ref() {
-            match scan_rewind_point_metas(path) {
+            let scan_path = path.clone();
+            // A file read: off the async worker threads
+            let scanned = tokio::task::spawn_blocking(move || scan_rewind_point_metas(&scan_path))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            match scanned {
                 Ok(scanned) => {
                     for meta in scanned {
                         metas.entry(meta.prompt_index).or_insert(meta);
@@ -2573,12 +2865,23 @@ mod tests {
     // ── pure merge_rewind_points_from branch coverage ────────────────────────
 
     #[test]
-    fn merge_pure_target_zero_clears_all() {
+    fn merge_pure_target_zero_folds_into_prompt_zero() {
+        // A conversation-only rewind to 0 keeps the file effects, folded into one point with index 0, so a later
+        // rewind to 0 still undoes them.
         let pts = vec![
             point_with_files(0, &[("a.rs", "0")]),
-            point_with_files(1, &[("b.rs", "1")]),
+            point_with_files(1, &[("a.rs", "1"), ("b.rs", "1")]),
         ];
-        assert!(merge_rewind_points_from(pts, 0).is_empty());
+        let merged = merge_rewind_points_from(pts, 0);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].prompt_index, 0);
+        let content = |f: &str| {
+            merged[0]
+                .get_snapshot_by_rel(&RelPathBuf::new(f).unwrap())
+                .and_then(|s| s.content.clone())
+        };
+        assert_eq!(content("a.rs"), Some("0".into()));
+        assert_eq!(content("b.rs"), Some("1".into()));
     }
 
     #[test]
@@ -2657,18 +2960,108 @@ mod tests {
         assert_eq!(content(&merged[1], "c.rs"), Some(Some("4".into())));
     }
 
-    #[test]
-    fn merge_pure_dedups_duplicate_indices() {
-        // Two lines with the same prompt_index (corrupt/legacy) collapse to one.
-        let merged = merge_rewind_points_from(
-            vec![
-                point_with_files(0, &[("a.rs", "first")]),
-                point_with_files(0, &[("a.rs", "second")]),
-            ],
-            5,
-        );
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].prompt_index, 0);
+    #[tokio::test]
+    async fn same_index_rows_fold_on_an_unloaded_tracker() {
+        // Two rows with one prompt_index (a folded point a new prompt reused) fold: the earliest before-image wins and
+        // the second row's own files are kept, on the full load and in the picker's scan alike.
+        let file = write_rewind_file(&[
+            point_with_files(0, &[("a.rs", "first")]),
+            point_with_files(0, &[("a.rs", "second"), ("b.rs", "b")]),
+        ]);
+        let tracker = FileStateTracker::with_lazy_source(file.path().to_path_buf());
+        let points = tracker.get_rewind_points().await;
+        assert_eq!(points.len(), 1);
+        let content = |f: &str| {
+            points[0]
+                .get_snapshot_by_rel(&RelPathBuf::new(f).unwrap())
+                .and_then(|s| s.content.clone())
+        };
+        assert_eq!(content("a.rs"), Some("first".into()));
+        assert_eq!(content("b.rs"), Some("b".into()));
+        let metas = scan_rewind_point_metas(file.path()).unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].num_file_snapshots, 2);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_reread_is_not_taken_as_the_agents_write() {
+        // A point folded into prompt 0 keeps the after-image its write left; prompt 0 run again re-reads only what it
+        // touched itself, so a later outside edit is not taken for the agent's.
+        let dir = tempfile::tempdir().unwrap();
+        let fs = AsyncFsWrapper::new(Arc::new(crate::file_system::LocalFs::new(
+            dir.path().to_path_buf(),
+        )));
+        let tracker = FileStateTracker::new();
+        let mut folded = point_with_files(0, &[("a.rs", "before")]);
+        folded.set_after_snapshot(FileSnapshot::new(
+            RelPathBuf::new("a.rs").unwrap(),
+            Some("agent".into()),
+        ));
+        folded
+            .file_snapshots
+            .values_mut()
+            .for_each(|s| s.captured_at = Utc::now() - chrono::Duration::hours(1));
+        tracker.rewind_points.lock().await.insert(0, folded);
+        std::fs::write(dir.path().join("a.rs"), "the user's later edit").unwrap();
+        tracker.begin_prompt(0).await;
+        tracker.end_prompt(&fs, 0).await;
+        let point = tracker.get_rewind_point(0).await.unwrap();
+        let key = FlexiblePath::Relative(RelPathBuf::new("a.rs").unwrap());
+        assert_eq!(point.after_snapshots[&key].content, Some("agent".into()));
+    }
+
+    #[tokio::test]
+    async fn a_reused_prompt_reads_again_what_it_wrote_itself() {
+        // Prompt 0 reused after a rewind to 0 keeps the older row's after-image; this prompt's own write replaces it,
+        // so the next rewind does not take Fuigo's edit for an outside one.
+        let dir = tempfile::tempdir().unwrap();
+        let fs = AsyncFsWrapper::new(Arc::new(crate::file_system::LocalFs::new(
+            dir.path().to_path_buf(),
+        )));
+        let tracker = FileStateTracker::new();
+        let mut folded = point_with_files(0, &[("a.rs", "v0")]);
+        folded.set_after_snapshot(FileSnapshot::new(
+            RelPathBuf::new("a.rs").unwrap(),
+            Some("v1".into()),
+        ));
+        folded
+            .file_snapshots
+            .values_mut()
+            .for_each(|s| s.captured_at = Utc::now() - chrono::Duration::hours(1));
+        tracker.rewind_points.lock().await.insert(0, folded);
+        tracker.begin_prompt(0).await;
+        std::fs::write(dir.path().join("a.rs"), "v2").unwrap();
+        tracker
+            .record_tool_write(
+                0,
+                &dir.path().join("a.rs"),
+                dir.path(),
+                BlobState::of(b"v1"),
+                BlobState::of(b"v2"),
+            )
+            .await;
+        tracker.end_prompt(&fs, 0).await;
+        let point = tracker.get_rewind_point(0).await.unwrap();
+        let key = FlexiblePath::Relative(RelPathBuf::new("a.rs").unwrap());
+        assert_eq!(point.after_snapshots[&key].content, Some("v2".into()));
+    }
+
+    #[tokio::test]
+    async fn a_tool_write_is_keyed_in_session_form() {
+        // A native separator (`src\a.rs` on Windows) is keyed as `src/a.rs`, as the chain and the saved copies are.
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = FileStateTracker::new();
+        tracker
+            .record_tool_write(
+                0,
+                &dir.path().join("src\\a.rs"),
+                dir.path(),
+                BlobState::Absent,
+                BlobState::of(b"x"),
+            )
+            .await;
+        let point = tracker.get_rewind_point(0).await.unwrap();
+        assert_eq!(point.tool_writes[0].path, "src/a.rs");
     }
 
     /// Blank/whitespace and malformed lines are skipped; both readers (full load and meta scan) recover exactly the valid points.

@@ -1501,6 +1501,7 @@ fn a_think_only_chain_reports_one_basis_in_the_prompt_response_meta() {
                     cancel_trigger: None,
                     structured_output: None,
                     tool_overrides: None,
+                    project_trusted: None,
                 },
             );
             let n = |k: &str| {

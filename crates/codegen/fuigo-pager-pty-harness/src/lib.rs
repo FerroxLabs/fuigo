@@ -388,6 +388,12 @@ impl PtyHarness {
         self.pty.is_raw_mode()
     }
 
+    /// Windows has no termios to read, so the raw-mode state is unknown.
+    #[cfg(not(unix))]
+    pub fn is_raw_mode(&self) -> Option<bool> {
+        None
+    }
+
     /// Active terminal modes the child has enabled (bracketed paste, mouse
     /// reporting, alt screen, …), as tracked by the virtual terminal.
     pub fn terminal_modes(&self) -> ptyctl::term::TerminalModes {

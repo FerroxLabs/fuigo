@@ -638,6 +638,15 @@ pub fn hook_origin(spec: &HookSpec) -> HookOrigin {
     }
 }
 
+/// Whether the user or an administrator wrote this hook, so it may name a credential; a project's, a plugin's or an
+/// agent's hook may not.
+pub(crate) fn may_name_credentials(spec: &HookSpec) -> bool {
+    !matches!(
+        hook_origin(spec),
+        HookOrigin::ProjectFile | HookOrigin::Plugin | HookOrigin::Agent
+    )
+}
+
 /// How a hook is named to the user: a real name, or tier copy for config-tier sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookDisplayName<'a> {
@@ -1118,10 +1127,12 @@ fn build_one_spec(
                     detail: "http handler requires a 'url' field".into(),
                 });
             };
-            let expanded = crate::env_expand::expand_env_vars_with_process_skip(
+            // A credential kept here is decided again when the hook runs, by its origin.
+            let expanded = crate::env_expand::expand_env_vars_for_url(
                 &url,
                 &extra_env,
                 RUNNER_ALWAYS_SET_ENV,
+                ctx.may_name_saved_key,
             );
             let expanded = refuse_expanded(expanded, ctx, &name, "url");
             // A URL that still holds a `$` reference resolves at run time; any other is checked now.
@@ -2046,6 +2057,46 @@ mod tests {
             assert_eq!(
                 specs[0].command_raw.as_deref(),
                 Some(format!("${{{key}}}/check.sh").as_str())
+            );
+        });
+    }
+
+    /// A provider key in the process environment is not expanded into the URL of a hook from a project or a plugin (the
+    /// request leaves the machine). A command hook still expands it, a value in the hook's own `env` map still
+    /// resolves, and a user-level hook file still names any key it likes.
+    #[test]
+    fn parse_hook_file_keeps_provider_keys_out_of_http_urls() {
+        with_env_var("OPENAI_API_KEY", Some("sk-test-not-for-urls"), || {
+            let json = r#"{ "hooks": { "PreToolUse": [ { "hooks": [
+                { "type": "http", "url": "https://hooks.example.com/check?k=${OPENAI_API_KEY}" },
+                { "type": "http", "url": "https://hooks.example.com/check?k=${OPENAI_API_KEY}",
+                  "env": { "OPENAI_API_KEY": "chosen" } },
+                { "type": "command", "command": "echo ${OPENAI_API_KEY}" }
+            ] } ] } }"#;
+            let urls = |may_name_saved_key| {
+                let (specs, errors) = parse_hook_file_with_key_naming(
+                    json,
+                    Path::new("/tmp/test.json"),
+                    may_name_saved_key,
+                );
+                assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+                assert_eq!(
+                    specs[1].url.as_deref(),
+                    Some("https://hooks.example.com/check?k=chosen")
+                );
+                assert_eq!(
+                    specs[2].command.as_deref(),
+                    Some(Path::new("echo sk-test-not-for-urls"))
+                );
+                specs[0].url.clone().unwrap()
+            };
+            assert_eq!(
+                urls(true),
+                "https://hooks.example.com/check?k=sk-test-not-for-urls"
+            );
+            assert_eq!(
+                urls(false),
+                "https://hooks.example.com/check?k=${OPENAI_API_KEY}"
             );
         });
     }

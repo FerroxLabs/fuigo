@@ -65,7 +65,7 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
         SessionsCommand::List { limit } => {
             let sessions = fuigo_shell::session::merge::fetch_merged(
                 Some(&client),
-                cwd.to_str(),
+                Some(fuigo_paths::path_key(&cwd).as_str()),
                 fuigo_shell::session::merge::CwdScope::WithSiblings,
                 None,
                 limit,
@@ -87,7 +87,7 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
 
             let req = SessionSearchRequest {
                 query,
-                cwd: Some(cwd.to_string_lossy().to_string()),
+                cwd: Some(fuigo_paths::path_key(&cwd)),
                 limit,
                 offset: 0,
                 include_content: true,

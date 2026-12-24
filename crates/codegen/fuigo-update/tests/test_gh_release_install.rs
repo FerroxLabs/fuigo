@@ -246,6 +246,30 @@ async fn gh_release_install_renames_a_verified_download_into_place() {
     assert!(temp_leftovers().is_empty(), "{:?}", temp_leftovers());
 }
 
+/// A version that failed to start is latched; installing it again through gh-release clears the latch, as the
+/// internal installer does.
+#[tokio::test]
+#[serial]
+async fn gh_release_install_clears_the_start_failure_latch() {
+    if !can_exec_shell_scripts() {
+        eprintln!("skipping: shell scripts cannot execute in this sandbox");
+        return;
+    }
+    let _release = Release::new("0.2.7", &["v0.2.7"]).with_sums(&["0.2.7"]);
+    managed_install("0.2.7");
+    let latch = test_home().join(".update-start-failed");
+    std::fs::write(&latch, "0.2.7\n").unwrap();
+    let mut cfg = make_update_config("stable");
+
+    let result = run_update(true, None, None, &mut cfg, CliUpdateTrigger::UserCommand).await;
+
+    assert_eq!(result.unwrap().as_deref(), Some("0.2.7"));
+    assert!(
+        !latch.exists(),
+        "the latch for the installed version must be cleared"
+    );
+}
+
 /// A download whose bytes do not match the release's `SHA256SUMS`, an asset the file does not list,
 /// a release without `SHA256SUMS`, and an empty download are all refused; the live binary stays.
 #[tokio::test]

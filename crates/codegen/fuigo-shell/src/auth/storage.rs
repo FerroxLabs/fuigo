@@ -1,7 +1,9 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use fuigo_secrets::in_place::{read as read_in_place, rewrite as rewrite_in_place};
 
 use super::model::{API_KEY_SCOPE, AuthMode, AuthStore, FuigoAuth};
 
@@ -65,9 +67,7 @@ pub(crate) fn read_auth_json_strict(auth_file: &Path) -> std::io::Result<AuthSto
 }
 
 fn read_auth_json_with(auth_file: &Path, blank_is_empty: bool) -> std::io::Result<AuthStore> {
-    let mut file = File::open(auth_file)?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
+    let contents = read_in_place(auth_file)?;
 
     // Tighten world-readable copies (hand-restored, umask edge cases, etc.).
     // Best-effort: a chmod failure must not block login/read paths.
@@ -195,24 +195,26 @@ pub(crate) fn read_auth_json_or_empty_recovering_corrupt(
     }
 }
 
-/// Persist `auth.json`, preferring a crash-safe atomic write but falling back to a non-atomic in-place write when the disk is full.
+/// Persist `auth.json` atomically (a temp file, then a rename), so every reader, older versions included, finds a whole
+/// JSON store at all times.
 ///
-/// The atomic path (a temp file, then a rename) needs free space of at least the file size.
-/// The old file and the full temp copy coexist until the rename.
-/// On a nearly-full disk that temp copy can fail with `StorageFull` (ENOSPC) even though the credentials themselves are tiny.
-/// When that happens we retry with an in-place truncate-and-rewrite, which only needs the blocks the old file freed.
+/// Three cases rewrite the store in place instead ([`write_auth_json_in_place`]):
+/// - A strict or minimal session pins the store (Linux, `fuigo_secrets::in_place::pin`): its grant is bound to the file's
+///   inode. Once another window (an older version, which knows no pin) has renamed a new store over it, the session can
+///   still read the store but not write it, and keeps its own renewals in memory.
+/// - The rename is refused and a regular store exists: such a session itself, whose sandbox grants no file beside it.
+/// - The disk is full: the in-place write reuses the old content's blocks.
 ///
-/// The in-place path is non-atomic, with two accepted trade-offs:
-/// - A failed in-place write restores the prior bytes best-effort, so on-disk state ends up no worse than before the attempt.
-/// - Concurrent readers can observe a torn file during the write window; the next read heals it via [`read_auth_json_or_empty_recovering_corrupt`].
-///
-/// Accepting the torn-read window beats persisting nothing, which would leave every concurrent process with a stale, already-revoked token.
+/// Writers are serialised by `auth.json.lock`. A kill during an in-place rewrite leaves the old or the new store for this
+/// version's readers (`fuigo_secrets::in_place`); a failed one restores the prior content best-effort. Invalid JSON (a
+/// kill while the disk is full, a hand edit) is moved aside to `auth.json.corrupt.*` by the next locked writer
+/// ([`read_auth_json_or_empty_recovering_corrupt`]).
 pub(super) fn write_auth_json(auth_file: &Path, auth_store: &AuthStore) -> std::io::Result<()> {
     write_auth_json_with(auth_file, auth_store, write_auth_json_atomic)
 }
 
-/// Dispatch helper: run `atomic`, and on `StorageFull` fall back to an in-place write.
-/// Split out (with `atomic` injectable) so the disk-full fallback is unit-testable without an actually-full filesystem.
+/// Dispatch helper: rewrite a pinned regular store in place; else run `atomic`, and on `PermissionDenied` with an existing regular store, and on `StorageFull`, fall back to
+/// an in-place write. Split out (with `atomic` injectable) so the fallbacks are unit-testable.
 fn write_auth_json_with(
     auth_file: &Path,
     auth_store: &AuthStore,
@@ -232,7 +234,41 @@ fn write_auth_json_with(
             "Launch credentials cannot be saved.",
         ));
     }
+    #[cfg(test)]
+    if WRITE_FAULT_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|p| p == auth_file)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "injected write fault (WRITE_FAULT_PATHS)",
+        ));
+    }
+    // lstat: a symlinked store is never granted by a sandbox, and is not written through
+    let regular = auth_file
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file());
+    // Held across the rename: a session starting meanwhile waits for the new store
+    let unpinned = fuigo_secrets::in_place::unpinned(auth_file);
+    if regular && unpinned.is_none() && write_auth_json_in_place(auth_file, auth_store).is_ok() {
+        return Ok(());
+    }
     match atomic(auth_file, auth_store) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && regular => {
+            write_auth_json_in_place(auth_file, auth_store).inspect_err(|e| {
+                // On record, or a renewal kept only in memory has no cause
+                fuigo_telemetry::unified_log::warn(
+                    "auth: in-place write of auth.json failed; the renewed login is kept in memory only",
+                    None,
+                    Some(serde_json::json!({
+                        "path": auth_file.display().to_string(),
+                        "error": e.kind().to_string(),
+                    })),
+                );
+            })
+        }
         Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
             tracing::warn!(
                 path = %auth_file.display(),
@@ -253,19 +289,24 @@ fn write_auth_json_with(
     }
 }
 
-/// Serialize `auth_store` to `path` (truncate and rewrite), owner-only (0o600) and `fsync`'d.
-/// Shared core of the atomic path (which targets the temp file) and the in-place fallback (which targets `auth.json` directly).
-///
-/// Streams `to_writer_pretty` through a `BufWriter` so the entire JSON string is never held in memory, avoiding OOM under severe memory pressure.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
-)]
+/// The in-place write: `auth_store` serialized over `path`, keeping its inode (`fuigo_secrets::in_place::rewrite`),
+/// owner-only (0o600) and `fsync`'d.
 fn write_store_to(path: &Path, auth_store: &AuthStore) -> std::io::Result<()> {
-    write_store_impl(path, auth_store, false)
+    let json = serde_json::to_vec_pretty(auth_store)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    rewrite_in_place(path, &json)?;
+    // Best-effort after durable content, as in `write_store_impl`; the load path re-tightens on the next read
+    if let Err(e) = crate::util::secure_file::ensure_owner_only_permissions(path) {
+        tracing::warn!(
+            error = %e,
+            path = %path.display(),
+            "auth: failed to ensure owner-only permissions after write"
+        );
+    }
+    Ok(())
 }
 
-/// [`write_store_to`] for a temp file that must not exist yet: created exclusively and without following a symlink
+/// Serialize `auth_store` to a temp file that must not exist yet: created exclusively and without following a symlink
 /// (audit S1-F7), and a failed owner-only tighten is an error, so the caller discards the file instead of publishing
 /// token bytes that other accounts may read.
 fn write_store_to_new(path: &Path, auth_store: &AuthStore) -> std::io::Result<()> {
@@ -317,14 +358,14 @@ fn write_store_impl(path: &Path, auth_store: &AuthStore, fresh: bool) -> std::io
     Ok(())
 }
 
-/// Test-only, path-scoped write faults: `write_auth_json_atomic` fails with `Unsupported` for exactly the `auth.json`
+/// Test-only, path-scoped write faults: `write_auth_json` fails with `Unsupported` for exactly the `auth.json`
 /// paths listed here. A list, each test adding and removing only its own path, so parallel tests in the same process
 /// neither sabotage nor clear each other's fault.
 #[cfg(test)]
 pub(super) static WRITE_FAULT_PATHS: std::sync::Mutex<Vec<PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Test-only: fail every atomic write of `auth_file` until the guard drops.
+/// Test-only: fail every write of `auth_file` until the guard drops.
 #[cfg(test)]
 #[must_use]
 pub(super) fn inject_write_fault(auth_file: &Path) -> impl Drop + use<> {
@@ -351,18 +392,6 @@ pub(super) fn inject_write_fault(auth_file: &Path) -> impl Drop + use<> {
     reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
 )]
 fn write_auth_json_atomic(auth_file: &Path, auth_store: &AuthStore) -> std::io::Result<()> {
-    #[cfg(test)]
-    if WRITE_FAULT_PATHS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|p| p == auth_file)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "injected write fault (WRITE_FAULT_PATHS)",
-        ));
-    }
     // Unique per write (pid and a monotonic seq): two concurrent in-process writers must not share one tmp path
     // The background mint and the proactive refresher can both write at once
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -412,13 +441,12 @@ fn write_auth_json_atomic(auth_file: &Path, auth_store: &AuthStore) -> std::io::
     Ok(())
 }
 
-/// Non-atomic fallback: truncate and rewrite `auth.json` in place.
+/// Rewrite `auth.json` in place (`fuigo_secrets::in_place::rewrite`: crash-safe, never blank, same inode).
 ///
-/// This runs only when [`write_auth_json_atomic`] fails with `StorageFull`.
-/// Opening with truncation first frees the old content's blocks before the new bytes are written.
-/// The write therefore needs only the file size in free space, not the extra full copy the temp-file approach keeps alive.
+/// Runs only where [`write_auth_json`] says the store cannot be renamed over. On a full disk the overwrite reuses the old
+/// content's blocks.
 ///
-/// Truncation is destructive, so the prior bytes are snapshotted first and restored best-effort if the rewrite fails partway.
+/// The prior content is snapshotted first and restored best-effort if the rewrite fails partway.
 /// A failed fallback must not leave an empty or torn file where a parseable (if stale) credential used to be.
 /// A partial file that survives (because even the restore failed) is healed on the next read via [`read_auth_json_or_empty_recovering_corrupt`].
 fn write_auth_json_in_place(auth_file: &Path, auth_store: &AuthStore) -> std::io::Result<()> {
@@ -433,12 +461,12 @@ fn write_auth_json_in_place_with(
 ) -> std::io::Result<()> {
     // Snapshot the prior bytes so a torn/empty write can be rolled back to the previous on-disk credential
     // `prior` is `None` when the file is absent
-    let prior = std::fs::read(auth_file).ok();
+    let prior = read_in_place(auth_file).ok();
     match write(auth_file, auth_store) {
         Ok(()) => Ok(()),
         Err(e) => {
             if let Some(prior) = prior
-                && let Err(restore_err) = restore_prior_bytes(auth_file, &prior)
+                && let Err(restore_err) = restore_prior_bytes(auth_file, prior.as_bytes())
             {
                 tracing::warn!(
                     error = %restore_err,
@@ -453,11 +481,7 @@ fn write_auth_json_in_place_with(
 /// Best-effort rollback: rewrite `bytes` (owner-only, `fsync`'d) after a failed in-place write.
 /// A torn or empty file must not replace the prior credential.
 fn restore_prior_bytes(auth_file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use crate::util::secure_file::open_secure_file;
-
-    let mut file = open_secure_file(auth_file)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    rewrite_in_place(auth_file, bytes)?;
     crate::util::secure_file::ensure_owner_only_permissions(auth_file)?;
     Ok(())
 }
@@ -503,17 +527,34 @@ fn auth_state() -> &'static parking_lot::ReentrantMutex<()> {
 /// write; otherwise a sibling's token rotation landing in between would be rolled back by this write. Waits at most
 /// `AUTH_LOCK_TIMEOUT` and never writes unlocked: a lock it cannot get is an error.
 /// Blocks the calling thread while it waits; async callers use [`store_api_key_async`].
+pub fn store_api_key(fuigo_home: &Path, api_key: &str) -> std::io::Result<()> {
+    store_api_key_from(fuigo_home, api_key, None)
+}
+
+/// [`store_api_key`] for a key the Flux browser sign-in minted: records that, so signing out can revoke it.
+pub fn store_browser_api_key(fuigo_home: &Path, api_key: &str) -> std::io::Result<()> {
+    store_api_key_from(
+        fuigo_home,
+        api_key,
+        Some(super::flux_signin::CLIENT_ID.to_owned()),
+    )
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
 )]
-pub fn store_api_key(fuigo_home: &Path, api_key: &str) -> std::io::Result<()> {
+fn store_api_key_from(
+    fuigo_home: &Path,
+    api_key: &str,
+    minted_for: Option<String>,
+) -> std::io::Result<()> {
     let path = auth_json_path(fuigo_home);
     std::fs::create_dir_all(fuigo_home)?;
     let flock =
         super::manager::lock::lock_auth_file_blocking(&path, super::manager::AUTH_LOCK_TIMEOUT)
             .into_io_result()?;
-    store_api_key_locked(&path, api_key, &flock)
+    store_api_key_locked(&path, api_key, minted_for, &flock)
 }
 
 /// [`store_api_key`] for async callers: waits for the cross-process lock without blocking a runtime thread.
@@ -531,13 +572,24 @@ pub(crate) async fn store_api_key_async(fuigo_home: &Path, api_key: &str) -> std
     )
     .await
     .into_io_result()?;
-    store_api_key_locked(&path, api_key, &flock)
+    store_api_key_locked(&path, api_key, None, &flock)
 }
 
 /// The read-modify-write itself; `_flock` proves the caller holds the cross-process lock.
-fn store_api_key_locked(path: &Path, api_key: &str, _flock: &AuthFileLock) -> std::io::Result<()> {
+fn store_api_key_locked(
+    path: &Path,
+    api_key: &str,
+    minted_for: Option<String>,
+    _flock: &AuthFileLock,
+) -> std::io::Result<()> {
     let _state = auth_state_lock();
     let mut map = read_auth_json_or_empty_recovering_corrupt(path)?;
+    // Saving the same key again (`fuigo/setApiKey` right after a browser sign-in) does not change where it came from.
+    let minted_for = minted_for.or_else(|| {
+        map.get(API_KEY_SCOPE)
+            .filter(|auth| auth.key == api_key)
+            .and_then(|auth| auth.oidc_client_id.clone())
+    });
     map.insert(
         API_KEY_SCOPE.to_owned(),
         FuigoAuth {
@@ -547,6 +599,8 @@ fn store_api_key_locked(path: &Path, api_key: &str, _flock: &AuthFileLock) -> st
             login_generation: map
                 .get(API_KEY_SCOPE)
                 .and_then(|auth| auth.login_generation.clone()),
+            // Only ever set on this scope for a browser-minted key; the token refreshers skip an entry with no refresh token.
+            oidc_client_id: minted_for,
             ..Default::default()
         },
     );
@@ -569,11 +623,15 @@ pub fn clear_api_key(fuigo_home: &Path) -> std::io::Result<()> {
     clear_api_key_locked(&path, &flock)
 }
 
-/// [`clear_api_key`] for async callers.
-pub(crate) async fn clear_api_key_async(fuigo_home: &Path) -> std::io::Result<()> {
+/// [`clear_api_key`] for async callers, which read the key as `saved` before they waited. `Ok(false)`: another key
+/// has been saved since, and it is kept.
+pub(crate) async fn clear_api_key_async(
+    fuigo_home: &Path,
+    saved: Option<&str>,
+) -> std::io::Result<bool> {
     let path = auth_json_path(fuigo_home);
     if !path.exists() {
-        return Ok(());
+        return Ok(true);
     }
     let flock = super::manager::lock::try_lock_auth_file_async(
         &path,
@@ -582,7 +640,11 @@ pub(crate) async fn clear_api_key_async(fuigo_home: &Path) -> std::io::Result<()
     )
     .await
     .into_io_result()?;
-    clear_api_key_locked(&path, &flock)
+    if read_api_key(fuigo_home).is_some_and(|now| Some(now.as_str()) != saved) {
+        return Ok(false);
+    }
+    clear_api_key_locked(&path, &flock)?;
+    Ok(true)
 }
 
 #[allow(
@@ -698,7 +760,7 @@ mod write_fallback_tests {
         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
     }
 
-    /// Simulates an in-place write that truncates the file (destroying the old content, as `open_secure_file` does) and then fails partway.
+    /// Simulates an in-place write that destroys the old content (truncating it) and then fails partway.
     /// This is the torn-write case the rollback must recover from.
     fn fake_truncate_then_fail(path: &Path, _: &AuthStore) -> std::io::Result<()> {
         crate::util::secure_file::open_secure_file(path)?; // truncates to 0 bytes
@@ -777,7 +839,129 @@ mod write_fallback_tests {
         );
     }
 
-    /// Non-ENOSPC errors must propagate unchanged and must NOT trigger the in-place fallback (e.g. a permission error should not write the file).
+    /// A refused temp file (a sandbox that grants only the store) falls back to rewriting the existing store.
+    #[test]
+    fn a_refused_atomic_write_rewrites_an_existing_store_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        std::fs::write(&path, "{}").unwrap();
+        // The same file, whatever happens at the path
+        let open = File::open(&path).unwrap();
+        write_auth_json_with(&path, &sample_store(), fake_permission_denied).unwrap();
+        assert_eq!(read_key(&path).as_deref(), Some("secret-key"));
+        let seen = std::io::read_to_string(open).unwrap();
+        assert_eq!(seen, std::fs::read_to_string(&path).unwrap());
+    }
+
+    /// An ordinary save replaces the store by a rename: the old file is never written to, so a plain-JSON reader (an
+    /// older version) never meets anything but a whole store; nothing is left beside it.
+    #[test]
+    fn an_ordinary_save_renames_and_never_touches_the_old_store() {
+        use std::io::{Read, Seek};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        write_auth_json(&path, &sample_store()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut old = File::open(&path).unwrap();
+        let mut store = sample_store();
+        store.insert(
+            "other-scope".to_owned(),
+            FuigoAuth {
+                key: "k".repeat(600),
+                auth_mode: AuthMode::ApiKey,
+                ..Default::default()
+            },
+        );
+        write_auth_json(&path, &store).unwrap();
+        let mut seen = Vec::new();
+        old.rewind().unwrap();
+        old.read_to_end(&mut seen).unwrap();
+        assert_eq!(seen, before, "the replaced file is untouched");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&store).unwrap()
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["auth.json"]);
+    }
+
+    /// While a sandboxed session pins the store it keeps its inode across writes, longer and shorter; the pin's own open
+    /// file sees each new store.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pinned_store_keeps_its_inode() {
+        use std::io::{Read, Seek};
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        write_auth_json(&path, &sample_store()).unwrap();
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        // What `fuigo_secrets::in_place::pin` holds
+        let mut pin = File::open(&path).unwrap();
+        pin.lock_shared().unwrap();
+        for key in ["k".repeat(600), "short".to_owned()] {
+            let mut store = sample_store();
+            store.insert(
+                "other-scope".to_owned(),
+                FuigoAuth {
+                    key,
+                    auth_mode: AuthMode::ApiKey,
+                    ..Default::default()
+                },
+            );
+            write_auth_json(&path, &store).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino, "inode kept");
+            let mut seen = Vec::new();
+            pin.rewind().unwrap();
+            pin.read_to_end(&mut seen).unwrap();
+            assert_eq!(seen, serde_json::to_vec_pretty(&store).unwrap());
+        }
+    }
+
+    /// A symlinked store (never granted by a sandbox) is not written through by the in-place path.
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_fallback_does_not_follow_a_symlinked_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let target = dir.path().join("elsewhere.json");
+        std::fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = write_auth_json_with(&path, &sample_store(), fake_permission_denied).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+    }
+
+    /// A rewrite killed once its record of the new store is complete, the front half overwritten: every reader gets the new
+    /// store, the corrupt-store recovery leaves the file alone, and the next write leaves plain JSON.
+    #[test]
+    fn a_store_left_by_a_killed_rewrite_reads_as_the_new_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let new = serde_json::to_vec_pretty(&sample_store()).unwrap();
+        let half = new.len() / 2;
+        std::fs::write(
+            &path,
+            [&new[..half], b"old-tail\"}}", b"\x02", &new, b"\x03"].concat(),
+        )
+        .unwrap();
+        assert_eq!(read_key(&path).as_deref(), Some("secret-key"));
+        assert_eq!(read_auth_json_strict(&path).unwrap().len(), 1);
+        assert!(backup_corrupt_auth_file(&path).is_none());
+        let map = read_auth_json_or_empty_recovering_corrupt(&path).unwrap();
+        write_auth_json(&path, &map).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), new);
+        // Anything else that is not JSON is an error for both readers, never an empty (signed-out) store
+        std::fs::write(&path, &new[..half]).unwrap();
+        for result in [read_auth_json(&path), read_auth_json_strict(&path)] {
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    /// Other errors, and a permission error with no store yet, propagate unchanged and must NOT trigger the in-place fallback.
     #[test]
     fn propagates_non_storage_full_errors() {
         let dir = tempfile::tempdir().unwrap();

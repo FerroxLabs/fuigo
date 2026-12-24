@@ -448,6 +448,7 @@ impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
 
         register_entry(&session_id_str, &tool_call_id_str, entry).await;
 
+        let mut background_io = None;
         let result = self
             .run_streaming_loop(
                 &request,
@@ -455,6 +456,7 @@ impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
                 output_state.clone(),
                 exit_notify.clone(),
                 request.output_log.as_ref(),
+                &mut background_io,
             )
             .await;
 
@@ -486,6 +488,7 @@ impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
                     acp::ToolCallId::from(tool_call_id.clone()),
                     command,
                     cwd,
+                    background_io,
                 )
                 .await;
                 deregister_entry(&session_id, &tool_call_id).await;
@@ -504,6 +507,7 @@ impl StreamingLocalTerminalRunner {
         output_state: Arc<Mutex<OutputState>>,
         exit_notify: Arc<tokio::sync::Notify>,
         output_log: Option<&fuigo_session_writer::SessionAppend>,
+        background_io: &mut Option<BackgroundIo>,
     ) -> Result<TerminalRunResult, TerminalError> {
         let (mut stdout, mut stderr) = take_child_io(&child_handle).await?;
 
@@ -537,9 +541,19 @@ impl StreamingLocalTerminalRunner {
         loop {
             // If backgrounded, return early with partial output
             {
-                let state = output_state.lock().await;
+                let mut state = output_state.lock().await;
                 if state.backgrounded {
+                    state.output = output_buf.clone();
+                    state.truncated = truncated;
                     finish_log(file_handle).await;
+                    // Dropping the pipes would lose later output and SIGPIPE the command: the waiter keeps draining.
+                    *background_io = Some(BackgroundIo {
+                        stdout: stdout.take(),
+                        stderr: stderr.take(),
+                        output: output_buf.clone(),
+                        truncated,
+                        limit: request.output_byte_limit,
+                    });
                     return Ok(TerminalRunResult {
                         combined_output: String::from_utf8_lossy(&output_buf).into_owned(),
                         exit_code: None,
@@ -593,6 +607,10 @@ impl StreamingLocalTerminalRunner {
                             if let Some(file) = file_handle && let Err(e) = file.write_all_async(bytes.to_vec()).await {
                                     tracing::warn!("Failed to write stdout to output file: {}", e);
                             }
+                            if truncate_buffer(&mut output_buf, request.output_byte_limit) {
+                                truncated = true;
+                                last_sent_len = 0;
+                            }
                         }
                     }
                 }
@@ -605,6 +623,10 @@ impl StreamingLocalTerminalRunner {
 
                             if let Some(file) = file_handle && let Err(e) = file.write_all_async(bytes.to_vec()).await {
                                     tracing::warn!("Failed to write stderr to output file: {}", e);
+                            }
+                            if truncate_buffer(&mut output_buf, request.output_byte_limit) {
+                                truncated = true;
+                                last_sent_len = 0;
                             }
                         }
                     }
@@ -984,12 +1006,22 @@ async fn wait_background_completion(
     tool_call_id: acp::ToolCallId,
     command: String,
     cwd: String,
+    mut io: Option<BackgroundIo>,
 ) {
     use fuigo_tools::types::output::{BashOutput, ToolOutput};
 
-    // Wait for the process to exit
+    // Wait for the process to exit, reading what it still writes
     loop {
         if let Some(process_status) = try_get_exit_status(&child_handle).await {
+            if let Some(io) = io.as_mut() {
+                // A grandchild may hold the pipes open past the exit: take what is there, for a bounded time.
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                while (io.stdout.is_some() || io.stderr.is_some())
+                    && tokio::time::Instant::now() < deadline
+                {
+                    drain_background_once(io, &output_state, Duration::from_millis(50)).await;
+                }
+            }
             let exit_status = extract_exit_status(process_status);
 
             let (output_buf, truncated) = {
@@ -1044,7 +1076,64 @@ async fn wait_background_completion(
             return;
         }
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        match io.as_mut() {
+            Some(io) if io.stdout.is_some() || io.stderr.is_some() => {
+                drain_background_once(io, &output_state, Duration::from_millis(100)).await;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// The pipes and the output so far of a command that was backgrounded while it ran.
+struct BackgroundIo {
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    output: Vec<u8>,
+    truncated: bool,
+    limit: usize,
+}
+
+/// One read from either pipe (or `wait` passing), with the shared output state updated.
+async fn drain_background_once(
+    io: &mut BackgroundIo,
+    output_state: &Arc<Mutex<OutputState>>,
+    wait: Duration,
+) {
+    let mut out_tmp = [0u8; READ_BUFFER_SIZE];
+    let mut err_tmp = [0u8; READ_BUFFER_SIZE];
+    let out_fut = match io.stdout.as_mut() {
+        Some(s) => Either::Left(s.read(&mut out_tmp)),
+        None => Either::Right(future::pending()),
+    };
+    let err_fut = match io.stderr.as_mut() {
+        Some(s) => Either::Left(s.read(&mut err_tmp)),
+        None => Either::Right(future::pending()),
+    };
+    tokio::pin!(out_fut);
+    tokio::pin!(err_fut);
+    let (chunk, from_stdout) = tokio::select! {
+        result = out_fut.as_mut() => (result, true),
+        result = err_fut.as_mut() => (result, false),
+        () = tokio::time::sleep(wait) => return,
+    };
+    match chunk {
+        Ok(n) if n > 0 => {
+            let bytes = if from_stdout {
+                &out_tmp[..n]
+            } else {
+                &err_tmp[..n]
+            };
+            io.output.extend_from_slice(bytes);
+            if truncate_buffer(&mut io.output, io.limit) {
+                io.truncated = true;
+            }
+            let mut state = output_state.lock().await;
+            state.output = io.output.clone();
+            state.truncated = io.truncated;
+        }
+        _ if from_stdout => io.stdout = None,
+        _ => io.stderr = None,
     }
 }
 
@@ -1098,13 +1187,19 @@ async fn run_output_collector(
             result = stdout_fut.as_mut() => {
                 match result {
                     Ok(0) | Err(_) => stdout = None,
-                    Ok(n) => output_buf.extend_from_slice(&stdout_tmp[..n]),
+                    Ok(n) => {
+                        output_buf.extend_from_slice(&stdout_tmp[..n]);
+                        truncated |= truncate_buffer(&mut output_buf, output_byte_limit);
+                    }
                 }
             }
             result = stderr_fut.as_mut() => {
                 match result {
                     Ok(0) | Err(_) => stderr = None,
-                    Ok(n) => output_buf.extend_from_slice(&stderr_tmp[..n]),
+                    Ok(n) => {
+                        output_buf.extend_from_slice(&stderr_tmp[..n]);
+                        truncated |= truncate_buffer(&mut output_buf, output_byte_limit);
+                    }
                 }
             }
             _ = ticker.tick() => {
@@ -1175,6 +1270,131 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Output between two ticks of a command that exits at once still honours the byte cap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fast_exit_output_over_the_cap_is_truncated_and_flagged() {
+        let runner = StreamingLocalTerminalRunner {
+            notifier: Arc::new(TestNotifier {
+                notifications: Mutex::new(vec![]),
+            }),
+            session_id: acp::SessionId::new(format!("cap-fast-{}", std::process::id())),
+        };
+        let mut request = make_request(
+            &format!("cap-fast-t-{}", std::process::id()),
+            "head -c 50000 /dev/zero | tr '\\0' x",
+        );
+        request.output_byte_limit = 1000;
+        let result = runner.run(request).await.unwrap();
+        assert!(result.truncated);
+        assert!(result.combined_output.len() <= 1000);
+    }
+
+    /// A command backgrounded while it runs keeps its pipes: output written afterwards is kept, and it is not killed
+    /// by SIGPIPE.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backgrounded_command_keeps_its_output_after_it_is_backgrounded() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session = format!("bg-keep-{}", std::process::id());
+                let tool = format!("bg-keep-t-{}", std::process::id());
+                let notifier = Arc::new(TestNotifier {
+                    notifications: Mutex::new(vec![]),
+                });
+                let runner = StreamingLocalTerminalRunner {
+                    notifier: notifier.clone(),
+                    session_id: acp::SessionId::new(session.clone()),
+                };
+                let background = async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    background_terminal(&session, &tool).await;
+                };
+                let (result, ()) = tokio::join!(
+                    runner.run(make_request(&tool, "echo first; sleep 1; echo late")),
+                    background
+                );
+                assert_eq!(result.unwrap().signal.as_deref(), Some("backgrounded"));
+                let mut seen = String::new();
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    seen = notifier
+                        .notifications
+                        .lock()
+                        .await
+                        .iter()
+                        .filter_map(|n| match &n.update {
+                            acp::SessionUpdate::ToolCallUpdate(tu) => {
+                                tu.fields.raw_output.as_ref().map(|v| v.to_string())
+                            }
+                            _ => None,
+                        })
+                        .next_back()
+                        .unwrap_or_default();
+                    if seen.contains("late") {
+                        break;
+                    }
+                }
+                assert!(seen.contains("late"), "{seen}");
+            })
+            .await;
+    }
+
+    /// Output written only after the command is backgrounded (it waits for a file the test creates then) still reaches
+    /// the tool's updates. The marker is assembled by the command, so its text never matches the command line itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_written_after_backgrounding_is_still_collected() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session = format!("bg-gate-{}", std::process::id());
+                let tool = format!("bg-gate-t-{}", std::process::id());
+                let gate = std::env::temp_dir().join(format!("bg-gate-{}", std::process::id()));
+                let _ = std::fs::remove_file(&gate);
+                let notifier = Arc::new(TestNotifier {
+                    notifications: Mutex::new(vec![]),
+                });
+                let runner = StreamingLocalTerminalRunner {
+                    notifier: notifier.clone(),
+                    session_id: acp::SessionId::new(session.clone()),
+                };
+                let command = format!(
+                    "echo first; while [ ! -e '{}' ]; do sleep 0.05; done; printf 'AFTER_%s\\n' BACKGROUND",
+                    gate.display()
+                );
+                let background = async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    background_terminal(&session, &tool).await;
+                };
+                let (result, ()) = tokio::join!(runner.run(make_request(&tool, &command)), background);
+                assert_eq!(result.unwrap().signal.as_deref(), Some("backgrounded"));
+                std::fs::write(&gate, b"").unwrap();
+                let mut seen = String::new();
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    seen = notifier
+                        .notifications
+                        .lock()
+                        .await
+                        .iter()
+                        .filter_map(|n| match &n.update {
+                            acp::SessionUpdate::ToolCallUpdate(tu) => {
+                                tu.fields.raw_output.as_ref().map(|v| v.to_string())
+                            }
+                            _ => None,
+                        })
+                        .next_back()
+                        .unwrap_or_default();
+                    if seen.contains("AFTER_BACKGROUND") {
+                        break;
+                    }
+                }
+                let _ = std::fs::remove_file(&gate);
+                assert!(seen.contains("AFTER_BACKGROUND"), "{seen}");
+            })
+            .await;
     }
 
     #[tokio::test]

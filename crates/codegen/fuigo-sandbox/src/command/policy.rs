@@ -330,7 +330,9 @@ impl SandboxPolicy {
         let mut floor = protected::floor_with_unread(&protected_inputs);
         // R-100 (3): a profile write root above the workspace (the block-outside switch's git root) gets the floor's git
         // entries too: fuigo runs that repository's hooks and reads its config outside any sandbox
-        for repo_root in floored_write_roots(inputs.profile, inputs.workspace_root) {
+        for repo_root in
+            floored_write_roots(inputs.profile, inputs.workspace_root, inputs.user_home)
+        {
             let git = protected::git_floor_at(&protected_inputs, &repo_root);
             floor.protected.extend(git.protected);
             let unread: Vec<_> = git
@@ -430,17 +432,42 @@ impl SandboxPolicy {
 
 /// The profile's absolute `read_write` roots that hold the workspace or are a git repo of their own (R-115 (d): a sibling
 /// extra root), canonical, the workspace itself left out.
-fn floored_write_roots(profile: &crate::SandboxProfile, root: &ServedRoot) -> Vec<PathBuf> {
-    profile
+fn floored_write_roots(
+    profile: &crate::SandboxProfile,
+    root: &ServedRoot,
+    user_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let read_write: Vec<PathBuf> = profile
         .read_write
         .iter()
         .filter(|path| path.is_absolute())
         .map(|path| canonical_path(path))
+        .collect();
+    // A launch below its repository's top whose git dir is granted (not named `.git` for a submodule or a worktree on a
+    // bare common dir) is floored at the top, whose `.git` names the git dir and the common dir
+    let top = crate::git_write_deny::git_layout(root.real(), user_home)
+        .filter(|layout| {
+            read_write
+                .iter()
+                .any(|path| *path == layout.git_dir || *path == layout.common_dir)
+        })
+        .map(|layout| layout.top);
+    let mut roots: Vec<PathBuf> = read_write
+        .into_iter()
+        // A repository's git dir (granted to a launch from its subfolder) is floored at the repository
+        .map(|path| match (path.file_name(), path.parent()) {
+            (Some(name), Some(parent)) if name == ".git" => parent.to_path_buf(),
+            _ => path,
+        })
+        .chain(top)
         .filter(|path| {
             (is_within(root.real(), path) || path.join(".git").symlink_metadata().is_ok())
                 && !is_same_path(path, root.real())
         })
-        .collect()
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 /// The floor plus the hook sources the process-wide profile write-denies (a `hooks-paths` entry

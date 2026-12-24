@@ -149,6 +149,7 @@ impl LockResult {
 /// # Arguments
 ///
 /// * `workspace` - The workspace root path
+/// * `cache_path` - The workspace's index cache file; the lock file sits beside it, never inside the workspace
 /// * `operation` - The type of operation to perform
 ///
 /// # Example
@@ -157,7 +158,7 @@ impl LockResult {
 /// use fuigo_codebase_graph::manager::lock::{try_lock, IndexOperation, LockResult};
 ///
 /// let workspace = Path::new("/path/to/workspace");
-/// match try_lock(workspace, IndexOperation::Build) {
+/// match try_lock(workspace, Path::new("/cache/workspace.bin"), IndexOperation::Build) {
 ///     LockResult::Acquired(guard) => {
 ///         // Do work...
 ///         // Lock is released when guard is dropped
@@ -167,9 +168,9 @@ impl LockResult {
 ///     }
 /// }
 /// ```
-pub fn try_lock(workspace: &Path, operation: IndexOperation) -> LockResult {
+pub fn try_lock(workspace: &Path, cache_path: &Path, operation: IndexOperation) -> LockResult {
     let workspace = canonicalize_workspace(workspace);
-    let lock_file_path = get_lock_file_path(&workspace);
+    let lock_file_path = get_lock_file_path(cache_path);
 
     // Step 1: Check/acquire in-memory lock (fast path for same process)
     if !try_acquire_in_memory_lock(&workspace, operation) {
@@ -223,7 +224,11 @@ pub fn try_lock(workspace: &Path, operation: IndexOperation) -> LockResult {
 /// Check if an operation is currently in progress for a workspace.
 ///
 /// This is a non-blocking check that doesn't acquire any locks.
-pub fn is_operation_in_progress(workspace: &Path, operation: IndexOperation) -> bool {
+pub fn is_operation_in_progress(
+    workspace: &Path,
+    cache_path: &Path,
+    operation: IndexOperation,
+) -> bool {
     let workspace = canonicalize_workspace(workspace);
 
     // Check in-memory first
@@ -239,7 +244,7 @@ pub fn is_operation_in_progress(workspace: &Path, operation: IndexOperation) -> 
 
     // Check file lock for exclusive operations
     if operation.is_exclusive()
-        && let Ok(contents) = std::fs::read_to_string(get_lock_file_path(&workspace))
+        && let Ok(contents) = std::fs::read_to_string(get_lock_file_path(cache_path))
         && let Some((_, pid, started)) = parse_lock_file(&contents)
     {
         let age = SystemTime::now()
@@ -259,10 +264,9 @@ fn canonicalize_workspace(workspace: &Path) -> PathBuf {
     dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf())
 }
 
-/// Get the lock file path for a workspace.
-fn get_lock_file_path(workspace: &Path) -> PathBuf {
-    // Use the cache directory (same as where .goto_index.bin is stored)
-    let cache_path = super::get_cache_path(workspace);
+/// The lock file for a workspace: beside its index cache, which callers keep in the user's cache directory.
+/// Never in the workspace itself, where a cloned repository could commit a link in its place.
+fn get_lock_file_path(cache_path: &Path) -> PathBuf {
     cache_path.with_extension("lock")
 }
 
@@ -376,7 +380,21 @@ fn try_acquire_file_lock(
             .unwrap_or("unknown")
     );
 
-    std::fs::write(lock_path, contents).map_err(|e| (format!("io_error: {}", e), None))
+    write_no_follow(lock_path, &contents).map_err(|e| (format!("io_error: {}", e), None))
+}
+
+/// Write `contents` to `path`, refusing to follow a link someone else put there.
+fn write_no_follow(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)?.write_all(contents.as_bytes())
 }
 
 /// Parse a lock file's contents.
@@ -423,24 +441,62 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// Lock `workspace` with its default cache path.
+    fn lock(workspace: &Path, operation: IndexOperation) -> LockResult {
+        try_lock(
+            workspace,
+            &super::super::get_cache_path(workspace),
+            operation,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lock_file_never_follows_a_link() {
+        let workspace = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let cache_path = cache_dir.path().join("index.bin");
+        let victim = cache_dir.path().join("victim");
+        std::fs::write(&victim, "").unwrap();
+        std::os::unix::fs::symlink(&victim, get_lock_file_path(&cache_path)).unwrap();
+
+        let result = try_lock(workspace.path(), &cache_path, IndexOperation::Build);
+
+        assert!(!result.is_acquired());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "");
+    }
+
+    #[test]
+    fn test_lock_file_sits_beside_the_cache_not_in_the_workspace() {
+        let workspace = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let cache_path = cache_dir.path().join("index.bin");
+
+        let guard = try_lock(workspace.path(), &cache_path, IndexOperation::Build);
+
+        assert!(guard.is_acquired());
+        assert!(cache_dir.path().join("index.lock").exists());
+        assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn test_exclusive_lock_blocks_exclusive() {
         let dir = tempdir().unwrap();
         let workspace = dir.path();
 
         // Acquire first exclusive lock
-        let guard1 = try_lock(workspace, IndexOperation::Build);
+        let guard1 = lock(workspace, IndexOperation::Build);
         assert!(guard1.is_acquired());
 
         // Second exclusive lock should fail
-        let result2 = try_lock(workspace, IndexOperation::Build);
+        let result2 = lock(workspace, IndexOperation::Build);
         assert!(!result2.is_acquired());
 
         // Drop first lock
         drop(guard1);
 
         // Now second should succeed
-        let guard3 = try_lock(workspace, IndexOperation::Build);
+        let guard3 = lock(workspace, IndexOperation::Build);
         assert!(guard3.is_acquired());
     }
 
@@ -450,13 +506,13 @@ mod tests {
         let workspace = dir.path();
 
         // Multiple shared locks should work
-        let guard1 = try_lock(workspace, IndexOperation::Load);
+        let guard1 = lock(workspace, IndexOperation::Load);
         assert!(guard1.is_acquired());
 
-        let guard2 = try_lock(workspace, IndexOperation::Load);
+        let guard2 = lock(workspace, IndexOperation::Load);
         assert!(guard2.is_acquired());
 
-        let guard3 = try_lock(workspace, IndexOperation::Load);
+        let guard3 = lock(workspace, IndexOperation::Load);
         assert!(guard3.is_acquired());
     }
 
@@ -466,11 +522,11 @@ mod tests {
         let workspace = dir.path();
 
         // Acquire exclusive lock
-        let guard1 = try_lock(workspace, IndexOperation::Build);
+        let guard1 = lock(workspace, IndexOperation::Build);
         assert!(guard1.is_acquired());
 
         // Shared lock should fail
-        let result2 = try_lock(workspace, IndexOperation::Load);
+        let result2 = lock(workspace, IndexOperation::Load);
         assert!(!result2.is_acquired());
     }
 
@@ -480,18 +536,18 @@ mod tests {
         let workspace = dir.path();
 
         // Acquire shared lock
-        let guard1 = try_lock(workspace, IndexOperation::Load);
+        let guard1 = lock(workspace, IndexOperation::Load);
         assert!(guard1.is_acquired());
 
         // Exclusive lock should fail
-        let result2 = try_lock(workspace, IndexOperation::Build);
+        let result2 = lock(workspace, IndexOperation::Build);
         assert!(!result2.is_acquired());
 
         // Drop shared lock
         drop(guard1);
 
         // Now exclusive should succeed
-        let guard3 = try_lock(workspace, IndexOperation::Build);
+        let guard3 = lock(workspace, IndexOperation::Build);
         assert!(guard3.is_acquired());
     }
 
@@ -501,10 +557,10 @@ mod tests {
         let dir2 = tempdir().unwrap();
 
         // Locks on different workspaces should be independent
-        let guard1 = try_lock(dir1.path(), IndexOperation::Build);
+        let guard1 = lock(dir1.path(), IndexOperation::Build);
         assert!(guard1.is_acquired());
 
-        let guard2 = try_lock(dir2.path(), IndexOperation::Build);
+        let guard2 = lock(dir2.path(), IndexOperation::Build);
         assert!(guard2.is_acquired());
     }
 
@@ -513,13 +569,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let workspace = dir.path();
 
-        let lock_file = get_lock_file_path(workspace);
+        let lock_file = get_lock_file_path(&super::super::get_cache_path(workspace));
 
         // No lock file initially
         assert!(!lock_file.exists());
 
         // Acquire exclusive lock
-        let guard = try_lock(workspace, IndexOperation::Build);
+        let guard = lock(workspace, IndexOperation::Build);
         assert!(guard.is_acquired());
 
         // Lock file should exist

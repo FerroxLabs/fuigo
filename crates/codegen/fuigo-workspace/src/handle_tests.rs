@@ -101,6 +101,7 @@ fn make_handle_with_factory(
         confine_fs_to_workspace_root,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     let handle = WorkspaceHandle::build(
         config,
@@ -1282,6 +1283,7 @@ fn make_persistent_shell_handle() -> WorkspaceHandle {
         confine_fs_to_workspace_root: false,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     WorkspaceHandle::build(
         config,
@@ -1692,6 +1694,88 @@ async fn fuzzy_change_streams_status_through_sink() {
         "expected alpha_widget in matches, got: {last}"
     );
 }
+/// A new query never finishes on the previous query's results.
+#[tokio::test]
+async fn fuzzy_poll_after_a_new_query_never_returns_the_previous_querys_results() {
+    use crate::file_system::{FuzzyPollOutcome, TargetClientId};
+    let handle = make_handle();
+    let cwd = handle.root_cwd().unwrap();
+    std::fs::write(cwd.join("alpha_widget.rs"), b"").unwrap();
+    std::fs::write(cwd.join("beta_gadget.rs"), b"").unwrap();
+    let search_id = handle
+        .fuzzy_open(Some(cwd.as_path()), None, false, None, TargetClientId::None)
+        .await;
+    let poll_done = |query: &'static str| {
+        let handle = handle.clone();
+        let search_id = search_id.clone();
+        async move {
+            let (min_gen, has_query, version) = handle
+                .fuzzy_change(&search_id, query, false)
+                .await
+                .expect("search should exist");
+            for _ in 0..400 {
+                match handle
+                    .fuzzy_poll(&search_id, min_gen, has_query, version, 50)
+                    .await
+                {
+                    FuzzyPollOutcome::Update(data) => return data,
+                    FuzzyPollOutcome::Pending => {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await
+                    }
+                    FuzzyPollOutcome::Stale | FuzzyPollOutcome::Closed => panic!("search ended"),
+                }
+            }
+            panic!("no results for {query}");
+        }
+    };
+    let first = poll_done("alpha_widget").await;
+    assert!(
+        first
+            .matches
+            .iter()
+            .any(|m| m.path.to_string().contains("alpha_widget"))
+    );
+    let mut second = poll_done("beta_gadget").await;
+    for _ in 0..400 {
+        if second.done {
+            break;
+        }
+        second = poll_done("beta_gadget").await;
+    }
+    let paths: Vec<String> = second.matches.iter().map(|m| m.path.to_string()).collect();
+    assert!(
+        !paths.iter().any(|p| p.contains("alpha_widget")),
+        "the second query returned the first query's matches: {paths:?}"
+    );
+}
+/// Dropping a session evicts the fuzzy pickers it opened.
+#[tokio::test]
+async fn dropping_a_session_evicts_its_fuzzy_search() {
+    use crate::file_system::TargetClientId;
+    let handle = make_handle();
+    let cwd = handle.root_cwd().unwrap();
+    handle.create_session("sess-fz").expect("create session");
+    handle
+        .fuzzy_open(
+            Some(cwd.as_path()),
+            None,
+            false,
+            Some("sess-fz".into()),
+            TargetClientId::None,
+        )
+        .await;
+    assert_eq!(handle.shared.fuzzy_searches.lock().await.active_count(), 1);
+    handle
+        .drop_session("sess-fz", "sess-fz")
+        .expect("drop session");
+    for _ in 0..200 {
+        if handle.shared.fuzzy_searches.lock().await.active_count() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the dropped session's fuzzy search is still open");
+}
 /// Like [`make_handle`] but with `events_enabled = true` and a known `workspace_home` (the returned `TempDir`).
 /// Tests can then read the per-session `events.jsonl`.
 /// The flag goes through the private `build` path, not the env var, so the assertion never races a sibling test's process environment.
@@ -1718,6 +1802,7 @@ pub(crate) fn make_handle_with_events() -> (WorkspaceHandle, tempfile::TempDir) 
         confine_fs_to_workspace_root: false,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     let home = tempfile::tempdir().unwrap();
     let handle = WorkspaceHandle::build(
@@ -2241,7 +2326,7 @@ async fn tool_state_upload_is_noop_when_flag_off() {
         WorkspaceHandle::test_config(cwd, factory),
         queue_home.path().to_path_buf(),
         queue.clone(),
-        false,
+        true,
         false,
         crate::upload::environment::WorkspaceIdentity::default(),
     )
@@ -2358,6 +2443,7 @@ fn make_queue_backed_handle_with_source(
         confine_fs_to_workspace_root: false,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     let home = tempfile::tempdir().expect("workspace home tempdir");
     let policy = fuigo_file_utils::queue::UploadRetryPolicy {
@@ -2475,7 +2561,10 @@ fn spilled_environment_record(home: &std::path::Path) -> String {
     let dir = home.join("upload_queue");
     for entry in std::fs::read_dir(&dir).expect("queue dir").flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.contains("workspace_environment") && !name.ends_with(".meta.json") {
+        if name.contains("workspace_environment")
+            && !name.ends_with(".meta.json")
+            && !name.ends_with(fuigo_file_utils::queue::PAIR_LOCK_SUFFIX)
+        {
             return std::fs::read_to_string(entry.path()).expect("spilled record");
         }
     }
@@ -3220,6 +3309,7 @@ async fn hook_registry_loads_from_settings_file() {
         confine_fs_to_workspace_root: false,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     let handle = WorkspaceHandle::new(config).expect("ok");
     let registry = handle.hook_registry();
@@ -3257,6 +3347,7 @@ async fn hook_registry_loads_from_directory() {
         confine_fs_to_workspace_root: false,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     let handle = WorkspaceHandle::new(config).expect("ok");
     let registry = handle.hook_registry();
@@ -3325,6 +3416,7 @@ async fn hook_load_errors_reported_for_bad_file() {
         confine_fs_to_workspace_root: false,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     let handle = WorkspaceHandle::new(config).expect("construction must still succeed");
     assert!(
@@ -3368,6 +3460,7 @@ async fn hook_registry_global_and_project_sources_merge() {
         confine_fs_to_workspace_root: false,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     let handle = WorkspaceHandle::new(config).expect("ok");
     let registry = handle.hook_registry();
@@ -3398,6 +3491,7 @@ async fn hook_registry_missing_source_is_non_fatal() {
         confine_fs_to_workspace_root: false,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     let handle = WorkspaceHandle::new(config).expect("must not panic on missing source");
     assert!(handle.hook_registry().is_empty());
@@ -3432,6 +3526,7 @@ async fn hook_registry_empty_directory_yields_empty_registry() {
         confine_fs_to_workspace_root: false,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     let handle = WorkspaceHandle::new(config).expect("ok");
     assert!(handle.hook_registry().is_empty());
@@ -4075,6 +4170,7 @@ async fn per_session_hunk_tracker_isolation() {
         "fn main() {}".to_string(),
         0,
         None,
+        true,
     );
     let child_hunks = child.hunk_tracker().get_all_hunks().await;
     assert!(
@@ -8275,6 +8371,7 @@ fn make_handle_with_queue_routing(
         confine_fs_to_workspace_root: false,
         bind_mcp: None,
         sandbox: None,
+        env_policy: None,
     };
     let home = tempfile::tempdir().unwrap();
     let auth: Arc<dyn AuthProvider> = Arc::new(AuthCredential::bearer("test-token"));
@@ -8305,7 +8402,7 @@ fn make_handle_with_queue_routing(
     handle.create_session("main").expect("create main session");
     (handle, queue, home)
 }
-/// [`make_handle_with_queue_routing`] with the legacy (queue-routing off) default used by most tests.
+/// [`make_handle_with_queue_routing`] with the queue on (the server default).
 fn make_handle_with_queue(
     tool_defs_enabled: bool,
 ) -> (
@@ -8313,7 +8410,23 @@ fn make_handle_with_queue(
     Arc<fuigo_file_utils::queue::UploadQueue>,
     tempfile::TempDir,
 ) {
-    make_handle_with_queue_routing(tool_defs_enabled, false)
+    make_handle_with_queue_routing(tool_defs_enabled, true)
+}
+/// `--upload-queue-enabled false` turns the queue off: nothing is enqueued, even with tool definitions on.
+#[tokio::test]
+async fn upload_queue_disabled_enqueues_nothing() {
+    let (handle, queue, _home) = make_handle_with_queue_routing(true, false);
+    handle.emit_workspace_tool_definitions("main");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        queue
+            .stats()
+            .enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "a disabled queue must not be used"
+    );
+    assert_eq!(handle.shared.producer_tasks.len(), 0);
 }
 async fn wait_enqueued(queue: &fuigo_file_utils::queue::UploadQueue, want: u64) {
     use std::sync::atomic::Ordering;
@@ -9389,5 +9502,96 @@ async fn sessfence_r145_persistent_hub_cd_then_rm_asks() {
     assert!(
         rm("rm-2").await.is_err(),
         "the shell's directory is another session's: asks"
+    );
+}
+/// The drain marker's temp file must never follow a symlink planted at its (guessable) name.
+#[cfg(unix)]
+#[test]
+fn write_draining_marker_does_not_follow_a_planted_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim.txt");
+    std::fs::write(&victim, "keep me").unwrap();
+    let marker = dir.path().join("draining");
+    // Plant links at the next several temp names this process would pick.
+    let next = DRAIN_TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+    for seq in next..next + 4 {
+        let mut name = marker.as_os_str().to_owned();
+        name.push(format!(".{}.{seq}.draining.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, std::path::PathBuf::from(name)).unwrap();
+    }
+    write_draining_marker(&marker, 7);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "7");
+}
+/// Windows paths are case-insensitive: the workspace root spelled in another case is the same root.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_path_under_the_root_in_another_case_is_inside_on_windows() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), b"x").unwrap();
+    let canonical_root = dunce::canonicalize(root.path()).unwrap();
+    let other_case = format!("{}\\a.txt", root.path().display()).to_uppercase();
+    let resolved =
+        WorkspaceHandle::resolve_path_within_root(&other_case, root.path(), &canonical_root)
+            .await
+            .expect("the same root in another case is inside");
+    assert!(resolved.to_string_lossy().to_uppercase().ends_with("A.TXT"));
+    let outside = std::env::temp_dir().join("elsewhere.txt");
+    assert!(
+        WorkspaceHandle::resolve_path_within_root(
+            outside.to_str().unwrap(),
+            root.path(),
+            &canonical_root
+        )
+        .await
+        .is_err()
+    );
+}
+/// An ended session stays published until its final status reached the hub, even when every send of a cycle failed.
+#[test]
+fn ended_session_stays_published_until_its_final_status_is_sent() {
+    assert!(keep_published_session(true, false));
+    assert!(
+        keep_published_session(false, false),
+        "a failed final send keeps it"
+    );
+    assert!(!keep_published_session(false, true));
+}
+
+/// The language servers a workspace starts get the configured `[shell_environment_policy]`, not the default one.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_language_servers_start_under_the_configured_env_policy() {
+    let factory = Arc::new(TestSessionContextFactory::new());
+    let root = factory.temp.path().to_path_buf();
+    let marker = root.join("lsp-policy-marker");
+    std::fs::create_dir_all(root.join(".fuigo")).unwrap();
+    let script = format!(
+        "[ \"$LSP_POLICY_MARK\" = on ] && printf 1 > '{}'",
+        marker.display()
+    );
+    let servers = serde_json::json!({ "probe": {
+        "command": "/bin/sh",
+        "args": ["-c", script],
+        "extensions": { ".ts": "typescript" },
+        "startupTimeout": 5000
+    } });
+    std::fs::write(root.join(".fuigo/lsp.json"), servers.to_string()).unwrap();
+    let mut config = WorkspaceHandle::test_config(root, factory);
+    config.env_policy = Some(fuigo_tools::util::ShellEnvironmentPolicy {
+        set: [("LSP_POLICY_MARK".to_string(), "on".to_string())].into(),
+        ..Default::default()
+    });
+    let _handle = WorkspaceHandle::new(config).expect("workspace handle");
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&marker).ok().as_deref(),
+        Some("1"),
+        "the language server did not get the configured policy"
     );
 }

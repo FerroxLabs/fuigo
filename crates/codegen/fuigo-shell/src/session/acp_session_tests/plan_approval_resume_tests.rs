@@ -1118,6 +1118,17 @@ async fn a_prompt_right_behind_restore_plan_approval_waits_for_the_review() {
                     super::startup_tasks_tests::spawn_run_session(actor.clone(), event_rx);
                 let (respond_to, _result_rx) = tokio::sync::oneshot::channel();
                 if trigger == "reorder" {
+                    // Startup kicks the queue once MCP init is done. Let that find it empty: a row queued earlier could
+                    // start before the loop reads its first command.
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    cmd_tx
+                        .send(SessionCommand::GetToolOverrides { respond_to: tx })
+                        .unwrap();
+                    rx.await.unwrap();
+                    actor.ensure_mcp_tools_initialized().await;
+                    for _ in 0..20 {
+                        tokio::task::yield_now().await;
+                    }
                     queue_row(&actor, "user-row").await;
                 }
                 // Both sent before the loop runs: the hold must be in place when the next arm tries to start the queue.

@@ -416,3 +416,20 @@ fn the_typed_code_reads_crockford_look_alikes() {
     }
     panic!("no code with a 0 or a 1 in 200 attempts");
 }
+
+#[test]
+fn a_new_machine_name_with_a_bidi_control_is_refused() {
+    assert!(MachinePairing::offer(ctx(A_M, A_E, "De\u{202E}sk"), NOW, RELAY).is_err());
+    // A paste naming the other machine with a bidi control: same length as "Desk", so only the name changes.
+    let (_a, paste) = MachinePairing::offer(ctx(A_M, A_E, "Desk"), NOW, RELAY).expect("offer");
+    let body = paste.strip_prefix(PASTE_PREFIX).expect("prefix");
+    let mut decoded = URL_SAFE_NO_PAD.decode(body).expect("base64");
+    let at = decoded.len() - 4;
+    assert_eq!(&decoded[at..], b"Desk");
+    decoded[at..].copy_from_slice("D\u{202E}".as_bytes());
+    let bidi = format!("{PASTE_PREFIX}{}", URL_SAFE_NO_PAD.encode(&decoded));
+    assert_eq!(
+        PeerOffer::decode(&bidi, RELAY, NOW).err(),
+        Some(PairError::InvalidOffer)
+    );
+}

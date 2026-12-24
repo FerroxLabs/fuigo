@@ -116,7 +116,7 @@ When Auto mode does ask, the prompt carries why (`_meta.autoReview`): the trigge
 
 ### Disable always-approve (administrators)
 
-Organizations can prevent always-approve from being enabled via CLI, TUI, or `/always-approve`. Set this in the system-wide `/etc/fuigo/requirements.toml`, or serve it from your console (Fuigo keeps its synced copy at `~/.fuigo/requirements.toml`; a hand-made file there is moved aside, not applied):
+Organizations can prevent always-approve from being enabled via CLI, TUI, or `/always-approve`. Set this in the system-wide `/etc/fuigo/requirements.toml`, or serve it from your console (Fuigo keeps its synced copy at `~/.fuigo/requirements.toml`; a file you write there yourself applies only while no organization manages this Fuigo, and an organization's sync replaces it after saving a backup):
 
 ```toml
 [ui]

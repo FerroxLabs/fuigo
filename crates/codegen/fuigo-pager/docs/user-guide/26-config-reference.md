@@ -31,7 +31,7 @@ Run `fuigo inspect` or `fuigo inspect --json` to see which files and values won.
 
 User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/config.toml`; Windows `%USERPROFILE%\.fuigo\config.toml`). Project-scoped overrides live in `.fuigo/config.toml` and only contribute `[mcp_servers]`, `[plugins]`, `[permission]`, and `[mcp] max_output_bytes`.
 
-**Requirements** marks whether the same key can be set in `requirements.toml`: `pin` cannot be overridden (including env and CLI where the resolver honors the pin); `yes` is accepted in that file; `—` is not read from `requirements.toml`. **Managed** marks whether a fleet `managed_config.toml` value stands (`fleet`) or the user's file wins (`user`).
+**Requirements** marks whether the same key can be set in `requirements.toml`: `pin` cannot be overridden, by the environment or a flag either, except that something which only switches a feature off for one run still does (`--no-memory`, `--no-subagents`, `FUIGO_DISABLE_AUTOUPDATER`), and `FUIGO_DISABLE_API_KEY_AUTH` and the version-bound variables (`FUIGO_MINIMUM_VERSION`, `FUIGO_MAXIMUM_VERSION`, `FUIGO_REQUIRED_MINIMUM_VERSION`, `FUIGO_REQUIRED_MAXIMUM_VERSION`) can make a pin stricter, never looser; `yes` is accepted in that file and beats the other files, but not an environment variable or a flag; `—` is not read from `requirements.toml`. **Managed** marks whether a fleet `managed_config.toml` value stands (`fleet`) or the user's file wins (`user`).
 
 ### `agent`
 
@@ -104,7 +104,7 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
 | `cli.auto_update` | `boolean` | `pin` | `user` | Check for CLI updates on launch. Also FUIGO_DISABLE_AUTOUPDATER to suppress. |
-| `cli.channel` | `stable / alpha` | `pin` | `user` | Release channel preference. |
+| `cli.channel` | `stable / alpha` | `yes` | `user` | Release channel preference. `fuigo update --alpha`, `--stable` and `--enterprise` win over it. |
 | `cli.installer` | `string` | `—` | `user` | Which installer last set up this CLI, used to pick the update path. |
 | `cli.maximum_version` | `string` | `pin` | `user` | Highest CLI version that still runs without a hard block. Also FUIGO_MAXIMUM_VERSION. |
 | `cli.minimum_version` | `string` | `pin` | `user` | Lowest CLI version that still runs without a hard block. Also FUIGO_MINIMUM_VERSION. |
@@ -114,7 +114,7 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `cli.session_picker_grouped` | `boolean` | `yes` | `user` | Group sessions by repo in the picker and CLI listings. |
 | `cli.session_registry` | `boolean` | `yes` | `user` | Participate in the cross-process session registry. |
 | `cli.show_tips` | `boolean` | `pin` | `user` | Startup tips. |
-| `cli.use_leader` | `boolean` | `pin` | `user` | Use the leader process for config reload and MCP watches. |
+| `cli.use_leader` | `boolean` | `yes` | `user` | Use the leader process for config reload and MCP watches. `--leader` and `--no-leader` win over it. |
 | `cli.worktree_type` | `string` | `yes` | `user` | Worktree implementation preference. |
 
 ### `compat`
@@ -233,7 +233,7 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `features.repo_status_in_system_prompt` | `boolean` | `pin` | `user` | Enable or disable `repo_status_in_system_prompt`. Default true. Also `FUIGO_REPO_STATUS_IN_SYSTEM_PROMPT`. |
 | `features.rewind_shell_snapshots` | `boolean` | `pin` | `user` | Enable or disable `rewind_shell_snapshots`. Default false. Also `FUIGO_REWIND_SHELL_SNAPSHOTS`. |
 | `features.session_recap` | `boolean` | `pin` | `user` | Enable or disable `session_recap`. Default true. Also `FUIGO_SESSION_RECAP`. |
-| `features.dashboard_registry` | `boolean` | `pin` | `user` | List this Fuigo's sessions on other same-user dashboards (`/dashboard`), which can also stop a turn here. Separate from peer messaging: with only this on, nothing is sent or delivered. Default true. Also `FUIGO_DASHBOARD_REGISTRY`. False hides this process from other dashboards. |
+| `features.dashboard_registry` | `boolean` | `pin` | `user` | List this Fuigo's sessions on other same-user dashboards (`/dashboard`), which can also stop a turn here. Separate from peer messaging: with only this on, nothing is sent or delivered. Default true for interactive sessions (the TUI and the leader); headless runs, `fuigo agent stdio` and `fuigo agent serve` are listed only when this is set to true. Also `FUIGO_DASHBOARD_REGISTRY`. False hides this process from other dashboards. |
 | `features.session_search` | `boolean` | `pin` | `user` | Enable or disable `session_search`. Default true. Also `FUIGO_SESSION_SEARCH`. |
 | `features.subagent_model_inheritance` | `boolean` | `pin` | `user` | Every subagent uses the parent model: the `task` tool no longer offers a `model` argument and refuses one. Default false. Also `FUIGO_SUBAGENT_MODEL_INHERITANCE`. Applies to sessions started after the change. |
 | `features.subagent_worktree_snapshot` | `boolean` | `pin` | `user` | Enable or disable `subagent_worktree_snapshot`. Default false. Also `FUIGO_SUBAGENT_WORKTREE_SNAPSHOT`. |
@@ -440,7 +440,7 @@ A paused workflow survives a restart. Automatic resume requires a trusted folder
 | --- | --- | --- | --- | --- |
 | `models.agent_type` | `string` | `yes` | `user` | Fallback agent_type for models without a per-model override. |
 | `models.allowed_models` | `string[]` | `pin` | `user` | Glob allowlist for the model picker, default, and `-m`. Empty means no restriction. A `requirements.toml` pin replaces the user's list (it matches model ids, not your `[model.*]` names), and choosing a model outside it is refused everywhere (`-m`, `/model`, ACP `session/set_model`, the configured default, and subagent models from `[subagents.models]`, agent definitions, goal/persona overrides and resume, which inherit the parent model instead). A pinned value that is not a list of strings allows no model. |
-| `models.default` | `string` | `pin` | `user` | Model used for new sessions. Also `FUIGO_DEFAULT_MODEL`, `--model`, `-m`. |
+| `models.default` | `string` | `yes` | `user` | Model used for new sessions. Also `FUIGO_DEFAULT_MODEL`, `--model`, `-m`, which win over a value in `requirements.toml`; to restrict the choice, pin `models.allowed_models`. |
 | `models.default_reasoning_effort` | `string` | `yes` | `user` | Default reasoning effort for the default model when the model supports it. |
 | `models.disabled_models` | `string[]` | `yes` | `user` | Remove these model IDs from the catalog. Wins over `hidden_models`. |
 | `models.extra_headers` | `map<string,string>` | `yes` | `user` | Request headers applied to every model; per-model keys win. |
@@ -455,7 +455,7 @@ A paused workflow survives a restart. Automatic resume requires a trusted folder
 | `models.stream_tool_calls` | `boolean` | `yes` | `user` | Global tool-call streaming request shape; some BYOK endpoints need false. |
 | `models.temperature` | `number` | `yes` | `user` | Global sampling temperature default when a model leaves it unset. |
 | `models.top_p` | `number` | `yes` | `user` | Global top_p default when a model leaves it unset. |
-| `models.web_search` | `string` | `pin` | `user` | Model used by the client `web_search` tool. Also `FUIGO_WEB_SEARCH_MODEL`. |
+| `models.web_search` | `string` | `yes` | `user` | Model used by the client `web_search` tool. Also `FUIGO_WEB_SEARCH_MODEL`, which wins over a value in `requirements.toml`. |
 
 ### `network`
 
@@ -712,7 +712,7 @@ The **Managed** column on the tables above is the per-key answer: `fleet` means 
 
 ## requirements.toml
 
-`requirements.toml` is an admin-enforced file. Locations: `$FUIGO_HOME/requirements.toml` (signed cache) then `/etc/fuigo/requirements.toml`, then macOS MDM `ai.x.grok`. The **Requirements** column on the `config.toml` tables lists every `config.toml` key this file accepts (`pin` or `yes`). Omitted keys stay unconstrained.
+`requirements.toml` is an admin-enforced file. Locations: `$FUIGO_HOME/requirements.toml` (signed cache) then `/etc/fuigo/requirements.toml`, then macOS MDM `ai.x.grok`. A `requirements.toml` or `managed_config.toml` you write in `$FUIGO_HOME` yourself applies on every start while no organization manages this Fuigo; once one does, its sync replaces the file after saving a backup (`<name>.user-<time>.bak`). For a system-wide setting, use `/etc/fuigo/requirements.toml`. The **Requirements** column on the `config.toml` tables lists every `config.toml` key this file accepts (`pin` or `yes`). Omitted keys stay unconstrained.
 
 These keys exist only in `requirements.toml`:
 

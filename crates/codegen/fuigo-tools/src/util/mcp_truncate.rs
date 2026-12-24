@@ -22,11 +22,11 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use fuigo_tool_runtime::ToolCallContext;
-
 use crate::types::output::{MCPOutputDetails, ToolOutput};
 use crate::types::tool::ToolKind;
-use crate::util::base64_images::{ExtractionResult, extract_base64_images};
+use crate::util::base64_images::{
+    ExtractionResult, IMAGE_CONTENT_PLACEHOLDER, extract_base64_images,
+};
 use crate::util::query_tools::{QueryTools, examples_clause};
 use crate::util::truncate::format_bytes;
 
@@ -138,7 +138,7 @@ impl McpDumpKind {
 }
 
 /// Resolved settings for truncating one MCP payload (inline limit, dump dir,
-/// shell tool name, call id). Build with [`McpTruncateContext::from_tool_ctx`].
+/// shell tool name, call id). Build with [`McpTruncateContext::from_resources`].
 pub struct McpTruncateContext {
     pub(crate) max_output_bytes: usize,
     pub(crate) session_folder: Option<PathBuf>,
@@ -153,47 +153,33 @@ pub struct McpTruncateContext {
 }
 
 impl McpTruncateContext {
-    pub async fn from_tool_ctx(ctx: &ToolCallContext, tool_key: &str) -> Self {
-        let call_id = ctx.call_id.as_str().to_string();
+    pub(crate) async fn from_resources(
+        resources: &crate::types::resources::SharedResources,
+        call_id: &str,
+        tool_key: &str,
+    ) -> Self {
         let resolved_default = mcp_max_output_bytes();
-        match crate::types::tool_metadata::shared_resources(ctx) {
-            Ok(res) => {
-                let guard = res.lock().await;
-                let max_output_bytes = guard
-                    .get::<crate::types::resources::TruncationCfg>()
-                    .map(|cfg| cfg.0.mcp_max_output_bytes_for(tool_key, resolved_default))
-                    .unwrap_or(resolved_default);
-                let session_folder = guard
-                    .get::<crate::types::resources::SessionFolder>()
-                    .map(|f| f.0.clone());
-                let session_writer = guard
-                    .get::<crate::types::resources::SessionFolderWriter>()
-                    .map(|w| w.0.clone());
-                let shell_tool = guard
-                    .get::<crate::types::template_renderer::TemplateRenderer>()
-                    .and_then(|r| r.tool_for_kind(ToolKind::Execute))
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "bash".to_string());
-                let inline_previews = guard
-                    .get::<crate::types::resources::InlineImagePreviews>()
-                    .is_some_and(|f| f.0.load(std::sync::atomic::Ordering::Relaxed));
-                Self {
-                    max_output_bytes,
-                    session_folder,
-                    session_writer,
-                    shell_tool,
-                    call_id,
-                    inline_previews,
-                }
-            }
-            Err(_) => Self {
-                max_output_bytes: resolved_default,
-                session_folder: None,
-                session_writer: None,
-                shell_tool: "bash".to_string(),
-                inline_previews: false,
-                call_id,
-            },
+        let guard = resources.lock().await;
+        Self {
+            max_output_bytes: guard
+                .get::<crate::types::resources::TruncationCfg>()
+                .map(|cfg| cfg.0.mcp_max_output_bytes_for(tool_key, resolved_default))
+                .unwrap_or(resolved_default),
+            session_folder: guard
+                .get::<crate::types::resources::SessionFolder>()
+                .map(|f| f.0.clone()),
+            session_writer: guard
+                .get::<crate::types::resources::SessionFolderWriter>()
+                .map(|w| w.0.clone()),
+            shell_tool: guard
+                .get::<crate::types::template_renderer::TemplateRenderer>()
+                .and_then(|r| r.tool_for_kind(ToolKind::Execute))
+                .map(str::to_string)
+                .unwrap_or_else(|| "bash".to_string()),
+            call_id: call_id.to_string(),
+            inline_previews: guard
+                .get::<crate::types::resources::InlineImagePreviews>()
+                .is_some_and(|f| f.0.load(std::sync::atomic::Ordering::Relaxed)),
         }
     }
 }
@@ -213,9 +199,36 @@ fn sanitized_stem(call_id: &str) -> String {
         .collect()
 }
 
+/// Save a full output as `mcp/<stem>.<ext>`, or `<stem>-2.<ext>`, `-3` and on when the name is taken, and return the
+/// name used. Never overwrites: call ids can repeat in a session, and the earlier result still points at its file.
+async fn save_dump(
+    writer: fuigo_session_writer::SessionWriter,
+    stem: String,
+    ext: &'static str,
+    bytes: Vec<u8>,
+) -> std::io::Result<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        let mut n = 1usize;
+        loop {
+            let name = match n {
+                1 => format!("{stem}.{ext}"),
+                n => format!("{stem}-{n}.{ext}"),
+            };
+            let rel = PathBuf::from("mcp").join(name);
+            match writer.create_new_sync(&rel, &bytes) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                written => return written.map(|()| rel),
+            }
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// Truncate `text` in place when over the limit, dumping the full payload to
-/// the session `mcp/` dir (when available) with a pointer appended.
-async fn truncate_mcp_text(text: &mut String, trunc_ctx: &McpTruncateContext) {
+/// the session `mcp/` dir (when available) with a pointer appended. `images` is how many were extracted from
+/// `text`: placeholders the cut removed are put back, since the pager counts them to find the saved previews.
+async fn truncate_mcp_text(text: &mut String, images: usize, trunc_ctx: &McpTruncateContext) {
     if text.len() <= trunc_ctx.max_output_bytes {
         return;
     }
@@ -223,22 +236,12 @@ async fn truncate_mcp_text(text: &mut String, trunc_ctx: &McpTruncateContext) {
     let total_bytes = text.len();
     let kind = McpDumpKind::classify(text.as_str());
 
-    let dump_rel = PathBuf::from("mcp").join(format!(
-        "{}.{}",
-        sanitized_stem(&trunc_ctx.call_id),
-        kind.extension()
-    ));
-    let output_file_path = trunc_ctx
-        .session_folder
-        .as_ref()
-        .map(|folder| folder.join(&dump_rel));
-
-    let file_hint = if let Some(ref path) = output_file_path {
-        // The full MCP output is session content: `<session>/mcp/` 0700 and the dump 0600 (P150, S14). It replaces a
-        // dump of the same call, as before.
+    let stem = sanitized_stem(&trunc_ctx.call_id);
+    let file_hint = if let Some(folder) = &trunc_ctx.session_folder {
+        // The full MCP output is session content: `<session>/mcp/` 0700 and the dump 0600 (P150, S14).
         let bytes = text.as_bytes().to_vec();
         let written = if let Some(writer) = &trunc_ctx.session_writer {
-            writer.replace_atomic(dump_rel, bytes).await
+            save_dump(writer.clone(), stem, kind.extension(), bytes).await
         } else {
             // Never written by path: the dump is skipped (warned below) and the output stays inline-truncated.
             drop(bytes);
@@ -248,10 +251,14 @@ async fn truncate_mcp_text(text: &mut String, trunc_ctx: &McpTruncateContext) {
             ))
         };
         match written {
-            Ok(()) => format!(" Full output written to: {}.", path.to_string_lossy()),
+            Ok(rel) => format!(
+                " Full output written to: {}.",
+                folder.join(rel).to_string_lossy()
+            ),
             Err(e) => {
                 tracing::warn!(
-                    path = %path.display(),
+                    folder = %folder.display(),
+                    call_id = %trunc_ctx.call_id,
                     error = %e,
                     "Failed to write full MCP output to file"
                 );
@@ -262,8 +269,12 @@ async fn truncate_mcp_text(text: &mut String, trunc_ctx: &McpTruncateContext) {
         String::new()
     };
 
-    let truncated =
+    let mut truncated =
         crate::util::truncate::truncate_str(text.as_str(), trunc_ctx.max_output_bytes).to_owned();
+    for _ in truncated.matches(IMAGE_CONTENT_PLACEHOLDER).count()..images {
+        truncated.push('\n');
+        truncated.push_str(IMAGE_CONTENT_PLACEHOLDER);
+    }
     let steer = if file_hint.is_empty() {
         String::new()
     } else {
@@ -294,8 +305,8 @@ pub async fn truncate_tool_output(
             };
             let ExtractionResult { mut text, images } = extract_base64_images(raw);
             save_preview_images(&images, trunc_ctx).await;
+            truncate_mcp_text(&mut text, images.len(), trunc_ctx).await;
             mcp.extracted_images = images;
-            truncate_mcp_text(&mut text, trunc_ctx).await;
             match mcp.output_mut() {
                 MCPOutputDetails::OkayOutput(t) | MCPOutputDetails::Error(t) => {
                     *t = text;
@@ -303,38 +314,11 @@ pub async fn truncate_tool_output(
             }
         }
         ToolOutput::Text(text_out) => {
-            truncate_mcp_text(&mut text_out.text, trunc_ctx).await;
+            truncate_mcp_text(&mut text_out.text, 0, trunc_ctx).await;
         }
         _ => {}
     }
     output
-}
-
-/// Give a direct MCP call (the model called `server__tool` itself, so it never passes through
-/// [`truncate_tool_output`]) the same saved preview. Its text still carries the data URIs; it is scanned,
-/// not changed. A no-op when the output is not MCP or carries no image.
-pub async fn attach_preview_image(output: &ToolOutput, ctx: &ToolCallContext) {
-    let ToolOutput::MCP(mcp) = output else {
-        return;
-    };
-    // A client that does not draw thumbnails never pays for scanning the text.
-    let trunc_ctx = McpTruncateContext::from_tool_ctx(ctx, "mcp").await;
-    if !trunc_ctx.inline_previews {
-        return;
-    }
-    let (MCPOutputDetails::OkayOutput(text) | MCPOutputDetails::Error(text)) = mcp.output();
-    if !text.contains("data:image/") {
-        return;
-    }
-    attach_preview_with(mcp, &trunc_ctx).await;
-}
-
-async fn attach_preview_with(mcp: &crate::types::output::MCPOutput, ctx: &McpTruncateContext) {
-    let (MCPOutputDetails::OkayOutput(text) | MCPOutputDetails::Error(text)) = mcp.output();
-    let Some(found) = crate::util::base64_images::try_extract_base64_images(text) else {
-        return;
-    };
-    save_preview_images(&found.images, ctx).await;
 }
 
 /// File name of an MCP call's saved preview under `<session>/images/`. The pager derives the same name from the
@@ -459,9 +443,7 @@ async fn save_preview_images(
 /// within the session's shared `images/` byte budget), so a terminal that draws thumbnails shows it the way it shows a
 /// generated image. Nothing is saved unless the attached client draws thumbnails, without a session writer, when
 /// [`preview_png`] refuses the bytes or is not done within `decode_deadline` (the tool result then goes out as
-/// text), or over [`PREVIEW_MAX_PNG_BYTES`]; the bytes are never logged. A use_tool call saves twice under its one
-/// call id (the inner MCP call, then its own pass): the same image, replaced, and counted twice against the budget
-/// (conservative). Returns the saved path.
+/// text), or over [`PREVIEW_MAX_PNG_BYTES`]; the bytes are never logged. Returns the saved path.
 async fn save_preview_image(
     image: &crate::util::base64_images::ExtractedImage,
     index: usize,
@@ -500,7 +482,6 @@ async fn save_preview_image(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::base64_images::IMAGE_CONTENT_PLACEHOLDER;
 
     /// A real PNG big enough (noise defeats compression) to pass the extractor's tiny-icon floor.
     fn noise_png() -> Vec<u8> {
@@ -568,6 +549,56 @@ mod tests {
         let json = serde_json::to_string(out).unwrap();
         assert!(!json.contains("preview"), "{json:.200}");
         assert!(!json.contains(&dir.display().to_string()), "{json:.200}");
+    }
+
+    /// An MCP result of `text` cut at 20,000 bytes: the text the model gets and the number of extracted images.
+    async fn capped(text: String) -> (String, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        let output = ToolOutput::MCP(crate::types::output::MCPOutput::okay_output(
+            "tool".into(),
+            "server".into(),
+            text,
+        ));
+        let ToolOutput::MCP(mcp) = truncate_tool_output(output, &cfg).await else {
+            panic!("expected MCP");
+        };
+        let MCPOutputDetails::OkayOutput(text) = mcp.output() else {
+            panic!("expected OkayOutput");
+        };
+        (text.clone(), mcp.extracted_images.len())
+    }
+
+    fn png_data_uri() -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(noise_png());
+        format!("data:image/png;base64,{b64}")
+    }
+
+    #[tokio::test]
+    async fn an_image_after_a_long_text_keeps_its_placeholder() {
+        let (text, images) = capped(format!("{}\n{}", "x".repeat(30_000), png_data_uri())).await;
+        assert_eq!(images, 1);
+        assert_eq!(text.matches(IMAGE_CONTENT_PLACEHOLDER).count(), 1);
+        assert!(text.find(IMAGE_CONTENT_PLACEHOLDER) < text.find("[MCP output truncated:"));
+    }
+
+    #[tokio::test]
+    async fn only_the_lost_placeholders_are_put_back() {
+        let uri = png_data_uri();
+        let (text, images) = capped(format!("{uri}\n{}\n{uri}", "x".repeat(30_000))).await;
+        assert_eq!(images, 2);
+        assert_eq!(text.matches(IMAGE_CONTENT_PLACEHOLDER).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn placeholder_words_without_an_image_add_none() {
+        let words = format!("{IMAGE_CONTENT_PLACEHOLDER}\n").repeat(800);
+        assert!(words.len() > 30_000);
+        let in_cut = words[..20_000].matches(IMAGE_CONTENT_PLACEHOLDER).count();
+        let (text, images) = capped(words).await;
+        assert_eq!(images, 0);
+        assert_eq!(text.matches(IMAGE_CONTENT_PLACEHOLDER).count(), in_cut);
     }
 
     /// Every image of a result gets its own preview, in order: the first under the call's preview name, the next
@@ -653,7 +684,7 @@ mod tests {
     }
 
     /// R-449 note 3: with no attached client that draws thumbnails (IDE, ACP, iTerm2, Windows, minimal mode) nothing
-    /// is written, on either path.
+    /// is written.
     #[tokio::test]
     async fn no_preview_is_saved_for_a_client_that_does_not_draw_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -661,10 +692,6 @@ mod tests {
         cfg.inline_previews = false;
         let out = truncate_tool_output(screenshot_output(&noise_png()), &cfg).await;
         assert_no_path_in(&out, dir.path());
-        let ToolOutput::MCP(direct) = screenshot_output(&noise_png()) else {
-            unreachable!()
-        };
-        attach_preview_with(&direct, &cfg).await;
         assert!(!dir.path().join("images").exists(), "nothing written");
     }
 
@@ -692,20 +719,6 @@ mod tests {
         assert_ne!(preview_path(&cfg), first);
         assert_same_pixels(&preview_path(&cfg), &png);
         assert_same_pixels(&first, &png);
-    }
-
-    /// R-449: a direct MCP call keeps its data URIs in the text (the session extracts them later); its
-    /// first image is still saved as the preview.
-    #[tokio::test]
-    async fn a_direct_mcp_call_gets_a_preview_without_changing_its_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
-        let png = noise_png();
-        let ToolOutput::MCP(mcp) = screenshot_output(&png) else {
-            unreachable!()
-        };
-        attach_preview_with(&mcp, &cfg).await;
-        assert_same_pixels(&preview_path(&cfg), &png);
     }
 
     /// R-449 review (F1): a decode not done by the deadline is given up, so the tool result goes out without its
@@ -803,7 +816,7 @@ mod tests {
         assert_eq!(preview_writer(other.path()).bytes_counted(), 0);
     }
 
-    /// A second save under one call id (use_tool: the inner MCP call, then its own pass) replaces the file.
+    /// A second save under one call id replaces the file.
     #[tokio::test]
     async fn a_second_save_for_one_call_replaces_its_preview() {
         let dir = tempfile::tempdir().unwrap();
@@ -1290,19 +1303,42 @@ mod tests {
         let mut ctx = cfg_with_folder(folder.clone(), 16);
         ctx.session_writer = Some(writer.clone());
         let mut text = "x".repeat(64);
-        truncate_mcp_text(&mut text, &ctx).await;
+        truncate_mcp_text(&mut text, 0, &ctx).await;
         assert!(text.contains("Full output written to"), "{text}");
         let dumps: Vec<_> = std::fs::read_dir(folder.join("mcp")).unwrap().collect();
         assert_eq!(dumps.len(), 1);
 
         writer.delete_tree().await.unwrap();
         let mut late = "y".repeat(64);
-        truncate_mcp_text(&mut late, &ctx).await;
+        truncate_mcp_text(&mut late, 0, &ctx).await;
         assert!(!late.contains("Full output written to"), "{late}");
         assert!(
             !folder.exists(),
             "a dump after the delete recreated the session folder"
         );
+    }
+
+    /// A provider may reuse a call id in a later turn (or a resumed session may): each result keeps its own file, and
+    /// the path each one names holds that result's text.
+    #[tokio::test]
+    async fn a_reused_call_id_keeps_every_saved_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = cfg_with_folder(tmp.path().join("session"), 16);
+        let mut results = Vec::new();
+        for c in ["a", "b", "c"] {
+            let full = c.repeat(64);
+            let mut text = full.clone();
+            truncate_mcp_text(&mut text, 0, &ctx).await;
+            results.push((full, text));
+        }
+        for (full, text) in results {
+            let path = text
+                .split_once("Full output written to: ")
+                .and_then(|(_, rest)| rest.split_once(".txt"))
+                .map(|(stem, _)| format!("{stem}.txt"))
+                .unwrap_or_else(|| panic!("no saved file named: {text}"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), full, "{path}");
+        }
     }
 
     /// F5-C4: with no session writer the full-output dump is skipped (nothing written by path, no folder created, no
@@ -1314,7 +1350,7 @@ mod tests {
         let mut ctx = cfg_with_folder(folder.clone(), 16);
         ctx.session_writer = None;
         let mut text = "x".repeat(64);
-        truncate_mcp_text(&mut text, &ctx).await;
+        truncate_mcp_text(&mut text, 0, &ctx).await;
         assert!(text.contains("[MCP output truncated:"), "{text}");
         assert!(!text.contains("Full output written to"), "{text}");
         assert!(

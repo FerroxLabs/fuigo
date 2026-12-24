@@ -2808,6 +2808,7 @@ fn r426_a_dictated_command_sent_any_way_never_runs_after_rewind() {
                         shell_unknown: false,
                         shell_note: None,
                     }],
+                    undo_available: false,
                 }),
                 &mut app,
             );
@@ -2840,6 +2841,9 @@ fn r426_a_dictated_command_sent_any_way_never_runs_after_rewind() {
                             not_restored: vec![],
                             head_moved: None,
                             unchecked: vec![],
+                            deleted_files: vec![],
+                            undo_available: false,
+                            no_undo: vec![],
                         },
                     }),
                     &mut app,

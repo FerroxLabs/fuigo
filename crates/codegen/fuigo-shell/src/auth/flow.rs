@@ -1,6 +1,6 @@
 use crate::auth::backend::{ActiveAuthBackend, AuthBackend, LoginRequest};
 use crate::auth::config::LEGACY_AUTH_SCOPE;
-use crate::auth::{AuthManager, FuigoAuth, FuigoComConfig, parse_output};
+use crate::auth::{API_KEY_SCOPE, AuthManager, FuigoAuth, FuigoComConfig, parse_output};
 use crate::http::TransportFailureKind;
 use crate::util::fuigo_home;
 use fuigo_telemetry::events::{LoginFailed, LoginFailureKind};
@@ -183,6 +183,42 @@ pub struct AuthChannels {
     pub url_tx: Option<oneshot::Sender<AuthUrlInfo>>,
     pub code_rx: mpsc::Receiver<String>,
 }
+/// How long to keep reading a provider's pipes after the provider itself has exited.
+const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The provider's stdout and exit status. Waits for the exit, not for pipe EOF: a background process the provider left
+/// behind may hold the pipe open for as long as it lives, and that must not hang the login.
+async fn collect_provider_output(
+    mut child: tokio::process::Child,
+) -> std::io::Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+    let mut stdout = child.stdout.take();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => break status?,
+            read = async {
+                match stdout.as_mut() {
+                    Some(out) => out.read(&mut chunk).await,
+                    None => std::future::pending().await,
+                }
+            } => match read {
+                Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                _ => stdout = None,
+            },
+        }
+    };
+    if let Some(mut out) = stdout {
+        let _ = tokio::time::timeout(PIPE_GRACE, out.read_to_end(&mut buf)).await;
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: buf,
+        stderr: Vec::new(),
+    })
+}
+
 /// Sets no `FUIGO_AUTH_EXPIRED`: operator binaries, which live outside this repo, read that variable as "headless, don't prompt" and decline the run.
 pub(crate) async fn run_external_auth_provider(
     command: &str,
@@ -241,13 +277,14 @@ pub(crate) async fn run_external_auth_provider(
     };
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(300),
-        child.wait_with_output(),
+        collect_provider_output(child),
     )
     .await
     .map_err(|_| anyhow::anyhow!("external auth provider (command {cmd_fp}) timed out after 300s"))?
     .map_err(|e| anyhow::anyhow!("external auth provider (command {cmd_fp}) IO error: {e}"))?;
     if let Some(task) = stderr_task {
-        let _ = task.await;
+        // A helper may still hold stderr after the provider exited: take what is there, then let go.
+        let _ = tokio::time::timeout(PIPE_GRACE, task).await;
     }
     let mut auth = parse_output(&output)
         .map_err(|e| anyhow::anyhow!("external auth provider (command {cmd_fp}): {e}"))?;
@@ -991,16 +1028,18 @@ pub fn perform_logout(
 }
 
 /// Logout with an asynchronous wait for the cross-process auth lock.
+/// It never deletes the saved API key, not even when `scope` names it.
 pub async fn perform_logout_async(
     auth_manager: &AuthManager,
     scope: Option<&str>,
 ) -> std::io::Result<LogoutResult> {
     let result = prepare_logout(auth_manager, scope)?;
     if result.was_logged_in {
-        if let Some(scope) = scope {
-            auth_manager.remove_scope_async(scope).await?;
-        } else {
-            auth_manager.clear_async().await?;
+        match scope {
+            // Deleted by the caller through `flux_signin`, which never deletes a key saved in the meantime.
+            Some(API_KEY_SCOPE) => {}
+            Some(scope) => auth_manager.remove_scope_async(scope).await?,
+            None => auth_manager.clear_async().await?,
         }
     }
     Ok(finish_logout(sweep_logout_leftovers(result, auth_manager)))
@@ -1065,20 +1104,45 @@ fn finish_logout(result: LogoutResult) -> LogoutResult {
 
 const SAVED_KEY_NOTICE: &str = "An API key saved with `fuigo login --api-key` is still stored and will sign you in at the next start.";
 
-pub fn run_cli_logout(config: &crate::agent::config::Config) -> anyhow::Result<()> {
+/// The saved-key notice; on Flux Router's own API it also says where the key is deleted.
+fn saved_key_notice(api_base_url: &str) -> String {
+    if fuigo_extra_ca::fluxrouter::is_fluxrouter_operated_url(api_base_url) {
+        format!(
+            "{SAVED_KEY_NOTICE} The key stays valid until you delete it on the Keys page ({}).",
+            crate::auth::flux_signin::FLUX_KEYS_PAGE
+        )
+    } else {
+        SAVED_KEY_NOTICE.to_string()
+    }
+}
+
+pub async fn run_cli_logout(config: &crate::agent::config::Config) -> anyhow::Result<()> {
     let fuigo_home = fuigo_home::fuigo_home();
+    // Before the session is cleared: when Flux did not confirm, the key and the session both stay for another try.
+    if crate::auth::flux_signin::has_browser_key(&fuigo_home) {
+        fuigo_tty_utils::cli_eprintln!("Signing out of Flux Router\u{2026}");
+    }
+    let flux = crate::auth::flux_signin::sign_out(&fuigo_home).await?;
+    if let Some(flux) = flux {
+        fuigo_tty_utils::cli_eprintln!("{}", flux.message());
+    }
     let auth_manager = AuthManager::new(&fuigo_home, config.fuigo_com_config.clone());
     let result = perform_logout(&auth_manager, None)
         .map_err(|e| anyhow::anyhow!("Failed to clear auth: {e}"))?;
     if !result.was_logged_in {
-        fuigo_tty_utils::cli_eprintln!("No cached session to log out of.");
+        if flux.is_none() {
+            fuigo_tty_utils::cli_eprintln!("No cached session to log out of.");
+        }
         if result.api_key_still_set {
             fuigo_tty_utils::cli_eprintln!(
                 "You are authenticated via FUIGO_API_KEY (environment variable)."
             );
         }
         if result.saved_api_key_still_set {
-            fuigo_tty_utils::cli_eprintln!("{}", SAVED_KEY_NOTICE);
+            fuigo_tty_utils::cli_eprintln!(
+                "{}",
+                saved_key_notice(&config.endpoints.fuigo_api_base_url)
+            );
         }
         return Ok(());
     }
@@ -1096,9 +1160,23 @@ pub fn run_cli_logout(config: &crate::agent::config::Config) -> anyhow::Result<(
         );
     }
     if result.saved_api_key_still_set {
-        fuigo_tty_utils::cli_eprintln!("{}", SAVED_KEY_NOTICE);
+        fuigo_tty_utils::cli_eprintln!(
+            "{}",
+            saved_key_notice(&config.endpoints.fuigo_api_base_url)
+        );
     }
     Ok(())
+}
+#[cfg(test)]
+#[test]
+fn the_keys_page_is_named_only_for_flux_routers_own_api() {
+    let flux = saved_key_notice("https://api.fluxrouter.ai/v1");
+    assert!(flux.starts_with(SAVED_KEY_NOTICE));
+    assert!(flux.contains("https://fluxrouter.ai/home/keys"), "{flux}");
+    assert_eq!(
+        saved_key_notice("https://gateway.example/v1"),
+        SAVED_KEY_NOTICE
+    );
 }
 #[allow(
     clippy::disallowed_methods,
@@ -2266,5 +2344,23 @@ mod s1_f6_logout_leftovers {
         assert!(unrelated.exists());
         assert!(result.saved_api_key_still_set);
         assert!(path.exists(), "the saved key is kept, and reported");
+    }
+
+    /// A provider that exits while a background helper keeps its stdout open must not hang the login.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_output_does_not_wait_for_a_helper_holding_the_pipe() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("echo token; sleep 8 &")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let started = std::time::Instant::now();
+        let output = collect_provider_output(child).await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "token");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

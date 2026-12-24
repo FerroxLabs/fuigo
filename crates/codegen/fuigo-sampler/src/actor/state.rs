@@ -104,6 +104,7 @@ mod tests {
             subscription_resolver: None,
             header_injector: None,
             dispatch_gate: None,
+            stated_wait_cap: None,
             mtls_cert_dir: None,
             prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,

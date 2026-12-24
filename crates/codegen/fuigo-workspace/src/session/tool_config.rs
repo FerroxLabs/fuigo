@@ -258,7 +258,7 @@ pub fn tool_state_enabled() -> bool {
 /// Plain substitution would collide distinct ids (`sess/1` and `sess_1`) into one directory.
 /// That would cross-contaminate persistence, rehydration, and [`crate::recovery::cleanup_stale_sessions`].
 /// Already-safe ids (the common UUID case) map to themselves.
-fn sanitize_session_id(session_id: &str) -> String {
+pub(crate) fn sanitize_session_id(session_id: &str) -> String {
     let mut safe = String::with_capacity(session_id.len());
     let mut modified = false;
     for c in session_id.chars() {
@@ -285,6 +285,10 @@ fn ensure_session_dir(root: &std::path::Path, session_id: &str) -> (PathBuf, std
     // at-rest: outside-roots <tool_state_home>/sessions (the workspace home); tool_state.json goes through ResourcesPersistence, which writes through the at-rest layer
     let dir = root.join("sessions").join(sanitize_session_id(session_id));
     let created = std::fs::create_dir_all(&dir);
+    // The session folder holds terminal logs and tool artifacts: owner-only, even under the shared `/tmp/sessions`
+    if created.is_ok() {
+        fuigo_config::set_dir_owner_only(&dir);
+    }
     (dir, created)
 }
 /// Serializes tests (across modules) that mutate the process-global `FUIGO_WORKSPACE_TOOL_STATE_ENABLED`.
@@ -1165,6 +1169,17 @@ mod tests {
             sessions.join(uuid)
         );
     }
+    #[cfg(unix)]
+    #[test]
+    fn ensure_session_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::TempDir::new().unwrap();
+        let (dir, ok) = ensure_session_dir(home.path(), "private-id");
+        assert!(ok.is_ok());
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
     #[test]
     fn ensure_session_dir_shared_by_state_and_session_folder() {
         let home = tempfile::TempDir::new().unwrap();

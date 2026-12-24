@@ -379,6 +379,13 @@ test('fails when the published repository is not the publishing repository', () 
     assert.match(r.stderr, /not the publishing repository/);
 }, {skip: !posixOnly});
 
+test('--no-meta-install runs the binary and writes the digests, but installs no meta package', () => {
+    const out = path.join(tmp('d'), 'verified.json');
+    const {r, shim} = runVerifier('linux-x64', makeFixtureTarball('linux-x64'), ['--no-meta-install', '--digest-out', out]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(readJson(out).platform, 'linux-x64');
+    assert(!shim.calls().some(c => c.argv.includes('install')), 'no meta-package install before the meta package is published');
+}, {skip: !posixOnly});
 // --no-exec: the publish job checks a platform package an earlier run published before the meta package pins it.
 // The fixture executable exits 7 if run, so a pass proves the binary was searched, not executed.
 const notRunnable = stamp => `#!/bin/sh\nexit 7\n# fuigo ${version} (${stamp})\n`;
@@ -508,7 +515,7 @@ test('release jobs and publication steps follow the event and dependency results
     const dispatch = {...push, event_name: 'workflow_dispatch'};
     const fullBuild = {dry_run: false, from_trial_run: ''};
     const reuseTrial = {...fullBuild, from_trial_run: '42'};
-    const releases = ['sign', 'publish', 'verify-published', 'github-release'];
+    const releases = ['sign', 'publish', 'verify-published', 'publish-meta', 'verify-meta', 'github-release'];
     const remoteVars = {
         FUIGO_REMOTE_PAGE_ORIGIN: 'https://page.example.invalid',
         FUIGO_REMOTE_PAGES_PROJECT: 'remote',
@@ -516,7 +523,7 @@ test('release jobs and publication steps follow the event and dependency results
     };
     const unsetRemoteVars = Object.fromEntries(Object.keys(remoteVars).map(key => [key, '']));
     const promotionGuard = 'Require an unpublished version for trial promotion';
-    const publishSteps = ['Publish platform packages', 'Wait until every platform package resolves', 'Publish meta package'];
+    const publishSteps = ['Publish platform packages', 'Wait until every platform package resolves'];
     const publication = [promotionGuard, ...publishSteps, 'Dry run summary'].map(name => {
         const step = stepNamed('publish', name);
         assert(step, `missing publication step: ${name}`);
@@ -581,8 +588,166 @@ test('a full-build recovery checks every already-published platform package befo
     assert.match(skip, /node fuigo\/scripts\/verify-published-platform\.js "\$p" --no-exec \|\| \{[^}]*exit 1/,
         'the skip branch must verify the existing package and fail the step');
     assert.match(step, /working-directory: crates\/codegen\/fuigo-pager\/npm\n/);
-    const steps = stepsOf('publish');
-    assert(steps.indexOf(step) < steps.indexOf(stepNamed('publish', 'Publish meta package')));
+    assert.equal(stepNamed('publish', 'Publish meta package'), undefined, 'the meta package publishes in its own job');
+    assert.deepEqual(dependencies('publish-meta'), ['reuse', 'publish', 'verify-published'],
+        'the meta package waits for every platform package to execute natively');
+    assert.deepEqual(dependencies('verify-meta'), ['publish-meta']);
+    assert.match(jobs['verify-published'], /verify-published-platform\.js '\$\{\{ matrix\.platform \}\}' --no-meta-install /);
+    assert.doesNotMatch(jobs['verify-published'], /npm view "fuigo@|for name in "fuigo"/, 'verify-published cannot wait for the meta package');
+    assert.deepEqual(dependencies('github-release'), ['publish', 'verify-published', 'verify-meta']);
+    assert.match(jobs.publish, /^ {6}meta_integrity: \$\{\{ steps\.archives\.outputs\.meta_integrity \}\}$/m);
+    assert.match(stepNamed('publish-meta', 'Publish meta package'), /^ {10}META_INTEGRITY: \$\{\{ needs\.publish\.outputs\.meta_integrity \}\}$/m);
+});
+// Stand-ins for the registry: `npm view` answers from the environment and `npm publish` must never run.
+const registryShim = `npm() { case "$*" in
+  "view fuigo@"*" optionalDependencies --json") printf '%s\\n' "$PINS" ;;
+  "view "*" dist.integrity") printf '%s\\n' "$INTEGRITY" ;;
+  "view "*" version") echo "$VERSION" ;;
+  publish*) echo "PUBLISHED $*"; return 9 ;;
+  *) echo "unexpected npm $*" >&2; return 99 ;;
+esac; }
+`;
+// A PATH `npm` for reads through pinned-npm.js (which passes only PATH on): it logs its argv, fails the
+// first <empty-left> calls with no answer, then prints <answer>.
+function pinnedNpmShim(answer, emptyLeft = 0) {
+    const dir = tmp('pinned-shim');
+    write(path.join(dir, 'answer'), answer);
+    write(path.join(dir, 'empty-left'), String(emptyLeft));
+    write(path.join(dir, 'npm'), `#!/bin/sh
+echo "$*" >> '${dir}/calls'
+n=$(cat '${dir}/empty-left')
+if [ "$n" -gt 0 ]; then echo $((n - 1)) > '${dir}/empty-left'; exit 1; fi
+cat '${dir}/answer'
+`, 0o755);
+    const calls = () => (fs.existsSync(path.join(dir, 'calls')) ? fs.readFileSync(path.join(dir, 'calls'), 'utf8').trim().split('\n') : []);
+    return {PATH: `${dir}${path.delimiter}${process.env.PATH}`, calls};
+}
+const noSleep = 'sleep() { echo "slept $1" >&2; }\n';
+test('each platform package this run published must be served as the tarball it packed', () => {
+    const temp = tmp('wait-integrity');
+    write(path.join(temp, 'fuigo-release-packages', 'release-manifest.json'), JSON.stringify({version, packages:
+        PLATFORMS.map(p => ({name: `@fuigo/${p}`, version, integrity: `sha512-${p}`}))}));
+    write(path.join(temp, 'published-platform-packages'), '@fuigo/linux-x64\n');
+    let shim;
+    const wait = (integrity, emptyLeft = 0) => {
+        shim = pinnedNpmShim(integrity, emptyLeft);
+        return runWorkflowStep('publish', 'Wait until every platform package resolves', {prelude: registryShim + noSleep, cwd: REPO_ROOT,
+            env: {VERSION: version, PROMOTING_TRIAL: 'false', RUNNER_TEMP: temp, PATH: shim.PATH}});
+    };
+    const ok = wait('sha512-linux-x64');
+    assert.equal(ok.status, 0, ok.stderr + ok.stdout);
+    assert.deepEqual(shim.calls(), [`--registry=https://registry.npmjs.org/ --@fuigo:registry=https://registry.npmjs.org/ view @fuigo/linux-x64@${version} dist.integrity`],
+        'the integrity is read once, through the pinned public npm');
+    // A registry with no answer yet is retried with backoff.
+    const slow = wait('sha512-linux-x64', 2);
+    assert.equal(slow.status, 0, slow.stderr + slow.stdout);
+    assert.equal(shim.calls().length, 3);
+    assert.match(slow.stderr, /slept 20\n(?:.*\n)*slept 40/);
+    const silent = wait('', 99);
+    assert.equal(silent.status, 1);
+    assert.equal(shim.calls().length, 6, 'bounded retries');
+    // A different answer fails at once.
+    const wrongBytes = wait('sha512-other');
+    assert.equal(wrongBytes.status, 1);
+    assert.equal(shim.calls().length, 1);
+    assert.match(wrongBytes.stdout, /::error::the registry serves @fuigo\/linux-x64@\S+ as sha512-other, this run published sha512-linux-x64/);
+    // A package an earlier run published is checked by verify-published-platform.js instead.
+    fs.rmSync(path.join(temp, 'published-platform-packages'));
+    assert.equal(wait('sha512-other').status, 0);
+    assert.match(stepNamed('publish', 'Publish platform packages'), /echo "\$name" >> "\$RUNNER_TEMP\/published-platform-packages"/);
+}, {skip: !posixOnly});
+test('publish-meta publishes the packed tarball, and accepts an existing meta package only when it pins the six at this version', () => {
+    const work = tmp('publish-meta');
+    const tgz = path.join(work, 'npm-packages', `fuigo-${version}.tgz`);
+    write(tgz, 'meta tarball');
+    const integrity = 'sha512-' + sha('sha512', fs.readFileSync(tgz), 'base64');
+    const pinsAt = (v, drop) => JSON.stringify(Object.fromEntries(PLATFORMS.filter(p => p !== drop).map(p => [`@fuigo/${p}`, v])));
+    const meta = (env, published = true, registryIntegrity = integrity) => runWorkflowStep('publish-meta', 'Publish meta package', {
+        prelude: registryShim + noSleep + (published ? '' : 'npm() { [ "$1" = publish ] && { echo "PUBLISHED $*"; return 0; }; return 1; }\n'),
+        cwd: path.join(NPM_ROOT, 'fuigo'),
+        env: {VERSION: version, PROMOTING_TRIAL: 'false', GITHUB_WORKSPACE: work, META_INTEGRITY: integrity,
+            PATH: pinnedNpmShim(registryIntegrity).PATH, ...env}});
+    const fresh = meta({}, false);
+    assert.equal(fresh.status, 0, fresh.stderr + fresh.stdout);
+    assert.match(fresh.stdout, new RegExp(`PUBLISHED publish ${tgz.replace(/[.]/g, '\\.')} --access public --provenance`));
+    const swapped = meta({META_INTEGRITY: 'sha512-other'}, false);
+    assert.equal(swapped.status, 1);
+    assert.doesNotMatch(swapped.stdout, /PUBLISHED/);
+    for (const pins of [pinsAt(version), `[${pinsAt(version)}]`]) { // npm 10 and npm 12 output
+        const same = meta({PINS: pins});
+        assert.equal(same.status, 0, same.stderr + same.stdout);
+        assert.doesNotMatch(same.stdout, /PUBLISHED/);
+        // The right pins on other bytes (other dependencies, scripts or files) are refused.
+        const other = meta({PINS: pins}, true, 'sha512-other');
+        assert.equal(other.status, 1);
+        assert.match(other.stdout, /::error::the published fuigo@\S+ is sha512-other, this run packed sha512-/);
+    }
+    const old = JSON.parse(pinsAt(version));
+    old['@fuigo/win32-arm64'] = '0.0.1';
+    for (const pins of [JSON.stringify(old), `[${JSON.stringify(old)}]`, pinsAt(version, 'win32-x64'), '',
+        JSON.stringify({...JSON.parse(pinsAt(version)), other: version}), `[${pinsAt(version)},${pinsAt(version)}]`]) {
+        const r = meta({PINS: pins});
+        assert.equal(r.status, 1, `accepted ${pins}`);
+        assert.match(r.stderr, /::error::the published fuigo@\S+ pins/);
+        assert.doesNotMatch(r.stdout, /PUBLISHED/);
+    }
+}, {skip: !posixOnly});
+// A `gh` stand-in: `release list` prints RELEASES (newest created first) and logs its argv.
+const ghShim = `gh() { echo "gh $*" >> "$GH_LOG"; case "$1 $2" in
+  "release list") case "$*" in *"--limit 1 "*) printf '%s\n' "$RELEASES" | head -n 1 ;; *) printf '%s\n' "$RELEASES" ;; esac ;;
+  "api repos/"*) cat "$RELEASE_JSON" ;;
+  "release download") cp "$D/$7" "$9" ;;
+  *) echo "unexpected gh $*" >&2; return 99 ;;
+esac; }
+`;
+test('the release read-back takes the highest version like the updater, not the newest created', () => {
+    const temp = tmp('read-back');
+    const D = path.join(temp, 'gh-release');
+    const asset = `fuigo-${version}-linux-x86_64`;
+    write(path.join(D, asset), 'binary');
+    write(path.join(D, 'SHA256SUMS'), `${sha('sha256', 'binary')}  ${asset}\n`);
+    write(path.join(temp, 'served-release.json'), JSON.stringify({draft: false, assets: fs.readdirSync(D).map(name =>
+        ({name, state: 'uploaded', digest: `sha256:${sha('sha256', fs.readFileSync(path.join(D, name)))}`}))}));
+    const readBack = releases => runWorkflowStep('github-release', 'Verify the release as the gh-release installer sees it', {
+        prelude: ghShim + `D=${JSON.stringify(D)}\n`,
+        env: {VERSION: version, REPO: 'example/fuigo', RUNNER_TEMP: temp, GITHUB_OUTPUT: path.join(temp, 'out'), GITHUB_WORKSPACE: REPO_ROOT,
+            GH_LOG: path.join(temp, 'gh.log'), RELEASE_JSON: path.join(temp, 'served-release.json'), RELEASES: releases.join('\n')}});
+    // A rerun after an older line was backfilled: the backfill is the newest created release.
+    const backfilled = readBack(['v0.0.1', `v${version}`]);
+    assert.equal(backfilled.status, 0, backfilled.stderr + backfilled.stdout);
+    assert.match(backfilled.stdout, new RegExp(`installers select: v${version.replace(/\./g, '\\.')}`));
+    assert.match(fs.readFileSync(path.join(temp, 'gh.log'), 'utf8'), /release list .*--limit 1000 /);
+    const older = readBack([`v${version}`, 'v999.0.0']);
+    assert.equal(older.status, 0, older.stderr + older.stdout);
+    assert.match(older.stdout, /::warning::v\S+ is not the highest release \(v999\.0\.0 is\)/);
+    const rc = readBack([`v${version}`, `v${version}-rc.2`]);
+    assert.match(rc.stdout, new RegExp(`installers select: v${version.replace(/\./g, '\\.')}\n`), 'an -rc ranks below its release');
+}, {skip: !posixOnly});
+test('a rerun of an older tag does not redeploy the Remote page', () => {
+    const cwd = tmp('remote-deploy');
+    write(path.join(cwd, 'web/remote/deploy/node_modules/.bin/wrangler'), '#!/bin/sh\necho DEPLOYED\nexit 42\n', 0o755);
+    const deploy = (tag, releases) => runWorkflowStep('remote-page', 'Deploy Remote page to Cloudflare Pages', {cwd, prelude: ghShim,
+        env: {TAG: tag, REPO: 'example/fuigo', RUNNER_TEMP: cwd, GH_LOG: path.join(cwd, 'gh.log'), RELEASES: releases.join('\n'), GITHUB_WORKSPACE: REPO_ROOT,
+            PAGES_PROJECT: 'p', FUIGO_REMOTE_PAGE_ORIGIN: 'https://page.example.invalid'}});
+    const older = deploy('v1.0.52', ['v1.0.52', 'v1.0.54']);
+    assert.equal(older.status, 0, older.stderr + older.stdout);
+    assert.doesNotMatch(older.stdout, /DEPLOYED/);
+    assert.match(older.stdout, /::notice::v1\.0\.52 is not the highest release \(v1\.0\.54 is\)/);
+    const highest = deploy('v1.0.54', ['v1.0.52', 'v1.0.54']);
+    assert.match(highest.stdout, /DEPLOYED/, 'the highest release deploys');
+    assert.match(deploy('v1.0.54', ['v1.0.54-rc.2', 'v1.0.54']).stdout, /DEPLOYED/, 'an -rc ranks below its release');
+    assert.doesNotMatch(deploy('v1.0.54-rc.2', ['v1.0.54', 'v1.0.54-rc.2']).stdout, /DEPLOYED/);
+}, {skip: !posixOnly});
+test('release ordering follows semver precedence, as the updater does', () => {
+    const { highest } = require(path.join(REPO_ROOT, 'scripts/release/highest-release.js'));
+    const order = ['v1.0.0-alpha', 'v1.0.0-alpha.1', 'v1.0.0-alpha.beta', 'v1.0.0-beta', 'v1.0.0-beta.2', 'v1.0.0-beta.11',
+        'v1.0.0-rc.1', 'v1.0.0', 'v1.0.9', 'v1.0.10', 'v1.2.0', 'v10.0.0'];
+    for (let i = 1; i < order.length; i++) {
+        assert.equal(highest([order[i], order[i - 1]]), order[i], `${order[i]} > ${order[i - 1]}`);
+        assert.equal(highest([order[i - 1], order[i]]), order[i]);
+    }
+    assert.equal(highest(['latest', 'v1.0.53', 'v1.0.53-rc.9', '']), 'v1.0.53');
+    assert.equal(highest(['nightly']), '');
 });
 test('Remote Page build and deployment require the dedicated credential', () => {
     const guard = stepNamed('remote-page', 'Check page deploy credential');
@@ -620,22 +785,27 @@ test('every npm publish asks for provenance', () => {
 test('release.yml names no npm token', () => {
     assert(!/NPM_TOKEN|NODE_AUTH_TOKEN/.test(wf), 'release.yml still references an npm token');
 });
-test('publish job pins npm >= 11.5.1 before the first npm publish', () => {
-    const m = /npm install -g npm@(\d+)\.(\d+)\.(\d+)/.exec(jobs.publish);
-    assert(m, 'publish job does not pin npm');
-    const v = m.slice(1).map(Number), min = [11, 5, 1];
-    assert(v[0] !== min[0] ? v[0] > min[0] : v[1] !== min[1] ? v[1] > min[1] : v[2] >= min[2], `npm@${v.join('.')} is below 11.5.1`);
-    assert(m.index < jobs.publish.search(/^(?!\s*#).*\bnpm publish\b/m), 'npm is pinned after the first publish'); // any non-comment line: the platform loop publishes mid-line
+test('publish and publish-meta pin npm >= 11.5.1 before their first npm publish', () => {
+    for (const job of ['publish', 'publish-meta']) {
+        const m = /npm install -g npm@(\d+)\.(\d+)\.(\d+)/.exec(jobs[job]);
+        assert(m, `${job} does not pin npm`);
+        const v = m.slice(1).map(Number), min = [11, 5, 1];
+        assert(v[0] !== min[0] ? v[0] > min[0] : v[1] !== min[1] ? v[1] > min[1] : v[2] >= min[2], `${job}: npm@${v.join('.')} is below 11.5.1`);
+        const publish = jobs[job].search(/^(?!\s*#).*\bnpm publish\b/m); // any non-comment line: the platform loop publishes mid-line
+        assert(publish !== -1 && m.index < publish, `${job}: npm is pinned after the first publish`);
+    }
 });
 // P203: the `sign` job also needs an OIDC token (Azure login for Authenticode signing). It is the only other
 // holder, it is bound to the `release` environment, and it can never publish to npm.
-test('only the publish and sign jobs hold id-token: write, and the workflow default does not', () => {
+test('only the publish, publish-meta and sign jobs hold id-token: write, and the workflow default does not', () => {
     const top = wf.slice(0, wf.indexOf('\njobs:\n'));
     assert(!/id-token/.test(top), 'workflow-level id-token');
     assert(/^ {4}permissions:\n(?: {6}.*\n)*? {6}id-token: write$/m.test(jobs.publish), 'publish job lacks id-token: write');
     assert(/^ {4}permissions:\n(?: {6}.*\n)*? {6}id-token: write$/m.test(jobs.sign), 'sign job lacks id-token: write');
+    assert(/^ {4}permissions:\n(?: {6}.*\n)*? {6}id-token: write$/m.test(jobs['publish-meta']), 'publish-meta job lacks id-token: write');
+    assert(/^ {4}environment: npm-publish$/m.test(jobs['publish-meta']), 'publish-meta is not bound to the npm-publish environment');
     for (const [n, body] of Object.entries(jobs)) {
-        if (n !== 'publish' && n !== 'sign') assert(!/^\s*id-token:\s*write/m.test(body), `${n} has id-token: write`);
+        if (n !== 'publish' && n !== 'publish-meta' && n !== 'sign') assert(!/^\s*id-token:\s*write/m.test(body), `${n} has id-token: write`);
     }
 });
 test('the sign job is bound to the release environment, cannot publish, and signs before publish', () => {
@@ -874,7 +1044,7 @@ test('only the unprivileged reuse job reads another run, before signing', () => 
 function runWorkflowStep(job, name, {env, cwd, prelude = '', context = {}} = {}) {
     const step = stepNamed(job, name);
     assert(step, `missing workflow step: ${job}: ${name}`);
-    const raw = /^ {8}run: \|\n((?: {10}[^\n]*\n?)+)/m.exec(step);
+    const raw = /^ {8}run: \|\n((?: {10}[^\n]*\n?|\n)+)/m.exec(step); // blank lines inside the script too
     assert(raw, `missing shell body: ${job}: ${name}`);
     const script = raw[1].replace(/^ {10}/gm, '').replace(/\$\{\{ (.+?) \}\}/g,
         (_, expr) => String(runInNewContext(expr, context)));
@@ -1080,17 +1250,17 @@ test('trial promotion requires a confirmed E404 for all seven versions', () => {
 
 // audit S8-F7: the job graph above checks the real-release condition because the event clause
 // alone inherits skipped ancestors. Check the audit command and its platform here.
-test('verify-published runs npm audit signatures on the installed packages', () => {
-    const job = jobs['verify-published'];
+test('verify-meta runs npm audit signatures on the installed packages', () => {
+    const job = jobs['verify-meta'];
     const steps = job.split(/\n(?= {6}- )/).filter(st => /^\s+(?:if )?npm audit signatures(?:\s|$)/m.test(st));
-    assert.equal(steps.length, 1, 'expected exactly one npm audit signatures step in verify-published');
+    assert.equal(steps.length, 1, 'expected exactly one npm audit signatures step in verify-meta');
     assert(!/^ {8}if:/m.test(steps[0]) || !/dry_run/.test(steps[0]), 'the step carries its own dry-run condition');
     assert(/npm install[^\n]*--ignore-scripts[^\n]*fuigo@/.test(steps[0]), 'it must install the just-published meta package without running scripts');
     assert(!/npm publish|npm dist-tag/.test(steps[0]), 'the audit step must not publish or tag');
     // audit review L1: one check covers the published packages; the other platforms (unrehearsed on Windows) skip it.
     assert(/^ {8}if: matrix\.platform == 'linux-x64'\s*$/m.test(steps[0]), 'the audit step must run on the linux-x64 entry only');
     for (const [n, body] of Object.entries(jobs)) {
-        if (n !== 'verify-published') assert(!/^\s+(?:if )?npm audit signatures(?:\s|$)/m.test(body), `${n} runs npm audit signatures`);
+        if (n !== 'verify-meta') assert(!/^\s+(?:if )?npm audit signatures(?:\s|$)/m.test(body), `${n} runs npm audit signatures`);
     }
 });
 

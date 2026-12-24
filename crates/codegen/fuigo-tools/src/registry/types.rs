@@ -1116,7 +1116,9 @@ impl ToolRegistryBuilder {
         let mut tools = Vec::new();
         let mut resources = Resources::new();
         resources.insert(crate::types::resources::Terminal(ctx.backend));
-        resources.insert(crate::types::resources::FileSystem(ctx.fs));
+        resources.insert(crate::types::resources::FileSystem(
+            crate::computer::guarded_fs::guard(ctx.fs),
+        ));
         let cwd = ctx.cwd;
         resources.insert(crate::types::resources::Cwd(cwd.clone()));
         resources.insert(crate::types::resources::SessionFolder(ctx.session_folder));
@@ -1959,6 +1961,7 @@ impl FinalizedToolset {
                 effective_tool_name,
             } = parts;
 
+            let call_id = ctx.call_id.clone();
             let mut inner = lr_handle.execute(ctx, canonical_params).await;
             while let Some(item) = inner.next().await {
                 match item {
@@ -1971,7 +1974,13 @@ impl FinalizedToolset {
                     }
                     fuigo_tool_runtime::ToolStreamItem::Terminal(Ok(typed)) => {
                         let run_result = this
-                            .finalize_output(typed.value, &output_converter, effective_tool_name)
+                            .finalize_output(
+                                typed.value,
+                                &output_converter,
+                                &tool_name,
+                                call_id.as_str(),
+                                effective_tool_name,
+                            )
                             .await;
                         yield fuigo_tool_runtime::ToolStreamItem::Terminal(run_result);
                         return;
@@ -2075,18 +2084,33 @@ impl FinalizedToolset {
     }
     /// Post-dispatch tail shared by [`call`] / [`call_streaming`].
     ///
-    /// Applies the `output_converter` to the terminal `value`, collects
-    /// reminders, renders prompt text, persists resources, and builds the final
+    /// Applies the `output_converter` to the terminal `value`, caps an MCP
+    /// result, collects reminders, renders prompt text, persists resources, and builds the final
     /// [`ToolRunResult`]. This is the single source of truth for terminal-result
     /// construction so the streaming and non-streaming paths can never diverge.
     async fn finalize_output(
         &self,
         value: serde_json::Value,
         output_converter: &OutputConverter,
+        tool_name: &str,
+        call_id: &str,
         effective_tool_name: Option<String>,
     ) -> Result<ToolRunResult, fuigo_tool_runtime::ToolError> {
-        let output = (output_converter)(value)
+        let mut output = (output_converter)(value)
             .map_err(|e| fuigo_tool_runtime::ToolError::custom("output_decoding", e.to_string()))?;
+        // The only MCP output cap: a direct call and a `use_tool` call each pass here once (`call_raw` does not). A
+        // second pass would lose the extracted images and overwrite the saved full output with the capped one.
+        if effective_tool_name.is_some()
+            || matches!(output, crate::types::output::ToolOutput::MCP(_))
+        {
+            let cap = crate::util::mcp_truncate::McpTruncateContext::from_resources(
+                &self.resources,
+                call_id,
+                tool_name,
+            )
+            .await;
+            output = crate::util::mcp_truncate::truncate_tool_output(output, &cap).await;
+        }
         let reminders_enabled;
         {
             reminders_enabled = self

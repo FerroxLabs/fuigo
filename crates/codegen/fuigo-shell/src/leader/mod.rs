@@ -1488,6 +1488,9 @@ pub struct LeaderReconnector {
     /// Starts at 1: generation 0 is the initial connection, pre-seeded by [`status_channel`](Self::status_channel).
     /// Atomic because `notify_connected` takes `&self`.
     next_generation: std::sync::atomic::AtomicU64,
+    /// Set once this client sent [`crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD`]: every later
+    /// registration says it draws MCP image previews, because a new leader connection starts from the registration.
+    inline_image_previews_on: std::sync::atomic::AtomicBool,
 }
 impl LeaderReconnector {
     /// Create a new reconnector with the given connection parameters.
@@ -1507,7 +1510,26 @@ impl LeaderReconnector {
             capabilities,
             status_tx,
             next_generation: std::sync::atomic::AtomicU64::new(1),
+            inline_image_previews_on: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    /// Note a line this client sends to the leader, so a reconnect keeps what the client said after it registered.
+    pub fn note_outbound(&self, line: &str) {
+        if line.contains(crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD)
+            && serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|json| server::is_previews_on_notification(&json))
+        {
+            self.inline_image_previews_on
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    /// The capabilities a reconnect registers with.
+    fn registration_capabilities(&self) -> ClientCapabilities {
+        let mut capabilities = self.capabilities.clone();
+        capabilities.inline_image_previews |= self
+            .inline_image_previews_on
+            .load(std::sync::atomic::Ordering::Relaxed);
+        capabilities
     }
     /// Publish `ConnectionStatus::Connected` with the next reconnect generation.
     ///
@@ -1574,7 +1596,7 @@ impl LeaderReconnector {
                 &self.client_type,
                 self.mode,
                 &self.env_urls,
-                self.capabilities.clone(),
+                self.registration_capabilities(),
             )
             .await;
             self.attach_after_losses(result, losses, tries, last).await
@@ -1611,7 +1633,7 @@ impl LeaderReconnector {
                     lock.socket_path(),
                     &self.client_type,
                     self.mode,
-                    self.capabilities.clone(),
+                    self.registration_capabilities(),
                 )
                 .await;
                 set_older_leader_notice(None);
@@ -2611,6 +2633,84 @@ pub(crate) async fn wait_for_socket_connectable(
 )]
 #[cfg(test)]
 mod tests {
+    /// A client that turned MCP image previews on after it registered (its terminal answered XTVERSION late) registers
+    /// with them on at every reconnect; other lines, even ones naming the notice in their text, change nothing.
+    #[test]
+    fn a_reconnect_registers_previews_turned_on_after_connect() {
+        let (status_tx, _status_rx) = super::LeaderReconnector::status_channel();
+        let reconnector = super::LeaderReconnector::new(
+            "test",
+            super::ClientMode::Stdio,
+            super::LeaderEnvUrls {
+                fuigo_ws_url: String::new(),
+                fuigo_ws_origin: String::new(),
+            },
+            super::ClientCapabilities::default(),
+            status_tx,
+        );
+        let method = crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD;
+        reconnector.note_outbound(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{{"text":"{method}"}}}}"#
+        ));
+        assert!(
+            !reconnector
+                .registration_capabilities()
+                .inline_image_previews
+        );
+        reconnector.note_outbound(&format!(
+            r#"{{"jsonrpc":"2.0","method":"_{method}","params":{{}}}}"#
+        ));
+        assert!(
+            reconnector
+                .registration_capabilities()
+                .inline_image_previews
+        );
+    }
+    /// The reconnect that attaches to an older leader after repeated losses registers with those previews on too.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn a_reconnect_registers_previews_with_an_older_leader_too() {
+        let temp = TempDir::new().unwrap();
+        let (env_urls, sock_path) = f1_env("previews-older", &temp);
+        let listener = super::transport::LeaderListener::bind(&sock_path).unwrap();
+        let (status_tx, _status_rx) = LeaderReconnector::status_channel();
+        let reconnector = LeaderReconnector::new(
+            "test",
+            ClientMode::Stdio,
+            env_urls,
+            ClientCapabilities::default(),
+            status_tx,
+        );
+        reconnector.note_outbound(&format!(
+            r#"{{"jsonrpc":"2.0","method":"_{}","params":{{}}}}"#,
+            crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD
+        ));
+        let (losses, tries) = (
+            std::sync::atomic::AtomicU32::new(0),
+            std::sync::atomic::AtomicU32::new(0),
+        );
+        let lost = Err(ConnectionError::OlderLeaderWonRace {
+            leader_version: "0.0.1-previews".into(),
+            client_version: "test",
+        });
+        let (_, registered) = tokio::time::timeout(TEST_DEADLINE, async {
+            tokio::join!(
+                reconnector.attach_after_losses(lost, &losses, &tries, Some(1)),
+                async {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    super::protocol::read_message::<_, super::protocol::ClientMessage>(&mut stream)
+                        .await
+                }
+            )
+        })
+        .await
+        .unwrap();
+        unsafe { std::env::remove_var(LEADER_SOCKET_ENV) };
+        let Ok(super::protocol::ClientMessage::Register { capabilities, .. }) = registered else {
+            panic!("the reconnect registers first");
+        };
+        assert!(capabilities.inline_image_previews);
+    }
     /// R-100 (2): a client that chose `off` explicitly hands it to the leader it spawns, so the block-outside switch
     /// never engages in the shared leader for other clients; a default `off` or another profile is the leader's own.
     #[test]

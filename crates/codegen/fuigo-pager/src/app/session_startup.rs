@@ -73,7 +73,7 @@ pub fn fork_session_params(
     target_prompt_index: Option<usize>,
     pinned_local: bool,
 ) -> serde_json::Value {
-    let parent_cwd_str = parent_cwd.to_string_lossy().into_owned();
+    let parent_cwd_str = fuigo_paths::path_key(parent_cwd);
     let source_cwd = if pinned_local {
         parent_cwd_str.clone()
     } else {
@@ -104,7 +104,7 @@ pub fn fork_session_params(
 /// Whether a persisted session (or its cwd) is worktree-backed.
 /// Mirrors in-session `/fork` reading `agent.session.is_worktree`.
 pub fn parent_session_is_worktree(session_id: &str, cwd: &Path) -> bool {
-    let cwd_str = cwd.to_string_lossy();
+    let cwd_str = fuigo_paths::path_key(cwd);
     let sessions_root = fuigo_config::sessions_root();
     let encoded = fuigo_shell::util::fuigo_home::encode_cwd_dirname(&cwd_str);
     let summary_path = sessions_root
@@ -327,7 +327,7 @@ pub fn valid_conversation_id_shape(id: &str) -> bool {
 /// Deliberately does **not** use `resolve_local_session_any_cwd`.
 /// A gateway conversation id colliding with a Build session under another cwd must not false-refuse CLI resume or non-entry loads under `--chat`.
 pub fn local_build_session_on_disk(session_id: &str, cwd: &Path) -> bool {
-    let cwd_str = cwd.to_string_lossy();
+    let cwd_str = fuigo_paths::path_key(cwd);
     fuigo_shell::session::resolve_local_session(session_id, &cwd_str).is_some()
 }
 /// Pure policy: process-wide `--chat` refuses a local Build disk row.
@@ -445,7 +445,7 @@ impl<'a> MaterializeCtx<'a> {
 /// When the parent lives under another directory, the fork effect sets `newCwd` to that parent session cwd; preflight must use the same path.
 pub fn effective_fork_new_cwd(process_cwd: &str, parent_cwd: Option<&Path>) -> String {
     parent_cwd
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(fuigo_paths::path_key)
         .unwrap_or_else(|| process_cwd.to_string())
 }
 pub use fuigo_shell::session::persistence::RecentSessionSelection;
@@ -541,10 +541,9 @@ pub async fn materialize_startup(
     ctx: MaterializeCtx<'_>,
     intent: SessionStartupIntent,
 ) -> anyhow::Result<MaterializedStartup> {
-    let cwd = std::env::current_dir()
-        .map_err(|e| anyhow::anyhow!("Failed to get cwd: {e}"))?
-        .to_string_lossy()
-        .to_string();
+    let cwd = fuigo_paths::path_key(
+        &std::env::current_dir().map_err(|e| anyhow::anyhow!("Failed to get cwd: {e}"))?,
+    );
     materialize_startup_for_cwd(ctx, intent, &cwd).await
 }
 /// Same as [`materialize_startup`] but with an explicit process cwd (tests, headless).
@@ -679,7 +678,7 @@ async fn resolve_existing_session(
         fuigo_shell::session::persistence::check_pinned_local_resume(session_id, project)?;
         return Ok(ResolvedExisting {
             id: session_id.to_owned(),
-            original_cwd: Some(PathBuf::from(project)),
+            original_cwd: Some(fuigo_paths::path_from_key(project)),
             title: None,
             deferred_local_miss: false,
             suppress_code_restore: false,
@@ -712,7 +711,7 @@ async fn resolve_existing_session(
         );
         return Ok(ResolvedExisting {
             id: session_id.to_string(),
-            original_cwd: Some(PathBuf::from(original_cwd)),
+            original_cwd: Some(fuigo_paths::path_from_key(&original_cwd)),
             title: None,
             deferred_local_miss: false,
             suppress_code_restore: false,
@@ -1342,6 +1341,18 @@ mod tests {
             "/proj-a"
         );
         assert_eq!(effective_fork_new_cwd("/proj-b", None), "/proj-b");
+    }
+    /// Two folders whose names differ only in bytes that are not UTF-8 must not send the same fork folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_twin_folders_send_distinct_fork_folders() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let twin = |raw: &[u8]| PathBuf::from(std::ffi::OsString::from_vec(raw.to_vec()));
+        let (ff, fe) = (twin(b"/w/a\xffb"), twin(b"/w/a\xfeb"));
+        let fork = |cwd: &Path| fork_session_params("parent-1", cwd, None, true, None, true);
+        for key in ["sourceCwd", "newCwd", "sourceWorkspaceDir"] {
+            assert_ne!(fork(&ff)[key], fork(&fe)[key], "{key}");
+        }
     }
     #[test]
     fn fork_session_params_sets_new_session_id_and_workspace_dir() {

@@ -477,17 +477,50 @@ fn dispatch_error_for_log(error: &fuigo_extra_ca::dispatch::DispatchError) -> St
     }
 }
 
+/// Strip every leading UTF-8 BOM before the SSE parser sees the body.
+/// eventsource-stream 0.2.3 slices a BOM at byte 1, so one split across chunks, after an empty first chunk, or doubled
+/// would panic it. Bytes are held until they are more than a BOM prefix; a lone prefix at EOF carries no content.
+fn strip_leading_bom<E>(
+    stream: impl futures_util::Stream<Item = std::result::Result<tokio_util::bytes::Bytes, E>>,
+) -> impl futures_util::Stream<Item = std::result::Result<tokio_util::bytes::Bytes, E>> {
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    stream
+        .scan(Some(Vec::new()), |pending, item| {
+            let out = match (pending.take(), item) {
+                (Some(mut buf), Ok(bytes)) => {
+                    buf.extend_from_slice(&bytes);
+                    while buf.starts_with(UTF8_BOM) {
+                        buf.drain(..UTF8_BOM.len());
+                    }
+                    if UTF8_BOM.starts_with(&buf) {
+                        *pending = Some(buf);
+                        None
+                    } else {
+                        Some(Ok(tokio_util::bytes::Bytes::from(buf)))
+                    }
+                }
+                (_, item) => Some(item),
+            };
+            std::future::ready(Some(out))
+        })
+        .filter_map(std::future::ready)
+}
+
 /// Local egress denial is configuration policy, not a retryable network outage.
-fn dispatch_error(
+pub(crate) fn dispatch_error(
     error: fuigo_extra_ca::dispatch::DispatchError,
     streaming: bool,
 ) -> SamplingError {
     tracing::debug!("HTTP dispatch failed: {}", dispatch_error_for_log(&error));
     match error {
         fuigo_extra_ca::dispatch::DispatchError::Denied(reason) => {
+            crate::request_accounting::not_charged();
             SamplingError::InvalidConfiguration(reason)
         }
         fuigo_extra_ca::dispatch::DispatchError::Transport(error) => {
+            if error.is_connect() {
+                crate::request_accounting::not_charged();
+            }
             if streaming {
                 record_stream_request_failure(&error);
             }
@@ -1502,6 +1535,11 @@ impl SamplingClient {
             )
             .await?
             .map_err(|error| dispatch_error(error, streaming))
+            .inspect(|response| {
+                if !response.status().is_success() {
+                    crate::request_accounting::not_charged();
+                }
+            })
         };
         let mut result = if let Some(receipt) = fallback {
             let result = receipt.scope(dispatch).await;
@@ -1755,7 +1793,7 @@ impl SamplingClient {
     /// `sent_bearer` is the fragment [`Self::post`] captured for the request that produced `response` (401 attribution).
     async fn handle_response(
         &self,
-        response: reqwest::Response,
+        mut response: reqwest::Response,
         sent_bearer: Option<&BearerFingerprint>,
     ) -> Result<ChatCompletionResponse> {
         let status = response.status();
@@ -1768,11 +1806,14 @@ impl SamplingClient {
         let model_metadata = extract_model_metadata(response.headers());
         let retry_after_secs = extract_retry_after(status, response.headers());
         let should_retry = extract_should_retry(response.headers());
-        // A failed refusal-body read must not discard a known Flux refusal status.
-        let bytes = match response.bytes().await {
-            Ok(bytes) => bytes,
-            Err(_) if !status.is_success() && upstream_headers.flux_routed => Default::default(),
-            Err(error) => return Err(SamplingError::Http(error)),
+        // Bounded on a non-2xx: a stalled or failed error body must neither hang the turn nor discard the status.
+        let bytes = if status.is_success() {
+            response.bytes().await.map_err(SamplingError::Http)?
+        } else {
+            crate::subscription::read_bounded_error_body(&mut response)
+                .await
+                .0
+                .into()
         };
 
         if !status.is_success() {
@@ -1922,7 +1963,7 @@ impl SamplingClient {
         );
         Self::log_request_headers(&built_request, "chat/completions");
 
-        let response = self.dispatch_request(built_request, true).await?;
+        let mut response = self.dispatch_request(built_request, true).await?;
 
         let status = response.status();
         let mut upstream_headers = upstream_headers(response.headers());
@@ -1945,7 +1986,9 @@ impl SamplingClient {
                     sent_bearer.as_ref(),
                 );
                 let endpoint = self.endpoint("chat/completions");
-                let body = response.bytes().await.unwrap_or_default();
+                let body = crate::subscription::read_bounded_error_body(&mut response)
+                    .await
+                    .0;
                 let server_message = user_facing_api_error_message(status, body.as_ref());
                 return Err(self.observe_refusal(auth_rejected(
                     format!("Unauthorized (401) from {endpoint}: {server_message}"),
@@ -1954,14 +1997,10 @@ impl SamplingClient {
                 )));
             }
 
-            // A failed refusal-body read must not discard a known Flux refusal status.
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
-                Err(_) if !status.is_success() && upstream_headers.flux_routed => {
-                    Default::default()
-                }
-                Err(error) => return Err(SamplingError::Http(error)),
-            };
+            // Bounded: a stalled or failed error body must neither hang the turn nor discard the status.
+            let bytes = crate::subscription::read_bounded_error_body(&mut response)
+                .await
+                .0;
             let message = user_facing_api_error_message(status, bytes.as_ref());
             span.record("error", message.as_str());
             tracing::error!(
@@ -1984,21 +2023,10 @@ impl SamplingClient {
             }));
         }
 
-        // Strip UTF-8 BOM if present: eventsource-stream 0.2.3 incorrectly slices BOM at byte 1 instead of 3.
-        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
-        let mut is_first = true;
-        let byte_stream =
-            limit_stream_bytes(response.bytes_stream(), MAX_STREAM_BYTES).map(move |result| {
-                result.map(|bytes| {
-                    if is_first {
-                        is_first = false;
-                        if bytes.starts_with(UTF8_BOM) {
-                            return bytes.slice(UTF8_BOM.len()..);
-                        }
-                    }
-                    bytes
-                })
-            });
+        let byte_stream = strip_leading_bom(limit_stream_bytes(
+            response.bytes_stream(),
+            MAX_STREAM_BYTES,
+        ));
 
         // A provider that closes right after its last event (no blank line) must not lose it: the SSE parser drops an unterminated event at EOF
         let byte_stream = byte_stream.chain(futures_util::stream::once(async {
@@ -2218,7 +2246,7 @@ impl SamplingClient {
         } = self.post(self.endpoint("responses"));
         let http_request = fuigo_headers.apply(builder).json(&self.body(&request_body));
 
-        let response = self
+        let mut response = self
             .dispatch_request(http_request.build().map_err(SamplingError::Http)?, false)
             .await?;
 
@@ -2232,14 +2260,16 @@ impl SamplingClient {
         let model_metadata = extract_model_metadata(response.headers());
         let retry_after_secs = extract_retry_after(status, response.headers());
         let should_retry = extract_should_retry(response.headers());
-        // A failed refusal-body read must not discard a known Flux refusal status.
-        let bytes = match response.bytes().await {
-            Ok(bytes) => bytes,
-            Err(_) if !status.is_success() && upstream_headers.flux_routed => {
+        // Bounded on a non-2xx: a stalled or failed error body must neither hang the turn nor discard the status.
+        let bytes = if status.is_success() {
+            response.bytes().await.map_err(SamplingError::Http)?
+        } else {
+            let (body, complete) =
+                crate::subscription::read_bounded_error_body(&mut response).await;
+            if !complete && upstream_headers.flux_routed {
                 request.input_estimate_and_window = None;
-                Default::default()
             }
-            Err(error) => return Err(SamplingError::Http(error)),
+            body.into()
         };
 
         if !status.is_success() {
@@ -2394,7 +2424,7 @@ impl SamplingClient {
         );
         Self::log_request_headers(&built_request, "responses");
 
-        let response = self.dispatch_request(built_request, true).await?;
+        let mut response = self.dispatch_request(built_request, true).await?;
 
         let status = response.status();
         let mut upstream_headers = upstream_headers(response.headers());
@@ -2414,7 +2444,9 @@ impl SamplingClient {
                     sent_bearer.as_ref(),
                 );
                 let endpoint = self.endpoint("responses");
-                let body = response.bytes().await.unwrap_or_default();
+                let body = crate::subscription::read_bounded_error_body(&mut response)
+                    .await
+                    .0;
                 let server_message = user_facing_api_error_message(status, body.as_ref());
                 return Err(self.observe_refusal(auth_rejected(
                     format!("Unauthorized (401) from {endpoint}: {server_message}"),
@@ -2425,15 +2457,12 @@ impl SamplingClient {
             let model_metadata = extract_model_metadata(response.headers());
             let retry_after_secs = extract_retry_after(status, response.headers());
             let should_retry = extract_should_retry(response.headers());
-            // A failed refusal-body read must not discard a known Flux refusal status.
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
-                Err(_) if !status.is_success() && upstream_headers.flux_routed => {
-                    request.input_estimate_and_window = None;
-                    Default::default()
-                }
-                Err(error) => return Err(SamplingError::Http(error)),
-            };
+            // Bounded: a stalled or failed error body must neither hang the turn nor discard the status.
+            let (bytes, complete) =
+                crate::subscription::read_bounded_error_body(&mut response).await;
+            if !complete && upstream_headers.flux_routed {
+                request.input_estimate_and_window = None;
+            }
             let message = user_facing_api_error_message(status, bytes.as_ref());
             span.record("error", message.as_str());
             tracing::error!(
@@ -2462,21 +2491,10 @@ impl SamplingClient {
 
         let model_metadata = extract_model_metadata(response.headers());
 
-        // Strip UTF-8 BOM if present
-        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
-        let mut is_first = true;
-        let byte_stream =
-            limit_stream_bytes(response.bytes_stream(), MAX_STREAM_BYTES).map(move |result| {
-                result.map(|bytes| {
-                    if is_first {
-                        is_first = false;
-                        if bytes.starts_with(UTF8_BOM) {
-                            return bytes.slice(UTF8_BOM.len()..);
-                        }
-                    }
-                    bytes
-                })
-            });
+        let byte_stream = strip_leading_bom(limit_stream_bytes(
+            response.bytes_stream(),
+            MAX_STREAM_BYTES,
+        ));
 
         let event_stream = byte_stream.eventsource();
         let refusal_gate = self.dispatch_gate.clone();
@@ -2618,7 +2636,7 @@ impl SamplingClient {
             .apply(builder)
             .json(&self.body(&request.inner));
 
-        let response = self
+        let mut response = self
             .dispatch_request(http_request.build().map_err(SamplingError::Http)?, false)
             .await?;
 
@@ -2632,11 +2650,14 @@ impl SamplingClient {
         let model_metadata = extract_model_metadata(response.headers());
         let retry_after_secs = extract_retry_after(status, response.headers());
         let should_retry = extract_should_retry(response.headers());
-        // A failed refusal-body read must not discard a known Flux refusal status.
-        let bytes = match response.bytes().await {
-            Ok(bytes) => bytes,
-            Err(_) if !status.is_success() && upstream_headers.flux_routed => Default::default(),
-            Err(error) => return Err(SamplingError::Http(error)),
+        // Bounded on a non-2xx: a stalled or failed error body must neither hang the turn nor discard the status.
+        let bytes = if status.is_success() {
+            response.bytes().await.map_err(SamplingError::Http)?
+        } else {
+            crate::subscription::read_bounded_error_body(&mut response)
+                .await
+                .0
+                .into()
         };
 
         if !status.is_success() {
@@ -2753,7 +2774,7 @@ impl SamplingClient {
         );
         Self::log_request_headers(&built_request, "messages");
 
-        let response = self.dispatch_request(built_request, true).await?;
+        let mut response = self.dispatch_request(built_request, true).await?;
 
         let status = response.status();
         let mut upstream_headers = upstream_headers(response.headers());
@@ -2773,7 +2794,9 @@ impl SamplingClient {
                     sent_bearer.as_ref(),
                 );
                 let endpoint = self.endpoint("messages");
-                let body = response.bytes().await.unwrap_or_default();
+                let body = crate::subscription::read_bounded_error_body(&mut response)
+                    .await
+                    .0;
                 let server_message = user_facing_api_error_message(status, body.as_ref());
                 return Err(self.observe_refusal(auth_rejected(
                     format!("Unauthorized (401) from {endpoint}: {server_message}"),
@@ -2784,14 +2807,10 @@ impl SamplingClient {
             let model_metadata = extract_model_metadata(response.headers());
             let retry_after_secs = extract_retry_after(status, response.headers());
             let should_retry = extract_should_retry(response.headers());
-            // A failed refusal-body read must not discard a known Flux refusal status.
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
-                Err(_) if !status.is_success() && upstream_headers.flux_routed => {
-                    Default::default()
-                }
-                Err(error) => return Err(SamplingError::Http(error)),
-            };
+            // Bounded: a stalled or failed error body must neither hang the turn nor discard the status.
+            let bytes = crate::subscription::read_bounded_error_body(&mut response)
+                .await
+                .0;
             let message = user_facing_api_error_message(status, bytes.as_ref());
             span.record("error", message.as_str());
             tracing::error!(
@@ -2816,21 +2835,10 @@ impl SamplingClient {
 
         let model_metadata = extract_model_metadata(response.headers());
 
-        // Strip UTF-8 BOM if present
-        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
-        let mut is_first = true;
-        let byte_stream =
-            limit_stream_bytes(response.bytes_stream(), MAX_STREAM_BYTES).map(move |result| {
-                result.map(|bytes| {
-                    if is_first {
-                        is_first = false;
-                        if bytes.starts_with(UTF8_BOM) {
-                            return bytes.slice(UTF8_BOM.len()..);
-                        }
-                    }
-                    bytes
-                })
-            });
+        let byte_stream = strip_leading_bom(limit_stream_bytes(
+            response.bytes_stream(),
+            MAX_STREAM_BYTES,
+        ));
 
         let event_stream = byte_stream.eventsource();
         let refusal_gate = self.dispatch_gate.clone();
@@ -4043,6 +4051,7 @@ mod tests {
             subscription_resolver: None,
             header_injector: None,
             dispatch_gate: None,
+            stated_wait_cap: None,
             mtls_cert_dir: None,
             prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,
@@ -6207,5 +6216,62 @@ mod s1_f11_stream_limit_tests {
             .await;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].as_ref().unwrap().data, "hi");
+    }
+}
+
+#[cfg(test)]
+mod leading_bom_tests {
+    use super::*;
+    use tokio_util::bytes::Bytes;
+
+    async fn strip(
+        chunks: Vec<std::result::Result<&'static [u8], &'static str>>,
+    ) -> Vec<std::result::Result<Vec<u8>, &'static str>> {
+        strip_leading_bom(futures_util::stream::iter(
+            chunks.into_iter().map(|c| c.map(Bytes::from_static)),
+        ))
+        .map(|r| r.map(|b| b.to_vec()))
+        .collect()
+        .await
+    }
+
+    #[tokio::test]
+    async fn every_leading_bom_is_stripped_in_any_framing() {
+        let bom = &[0xEF, 0xBB, 0xBF][..];
+        for chunks in [
+            vec![Ok(&b"\xEF"[..]), Ok(&b"\xBB\xBFdata"[..])],
+            vec![Ok(&b"\xEF\xBB"[..]), Ok(&b"\xBFdata"[..])],
+            vec![Ok(&b""[..]), Ok(&b"\xEF\xBB\xBFdata"[..])],
+            vec![Ok(&b"\xEF\xBB\xBF\xEF\xBB\xBFdata"[..])],
+            vec![Ok(bom), Ok(&b""[..]), Ok(&b"data"[..])],
+            vec![Ok(&b"data"[..])],
+        ] {
+            let label = format!("{chunks:?}");
+            assert_eq!(strip(chunks).await, vec![Ok(b"data".to_vec())], "{label}");
+        }
+    }
+
+    /// Only a leading BOM is held: later chunks, a BOM inside the body and errors pass through untouched.
+    #[tokio::test]
+    async fn only_the_head_is_held() {
+        assert_eq!(
+            strip(vec![
+                Ok(&b"da"[..]),
+                Ok(&b"\xEF\xBB\xBFta"[..]),
+                Ok(&b""[..])
+            ])
+            .await,
+            vec![
+                Ok(b"da".to_vec()),
+                Ok(b"\xEF\xBB\xBFta".to_vec()),
+                Ok(Vec::new())
+            ]
+        );
+        assert_eq!(
+            strip(vec![Ok(&b"\xEF"[..]), Err("reset")]).await,
+            vec![Err("reset")]
+        );
+        // A lone BOM prefix at EOF carries no content.
+        assert_eq!(strip(vec![Ok(&b"\xEF\xBB"[..])]).await, vec![]);
     }
 }

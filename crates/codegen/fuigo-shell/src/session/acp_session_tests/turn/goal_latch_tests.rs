@@ -93,7 +93,7 @@ fn drain_gateway_cancelling_permission(
     });
 }
 
-async fn run_text(
+pub(super) async fn run_text(
     actor: &Arc<SessionActor>,
     prompt_id: &str,
     text: &str,
@@ -125,14 +125,14 @@ async fn run_text(
 /// pauses an active goal at its first turn (`maybe_reconcile_active_goal_without_harness`), so no turn
 /// here would run under the goal. That one-shot safety net is marked done, as it is in every session
 /// whose toolset has the harness: the turns then open the goal-keyed record exactly as production does.
-fn keep_goal_active(actor: &mut SessionActor) {
+pub(super) fn keep_goal_active(actor: &mut SessionActor) {
     actor
         .goal_harness_availability_reconciled
         .store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// An ACTIVE goal on `actor`, with a plan already on record so `resume_goal` never re-runs a planner.
-fn start_goal(actor: &SessionActor, goal_id: &str, token_budget: Option<i64>) {
+pub(super) fn start_goal(actor: &SessionActor, goal_id: &str, token_budget: Option<i64>) {
     let mut tracker = actor.goal_tracker.lock();
     tracker.create_goal(
         goal_id.to_string(),

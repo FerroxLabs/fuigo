@@ -17,7 +17,9 @@ use crate::agent::auth_method;
 use crate::agent::config::{self, Config as AgentConfig, ModelEntry, resolve_credentials};
 use crate::agent::feedback_client::FeedbackClient;
 use crate::agent::folder_trust;
-use crate::agent::models::{resolve_catalog_key, selectable_catalog_key_for_persisted};
+use crate::agent::models::{
+    resolve_catalog_key, selectable_catalog_key_for_persisted, session_start_key,
+};
 use crate::agent::session_config;
 use fuigo_sampling_types::{
     REASONING_EFFORT_META_KEY, ReasoningEffort, ReasoningEffortOption,
@@ -478,6 +480,14 @@ pub(crate) struct PromptResponseMeta {
     pub structured_output_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<fuigo_sampling_types::ToolOverrides>,
+    /// Folder trust in force when the turn started (the live gate that hooks, MCP and permission rules follow).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_trusted: Option<bool>,
+}
+/// `projectTrusted` for a turn's reply: trusted when the prompt arrived and still trusted when the turn ended.
+/// A prompt can queue behind a running turn, and an untrust can land before it starts.
+pub(crate) fn project_trusted_at_reply(at_arrival: bool, cwd: &std::path::Path) -> bool {
+    at_arrival && crate::agent::folder_trust::project_scope_allowed(cwd)
 }
 /// A struct (not positional args) so call sites are self-documenting and adding a field can't silently reorder an existing one.
 pub(crate) struct PromptResponseMetaArgs<'a> {
@@ -494,6 +504,7 @@ pub(crate) struct PromptResponseMetaArgs<'a> {
     pub cancel_trigger: Option<String>,
     pub structured_output: Option<Result<serde_json::Value, String>>,
     pub tool_overrides: Option<fuigo_sampling_types::ToolOverrides>,
+    pub project_trusted: Option<bool>,
 }
 /// Includes baseline session/prompt/model identifiers plus optional per-turn token counts from the most recent `TokenUsage`.
 pub(crate) fn build_prompt_response_meta(
@@ -512,6 +523,7 @@ pub(crate) fn build_prompt_response_meta(
         cancel_trigger,
         structured_output,
         tool_overrides,
+        project_trusted,
     } = args;
     let (structured_output, structured_output_error) = match structured_output {
         Some(Ok(value)) => (Some(value), None),
@@ -540,6 +552,7 @@ pub(crate) fn build_prompt_response_meta(
         structured_output,
         structured_output_error,
         tool_overrides,
+        project_trusted,
     };
     serde_json::to_value(meta).expect("PromptResponseMeta is always serializable")
 }
@@ -696,6 +709,9 @@ pub struct MvpAgent {
     /// Lets the synchronous roster deltas reuse both instead of emitting empty ones; `resident_roster_entry` can't read disk.
     resident_roster_titles: RefCell<RosterDisplayCache>,
     pub(crate) initialize_request: OnceLock<acp::InitializeRequest>,
+    /// Set when a client without a leader says, after `initialize`, that it draws MCP image thumbnails; sessions created
+    /// later start with previews on. Under a leader each request carries its own answer instead.
+    pub(crate) late_inline_previews: std::sync::atomic::AtomicBool,
     /// F2-SHARE: the host's MCP sharing pool, set once by a host that closes it on every exit. Unset means every
     /// server runs privately. LEADER-SAFE(init-once): set before the first session, never replaced.
     pub(crate) share_pool: std::cell::OnceCell<fuigo_mcp::share_pool::SharePool>,
@@ -2214,7 +2230,7 @@ impl MvpAgent {
                         return;
                     }
                     targets
-                        .push((std::path::PathBuf::from(&h.info.cwd), h.cmd_tx.clone()));
+                        .push((h.info.cwd_path(), h.cmd_tx.clone()));
                 });
             targets
         };

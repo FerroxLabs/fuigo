@@ -357,7 +357,9 @@ fn deny_glob_walk_error_is_fatal(err: &ignore::Error) -> bool {
 
 /// Insert a match plus its canonical target when the path involves a symlink.
 /// Masking only the logical path leaves the content readable at its real location.
-/// Canonicalize failures keep just the logical path.
+/// A match that is itself a symlink is masked at its target only: a mount cannot be placed on a link, and every read
+/// through it lands on the masked target. A dangling one fails with the patterns named.
+/// Other canonicalize failures keep just the logical path.
 #[cfg(all(feature = "enforce", target_os = "linux"))]
 fn insert_match(
     matches: &Mutex<BTreeSet<String>>,
@@ -365,11 +367,24 @@ fn insert_match(
     globs: &[String],
     max_matches: usize,
 ) -> Result<(), String> {
-    let mut paths = vec![path.to_path_buf()];
-    if let Ok(canonical) = dunce::canonicalize(path)
-        && canonical.as_path() != path
-    {
-        paths.push(canonical);
+    let is_link = path.symlink_metadata().is_ok_and(|meta| meta.is_symlink());
+    let mut paths = Vec::new();
+    match dunce::canonicalize(path) {
+        Ok(canonical) if is_link => paths.push(canonical),
+        Ok(canonical) => {
+            paths.push(path.to_path_buf());
+            if canonical.as_path() != path {
+                paths.push(canonical);
+            }
+        }
+        Err(_) if is_link => {
+            return Err(format!(
+                "the deny globs {globs:?} match the symlink {}, whose target cannot be resolved, so the place a read \
+                 through it lands cannot be masked; remove or fix the link, or narrow the globs",
+                path.display()
+            ));
+        }
+        Err(_) => paths.push(path.to_path_buf()),
     }
     let mut matched = matches.lock().expect("deny-glob matches mutex poisoned");
     for candidate in paths {
@@ -1030,15 +1045,31 @@ mod tests {
                 .unwrap();
             let expanded =
                 expand_deny_globs(&workspace, &["**/*.pem".to_string()], DENY_GLOB_CAPS).unwrap();
+            // bwrap cannot mount on the link itself (startup used to die there); reads through it land on the target
             assert!(
-                expanded.iter().any(|p| p.ends_with("link.pem")),
+                !expanded.iter().any(|p| p.ends_with("link.pem")),
                 "{expanded:?}"
             );
             let canonical = dunce::canonicalize(outside.join("real.pem")).unwrap();
             assert!(
                 expanded.iter().any(|p| Path::new(p) == canonical),
-                "canonical target of a matched symlink must be masked too: {expanded:?}"
+                "canonical target of a matched symlink must be masked: {expanded:?}"
             );
+        }
+
+        #[test]
+        fn dangling_symlink_match_names_the_globs() {
+            let workspace = tmp_tree("symlink-dangling");
+            let _workspace_guard = TmpTree(workspace.clone());
+            std::os::unix::fs::symlink(workspace.join("gone.pem"), workspace.join("link.pem"))
+                .unwrap();
+            let err = expand_deny_globs(&workspace, &["**/*.pem".to_string()], DENY_GLOB_CAPS)
+                .unwrap_err();
+            assert!(
+                err.contains("**/*.pem") && err.contains("link.pem"),
+                "{err}"
+            );
+            assert!(err.contains("remove or fix the link"), "{err}");
         }
 
         #[test]
@@ -1050,7 +1081,8 @@ mod tests {
             std::fs::write(outside.join("real.pem"), "x").unwrap();
             std::os::unix::fs::symlink(outside.join("real.pem"), workspace.join("link.pem"))
                 .unwrap();
-            // One matched symlink yields two bind paths: logical and canonical
+            std::fs::write(workspace.join("plain.pem"), "x").unwrap();
+            // A matched symlink yields its canonical target, counted with the plain match
             assert!(
                 expand_deny_globs(&workspace, &["**/*.pem".to_string()], caps(64, 1, 200_000))
                     .is_err()

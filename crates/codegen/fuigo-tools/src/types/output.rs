@@ -314,11 +314,11 @@ pub struct SearchReplaceEditContextInformation {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SearchReplaceEditDetail {
-    /// The exact old string that was matched in the file
+    /// The replaced text, widened to whole lines; nearby replacements of one edit share it
     pub old_string: String,
     /// 1-based line number where the match begins in the original file
     pub old_line: usize,
-    /// The replacement string that was written
+    /// The same lines after the edit
     pub new_string: String,
     /// 1-based line number where the replacement begins in the updated file
     pub new_line: usize,
@@ -326,13 +326,24 @@ pub struct SearchReplaceEditDetail {
     pub context_before: String,
     /// The context after the match
     pub context_after: String,
-    /// Leading text on the first line before the matched `old_string` begins.
-    ///
-    /// When the match starts mid-line (e.g., after indentation), this captures
-    /// the prefix so the diff renderer can display proper alignment. Empty when
-    /// the match starts at the beginning of a line or when unknown.
+    /// Leading text on the first line before `old_string` begins, for details whose strings start mid-line
+    /// (older recorded sessions). Empty when the strings are whole lines.
     #[serde(default)]
     pub line_prefix: String,
+    /// The last old-side line this detail shows (`context_after` included) is the old file's last line, and it has
+    /// no trailing newline. Lets a copied patch carry `\ No newline at end of file` where the file really ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_ends_without_newline: bool,
+    /// The same for the new side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_ends_without_newline: bool,
+}
+
+impl SearchReplaceEditDetail {
+    /// Whether a whole file's `text` ends without a newline (an empty file ends in nothing).
+    pub fn ends_without_newline(text: &str) -> bool {
+        !text.is_empty() && !text.ends_with('\n')
+    }
 }
 /// Output of the codex `grep_files` tool — file paths matching a regex.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

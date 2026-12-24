@@ -60,10 +60,10 @@ pub use credential_env::{
 pub use global_hook_sources::{
     GlobalHookSource, GlobalHookSourceError, GlobalHookSourceKind, HOOK_RUN_DIR,
     MCP_APPROVALS_FILENAME, REMOTE_AUTH_DIR, REMOTE_PAIRING_DIR, ResolvedGlobalHookSources,
-    TRUST_BOUNDARY_FILENAMES, ensure_fuigo_hook_slots, ensure_hook_run_dir,
-    existing_ancestor_chain, is_direct_hook_json_name, list_direct_hook_json_files,
-    missing_configured_sources, path_has_symlink_component, resolve_global_hook_sources,
-    resolve_trust_boundary_sources, unique_ancestors_rootward,
+    SPAWN_CONFIG_FILENAMES, TRUST_BOUNDARY_FILENAMES, ensure_fuigo_hook_slots, ensure_hook_run_dir,
+    existing_ancestor_chain, is_direct_hook_json_name, is_seeded_server_config,
+    list_direct_hook_json_files, missing_configured_sources, path_has_symlink_component,
+    resolve_global_hook_sources, resolve_trust_boundary_sources, unique_ancestors_rootward,
 };
 
 pub use config_layers::{

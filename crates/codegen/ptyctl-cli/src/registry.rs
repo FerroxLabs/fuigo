@@ -8,13 +8,16 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// Information about a registered session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub port: u16,
     pub pid: Option<u32>,
     pub command: Vec<String>,
     pub cwd: String,
     pub started_at: String,
+    /// Bearer token the session's server requires (empty for a registration from an older ptyctl).
+    #[serde(default)]
+    pub token: String,
 }
 
 /// Get the session registry directory.
@@ -38,10 +41,28 @@ pub fn register_session(name: &str, info: &SessionInfo) -> Result<()> {
 
     // Atomic write: write to temp file, then rename.
     let tmp = dir.join(format!(".{name}.json.tmp"));
-    fs::write(&tmp, &json).context("failed to write session file")?;
+    write_private(&tmp, &json).context("failed to write session file")?;
     fs::rename(&tmp, &path).context("failed to rename session file")?;
 
     Ok(())
+}
+
+/// Write `text` readable by the owner only: the file holds the session token.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(text.as_bytes())
+    }
+    #[cfg(not(unix))]
+    fs::write(path, text)
 }
 
 /// Look up a named session.
@@ -75,7 +96,7 @@ pub fn unregister_session(name: &str) -> Result<()> {
 /// shape — a bare TCP connect (or bare 200) would misread an unrelated
 /// process on a recycled port as live. Not PID-based because the recorded
 /// PID is the child, which may exit while a `--linger` server is still up.
-pub async fn server_alive(port: u16) -> bool {
+pub async fn server_alive(port: u16, token: &str) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(500))
         .build()
@@ -84,6 +105,7 @@ pub async fn server_alive(port: u16) -> bool {
     };
     match client
         .get(format!("http://127.0.0.1:{port}/query/status"))
+        .bearer_auth(token)
         .send()
         .await
     {

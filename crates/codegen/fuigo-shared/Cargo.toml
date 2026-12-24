@@ -21,6 +21,7 @@ tracing = { workspace = true }
 urlencoding = { workspace = true }
 fuigo-config-types = { workspace = true }
 fuigo-models = { workspace = true }
+fuigo-paths = { path = "../fuigo-paths" }
 fuigo-status-line = { workspace = true }
 fuigo-tools = { workspace = true }
 fuigo-tty-utils = { workspace = true }

@@ -393,18 +393,22 @@ fn mcp_frames() -> Vec<(&'static str, String, String)> {
         frame
             .replace(r#","command":"/usr/bin/plain""#, "")
             .replace(r#","command":"/usr/bin/github-mcp""#, "")
-            .replace(
-                &format!(r#","url":"https://mcp.example/sse?api_key={MCP_SECRET}""#),
-                "",
-            )
+            .replace(r#","url":"https://mcp.example/sse?api_key=<redacted>""#, "")
             .replace(
                 &format!(r#","args":["--stdio","--token={MCP_SECRET}"]"#),
                 "",
             )
-            .replace(r#"{"name":"LOG","value":"debug"}"#, r#"{"name":"LOG"}"#)
-            .replace(r#"{"name":"REGION","value":"eu"}"#, r#"{"name":"REGION"}"#)
+            // The catalog itself already sends `<redacted>` for every environment value and URL secret.
             .replace(
-                &format!(r#"{{"name":"GITHUB_TOKEN","value":"{MCP_SECRET}"}}"#),
+                r#"{"name":"LOG","value":"<redacted>"}"#,
+                r#"{"name":"LOG"}"#,
+            )
+            .replace(
+                r#"{"name":"REGION","value":"<redacted>"}"#,
+                r#"{"name":"REGION"}"#,
+            )
+            .replace(
+                r#"{"name":"GITHUB_TOKEN","value":"<redacted>"}"#,
                 r#"{"name":"GITHUB_TOKEN"}"#,
             )
     };

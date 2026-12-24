@@ -29,19 +29,26 @@ pub struct ContentSearchBatch {
     pub truncated: bool,
 }
 
+/// Bytes of ripgrep stderr kept for an error message.
+const MAX_STDERR_BYTES: u64 = 2048;
 const BATCH_INTERVAL_MS: u64 = 50;
 const DEFAULT_MAX_FILES: usize = 100;
 const DEFAULT_MAX_MATCHES: usize = 1000;
 
-fn build_ripgrep_command(root: &Path, params: &ContentSearchParams) -> anyhow::Result<Command> {
+fn build_ripgrep_command(
+    root: &Path,
+    params: &ContentSearchParams,
+    env_policy: Option<&fuigo_tools::util::ShellEnvironmentPolicy>,
+) -> anyhow::Result<Command> {
     let rg_path = crate::util::ripgrep::rg_path()?;
 
     let mut cmd = Command::new(&rg_path);
     cmd.current_dir(root);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::null());
-    // P113 r3: the policy environment (no Fuigo secret, provider key or configured credential), like the search tools.
-    fuigo_tools::util::spawn::detach_search_command(&mut cmd);
+    // P113 r3: the policy environment (no Fuigo secret, provider key or configured credential), like the search tools;
+    // the session's `[shell_environment_policy]` when the host passed one.
+    fuigo_tools::util::spawn::detach_search_command(&mut cmd, env_policy);
 
     // u35 t1 (Astra d2 H2): in a folder that is not trusted, ripgrep reads no configuration file: `RIPGREP_CONFIG_PATH`
     // can name the repository's own `.ripgreprc`, whose `--pre=./payload` would run a program from the folder.
@@ -51,6 +58,8 @@ fn build_ripgrep_command(root: &Path, params: &ContentSearchParams) -> anyhow::R
     }
     cmd.arg("--json");
     cmd.arg("--line-number");
+    // An unreadable file or folder is not a failed search; pattern and glob errors are still printed
+    cmd.arg("--no-messages");
 
     const DEFAULT_EXCLUSIONS: &[&str] = &["!.git/**", "!submodules/**", "!vendor/**"];
     for glob in DEFAULT_EXCLUSIONS {
@@ -136,6 +145,7 @@ fn parse_file_path_from_json(root: &Path, json: &serde_json::Value) -> Option<St
 pub async fn content_search_streaming<F>(
     root: &Path,
     params: &ContentSearchParams,
+    env_policy: Option<&fuigo_tools::util::ShellEnvironmentPolicy>,
     on_status: F,
 ) -> anyhow::Result<ContentSearchData>
 where
@@ -144,11 +154,25 @@ where
     let max_files = params.max_files.unwrap_or(DEFAULT_MAX_FILES);
     let max_matches = params.max_matches.unwrap_or(DEFAULT_MAX_MATCHES);
 
-    let mut cmd = build_ripgrep_command(root, params)?;
+    let mut cmd = build_ripgrep_command(root, params, env_policy)?;
+    cmd.stderr(Stdio::piped());
     #[allow(clippy::disallowed_methods)] // waited on below; killed on drop (cancellation)
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("Failed to spawn ripgrep: {}", e))?;
+    // Keep the head of stderr for the error text and drain the rest, so a chatty rg never blocks on a full pipe
+    let stderr_task = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut head = Vec::new();
+            let _ = (&mut stderr)
+                .take(MAX_STDERR_BYTES)
+                .read_to_end(&mut head)
+                .await;
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            String::from_utf8_lossy(&head).trim().to_owned()
+        })
+    });
 
     let stdout = child
         .stdout
@@ -231,7 +255,21 @@ where
         // Bounded reap: a D-state rg must not stall this future forever.
         fuigo_tools::util::reap_killed_search_child(&mut child).await;
     } else {
-        let _ = child.wait().await;
+        // Exit 1 is "no matches"; 2 or more is an error. With `--no-messages` a file that cannot be read says nothing, so only
+        // an error with a message (bad pattern, bad glob) and no matches is surfaced.
+        let status = child.wait().await;
+        if total_matches == 0
+            && let Ok(status) = status
+            && status.code().is_some_and(|code| code >= 2)
+        {
+            let message = match stderr_task {
+                Some(task) => task.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            if !message.is_empty() {
+                anyhow::bail!("ripgrep failed ({status}): {message}");
+            }
+        }
     }
 
     if let Some(file) = current_file
@@ -281,6 +319,7 @@ mod tests {
         "FUIGO_INTERNAL_OTLP_HEADERS",
         "OTEL_EXPORTER_OTLP_HEADERS",
         "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
         "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
         "FUIGO_TELEMETRY_EVENTS_API_KEY",
         "FUIGO_TELEMETRY_MIXPANEL_TOKEN",
@@ -348,10 +387,72 @@ mod tests {
             pattern: "needle".to_string(),
             ..Default::default()
         };
-        let mut cmd = build_ripgrep_command(&root, &params).expect("build rg command");
+        let mut cmd = build_ripgrep_command(&root, &params, None).expect("build rg command");
         #[allow(clippy::disallowed_methods)] // test child, waited on below
         let status = cmd.status().await.expect("spawn the rg probe");
         assert!(status.success(), "the rg probe ran"); // the parent judges the environment by the marker
+    }
+
+    /// A pattern ripgrep cannot compile is an error with ripgrep's own message, not an empty result.
+    #[tokio::test]
+    async fn invalid_regex_is_an_error_not_no_matches() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "hello\n").unwrap();
+        let params = ContentSearchParams {
+            pattern: "(".to_string(),
+            ..Default::default()
+        };
+        let err = content_search_streaming(tmp.path(), &params, None, |_| {})
+            .await
+            .expect_err("a bad regex must not look like no matches");
+        assert!(
+            err.to_string().to_lowercase().contains("regex"),
+            "error should carry ripgrep's message: {err}"
+        );
+    }
+
+    /// A folder ripgrep cannot open is not a failed search; a bad glob still is. Root reads through mode 000 unless
+    /// it runs without the DAC capabilities.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_folder_with_no_matches_is_an_empty_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "hello\n").unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut params = ContentSearchParams {
+            pattern: "nothing-matches-this".to_string(),
+            ..Default::default()
+        };
+        let found = content_search_streaming(tmp.path(), &params, None, |_| {}).await;
+        params.globs = vec!["{".to_string()];
+        let bad_glob = content_search_streaming(tmp.path(), &params, None, |_| {}).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(found.expect("no matches, not an error").total_matches, 0);
+        assert!(bad_glob.is_err(), "a bad glob must stay an error");
+    }
+
+    /// ripgrep starts under the session's `[shell_environment_policy]` when the host passes one.
+    #[test]
+    fn ripgrep_command_gets_the_session_env_policy() {
+        let policy = fuigo_tools::util::ShellEnvironmentPolicy {
+            set: [("RG_POLICY_MARK".to_string(), "on".to_string())].into(),
+            ..Default::default()
+        };
+        let params = ContentSearchParams {
+            pattern: "x".to_string(),
+            ..Default::default()
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cmd =
+            build_ripgrep_command(tmp.path(), &params, Some(&policy)).expect("build rg command");
+        let marked = cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "RG_POLICY_MARK" && v == Some(std::ffi::OsStr::new("on")));
+        assert!(marked, "ripgrep did not get the session policy");
     }
 
     /// Cancellation is dropping the future; commands from `build_ripgrep_command` must kill rg on drop.
@@ -369,7 +470,7 @@ mod tests {
             pattern: "needle".to_string(),
             ..Default::default()
         };
-        let mut cmd = build_ripgrep_command(tmp.path(), &params).expect("build rg command");
+        let mut cmd = build_ripgrep_command(tmp.path(), &params, None).expect("build rg command");
         // rg is hermetic under Bazel and on PATH locally; spawn failure is a real bug.
         #[allow(clippy::disallowed_methods)] // test child, killed on drop below
         let mut child = cmd.spawn().expect("spawn rg");

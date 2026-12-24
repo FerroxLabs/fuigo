@@ -420,7 +420,8 @@ pub async fn create_pty(
 }
 
 fn spawn_pty_input_loop(mut writer: Box<dyn Write + Send>, mut input_rx: mpsc::Receiver<Vec<u8>>) {
-    tokio::task::spawn_blocking(move || {
+    // A dedicated thread: an idle PTY would otherwise pin one of the runtime's few blocking threads for its whole life.
+    std::thread::spawn(move || {
         while let Some(mut chunk) = input_rx.blocking_recv() {
             while let Ok(more) = input_rx.try_recv() {
                 chunk.extend_from_slice(&more);
@@ -449,7 +450,8 @@ async fn run_pty_output_loop(
 
     let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(64);
 
-    tokio::task::spawn_blocking(move || {
+    // A dedicated thread, for the same reason as the input loop.
+    std::thread::spawn(move || {
         let mut reader = reader;
         let mut buf = [0u8; 4096];
         loop {
@@ -1125,6 +1127,41 @@ mod unix_tests {
                 close_pty(&pty_id).await.expect("close pty");
             })
             .await;
+    }
+
+    /// Open PTYs hold no blocking-pool threads: with a pool of four, two idle PTYs leave room for other blocking work
+    /// and for their own close.
+    #[test]
+    fn idle_ptys_leave_the_blocking_pool_free() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(4)
+            .build()
+            .expect("runtime");
+        let outcome = runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            let (gateway, _) = recording_gateway();
+            let ptys = [
+                create_test_pty(gateway.clone()).await,
+                create_test_pty(gateway).await,
+            ];
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let other =
+                tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| 42))
+                    .await;
+            if !matches!(other, Ok(Ok(42))) {
+                return Err("blocking work starved by two idle PTYs");
+            }
+            for pty_id in ptys {
+                match tokio::time::timeout(Duration::from_secs(10), close_pty(&pty_id)).await {
+                    Ok(Ok(())) => {}
+                    _ => return Err("closing a PTY starved"),
+                }
+            }
+            Ok(())
+        }));
+        // A starved pool still holds the PTY threads; do not wait on them.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        outcome.unwrap();
     }
 
     #[cfg(unix)]

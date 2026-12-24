@@ -130,6 +130,8 @@ pub struct MockModelEntry {
     /// Each entry is a table carrying a `value` key, or a bare value string.
     /// `parse_remote_model_value` defines the full shape.
     pub reasoning_efforts: Vec<Value>,
+    /// Flux Router's name for the maker's model behind this row (`upstream_model`).
+    pub upstream_model: Option<String>,
 }
 
 impl MockModelEntry {
@@ -143,7 +145,13 @@ impl MockModelEntry {
             supports_reasoning_effort: false,
             reasoning_effort: None,
             reasoning_efforts: Vec::new(),
+            upstream_model: None,
         }
+    }
+
+    pub fn with_upstream_model(mut self, model: impl Into<String>) -> Self {
+        self.upstream_model = Some(model.into());
+        self
     }
 
     pub fn with_agent_type(id: impl Into<String>, agent_type: impl Into<String>) -> Self {
@@ -210,6 +218,9 @@ impl MockModelEntry {
         }
         if !self.reasoning_efforts.is_empty() {
             obj["reasoningEfforts"] = json!(self.reasoning_efforts);
+        }
+        if let Some(ref upstream) = self.upstream_model {
+            obj["upstream_model"] = json!(upstream);
         }
         obj
     }

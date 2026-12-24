@@ -128,14 +128,19 @@ pub fn run_version_with_limit(path: &Path) -> Option<String> {
             None => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     }
-    let mut text = String::new();
-    child
-        .stdout
-        .take()?
-        .take(4096)
-        .read_to_string(&mut text)
-        .ok()?;
-    Some(text)
+    // A grandchild that inherited the pipe keeps it open after the child exits, so waiting for EOF could block for good.
+    // The exited child's output is already in the pipe: one read on a thread, bounded by a timeout, takes it.
+    // shortcut: a `--version` line is one write; output split across writes is read short, which fails the version parse
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let read = stdout.read(&mut buf).ok();
+        let _ = tx.send(read.map(|n| String::from_utf8_lossy(&buf[..n]).into_owned()));
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(500))
+        .ok()
+        .flatten()
 }
 
 #[cfg(not(unix))]
@@ -159,6 +164,25 @@ pub fn other_installs_on_path() -> Vec<OtherInstall> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe that leaves a background process holding its stdout must not stall startup until that process exits.
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_does_not_wait_on_an_inherited_pipe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fuigo");
+        std::fs::write(&script, "#!/bin/sh\nsleep 8 &\necho 'fuigo 1.2.3'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let out = run_version_with_limit(&script);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "probe waited {:?}",
+            started.elapsed()
+        );
+        assert!(out.is_some_and(|o| o.contains("1.2.3")));
+    }
 
     fn fake_install(dir: &Path, name: &str) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();

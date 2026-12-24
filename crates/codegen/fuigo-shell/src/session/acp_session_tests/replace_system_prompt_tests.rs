@@ -100,6 +100,7 @@ async fn switch_model(actor: &std::sync::Arc<SessionActor>, use_concise: bool) {
             false,
             85.into(),
             Default::default(),
+            None,
         )
         .await
         .expect("switch");
@@ -429,6 +430,7 @@ async fn a_model_switch_takes_the_new_entrys_prompt_cache_ttl() {
                         false,
                         85.into(),
                         Default::default(),
+                        None,
                     )
                     .await
                     .expect("switch");

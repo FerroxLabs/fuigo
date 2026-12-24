@@ -336,3 +336,22 @@ async fn the_gate_orders_os_explicit_and_no_proxy() {
         Some("os")
     );
 }
+
+#[test]
+fn mac_endpoint_rejects_port_zero_and_brackets_only_ipv6() {
+    let host = |h: &str, port| mac_endpoint(Some(1), Some(h.to_owned()), port);
+    assert_eq!(host("proxy.example", Some(0)), None);
+    assert_eq!(
+        host("proxy.example", Some(8080)).as_deref(),
+        Some("proxy.example:8080")
+    );
+    assert_eq!(host("::1", Some(8080)).as_deref(), Some("[::1]:8080"));
+    assert_eq!(
+        host("http://proxy", Some(80)).as_deref(),
+        Some("http://proxy:80")
+    );
+    assert_eq!(
+        host("http://proxy/", Some(3128)).as_deref(),
+        Some("http://proxy:3128")
+    );
+}

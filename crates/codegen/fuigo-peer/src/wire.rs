@@ -5,9 +5,10 @@
 //! never by a model tool). Anything else is a decode error (a watch is the `watch` field of `send`, packet 11). No op and
 //! no field can express a human origin, an authority, a mode override or a tool approval (S2.6): a received
 //! `Send` carries the same [`Envelope`] a local send does, and the receiver decides everything from its own
-//! state. Serialization is serde JSON; a frame is at most [`MAX_FRAME_BYTES`]. This module does no IO and
-//! no JSON itself (the crate has no JSON dependency outside tests): [`check_wire_frame`] and the `validate`
-//! methods are the checks a transport runs around its own decode.
+//! state. A socket sender is checked against the live listener of the host it names (its mode becomes unknown
+//! when it is not that process); the mode it claims stays a claim. Serialization is serde JSON; a frame is at
+//! most [`MAX_FRAME_BYTES`]. This module does no IO and no JSON itself (the crate has no JSON dependency outside
+//! tests): [`check_wire_frame`] and the `validate` methods are the checks a transport runs around its own decode.
 
 use std::fmt;
 

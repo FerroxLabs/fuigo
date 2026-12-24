@@ -410,7 +410,8 @@ pub struct GoalOrchestration {
     /// Seeds the spend accumulator (`last_session_tokens_seen`) so pre-goal usage is excluded from the goal's token count.
     #[serde(default)]
     pub token_baseline: i64,
-    /// Monotonic high-water mark ratcheted by `SessionActor::goal_tokens` so wire values never decrease across compactions.
+    /// Monotonic high-water mark ratcheted by `SessionActor::goal_tokens` and `SessionActor::refresh_goal_spend`, so wire
+    /// values never decrease across compactions.
     #[serde(default)]
     pub tokens_used_high_water: i64,
     /// Cumulative parent-session tokens spent on this goal: the sum of positive per-call deltas of the session token total.

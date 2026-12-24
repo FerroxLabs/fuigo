@@ -88,7 +88,7 @@ for p in $PLATFORMS ""; do
   # shellcheck disable=SC2016 # JavaScript, not shell: the ${...} are template literals
   node -e '
     const fs = require("fs"), path = require("path"), crypto = require("crypto");
-    const [packJson, dir, file, integrity, name, version] = process.argv.slice(1);
+    const [packJson, dir, file, integrity, name, version, metaDir] = process.argv.slice(1);
     const fail = m => { console.error(`error: ${m}`); process.exit(1); };
     // npm 10/11 print [record]; npm 12 prints {"<name>": record} (same rule as packedRecord in pinned-npm.js).
     const json = JSON.parse(fs.readFileSync(packJson, "utf8"));
@@ -110,8 +110,20 @@ for p in $PLATFORMS ""; do
           || want.some(k => deps[k] !== version)) {
         fail(`${file} is ${m.name}@${m.version} with optionalDependencies ${JSON.stringify(deps)}; expected the six @fuigo/* platform packages pinned to exactly ${version}`);
       }
+      const problems = require(path.join(metaDir, "scripts/release-metadata.js")).repositoryProblems(m, "fuigo");
+      if (problems.length) fail(`${file}: ${problems.join("; ")}`);
+      // Its launcher runs on every user machine: it must be the bin/ of this checkout, file for file.
+      const tgz = path.join(dir, file);
+      const packed = require("child_process").execFileSync("tar", ["-tzf", tgz], {encoding: "utf8"}).split("\n")
+        .filter(f => f.startsWith("package/bin/") && !f.endsWith("/")).map(f => f.slice("package/bin/".length)).sort();
+      const local = fs.readdirSync(path.join(metaDir, "bin")).sort();
+      if (JSON.stringify(packed) !== JSON.stringify(local)) fail(`${file} has launcher files ${packed.join(", ")}; this checkout has ${local.join(", ")}`);
+      for (const f of local) {
+        const bytes = require("child_process").execFileSync("tar", ["-xOzf", tgz, `package/bin/${f}`], {maxBuffer: 1 << 26});
+        if (!bytes.equals(fs.readFileSync(path.join(metaDir, "bin", f)))) fail(`${file}: launcher bin/${f} differs from this checkout`);
+      }
     }
-  ' "$NPM_OUT/.pack.json" "$NPM_OUT" "$file" "$integrity" "${spec%@*}" "$VERSION"
+  ' "$NPM_OUT/.pack.json" "$NPM_OUT" "$file" "$integrity" "${spec%@*}" "$VERSION" "$SCRIPT_DIR/../../crates/codegen/fuigo-pager/npm/fuigo"
   rm "$NPM_OUT/.pack.json"
   echo "$file  <- registry $spec ($integrity)"
 

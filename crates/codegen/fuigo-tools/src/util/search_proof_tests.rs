@@ -413,6 +413,7 @@ pub(crate) fn reexec_as_nobody(test: &str) -> bool {
 /// shows neither the denied path nor ripgrep's stderr text. Runs as `nobody` (root bypasses mode 000).
 #[tokio::test(flavor = "current_thread")]
 async fn a_unreadable_file_under_a_denied_directory_shows_nothing() {
+    use crate::implementations::fuigo_build::grep::SKIPPED_FILES_NOTE;
     use std::os::unix::fs::PermissionsExt;
     if reexec_as_nobody(
         "util::search_proof_tests::a_unreadable_file_under_a_denied_directory_shows_nothing",
@@ -443,16 +444,16 @@ async fn a_unreadable_file_under_a_denied_directory_shows_nothing() {
             .output()
             .unwrap();
     let control = String::from_utf8_lossy(&rg.stderr).into_owned();
-    // No rules: the tools behave as the base. ripgrep's stderr is shown (fuigo grep; OpenCode and Codex pass --no-messages) and Codex reports the failure
-    // although files matched. A tool that took the rules path with no rules would hide both.
+    // No rules: fuigo grep and Codex keep the matches and end them with the note that files were skipped. A tool that took
+    // the rules path with no rules would not write that note.
     let fuigo_none = fuigo_text(&f.root, &plain, OutputMode::Content, 0).await;
     assert!(
-        fuigo_none.contains("Permission denied"),
+        fuigo_none.contains(SKIPPED_FILES_NOTE),
         "fuigo grep, no rules: {fuigo_none}"
     );
     let codex_none = codex_text(&f.root, &plain, None).await;
     assert!(
-        codex_none.contains("rg failed"),
+        codex_none.contains(SKIPPED_FILES_NOTE),
         "codex, no rules: {codex_none}"
     );
     let ruled = Call {

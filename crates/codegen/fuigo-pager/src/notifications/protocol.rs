@@ -99,10 +99,11 @@ fn notification_bytes(
     ctx: &TerminalContext,
 ) -> Option<Vec<u8>> {
     let sequence = notification_sequence(protocol, title, body)?;
-    Some(if ctx.is_tmux_backed() {
-        tmux::tmux_passthrough(&sequence).into_bytes()
-    } else if matches!(protocol, NotificationProtocol::Bel) {
+    Some(if matches!(protocol, NotificationProtocol::Bel) {
+        // A bell is plain BEL even under tmux: wrapped in DCS passthrough it is lost unless `allow-passthrough` is on.
         BEL_BYTE.to_vec()
+    } else if ctx.is_tmux_backed() {
+        tmux::tmux_passthrough(&sequence).into_bytes()
     } else {
         sequence.into_owned().into_bytes()
     })
@@ -191,6 +192,14 @@ mod tests {
             )),
             NotificationProtocol::Osc99
         );
+    }
+
+    /// tmux drops a DCS-wrapped BEL unless `allow-passthrough` is on; a bell is just BEL to tmux.
+    #[test]
+    fn bel_under_tmux_is_a_raw_bell() {
+        let ctx = ctx_with_brand_and_mux(TerminalName::Iterm2, MultiplexerKind::Tmux);
+        let bytes = notification_bytes(NotificationProtocol::Bel, "t", "b", &ctx).unwrap();
+        assert_eq!(bytes, b"\x07");
     }
 
     // --- screen does not override ---

@@ -2514,8 +2514,9 @@ fn plugin_trees_are_protected() {
     );
 }
 
-/// The files that hold which hooks are off, which MCP definitions are approved and the sandbox grants: a silent edit
-/// turns a hook back on, approves a server or widens what sandboxed commands may do.
+/// The files that hold which hooks are off, which MCP definitions are approved, the sandbox grants and the daemon's
+/// sandbox mode: a silent edit turns a hook back on, approves a server, widens what sandboxed commands may do or turns
+/// the sandbox off.
 #[test]
 fn hook_mcp_and_sandbox_state_files_are_protected() {
     let home = tempfile::tempdir().unwrap();
@@ -2538,6 +2539,22 @@ fn hook_mcp_and_sandbox_state_files_are_protected() {
         let elsewhere = Path::new("/work/repo/config").join(file);
         assert_eq!(edit_target_protection(&elsewhere), None, "{file}");
     }
+    let mode = home_path.join("workspaced.toml");
+    assert_eq!(
+        protected_fuigo_config_file_with_home(&mode, &["workspaced.toml"], Some(home_path)),
+        Some(ProtectedEditReason::FuigoSandbox),
+        "the user's sandbox mode"
+    );
+    let folder_layer = Path::new("/work/repo/.fuigo/workspaced.toml");
+    assert_eq!(
+        protected_fuigo_config_file_with_home(
+            folder_layer,
+            &[".fuigo", "workspaced.toml"],
+            Some(home_path)
+        ),
+        None,
+        "a folder's layer may only tighten the mode"
+    );
     let grants = home_path
         .join("sessions")
         .join("ws")

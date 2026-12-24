@@ -597,6 +597,8 @@ impl ToolCallBlock {
     /// Verb-group kind; `None` renders standalone and splits verb-group runs (still dense-packs via `is_groupable`).
     pub fn verb_group_kind(&self) -> Option<VerbGroupKind> {
         match self {
+            // A Read showing an image thumbnail stays standalone, like an MCP screenshot row
+            ToolCallBlock::Read(b) if b.inline_media().is_some() => None,
             ToolCallBlock::Read(b) => Some(if b.is_skill_read() {
                 VerbGroupKind::Skill
             } else {

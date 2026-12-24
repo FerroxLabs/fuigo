@@ -85,6 +85,16 @@ impl WorkspaceOp for FsReadFileReq {
             || self.length.is_some()
             || self.encoding == FsReadEncoding::Base64;
         if !ranged {
+            // Past the server read cap the whole-file read is refused: a silently shortened file would be saved back short
+            let cap = super::walk::MAX_READ_BYTES;
+            if let Ok(md) = tokio::fs::metadata(&abs).await
+                && md.len() > cap
+            {
+                return Err(WorkspaceError::HubError(format!(
+                    "{} bytes requested; the server reads at most {cap} bytes at a time, request a range",
+                    md.len()
+                )));
+            }
             let bytes = tokio::fs::read(&abs)
                 .await
                 .map_err(|e| WorkspaceError::HubError(e.to_string()))?;

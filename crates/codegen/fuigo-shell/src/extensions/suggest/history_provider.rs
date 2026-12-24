@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use arc_swap::ArcSwap;
 
@@ -27,7 +27,8 @@ impl HistoryProvider {
             return Vec::new();
         }
 
-        let local = prompt_history::load_bash_prompts_async(ctx.cwd.clone())
+        let cwd = ctx.cwd.clone();
+        let local = tokio::task::spawn_blocking(move || load_local_bash(&cwd))
             .await
             .unwrap_or_default();
 
@@ -88,6 +89,41 @@ fn rank_history_matches(
     }
 
     results
+}
+
+// --- Local (per-CWD) cache ---
+
+/// History file -> its (mtime, length) when parsed, and the bash prompts.
+type LocalCache = HashMap<PathBuf, ((SystemTime, u64), Arc<Vec<String>>)>;
+
+static LOCAL_CACHE: LazyLock<Mutex<LocalCache>> = LazyLock::new(Default::default);
+
+/// The folder's bash prompts, reparsed only when the history file changes.
+fn load_local_bash(cwd: &str) -> Arc<Vec<String>> {
+    let path = prompt_history::prompt_history_path(cwd);
+    // Taken before the read, so an append during the read is picked up next time.
+    let Some(stamp) = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len())))
+    else {
+        return Arc::default();
+    };
+    let cache = || LOCAL_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((seen, prompts)) = cache().get(&path)
+        && *seen == stamp
+    {
+        return Arc::clone(prompts);
+    }
+    let Ok(prompts) = prompt_history::load_bash_prompts(cwd) else {
+        return Arc::default();
+    };
+    let prompts = Arc::new(prompts);
+    let mut cache = cache();
+    if cache.len() >= MAX_CROSS_CWD_DIRS {
+        cache.clear();
+    }
+    cache.insert(path, (stamp, Arc::clone(&prompts)));
+    prompts
 }
 
 // --- Cross-CWD cache ---
@@ -808,5 +844,58 @@ mod tests {
             ["fresh"],
             "a later refresh must run, not be skipped"
         );
+    }
+}
+
+#[cfg(test)]
+mod local_cache_tests {
+    use super::*;
+    use crate::session::prompt_history::{PromptEntry, append_prompt, prompt_history_path};
+
+    /// Same mtime and length: the second request must be served from the cache, not reread.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: rewrites a history file in a test-owned folder"
+    )]
+    #[tokio::test]
+    async fn an_unchanged_history_file_is_not_reread() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = tmp.path().join("p").to_string_lossy().into_owned();
+        let entry = PromptEntry {
+            timestamp: chrono::Utc::now(),
+            session_id: "s".into(),
+            prompt: "zqxcache aaa".into(),
+            is_bash: true,
+        };
+        append_prompt(&cwd, &entry).unwrap();
+        let ctx = SuggestContext {
+            text: "zqxcache".into(),
+            cursor: 8,
+            cwd: cwd.clone(),
+        };
+        let texts =
+            |r: Vec<RankedSuggestion>| r.into_iter().map(|s| s.insert_text).collect::<Vec<_>>();
+        let first = texts(HistoryProvider.suggest(&ctx).await);
+        assert_eq!(first, ["zqxcache aaa"]);
+
+        let path = prompt_history_path(&cwd);
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let rewritten = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("aaa", "bbb");
+        std::fs::write(&path, rewritten).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(mtime).unwrap();
+        assert_eq!(texts(HistoryProvider.suggest(&ctx).await), first);
+
+        append_prompt(
+            &cwd,
+            &PromptEntry {
+                prompt: "zqxcache new".into(),
+                ..entry
+            },
+        )
+        .unwrap();
+        assert!(texts(HistoryProvider.suggest(&ctx).await).contains(&"zqxcache new".to_string()));
     }
 }

@@ -103,7 +103,7 @@ pub(crate) fn create_worktree_params(
     worktree_id: &str,
 ) -> serde_json::Value {
     let mut params = serde_json::json!({
-        "sourceWorktreePath": source_cwd.to_string_lossy(),
+        "sourceWorktreePath": fuigo_paths::path_key(source_cwd),
         "newSessionId": worktree_id,
         "copyMode": spec.copy_mode(),
     });
@@ -127,7 +127,7 @@ pub(crate) fn resume_worktree_params(
 ) -> serde_json::Value {
     let mut params = serde_json::json!({
         "sessionId": session_id,
-        "sourceCwd": source_cwd.to_string_lossy(),
+        "sourceCwd": fuigo_paths::path_key(source_cwd),
         "copyMode": spec.copy_mode(),
         "worktreeType": fuigo_shell::util::config::worktree_type(),
     });
@@ -162,7 +162,7 @@ fn ext_result(raw: &str) -> Result<serde_json::Value, String> {
 fn required_path(obj: &serde_json::Value, key: &str) -> Result<PathBuf, String> {
     obj.get(key)
         .and_then(|v| v.as_str())
-        .map(PathBuf::from)
+        .map(fuigo_paths::path_from_key)
         .ok_or_else(|| format!("response missing {key}"))
 }
 
@@ -178,7 +178,8 @@ pub(crate) fn parse_create_response(
         result
             .get("sourceGitRoot")
             .and_then(|v| v.as_str())
-            .map(Path::new),
+            .map(fuigo_paths::path_from_key)
+            .as_deref(),
     );
     let session_cwd = check_hook_cwd(&result, &worktree_root, session_cwd)?;
     let copy_notice = copy_warnings_notice(&copy_warnings(&result));
@@ -242,7 +243,7 @@ pub(crate) fn parse_resume_response(
     let session_cwd = result
         .get("effectiveCwd")
         .and_then(|v| v.as_str())
-        .map(PathBuf::from)
+        .map(fuigo_paths::path_from_key)
         .unwrap_or_else(|| worktree_root.clone());
     let session_cwd = check_hook_cwd(&result, &worktree_root, session_cwd)?;
     let session_id = result

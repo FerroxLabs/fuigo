@@ -934,7 +934,10 @@ fn choosing_a_subscription_starts_its_sign_in_and_polls_for_the_url() {
         "a subscription sign-in is not the OIDC flow"
     );
     assert!(matches!(app.auth_state, AuthState::Authenticating { .. }));
-    assert_eq!(app.subscription_signin, Some(SubscriptionProvider::Xai));
+    assert_eq!(
+        app.subscription_signin,
+        crate::app::app_view::SignInKind::Subscription(SubscriptionProvider::Xai)
+    );
 }
 
 #[test]
@@ -948,7 +951,10 @@ fn esc_during_a_subscription_sign_in_returns_to_the_picker() {
     let effects = dispatch(Action::CancelSignIn, &mut app);
     assert!(effects.is_empty());
     assert!(matches!(app.auth_state, AuthState::Pending { error: None }));
-    assert_eq!(app.subscription_signin, None);
+    assert_eq!(
+        app.subscription_signin,
+        crate::app::app_view::SignInKind::Shell
+    );
 }
 
 /// A code pasted during a subscription sign-in belongs to that flow, not to the OIDC code exchange.
@@ -1033,7 +1039,10 @@ fn a_finished_subscription_sign_in_closes_the_picker_and_says_what_happened() {
     );
     assert!(matches!(app.auth_state, AuthState::Done));
     assert!(!app.picker_modal);
-    assert_eq!(app.subscription_signin, None);
+    assert_eq!(
+        app.subscription_signin,
+        crate::app::app_view::SignInKind::Shell
+    );
     let notice = app.sign_in_notice.expect("a notice");
     assert!(
         notice.starts_with("Signed in to Grok subscription"),
@@ -1597,4 +1606,328 @@ fn w_tui_77_a_notice_outlives_a_picker_closed_without_a_pick() {
         app.sign_in_notice.as_deref(),
         Some("Signed in to Grok subscription.")
     );
+}
+
+// ---- Flux Router browser sign-in ----
+
+fn start_flux_sign_in(
+    app: &mut crate::app::app_view::AppView,
+) -> (u64, tokio::task::JoinHandle<()>) {
+    let effects = dispatch(Action::SignInFlux, app);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::FluxSignIn { .. })),
+        "{effects:?}"
+    );
+    let task = tokio::spawn(std::future::pending::<()>());
+    let AuthState::Authenticating {
+        request_seq,
+        handle,
+        mode,
+        ..
+    } = &mut app.auth_state
+    else {
+        panic!("signing in");
+    };
+    assert_eq!(*mode, AuthMode::ApiKey, "the Flux screen is the key screen");
+    *handle = Some(task.abort_handle());
+    (*request_seq, task)
+}
+
+#[tokio::test]
+async fn the_flux_screen_stays_a_key_screen_when_its_url_arrives() {
+    let mut app = picker_app();
+    let (seq, _task) = start_flux_sign_in(&mut app);
+    dispatch(
+        Action::TaskComplete(TaskResult::AuthUrlReady {
+            request_seq: seq,
+            auth_url: Some("https://fluxrouter.ai/desktop/authorize?state=s".into()),
+            external: false,
+            mode: Some("loopback".into()),
+        }),
+        &mut app,
+    );
+    assert!(matches!(
+        &app.auth_state,
+        AuthState::Authenticating {
+            mode: AuthMode::ApiKey,
+            auth_url: Some(_),
+            ..
+        }
+    ));
+}
+
+/// A key pasted on the Flux screen is submitted as a key, and the browser attempt stops.
+#[tokio::test]
+async fn a_key_pasted_on_the_flux_screen_is_submitted_and_stops_the_browser() {
+    let mut app = picker_app();
+    let (seq, task) = start_flux_sign_in(&mut app);
+    let effects = dispatch(
+        Action::SubmitApiKey(crate::app::actions::SecretKey(
+            "sk-flux-pasted-0000000000000".into(),
+        )),
+        &mut app,
+    );
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SubmitApiKey { request_seq, .. }] if *request_seq == seq
+    ));
+    assert!(!format!("{effects:?}").contains("pasted-0000"));
+    tokio::task::yield_now().await;
+    assert!(task.is_finished(), "the browser attempt is dropped");
+}
+
+/// Esc leaves the Flux attempt running; moving on to another row never asks the shell to cancel anything.
+#[tokio::test]
+async fn esc_then_another_row_sends_no_cancel_auth_for_flux() {
+    use fuigo_shell::auth::subscription::SubscriptionProvider;
+    let mut app = picker_app();
+    let (_seq, task) = start_flux_sign_in(&mut app);
+    assert!(dispatch(Action::CancelSignIn, &mut app).is_empty());
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished(), "Esc keeps the browser attempt");
+    let effects = dispatch(
+        Action::SignInSubscription(SubscriptionProvider::Xai),
+        &mut app,
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::CancelAuth { .. })),
+        "{effects:?}"
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        task.is_finished(),
+        "starting another sign-in stops the hidden one"
+    );
+}
+
+/// Choosing Flux again while a hidden attempt waits shows that attempt: a second key is never minted.
+#[tokio::test]
+async fn choosing_flux_again_resumes_the_waiting_attempt() {
+    let mut app = picker_app();
+    let (seq, task) = start_flux_sign_in(&mut app);
+    dispatch(Action::CancelSignIn, &mut app);
+    let effects = dispatch(Action::SignInFlux, &mut app);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(matches!(
+        &app.auth_state,
+        AuthState::Authenticating { request_seq, handle: Some(_), mode: AuthMode::ApiKey, .. }
+            if *request_seq == seq
+    ));
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+}
+
+/// An attempt hidden while a credential was in use is stored, not applied, and the notice says to restart.
+#[tokio::test]
+async fn a_hidden_flux_key_is_stored_with_a_restart_notice() {
+    let mut app = picker_app();
+    let (seq, _task) = start_flux_sign_in(&mut app);
+    dispatch(Action::CancelSignIn, &mut app);
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::FluxStored { request_seq: seq }),
+        &mut app,
+    );
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(app.cancelled_sign_in.is_none());
+    let notice = app.sign_in_notice.expect("a notice");
+    assert!(
+        notice.starts_with("Signed in to ") && notice.contains(". Restart Fuigo to use it."),
+        "{notice}"
+    );
+    assert!(!notice.contains("choose Flux again"), "{notice}");
+}
+
+/// The agent could not take a minted key: it is on disk, and the screen says so instead of losing it.
+#[tokio::test]
+async fn a_visible_flux_key_the_agent_refused_is_reported_as_saved() {
+    let mut app = picker_app();
+    let (seq, _task) = start_flux_sign_in(&mut app);
+    dispatch(
+        Action::TaskComplete(TaskResult::FluxStored { request_seq: seq }),
+        &mut app,
+    );
+    assert!(matches!(app.auth_state, AuthState::Pending { error: None }));
+    assert!(
+        app.sign_in_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Restart Fuigo to use it.")),
+        "{:?}",
+        app.sign_in_notice
+    );
+}
+
+/// A hidden attempt that signed in (nothing else was in use) never asks the agent to authenticate again.
+#[tokio::test]
+async fn a_hidden_flux_completion_never_re_authenticates() {
+    let mut app = picker_app();
+    let (seq, _task) = start_flux_sign_in(&mut app);
+    dispatch(Action::CancelSignIn, &mut app);
+    let effects = sign_in_finished(&mut app, seq);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::Authenticate { .. })),
+        "{effects:?}"
+    );
+    assert!(
+        app.sign_in_notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Signed in to ")),
+        "{:?}",
+        app.sign_in_notice
+    );
+}
+
+#[test]
+fn the_flux_sign_out_row_asks_the_effect_and_says_the_key_stays_valid() {
+    let mut app = picker_app();
+    app.picker_modal = true;
+    let effects = dispatch(Action::SignOutFlux, &mut app);
+    assert!(effects.iter().any(|e| matches!(e, Effect::FluxSignOut)));
+    dispatch(
+        Action::TaskComplete(TaskResult::FluxSignedOut { error: None }),
+        &mut app,
+    );
+    assert!(app.picker_modal, "sign-out stays in the modal");
+    let notice = app.sign_in_notice.clone().expect("a notice");
+    if app.sign_in_status.flux_operated {
+        assert!(
+            notice.starts_with(
+                "Removed your Flux key from this machine. The key stays valid until you delete it on the Keys page (https://fluxrouter.ai/home/keys)."
+            ),
+            "{notice}"
+        );
+    } else {
+        assert!(
+            notice.starts_with("Removed the saved key from this machine."),
+            "{notice}"
+        );
+        assert!(!notice.contains("Keys page"), "{notice}");
+    }
+    match fuigo_shell::agent::key_discovery::discover_appliable().first() {
+        Some(d) => assert!(
+            notice.ends_with(&format!(
+                "{} in your environment is still in use.",
+                d.env_var
+            )),
+            "{notice}"
+        ),
+        None => assert!(!notice.contains("environment"), "{notice}"),
+    }
+}
+
+#[test]
+fn a_revoked_flux_key_reads_as_signed_out_and_an_unknown_one_does_not() {
+    use fuigo_shell::auth::flux_signin::SignedOut;
+    for logged_out in [false, true] {
+        for outcome in [SignedOut::Revoked, SignedOut::NotRecognized] {
+            let mut app = picker_app();
+            app.picker_modal = true;
+            dispatch(
+                Action::TaskComplete(TaskResult::FluxRevoked {
+                    outcome,
+                    logged_out,
+                }),
+                &mut app,
+            );
+            if logged_out {
+                assert!(matches!(app.auth_state, AuthState::Pending { error: None }));
+            }
+            let notice = app.sign_in_notice.clone().expect("a notice");
+            assert!(notice.starts_with(outcome.message()), "{notice}");
+            assert!(!notice.contains("stays valid"), "{notice}");
+        }
+    }
+}
+
+/// The notice and the toast after `result` arrived in a session, with `/login` closed.
+fn flux_sign_out_in_a_session(result: TaskResult) -> (String, Option<String>) {
+    let mut app = test_app_with_agent();
+    dispatch(Action::TaskComplete(result), &mut app);
+    let toast = app.agents[&AgentId(0)].toast.clone();
+    (
+        app.sign_in_notice.clone().expect("a notice"),
+        toast.map(|(text, _)| text),
+    )
+}
+
+#[test]
+fn removing_a_pasted_flux_key_raises_no_toast() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::test_util::EnvVarGuard::set("FUIGO_HOME", home.path());
+    let key = "sk-flux-pasted-key-000000000000";
+    let (notice, toast) = flux_sign_out_in_a_session(TaskResult::FluxSignedOut { error: None });
+    assert!(notice.starts_with("Removed "), "{notice}");
+    assert_eq!(toast, None);
+    // One that could not be removed is still saved.
+    fuigo_shell::auth::store_api_key(home.path(), key).unwrap();
+    let (notice, toast) = flux_sign_out_in_a_session(TaskResult::FluxSignedOut {
+        error: Some("disk full".into()),
+    });
+    assert!(notice.contains("disk full"), "{notice}");
+    assert_eq!(toast, None);
+}
+
+/// Flux may answer after `/login` was closed.
+#[test]
+fn a_browser_keys_flux_sign_out_raises_a_toast_whether_or_not_it_worked() {
+    use fuigo_shell::auth::flux_signin::{SignOutError, SignedOut};
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::test_util::EnvVarGuard::set("FUIGO_HOME", home.path());
+    let (notice, toast) = flux_sign_out_in_a_session(TaskResult::FluxRevoked {
+        outcome: SignedOut::Revoked,
+        logged_out: false,
+    });
+    assert!(notice.starts_with("Signed out of Flux Router."), "{notice}");
+    assert_eq!(toast, Some(notice));
+    // Not signed out: the key is still saved.
+    fuigo_shell::auth::store_browser_api_key(home.path(), "sk-flux-ABCDEFGHIJKLMNOPQRSTUVWX1234")
+        .unwrap();
+    let text = SignOutError::Incomplete.to_string();
+    let (notice, toast) = flux_sign_out_in_a_session(TaskResult::FluxSignedOut {
+        error: Some(text.clone()),
+    });
+    assert!(notice.contains(&text), "{notice}");
+    assert_eq!(toast, Some(notice));
+}
+
+/// The whole text reaches the person: a toast replaces anything too long with a generic line.
+#[test]
+fn a_flux_sign_out_that_did_not_finish_is_shown_whole() {
+    use fuigo_shell::auth::flux_signin::SignOutError;
+    for error in [SignOutError::Incomplete, SignOutError::TryLater] {
+        let text = error.to_string();
+        let acp = agent_client_protocol::Error::new(-32603, text.clone())
+            .data(serde_json::json!({ "message": text, "error_kind": "internal" }));
+        let error = crate::app::effects::acp_error_user_text(&acp);
+        let mut app = test_app_with_agent();
+        app.auth_state = AuthState::Done;
+        dispatch(
+            Action::TaskComplete(TaskResult::LogoutFailed {
+                error: error.clone(),
+            }),
+            &mut app,
+        );
+        assert_eq!(read_toast(&app), format!("Could not sign out: {text}"));
+        assert!(matches!(app.auth_state, AuthState::Done), "still signed in");
+
+        let mut app = picker_app();
+        dispatch(
+            Action::TaskComplete(TaskResult::FluxSignedOut { error: Some(error) }),
+            &mut app,
+        );
+        let notice = app.sign_in_notice.clone().expect("a notice");
+        assert!(notice.contains(&text), "{notice}");
+        assert!(!notice.contains("Removed"), "{notice}");
+    }
 }

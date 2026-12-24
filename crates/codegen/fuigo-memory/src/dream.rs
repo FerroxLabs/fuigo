@@ -143,8 +143,9 @@ pub struct DreamMessage {
 
 /// Returns `true` if the content is scaffold boilerplate that should not be fed to the dream model as existing memory context.
 ///
-/// A file is scaffold only if it is short (under 500 bytes trimmed) and contains a scaffold marker.
-/// Files with substantial content are never scaffold, even if they contain leftover marker strings from the initial template.
+/// A file is scaffold only if it is short (under 500 bytes trimmed), contains a scaffold marker and holds nothing but
+/// the template's own lines. Files with substantial content are never scaffold, even if they contain leftover marker
+/// strings from the initial template, and neither is a short file holding one note of the user's.
 pub(crate) fn is_scaffold_template(content: &str) -> bool {
     const SCAFFOLD_MAX_LEN: usize = 500;
     const MARKERS: &[&str] = &[
@@ -153,7 +154,28 @@ pub(crate) fn is_scaffold_template(content: &str) -> bool {
         "Add any cross-project preferences here",
     ];
     let trimmed = content.trim();
-    trimmed.len() < SCAFFOLD_MAX_LEN && MARKERS.iter().any(|marker| trimmed.contains(marker))
+    trimmed.len() < SCAFFOLD_MAX_LEN
+        && MARKERS.iter().any(|marker| trimmed.contains(marker))
+        && only_template_lines(trimmed)
+}
+
+/// Whether every non-blank line is one the memory templates write: their headings, notes and marker comments,
+/// exactly. Any other line, a heading or comment of the user's included, is a note that must be kept.
+fn only_template_lines(content: &str) -> bool {
+    const LINES: &[&str] = &[
+        "# Project Memory",
+        "## Project Context",
+        "<!-- Add project-specific knowledge here -->",
+        "> Auto-populated by dream consolidation. Edit freely.",
+        "# Global Memory",
+        "> This file is automatically managed by Fuigo's memory system.",
+        "> You can also edit it manually \u{2014} changes will be indexed on next session.",
+        "## Preferences",
+        "<!-- Add any cross-project preferences here -->",
+    ];
+    content.trim().lines().map(str::trim).all(|line| {
+        line.is_empty() || LINES.contains(&line) || line.starts_with("# Project Memory \u{2014} ")
+    })
 }
 
 /// Why a dream input could not be prepared.
@@ -215,9 +237,9 @@ pub fn build_dream_user_message_checked(
 
     if let Some(mem) = existing_memory {
         let trimmed = mem.trim();
-        if !trimmed.is_empty() && !is_scaffold_template(trimmed) {
+        if !(trimmed.is_empty() || is_scaffold_template(trimmed)) {
             // Refuse oversized input before filtering so size limits cannot hide old knowledge.
-            if trimmed.len() > MAX_DREAM_INPUT_CHARS / 2 {
+            if trimmed.chars().count() > MAX_DREAM_INPUT_CHARS / 2 {
                 return Err(DreamInputError::ExistingMemoryTooLarge);
             }
             let filtered = crate::safety::filter_memory_lines(trimmed);
@@ -450,6 +472,33 @@ mod tests {
         fs::write(&marker, "").unwrap();
         let t = SystemTime::now() - Duration::from_secs(age_secs);
         filetime::set_file_mtime(&marker, FileTime::from_system_time(t)).unwrap();
+    }
+
+    #[test]
+    fn a_short_user_note_after_the_template_is_still_merged() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_session_content(&sessions, "sess-a", "Decision: use Rust");
+        let stems = vec!["sess-a".to_string()];
+        let existing = "# Project Memory \u{2014} /w\n\n> Auto-populated by dream consolidation. Edit freely.\n\nDeploy with make deploy.\n";
+        let msg = build_dream_user_message_checked(&sessions, &stems, Some(existing)).unwrap();
+        assert!(msg.content.contains("Deploy with make deploy."));
+        // The untouched template alone is still skipped.
+        let bare = "# Project Memory \u{2014} /w\n\n> Auto-populated by dream consolidation. Edit freely.\n";
+        let msg = build_dream_user_message_checked(&sessions, &stems, Some(bare)).unwrap();
+        assert!(!msg.content.contains("Existing Memory"));
+    }
+
+    #[test]
+    fn build_message_counts_existing_memory_in_chars_not_bytes() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_session_content(&sessions, "sess-a", "Decision: use Rust");
+        let stems = vec!["sess-a".to_string()];
+        // 9,000 chars but 27,000 bytes: under the 16,000-char response cap that accepted it.
+        let existing = format!("## Prior\n\n{}", "\u{6f22}".repeat(9_000));
+        let msg = build_dream_user_message_checked(&sessions, &stems, Some(&existing));
+        assert!(msg.is_ok(), "{:?}", msg.err());
     }
 
     #[test]
@@ -966,9 +1015,7 @@ mod tests {
 
     #[test]
     fn scaffold_boundary_499_bytes_is_scaffold() {
-        let marker = "Add project-specific knowledge here";
-        let pad_len = 499 - marker.len();
-        let content = format!("{}{}", "x".repeat(pad_len), marker);
+        let content = padded_template(499);
         assert_eq!(content.trim().len(), 499);
         assert!(
             is_scaffold_template(&content),
@@ -978,14 +1025,40 @@ mod tests {
 
     #[test]
     fn scaffold_boundary_500_bytes_is_not_scaffold() {
-        let marker = "Add project-specific knowledge here";
-        let pad_len = 500 - marker.len();
-        let content = format!("{}{}", "x".repeat(pad_len), marker);
+        let content = padded_template(500);
         assert_eq!(content.trim().len(), 500);
         assert!(
             !is_scaffold_template(&content),
             "500-byte content with marker must NOT be classified as scaffold"
         );
+    }
+
+    /// The old workspace template, padded with blank lines to `len` bytes.
+    fn padded_template(len: usize) -> String {
+        let (head, marker) = (
+            "# Project Memory",
+            "<!-- Add project-specific knowledge here -->",
+        );
+        format!(
+            "{head}{}{marker}",
+            "\n".repeat(len - head.len() - marker.len())
+        )
+    }
+
+    /// A short file that still holds the template's marker but also a note of the user's written as a heading, or as
+    /// a one-line comment, is not scaffold: the note is kept.
+    #[test]
+    fn scaffold_rejects_a_user_note_written_as_a_heading_or_comment() {
+        for note in [
+            "## Always run make lint before commit",
+            "#deploy: make deploy",
+            "<!-- staging is eu-west -->",
+        ] {
+            let content = format!(
+                "# Project Memory \u{2014} /test\n\n> Auto-populated by dream consolidation. Edit freely.\n\n{note}\n"
+            );
+            assert!(!is_scaffold_template(&content), "{note}");
+        }
     }
 
     #[test]

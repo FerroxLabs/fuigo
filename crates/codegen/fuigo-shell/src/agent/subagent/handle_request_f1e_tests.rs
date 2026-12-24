@@ -1171,11 +1171,190 @@ mod real_path {
         );
     }
 
+    /// A child with a SubagentStart hook configured and a parent channel, against the mock model server.
+    struct StartContextRunner {
+        url: String,
+        cwd: PathBuf,
+        parent_cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    }
+
+    impl ChildRunner for StartContextRunner {
+        type Control = super::super::ShellChildRuntime;
+        type CompletionData = ShellCompletionData;
+        type RunFuture = LocalBoxFuture<ChildRunOutput<ShellCompletionData>>;
+        type ValidateFuture = LocalBoxFuture<SubagentValidateTypeOutcome>;
+        type DescribeFuture = LocalBoxFuture<SubagentDescribeOutcome>;
+        fn run(&self, run: ChildRunRequest<Self::Control>) -> Self::RunFuture {
+            let mut ctx = crate::test_support::lsp_runtime::ctx_with_toggle(HashMap::new());
+            ctx.parent_session_id = run.request.parent_session_id.clone();
+            ctx.parent_cwd = self.cwd.clone();
+            ctx.parent_cmd_tx = Some(self.parent_cmd_tx.clone());
+            let (specs, errors) = fuigo_hooks::config::parse_hooks_from_value(
+                &serde_json::json!({"SubagentStart":[{"hooks":[{"type":"command","command":"true"}]}]}),
+                "test",
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            let mut registry = fuigo_hooks::discovery::HookRegistry::default();
+            registry.append_specs(specs);
+            ctx.hook_registry = Some(Arc::new(registry));
+            let mut config = crate::agent::config::Config::default();
+            config.toolset.disabled.push("run_terminal_cmd".into());
+            ctx.agent_config = Some(config);
+            ctx.sampling_config.base_url.clone_from(&self.url);
+            ctx.sampling_config.model = "test".into();
+            ctx.sampling_config.max_retries = Some(0);
+            Box::pin(run_shell_child(
+                run,
+                ctx,
+                crate::test_support::lsp_runtime::test_gateway(),
+            ))
+        }
+        fn validate_type(&self, _: String, _: String) -> Self::ValidateFuture {
+            Box::pin(std::future::pending())
+        }
+        fn describe_type(&self, _: String, _: Option<String>, _: String) -> Self::DescribeFuture {
+            Box::pin(std::future::pending())
+        }
+        fn on_completed(&self, _: ChildCompletion<ShellCompletionData>) {}
+    }
+
+    /// Runs one child whose parent answers its SubagentStart slot as `answer` says (`None`: never touches it;
+    /// `Some(None)`: drops it unsent; `Some(Some(text))`: sends that note), and returns the result with the body of the
+    /// child's first model request.
+    async fn child_first_request(
+        answer: Option<Option<&'static str>>,
+    ) -> (SubagentResult, Vec<String>) {
+        fuigo_extra_ca::ensure_default_crypto_provider();
+        let server = fuigo_test_support::MockInferenceServer::start()
+            .await
+            .unwrap();
+        server.set_keep_requests(true);
+        let _records = crate::agent::subagent::records_by_path_in_tests();
+        let parent = Parent::new();
+        let (parent_cmd_tx, mut parent_cmd_rx) = mpsc::unbounded_channel();
+        let runner = StartContextRunner {
+            url: server.url(),
+            cwd: parent.cwd.path().to_owned(),
+            parent_cmd_tx,
+        };
+        let mut request = parent.request(
+            &format!("start-ctx-{}", uuid::Uuid::new_v4()),
+            SubagentOwner::Task,
+        );
+        request.prompt = "do the task".into();
+        let parent_id = parent.id.clone();
+        let slot_parent_id = parent.id.clone();
+        let result = tokio::time::timeout(
+            WAIT,
+            tokio::task::LocalSet::new().run_until(async move {
+                tokio::task::spawn_local(async move {
+                    while let Some(command) = parent_cmd_rx.recv().await {
+                        if let SessionCommand::FuigoSessionNotification { notification } = command
+                            && let SessionUpdate::SubagentSpawned { subagent_id, .. } =
+                                notification.update
+                            && let Some(answer) = answer
+                            && let Some(slot) = crate::agent::subagent::take_start_context(
+                                &slot_parent_id,
+                                &subagent_id,
+                            )
+                            && let Some(text) = answer
+                        {
+                            let _ = slot
+                                .send(vec![ConversationItem::system_reminder(text.to_string())]);
+                        }
+                    }
+                });
+                let (sender, receiver) = SubagentCoordinator::<StartContextRunner>::channel();
+                let backend = ChannelBackend::for_coordinator_session(sender, parent_id);
+                let config = CoordinatorConfig {
+                    foreground_budget: WAIT,
+                    ..Default::default()
+                };
+                let coordinator = SubagentCoordinator::from_channel(receiver, runner, config);
+                let task = tokio::task::spawn_local(coordinator.run());
+                let result = backend.spawn(request, None).await.expect("spawn result");
+                task.abort();
+                result
+            }),
+        )
+        .await
+        .expect("run_shell_child did not finish");
+        let bodies: Vec<String> = server
+            .requests()
+            .iter()
+            .filter_map(|e| e.body.as_ref().map(|b| b.to_string()))
+            .filter(|body| body.contains("do the task"))
+            .collect();
+        assert!(!bodies.is_empty(), "the child made a model request");
+        (result, bodies)
+    }
+
+    /// A SubagentStart hook's context is in the child's conversation at its first model request, ahead of its task.
+    #[tokio::test(flavor = "current_thread")]
+    async fn subagent_start_context_is_in_the_childs_first_model_request() {
+        let (result, bodies) = child_first_request(Some(Some("use the staging db"))).await;
+        assert!(result.success, "{:?}", result.error);
+        let ordered = bodies.iter().any(|body| {
+            matches!(
+                (body.find("use the staging db"), body.find("do the task")),
+                (Some(context), Some(task)) if context < task
+            )
+        });
+        assert!(
+            ordered,
+            "context must come ahead of the task: {:?}",
+            bodies
+                .iter()
+                .map(|b| b.chars().take(800).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A parent that gives no context (the slot dropped unsent, as when its hooks fail) or never answers does not block
+    /// the child: it runs, within the bound, without any note.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_silent_or_failed_subagent_start_hook_never_blocks_the_child() {
+        for answer in [Some(None), None] {
+            let started = std::time::Instant::now();
+            let (result, bodies) = child_first_request(answer).await;
+            assert!(result.success, "{answer:?}: {:?}", result.error);
+            assert!(
+                bodies.iter().all(|b| !b.contains("use the staging db")),
+                "{answer:?}"
+            );
+            assert!(
+                started.elapsed() < crate::session::acp_session::SESSION_START_CONTEXT_WAIT * 4,
+                "{answer:?}: bounded"
+            );
+        }
+    }
+
     fn seed_spawns(spawner: &str, n: u32) {
         NESTED_SPAWNS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(spawner.to_owned(), n);
+    }
+
+    /// R-18 (a): a task child that gets no worktree (here: no repository) runs in the shared folder, and its result says so.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_task_child_without_the_worktree_it_asked_for_says_so() {
+        fuigo_extra_ca::ensure_default_crypto_provider();
+        let server = fuigo_test_support::MockInferenceServer::start()
+            .await
+            .unwrap();
+        let _records = crate::agent::subagent::records_by_path_in_tests();
+        let parent = Parent::new();
+        let task = || parent.request(&uuid::Uuid::new_v4().to_string(), SubagentOwner::Task);
+        let results = parent
+            .run(vec![isolated(task()), task()], Some(server.url()))
+            .await;
+        let note = crate::agent::subagent::handle_request::SHARED_FOLDER_NOTE;
+        for (result, noted) in results.iter().zip([true, false]) {
+            assert!(result.success, "{:?}", result.error);
+            assert_eq!(result.worktree_path, None);
+            assert_eq!(result.output.starts_with(note), noted, "{}", result.output);
+        }
     }
 
     /// R-18 (a): a workflow resume that asks for isolation, whose source had no worktree, never dispatches.
@@ -1215,7 +1394,7 @@ mod real_path {
     #[tokio::test(flavor = "current_thread")]
     async fn workflow_isolated_resume_with_a_failed_rehydrate_never_dispatches() {
         let parent = Parent::new();
-        let gone = parent.cwd.path().join("gone-worktree");
+        let gone = crate::session::worktree::worktree_base_dir(parent.cwd.path()).join("gone");
         parent.finished_child("src-c", Some(&gone), Some("refs/fuigo/subagents/src-c"));
         let mut r = isolated(parent.request("resume-c", SubagentOwner::workflow("run-c")));
         r.resume_from = Some("src-c".into());
@@ -1226,6 +1405,111 @@ mod real_path {
             "{err}"
         );
         assert!(!parent.subagent_meta("resume-c").exists());
+    }
+
+    /// A repository whose one commit has `a.txt`, as the state of a finished child's worktree.
+    #[allow(clippy::disallowed_methods, reason = "temporary worktree fixture")]
+    fn parent_with_a_commit() -> Parent {
+        let parent = Parent::new();
+        let repo = parent.cwd.path();
+        fuigo_test_utils::git::init_git_repo(repo);
+        std::fs::write(repo.join("a.txt"), "saved").unwrap();
+        fuigo_test_utils::git::run_git(repo, &["add", "a.txt"]);
+        fuigo_test_utils::git::run_git(repo, &["commit", "-m", "seed"]);
+        parent
+    }
+
+    /// The stored path of a worktree is only used inside Fuigo's own worktree folders.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::disallowed_methods, reason = "temporary worktree fixture")]
+    async fn a_stored_worktree_path_outside_is_refused_and_left_alone() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = fuigo_test_support::FuigoHome::new();
+        let parent = parent_with_a_commit();
+        let outside = tempfile::tempdir().unwrap();
+        let folder = outside.path().join("folder");
+        let base = home.path().join("worktrees/repo");
+        std::fs::create_dir_all(&base).unwrap();
+        std::os::unix::fs::symlink(outside.path(), base.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("new"), base.join("dangling")).unwrap();
+        let mut wrong = Vec::new();
+        for (n, (path, snapshot, refuse)) in [
+            (folder.clone(), Some("HEAD"), true),
+            (folder.clone(), None, true),
+            (outside.path().join("new"), Some("HEAD"), true),
+            (base.join("link/folder"), Some("HEAD"), true),
+            (base.join("link/folder"), None, true),
+            (base.join("link/folder/.."), Some("HEAD"), true),
+            (base.join("dangling/new"), Some("HEAD"), true),
+            (base.clone(), Some("HEAD"), true),
+            // Only the link itself is Fuigo's to replace
+            (base.join("dangling"), Some("HEAD"), false),
+            (base.join("link"), Some("HEAD"), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for kept in [&folder, &base.join("other")] {
+                std::fs::create_dir_all(kept).unwrap();
+                std::fs::write(kept.join("kept"), "mine").unwrap();
+            }
+            let source = format!("forged-{n}");
+            parent.finished_child(&source, Some(&path), snapshot);
+            let mut resume = parent.request(&format!("resume-{n}"), SubagentOwner::Task);
+            resume.resume_from = Some(source);
+            let result = parent.spawn_all(vec![resume]).await;
+            let refused = error(&result[0]).contains("is not in a worktree folder of Fuigo");
+            let kept = folder.join("kept").exists() && base.join("other/kept").exists();
+            let count = |dir: &Path| std::fs::read_dir(dir).map_or(0, Iterator::count);
+            let written = count(outside.path()) != 1 || count(&folder) != 1;
+            if refused != refuse || !kept || written {
+                wrong.push(format!(
+                    "{} {snapshot:?}: refused {refused}, kept {kept}, written {written}",
+                    path.display()
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A finished child's worktree comes back, also with the Fuigo home behind a link.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::disallowed_methods, reason = "temporary worktree fixture")]
+    async fn a_stored_worktree_path_in_the_fuigo_home_is_restored() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let real = tempfile::tempdir().unwrap();
+        std::fs::create_dir(real.path().join("home")).unwrap();
+        std::os::unix::fs::symlink(real.path().join("home"), real.path().join("link")).unwrap();
+        for home in ["home", "link"] {
+            let home = real.path().join(home);
+            let _home = fuigo_test_support::EnvGuard::set("FUIGO_HOME", &home);
+            let parent = parent_with_a_commit();
+            let base = crate::session::worktree::worktree_base_dir(parent.cwd.path());
+            let resolved = std::fs::canonicalize(&home).unwrap();
+            let resolved = resolved.join(base.strip_prefix(&home).unwrap());
+            for (source, spelled) in [("src-1", &base), ("src-2", &resolved)] {
+                let path = spelled.join("subagent-src");
+                parent.finished_child(source, Some(&path), Some("HEAD"));
+                let mut resume = parent.request(&format!("resume-{source}"), SubagentOwner::Task);
+                resume.resume_from = Some(source.into());
+                // It ends at the transcript, which this child has not got
+                let result = parent.spawn_all(vec![resume]).await;
+                let err = error(&result[0]);
+                assert!(
+                    err.starts_with("Cannot resume from subagent 'src-"),
+                    "{err}"
+                );
+                let text = std::fs::read_to_string(path.join("a.txt"));
+                assert_eq!(text.unwrap(), "saved", "{}", path.display());
+                fuigo_fast_worktree::remove_worktree(&path).unwrap();
+            }
+        }
     }
 
     /// (f): a workflow child whose worktree creation errors fails before dispatch (a plain folder has no repo).

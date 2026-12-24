@@ -207,14 +207,20 @@ impl EmbeddingProvider for ApiEmbeddingProvider {
                 }
 
                 // P43: identity-class header, FluxRouter-operated destinations only.
-                let request = fuigo_http::shared_client()
-                    .post(format!("{}/embeddings", self.api_base))
+                let disclosure =
+                    fuigo_http::fluxrouter::IdentityDisclosure::for_destination(&self.api_base);
+                let mut request = fuigo_http::shared_client()
+                    .post(format!(
+                        "{}/embeddings",
+                        self.api_base.trim_end_matches('/')
+                    ))
                     .json(&body_json)
-                    .header("X-XAI-Token-Auth", "xai-grok-cli")
                     .headers(
-                        fuigo_http::fluxrouter::IdentityDisclosure::for_destination(&self.api_base)
-                            .header_map([("x-fuigo-client-version", fuigo_version::VERSION)]),
+                        disclosure.header_map([("x-fuigo-client-version", fuigo_version::VERSION)]),
                     );
+                if disclosure.is_permitted() {
+                    request = request.header("X-XAI-Token-Auth", "xai-grok-cli");
+                }
 
                 let req = match request.build() {
                     Ok(r) => r,
@@ -342,7 +348,7 @@ mod tests {
     async fn embedding_requests_send_no_identity_to_a_non_fluxrouter_host() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let api_base = format!("http://{}/v1/", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut head = Vec::new();
@@ -372,6 +378,10 @@ mod tests {
         assert!(
             !head.contains("x-fuigo-client-version"),
             "identity leaked: {head}"
+        );
+        assert!(
+            !head.contains("x-xai-token-auth"),
+            "client token header sent to a non-FluxRouter host: {head}"
         );
     }
 

@@ -48,7 +48,7 @@ fn resolve_cwd(
     session_id: Option<&acp::SessionId>,
 ) -> Result<PathBuf, acp::Error> {
     if let Some(cwd) = cwd {
-        return Ok(PathBuf::from(cwd));
+        return Ok(fuigo_paths::path_from_key(&cwd));
     }
 
     if let Some(session_id) = session_id {

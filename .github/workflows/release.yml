@@ -922,6 +922,9 @@ jobs:
     environment: npm-publish
     env:
       PROMOTING_TRIAL: ${{ needs.reuse.result == 'success' }}
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      meta_integrity: ${{ steps.archives.outputs.meta_integrity }}
     permissions:
       contents: read
       # The OIDC token does two jobs. npm trusted publishing exchanges it for publish rights, so there is no
@@ -930,7 +933,7 @@ jobs:
       # tarball to this repository and run. npm checks every package.json `repository.url` against the
       # repository that built it, so sync-version.js and verify-package-archives.js require that field on all
       # seven packages (and, when GITHUB_REPOSITORY is set, that it names this repository) before anything is
-      # published. Only this job and `sign` get the token.
+      # published. Only this job, `publish-meta` and `sign` get the token.
       id-token: write
     steps:
       # A real publish is permanent (npm versions are immutable), so refuse it unless the run is a
@@ -956,7 +959,7 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
-      # npm trusted publishing (OIDC) needs npm >= 11.5.1; Node 22 ships 10.x. Same pin as verify-published.
+      # npm trusted publishing (OIDC) needs npm >= 11.5.1; Node 22 ships 10.x. Same pin as publish-meta and verify-meta.
       - name: Install npm for trusted publishing
         run: npm install -g npm@12.2.3
 
@@ -1079,8 +1082,13 @@ jobs:
           fi
 
       - name: Verify release archives
+        id: archives
         working-directory: crates/codegen/fuigo-pager/npm/fuigo
-        run: node scripts/verify-package-archives.js "$RUNNER_TEMP/fuigo-release-packages"
+        run: |
+          node scripts/verify-package-archives.js "$RUNNER_TEMP/fuigo-release-packages"
+          # publish-meta publishes the meta package from this tarball and checks it against this digest.
+          echo "meta_integrity=$(node -p 'require(process.argv[1]).packages.find(x => x.name === "fuigo").integrity' \
+            "$RUNNER_TEMP/fuigo-release-packages/release-manifest.json")" >> "$GITHUB_OUTPUT"
 
       # The github-release job repeats this from the tarballs the registry
       # serves (registry-release-inputs.sh). Running it here on this build means
@@ -1192,10 +1200,13 @@ jobs:
               echo "::error::failed to publish $name@$VERSION"
               [ "$PROMOTING_TRIAL" = false ] || exit 1
               failed="$failed $name"
+            else
+              # The next step checks the registry serves exactly the tarball verified above.
+              echo "$name" >> "$RUNNER_TEMP/published-platform-packages"
             fi
           done
           # Fail AFTER trying all six, so one refused name cannot hide the rest.
-          # The meta package step is skipped by this failure on purpose: its
+          # The publish-meta job is skipped by this failure on purpose: its
           # optionalDependencies pin exact versions, so it must not ship while
           # any platform package is missing.
           if [ -n "$failed" ]; then
@@ -1243,27 +1254,31 @@ jobs:
               exit 1
             fi
           done
-
-      # Full-build releases can resume after a partial publish.
-      # This one must not go early: its optionalDependencies pin exact
-      # versions, so publishing it before all six platform packages exist
-      # leaves `npm i fuigo` resolving nothing installable.
-      - name: Publish meta package
-        if: github.event_name == 'push' || inputs.dry_run == false
-        working-directory: crates/codegen/fuigo-pager/npm/fuigo
-        env:
-          VERSION: ${{ steps.v.outputs.version }}
-        run: |
-          set -euo pipefail
-          if npm view "fuigo@$VERSION" version >/dev/null 2>&1; then
-            if [ "$PROMOTING_TRIAL" = true ]; then
-              echo "::error::fuigo@$VERSION already exists. Trial promotion stopped."
+          # Each package this run published must be served as the exact tarball "Verify release archives"
+          # packed. One an earlier run published is checked in "Publish platform packages" instead.
+          PINNED_NPM=crates/codegen/fuigo-pager/npm/fuigo/scripts/pinned-npm.js
+          # The registry's dist.integrity through the pinned public npm. The registry can be slow and
+          # inconsistent right after a publish, so no answer is retried with backoff; a different answer is not.
+          registry_integrity() {
+            local got="" attempt
+            for attempt in 1 2 3 4 5 6; do
+              got=$(node "$PINNED_NPM" dist-integrity "$1" || true)
+              [ -n "$got" ] && break
+              [ "$attempt" = 6 ] || sleep $((attempt * 20))
+            done
+            printf '%s' "$got"
+          }
+          for p in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-arm64 win32-x64; do
+            name="@fuigo/$p"
+            grep -qxF "$name" "$RUNNER_TEMP/published-platform-packages" 2>/dev/null || continue
+            want=$(node -p 'require(process.argv[1]).packages.find(x => x.name === process.argv[2]).integrity' \
+              "$RUNNER_TEMP/fuigo-release-packages/release-manifest.json" "$name")
+            got=$(registry_integrity "$name@$VERSION")
+            if [ -z "$want" ] || [ "$got" != "$want" ]; then
+              echo "::error::the registry serves $name@$VERSION as ${got:-nothing}, this run published ${want:-an unknown tarball}; the meta package will not be published"
               exit 1
             fi
-            echo "fuigo@$VERSION already published, nothing to do"
-            exit 0
-          fi
-          npm publish --access public --provenance
+          done
 
       - name: Dry run summary
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
@@ -1297,17 +1312,17 @@ jobs:
         with:
           node-version: "22"
       # The publish job already waited for the platform packages, but each
-      # runner asks the registry afresh and `fuigo` itself took about 7 minutes
-      # to appear for 1.0.23. Wait (up to 2 hours, once a minute) until both
-      # names this runner installs resolve, so a slow registry is not reported
-      # as a broken package.
+      # runner asks the registry afresh. Wait (up to 2 hours, once a minute)
+      # until this runner's package resolves, so a slow registry is not
+      # reported as a broken package. The meta package is not published yet:
+      # it waits for these six checks (publish-meta).
       - name: Wait until the registry shows this version
         shell: bash
         run: |
           set -uo pipefail
           VERSION=$(node -p "require('./crates/codegen/fuigo-pager/npm/fuigo/package.json').version")
           deadline=$(( $(date +%s) + 7200 ))
-          for name in "fuigo" "@fuigo/${{ matrix.platform }}"; do
+          for name in "@fuigo/${{ matrix.platform }}"; do
             ok=0
             while :; do
               if npm view "$name@$VERSION" version >/dev/null 2>&1; then
@@ -1325,8 +1340,143 @@ jobs:
       - name: Verify registry package and native execution
         shell: bash
         run: |
-          node crates/codegen/fuigo-pager/npm/fuigo/scripts/verify-published-platform.js '${{ matrix.platform }}' \
+          node crates/codegen/fuigo-pager/npm/fuigo/scripts/verify-published-platform.js '${{ matrix.platform }}' --no-meta-install \
             --digest-out '${{ runner.temp }}/verified-${{ matrix.platform }}.json'
+
+      # The github-release job compares these digests with the release assets.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-${{ matrix.platform }}
+          path: ${{ runner.temp }}/verified-${{ matrix.platform }}.json
+          retention-days: 7
+
+  # The meta package pins all six platform packages exactly and can never be replaced once published, so it
+  # waits for verify-published: every platform package installed from the registry and executed natively
+  # (an earlier run's packages included). It publishes the exact tarball the publish job packed and verified.
+  # Full-build releases can resume after a partial publish: an existing meta package is accepted only when it
+  # pins the six at this version.
+  publish-meta:
+    name: publish npm meta package
+    needs: [reuse, publish, verify-published]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs['verify-published'].result == 'success' && (github.event_name == 'push' || inputs.dry_run == false) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: npm-publish
+    env:
+      PROMOTING_TRIAL: ${{ needs.reuse.result == 'success' }}
+    permissions:
+      contents: read
+      # npm trusted publishing and the provenance attestation, as in the publish job.
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install npm for trusted publishing
+        run: npm install -g npm@12.2.3
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-packages-${{ needs.publish.outputs.version }}
+          path: npm-packages
+
+      - name: Publish meta package
+        working-directory: crates/codegen/fuigo-pager/npm/fuigo
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+          META_INTEGRITY: ${{ needs.publish.outputs.meta_integrity }}
+        run: |
+          set -euo pipefail
+          tgz="$GITHUB_WORKSPACE/npm-packages/fuigo-$VERSION.tgz"
+          got=$(node -p '"sha512-" + require("crypto").createHash("sha512").update(require("fs").readFileSync(process.argv[1])).digest("base64")' "$tgz")
+          if [ -z "$META_INTEGRITY" ] || [ "$got" != "$META_INTEGRITY" ]; then
+            echo "::error::fuigo-$VERSION.tgz is $got, the publish job packed ${META_INTEGRITY:-nothing}"
+            exit 1
+          fi
+          if npm view "fuigo@$VERSION" version >/dev/null 2>&1; then
+            if [ "$PROMOTING_TRIAL" = true ]; then
+              echo "::error::fuigo@$VERSION already exists. Trial promotion stopped."
+              exit 1
+            fi
+            # npm installs whatever the existing meta package pins: it must be the six platform
+            # packages at exactly this version, or a platform silently gets another release.
+            pins=$(npm view "fuigo@$VERSION" optionalDependencies --json)
+            # shellcheck disable=SC2016 # JavaScript, not shell: the ${...} are template literals
+            node -e '
+              const [pins, version] = process.argv.slice(1);
+              // npm 12 prints `npm view --json` of one version as a one-element array, npm 10 as the object.
+              const parsed = JSON.parse(pins || "{}");
+              const got = Array.isArray(parsed) && parsed.length === 1 ? parsed[0] : parsed;
+              const want = Object.keys(require("./package.json").optionalDependencies).sort();
+              if (JSON.stringify(Object.keys(got).sort()) !== JSON.stringify(want) || want.some(k => got[k] !== version)) {
+                console.error(`::error::the published fuigo@${version} pins ${JSON.stringify(got)}; expected ${want.join(", ")} at exactly ${version}`);
+                process.exit(1);
+              }
+            ' "$pins" "$VERSION"
+            # Same pins are not enough: dependencies, scripts and every other file decide what users run, so the
+            # existing package must be byte for byte the tarball this run packed and verified.
+            PINNED_NPM=scripts/pinned-npm.js
+            # The registry's dist.integrity through the pinned public npm. The registry can be slow and
+            # inconsistent right after a publish, so no answer is retried with backoff; a different answer is not.
+            registry_integrity() {
+              local got="" attempt
+              for attempt in 1 2 3 4 5 6; do
+                got=$(node "$PINNED_NPM" dist-integrity "$1" || true)
+                [ -n "$got" ] && break
+                [ "$attempt" = 6 ] || sleep $((attempt * 20))
+              done
+              printf '%s' "$got"
+            }
+            published=$(registry_integrity "fuigo@$VERSION")
+            if [ "$published" != "$META_INTEGRITY" ]; then
+              echo "::error::the published fuigo@$VERSION is ${published:-unknown to the registry}, this run packed $META_INTEGRITY; it is not this release's meta package"
+              exit 1
+            fi
+            echo "fuigo@$VERSION already published as the tarball this run packed: nothing to do"
+            exit 0
+          fi
+          npm publish "$tgz" --access public --provenance
+
+  # Smoke tests of the meta package, after it is published: install it from the registry and run it,
+  # and check the registry signatures and provenance attestations of everything it installs.
+  verify-meta:
+    name: verify npm meta package ${{ matrix.platform }}
+    needs: publish-meta
+    if: ${{ !cancelled() && needs['publish-meta'].result == 'success' && (github.event_name == 'push' || inputs.dry_run == false) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, platform: darwin-arm64 }
+          - { runner: ubuntu-24.04, platform: linux-x64 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      # `fuigo` itself took about 7 minutes to appear for 1.0.23: wait (up to 2 hours, once a minute).
+      - name: Wait until the registry shows the meta package
+        shell: bash
+        run: |
+          set -uo pipefail
+          VERSION=$(node -p "require('./crates/codegen/fuigo-pager/npm/fuigo/package.json').version")
+          deadline=$(( $(date +%s) + 7200 ))
+          until npm view "fuigo@$VERSION" version >/dev/null 2>&1; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::fuigo@$VERSION did not become resolvable within 2 hours. Re-run this job once the registry shows it."
+              exit 1
+            fi
+            sleep 60
+          done
+      - name: Install the meta package and run it
+        shell: bash
+        run: node crates/codegen/fuigo-pager/npm/fuigo/scripts/verify-published-platform.js '${{ matrix.platform }}'
 
       # Registry signatures and npm provenance attestations of what was just published (audit S8-F7). Installs
       # the meta package (and this runner's platform package) with scripts off into a scratch project, then
@@ -1359,13 +1509,6 @@ jobs:
             sleep 30
           done
 
-      # The github-release job compares these digests with the release assets.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: verified-${{ matrix.platform }}
-          path: ${{ runner.temp }}/verified-${{ matrix.platform }}.json
-          retention-days: 7
-
   # GITHUB RELEASE (decision D20, from 1.0.21 on). Users who installed through
   # the gh-release path update with `gh release list` + `gh release download`
   # (crates/codegen/fuigo-update), and no release after v1.0.11 existed, so
@@ -1390,9 +1533,10 @@ jobs:
   # never overwritten.
   github-release:
     name: GitHub Release
-    needs: [publish, verify-published]
+    needs: [publish, verify-published, verify-meta]
     if: >-
       !cancelled() && needs.publish.result == 'success' && needs['verify-published'].result == 'success' &&
+      needs['verify-meta'].result == 'success' &&
       github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -1562,16 +1706,13 @@ jobs:
             *-*) pre=() ;;
             *) pre=(--exclude-pre-releases) ;;
           esac
-          latest=$(gh release list --repo "$REPO" --limit 1 --exclude-drafts "${pre[@]}" \
-            --json tagName --jq '.[0].tagName')
-          echo "installer's latest query returns: $latest"
-          if [ "$latest" != "$TAG" ]; then
-            highest=$(gh release list --repo "$REPO" --limit 100 --exclude-drafts "${pre[@]}" \
-              --json tagName --jq '.[].tagName' | sort -V | tail -1)
-            if [ "$highest" = "$TAG" ]; then
-              echo "::error::installers would select $latest, not $TAG"; exit 1
-            fi
-            echo "::warning::$TAG is not the newest release ($highest is); installers select $latest"
+          # The updater lists up to 1000 releases and takes the highest version, not the newest created: a
+          # backfilled older release is created later but never selected. Semver order: an -rc is below its release.
+          highest=$(gh release list --repo "$REPO" --limit 1000 --exclude-drafts "${pre[@]}" \
+            --json tagName --jq '.[].tagName' | node "$GITHUB_WORKSPACE/scripts/release/highest-release.js")
+          echo "installers select: $highest"
+          if [ "$highest" != "$TAG" ]; then
+            echo "::warning::$TAG is not the highest release ($highest is); installers select $highest"
           fi
 
           asset="fuigo-$VERSION-linux-x86_64"
@@ -1897,7 +2038,22 @@ jobs:
           PAGES_PROJECT: ${{ vars.FUIGO_REMOTE_PAGES_PROJECT }}
           FUIGO_REMOTE_PAGE_ORIGIN: ${{ vars.FUIGO_REMOTE_PAGE_ORIGIN }}
           WRANGLER_SEND_METRICS: "false"
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
+          # The production page belongs to the highest release: a rerun of an older tag keeps its release
+          # asset (above) but must not put the older page back in front of every user.
+          case "$TAG" in
+            *-*) pre=() ;;
+            *) pre=(--exclude-pre-releases) ;;
+          esac
+          highest=$(gh release list --repo "$REPO" --limit 1000 --exclude-drafts "${pre[@]}" \
+            --json tagName --jq '.[].tagName' | node "$GITHUB_WORKSPACE/scripts/release/highest-release.js")
+          if [ "$highest" != "$TAG" ]; then
+            echo "::notice::$TAG is not the highest release ($highest is): the Remote page is not deployed"
+            exit 0
+          fi
           site="$RUNNER_TEMP/remote/site"
           web/remote/deploy/node_modules/.bin/wrangler pages deploy "$site" --project-name "$PAGES_PROJECT" --branch main
           policy=$(sed -n 's/^  Content-Security-Policy: //p' "$site/_headers")

@@ -39,6 +39,8 @@ struct RenderState {
     /// `finish()` was called and its full parse has not run yet (W-TUI-82).
     /// Replay finishes every message at once; the parse runs on first use instead, so off-screen history never parses.
     finish_pending: bool,
+    /// [`MarkdownContent::rendered_plain_text`] of the current lines; cleared wherever the renderer runs.
+    plain_text: Option<String>,
 }
 
 impl RenderState {
@@ -47,6 +49,7 @@ impl RenderState {
         if self.finish_pending {
             self.finish_pending = false;
             full_finish(&mut self.renderer);
+            self.plain_text = None;
         }
     }
 }
@@ -115,6 +118,12 @@ fn restore_tail<'a>(original: &'a str, expanded: &str) -> Option<&'a str> {
         .find(|tail| fuigo_pager_render::appearance::expand_tabs(tail) == expanded)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a block's plain text was derived from its rendered lines, on this thread.
+    pub(crate) static PLAIN_TEXT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Borrowed view of cached wrapped lines and joiners.
 ///
 /// Returned by [`MarkdownContent::wrapped_lines`] for blocks that need to post-process the wrapped output (e.g., blending, truncation).
@@ -171,6 +180,7 @@ impl MarkdownContent {
                 frozen_pre_wrap_count: 0,
                 frozen_wrapped_count: 0,
                 finish_pending: false,
+                plain_text: None,
             }),
             current_raw: false,
             generation: 1,
@@ -194,6 +204,7 @@ impl MarkdownContent {
                 frozen_pre_wrap_count: 0,
                 frozen_wrapped_count: 0,
                 finish_pending: false,
+                plain_text: None,
             }),
             current_raw: false,
             generation: 0,
@@ -210,6 +221,7 @@ impl MarkdownContent {
         state
             .renderer
             .push_and_render(&expanded, Some(get_syntect()));
+        state.plain_text = None;
         self.generation += 1;
     }
 
@@ -222,6 +234,7 @@ impl MarkdownContent {
         let state = self.state.get_mut();
         state.settle();
         state.renderer.push(&expanded);
+        state.plain_text = None;
         self.generation += 1;
     }
 
@@ -293,6 +306,19 @@ impl MarkdownContent {
     /// Useful for copy-to-clipboard in pretty mode.
     /// Code block lines come out with the tabs the author wrote, not the spaces they are drawn with.
     pub fn rendered_plain_text(&self) -> String {
+        // A search open over a streaming reply asks every block for this several times a second, so keep the answer
+        // until the rendered lines change.
+        if let Some(text) = &self.settled().plain_text {
+            return text.clone();
+        }
+        let text = self.build_plain_text();
+        self.state.borrow_mut().plain_text = Some(text.clone());
+        text
+    }
+
+    fn build_plain_text(&self) -> String {
+        #[cfg(test)]
+        PLAIN_TEXT_BUILDS.with(|c| c.set(c.get() + 1));
         let bodies = self.code_block_texts();
         let state = self.settled();
         let view = state.renderer.view();
@@ -456,6 +482,7 @@ impl MarkdownContent {
             state.settle();
             state.renderer.set_pretty(!raw);
             state.renderer.render(Some(get_syntect()));
+            state.plain_text = None;
             // set_pretty resets renderer frozen state
             state.frozen_pre_wrap_count = 0;
             state.frozen_wrapped_count = 0;
@@ -498,6 +525,7 @@ impl MarkdownContent {
         // Update table width and re-render (only re-renders tail internally).
         state.renderer.set_max_table_width(Some(width));
         state.renderer.render(Some(get_syntect()));
+        state.plain_text = None;
 
         let frozen_count = state.renderer.frozen_lines_count();
 
@@ -677,6 +705,38 @@ mod tests {
         );
         theme_cache::set_terminal_native_lock(false);
         assert_eq!(md_fingerprint(&live), full_before);
+    }
+
+    #[test]
+    fn plain_text_follows_every_change_to_the_rendered_lines() {
+        let source = "Intro\n\n| name | value |\n|---|---|\n| alpha | a rather long cell that has to wrap |\n\n```rust\n\tfn a() {}\n```\n";
+        let fresh = |md: &MarkdownContent| {
+            let memo = md.rendered_plain_text();
+            let mut copy = MarkdownContent::new(md.text());
+            copy.set_raw_mode(md.is_raw());
+            let width = md.state.borrow().cache_width;
+            if width != 0 {
+                copy.with_wrapped_lines(width, |_| ());
+            }
+            assert_eq!(memo, copy.rendered_plain_text(), "width {width}");
+        };
+        let mut md = MarkdownContent::streaming();
+        for chunk in source.split_inclusive('\n') {
+            md.push_chunk(chunk);
+            md.rendered_plain_text();
+        }
+        md.finish();
+        fresh(&md);
+        for width in [80, 24, 80] {
+            md.output(width);
+            fresh(&md);
+        }
+        md.set_raw_mode(true);
+        fresh(&md);
+        md.set_raw_mode(false);
+        md.push_chunk_deferred("\nTail");
+        md.finish();
+        assert!(md.rendered_plain_text().contains("Tail"));
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub fn patch_lines(patch: &str) -> impl Iterator<Item = (&str, ChangeTag)> {
     })
 }
 
+/// Longest a single edit's line diff may run before it settles for a coarser (still correct) result.
+const DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub fn build_diff_hunks(details: &[SearchReplaceEditDetail]) -> Vec<DiffHunk> {
     const MAX_CONTEXT: usize = 3;
     let mut hunks: Vec<DiffHunk> = Vec::new();
@@ -79,7 +82,11 @@ pub fn build_diff_hunks(details: &[SearchReplaceEditDetail]) -> Vec<DiffHunk> {
         let has_prefix = !prefix.is_empty();
         let mut prefix_applied_delete = false;
         let mut prefix_applied_insert = false;
-        let diff = TextDiff::from_lines(edit.old_string.as_str(), new_text);
+        // Bounded: a whole-file rewrite of a large file is diffed here on the UI thread, and an unbounded Myers diff of
+        // two very different large texts can take minutes; past the deadline the diff is coarser but still correct
+        let diff = TextDiff::configure()
+            .timeout(DIFF_TIMEOUT)
+            .diff_lines(edit.old_string.as_str(), new_text);
         for change in diff.iter_all_changes() {
             let tag = change.tag();
             let mut text = change.value().to_owned();
@@ -125,6 +132,23 @@ pub fn build_diff_hunks(details: &[SearchReplaceEditDetail]) -> Vec<DiffHunk> {
             }
         }
 
+        // A line keeps a missing newline only where the detail says the file really ends; a snippet's last line (a
+        // match that ends mid-file) gets one, so a copied patch marks "\ No newline at end of file" only at a real end
+        let last_old = diff_lines.iter().rposition(|l| l.tag != ChangeTag::Insert);
+        let last_new = diff_lines.iter().rposition(|l| l.tag != ChangeTag::Delete);
+        for (i, line) in diff_lines.iter_mut().enumerate() {
+            let old_end = edit.old_ends_without_newline && last_old == Some(i);
+            let new_end = edit.new_ends_without_newline && last_new == Some(i);
+            let file_end = match line.tag {
+                ChangeTag::Delete => old_end,
+                ChangeTag::Insert => new_end,
+                ChangeTag::Equal => old_end && new_end,
+            };
+            if !file_end && !line.text.ends_with('\n') {
+                line.text.push('\n');
+            }
+        }
+
         let total_len = diff_lines.len();
         let mut start;
         let mut end = total_len;
@@ -144,7 +168,7 @@ pub fn build_diff_hunks(details: &[SearchReplaceEditDetail]) -> Vec<DiffHunk> {
             end = total_len.saturating_sub(equal_after.saturating_sub(MAX_CONTEXT));
         }
 
-        while start < end {
+        while start + 1 < end && diff_lines[start + 1].tag == ChangeTag::Equal {
             let entry = &diff_lines[start];
             if entry.tag == ChangeTag::Equal && entry.text.trim_ascii().is_empty() {
                 start += 1;
@@ -152,7 +176,7 @@ pub fn build_diff_hunks(details: &[SearchReplaceEditDetail]) -> Vec<DiffHunk> {
                 break;
             }
         }
-        while start < end {
+        while start + 1 < end && diff_lines[end - 2].tag == ChangeTag::Equal {
             let entry = &diff_lines[end - 1];
             if entry.tag == ChangeTag::Equal && entry.text.trim_ascii().is_empty() {
                 end -= 1;
@@ -191,6 +215,8 @@ pub fn diff_hunks_from_strings(old_text: &str, new_text: &str, start_line: usize
         context_before: String::new(),
         context_after: String::new(),
         line_prefix: String::new(),
+        old_ends_without_newline: false,
+        new_ends_without_newline: false,
     };
     build_diff_hunks(&[detail])
 }
@@ -341,6 +367,16 @@ fn stitch_hunk_pair(a: &DiffHunk, b: &DiffHunk) -> Option<DiffHunk> {
     Some(out)
 }
 
+/// Whether the edit's details were left out for size (`details: []` in the diff `_meta`). Its hunks then compare only
+/// the two strings, without real line numbers, so no patch may be made from them.
+pub fn edit_details_omitted(tc: &agent_client_protocol::ToolCall) -> bool {
+    tc.content.iter().any(|content| {
+        matches!(content, agent_client_protocol::ToolCallContent::Diff(diff)
+            if diff.meta.as_ref().and_then(|m| m.get("details")).and_then(|d| d.as_array())
+                .is_some_and(|d| d.is_empty()))
+    })
+}
+
 /// Extract diff hunks from an ACP ToolCall's raw_output or content.
 ///
 /// Tries three strategies in order:
@@ -358,7 +394,9 @@ pub fn extract_edit_hunks(tc: &agent_client_protocol::ToolCall) -> (Vec<DiffHunk
     // Strategy 1: structured edit details from raw_output (via ToolOutput wrapper)
     if let Some(raw) = &tc.raw_output {
         match serde_json::from_value::<ToolOutput>(raw.clone()) {
-            Ok(ToolOutput::SearchReplace(SearchReplaceOutput::EditsApplied(edits))) => {
+            Ok(ToolOutput::SearchReplace(SearchReplaceOutput::EditsApplied(edits)))
+                if !edits.edits.details.is_empty() =>
+            {
                 let hunks = build_diff_hunks(&edits.edits.details);
                 let count = hunks.len().max(1);
                 return (hunks, count);
@@ -463,10 +501,14 @@ pub fn diff_hunks_to_patch(path: &str, hunks: &[DiffHunk]) -> String {
                 ChangeTag::Insert => '+',
                 ChangeTag::Delete => '-',
             };
-            let text = line.text.trim_end_matches(['\r', '\n']);
+            // Keep a CR: stripping it would make the copied patch fail to apply to a CRLF file
+            let text = line.text.trim_end_matches('\n');
             out.push(prefix);
             out.push_str(text);
             out.push('\n');
+            if !line.text.ends_with('\n') {
+                out.push_str("\\ No newline at end of file\n");
+            }
         }
     }
 
@@ -478,6 +520,89 @@ mod tests {
     use super::*;
     use similar::ChangeTag;
 
+    /// A file without a trailing newline: the copied patch marks the end on both sides and `git apply` takes it.
+    #[test]
+    fn copied_patch_marks_a_missing_newline_at_the_end_of_the_file() {
+        let detail = SearchReplaceEditDetail {
+            old_string: "old".into(),
+            old_line: 2,
+            new_string: "new".into(),
+            new_line: 2,
+            context_before: "first\n".into(),
+            context_after: String::new(),
+            line_prefix: String::new(),
+            old_ends_without_newline: true,
+            new_ends_without_newline: true,
+        };
+        let patch = diff_hunks_to_patch("f.txt", &build_diff_hunks(&[detail]));
+        assert_eq!(
+            patch,
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n first\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "first\nold").unwrap();
+        std::fs::write(dir.path().join("p.diff"), &patch).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["apply", "p.diff"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git apply refused:\n{patch}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("f.txt")).unwrap(),
+            "first\nnew"
+        );
+        // The same snippet in the middle of a file gets no marker.
+        let mid = SearchReplaceEditDetail {
+            old_string: "old".into(),
+            old_line: 2,
+            new_string: "new".into(),
+            new_line: 2,
+            context_before: "first\n".into(),
+            context_after: "last\n".into(),
+            line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
+        };
+        assert!(!diff_hunks_to_patch("f.txt", &build_diff_hunks(&[mid])).contains("No newline"));
+    }
+
+    /// A whole-file rewrite of a large file into entirely different lines diffs within a bounded time.
+    #[test]
+    fn a_large_rewrite_diffs_in_bounded_time() {
+        let old: String = (0..30_000).map(|i| format!("old line {i}\n")).collect();
+        let new: String = (0..30_000).map(|i| format!("new line {i}\n")).collect();
+        let start = std::time::Instant::now();
+        let hunks = diff_hunks_from_strings(&old, &new, 1);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+        let lines: usize = hunks.iter().map(Vec::len).sum();
+        assert_eq!(lines, 60_000);
+    }
+
+    #[test]
+    fn copied_patch_keeps_carriage_returns() {
+        let hunk = vec![
+            DiffLine {
+                text: "old\r\n".into(),
+                lo: 1,
+                ln: 1,
+                tag: ChangeTag::Delete,
+            },
+            DiffLine {
+                text: "new\r\n".into(),
+                lo: 2,
+                ln: 1,
+                tag: ChangeTag::Insert,
+            },
+        ];
+        let patch = diff_hunks_to_patch("f.txt", &[hunk]);
+        assert!(
+            patch.contains("-old\r\n") && patch.contains("+new\r\n"),
+            "{patch:?}"
+        );
+    }
+
     #[test]
     fn simple_replacement() {
         let details = vec![SearchReplaceEditDetail {
@@ -488,6 +613,8 @@ mod tests {
             context_before: "fn main() {\n".to_string(),
             context_after: "}".to_string(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -517,6 +644,8 @@ mod tests {
                 context_before: String::new(),
                 context_after: String::new(),
                 line_prefix: String::new(),
+                old_ends_without_newline: false,
+                new_ends_without_newline: false,
             },
             SearchReplaceEditDetail {
                 old_string: "baz".to_string(),
@@ -526,6 +655,8 @@ mod tests {
                 context_before: String::new(),
                 context_after: String::new(),
                 line_prefix: String::new(),
+                old_ends_without_newline: false,
+                new_ends_without_newline: false,
             },
         ];
 
@@ -543,6 +674,8 @@ mod tests {
             context_before: String::new(),
             context_after: String::new(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -559,6 +692,8 @@ mod tests {
             context_before: "line3\nline4\n".to_string(),
             context_after: "line6\nline7\n".to_string(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -584,6 +719,8 @@ mod tests {
             context_before: String::new(),
             context_after: String::new(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -605,6 +742,8 @@ mod tests {
             context_before: "ctx1\nctx2".to_string(),
             context_after: String::new(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -627,6 +766,8 @@ mod tests {
             context_before: "anchor line".to_string(),
             context_after: "next line\n".to_string(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -674,6 +815,8 @@ mod tests {
             context_before: "fn main() {\n    // setup".to_string(),
             context_after: "    let y = x + 1;\n}\n".to_string(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -792,6 +935,8 @@ mod tests {
             context_before: "    let y = 2;\n    let z = x + y;\n".to_string(),
             context_after: "    if z > 2 {\n        println!(\"big\");\n".to_string(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -864,6 +1009,8 @@ mod tests {
             context_before: before.to_string(),
             context_after: after.to_string(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }
     }
 
@@ -1049,6 +1196,8 @@ mod tests {
             context_before: "fn main() {\n".to_string(),
             context_after: "    let y = 2;\n    let z = x + y;\n".to_string(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -1095,6 +1244,8 @@ mod tests {
                     context_before: "fn main() {".to_string(),
                     context_after: "}".to_string(),
                     line_prefix: String::new(),
+                    old_ends_without_newline: false,
+                    new_ends_without_newline: false,
                 }],
             },
             patch: None,
@@ -1187,6 +1338,8 @@ mod tests {
                 context_before: "fn main() {".to_string(),
                 context_after: "}".to_string(),
                 line_prefix: String::new(),
+                old_ends_without_newline: false,
+                new_ends_without_newline: false,
             }],
         };
 
@@ -1275,6 +1428,8 @@ mod tests {
             context_before: "    field_a: None,\n    field_b: Vec::new(),\n".to_string(),
             context_after: "}".to_string(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -1317,6 +1472,8 @@ mod tests {
             context_before: "            .values()\n".to_string(),
             context_after: "            .count()\n".to_string(),
             line_prefix: "            ".to_string(), // 12 spaces
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -1356,6 +1513,8 @@ mod tests {
             context_before: "fn example() {\n".to_string(),
             context_after: "}\n".to_string(),
             line_prefix: "    ".to_string(), // 4 spaces
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);
@@ -1403,6 +1562,8 @@ mod tests {
             context_before: String::new(),
             context_after: String::new(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         }];
 
         let hunks = build_diff_hunks(&details);

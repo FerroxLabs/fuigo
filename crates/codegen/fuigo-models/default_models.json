@@ -98,7 +98,7 @@
       "model_family": "openai",
       "name": "GPT-5",
       "description": "Pinned through FluxRouter",
-      "context_window": 922000,
+      "context_window": 272000,
       "api_backend": "responses",
       "system_prompt_label": "GPT-5",
       "compaction_at_tokens": true,

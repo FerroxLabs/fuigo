@@ -8,10 +8,22 @@ import { TOOLS } from './tools';
  * Fuigo routes by name, so a fixed name would let such a server inherit our prompt-free auto-allow. A per-activation
  * random suffix binds the auto-allow to the server this extension registered.
  */
-export const IDE_SERVER_NAME = `ide-${randomBytes(4).toString('hex')}`;
+export let IDE_SERVER_NAME = `ide-${randomBytes(4).toString('hex')}`;
 export const IDE_SERVER_ID = 'srv_ide';
 /** The exact qualified names of our tools, the only ones PermissionUI answers without a prompt. */
-export const IDE_TOOL_NAMES: readonly string[] = TOOLS.map((t) => `${IDE_SERVER_NAME}__${t.name}`);
+const toolNames: string[] = TOOLS.map((t) => `${IDE_SERVER_NAME}__${t.name}`);
+export const IDE_TOOL_NAMES: readonly string[] = toolNames;
+
+/**
+ * Keep the suffix across window reloads so the tool names, and with them the prompt cache of a resumed session, stay put.
+ * The suffix is still random and lives in the extension's own workspace state, which a repository cannot write.
+ */
+export function pinIdeServerName(store: { get(): string | undefined; set(v: string): void }): void {
+  const saved = store.get();
+  if (saved === undefined || !/^ide-[0-9a-f]{8}$/.test(saved)) return store.set(IDE_SERVER_NAME);
+  IDE_SERVER_NAME = saved;
+  toolNames.splice(0, toolNames.length, ...TOOLS.map((t) => `${saved}__${t.name}`));
+}
 const FALLBACK_PROTOCOL = '2026-07-28'; // what the agent sent in the L0 transcript; we echo the client's own
 
 const ok = (id: unknown, result: unknown) => ({ jsonrpc: '2.0', id, result });

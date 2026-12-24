@@ -194,8 +194,22 @@ fn await_answer(
     }
 }
 
+/// The scan starts the content filters the repository names, so it has the sandbox's file limits of a command.
 fn decide_safety(worktree: &Path, surviving: Option<&Path>, captured: Captured<'_>) -> Safety {
-    let repo = match gix::open(worktree) {
+    fuigo_sandbox::with_command_limits(|| check_safety(worktree, surviving, captured))
+        .unwrap_or_else(|error| {
+            tracing::warn!(path = %worktree.display(), %error, "safety gate refused; keeping worktree");
+            Safety::Keep(KeepReason::CheckFailed)
+        })
+}
+
+fn check_safety(worktree: &Path, surviving: Option<&Path>, captured: Captured<'_>) -> Safety {
+    let mut options = gix::open::Options::default();
+    if git_command_judged(worktree).is_err() {
+        // The status walk runs content filters in-process: where git is refused, no configured command counts.
+        options = options.filter_config_section(|_| false);
+    }
+    let repo = match gix::open_opts(worktree, options) {
         Ok(repo) => repo,
         Err(error) => {
             // Only a definitively-absent `.git` is NoRepo (a removable class
@@ -214,6 +228,10 @@ fn decide_safety(worktree: &Path, surviving: Option<&Path>, captured: Captured<'
             return Safety::Keep(reason);
         }
     };
+    if let Some(damaged) = super::status::damaged_index(repo.git_dir(), repo.object_hash()) {
+        tracing::warn!(path = %worktree.display(), error = %damaged, "keeping worktree");
+        return Safety::Keep(KeepReason::CheckFailed);
+    }
     let ownership = if repo.common_dir() == repo.git_dir() {
         Ownership::Standalone
     } else {

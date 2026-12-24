@@ -244,7 +244,7 @@ pub struct FsReadFileReq {
     pub cwd: Option<PathBuf>,
     /// Byte offset to start reading from.
     /// When `offset` or `length` is set (or `encoding` is `base64`) the read is a binary-safe ranged read.
-    /// When all are absent the whole file is read.
+    /// When all are absent the whole file is read; a file over the server read cap (4 MiB) is refused, so request a range.
     #[serde(default)]
     pub offset: Option<u64>,
     /// Bytes to read (absent means "to EOF").

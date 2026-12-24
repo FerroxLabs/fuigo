@@ -832,10 +832,15 @@ mod tests {
             (true, builtin_commands_with(true)),
         ] {
             let registry = CommandRegistry::new(commands);
-            for key in ["remote", "rc"] {
+            for key in ["remote", "rc", "remote-control"] {
                 assert_eq!(registry.get(key).is_some(), relay, "{key}, relay {relay}");
             }
         }
+    }
+    #[test]
+    fn side_is_an_alias_of_btw() {
+        let registry = CommandRegistry::new(builtin_commands());
+        assert_eq!(registry.get("side").map(|c| c.name()), Some("btw"));
     }
     #[test]
     fn pager_blocked_acp_names_are_reserved_in_shell() {

@@ -462,7 +462,7 @@ impl SessionActor {
                      **Context:** {} / {} tokens ({:.0}%){}{}",
                     title_line,
                     self.session_info.id.0,
-                    self.session_info.cwd,
+                    self.session_info.cwd_path().display(),
                     model_line,
                     model_hash_line,
                     info.turn_index,
@@ -486,7 +486,7 @@ impl SessionActor {
                     let resolved = {
                         let p = std::path::Path::new(&path);
                         if p.is_relative() {
-                            std::path::PathBuf::from(&self.session_info.cwd).join(p)
+                            self.session_info.cwd_path().join(p)
                         } else {
                             p.to_path_buf()
                         }
@@ -539,7 +539,7 @@ impl SessionActor {
                     let resolved = {
                         let p = std::path::Path::new(&path);
                         if p.is_relative() {
-                            std::path::PathBuf::from(&self.session_info.cwd).join(p)
+                            self.session_info.cwd_path().join(p)
                         } else {
                             p.to_path_buf()
                         }
@@ -587,7 +587,7 @@ impl SessionActor {
                     )
                     .await;
                 } else {
-                    let cwd = std::path::Path::new(&self.session_info.cwd);
+                    let cwd: &std::path::Path = &self.session_info.cwd_path();
 
                     if !trust {
                         let install_source =
@@ -878,7 +878,7 @@ impl SessionActor {
                             .clone()
                             .unwrap_or_else(|| {
                                 crate::session::memory::MemoryStorage::new(
-                                    std::path::Path::new(&self.session_info.cwd),
+                                    &self.session_info.cwd_path(),
                                     None,
                                 )
                                 .with_global_enabled(false)
@@ -1029,17 +1029,27 @@ impl SessionActor {
             }
             BuiltinAction::GoalStatus => {
                 let current_tokens = self.chat_state_handle.get_total_tokens().await as i64;
+                self.refresh_goal_spend().await;
                 let goal_tokens = self.goal_tokens_used(current_tokens);
+                let planning = if self.goal_planner_enabled {
+                    "\nPlanning counts only its final context size."
+                } else {
+                    ""
+                };
                 let msg = {
                     let mut tracker = self.goal_tracker.lock();
                     tracker.account_elapsed();
                     match tracker.snapshot() {
                         Some(goal) => format!(
-                            "Goal: {}\nStatus: {:?} | Phase: {:?}\nGoal tokens used: {}\nElapsed: {}",
+                            "Goal: {}\nStatus: {:?} | Phase: {:?}\nGoal tokens used: {}{} (all input sent, cached input included, plus output){}\nElapsed: {}",
                             goal.objective,
                             goal.status,
                             goal.phase,
                             goal_tokens,
+                            goal.token_budget
+                                .map(|budget| format!(" of {budget}"))
+                                .unwrap_or_default(),
+                            planning,
                             crate::session::goal_orchestrator::format_elapsed(goal.elapsed_ms),
                         ),
                         None => "No goal is currently set. Use /goal <objective> to start one."
@@ -1068,6 +1078,7 @@ impl SessionActor {
                 };
                 if changed {
                     self.clear_pending_classifier_completions();
+                    self.refresh_goal_spend().await;
                     let (tokens_used, finished) = self.goal_tokens(current_tokens);
                     self.goal_notify_sender().emit_goal_updated(
                         &mut self.goal_tracker.lock(),

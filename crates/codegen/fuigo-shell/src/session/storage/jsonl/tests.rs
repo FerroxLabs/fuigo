@@ -370,13 +370,66 @@ async fn workflow_restore_rejects_symlinks_and_caps_run_count() {
     std::fs::create_dir_all(symlinked.join("scripts")).unwrap();
     symlink(&attacker, symlinked.join("state.json")).unwrap();
     let loaded = adapter.load_session_without_updates(&info, crate::session::storage::Access::Reader).await.unwrap();
-    assert_eq!(loaded.workflow_runs.len(), MAX_RESTORED_WORKFLOW_RUNS);
+    assert_eq!(loaded.workflow_runs.len(), MAX_RESTORED_WORKFLOW_RUNS - 1);
     assert!(
             loaded
                 .workflow_runs
                 .iter()
                 .all(|run| run.manifest.state.run_id != "wf_symlink")
         );
+}
+#[tokio::test]
+async fn workflow_restore_cap_ignores_cleared_runs_and_files() {
+    use crate::session::workflow::store::{
+        MAX_RESTORED_WORKFLOW_RUNS, WORKFLOW_RUN_MANIFEST_VERSION, WorkflowRunManifest,
+        script_revision_path,
+    };
+    use crate::session::workflow::tracker::WorkflowTracker;
+    let temp_dir = TempDir::new().unwrap();
+    let info = create_test_info();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let workflows = adapter.session_dir(&info).join("workflows");
+    for index in 0..=MAX_RESTORED_WORKFLOW_RUNS {
+        let cleared = workflows.join(format!("wf_{index:03}"));
+        std::fs::create_dir_all(&cleared).unwrap();
+        std::fs::write(cleared.join("cleared"), "").unwrap();
+    }
+    let run_id = "wf_live".to_string();
+    let run_dir = workflows.join(&run_id);
+    std::fs::create_dir_all(run_dir.join("scripts")).unwrap();
+    let state = WorkflowTracker::default().start_run(
+        run_id.clone(),
+        "demo".into(),
+        "ship".into(),
+        Vec::new(),
+        None,
+        Some(format!("workflows/{run_id}/journal.jsonl")),
+    );
+    let manifest = WorkflowRunManifest {
+        version: WORKFLOW_RUN_MANIFEST_VERSION,
+        state,
+        script_revision: 0,
+    };
+    std::fs::write(run_dir.join("state.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    std::fs::write(script_revision_path(&run_dir, 0), "complete(\"ok\");").unwrap();
+    std::fs::write(run_dir.join("args.json"), "{}").unwrap();
+
+    let loaded = adapter
+        .load_session_without_updates(&info, crate::session::storage::Access::Reader)
+        .await
+        .unwrap();
+    assert_eq!(loaded.workflow_runs.len(), 1);
+    assert_eq!(loaded.workflow_runs[0].manifest.state.run_id, "wf_live");
+
+    for index in 0..=MAX_RESTORED_WORKFLOW_RUNS {
+        std::fs::write(workflows.join(format!("zz_file_{index:03}")), "").unwrap();
+    }
+    let loaded = adapter
+        .load_session_without_updates(&info, crate::session::storage::Access::Reader)
+        .await
+        .unwrap();
+    assert_eq!(loaded.workflow_runs.len(), 1);
 }
 /// `load_session_without_updates` always defers rewind points while the full `load_session` / `load_rewind_points` still return them.
 #[tokio::test]

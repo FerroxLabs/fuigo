@@ -418,6 +418,8 @@ api_key = "my-api-key"
 
 When you use `[endpoints]` with partial model overrides, Fuigo inherits the `base_url` from the endpoints config, so you do not need to specify it in each `[model.*]` section.
 
+With a custom models address set, a row of its `/v1/models` list that has `api_backend: "responses"` moves that model to the Responses API (`/v1/responses`), unless your own `[model.*]` section sets `api_backend`.
+
 ### Auth Behavior
 
 When you set `models_base_url`, Fuigo uses API key auth (`Authorization: Bearer`) instead of session auth. You do not need `fuigo login` -- the API key is enough.

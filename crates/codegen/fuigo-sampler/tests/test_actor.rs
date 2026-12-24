@@ -106,6 +106,7 @@ fn test_config(base_url: String, model: &str) -> SamplerConfig {
         subscription_resolver: None,
         header_injector: None,
         dispatch_gate: None,
+        stated_wait_cap: None,
         mtls_cert_dir: None,
         prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
@@ -199,10 +200,16 @@ async fn submit_emits_started_first_token_channel_completed() {
     let events = drain_until_terminal(&mut event_rx, Duration::from_secs(5)).await;
     server.shutdown();
 
+    // The marker leaves with the request, before any reply; the next event opens the reply
     assert!(
-        matches!(events[0], SamplingEvent::StreamStarted { .. }),
-        "a submit's first event must be StreamStarted, got {:?}",
+        matches!(&events[0], SamplingEvent::AttemptAccounting { accounting, .. } if accounting.unknown_liability),
+        "the first event must mark the sent request, got {:?}",
         events[0]
+    );
+    assert!(
+        matches!(events[1], SamplingEvent::StreamStarted { .. }),
+        "the reply must open with StreamStarted, got {:?}",
+        events[1]
     );
     assert!(
         events
@@ -237,6 +244,64 @@ async fn submit_emits_started_first_token_channel_completed() {
             }
         }
         other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+/// Whether the last accounting of a single attempt against `base_url` says it may have been charged.
+async fn may_be_charged(base_url: String, cancel_when: Option<oneshot::Receiver<()>>) -> bool {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut cfg = test_config(base_url, "test-model");
+    cfg.max_retries = Some(0);
+    let handle = SamplerActor::spawn(cfg, RetryPolicy::default(), event_tx);
+    let rid = RequestId::from("req-1");
+    handle.submit(rid.clone(), user_request("hi"));
+    if let Some(reached) = cancel_when {
+        reached.await.unwrap();
+        handle.cancel(rid);
+    }
+    let events = drain_until_terminal(&mut event_rx, Duration::from_secs(10)).await;
+    assert!(
+        matches!(events.last(), Some(SamplingEvent::Failed { .. })),
+        "{events:?}"
+    );
+    let accounting = events.iter().rev().find_map(|e| match e {
+        SamplingEvent::AttemptAccounting { accounting, .. } => Some(accounting),
+        _ => None,
+    });
+    accounting.expect("accounting").unknown_liability
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_was_sent_and_not_refused_may_be_charged() {
+    for status in [401, 403, 429, 503] {
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move { (status, "{}") }),
+        );
+        let server = MockServer::spawn(app).await;
+        assert!(!may_be_charged(server.base_url(), None).await, "{status}");
+        server.shutdown();
+    }
+    let nobody = fuigo_test_support::refused_loopback_url();
+    assert!(!may_be_charged(nobody, None).await, "no connection");
+
+    // Reads the request, then closes without an answer; or holds the connection until the request is cancelled
+    for cancel in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (reached_tx, reached) = oneshot::channel();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
+            let _ = reached_tx.send(());
+            if cancel {
+                std::future::pending::<()>().await;
+            }
+        });
+        let charged = may_be_charged(url, cancel.then_some(reached)).await;
+        assert!(charged, "no answer, cancelled: {cancel}");
     }
 }
 

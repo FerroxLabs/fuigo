@@ -18,7 +18,8 @@ const path = require('path');
 const zlib = require('zlib');
 const { spawnSync } = require('child_process');
 const os = require('os');
-const { installVendorBinary, ensureFuigoHome, STAMP_NAME, globalInstallKind, parseVersion, compareVersions } = require('./fuigo-replace.js');
+const crypto = require('crypto');
+const { installVendorBinary, ensureFuigoHome, installStamp, STAMP_NAME, globalInstallKind, parseVersion, compareVersions, userCacheDirs, secureEntry } = require('./fuigo-replace.js');
 
 const IS_WINDOWS = process.platform === 'win32';
 const EXE = IS_WINDOWS ? '.exe' : '';
@@ -71,19 +72,26 @@ function swapCanonical(canonicalPath, versionedName, versionedPath) {
             if (e.startsWith(oldPrefix) && e.endsWith('.old')) try { fs.unlinkSync(path.join(dir, e)); } catch {}
         }
     } catch {}
+    // The copy goes to a sibling first, so a failed copy (a full disk) leaves the current exe untouched.
+    const fresh = `${canonicalPath}.new.${process.pid}`;
     try {
-        try { fs.unlinkSync(canonicalPath); } catch {}
-        fs.copyFileSync(versionedPath, canonicalPath);
-    } catch {
-        // A `.old` that survived the sweep is a running image: it cannot be replaced, so move aside to a free name.
-        const aside = fs.existsSync(oldPath) ? `${oldPath}.${process.pid}-${Date.now()}.old` : oldPath;
-        fs.renameSync(canonicalPath, aside);
+        fs.copyFileSync(versionedPath, fresh);
         try {
-            fs.copyFileSync(versionedPath, canonicalPath);
+            fs.renameSync(fresh, canonicalPath);
         } catch {
-            try { fs.renameSync(aside, canonicalPath); } catch {}
-            throw new Error('locked');
+            // A running exe cannot be replaced, but it can be renamed: move it aside to a free name (a `.old`
+            // that survived the sweep is a running image too), then put the copy in its place.
+            const aside = fs.existsSync(oldPath) ? `${oldPath}.${process.pid}-${Date.now()}.old` : oldPath;
+            fs.renameSync(canonicalPath, aside);
+            try {
+                fs.renameSync(fresh, canonicalPath);
+            } catch {
+                try { fs.renameSync(aside, canonicalPath); } catch {}
+                throw new Error('locked');
+            }
         }
+    } finally {
+        try { fs.unlinkSync(fresh); } catch {}
     }
 }
 
@@ -157,7 +165,8 @@ function binariesInUse(files) {
 // CLEANUP_FRESH_MS and binaries a live process executes are left alone.
 // Only regular files named exactly <binName>-<version>[.exe], where the version is X.Y.Z or a release
 // prerelease (X.Y.Z-alpha.N, -beta.N, -rc.N): fuigo-* never matches fuigo-pager-*, and a user's own
-// file such as fuigo-1.0.51.patch or fuigo-1.0.51-backup is never deleted.
+// file such as fuigo-1.0.51.patch or fuigo-1.0.51-backup is never deleted. Neither is the file
+// <binName>[.exe] links to.
 // `opts` is for tests: { isInUse(file), now }.
 function cleanupOldVersions(canonicalDir, binName, version, opts = {}) {
     try {
@@ -165,8 +174,11 @@ function cleanupOldVersions(canonicalDir, binName, version, opts = {}) {
         const now = opts.now === undefined ? Date.now() : opts.now;
         const prefix = `${binName}-`;
         const currentVersioned = `${binName}-${version}${EXE}`;
+        // Whatever the canonical link points at stays, even when another install switched it meanwhile.
+        let linked = null;
+        try { linked = path.basename(fs.readlinkSync(path.join(canonicalDir, `${binName}${EXE}`))); } catch {}
         const versionOf = (e) => {
-            if (!e.startsWith(prefix) || !e.endsWith(EXE) || e === currentVersioned) return null;
+            if (!e.startsWith(prefix) || !e.endsWith(EXE) || e === currentVersioned || e === linked) return null;
             const v = e.slice(prefix.length, e.length - EXE.length);
             const parsed = parseVersion(v);
             if (!parsed || /\+/.test(v)) return null;
@@ -248,12 +260,24 @@ function writeInstallerConfig(fuigoHome) {
         } catch {}
         if (!ok) { debug('config.toml [cli] is not editable line by line, left untouched'); return; }
         if (text === null) {
+            // Written in full to a sibling, then linked into place: an interrupted write never leaves a truncated
+            // config.toml, and a link never replaces a file another writer created meanwhile.
+            const fresh = `${configPath}.new.${process.pid}`;
             try {
-                fs.writeFileSync(configPath, patched, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+                fs.writeFileSync(fresh, patched, { encoding: 'utf8', mode: 0o600, flag: 'w' });
+                try {
+                    fs.linkSync(fresh, configPath);
+                } catch (e) {
+                    if (e.code === 'EEXIST') throw e;
+                    // A filesystem without hard links: an exclusive create, as before.
+                    fs.writeFileSync(configPath, patched, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+                }
                 return;
             } catch (e) {
                 if (e.code === 'EEXIST') continue; // created meanwhile: edit that file instead
                 throw e;
+            } finally {
+                try { fs.unlinkSync(fresh); } catch {}
             }
         }
         let mode = 0o600;
@@ -312,7 +336,10 @@ function canonicalJson(v) {
 // usually no npm_config_user_agent, so npm-only is decided by where the package
 // lives (npm's global prefix, not a pnpm/yarn/bun store or a project) and by argv[1]
 // being a symlink to the package's own bin/fuigo, which is what npm's bin link is.
-function installBinLink(pkgBinDir, brotliPath, binaryPath, argv1) {
+// The native binary is a hard link to $FUIGO_HOME/bin/fuigo-<version> (a copy across filesystems), never a
+// second decompression: `npm i -g` then removes only a link while a session still runs that file, and
+// removing $FUIGO_HOME cannot leave the entry dangling.
+function installBinLink(pkgBinDir, versionedPath, argv1) {
     if (IS_WINDOWS) return;
     if (globalInstallKind(pkgBinDir) !== 'npm') return;
     const agent = process.env.npm_config_user_agent;
@@ -324,7 +351,7 @@ function installBinLink(pkgBinDir, brotliPath, binaryPath, argv1) {
         if (fs.lstatSync(entryPath).isSymbolicLink()) return;
         if (!argv1 || !fs.lstatSync(argv1).isSymbolicLink()
             || fs.realpathSync(argv1) !== fs.realpathSync(entryPath)) return;
-        if (!writeVendorBinary(brotliPath, binaryPath, nativePath)) return;
+        if (!linkOrCopy(versionedPath, nativePath)) return;
         try { fs.unlinkSync(tmp); } catch {}
         fs.symlinkSync('./fuigo-native', tmp);
         fs.renameSync(tmp, entryPath);
@@ -333,6 +360,60 @@ function installBinLink(pkgBinDir, brotliPath, binaryPath, argv1) {
         debug(`bin link not installed: ${e.message}`);
         try { fs.unlinkSync(tmp); } catch {}
     }
+}
+
+// Put `src` at `dest` via a temp name and a rename: a hard link, else a copy (another filesystem).
+function linkOrCopy(src, dest) {
+    const tmp = `${dest}.tmp.${process.pid}`;
+    try {
+        try { fs.unlinkSync(tmp); } catch {}
+        try {
+            fs.linkSync(src, tmp);
+        } catch {
+            fs.copyFileSync(src, tmp);
+            if (!IS_WINDOWS) fs.chmodSync(tmp, 0o755);
+        }
+        if (fs.statSync(tmp).size === 0) return false;
+        fs.renameSync(tmp, dest);
+        return true;
+    } catch {
+        return false;
+    } finally {
+        try { fs.unlinkSync(tmp); } catch {}
+    }
+}
+
+// A project-local copy whose node_modules is read-only cannot decompress beside itself: put the binary in
+// a per-user cache instead, keyed by version and payload, written to a temp name and renamed into place.
+function userCacheBinary(version, brotliPath, binaryPath, pkgBinDir) {
+    const key = crypto.createHash('sha256').update(installStamp(version, pkgBinDir, brotliPath, binaryPath)).digest('hex').slice(0, 16);
+    for (const dir of userCacheDirs()) {
+        try {
+            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            if (!secureEntry(dir, true)) continue;
+            const dest = path.join(dir, `fuigo-${version}-${key}${EXE}`);
+            if (secureEntry(dest, false) && fs.statSync(dest).size > 0) {
+                const now = new Date();
+                try { fs.utimesSync(dest, now, now); } catch {}
+                pruneUserCache(dir, dest);
+                return dest;
+            }
+            if (writeVendorBinary(brotliPath, binaryPath, dest)) { pruneUserCache(dir, dest); return dest; }
+        } catch {}
+    }
+    return null;
+}
+
+// Keep the binary in use and the most recently used other one; remove older cached binaries.
+function pruneUserCache(dir, keep) {
+    try {
+        const others = fs.readdirSync(dir)
+            .filter((e) => /^fuigo-.+-[0-9a-f]{16}(\.exe)?$/.test(e) && path.join(dir, e) !== keep)
+            .map((e) => path.join(dir, e))
+            .filter((f) => secureEntry(f, false))
+            .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+        for (const f of others.slice(1)) { try { fs.unlinkSync(f); } catch {} } // a running Windows exe stays
+    } catch {}
 }
 
 function generateCompletions(fuigoHome, fuigoPath) {
@@ -361,7 +442,9 @@ function npmBinLinkFor(pkgBinDir) {
 
 // Install for `version` from the platform package; returns the canonical path,
 // or null when the caller should launch in place instead.
-function installCanonical({ fuigoHome, version, brotliPath, binaryPath, stamp, pkgBinDir, argv1, installOnly }) {
+// `globalKind` is the package's globalInstallKind: a pnpm/yarn/bun/Volta global ('other') does not record
+// npm as the installer in config.toml.
+function installCanonical({ fuigoHome, version, brotliPath, binaryPath, stamp, pkgBinDir, argv1, installOnly, globalKind }) {
     try {
         const canonicalDir = path.join(fuigoHome, 'bin');
         ensureFuigoHome(fuigoHome);
@@ -369,17 +452,24 @@ function installCanonical({ fuigoHome, version, brotliPath, binaryPath, stamp, p
         const versionedName = `fuigo-${version}${EXE}`;
         const versionedPath = path.join(canonicalDir, versionedName);
         const canonicalPath = path.join(canonicalDir, `fuigo${EXE}`);
-        if (!installVendorBinary(brotliPath, binaryPath, versionedPath)) return null;
+        // 'kept': this version's file could not be replaced with the payload, so no stamp may claim it.
+        const placed = installVendorBinary(brotliPath, binaryPath, versionedPath);
+        if (!placed) return null;
         swapCanonical(canonicalPath, versionedName, versionedPath);
         if (!fs.existsSync(canonicalPath)) return null; // a broken wire-up is not success
         if (installOnly && !IS_WINDOWS && fs.readlinkSync(canonicalPath) !== versionedName) return null;
         cleanupOldVersions(canonicalDir, 'fuigo', version);
         cleanupOldVersions(canonicalDir, 'fuigo-pager', version);
-        try { writeInstallerConfig(fuigoHome); } catch (e) { debug(`config.toml not written: ${e.message}`); }
-        installBinLink(pkgBinDir, brotliPath, binaryPath, installOnly ? npmBinLinkFor(pkgBinDir) : argv1);
+        if (globalKind !== 'other') {
+            try { writeInstallerConfig(fuigoHome); } catch (e) { debug(`config.toml not written: ${e.message}`); }
+        }
+        // Only a binary from this package may become the npm entry: a kept one would end the retries.
+        if (placed === true) installBinLink(pkgBinDir, versionedPath, installOnly ? npmBinLinkFor(pkgBinDir) : argv1);
         generateCompletions(fuigoHome, canonicalPath);
-        // Last: a stamp only ever describes a completed install.
-        try { fs.writeFileSync(path.join(canonicalDir, STAMP_NAME), stamp); } catch {}
+        // Last: a stamp only ever describes a completed install. A kept one is stamped as kept, with its time,
+        // so launches retry it now and then (see isKeptRecently) instead of on every launch.
+        const written = placed === true ? stamp : `${stamp}\nkept ${Date.now()}`;
+        try { fs.writeFileSync(path.join(canonicalDir, STAMP_NAME), written); } catch {}
         return canonicalPath;
     } catch (e) {
         debug(`install failed: ${e.message}`);
@@ -387,4 +477,4 @@ function installCanonical({ fuigoHome, version, brotliPath, binaryPath, stamp, p
     }
 }
 
-module.exports = { installCanonical, writeVendorBinary, cleanupOldVersions, byVersionDescending, writeInstallerConfig, patchCliKeys, swapCanonical };
+module.exports = { installCanonical, writeVendorBinary, userCacheBinary, cleanupOldVersions, byVersionDescending, writeInstallerConfig, patchCliKeys, swapCanonical };

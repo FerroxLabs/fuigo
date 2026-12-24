@@ -124,6 +124,20 @@ impl RetryConfig {
         }
     }
 
+    /// For a client the upload queue worker drives: the queue already retries the whole item with its own backoff, so
+    /// the inner loop gets one quick retry. Nesting `conservative()` inside it made one file cost dozens of requests
+    /// during a server outage. The rule: one inner retry only for an upload that is a single request. A multipart
+    /// upload has no resume (one failed part fails the call and the next attempt sends every part again), so
+    /// `upload_file_via_proxy` keeps `conservative()` for it.
+    pub fn nested_in_queue() -> Self {
+        Self {
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(5),
+            max_retries: 1,
+            ..Self::conservative()
+        }
+    }
+
     /// Set the initial delay before the first retry.
     pub fn with_initial_delay(mut self, delay: Duration) -> Self {
         self.initial_delay = delay;

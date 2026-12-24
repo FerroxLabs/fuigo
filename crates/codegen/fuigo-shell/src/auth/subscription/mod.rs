@@ -17,6 +17,7 @@ mod storage;
 mod tests;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+pub(in crate::auth) use flow::serve_callback;
 pub use flow::{LoginAttempt, cli_login, sign_in_for_tui};
 pub use inference::cli_models;
 use serde::{Deserialize, Serialize};

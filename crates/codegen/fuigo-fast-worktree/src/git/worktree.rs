@@ -192,6 +192,15 @@ pub(crate) fn registration_worktree_path(registration: &Path) -> Option<PathBuf>
     Some(normalized_for_match(backlink_abs.parent()?))
 }
 
+/// Whether `git_dir` is a registration of the repository at `common_dir` that names `worktree` as its working tree.
+/// Both come from the worktree's `.git` file, which anything in the worktree can rewrite; the registration is in the
+/// repository.
+pub fn is_registered_worktree(git_dir: &Path, common_dir: &Path, worktree: &Path) -> bool {
+    normalized_for_match(git_dir).parent()
+        == Some(normalized_for_match(&common_dir.join("worktrees")).as_path())
+        && registration_worktree_path(git_dir) == Some(normalized_for_match(worktree))
+}
+
 /// Canonicalize the deepest existing ancestor and re-append the missing tail, so
 /// a symlinked spelling still compares equal after the path is deleted.
 pub(crate) fn normalized_for_match(path: &Path) -> PathBuf {

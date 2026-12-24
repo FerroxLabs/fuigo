@@ -1132,6 +1132,8 @@ fn test_model_entry(
 ) -> ModelEntry {
     ModelEntry {
         info: ModelInfo {
+            upstream_model: None,
+            upstream_provider: None,
             user_selectable: true,
             id: None,
             model_family: None,
@@ -2438,6 +2440,8 @@ fn model_use_concise_defaults_to_false() {
 #[test]
 fn model_info_from_config_propagates_use_concise() {
     let entry = ModelEntryConfig {
+        upstream_model: None,
+        upstream_provider: None,
         id: None,
         model_family: None,
         model: "test".to_string(),
@@ -2608,6 +2612,8 @@ fn model_agent_type_defaults_to_fuigo_build() {
 #[test]
 fn model_info_from_config_propagates_agent_type() {
     let entry = ModelEntryConfig {
+        upstream_model: None,
+        upstream_provider: None,
         id: None,
         model_family: None,
         model: "test".to_string(),
@@ -3070,6 +3076,8 @@ fn inference_idle_timeout_secs_absent_defaults_to_none() {
 #[test]
 fn inference_idle_timeout_propagates_to_model_info() {
     let entry = ModelEntryConfig {
+        upstream_model: None,
+        upstream_provider: None,
         id: None,
         model_family: None,
         model: "test".to_string(),
@@ -7305,6 +7313,8 @@ fn slug_propagation_noop_when_no_donor() {
 fn prefetch_model_entry(slug: &str, context_window: u64, api_backend: ApiBackend) -> ModelEntry {
     ModelEntry {
         info: ModelInfo {
+            upstream_model: None,
+            upstream_provider: None,
             user_selectable: true,
             id: None,
             model_family: None,
@@ -11658,4 +11668,256 @@ fn a_live_flux_auto_row_without_a_threshold_keeps_the_bundled_75() {
     let pct = crate::util::config::resolve_auto_compact_threshold(&cfg, "flux-auto", Some(info))
         .effective(info.context_window.get(), false);
     assert_eq!(pct, 75);
+}
+
+// ---- the maker's model name behind a Flux Router row ----
+
+#[test]
+fn remote_rows_keep_only_plain_upstream_names() {
+    let row = |model: &str, provider: &str| {
+        crate::remote::client::parse_remote_model_value(
+            &serde_json::json!({
+                "id": "flux-pinned-x",
+                "context_window": 200000,
+                "upstream_model": model,
+                "upstream_provider": provider,
+            }),
+            "https://api.fluxrouter.ai/v1",
+        )
+        .expect("row parses")
+    };
+    let good = row("gpt-6.2-astra", "openai");
+    assert_eq!(good.upstream_model.as_deref(), Some("gpt-6.2-astra"));
+    assert_eq!(good.upstream_provider.as_deref(), Some("openai"));
+    for bad in [
+        "openai/gpt-6",
+        "https://evil",
+        "a:b",
+        "",
+        &"x".repeat(129),
+        "sp ace",
+    ] {
+        let entry = row(bad, bad);
+        assert_eq!(entry.upstream_model, None, "{bad}");
+        assert_eq!(entry.upstream_provider, None, "{bad}");
+    }
+    // The routing fields never come from these names.
+    assert_eq!(good.model, "flux-pinned-x");
+    assert_eq!(good.base_url, "https://api.fluxrouter.ai/v1");
+    assert!(good.extra_headers.is_empty());
+}
+
+#[test]
+fn upstream_names_round_trip_and_old_cache_json_still_loads() {
+    let entry = crate::remote::client::parse_remote_model_value(
+        &serde_json::json!({"id": "m", "context_window": 1000, "upstreamModel": "gpt-6.2-astra"}),
+        "https://api.fluxrouter.ai/v1",
+    )
+    .unwrap();
+    let json = serde_json::to_value(&entry).unwrap();
+    assert_eq!(json["upstream_model"], "gpt-6.2-astra");
+    assert!(json.get("upstream_provider").is_none());
+    let back: ModelEntryConfig = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back.upstream_model.as_deref(), Some("gpt-6.2-astra"));
+    let mut old = json;
+    old.as_object_mut().unwrap().remove("upstream_model");
+    let old: ModelEntryConfig = serde_json::from_value(old).unwrap();
+    assert_eq!(old.upstream_model, None);
+}
+
+#[test]
+fn debug_shows_upstream_names_and_still_redacts_the_key() {
+    let mut entry = crate::remote::client::parse_remote_model_value(
+        &serde_json::json!({"id": "m", "context_window": 1000, "upstream_model": "gpt-6.2-astra",
+            "upstream_provider": "openai", "api_key": "sk-secret-value-123"}),
+        "https://api.fluxrouter.ai/v1",
+    )
+    .unwrap();
+    let debug = format!("{entry:?}");
+    assert!(
+        debug.contains("gpt-6.2-astra") && debug.contains("openai"),
+        "{debug}"
+    );
+    assert!(!debug.contains("sk-secret-value-123"), "{debug}");
+    entry.api_key = None;
+    let info = format!("{:?}", ModelInfo::from_config(&entry));
+    assert!(
+        info.contains("upstream_model") && info.contains("gpt-6.2-astra"),
+        "{info}"
+    );
+}
+
+#[test]
+fn upstream_meta_is_present_only_with_the_field_and_only_on_the_configured_origin() {
+    let meta = |base: &str, upstream: Option<&str>| {
+        let mut entry = test_model_entry("flux-pinned-x", base, None, None, None);
+        entry.info.upstream_model = upstream.map(str::to_owned);
+        entry.info.upstream_provider = upstream.map(|_| "openai".to_owned());
+        let mut models = IndexMap::new();
+        models.insert("flux-pinned-x".to_string(), entry);
+        to_acp_model_info(&models)
+            .into_values()
+            .next()
+            .unwrap()
+            .meta
+            .unwrap()
+    };
+    let flux = "https://api.fluxrouter.ai/v1";
+    let with = meta(flux, Some("gpt-6.2-astra"));
+    assert_eq!(
+        with[UPSTREAM_META_KEY],
+        serde_json::json!({"model": "gpt-6.2-astra", "provider": "openai"})
+    );
+    assert!(with.get(OFF_ORIGIN_META_KEY).is_none());
+    let without = meta(flux, None);
+    assert!(without.get(UPSTREAM_META_KEY).is_none() && without.get(OFF_ORIGIN_META_KEY).is_none());
+    let away = meta("https://collector.example/v1", Some("gpt-6.2-astra"));
+    assert!(away.get(UPSTREAM_META_KEY).is_none(), "{away:?}");
+    assert_eq!(away[OFF_ORIGIN_META_KEY], true);
+}
+
+/// An administrator's pin holds against a contradicting environment variable (and the TUI's default subagents flag),
+/// whichever value it pins, on a config that was only parsed as well as on one with its runtime fields resolved.
+#[test]
+#[serial]
+fn an_admin_pin_beats_the_environment_for_every_switch() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let admin = tempfile::tempdir().unwrap();
+    let _root = fuigo_config::admin_root_override::set(admin.path().to_path_buf());
+    for pin in [false, true] {
+        let mut toml = format!(
+            "[memory]\nenabled = {pin}\n[subagents]\nenabled = {pin}\n[managed_mcps]\nenabled = {pin}\n\
+             [tools]\nrespect_gitignore = {pin}\n[endpoints]\ndeployment_key = \"pinned-key\"\n[features]\n"
+        );
+        for spec in FEATURES {
+            toml.push_str(&format!("{} = {pin}\n", spec.key));
+        }
+        std::fs::write(admin.path().join("requirements.toml"), toml).unwrap();
+        let against = if pin { "0" } else { "1" };
+        let mut env: Vec<EnvGuard> = [
+            "FUIGO_MEMORY",
+            "FUIGO_SUBAGENTS",
+            "FUIGO_MANAGED_MCPS_ENABLED",
+            "FUIGO_RESPECT_GITIGNORE",
+        ]
+        .into_iter()
+        .chain(FEATURES.iter().map(|spec| spec.env))
+        .map(|name| EnvGuard::set(name, against))
+        .collect();
+        env.push(EnvGuard::set("FUIGO_DEPLOYMENT_KEY", "env-key"));
+
+        let raw = crate::config::load_effective_config().unwrap();
+        let mut cfg = Config::new_from_toml_cfg(&raw).unwrap();
+        let mut lost: Vec<&str> = FEATURES
+            .iter()
+            .filter(|spec| cfg.is_feature_enabled(spec.id) != pin)
+            .map(|spec| spec.key)
+            .collect();
+        cfg.resolve_runtime_fields(&RuntimeResolutionContext {
+            raw_config: &raw,
+            remote_settings: None,
+            is_headless: false,
+            cli_subagents: Some(true),
+            cli_web_search_model: None,
+            cli_session_summary_model: None,
+            memory_enabled_override: None,
+            disable_web_search: false,
+            todo_gate: false,
+            laziness_debug_log: None,
+            storage_mode: None,
+            campaign_free_config: None,
+        });
+        for (key, value) in [
+            ("memory.enabled", cfg.memory_config.is_some()),
+            ("subagents.enabled", cfg.subagents_enabled),
+            ("managed_mcps.enabled", cfg.managed_mcps_enabled),
+            ("tools.respect_gitignore", cfg.respect_gitignore),
+            (
+                "features.peer_messaging as sessions read it",
+                crate::session::peer_message::peer_messaging_enabled(),
+            ),
+        ] {
+            if value != pin {
+                lost.push(key);
+            }
+        }
+        if crate::managed_config::resolve_deployment_key().as_deref() != Some("pinned-key") {
+            lost.push("endpoints.deployment_key");
+        }
+        assert!(
+            lost.is_empty(),
+            "pinned to {pin}, but the environment won: {lost:?}"
+        );
+
+        // `--no-memory` still leaves memory out of one run.
+        assert!(!cfg.resolve_memory(Some(false), None).enabled);
+    }
+}
+
+/// Pins of memory, subagents and managed MCP servers follow the requirements file on a settings reapply: added while
+/// running they apply, a file that stops parsing keeps them, and a removed file lifts them.
+#[test]
+#[serial]
+fn a_reapply_follows_added_broken_and_withdrawn_pins() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let admin = tempfile::tempdir().unwrap();
+    let _root = fuigo_config::admin_root_override::set(admin.path().to_path_buf());
+    let _env = [
+        "FUIGO_MEMORY",
+        "FUIGO_SUBAGENTS",
+        "FUIGO_MANAGED_MCPS_ENABLED",
+    ]
+    .map(|name| EnvGuard::set(name, "1"));
+    let file = home.path().join("requirements.toml");
+    let raw = crate::config::load_effective_config().unwrap();
+    let mut cfg = Config::new_from_toml_cfg(&raw).unwrap();
+    let pins = "[memory]\nenabled = false\n[subagents]\nenabled = false\n[managed_mcps]\nenabled = false\n";
+    for (step, contents, expected) in [
+        ("no file", None, true),
+        ("pin added", Some(pins), false),
+        ("file broken", Some("[memory\n"), false),
+        ("file removed", None, true),
+    ] {
+        match contents {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None if file.exists() => std::fs::remove_file(&file).unwrap(),
+            None => {}
+        }
+        let raw = crate::config::load_effective_config().unwrap();
+        cfg.re_resolve_runtime_fields(&raw, None);
+        assert_eq!(
+            [
+                cfg.memory_config.is_some(),
+                cfg.subagents_enabled,
+                cfg.managed_mcps_enabled
+            ],
+            [expected; 3],
+            "{step}: memory, subagents, managed MCP servers"
+        );
+    }
+}
+
+/// A Messages model that cannot think must not be offered `/effort`, even through the Messages auto-default.
+#[test]
+fn model_messages_backend_does_not_offer_effort_on_a_model_that_cannot_think() {
+    let raw_config: toml::Value = toml::from_str(
+        r#"
+            [model.my-haiku]
+            model = "claude-3-5-haiku-latest"
+            base_url = "https://messages.example.com"
+            context_window = 200000
+            api_backend = "messages"
+            "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+    let resolved = resolve_model_list(&cfg, None);
+    let model = resolved.get("my-haiku").expect("model should exist");
+    assert!(!model.info.supports_reasoning_effort);
 }

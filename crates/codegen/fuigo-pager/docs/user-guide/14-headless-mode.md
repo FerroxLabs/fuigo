@@ -1021,8 +1021,8 @@ These flags supplement the [Command-Line Options](#command-line-options) table a
 | `--agent <NAME>`              | Agent name, or a definition file when the argument is a path (contains a separator or ends in `.md`)|
 | `--agents <JSON>`             | Inline subagent definitions as JSON               |
 | `--system-prompt-override`    | Override the agent's system prompt                |
-| `--no-plan`                   | Disable plan mode                                 |
-| `--no-subagents`              | Disable subagent spawning                         |
+| `--no-plan`                   | Do not offer the plan mode tools, with any agent  |
+| `--no-subagents`              | Do not offer the subagent tool, with any agent (workflows and goals still run their own agents) |
 | `FUIGO_MEMORY=0`                | Disable cross-session memory for the process      |
 | `--disable-web-search`        | Disable web search and fetch tools                |
 | `--no-alt-screen`             | Run inline (no alternate screen)                  |

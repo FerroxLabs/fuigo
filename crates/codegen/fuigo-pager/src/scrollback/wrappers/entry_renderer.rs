@@ -390,7 +390,34 @@ impl<'a> EntryRenderer<'a> {
             return 0;
         }
         // Shared with `inline_media_placements` so the reserved rows match the painted placements exactly
-        crate::inline_media_ffmpeg::inline_media_grid(&media, content_width).1
+        crate::inline_media_ffmpeg::inline_media_grid(
+            &media,
+            content_width,
+            &self.entry.media_expanded,
+        )
+        .1
+    }
+
+    /// Rows between the first picture row of this entry's media grid and the top of the picture at `path`, laid out for an entry area `width` wide.
+    /// `None` when the entry draws no inline picture there. Lets a click keep the clicked picture's top edge where it was.
+    pub fn inline_media_row_of(&self, width: u16, path: &std::path::Path) -> Option<u16> {
+        if !crate::terminal::image::scrollback_inline_overlay_active() {
+            return None;
+        }
+        let content_width = width
+            .saturating_sub(self.chrome_width())
+            .saturating_sub(self.timestamp_reserved());
+        let media = self.entry.block.inline_media_all();
+        let (cells, _) = crate::inline_media_ffmpeg::inline_media_grid(
+            &media,
+            content_width,
+            &self.entry.media_expanded,
+        );
+        media
+            .iter()
+            .zip(cells)
+            .find(|(m, _)| m.path == path)
+            .map(|(_, c)| c.row)
     }
 
     /// Cheap height ESTIMATE that avoids a markdown render / word-wrap.

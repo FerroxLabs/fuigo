@@ -263,6 +263,37 @@ fn read_mountinfo() -> Result<Vec<MountInfoEntry>, String> {
     text.lines().map(parse_mountinfo_entry).collect()
 }
 
+/// The mount table of one verification pass, grouped by mount ID and read only when a path needs it.
+/// Namespace lockdown is already installed, so the namespace cannot change its own mounts mid-pass.
+/// A mount that still arrives from outside has an ID the table lacks, and that ID forces a fresh read.
+#[cfg(target_os = "linux")]
+struct MountTable<'a> {
+    read: &'a dyn Fn() -> Result<Vec<MountInfoEntry>, String>,
+    by_id: std::collections::HashMap<u64, Vec<MountInfoEntry>>,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> MountTable<'a> {
+    fn new(read: &'a dyn Fn() -> Result<Vec<MountInfoEntry>, String>) -> Self {
+        Self {
+            read,
+            by_id: Default::default(),
+        }
+    }
+
+    /// The rows for `mount_id`, in mountinfo order.
+    fn rows(&mut self, mount_id: u64) -> Result<&[MountInfoEntry], String> {
+        if !self.by_id.contains_key(&mount_id) {
+            let entries = (self.read)()?;
+            self.by_id.clear();
+            for entry in entries {
+                self.by_id.entry(entry.id).or_default().push(entry);
+            }
+        }
+        Ok(self.by_id.get(&mount_id).map_or(&[], Vec::as_slice))
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn fd_mount_id(fd: std::os::fd::RawFd, path: &Path) -> Result<u64, String> {
     let empty = c"";
@@ -299,7 +330,7 @@ fn fd_mount_id(fd: std::os::fd::RawFd, path: &Path) -> Result<u64, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn verify_exact_read_only_mount(path: &Path) -> Result<(), String> {
+fn verify_exact_read_only_mount(path: &Path, mounts: &mut MountTable) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -318,7 +349,7 @@ fn verify_exact_read_only_mount(path: &Path) -> Result<(), String> {
         ));
     }
     let mount_id = fd_mount_id(target.as_raw_fd(), path)?;
-    verify_exact_read_only_mount_entry(path, mount_id, &read_mountinfo()?)
+    verify_exact_read_only_mount_entry(path, mount_id, mounts.rows(mount_id)?)
 }
 
 #[cfg(target_os = "linux")]
@@ -379,7 +410,7 @@ pub fn verify_data_write_deny_enforced(
         return Ok(());
     }
     crate::hook_write_deny::ensure_namespace_lockdown()?;
-    verify_exact_read_only_mount(Path::new("/data"))
+    verify_exact_read_only_mount(Path::new("/data"), &mut MountTable::new(&read_mountinfo))
         .map_err(|error| format!("devbox /data write-deny could not be verified: {error}"))
 }
 
@@ -408,12 +439,22 @@ fn verify_resolved_read_deny_masks(
                 })?;
         paths.extend(expanded);
     }
-    for path in &paths {
+    verify_deny_paths(&paths, &auto_sockets, &mut MountTable::new(&read_mountinfo))
+}
+
+#[cfg(all(feature = "enforce", target_os = "linux"))]
+fn verify_deny_paths(
+    paths: &[String],
+    auto_sockets: &[PathBuf],
+    mounts: &mut MountTable,
+) -> Result<(), String> {
+    for path in paths {
         let path = Path::new(path);
         if auto_sockets.iter().any(|socket| socket == path) {
-            verify_runtime_socket_deny(path)?;
+            verify_runtime_socket_deny(path, mounts)?;
         } else {
-            verify_path_masked(path)?;
+            verify_path_masked(path, mounts)?;
+            crate::mount_watch::record_hidden(path);
         }
     }
     Ok(())
@@ -425,7 +466,7 @@ fn verify_resolved_read_deny_masks(
 /// A vanished endpoint is likewise safe.
 /// Only exposed non-socket content at these paths still fails.
 #[cfg(all(feature = "enforce", target_os = "linux"))]
-fn verify_runtime_socket_deny(path: &Path) -> Result<(), String> {
+fn verify_runtime_socket_deny(path: &Path, mounts: &mut MountTable) -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     match std::fs::symlink_metadata(path) {
@@ -439,7 +480,7 @@ fn verify_runtime_socket_deny(path: &Path) -> Result<(), String> {
             path.display()
         )),
         Ok(meta) if meta.file_type().is_socket() => Ok(()),
-        Ok(meta) if meta.permissions().mode() & 0o7777 == 0 => verify_path_masked(path),
+        Ok(meta) if meta.permissions().mode() & 0o7777 == 0 => verify_path_masked(path, mounts),
         Ok(_) => Err(format!(
             "runtime-socket deny path {} is exposed and is neither a placeholder nor a socket",
             path.display()
@@ -450,7 +491,7 @@ fn verify_runtime_socket_deny(path: &Path) -> Result<(), String> {
 /// A strict mask is the bwrap placeholder: an exact read-only mountpoint whose target has no permission bits and is not a live socket.
 /// Type/mode checks are defense in depth; the mountpoint and per-mount `ro` flag make chmod unable to restore access after startup.
 #[cfg(all(feature = "enforce", target_os = "linux"))]
-fn verify_path_masked(path: &Path) -> Result<(), String> {
+fn verify_path_masked(path: &Path, mounts: &mut MountTable) -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     let meta = std::fs::symlink_metadata(path).map_err(|e| {
@@ -477,7 +518,7 @@ fn verify_path_masked(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    verify_exact_read_only_mount(path)
+    verify_exact_read_only_mount(path, mounts)
 }
 
 /// Without `enforce` on Linux nothing is kernel-read-denied (and the shell never requires read-deny).

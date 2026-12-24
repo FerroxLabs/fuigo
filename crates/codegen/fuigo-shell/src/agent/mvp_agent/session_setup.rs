@@ -232,7 +232,7 @@ pub(super) fn sanitize_foreign_cold_attach(arguments: &mut acp::LoadSessionReque
 fn session_info_for(session_id: &acp::SessionId, cwd: &AbsPathBuf) -> SessionInfo {
     SessionInfo {
         id: session_id.clone(),
-        cwd: cwd.as_str().to_owned(),
+        cwd: cwd.key(),
     }
 }
 /// P172 (D1): the session-folder TTL sweep runs once per process, from the first `session/new` or attach, so it always
@@ -401,7 +401,9 @@ impl MvpAgent {
         meta: Option<&acp::Meta>,
         resident: Option<crate::session::LivePluginRegistry>,
     ) -> Result<SessionWorkspace, acp::Error> {
-        let cwd = AbsPathBuf::new(cwd.to_path_buf())
+        // A listed session reports its folder as a key; a plain path decodes to itself.
+        let cwd = cwd.to_str().map_or_else(|| cwd.to_path_buf(), fuigo_paths::path_from_key);
+        let cwd = AbsPathBuf::new(cwd)
             .map_err(|e| crate::acp_error::invalid_params(e.to_string()))?;
         let remote_settings = self.cfg.borrow().remote_settings.clone();
         folder_trust::resolve_and_record(cwd.as_path(), remote_settings.as_ref(), false);
@@ -2673,10 +2675,10 @@ impl MvpAgent {
         }
         let session_cwd = self
             .resident_handle(&session_id)
-            .map(|h| h.info.cwd.clone());
+            .map(|h| h.info.cwd_path());
         let indexed_roots = session_cwd
             .as_deref()
-            .map(|c| self.indexed_roots_for(std::path::Path::new(c)))
+            .map(|c| self.indexed_roots_for(c))
             .unwrap_or_default();
         response_meta_map.insert(
             "codebaseIndexed".to_string(),
@@ -2685,16 +2687,14 @@ impl MvpAgent {
         if summary.head_commit.is_some()
             && let Some(ref cwd) = session_cwd
             && summary.git_root_dir.as_deref().is_none_or(|root| {
-                fuigo_workspace::session::git::find_git_root_from_path(std::path::Path::new(
-                    cwd.as_str(),
-                ))
-                .ok()
-                .is_some_and(|current_root| current_root == std::path::Path::new(root))
+                fuigo_workspace::session::git::find_git_root_from_path(cwd)
+                    .ok()
+                    .is_some_and(|current_root| current_root == std::path::Path::new(root))
             })
         {
             let mut git_scan_timer = crate::instrumentation_timer!("session.git_divergence");
             git_scan_timer.with_subphase(fuigo_telemetry::startup::Subphase::SessionGitScan);
-            let cwd_path = std::path::Path::new(cwd.as_str());
+            let cwd_path = cwd.as_path();
             let current_head =
                 fuigo_workspace::session::git::git_cli(cwd_path, &["rev-parse", "HEAD"])
                     .await
@@ -2732,7 +2732,10 @@ impl MvpAgent {
         self.insert_session_config_meta(
             &mut response_meta_map,
             &session_id,
-            session_cwd.clone().unwrap_or_default(),
+            session_cwd
+                .as_deref()
+                .map(fuigo_paths::path_key)
+                .unwrap_or_default(),
             summary.display_title_opt(),
             &model_state,
         );
@@ -3096,5 +3099,65 @@ mod session_kind_claim_tests {
                 "{kind} must not be stamped"
             );
         }
+    }
+}
+#[cfg(test)]
+mod session_cwd_key_tests {
+    use super::session_info_for;
+    use agent_client_protocol as acp;
+    use fuigo_paths::AbsPathBuf;
+
+    /// Two folders whose names differ only in bytes that are not UTF-8 share one lossy spelling. Their sessions must
+    /// still land in separate history buckets, so `--continue` in one never resumes the other's session.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_twin_folders_get_separate_session_buckets() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let id = acp::SessionId::new("twin");
+        let twin = |name: &[u8]| {
+            let mut raw = b"/w/".to_vec();
+            raw.extend_from_slice(name);
+            let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(raw));
+            session_info_for(&id, &AbsPathBuf::new(path).unwrap())
+        };
+        let (ff, fe) = (twin(b"a\xffb"), twin(b"a\xfeb"));
+        assert_ne!(ff.cwd, fe.cwd);
+        assert_ne!(
+            crate::session::persistence::session_dir(&ff),
+            crate::session::persistence::session_dir(&fe)
+        );
+    }
+
+    /// Pin: a UTF-8 folder's session key is its plain spelling, exactly as before, so no history bucket moves.
+    #[test]
+    fn utf8_folder_session_key_is_unchanged() {
+        let dir = crate::test_support::abs_tmp().join("plain dir");
+        let info = session_info_for(
+            &acp::SessionId::new("plain"),
+            &AbsPathBuf::new(dir.clone()).unwrap(),
+        );
+        assert_eq!(info.cwd, dir.to_str().unwrap());
+    }
+
+    /// Pin: what a session in a UTF-8 folder stores, and where, is spelled out here so no release moves or rewrites it.
+    #[cfg(unix)]
+    #[test]
+    fn utf8_folder_session_files_are_unchanged() {
+        let info = session_info_for(
+            &acp::SessionId::new("plain"),
+            &AbsPathBuf::new(std::path::PathBuf::from("/w/plain d\u{e9}r")).unwrap(),
+        );
+        let dir = crate::session::persistence::session_dir(&info);
+        assert!(
+            dir.ends_with("sessions/%2Fw%2Fplain%20d%C3%A9r/plain"),
+            "{}",
+            dir.display()
+        );
+        let summary =
+            crate::session::persistence::Summary::new(&info, acp::ModelId::new("m")).unwrap();
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap()["info"],
+            serde_json::json!({ "id": "plain", "cwd": "/w/plain d\u{e9}r" })
+        );
     }
 }

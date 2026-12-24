@@ -59,6 +59,15 @@ const EXPECTED: &[(&str, usize)] = &[
         1,
     ),
     ("crates/codegen/fuigo-shell/src/auth/device_code.rs", 3),
+    // The browser sign-in test checks that no `x-fuigo-` header is sent with the code.
+    (
+        "crates/codegen/fuigo-shell/src/auth/flux_signin_tests.rs",
+        1,
+    ),
+    (
+        "crates/codegen/fuigo-shell/src/auth/flux_signin_tests.rs",
+        1,
+    ), // 1.0.54: a test asserting that the sign-in token request carries no `x-fuigo-` header.
     (
         "crates/codegen/fuigo-shell/src/auth/manager/enrichment.rs",
         1,

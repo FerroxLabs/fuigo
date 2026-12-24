@@ -31,6 +31,10 @@ pub(super) struct XtversionFilter {
     staged: Vec<StagedEvent>,
     payload: String,
     completed: Option<String>,
+    /// Whether connect advertised MCP image previews to the agent.
+    previews_advertised: bool,
+    /// A reply was recorded since the last [`Self::previews_turned_on`].
+    reply_seen: bool,
 }
 
 enum StagedEvent {
@@ -63,6 +67,8 @@ impl XtversionFilter {
             staged: Vec::new(),
             payload: String::new(),
             completed: None,
+            previews_advertised: crate::terminal::image::scrollback_inline_overlay_active(),
+            reply_seen: false,
         }
     }
 
@@ -79,7 +85,19 @@ impl XtversionFilter {
     }
 
     pub(super) fn take_completed(&mut self) -> Option<String> {
-        self.completed.take()
+        let completed = self.completed.take();
+        self.reply_seen |= completed.is_some();
+        completed
+    }
+
+    /// True once, when a recorded XTVERSION reply turned thumbnails on that the connect did not advertise.
+    /// Minimal mode and multiplexers keep [`crate::terminal::image::scrollback_inline_overlay_active`] false.
+    pub(super) fn previews_turned_on(&mut self) -> bool {
+        if !std::mem::take(&mut self.reply_seen) || self.previews_advertised {
+            return false;
+        }
+        self.previews_advertised = crate::terminal::image::scrollback_inline_overlay_active();
+        self.previews_advertised
     }
 
     /// Flush held events back (prefix turned out not to be a reply).
@@ -586,5 +604,47 @@ mod tests {
         assert_eq!(out[1].event, Event::FocusGained);
         assert_eq!(out[1].arrived_at, focus_at);
         assert_eq!(f.take_completed().as_deref(), Some("kitty 0.35.2"));
+    }
+}
+
+#[cfg(test)]
+mod late_previews_tests {
+    use super::XtversionFilter;
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+
+    /// Off at connect (unknown brand), on after a Ghostty reply: announced once, and only after a reply.
+    #[test]
+    fn a_reply_that_turns_graphics_on_after_connect_is_announced_once() {
+        let mut filter = {
+            let _unknown = set_protocol_for_test(GraphicsProtocol::None);
+            XtversionFilter::with_armed(true)
+        };
+        assert!(!filter.previews_advertised, "off at connect");
+        let _ghostty = set_protocol_for_test(GraphicsProtocol::Kitty);
+        assert!(!filter.previews_turned_on(), "no reply yet");
+        filter.reply_seen = true;
+        assert!(filter.previews_turned_on(), "on after the reply");
+        filter.reply_seen = true;
+        assert!(!filter.previews_turned_on(), "once");
+    }
+
+    /// A reply from a terminal without graphics announces nothing, and a later reply can still.
+    #[test]
+    fn a_reply_that_leaves_graphics_off_announces_nothing() {
+        let _none = set_protocol_for_test(GraphicsProtocol::None);
+        let mut filter = XtversionFilter::with_armed(true);
+        filter.reply_seen = true;
+        assert!(!filter.previews_turned_on());
+        assert!(!filter.previews_advertised);
+    }
+
+    /// Graphics already advertised at connect (the environment named the terminal) are not announced again.
+    #[test]
+    fn previews_advertised_at_connect_are_not_announced_again() {
+        let _ghostty = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let mut filter = XtversionFilter::with_armed(true);
+        assert!(filter.previews_advertised);
+        filter.reply_seen = true;
+        assert!(!filter.previews_turned_on());
     }
 }

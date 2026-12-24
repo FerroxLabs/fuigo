@@ -725,6 +725,8 @@ fn build_apply_patch_edit_details(
                 context_before,
                 context_after,
                 line_prefix: String::new(),
+                old_ends_without_newline: false,
+                new_ends_without_newline: false,
             });
 
             i = old_end.max(new_end);
@@ -743,6 +745,8 @@ fn build_apply_patch_edit_details(
             context_before: String::new(),
             context_after: String::new(),
             line_prefix: String::new(),
+            old_ends_without_newline: false,
+            new_ends_without_newline: false,
         });
     }
 
@@ -1207,6 +1211,64 @@ mod tests {
             raw_str
         );
         assert!(raw_str.contains("/testbed/myproject/src/lib.rs"));
+    }
+
+    /// The diff block shows the edit's own strings; widened whole-line details travel only beside them.
+    #[test]
+    fn search_replace_diff_keeps_the_sent_strings_whatever_the_details_hold() {
+        for eol in ["\n", "\r\n"] {
+            let (old, new) = ("foo(1);\nfoo", "bar(2);\nbaz");
+            let detail = SearchReplaceEditDetail {
+                old_string: format!("let x = foo(1);{eol}foo{eol}"),
+                old_line: 2,
+                new_string: format!("let x = bar(2);{eol}baz{eol}"),
+                new_line: 2,
+                context_before: format!("a{eol}"),
+                context_after: format!("b{eol}"),
+                line_prefix: String::new(),
+                old_ends_without_newline: false,
+                new_ends_without_newline: false,
+            };
+            // Widened details, and none at all (left out above the size limit).
+            let shown = [vec![detail], vec![]].map(|details| {
+                let output = ToolOutput::SearchReplace(SearchReplaceOutput::EditsApplied(
+                    SearchReplaceEditsApplied {
+                        old_string: old.to_string(),
+                        new_string: new.to_string(),
+                        tool_output_for_prompt: String::new(),
+                        tool_output_for_prompt_concise: None,
+                        absolute_path: PathBuf::from("/w/f.txt"),
+                        edits: SearchReplaceEditContextInformation { details },
+                        patch: None,
+                        unicode_normalized: false,
+                    },
+                ));
+                let update = acp_tool_update(&output, "call-1", None, None).unwrap();
+                // Absent, so the call's own rawInput is never overwritten.
+                assert_eq!(update.fields.raw_input, None);
+                match serde_json::from_value(update.fields.raw_output.unwrap()).unwrap() {
+                    ToolOutput::SearchReplace(SearchReplaceOutput::EditsApplied(raw)) => {
+                        assert_eq!(raw.old_string, old);
+                        assert_eq!(raw.new_string, new);
+                    }
+                    other => panic!("Expected EditsApplied, got {other:?}"),
+                }
+                match &update.fields.content.unwrap()[..] {
+                    [acp::ToolCallContent::Diff(diff)] => {
+                        assert_eq!(diff.path, PathBuf::from("/w/f.txt"));
+                        assert_eq!(diff.old_text.as_deref(), Some(old));
+                        assert_eq!(diff.new_text, new);
+                        (
+                            diff.path.clone(),
+                            diff.old_text.clone(),
+                            diff.new_text.clone(),
+                        )
+                    }
+                    other => panic!("Expected one Diff, got {other:?}"),
+                }
+            });
+            assert_eq!(shown[0], shown[1]);
+        }
     }
 
     // ── URL-encoded path rewriting ─────────────────────────────────

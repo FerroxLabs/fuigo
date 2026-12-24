@@ -80,6 +80,9 @@ pub struct ScrollbackState {
     /// Driven by `crate::minimal` via `minimal_api::{is_committed, mark_committed}`.
     committed: HashSet<EntryId>,
 
+    /// The row that shows each local image preview of this transcript, by file and version.
+    preview_claims: std::collections::HashMap<crate::prompt_images::MediaKey, EntryId>,
+
     /// Edits this session opened for a permission prompt. Only these refold when the prompt ends.
     permission_opened: HashSet<EntryId>,
 
@@ -121,6 +124,8 @@ pub struct ScrollbackState {
     /// Cleared after one use.
     /// This lets dispatch_send_prompt position the prompt at the viewport top while still enabling follow for new content.
     follow_preserve_scroll: bool,
+    /// Following the bottom was on when a picture was grown; the shrink back resumes it.
+    media_follow_resume: bool,
 
     /// Content generation captured when follow-preserve is armed, so synthetic turns distinguish appended output from geometry-only rebuilds.
     follow_preserve_content_generation: u64,
@@ -260,6 +265,7 @@ impl ScrollbackState {
             flashing: Vec::new(),
             dirty_heights: HashSet::new(),
             committed: HashSet::new(),
+            preview_claims: Default::default(),
             permission_opened: HashSet::new(),
             commit_scan_cursor: 0,
             commit_expand_ring: VecDeque::new(),
@@ -268,6 +274,7 @@ impl ScrollbackState {
             viewport_height: 0,
             follow_mode: true,
             follow_preserve_scroll: false,
+            media_follow_resume: false,
             follow_preserve_content_generation: 0,
             pin_reserve_active: false,
             pin_reserve_pad: 0,
@@ -389,6 +396,18 @@ impl ScrollbackState {
             "append_entries_from requires a fresh_continuation sibling (shared id space)"
         );
         self.entries.extend(tail.entries);
+        // A file version both halves show stays with the earlier row: the tail's rows are live, not history
+        for (key, owner) in tail.preview_claims {
+            let shown = self
+                .preview_claims
+                .get(&key)
+                .is_some_and(|held| self.entries.contains_key(held));
+            if shown {
+                self.drop_preview(owner, &key.path);
+            } else {
+                self.preview_claims.insert(key, owner);
+            }
+        }
         self.running.extend(tail.running);
         self.dirty_heights.extend(tail.dirty_heights);
         // Carry the tail's committed frontier: with a per-entry flag this traveled with the entry
@@ -403,6 +422,76 @@ impl ScrollbackState {
         self.rebuild_turns();
         self.gaps_may_be_dirty = true;
         self.invalidate_layout_cache();
+        self.bump_content_generation();
+    }
+
+    /// Claim the local image previews of row `id` (a Read row or an answer): a file version another row shows is
+    /// dropped from this one or, in a replay of history, taken from the earlier row.
+    pub(crate) fn claim_previews(&mut self, id: EntryId, replay: bool) {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        let previews: Vec<_> = match &mut entry.block {
+            RenderBlock::ToolCall(ToolCallBlock::Read(read)) => {
+                read.preview.take().into_iter().collect()
+            }
+            RenderBlock::AgentMessage(msg) => std::mem::take(&mut msg.previews),
+            _ => return,
+        };
+        if previews.is_empty() {
+            return;
+        }
+        // A removed row's claim is free again
+        let entries = &self.entries;
+        self.preview_claims
+            .retain(|_, owner| entries.contains_key(owner));
+        let wanted = previews.len();
+        let mut kept = Vec::new();
+        let mut displaced = Vec::new();
+        for image in previews {
+            let claims = &mut self.preview_claims;
+            if let Some((image, earlier)) =
+                crate::prompt_images::claim_local_preview(claims, image, id, replay)
+            {
+                displaced.extend(earlier.map(|row| (row, image.path.clone())));
+                kept.push(image);
+            }
+        }
+        // A row left without its picture can fold into a run again
+        if kept.len() < wanted {
+            self.mark_structurally_dirty(id);
+        }
+        if let Some(entry) = self.entries.get_mut(&id) {
+            match &mut entry.block {
+                RenderBlock::ToolCall(ToolCallBlock::Read(read)) => read.preview = kept.pop(),
+                RenderBlock::AgentMessage(msg) => msg.previews = kept,
+                _ => {}
+            }
+            entry.invalidate_cache();
+        }
+        // The thumbnails add rows: remeasure, or the cached height reserves the wrong number
+        self.mark_height_dirty(id);
+        for (row, path) in displaced {
+            self.drop_preview(row, &path);
+        }
+    }
+
+    /// Put row `id` back to plain text for the file at `path`.
+    fn drop_preview(&mut self, id: EntryId, path: &std::path::Path) {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        match &mut entry.block {
+            RenderBlock::ToolCall(ToolCallBlock::Read(read)) => {
+                read.preview.take_if(|p| p.path == path);
+            }
+            RenderBlock::AgentMessage(msg) => msg.previews.retain(|p| p.path != path),
+            _ => return,
+        }
+        entry.invalidate_cache();
+        // Shorter now, and can fold into a run again
+        self.mark_structurally_dirty(id);
+        self.mark_height_dirty(id);
         self.bump_content_generation();
     }
 
@@ -1038,6 +1127,7 @@ impl ScrollbackState {
         self.flashing.clear();
         self.dirty_heights.clear();
         self.committed.clear();
+        self.preview_claims.clear();
         self.permission_opened.clear();
         self.expanded_groups.clear();
         // Note: we don't reset next_id to avoid ID reuse

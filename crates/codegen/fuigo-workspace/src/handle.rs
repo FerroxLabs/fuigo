@@ -550,7 +550,7 @@ impl WorkspaceHandle {
         config: WorkspaceConfig,
         workspace_home: std::path::PathBuf,
         upload_queue: Option<Arc<fuigo_file_utils::queue::UploadQueue>>,
-        _upload_queue_enabled: bool,
+        upload_queue_enabled: bool,
         data_collection_disabled: bool,
         events_enabled: bool,
         workspace_rewind_all_outcomes: bool,
@@ -562,6 +562,8 @@ impl WorkspaceHandle {
         crate::permission::install_runner_env_judge();
         // u35 t1: and its folder-trust check, likewise.
         crate::permission::install_runner_trust_judge();
+        // Every per-turn upload goes through the queue (there is no inline path), so turning the queue off skips them.
+        let upload_queue = upload_queue.filter(|_| upload_queue_enabled);
         let sessions = std::collections::HashMap::new();
         let local_registry = fuigo_computer_hub_sdk::LocalRegistry::new();
         let capacity = if config.event_buffer_capacity == 0 {
@@ -620,12 +622,15 @@ impl WorkspaceHandle {
                 use fuigo_tools::implementations::lsp::{
                     LspBackend, LspBackendAdapter, LspManager,
                 };
-                let mgr = Arc::new(tokio::sync::Mutex::new(LspManager::new(
-                    servers,
-                    config.root_cwd.clone(),
-                    true,
-                    fuigo_tools::notification::ToolNotificationHandle::noop(),
-                )));
+                let mgr = Arc::new(tokio::sync::Mutex::new(
+                    LspManager::new(
+                        servers,
+                        config.root_cwd.clone(),
+                        true,
+                        fuigo_tools::notification::ToolNotificationHandle::noop(),
+                    )
+                    .with_env_policy(config.env_policy.clone()),
+                ));
                 let adapter = Arc::new(LspBackendAdapter::new(mgr));
                 adapter.ensure_started_background();
                 Some(adapter)
@@ -670,6 +675,7 @@ impl WorkspaceHandle {
             require_explicit_toolset: config.require_explicit_toolset,
             confine_fs_to_workspace_root: config.confine_fs_to_workspace_root,
             sandbox: config.sandbox,
+            env_policy: config.env_policy,
             root_cwd: config.root_cwd.clone(),
             sessions: parking_lot::RwLock::new(sessions),
             session_factory: config.session_factory,
@@ -694,9 +700,7 @@ impl WorkspaceHandle {
             status_config: config.status_config,
             server_metadata: config.server_metadata,
             identity,
-            fuzzy_searches: Arc::new(tokio::sync::Mutex::new(
-                crate::file_system::FuzzySearchManager::new(std::time::Duration::from_secs(300)),
-            )),
+            fuzzy_searches: fuzzy_searches_with_idle_sweep(),
             lsp,
             codebase_indexes: Arc::new(parking_lot::Mutex::new(
                 crate::file_system::CodebaseIndexManager::new(),
@@ -1884,10 +1888,14 @@ impl WorkspaceHandle {
             }
         }
         let normalized: PathBuf = components.into_iter().collect();
-        if !normalized.starts_with(root) && !normalized.starts_with(canonical_root) {
-            return Err(WorkspaceError::HubError(format!(
-                "path escapes workspace root: {req_path}"
-            )));
+        let escapes =
+            || WorkspaceError::HubError(format!("path escapes workspace root: {req_path}"));
+        let lexically_inside =
+            normalized.starts_with(root) || normalized.starts_with(canonical_root);
+        // Windows paths are case-insensitive: the root spelled in another case fails this lexical check, so there the
+        // canonical check below decides (and a path none of whose ancestors resolves is refused)
+        if !lexically_inside && !cfg!(windows) {
+            return Err(escapes());
         }
         const MAX_SYMLINK_HOPS: usize = 40;
         let mut symlink_hops = 0usize;
@@ -1937,6 +1945,9 @@ impl WorkspaceHandle {
                             check_path = parent.to_path_buf();
                         }
                         _ => {
+                            if !lexically_inside {
+                                return Err(escapes());
+                            }
                             tracing::warn!(
                                 "symlink containment: parent chain exhausted without canonicalize for {req_path}"
                             );
@@ -2042,7 +2053,17 @@ impl WorkspaceHandle {
             }
             .await
         } else {
-            tokio::fs::write(&resolved, entry.content.as_bytes()).await
+            // A failed write leaves the previous contents in place instead of a truncated file
+            let (path, content) = (resolved.clone(), entry.content.clone());
+            tokio::task::spawn_blocking(move || {
+                fuigo_config::write_through::replace_file_contents(
+                    &path,
+                    content.as_bytes(),
+                    fuigo_config::write_through::NewFileMode::Default,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
         };
         match write_result {
             Ok(()) => {
@@ -2129,9 +2150,46 @@ impl WorkspaceHandle {
             }
         };
         let file_size = metadata.len();
+        let req_offset = entry.offset.unwrap_or(0);
+        let req_length = entry
+            .length
+            .unwrap_or(u64::MAX)
+            .min(file_size.saturating_sub(req_offset));
+        // Past the server read cap the caller is told the size and asked for a range: a silently shortened file would be
+        // saved back short, and a cut could split a character
+        let cap = crate::file_system::MAX_READ_BYTES;
+        if req_length > cap {
+            // A caller holding a hash still learns "unchanged": no content has to be sent for that
+            let mut hash = None;
+            if let Some(etag) = &entry.if_none_match
+                && let Ok((current, _, _)) = stream_hash_and_range(&resolved, 0, 0).await
+            {
+                if *etag == current {
+                    return GetFileResult {
+                        path: entry.path.clone(),
+                        exists: true,
+                        content: None,
+                        hash: Some(current),
+                        matched: true,
+                        size: Some(file_size),
+                        error: None,
+                    };
+                }
+                hash = Some(current);
+            }
+            return GetFileResult {
+                path: entry.path.clone(),
+                exists: true,
+                content: None,
+                hash,
+                matched: false,
+                size: Some(file_size),
+                error: Some(format!(
+                    "{req_length} bytes requested; the server reads at most {cap} bytes at a time, request a range"
+                )),
+            };
+        }
         if is_chunked {
-            let req_offset = entry.offset.unwrap_or(0);
-            let req_length = entry.length.unwrap_or(file_size.saturating_sub(req_offset));
             let read_result = stream_hash_and_range(&resolved, req_offset, req_length).await;
             match read_result {
                 Ok((hash, chunk_bytes, _streamed)) => {
@@ -2399,24 +2457,30 @@ impl WorkspaceHandle {
         params: crate::file_system::ContentSearchParams,
     ) -> crate::error::WorkspaceResult<crate::file_system::ContentSearchData> {
         let handle = self.clone();
-        crate::file_system::content_search_streaming(&cwd, &params, move |batch| {
-            let params = serde_json::json!({
-                "sessionId": context_id.as_str(),
-                "files": serde_json::to_value(&batch.files).unwrap_or_default(),
-                "totalMatches": batch.total_matches,
-                "totalFiles": batch.total_files,
-                "done": batch.done,
-                "truncated": batch.truncated,
-            });
-            handle.emit_client_ext("fuigo/search/content/status".to_string(), params);
-        })
+        crate::file_system::content_search_streaming(
+            &cwd,
+            &params,
+            self.shared.env_policy.as_ref(),
+            move |batch| {
+                let params = serde_json::json!({
+                    "sessionId": context_id.as_str(),
+                    "files": serde_json::to_value(&batch.files).unwrap_or_default(),
+                    "totalMatches": batch.total_matches,
+                    "totalFiles": batch.total_files,
+                    "done": batch.done,
+                    "truncated": batch.truncated,
+                });
+                handle.emit_client_ext("fuigo/search/content/status".to_string(), params);
+            },
+        )
         .await
         .map_err(|e| WorkspaceError::HubError(e.to_string()))
     }
+    /// `None` when `cwd` is not a trusted folder.
     pub fn get_or_create_codebase_index(
         &self,
         cwd: std::path::PathBuf,
-    ) -> (Arc<fuigo_codebase_graph::IndexManagerHandle>, bool) {
+    ) -> Option<(Arc<fuigo_codebase_graph::IndexManagerHandle>, bool)> {
         self.shared.codebase_indexes.lock().get_or_create(cwd)
     }
     pub fn get_codebase_index(
@@ -3184,6 +3248,11 @@ impl WorkspaceHandle {
         session.shutdown_browser_service();
         session.cancel_hunk_tracker();
         self.shared.tool_defs_last_emit.remove(session_id);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (searches, session_id) =
+                (self.shared.fuzzy_searches.clone(), session_id.to_owned());
+            runtime.spawn(async move { searches.lock().await.close_session(&session_id) });
+        }
     }
     /// Re-resolve every session's toolset against `new_snapshot` and emit one `WorkspaceEvent::ToolsChanged` per session.
     pub fn on_mcp_snapshot_changed(
@@ -4033,10 +4102,10 @@ impl WorkspaceHandle {
                 }
                 last_sent.retain(|k, _| match k {
                     None => true,
-                    Some(sid) => {
-                        session_ids.iter().any(|s| s == sid)
-                            || (any_success && !closed.contains(sid))
-                    }
+                    Some(sid) => keep_published_session(
+                        session_ids.iter().any(|s| s == sid),
+                        closed.contains(sid),
+                    ),
                 });
                 let payload = tracker_for_status.snapshot();
                 let needs_send = last_sent.get(&None).map(dedup_key) != Some(dedup_key(&payload));
@@ -4303,21 +4372,49 @@ fn draining_file_path() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from(DEFAULT_DRAINING_FILE))
 }
+static DRAIN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Atomically write `outstanding` (total durability work still pending: upload queue depth and in-flight artifact producers) to the drain marker.
 /// The write is temp file, fsync, rename, so the preStop hook never reads a torn value and never sees `0` while a producer could still enqueue.
 /// Best-effort. The temp name is unique (pid and counter) so concurrent evict drains don't race on a fixed `.tmp`.
 fn write_draining_marker(path: &std::path::Path, outstanding: usize) {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(
         ".{}.{}.draining.tmp",
         std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        DRAIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let tmp = std::path::PathBuf::from(tmp);
-    let result = std::fs::File::create(&tmp)
+    let mut tmp = std::path::PathBuf::from(tmp);
+    // `create_new` (O_EXCL) never follows a symlink planted at the temp name; on a collision take the next name
+    let mut opened = None;
+    for _ in 0..8 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                opened = Some(Ok(f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut next = path.as_os_str().to_owned();
+                next.push(format!(
+                    ".{}.{}.draining.tmp",
+                    std::process::id(),
+                    DRAIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                tmp = std::path::PathBuf::from(next);
+            }
+            Err(e) => {
+                opened = Some(Err(e));
+                break;
+            }
+        }
+    }
+    let result = opened
+        .unwrap_or_else(|| Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)))
         .and_then(|mut f| {
             f.write_all(outstanding.to_string().as_bytes())?;
             f.sync_all()
@@ -4397,6 +4494,36 @@ pub struct LocalWorkspaceConnectOptions {
     /// commands unwrapped. The leader's workspace exposure builds one; its mode is `off` unless
     /// the user, the managed config or the folder's `workspaced.toml` says otherwise.
     pub sandbox: Option<Arc<crate::sandbox::WorkspaceSandbox>>,
+    /// See [`WorkspaceConfig::env_policy`].
+    pub env_policy: Option<fuigo_tools::util::ShellEnvironmentPolicy>,
+}
+/// Whether the status publisher keeps a session's last-sent entry: while the session lives, and after it ended until
+/// its final status has reached the hub (a failed send keeps it for the next cycle, so the hub is not left showing it live).
+fn keep_published_session(alive: bool, final_status_sent: bool) -> bool {
+    alive || !final_status_sent
+}
+/// The workspace's fuzzy search manager, with a task that closes searches idle past its timeout; a picker nobody
+/// closes would otherwise keep its index and worker until the next open. The task ends with the manager.
+fn fuzzy_searches_with_idle_sweep()
+-> Arc<tokio::sync::Mutex<crate::file_system::FuzzySearchManager>> {
+    let searches = Arc::new(tokio::sync::Mutex::new(
+        crate::file_system::FuzzySearchManager::new(std::time::Duration::from_secs(300)),
+    ));
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return searches;
+    };
+    let weak = Arc::downgrade(&searches);
+    runtime.spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let Some(searches) = weak.upgrade() else {
+                return;
+            };
+            searches.lock().await.cleanup_stale();
+        }
+    });
+    searches
 }
 /// Create a [`WorkspaceHandle`] and connect it to the hub.
 ///
@@ -4426,6 +4553,7 @@ pub async fn connect_local_workspace(
         confine_fs_to_workspace_root,
         bind_mcp,
         sandbox,
+        env_policy,
     } = options;
     let time_to_ready_started = std::time::Instant::now();
     let identity: crate::upload::environment::WorkspaceIdentity =
@@ -4474,6 +4602,7 @@ pub async fn connect_local_workspace(
     ws_config.confine_fs_to_workspace_root = confine_fs_to_workspace_root;
     ws_config.bind_mcp = bind_mcp;
     ws_config.sandbox = sandbox;
+    ws_config.env_policy = env_policy;
     if let Ok(dir) = std::env::var("FUIGO_WORKSPACE_SERVER_SKILLS_DIR")
         && !dir.is_empty()
     {
@@ -5117,6 +5246,7 @@ impl WorkspaceHandle {
         cwd: std::path::PathBuf,
         identity: crate::upload::environment::WorkspaceIdentity,
         project_lsp_trusted: bool,
+        env_policy: Option<fuigo_tools::util::ShellEnvironmentPolicy>,
     ) -> WorkspaceResult<Self> {
         use crate::session::tool_config::WorkspaceSessionContextFactory;
         let config = WorkspaceConfig {
@@ -5142,6 +5272,7 @@ impl WorkspaceHandle {
             confine_fs_to_workspace_root: false,
             bind_mcp: None,
             sandbox: None,
+            env_policy,
         };
         Self::build(
             config,
@@ -5186,6 +5317,7 @@ impl WorkspaceHandle {
             confine_fs_to_workspace_root: false,
             bind_mcp: None,
             sandbox: None,
+            env_policy: None,
         }
     }
     /// Test handle backed by a temp dir. Zero sessions; `TempDir` kept alive via `Arc`.

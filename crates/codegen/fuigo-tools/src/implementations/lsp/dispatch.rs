@@ -168,7 +168,11 @@ impl super::LspBackend for LspBackendAdapter {
             .unwrap_or(false)
     }
 
-    async fn dispatch(&self, input: &LspToolInput) -> LspToolResult {
+    async fn dispatch(
+        &self,
+        input: &LspToolInput,
+        deny: Option<&crate::util::read_deny::ReadDenyFilter>,
+    ) -> LspToolResult {
         use super::LspOperation;
 
         if let Err(error) = self.ensure_ready().await {
@@ -203,7 +207,7 @@ impl super::LspBackend for LspBackendAdapter {
             }
         };
         // Lock dropped — dispatch on cloned socket(s).
-        dispatch_on_sockets(input, sockets).await
+        dispatch_on_sockets(input, sockets, deny).await
     }
 
     async fn drain_diagnostics(
@@ -327,11 +331,34 @@ fn err_result(msg: String) -> LspToolResult {
     }
 }
 
+/// Largest result text one LSP call returns: a workspace symbol query or a references list can run to thousands of rows.
+const MAX_RESULT_BYTES: usize = 40 * 1024;
+
 fn ok_result(text: String) -> LspToolResult {
     LspToolResult {
-        text,
+        text: cap_result_text(text),
         is_error: false,
     }
+}
+
+/// Keep the head of `text` up to [`MAX_RESULT_BYTES`], cut at a line break, with a note to narrow the query.
+fn cap_result_text(mut text: String) -> String {
+    if text.len() <= MAX_RESULT_BYTES {
+        return text;
+    }
+    let mut end = MAX_RESULT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(newline) = text[..end].rfind('\n') {
+        end = newline;
+    }
+    text.truncate(end);
+    text.push_str(&format!(
+        "\n[Output cut at {} KB. Narrow the query.]",
+        MAX_RESULT_BYTES / 1024
+    ));
+    text
 }
 
 fn require_position(input: &LspToolInput) -> Result<(PathBuf, TextDocumentPositionParams), String> {
@@ -378,15 +405,34 @@ impl From<LspError> for DispatchError {
 
 // ── Router ──────────────────────────────────────────────────────────────
 
-async fn dispatch_on_sockets(input: &LspToolInput, sockets: DispatchSockets) -> LspToolResult {
+/// Whether a result location is in a file a Read rule hides. A URI that is not a local file is kept.
+fn location_denied(
+    deny: Option<&crate::util::read_deny::ReadDenyFilter>,
+    location: &Location,
+) -> bool {
+    deny.is_some_and(|deny| {
+        location
+            .uri
+            .to_file_path()
+            .is_ok_and(|path| deny.denies(&path, false))
+    })
+}
+
+async fn dispatch_on_sockets(
+    input: &LspToolInput,
+    sockets: DispatchSockets,
+    deny: Option<&crate::util::read_deny::ReadDenyFilter>,
+) -> LspToolResult {
     use super::LspOperation;
 
     match sockets {
         DispatchSockets::One(mut socket) => {
             let result = match input.operation {
-                LspOperation::GoToDefinition => dispatch_goto(input, &mut socket, true).await,
-                LspOperation::GoToImplementation => dispatch_goto(input, &mut socket, false).await,
-                LspOperation::FindReferences => dispatch_references(input, &mut socket).await,
+                LspOperation::GoToDefinition => dispatch_goto(input, &mut socket, true, deny).await,
+                LspOperation::GoToImplementation => {
+                    dispatch_goto(input, &mut socket, false, deny).await
+                }
+                LspOperation::FindReferences => dispatch_references(input, &mut socket, deny).await,
                 LspOperation::Hover => dispatch_hover(input, &mut socket).await,
                 LspOperation::DocumentSymbol => dispatch_document_symbols(input, &mut socket).await,
                 LspOperation::WorkspaceSymbol => unreachable!(),
@@ -400,7 +446,7 @@ async fn dispatch_on_sockets(input: &LspToolInput, sockets: DispatchSockets) -> 
                 }
             }
         }
-        DispatchSockets::All(sockets) => dispatch_workspace_symbols(input, sockets).await,
+        DispatchSockets::All(sockets) => dispatch_workspace_symbols(input, sockets, deny).await,
     }
 }
 
@@ -411,6 +457,7 @@ async fn dispatch_goto(
     input: &LspToolInput,
     socket: &mut async_lsp::ServerSocket,
     is_definition: bool,
+    deny: Option<&crate::util::read_deny::ReadDenyFilter>,
 ) -> Result<String, DispatchError> {
     let (_path, pos) = require_position(input)?;
     let params = GotoDefinitionParams {
@@ -429,13 +476,15 @@ async fn dispatch_goto(
         socket.implementation(params)
     };
     let response = timed_request(fut).await?;
-    let locs = parse_goto_response(response);
+    let mut locs = parse_goto_response(response);
+    locs.retain(|loc| !location_denied(deny, loc));
     Ok(format_locations_labeled(label, &locs))
 }
 
 async fn dispatch_references(
     input: &LspToolInput,
     socket: &mut async_lsp::ServerSocket,
+    deny: Option<&crate::util::read_deny::ReadDenyFilter>,
 ) -> Result<String, DispatchError> {
     let (_path, pos) = require_position(input)?;
     let params = ReferenceParams {
@@ -446,11 +495,11 @@ async fn dispatch_references(
         work_done_progress_params: Default::default(),
         partial_result_params: Default::default(),
     };
-    let result = timed_request(socket.references(params)).await?;
-    Ok(format_locations_labeled(
-        "References",
-        &result.unwrap_or_default(),
-    ))
+    let mut locs = timed_request(socket.references(params))
+        .await?
+        .unwrap_or_default();
+    locs.retain(|loc| !location_denied(deny, loc));
+    Ok(format_locations_labeled("References", &locs))
 }
 
 async fn dispatch_hover(
@@ -504,6 +553,7 @@ async fn dispatch_document_symbols(
 async fn dispatch_workspace_symbols(
     input: &LspToolInput,
     sockets: Vec<async_lsp::ServerSocket>,
+    deny: Option<&crate::util::read_deny::ReadDenyFilter>,
 ) -> LspToolResult {
     let Some(ref query) = input.query else {
         return err_result("Required: query (string).".into());
@@ -528,6 +578,7 @@ async fn dispatch_workspace_symbols(
             Err(_) => last_err = Some("request timed out".into()),
         }
     }
+    all_symbols.retain(|symbol| !location_denied(deny, &symbol.location));
     if all_symbols.is_empty() {
         match last_err {
             Some(msg) => err_result(format!("LSP error: {msg}")),
@@ -571,5 +622,21 @@ fn workspace_symbol_to_info(ws: lsp_types::WorkspaceSymbol) -> SymbolInformation
         deprecated: None,
         location: loc,
         container_name: ws.container_name,
+    }
+}
+
+#[cfg(test)]
+mod result_cap_tests {
+    use super::*;
+
+    #[test]
+    fn long_results_are_cut_at_a_line_with_a_note() {
+        let small = "a.rs:1\n".repeat(10);
+        assert_eq!(ok_result(small.clone()).text, small);
+        let big = "src/some/path.rs:123: symbol\n".repeat(5000);
+        let text = ok_result(big).text;
+        assert!(text.len() <= MAX_RESULT_BYTES + 64, "{}", text.len());
+        assert!(text.ends_with("Narrow the query.]"));
+        assert!(text.contains("symbol\n[Output cut"));
     }
 }

@@ -121,4 +121,30 @@ mod tests {
         assert_eq!(snapshot_window("flux-pinned-gpt-6-2-astra"), want);
         assert_eq!(snapshot_window("openai/gpt-6.2-astra"), want);
     }
+
+    /// OpenAI's GPT-5 takes 400,000 tokens with up to 128,000 of them output, so 272,000 in: the bundled pin must not
+    /// claim more, or compaction starts after the provider has already refused the request. The same snapshot lists
+    /// 272,000 for GPT-5.1 to 5.3. A bundled row that the snapshot lists is never larger than the snapshot.
+    #[test]
+    fn a_bundled_openai_window_is_within_the_documented_input_limit() {
+        let bundled: serde_json::Value = serde_json::from_str(DEFAULT_MODELS_JSON).unwrap();
+        let rows = bundled["models"].as_array().unwrap();
+        let window = |model: &str| {
+            rows.iter()
+                .find(|row| row["model"] == model)
+                .and_then(|row| row["context_window"].as_u64())
+                .unwrap_or_else(|| panic!("bundled row {model} has no window"))
+        };
+        assert_eq!(window("flux-pinned-gpt-5"), 272_000);
+        for row in rows {
+            let model = row["model"].as_str().unwrap();
+            let window = row["context_window"].as_u64().unwrap();
+            if let Some(documented) = snapshot_window(model).filter(|_| model.contains("gpt")) {
+                assert!(
+                    window <= documented,
+                    "{model}: bundled {window} > documented {documented}"
+                );
+            }
+        }
+    }
 }

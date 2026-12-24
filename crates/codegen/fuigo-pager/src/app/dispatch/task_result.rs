@@ -22,6 +22,7 @@ use super::prompt::{
 use super::queue::push_and_page_flip;
 use super::rewind::{
     dispatch_rewind_success, handle_rewind_execute_failed, handle_rewind_points_loaded,
+    handle_rewind_undo_complete,
 };
 use super::router::{dispatch, dispatch_action_result};
 use super::session::foreign::{
@@ -45,8 +46,8 @@ use super::session::picker_routing::PickerRequest;
 use super::settings::ui::apply_setting_rollback;
 use super::status::{
     handle_coding_data_sharing_failed, handle_coding_data_sharing_updated,
-    handle_context_info_complete, handle_session_usage_result, scrub_error_for_toast,
-    usage_modal_state_mut,
+    handle_context_info_complete, handle_session_usage_result, save_error_for_toast,
+    scrub_error_for_toast, usage_modal_state_mut,
 };
 use super::transcript::{
     handle_hooks_list_loaded, handle_marketplace_list_loaded, handle_marketplace_updates_available,
@@ -1238,6 +1239,20 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         TaskResult::AuthComplete { request_seq, meta } => {
             handle_auth_complete(app, request_seq, meta)
         }
+        TaskResult::FluxStored { request_seq } => super::auth::handle_flux_stored(app, request_seq),
+        TaskResult::FluxRevoked {
+            outcome,
+            logged_out,
+        } => {
+            let effects = if logged_out {
+                dispatch_task_result(TaskResult::LogoutComplete, app)
+            } else {
+                vec![]
+            };
+            super::auth::handle_flux_revoked(app, outcome);
+            effects
+        }
+        TaskResult::FluxSignedOut { error } => super::auth::handle_flux_signed_out(app, error),
         TaskResult::SubscriptionSignedOut { provider, error } => {
             app.refresh_sign_in_status();
             app.sign_in_notice = Some(match error {
@@ -2001,14 +2016,19 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             },
             results,
         ),
-        TaskResult::RewindPointsLoaded { agent_id, points } => {
-            handle_rewind_points_loaded(app, agent_id, points)
-        }
+        TaskResult::RewindPointsLoaded {
+            agent_id,
+            points,
+            undo_available,
+        } => handle_rewind_points_loaded(app, agent_id, points, undo_available),
         TaskResult::RewindPointsFailed { agent_id, error } => {
             let Some(agent) = app.agents.get_mut(&agent_id) else {
                 return vec![];
             };
-            agent.rewind_state = None;
+            // The draft /rewind took out of the prompt goes back into it.
+            if let Some(draft) = agent.rewind_state.take().and_then(|s| s.stashed_draft) {
+                agent.prompt.restore(draft);
+            }
             app.show_toast(&format!("Undo failed: {error}"));
             vec![]
         }
@@ -2016,6 +2036,14 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             dispatch_rewind_success(app, agent_id, response)
         }
         TaskResult::RewindExecuteFailed { agent_id, error } => {
+            handle_rewind_execute_failed(app, agent_id, error)
+        }
+        TaskResult::RewindUndoComplete {
+            agent_id,
+            run,
+            response,
+        } => handle_rewind_undo_complete(app, agent_id, run, response),
+        TaskResult::RewindUndoFailed { agent_id, error } => {
             handle_rewind_execute_failed(app, agent_id, error)
         }
         TaskResult::SuggestionDebounceExpired {
@@ -2083,7 +2111,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 Ok(()) => app.show_toast(&format!("Saved preset {slot}.")),
                 Err(e) => app.show_toast(&format!(
                     "Could not save preset {slot}: {}",
-                    scrub_error_for_toast(&e.acknowledge())
+                    save_error_for_toast(&e.acknowledge())
                 )),
             }
             vec![]
@@ -2137,7 +2165,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         } => {
             let rollback_effects = apply_setting_rollback(app, key, &rollback_value);
             tracing::warn!(target: "settings", ?key, ?rollback_value, %error, "setting persist failed; rolled back");
-            let scrubbed = scrub_error_for_toast(&error);
+            let scrubbed = save_error_for_toast(&error);
             app.show_toast(&format!("\u{2717} Could not save {key}: {scrubbed}"));
             rollback_effects
         }
@@ -2160,7 +2188,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 // of its own): a success needs no word, a failure does.
                 (None, Ok(())) => {}
                 (None, Err(e)) => {
-                    let scrubbed = scrub_error_for_toast(&e);
+                    let scrubbed = save_error_for_toast(&e);
                     app.show_toast(&format!(
                         "\u{2717} Could not save agent setting: {scrubbed}"
                     ));
@@ -2200,7 +2228,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             let error = error.acknowledge();
             tracing::warn!(target: "settings", rollback, %error, "permission mode not saved; rolled back");
             let effects = super::modes::settle_failed_permission_change(app, rollback, before);
-            let scrubbed = scrub_error_for_toast(&error);
+            let scrubbed = save_error_for_toast(&error);
             app.show_toast(&format!(
                 "\u{2717} Could not save permission_mode: {scrubbed}"
             ));
@@ -2287,7 +2315,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     }
                     match why {
                         Some(why) => {
-                            let scrubbed = scrub_error_for_toast(&why);
+                            let scrubbed = save_error_for_toast(&why);
                             app.show_toast(&format!(
                                 "\u{2717} Permission mode not changed: {scrubbed}"
                             ));
@@ -2308,7 +2336,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     if tracking {
                         restores = app.confirmed_modes.confirm(tab, canonical, !loosening);
                     }
-                    let scrubbed = scrub_error_for_toast(&why);
+                    let scrubbed = save_error_for_toast(&why);
                     app.show_toast(&format!("\u{26A0} Permission mode {canonical} {scrubbed}"));
                 }
                 Settle::RollBack => {
@@ -2356,7 +2384,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 ?key, %error,
                 "setting persist failed (best-effort); in-memory state stays at optimistic value",
             );
-            let scrubbed = scrub_error_for_toast(&error);
+            let scrubbed = save_error_for_toast(&error);
             app.show_toast(&format!("\u{2717} Could not save {key}: {scrubbed}"));
             vec![]
         }

@@ -202,6 +202,8 @@ impl fuigo_tool_runtime::Tool for WriteTool {
             context_before: String::new(),
             context_after: String::new(),
             line_prefix: String::new(),
+            old_ends_without_newline: SearchReplaceEditDetail::ends_without_newline(&old_string),
+            new_ends_without_newline: SearchReplaceEditDetail::ends_without_newline(&new_string),
         }];
 
         let mut tool_output_for_prompt = if existed {

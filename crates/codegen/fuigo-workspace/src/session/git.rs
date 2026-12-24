@@ -64,8 +64,8 @@ pub struct DiffSizeExceededFile {
 /// See `git(1)` and `GIT_OPTIONAL_LOCKS`.
 pub async fn git_cli(cwd: &Path, args: &[&str]) -> Result<String> {
     tracing::debug!(cwd = %cwd.display(), args = ?args, "git_cli");
-    let mut cmd = Command::from(fuigo_tty_utils::git_command_in(cwd)?);
-    let output = match cmd.args(args).output().await {
+    let mut cmd = Command::from(crate::file_system::git_command_pinned(cwd, args)?);
+    let output = match cmd.output().await {
         Ok(o) => o,
         Err(e) => {
             tracing::error!(
@@ -870,6 +870,8 @@ struct DiffStatsResult {
     stats: HashMap<String, DiffFileStats>,
     paths: Vec<String>,
 }
+/// A file bigger than this is never loaded for a patch: libgit2 treats it as binary and emits the short `Binary files differ` text.
+const MAX_PATCH_SOURCE_BYTES: i64 = 16 * 1024 * 1024;
 fn collect_diff_stats(
     repo: &Repository,
     from: &str,
@@ -880,7 +882,8 @@ fn collect_diff_stats(
     let base_ref = GitRef::parse(from);
     let head_ref = GitRef::parse(to);
     let mut opts = DiffOptions::new();
-    opts.ignore_submodules(true);
+    opts.ignore_submodules(true)
+        .max_size(MAX_PATCH_SOURCE_BYTES);
     if matches!(head_ref, GitRef::Workdir) {
         opts.include_untracked(true)
             .recurse_untracked_dirs(true)
@@ -1269,7 +1272,7 @@ async fn status_via_cli(
     let upstream_fut = get_upstream(git_root);
     let remote_url_fut = get_remote_url(git_root);
     let ahead_behind_fut = cli_ahead_behind(git_root);
-    let mut porcelain_args = vec!["status", "--porcelain=v2"];
+    let mut porcelain_args = vec!["-c", "core.fsmonitor=false", "status", "--porcelain=v2"];
     if ignore_submodules {
         porcelain_args.push("--ignore-submodules");
     }
@@ -1283,7 +1286,16 @@ async fn status_via_cli(
         if include_stats {
             git_cli(
                 git_root,
-                &["diff", "--cached", "--numstat", "--ignore-submodules"],
+                &[
+                    "-c",
+                    "core.fsmonitor=false",
+                    "diff",
+                    "--cached",
+                    "--numstat",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--ignore-submodules",
+                ],
             )
             .await
             .ok()
@@ -1293,9 +1305,20 @@ async fn status_via_cli(
     };
     let unstaged_numstat_fut = async {
         if include_stats {
-            git_cli(git_root, &["diff", "--numstat", "--ignore-submodules"])
-                .await
-                .ok()
+            git_cli(
+                git_root,
+                &[
+                    "-c",
+                    "core.fsmonitor=false",
+                    "diff",
+                    "--numstat",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--ignore-submodules",
+                ],
+            )
+            .await
+            .ok()
         } else {
             None
         }
@@ -1574,6 +1597,31 @@ async fn status_ungated(
         ))
     })
 }
+/// `path` relative to the repository's working tree `root`, refused when it is outside it: an absolute path elsewhere,
+/// or one that climbs out through `..`.
+fn repo_relative_path(path: String, root: &Path) -> Result<String> {
+    let outside = || {
+        anyhow::anyhow!(
+            "path '{}' is not within git repository '{}'",
+            path,
+            root.display()
+        )
+    };
+    let rel = if Path::new(&path).is_absolute() {
+        Path::new(&path).strip_prefix(root).map_err(|_| outside())?
+    } else {
+        Path::new(&path)
+    };
+    if !rel.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return Err(outside());
+    }
+    Ok(rel.to_string_lossy().to_string())
+}
 pub async fn read_files(
     git_root: &Path,
     paths: &[String],
@@ -1590,22 +1638,7 @@ pub async fn read_files(
             .ok_or_else(|| anyhow::anyhow!("cannot read files from bare repository"))?;
         let paths: Vec<String> = paths
             .into_iter()
-            .map(|p| {
-                if Path::new(&p).is_absolute() {
-                    Path::new(&p)
-                        .strip_prefix(git_root)
-                        .map(|rel| rel.to_string_lossy().to_string())
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "path '{}' is not within git repository '{}'",
-                                p,
-                                git_root.display()
-                            )
-                        })
-                } else {
-                    Ok(p)
-                }
-            })
+            .map(|p| repo_relative_path(p, git_root))
             .collect::<Result<Vec<_>, _>>()?;
         let mut files = Vec::new();
         let mut errors = Vec::new();
@@ -1730,22 +1763,7 @@ async fn diffs_ungated(
         let paths = match paths {
             Some(ps) => Some(
                 ps.into_iter()
-                    .map(|p| {
-                        if Path::new(&p).is_absolute() {
-                            Path::new(&p)
-                                .strip_prefix(work_dir)
-                                .map(|rel| rel.to_string_lossy().to_string())
-                                .map_err(|_| {
-                                    anyhow::anyhow!(
-                                        "path '{}' is not within git repository '{}'",
-                                        p,
-                                        work_dir.display()
-                                    )
-                                })
-                        } else {
-                            Ok(p)
-                        }
-                    })
+                    .map(|p| repo_relative_path(p, work_dir))
                     .collect::<Result<Vec<_>, _>>()?,
             ),
             None => None,
@@ -2033,18 +2051,19 @@ fn in_progress_state_reason(git_root: &Path) -> Option<String> {
 /// Best-effort: an in-progress merge/rebase/cherry-pick/bisect or a failed `git stash` returns [`StashOutcome::Skipped`] with a reason.
 /// Returns [`StashOutcome::Clean`] when the tree was already clean.
 ///
-/// `stash push` then `rev-parse stash@{0}` is mostly atomic in practice (the only racer is another concurrent stash in the same repo).
+/// The entry is found by [`push_own_stash`], never as `stash@{0}`, which another worktree's stash can be by then.
 /// The truly atomic `git stash create` then `stash store` flow is not viable because `git stash create` does not support `--include-untracked`.
 /// Using it would silently lose untracked files from the snapshot.
-/// On `rev-parse` failure we return `Skipped` rather than a misleading `stash@{0}` literal.
 pub async fn stash_before_destructive_op(
     git_root: &Path,
     label: &str,
     session_id: &str,
 ) -> StashOutcome {
-    let dirty = git_cli(git_root, &["status", "--porcelain"])
-        .await
-        .unwrap_or_default();
+    let dirty = match git_cli(git_root, &["status", "--porcelain"]).await {
+        Ok(dirty) => dirty,
+        // Not known to be clean: a caller that needs the stash must not go on
+        Err(e) => return StashOutcome::Skipped(format!("git status failed: {e}")),
+    };
     if dirty.trim().is_empty() {
         return StashOutcome::Clean;
     }
@@ -2064,26 +2083,8 @@ pub async fn stash_before_destructive_op(
         session_id,
         chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
     );
-    if let Err(e) = git_cli_mut(
-        git_root,
-        &["stash", "push", "--include-untracked", "-m", &message],
-    )
-    .await
-    {
-        let reason = format!("git stash failed: {e}");
-        tracing::warn!(
-            target: RESTORE_CODE_LOG,
-            path = %git_root.display(),
-            label,
-            session_id,
-            error = %e,
-            "stash_before_destructive_op: stash failed, continuing without stash"
-        );
-        return StashOutcome::Skipped(reason);
-    }
-    match git_cli(git_root, &["rev-parse", "stash@{0}"]).await {
-        Ok(s) if !s.trim().is_empty() => {
-            let stash_ref = s.trim().to_owned();
+    match push_own_stash(git_root, &message).await {
+        Ok(Some(stash_ref)) => {
             tracing::info!(
                 target: RESTORE_CODE_LOG,
                 path = %git_root.display(),
@@ -2094,18 +2095,45 @@ pub async fn stash_before_destructive_op(
             );
             StashOutcome::Stashed(stash_ref)
         }
-        _ => {
-            let reason = "git rev-parse stash@{0} returned empty or failed".to_owned();
+        Ok(None) => {
             tracing::warn!(
                 target: RESTORE_CODE_LOG,
                 path = %git_root.display(),
                 label,
                 session_id,
-                "stash_before_destructive_op: could not capture stash ref after push"
+                "stash_before_destructive_op: git stash created no entry"
             );
-            StashOutcome::Skipped(reason)
+            StashOutcome::Skipped("git stash created no entry".to_owned())
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: RESTORE_CODE_LOG,
+                path = %git_root.display(),
+                label,
+                session_id,
+                error = %e,
+                "stash_before_destructive_op: stash failed, continuing without stash"
+            );
+            StashOutcome::Skipped(format!("git stash failed: {e}"))
         }
     }
+}
+/// Stash the working tree, untracked files included, and return the commit of the entry this push created.
+/// `None` when it created none (nothing to stash). The entry is the new one carrying `message`, so neither an older
+/// entry nor one another worktree pushed meanwhile is ever claimed.
+async fn push_own_stash(git_root: &Path, message: &str) -> Result<Option<String>> {
+    let before = git_cli(git_root, &["stash", "list", "--format=%H"]).await?;
+    git_cli_mut(
+        git_root,
+        &["stash", "push", "--include-untracked", "-m", message],
+    )
+    .await?;
+    let after = git_cli(git_root, &["stash", "list", "--format=%H %gs"]).await?;
+    Ok(after
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(oid, subject)| !before.lines().any(|b| b == *oid) && subject.ends_with(message))
+        .map(|(oid, _)| oid.to_owned()))
 }
 /// Checkout a specific commit, optionally stashing dirty state first.
 ///
@@ -2163,13 +2191,18 @@ async fn head_is_at(git_root: &Path, target: &str) -> bool {
 /// Pop the stash entry whose commit is `stash_ref`, wherever it sits in the stash list now.
 ///
 /// Another worktree shares the stash list and can push or drop entries meanwhile, so `stash@{0}` may no longer be ours.
+/// `--index` gives back the staged versions too, so a partly staged file keeps both of its versions.
 /// On a failed pop (for example a conflict) git keeps the entry, so nothing is lost.
 async fn pop_stash_by_ref(git_root: &Path, stash_ref: &str) -> Result<()> {
     let list = git_cli(git_root, &["stash", "list", "--format=%H"]).await?;
     let Some(index) = list.lines().position(|l| l.trim() == stash_ref) else {
         anyhow::bail!("stash {stash_ref} is no longer in the stash list");
     };
-    git_cli_mut(git_root, &["stash", "pop", &format!("stash@{{{index}}}")]).await?;
+    git_cli_mut(
+        git_root,
+        &["stash", "pop", "--index", &format!("stash@{{{index}}}")],
+    )
+    .await?;
     Ok(())
 }
 async fn checkout_session_commit_inner(
@@ -2205,7 +2238,7 @@ async fn checkout_session_commit_inner(
         stash_ref,
         stash_skipped_reason,
     };
-    if git_cli_mut(git_root, &["checkout", target_sha])
+    if git_cli_mut(git_root, &["checkout", target_sha, "--"])
         .await
         .is_ok()
     {
@@ -2269,7 +2302,7 @@ async fn checkout_session_commit_inner(
             return outcome;
         }
     }
-    if git_cli_mut(git_root, &["checkout", target_sha])
+    if git_cli_mut(git_root, &["checkout", target_sha, "--"])
         .await
         .is_ok()
     {
@@ -2355,21 +2388,15 @@ pub(crate) async fn checkout_commit_with_fetch(
             && !output.trim().is_empty()
         {
             let msg = format!("auto-stash before checkout {head_commit}");
-            if git_cli_mut(git_root, &["stash", "push", "-m", &msg])
-                .await
-                .is_ok()
-            {
-                // Remember this entry's commit: the pop below must restore this one, not whatever is on top by then.
+            // Remember this entry's commit: the pop below must restore this one, not whatever is on top by then.
+            if let Ok(Some(oid)) = push_own_stash(git_root, &msg).await {
                 stashed = true;
-                stash_oid = git_cli(git_root, &["rev-parse", "stash@{0}"])
-                    .await
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                stash_oid = Some(oid);
             }
         }
     }
-    if git_cli_mut(git_root, &["checkout", head_commit])
+    // `--`: a name that is no ref fails here instead of being checked out as a path over local edits
+    if git_cli_mut(git_root, &["checkout", head_commit, "--"])
         .await
         .is_ok()
     {
@@ -2442,7 +2469,7 @@ pub(crate) async fn checkout_commit_with_fetch(
             .await;
         }
     };
-    match git_cli_mut(git_root, &["checkout", head_commit]).await {
+    match git_cli_mut(git_root, &["checkout", head_commit, "--"]).await {
         Ok(_) => CheckoutCommitResponse {
             checked_out: true,
             stashed,
@@ -2535,7 +2562,11 @@ fn restore_code_checkout_allowed_in(
         return true;
     }
     persisted_cwd
-        .map(|p| Path::new(p).components().eq(supplied_cwd.components()))
+        .map(|p| {
+            fuigo_paths::path_from_key(p)
+                .components()
+                .eq(supplied_cwd.components())
+        })
         .unwrap_or(false)
 }
 /// Env var backing the `workspace_rewind_git` flag. See [`git_rewind_enabled`].
@@ -2554,6 +2585,10 @@ pub struct GitStateRef {
     pub head: String,
     /// Repo-root-relative paths with staged (HEAD to index) changes at capture time.
     pub staged: Vec<PathBuf>,
+    /// The index itself at capture time (`git write-tree`), so a partly staged file is restored exactly.
+    /// `None` when it could not be written (unmerged entries); `staged` is re-added instead.
+    #[serde(default)]
+    pub index_tree: Option<String>,
 }
 /// Per-prompt, in-memory store of captured [`GitStateRef`]s keyed by `prompt_index`.
 /// Capture is first-wins (matching `FileStateTracker::begin_prompt`).
@@ -2626,7 +2661,15 @@ pub async fn capture_git_state(cwd: &Path) -> Option<GitStateRef> {
     let git_root = resolve_git_root(cwd).await?;
     let head = get_current_commit(&git_root).await?;
     let staged = staged_paths(&git_root).await?;
-    Some(GitStateRef { head, staged })
+    let index_tree = git_cli(&git_root, &["write-tree"])
+        .await
+        .ok()
+        .filter(|tree| !tree.is_empty());
+    Some(GitStateRef {
+        head,
+        staged,
+        index_tree,
+    })
 }
 /// Real git commit at a turn boundary. Best-effort: never fails the turn.
 /// Stages the worktree and commits on the current branch with `turn {n}`.
@@ -2827,8 +2870,8 @@ pub async fn soft_restore_git_state(
             "soft_restore_git_state: reset --soft failed"
         );
         let stash_ref = match stash_ref {
-            Some(stash) => match git_cli_mut(&git_root, &["stash", "pop"]).await {
-                Ok(_) => None,
+            Some(stash) => match pop_stash_by_ref(&git_root, &stash).await {
+                Ok(()) => None,
                 Err(pop_err) => {
                     tracing::warn!(
                         path = %git_root.display(),
@@ -2882,6 +2925,7 @@ pub async fn soft_restore_git_state(
 /// Runs AFTER the FS revert (phase 1 is [`soft_restore_git_state`]) so blobs reflect the reverted tree.
 /// Per-path best-effort: a path removed during the turn is skipped, not fatal.
 /// Never errors; returns `true` when the full set was re-applied (nothing-to-do counts as success) so the caller can gate truncate on it.
+/// With a recorded index tree the staged paths are reset to it instead, which keeps a partly staged file's staged version.
 pub async fn restage_git_paths(cwd: &Path, git_ref: &GitStateRef, session_id: &str) -> bool {
     if git_ref.staged.is_empty() {
         return true;
@@ -2899,6 +2943,20 @@ pub async fn restage_git_paths(cwd: &Path, git_ref: &GitStateRef, session_id: &s
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
+    if let Some(tree) = &git_ref.index_tree {
+        // Only the recorded paths, so the skip-worktree and assume-unchanged bits of every other entry survive
+        let mut reset_args = vec!["--literal-pathspecs", "reset", "-q", tree.as_str(), "--"];
+        reset_args.extend(path_strs.iter().map(String::as_str));
+        match git_cli_mut(&git_root, &reset_args).await {
+            Ok(_) => return true,
+            Err(e) => tracing::debug!(
+                path = %git_root.display(),
+                session_id,
+                error = %e,
+                "restage_git_paths: could not read the recorded index back; re-adding the staged paths"
+            ),
+        }
+    }
     let mut batch_args: Vec<&str> = Vec::with_capacity(path_strs.len() + 2);
     batch_args.extend(["add", "--"]);
     batch_args.extend(path_strs.iter().map(String::as_str));
@@ -2938,9 +2996,9 @@ pub async fn restage_git_paths(cwd: &Path, git_ref: &GitStateRef, session_id: &s
 /// Errors only on spawn failure.
 async fn git_cli_raw(cwd: &Path, args: &[&str]) -> Result<(bool, String)> {
     tracing::debug!(cwd = %cwd.display(), args = ?args, "git_cli_raw");
-    let mut cmd = Command::from(fuigo_tty_utils::git_command_in(cwd)?);
+    let mut cmd = Command::from(crate::file_system::git_command_pinned(cwd, args)?);
     cmd.env("LC_ALL", "C");
-    let output = cmd.args(args).output().await?;
+    let output = cmd.output().await?;
     let mut combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !stderr.is_empty() {
@@ -2954,9 +3012,9 @@ async fn git_cli_raw(cwd: &Path, args: &[&str]) -> Result<(bool, String)> {
 /// Like [`git_cli_raw`] but returns the process exit code (`-1` if none).
 async fn git_cli_status(cwd: &Path, args: &[&str]) -> Result<(i32, String)> {
     tracing::debug!(cwd = %cwd.display(), args = ?args, "git_cli_status");
-    let mut cmd = Command::from(fuigo_tty_utils::git_command_in(cwd)?);
+    let mut cmd = Command::from(crate::file_system::git_command_pinned(cwd, args)?);
     cmd.env("LC_ALL", "C");
-    let output = cmd.args(args).output().await?;
+    let output = cmd.output().await?;
     let mut combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !stderr.is_empty() {
@@ -3246,10 +3304,26 @@ fn ensure_ref_arg_safe(value: &str, what: &str) -> Result<()> {
 /// Never overwrites an existing `.gitignore`.
 async fn seed_default_gitignore(git_root: &Path) -> Result<()> {
     let path = git_root.join(".gitignore");
-    if tokio::fs::metadata(&path).await.is_ok() {
+    // `symlink_metadata` + `create_new` (O_EXCL): a dangling symlink counts as present and is never written through.
+    if tokio::fs::symlink_metadata(&path).await.is_ok() {
         return Ok(());
     }
-    tokio::fs::write(&path, fuigo_workspace_types::binding::DEFAULT_GITIGNORE).await?;
+    let mut file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    tokio::io::AsyncWriteExt::write_all(
+        &mut file,
+        fuigo_workspace_types::binding::DEFAULT_GITIGNORE.as_bytes(),
+    )
+    .await?;
+    drop(file);
     git_cli(git_root, &["add", "--end-of-options", ".gitignore"]).await?;
     git_cli(
         git_root,

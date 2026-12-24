@@ -23,6 +23,8 @@ pub enum Recipient {
     ChatGptInference,
     XaiAuth,
     XaiInference,
+    /// The Flux Router desktop sign-in and sign-out endpoints (the browser opens the authorize page).
+    FluxDesktopAuth,
 }
 
 impl Recipient {
@@ -34,6 +36,7 @@ impl Recipient {
             Self::ChatGptInference => "chatgpt.com",
             Self::XaiAuth => "auth.x.ai",
             Self::XaiInference => "api.x.ai",
+            Self::FluxDesktopAuth => "fluxrouter.ai",
         }
     }
 
@@ -53,6 +56,7 @@ impl Recipient {
             }
             Self::XaiAuth => &["/oauth2/token"],
             Self::XaiInference => &["/v1/responses", "/v1/chat/completions", "/v1/models"],
+            Self::FluxDesktopAuth => &["/api/desktop/token", "/api/desktop/revoke"],
         };
         if url.host_str() != Some(self.host()) || !paths.contains(&url.path()) {
             return false;
@@ -175,6 +179,17 @@ impl SubscriptionRequestBuilder {
         }
     }
 
+    /// A JSON body the caller already serialized (this crate has no JSON dependency).
+    pub fn json_body(self, body: String) -> Self {
+        Self {
+            inner: self
+                .inner
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body),
+            ..self
+        }
+    }
+
     pub fn build(self) -> Result<Request, DispatchError> {
         if self.userinfo {
             return Err(DispatchError::Denied("subscription recipient rejected"));
@@ -239,6 +254,58 @@ mod tests {
             }
         }
         assert!(crate::egress::is_blocked_host("api.x.ai"));
+    }
+
+    /// The Flux desktop token and revoke endpoints are the only URLs the Flux sign-in client may reach.
+    #[test]
+    fn flux_desktop_auth_accepts_only_the_token_and_revoke_endpoints() {
+        let recipient = Recipient::FluxDesktopAuth;
+        assert!(recipient.accepts(&Url::parse("https://fluxrouter.ai/api/desktop/token").unwrap()));
+        assert!(
+            recipient.accepts(&Url::parse("https://fluxrouter.ai/api/desktop/revoke").unwrap())
+        );
+        for denied in [
+            "https://api.fluxrouter.ai/api/desktop/token",
+            "http://fluxrouter.ai/api/desktop/token",
+            "https://fluxrouter.ai/desktop/authorize",
+            "https://fluxrouter.ai/api/desktop/token/x",
+            "https://fluxrouter.ai/v1/models",
+            "https://fluxrouter.ai:8443/api/desktop/token",
+            "https://user@fluxrouter.ai/api/desktop/token",
+            "https://user:pw@fluxrouter.ai/api/desktop/token",
+            "https://fluxrouter.ai/api/desktop/token?code=x",
+            "https://fluxrouter.ai/api/desktop/token#f",
+            "https://fluxrouter.ai.evil.test/api/desktop/token",
+            "https://api.fluxrouter.ai/api/desktop/revoke",
+            "http://fluxrouter.ai/api/desktop/revoke",
+            "https://fluxrouter.ai:8443/api/desktop/revoke",
+            "https://user@fluxrouter.ai/api/desktop/revoke",
+            "https://fluxrouter.ai/api/desktop/revoke?key=x",
+            "https://fluxrouter.ai.evil.test/api/desktop/revoke",
+        ] {
+            assert!(!recipient.accepts(&Url::parse(denied).unwrap()), "{denied}");
+        }
+    }
+
+    #[test]
+    fn json_body_sets_the_content_type() {
+        let client = SubscriptionClient::new(Recipient::FluxDesktopAuth).unwrap();
+        let request = client
+            .request(Method::POST, "https://fluxrouter.ai/api/desktop/token")
+            .json_body("{\"code\":\"c\"}".into())
+            .build()
+            .unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .unwrap(),
+            "application/json"
+        );
+        assert_eq!(
+            request.body().unwrap().as_bytes().unwrap(),
+            b"{\"code\":\"c\"}"
+        );
     }
 
     /// The guard is INSTALLED on the production client (P87, audit F1): a blocked
@@ -356,7 +423,13 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
-        const NAMES: [&str; 4] = ["auth.x.ai", "api.x.ai", "auth.openai.com", "evil.test"];
+        const NAMES: [&str; 5] = [
+            "auth.x.ai",
+            "api.x.ai",
+            "auth.openai.com",
+            "evil.test",
+            "fluxrouter.ai",
+        ];
 
         struct Pki {
             root: reqwest::Certificate,
@@ -554,6 +627,47 @@ mod tests {
                 "a refused path was contacted: {:?}",
                 endpoint.heads()
             );
+        }
+
+        /// The Flux sign-out request carries the key to the revoke endpoint only: a redirect is returned, not
+        /// followed, and another host is refused before any contact.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_flux_revoke_never_carries_the_key_elsewhere() {
+            let pki = pki();
+            let endpoint = Observer::start(
+                pki.server.clone(),
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: https://evil.test/collect\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            let elsewhere = Observer::start(pki.server.clone(), OK);
+            let client = routed(
+                Recipient::FluxDesktopAuth,
+                &pki,
+                &[("fluxrouter.ai", &endpoint), ("evil.test", &elsewhere)],
+            );
+            let revoke = |url: &str| {
+                client
+                    .request(Method::POST, url)
+                    .bearer_auth("fixture-flux-key")
+                    .build()
+                    .unwrap()
+            };
+            let response = client
+                .execute(revoke("https://fluxrouter.ai/api/desktop/revoke"))
+                .await
+                .expect("the 3xx itself is returned");
+            assert_eq!(response.status(), 307);
+            let heads = endpoint.heads();
+            assert_eq!(heads.len(), 1, "{heads:?}");
+            assert!(
+                heads[0].starts_with("POST /api/desktop/revoke HTTP/1.1\r\n")
+                    && heads[0].contains("Bearer fixture-flux-key"),
+                "{heads:?}"
+            );
+            client
+                .execute(revoke("https://evil.test/api/desktop/revoke"))
+                .await
+                .expect_err("another host is refused");
+            assert_eq!(elsewhere.accepts(), 0, "{:?}", elsewhere.heads());
         }
 
         /// No redirect is followed: the 3xx comes back to the caller as-is, the endpoint

@@ -1232,3 +1232,21 @@ fn epoch_tagged_machine_counters_keep_every_bit() {
         assert!(!reloaded.is_current(PEER_SUB, k), "saved mark {k}");
     }
 }
+
+/// A machine saved under a name with a bidi control (before new names were checked for one) still loads: the
+/// check is on new names only, so an existing name never invalidates the peers file.
+#[test]
+fn a_stored_machine_name_with_a_bidi_control_still_loads() {
+    let home = tempfile::tempdir().unwrap();
+    let mut row = machine(1, 7);
+    row.label = "Laptop \u{202E}1".to_owned();
+    PeerStore::new(home.path())
+        .pair_confirmed(row, PEER_SUB, &local_peer(), &peer_counters(7), &host())
+        .unwrap();
+    assert_eq!(
+        PeerStore::new(home.path())
+            .qualifying(PEER_SUB, &peer_counters(7), &host())
+            .len(),
+        1
+    );
+}

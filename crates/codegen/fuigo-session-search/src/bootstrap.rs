@@ -642,6 +642,22 @@ async fn reindex_all(
     let db_path = search_db_path(root_dir);
     let token = claim_token.as_str().to_string();
     let shared = shared.clone();
+    // A row another window indexed after this pass listed the store is not an orphan: ask the store about every row
+    // the listing missed, and keep the ones it still has (or cannot answer for).
+    let mut expected_ids = expected_ids;
+    let candidates = {
+        let (shared, db_path, keep) = (shared.clone(), db_path.clone(), expected_ids.clone());
+        tokio::task::spawn_blocking(move || {
+            shared.with(&db_path, |index| index.indexed_sessions_missing_from(&keep))
+        })
+        .await
+        .map_err(io::Error::other)??
+    };
+    for (id, cwd) in candidates {
+        if !matches!(source.load_session(&id, &cwd).await, Ok(None)) {
+            expected_ids.insert(id);
+        }
+    }
     tokio::task::spawn_blocking(move || -> io::Result<()> {
         shared.with(&db_path, |index| {
             if !index.prune_missing_if_claim_owner(

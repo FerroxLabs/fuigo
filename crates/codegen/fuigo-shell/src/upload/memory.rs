@@ -76,7 +76,7 @@ fn join_or_start_memory_archive_build(
             #[cfg(test)]
             apply_test_archive_fault()?;
             let storage = crate::session::memory::MemoryStorage::new(
-                std::path::Path::new(&build_cwd),
+                &fuigo_paths::path_from_key(&build_cwd),
                 memory_root.as_deref(),
             );
             crate::session::memory::archive::build_memory_archive(&storage)

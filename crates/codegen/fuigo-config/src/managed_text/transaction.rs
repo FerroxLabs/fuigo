@@ -351,6 +351,15 @@ fn rollback(
 ) -> Result<(), ManagedConfigError> {
     observe(observer, TransactionPhase::BeforeRollback, plan)?;
     parent_anchor.revalidate()?;
+    // Another writer saved after the update was published: its bytes win over the snapshot, and the backup is kept
+    if fs::read(&plan.target_path).is_ok_and(|current| current != plan.updated) {
+        return Err(ManagedConfigError::Verification {
+            path: plan.target_path.clone(),
+            reason:
+                "the file changed after the update was written; it was left as that writer saved it"
+                    .to_owned(),
+        });
+    }
     if let Some(original) = &plan.original.bytes {
         let (rollback_path, mut rollback_file) = reserve_artifact(
             &plan.target_path,

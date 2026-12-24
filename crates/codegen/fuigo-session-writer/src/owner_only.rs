@@ -40,6 +40,13 @@ pub fn owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a planted link itself instead of following it; `open` then refuses it
+        // (a link is not `is_file`).
+        options.custom_flags(0x0020_0000);
+    }
     options
 }
 
@@ -142,6 +149,18 @@ pub fn open(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
             format!("{} is not a regular file", path.display()),
         ));
     }
+    // A regular file that still carries a reparse tag (a deduplicated file, say) is not a link: reopen it without
+    // the flag, so the filter that supplies its contents is not bypassed.
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            options.custom_flags(0).open(path)?
+        } else {
+            file
+        }
+    };
     tighten(&file, path)?;
     Ok(file)
 }
@@ -289,5 +308,30 @@ mod tests {
         create(&dir.path().join("c")).expect("create");
         copy(&path, &dir.path().join("copy")).expect("copy");
         assert_eq!(std::fs::read(&path).unwrap(), b"{}\n");
+    }
+}
+
+/// Windows counterpart of the Unix `O_NOFOLLOW` refusal. Not exercised by the Linux tests and unproven until the
+/// Windows CI leg runs it; it needs symlink privilege and returns early without it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create files in test-owned temp dirs"
+)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn an_append_through_a_planted_link_is_refused_and_the_target_is_untouched() {
+        let dir = tempfile::tempdir().expect("dir");
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"keep").expect("target");
+        let link = dir.path().join("updates.jsonl");
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            return; // no symlink privilege on this runner
+        }
+        let result = open(OpenOptions::new().create(true).append(true), &link);
+        assert!(result.is_err(), "a planted link must be refused");
+        assert_eq!(std::fs::read(&target).expect("read"), b"keep");
     }
 }

@@ -375,3 +375,34 @@ fn relative_missing_write_grants_never_materialize_in_readonly_workspace() {
     ProfileName::capability_set_from_profile(&workspace, &profile, true).unwrap();
     assert!(!workspace.join("build").exists());
 }
+
+#[test]
+fn a_profile_that_leaves_the_launch_folder_read_only_says_so_at_startup() {
+    let workspace = std::env::current_dir().unwrap();
+    let shown = canonical_path(&workspace).display().to_string();
+    let names = |profile: &str| {
+        crate::sandbox_config_warnings()
+            .into_iter()
+            .filter(|w| {
+                w.starts_with(&format!("Sandbox profile {profile} keeps")) && w.contains(&shown)
+            })
+            .count()
+    };
+    for profile in [ProfileName::Minimal, ProfileName::ReadOnly] {
+        profile
+            .resolve_profile(&workspace, &SandboxConfig::default())
+            .unwrap();
+        profile
+            .resolve_profile(&workspace, &SandboxConfig::default())
+            .unwrap();
+        assert_eq!(names(&profile.to_string()), 1, "once: {profile}");
+    }
+    for profile in [
+        ProfileName::Strict,
+        ProfileName::Workspace,
+        ProfileName::Off,
+    ] {
+        let _ = profile.resolve_profile(&workspace, &SandboxConfig::default());
+        assert_eq!(names(&profile.to_string()), 0, "{profile} can write there");
+    }
+}

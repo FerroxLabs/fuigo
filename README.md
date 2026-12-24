@@ -127,7 +127,7 @@ Protocol details, error shapes and a client skeleton: [agent mode](crates/codege
 | **Subagents** | Parallel child sessions with their own context, agent types and personas, managed from `/agents`. [Guide](crates/codegen/fuigo-pager/docs/user-guide/16-subagents.md) |
 | **MCP** | Stdio and remote servers, OAuth, elicitation; manage them from `/mcps`. [Guide](crates/codegen/fuigo-pager/docs/user-guide/07-mcp-servers.md) |
 | **Skills, plugins, hooks** | Reusable instructions, a marketplace, and hooks that run around tool calls and sessions. [Skills](crates/codegen/fuigo-pager/docs/user-guide/08-skills.md) · [Plugins](crates/codegen/fuigo-pager/docs/user-guide/09-plugins.md) · [Hooks](crates/codegen/fuigo-pager/docs/user-guide/10-hooks.md) |
-| **Sessions** | Saved automatically, resumable, forkable; a dashboard of every running session; named sessions that can message each other; an optional shared leader for multi-window use. [Sessions](crates/codegen/fuigo-pager/docs/user-guide/17-sessions.md) · [Dashboard](crates/codegen/fuigo-pager/docs/user-guide/23-dashboard.md) |
+| **Sessions** | Saved automatically, resumable, forkable; a dashboard of every running terminal session; named sessions that can message each other; an optional shared leader for multi-window use. [Sessions](crates/codegen/fuigo-pager/docs/user-guide/17-sessions.md) · [Dashboard](crates/codegen/fuigo-pager/docs/user-guide/23-dashboard.md) |
 | **Background work** | Background tasks, scheduled prompts and follow-ups that survive compaction. [Guide](crates/codegen/fuigo-pager/docs/user-guide/20-background-tasks.md) |
 | **Project rules** | Per-project instructions and agent definitions under `.fuigo/`. [Guide](crates/codegen/fuigo-pager/docs/user-guide/12-project-rules.md) |
 

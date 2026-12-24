@@ -581,6 +581,7 @@ pub const PAGER_COMMAND_KEYS: &[&str] = &[
     "settings",
     "share",
     "show-plan",
+    "side",
     "skills",
     "stoke",
     "summarize",
@@ -610,7 +611,7 @@ pub const PAGER_COMMAND_KEYS: &[&str] = &[
 ];
 /// The pager's `/remote` and its alias: a builtin (and reserved here) only in a build with a relay, so a skill of that
 /// name keeps its bare name in a build where remote control cannot run.
-pub const REMOTE_COMMAND_KEYS: &[&str] = &["rc", "remote"];
+pub const REMOTE_COMMAND_KEYS: &[&str] = &["rc", "remote", "remote-control"];
 
 /// [`PAGER_COMMAND_KEYS`] plus [`REMOTE_COMMAND_KEYS`] when `relay` (a relay is compiled in).
 pub fn pager_command_keys_with(relay: bool) -> impl Iterator<Item = &'static str> {
@@ -1239,8 +1240,8 @@ pub(crate) async fn list_commands(
         });
     }
     let project_trusted = cwd
-        .map(std::path::Path::new)
-        .is_some_and(crate::agent::folder_trust::project_scope_allowed);
+        .map(fuigo_paths::path_from_key)
+        .is_some_and(|cwd| crate::agent::folder_trust::project_scope_allowed(&cwd));
     let skills = fuigo_agent::prompt::skills::list_skills_with_plugins(
         cwd,
         skills_config,

@@ -50,6 +50,19 @@ pub(crate) struct PruneMirror {
 }
 
 impl PruneMirror {
+    /// The pruner's own config type, for its [`fuigo_chat_state::stepped_limits`]. Head and tail sizes do not decide
+    /// whether a result is trimmed, so they are left at zero.
+    fn pruning_config(&self) -> fuigo_chat_state::PruningConfig {
+        fuigo_chat_state::PruningConfig {
+            enabled: self.enabled,
+            keep_last_n_turns: self.keep_last_n_turns,
+            soft_trim_threshold: self.soft_trim_threshold,
+            soft_trim_head: 0,
+            soft_trim_tail: 0,
+            hard_clear_age_turns: self.hard_clear_age_turns,
+        }
+    }
+
     pub(crate) fn disabled() -> Self {
         Self {
             enabled: false,
@@ -127,16 +140,21 @@ impl ReadDedupeCache {
 
     /// Whether the earlier result is still intact for the model: present in `conversation`
     /// under its tool-call id and, per the pruner mirror, neither soft-trimmed nor hard-cleared.
+    /// `pruning` is whether the next request may be pruned at all (the pruner's utilization gate, see
+    /// [`prune_may_run`]); the turns and limits are the pruner's own ([`fuigo_chat_state::starts_prune_turn`],
+    /// [`fuigo_chat_state::stepped_limits`]).
     pub(crate) fn result_intact(
         &self,
         entry: &ReadEntry,
         conversation: &[ConversationItem],
+        pruning: bool,
     ) -> bool {
+        let limits = fuigo_chat_state::stepped_limits(&self.prune.pruning_config(), conversation);
         let mut turn_from_end = 0usize;
         let mut seen_first_user = false;
         for item in conversation.iter().rev() {
             match item {
-                ConversationItem::User(_) => {
+                ConversationItem::User(_) if fuigo_chat_state::starts_prune_turn(item) => {
                     if seen_first_user {
                         turn_from_end += 1;
                     }
@@ -145,14 +163,14 @@ impl ReadDedupeCache {
                 ConversationItem::ToolResult(result)
                     if result.tool_call_id == entry.tool_call_id =>
                 {
-                    if !self.prune.enabled {
+                    if !self.prune.enabled || !pruning {
                         return true;
                     }
-                    if turn_from_end >= self.prune.hard_clear_age_turns {
+                    if turn_from_end >= limits.hard_clear_age_turns {
                         return false;
                     }
-                    if turn_from_end >= self.prune.keep_last_n_turns
-                        && entry.content_chars > self.prune.soft_trim_threshold
+                    if turn_from_end >= limits.keep_last_n_turns
+                        && entry.content_chars > limits.soft_trim_threshold
                     {
                         return false;
                     }
@@ -163,6 +181,21 @@ impl ReadDedupeCache {
         }
         false
     }
+}
+
+/// Whether the pruner may run on the next request: its 50% gate on the untrimmed request, judged with a quarter more
+/// tokens than now, since this batch's own results land before that request. Without the tools last sent or the
+/// window (no request yet) the answer is yes, which only ever costs a re-read.
+pub(crate) fn prune_may_run(
+    conversation: &[ConversationItem],
+    tools: Option<&[fuigo_sampling_types::ToolSpec]>,
+    context_window: Option<std::num::NonZeroU64>,
+) -> bool {
+    let (Some(tools), Some(window)) = (tools, context_window) else {
+        return true;
+    };
+    let tokens = fuigo_chat_state::estimate_request_tokens(conversation, tools);
+    fuigo_chat_state::should_prune(tokens.saturating_add(tokens / 4), window)
 }
 
 pub(crate) fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -304,7 +337,7 @@ mod tests {
             "changed bytes must not hit"
         );
         let conversation = vec![user(), tool_result("call_1"), user()];
-        assert!(cache.result_intact(hit, &conversation));
+        assert!(cache.result_intact(hit, &conversation, true));
         assert_eq!(
             unchanged_note("a.rs", 1, 2),
             "a.rs unchanged since your earlier read (1 lines, at turn 2); content omitted — that result is still in your context"
@@ -356,32 +389,82 @@ mod tests {
         };
         let cache = ReadDedupeCache::new(prune);
         let recent = vec![user(), tool_result("call_1"), user()];
-        assert!(cache.result_intact(&entry("call_1", 10), &recent));
+        assert!(cache.result_intact(&entry("call_1", 10), &recent, true));
         assert!(
-            !cache.result_intact(&entry("call_9", 10), &recent),
+            !cache.result_intact(&entry("call_9", 10), &recent, true),
             "missing (compacted) result"
         );
         // Four user turns after the result: older than keep_last_n_turns.
         let mut aged = vec![user(), tool_result("call_1")];
         aged.extend((0..4).map(|_| user()));
         assert!(
-            cache.result_intact(&entry("call_1", 10), &aged),
+            cache.result_intact(&entry("call_1", 10), &aged, true),
             "small results are never soft-trimmed"
         );
         assert!(
-            !cache.result_intact(&entry("call_1", 5000), &aged),
+            !cache.result_intact(&entry("call_1", 5000), &aged, true),
             "large result would be soft-trimmed"
         );
-        let mut ancient = vec![user(), tool_result("call_1")];
-        ancient.extend((0..11).map(|_| user()));
+        // Ten turns old, but the pruner's edge has not moved yet (12 turns, 12 % 5 = 2 added to every limit).
+        let mut before_the_step = vec![user(), tool_result("call_1")];
+        before_the_step.extend((0..11).map(|_| user()));
         assert!(
-            !cache.result_intact(&entry("call_1", 10), &ancient),
+            cache.result_intact(&entry("call_1", 10), &before_the_step, true),
+            "the pruner has not cleared it yet"
+        );
+        // Fourteen turns after it: the pruner's limits step by the turn count mod 5 (here 15 % 5 = 0).
+        let mut ancient = vec![user(), tool_result("call_1")];
+        ancient.extend((0..14).map(|_| user()));
+        assert!(
+            !cache.result_intact(&entry("call_1", 10), &ancient, true),
             "hard-cleared"
         );
         let off = ReadDedupeCache::new(PruneMirror::disabled());
         assert!(
-            off.result_intact(&entry("call_1", 5000), &ancient),
+            off.result_intact(&entry("call_1", 5000), &ancient, true),
             "pruning disabled: intact"
+        );
+    }
+
+    /// Reminders and other runtime items inside one prompt do not age a result, and a request the pruner does not
+    /// run on keeps every result whole: the pruner's own rules, not a stricter copy.
+    #[test]
+    fn only_real_turns_age_a_result_and_an_ungated_request_keeps_it() {
+        let cache = ReadDedupeCache::new(PruneMirror {
+            enabled: true,
+            keep_last_n_turns: 3,
+            soft_trim_threshold: 4000,
+            hard_clear_age_turns: 10,
+        });
+        let reminder = || ConversationItem::user("<system-reminder>batch done</system-reminder>");
+        let mut batches = vec![user(), tool_result("call_1")];
+        batches.extend((0..6).map(|_| reminder()));
+        assert!(
+            cache.result_intact(&entry("call_1", 30_000), &batches, true),
+            "reminders are not turns"
+        );
+        let mut aged = vec![user(), tool_result("call_1")];
+        aged.extend((0..4).map(|_| user()));
+        assert!(!cache.result_intact(&entry("call_1", 30_000), &aged, true));
+        assert!(
+            cache.result_intact(&entry("call_1", 30_000), &aged, false),
+            "under the 50% gate nothing is trimmed"
+        );
+    }
+
+    #[test]
+    fn the_gate_needs_the_tools_and_window_and_has_headroom() {
+        let conversation = vec![ConversationItem::user("x".repeat(4_000))];
+        let window = std::num::NonZeroU64::new(2_400);
+        assert!(prune_may_run(&conversation, None, window));
+        assert!(prune_may_run(&conversation, Some(&[][..]), None));
+        let tokens = fuigo_chat_state::estimate_request_tokens(&conversation, &[]);
+        let roomy = std::num::NonZeroU64::new(tokens * 4);
+        assert!(!prune_may_run(&conversation, Some(&[][..]), roomy));
+        let close = std::num::NonZeroU64::new(tokens * 2 + tokens / 10);
+        assert!(
+            prune_may_run(&conversation, Some(&[][..]), close),
+            "within a quarter of the gate"
         );
     }
 

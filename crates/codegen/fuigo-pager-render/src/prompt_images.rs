@@ -552,6 +552,56 @@ pub struct InlineMediaInfo {
     pub is_video: bool,
     /// Alt text / description from the markdown `![alt](path)` syntax.
     pub alt_text: String,
+    /// The file's version when its row claimed it (local previews only); see [`MediaKey`].
+    pub version: Option<FileVersion>,
+}
+
+impl InlineMediaInfo {
+    /// The key of this media's terminal image, bytes and failed loads.
+    pub fn key(&self) -> MediaKey {
+        MediaKey {
+            path: self.path.clone(),
+            version: self.version,
+        }
+    }
+}
+
+/// A file's size and modification time: a rewrite of the file is a new version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileVersion {
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+impl FileVersion {
+    /// `None` when the platform reports no modification time.
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+        })
+    }
+
+    pub fn of(path: &std::path::Path) -> Option<Self> {
+        Self::from_metadata(&std::fs::metadata(path).ok()?)
+    }
+}
+
+/// What one inline image is known by: its path, plus the version a local preview's row claimed. A file rewritten and
+/// shown again in a later row (a screenshot taken and Read again) is another image; the earlier row keeps its own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MediaKey {
+    pub path: PathBuf,
+    pub version: Option<FileVersion>,
+}
+
+impl From<PathBuf> for MediaKey {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            version: None,
+        }
+    }
 }
 
 use fuigo_shared::clipboard::mime_to_extension;
@@ -1764,6 +1814,8 @@ pub struct ScrollbackImageRef {
     pub dimensions: Option<(u32, u32)>,
     /// Alt text from the `![alt](path)` markdown syntax (empty for bare paths).
     pub alt_text: String,
+    /// Set by [`claim_local_preview`]: the file's version that row shows.
+    pub version: Option<FileVersion>,
 }
 
 impl ScrollbackImageRef {
@@ -1776,6 +1828,7 @@ impl ScrollbackImageRef {
             height,
             is_video: false,
             alt_text: self.alt_text.clone(),
+            version: self.version,
         })
     }
 
@@ -1810,6 +1863,7 @@ impl ScrollbackImageRef {
             path,
             dimensions,
             alt_text,
+            version: None,
         })
     }
 }
@@ -1895,6 +1949,341 @@ pub fn extract_image_refs(text: &str) -> Vec<ScrollbackImageRef> {
     }
 
     refs
+}
+
+/// Image types a local preview shows (the MCP preview's decoder set).
+const LOCAL_PREVIEW_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+/// Largest local preview file, as for a saved MCP preview.
+const LOCAL_PREVIEW_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Largest local preview side in pixels, as for a saved MCP preview.
+const LOCAL_PREVIEW_MAX_SIDE: u32 = 8192;
+/// Most previews one answer shows, as for one MCP result.
+const LOCAL_PREVIEW_MAX_IMAGES: usize = 5;
+/// Most distinct image names one answer may make the scanner open: each try reads a file of up to 32 MiB.
+const LOCAL_PREVIEW_MAX_TRIES: usize = 10;
+
+#[cfg(test)]
+thread_local! {
+    /// Files `local_image_preview_in` was asked to open on this thread (tests count probes, not time).
+    static PREVIEW_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A local image file the Read tool opens or an answer links, as a thumbnail: a png, jpg, gif or webp regular file
+/// inside the session's workspace `cwd` or a temp folder (symlinks and `..` resolved first), within the MCP preview
+/// limits. A relative path is taken from `cwd`. `None` for anything else, so the row keeps its text.
+pub fn local_image_preview(
+    path: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Option<ScrollbackImageRef> {
+    let mut roots = vec![std::env::temp_dir()];
+    if cfg!(unix) {
+        roots.push(PathBuf::from("/tmp"));
+    }
+    local_image_preview_in(path, cwd, &roots)
+}
+
+fn local_image_preview_in(
+    path: &std::path::Path,
+    cwd: &std::path::Path,
+    temp_roots: &[PathBuf],
+) -> Option<ScrollbackImageRef> {
+    #[cfg(test)]
+    PREVIEW_PROBES.with(|c| c.set(c.get() + 1));
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !LOCAL_PREVIEW_EXTENSIONS.contains(&ext.as_str()) || is_network_path(path) {
+        return None;
+    }
+    let file = dunce::canonicalize(cwd.join(path)).ok()?;
+    let inside = std::iter::once(cwd)
+        .chain(temp_roots.iter().map(PathBuf::as_path))
+        .filter_map(|root| dunce::canonicalize(root).ok())
+        .any(|root| file.starts_with(root));
+    if !inside || std::fs::metadata(&file).ok()?.len() > LOCAL_PREVIEW_MAX_BYTES {
+        return None;
+    }
+    let image = ScrollbackImageRef::from_path(file)?;
+    let (w, h) = image.dimensions?;
+    (w <= LOCAL_PREVIEW_MAX_SIDE && h <= LOCAL_PREVIEW_MAX_SIDE).then_some(image)
+}
+
+/// Every path a local preview has claimed, for [`local_preview_path_unchanged`].
+fn claimed_preview_paths() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    use std::sync::{LazyLock, Mutex};
+    static PATHS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+        LazyLock::new(Mutex::default);
+    &PATHS
+}
+
+/// Give `image` to the row `owner` of the transcript whose claims are `claims`; `None` when another row already shows
+/// this version of the file. Terminal image ids are keyed by [`MediaKey`], so a second row placing the same version
+/// would move the first row's image away and leave blank rows. A rewritten file is a new version, and the row that
+/// shows it gets its own image. In a replay of history the later row takes the claim, and the row that held it is
+/// returned: every replayed row sees today's file, and only the last one that named it can have shown this content.
+pub fn claim_local_preview<T: Copy + PartialEq>(
+    claims: &mut std::collections::HashMap<MediaKey, T>,
+    mut image: ScrollbackImageRef,
+    owner: T,
+    replay: bool,
+) -> Option<(ScrollbackImageRef, Option<T>)> {
+    image.version = FileVersion::of(&image.path);
+    let key = MediaKey {
+        path: image.path.clone(),
+        version: image.version,
+    };
+    claimed_preview_paths()
+        .lock()
+        .ok()?
+        .insert(image.path.clone());
+    let held = *claims.entry(key.clone()).or_insert(owner);
+    if held == owner {
+        return Some((image, None));
+    }
+    if !replay {
+        return None;
+    }
+    claims.insert(key, owner);
+    Some((image, Some(held)))
+}
+
+/// Whether a claimed local preview still resolves to the file that was checked against the allowed folders.
+pub fn local_preview_path_unchanged(path: &std::path::Path) -> bool {
+    // Fail closed when the registry is unreadable. Only claimed paths (any version) are checked: other inline images are not local previews.
+    let claimed = claimed_preview_paths()
+        .lock()
+        .map(|paths| paths.contains(path))
+        .unwrap_or(true);
+    !claimed || dunce::canonicalize(path).is_ok_and(|now| now == path)
+}
+
+fn has_preview_extension(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| LOCAL_PREVIEW_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The local images an answer names (a markdown image or link target, a backticked or bare path, `file://` too), as
+/// thumbnails through [`local_image_preview`]; at most [`LOCAL_PREVIEW_MAX_IMAGES`], each file once, and at most
+/// [`LOCAL_PREVIEW_MAX_TRIES`] distinct image names opened, each name once. URLs are skipped.
+pub fn local_image_previews(text: &str, cwd: &std::path::Path) -> Vec<ScrollbackImageRef> {
+    use std::sync::LazyLock;
+    // Each word between link, code and quote delimiters; the extension check comes before any file access
+    static WORD_RE: LazyLock<Option<regex::Regex>> =
+        LazyLock::new(|| regex::Regex::new(r#"(?:^|[\s(<\[`"'])([^\s()<>\[\]`"']+)"#).ok());
+    let mut previews: Vec<ScrollbackImageRef> = Vec::new();
+    let Some(word_re) = WORD_RE.as_ref() else {
+        return previews;
+    };
+    // Names already opened: each try reads a file of up to 32 MiB on the UI thread, so a repeat costs nothing and the tries are capped
+    let mut tried = std::collections::HashSet::new();
+    for cap in word_re.captures_iter(text) {
+        let Some(found) = cap.get(1) else { continue };
+        let raw = found
+            .as_str()
+            .trim_start_matches('*')
+            .trim_end_matches(['*', '.', ',', ':', ';', '!', '?']);
+        let raw = raw.strip_prefix("file://").unwrap_or(raw);
+        if raw.contains("://") || !has_preview_extension(raw) || !tried.insert(raw) {
+            continue;
+        }
+        if tried.len() > LOCAL_PREVIEW_MAX_TRIES {
+            break;
+        }
+        if let Some(image) = local_image_preview(std::path::Path::new(raw), cwd)
+            && !previews.iter().any(|p| p.path == image.path)
+        {
+            previews.push(image);
+            if previews.len() == LOCAL_PREVIEW_MAX_IMAGES {
+                break;
+            }
+        }
+    }
+    previews
+}
+
+#[cfg(test)]
+mod local_preview_tests {
+    use super::*;
+
+    fn png(path: &std::path::Path, w: u32, h: u32) {
+        image::RgbaImage::from_pixel(w, h, image::Rgba([9, 8, 7, 255]))
+            .save_with_format(path, image::ImageFormat::Png)
+            .unwrap();
+    }
+
+    #[test]
+    fn answer_link_to_a_workspace_png_is_previewed() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir(ws.path().join("shots")).unwrap();
+        png(&ws.path().join("shots/home.png"), 32, 16);
+        let text = "Saved the page as [screenshot](shots/home.png).";
+        let found = local_image_previews(text, ws.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].dimensions, Some((32, 16)));
+        for text in [
+            "Saved to `./shots/home.png`.",
+            "![home](shots/home.png)",
+            &format!("See {}", ws.path().join("shots/home.png").display()),
+            &format!("<file://{}>", ws.path().join("shots/home.png").display()),
+        ] {
+            assert_eq!(local_image_previews(text, ws.path()).len(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn paths_outside_the_roots_urls_and_other_types_are_not_previewed() {
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let outside = base.path().join("outside.png");
+        png(&outside, 8, 8);
+        png(&ws.join("in.bmp"), 8, 8);
+        let none: &[PathBuf] = &[];
+        assert!(local_image_preview_in(&outside, &ws, none).is_none());
+        assert!(
+            local_image_preview_in(std::path::Path::new("../outside.png"), &ws, none).is_none()
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("link.png")).unwrap();
+            assert!(local_image_preview_in(std::path::Path::new("link.png"), &ws, none).is_none());
+        }
+        assert!(local_image_preview_in(std::path::Path::new("in.bmp"), &ws, none).is_none());
+        // A temp root admits the same file
+        assert!(local_image_preview_in(&outside, &ws, &[base.path().to_path_buf()]).is_some());
+        assert!(local_image_previews("![x](https://example.com/a.png)", &ws).is_empty());
+    }
+
+    #[test]
+    fn a_file_previews_in_one_row_only() {
+        let ws = tempfile::tempdir().unwrap();
+        png(&ws.path().join("once.png"), 4, 4);
+        let image = || local_image_preview(std::path::Path::new("once.png"), ws.path()).unwrap();
+        let claims = &mut Default::default();
+        assert!(claim_local_preview(claims, image(), "read-1", false).is_some());
+        assert!(
+            claim_local_preview(claims, image(), "read-1", false).is_some(),
+            "the same row redraws"
+        );
+        assert!(
+            claim_local_preview(claims, image(), "answer-2", false).is_none(),
+            "a second row keeps text"
+        );
+        let (_, displaced) = claim_local_preview(claims, image(), "read-3", true)
+            .expect("in a replay the later row takes it");
+        assert_eq!(displaced, Some("read-1"));
+    }
+
+    /// Screenshot, Read, rewrite, Read again: the rewritten file shows in the later row, and each version stays in one row.
+    #[test]
+    fn a_rewritten_file_previews_again_in_a_later_row() {
+        let ws = tempfile::tempdir().unwrap();
+        let path = ws.path().join("shot.png");
+        png(&path, 4, 4);
+        let image = || local_image_preview(std::path::Path::new("shot.png"), ws.path()).unwrap();
+        let claims = &mut Default::default();
+        let (first, _) = claim_local_preview(claims, image(), "read-v1", false).unwrap();
+        assert!(
+            claim_local_preview(claims, image(), "read-v2", false).is_none(),
+            "an unchanged file stays in its first row"
+        );
+        // Another size, so the version moves even where the clock is too coarse to
+        png(&path, 40, 40);
+        let (second, _) = claim_local_preview(claims, image(), "read-v2", false)
+            .expect("the rewritten file shows in the later row");
+        assert_ne!(first.version, second.version);
+        assert_ne!(
+            first.inline_media_info().unwrap().key(),
+            second.inline_media_info().unwrap().key(),
+            "two rows, two images"
+        );
+        assert!(
+            claim_local_preview(claims, image(), "answer-v2", false).is_none(),
+            "the new version stays in one row too"
+        );
+    }
+
+    #[test]
+    fn an_oversized_image_is_not_previewed() {
+        let ws = tempfile::tempdir().unwrap();
+        png(&ws.path().join("wide.png"), LOCAL_PREVIEW_MAX_SIDE + 1, 1);
+        png(&ws.path().join("ok.png"), LOCAL_PREVIEW_MAX_SIDE, 1);
+        assert!(local_image_preview(std::path::Path::new("wide.png"), ws.path()).is_none());
+        assert!(local_image_preview(std::path::Path::new("ok.png"), ws.path()).is_some());
+    }
+
+    #[test]
+    fn one_answer_shows_at_most_five_previews_each_once() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut text = String::from("a.png and `a.png` ");
+        for i in 0..7 {
+            png(&ws.path().join(format!("{i}.png")), 4, 4);
+            text.push_str(&format!("{i}.png "));
+        }
+        png(&ws.path().join("a.png"), 4, 4);
+        let found = local_image_previews(&text, ws.path());
+        assert_eq!(found.len(), LOCAL_PREVIEW_MAX_IMAGES);
+        assert!(found[0].path.ends_with("a.png") && !found[1].path.ends_with("a.png"));
+    }
+
+    /// (files opened, previews found) for one answer.
+    fn probes_for(text: &str, cwd: &std::path::Path) -> (usize, usize) {
+        PREVIEW_PROBES.with(|c| c.set(0));
+        let found = local_image_previews(text, cwd).len();
+        (PREVIEW_PROBES.with(std::cell::Cell::get), found)
+    }
+
+    /// M1: a name that fails is not opened again at every later mention.
+    #[test]
+    fn an_image_named_forty_times_is_opened_once() {
+        let ws = tempfile::tempdir().unwrap();
+        png(&ws.path().join("wide.png"), LOCAL_PREVIEW_MAX_SIDE + 1, 1);
+        assert_eq!(probes_for(&"wide.png ".repeat(40), ws.path()), (1, 0));
+    }
+
+    /// M1: spellings of one file (`./x.png`, `././x.png`, ...) are distinct names, so the tries per answer are capped.
+    #[test]
+    fn forty_spellings_of_one_image_are_capped() {
+        let ws = tempfile::tempdir().unwrap();
+        png(&ws.path().join("x.png"), 4, 4);
+        let text = (1..=40)
+            .map(|k| format!("{}x.png", "./".repeat(k)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(probes_for(&text, ws.path()), (LOCAL_PREVIEW_MAX_TRIES, 1));
+    }
+
+    /// M1: plain words do not use up the tries: an image named after fifty of them still shows.
+    #[test]
+    fn an_image_named_after_many_plain_words_is_still_found() {
+        let ws = tempfile::tempdir().unwrap();
+        png(&ws.path().join("late.png"), 4, 4);
+        let text = format!("{}late.png", "word ".repeat(50));
+        assert_eq!(probes_for(&text, ws.path()), (1, 1));
+    }
+
+    /// L1: a claimed path whose folder was swapped for a symlink to somewhere else is not read at draw time.
+    #[cfg(unix)]
+    #[test]
+    fn a_claimed_path_swapped_for_a_symlink_is_not_read() {
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("ws");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        png(&ws.join("sub/swap.png"), 4, 4);
+        png(&outside.join("swap.png"), 5, 5);
+        let image = local_image_preview(std::path::Path::new("sub/swap.png"), &ws).unwrap();
+        let claims = &mut Default::default();
+        let (claimed, _) = claim_local_preview(claims, image, "read-l1", false).unwrap();
+        assert!(local_preview_path_unchanged(&claimed.path));
+        std::fs::rename(ws.join("sub"), ws.join("sub-gone")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("sub")).unwrap();
+        assert!(!local_preview_path_unchanged(&claimed.path));
+        assert!(local_preview_path_unchanged(
+            &outside.join("never-claimed.png")
+        ));
+    }
 }
 
 // -------------------------------------------------------------------------

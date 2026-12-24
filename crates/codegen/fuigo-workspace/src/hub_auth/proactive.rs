@@ -123,6 +123,8 @@ pub struct ProactiveOidcParams {
     pub expires_at: Option<DateTime<Utc>>,
     pub refresh: ProactiveRefreshConfig,
     pub on_refresh: Option<OnRefreshCallback>,
+    /// The stored login to re-read before an exchange (another process may have rotated the token); `None` keeps the in-memory chain only.
+    pub disk: Option<super::AuthDisk>,
 }
 
 struct PersistGate {
@@ -138,6 +140,7 @@ struct Inner {
     cfg: ProactiveRefreshConfig,
     on_refresh: Option<OnRefreshCallback>,
     persist: Arc<PersistGate>,
+    disk: Option<super::AuthDisk>,
 }
 
 struct RefreshOutcome {
@@ -233,7 +236,11 @@ impl ProactiveOidcAuthProvider {
                 seq: AtomicU64::new(0),
                 lock: parking_lot::Mutex::new(()),
             }),
+            disk: params.disk,
         });
+        if let Some(disk) = &inner.disk {
+            disk.note(&params.refresh_token);
+        }
         if !enabled {
             REFRESH_TOTAL
                 .with_label_values(&[OUTCOME_SKIPPED_DISABLED])
@@ -307,6 +314,8 @@ async fn refresh_loop(inner: Arc<Inner>, mut refresh_token: String, cancel: Canc
     let mut fail_attempt: u32 = 0;
     let mut exhausted = false;
     let mut pending: Option<(Duration, Option<f64>)> = None;
+    // The token an adoption replaced, until the adopted one is accepted: an `auth.json` restored from a backup holds a spent one
+    let mut previous: Option<String> = None;
     loop {
         let (sleep_for, jitter_secs) = match pending.take() {
             Some(scheduled) => scheduled,
@@ -323,6 +332,12 @@ async fn refresh_loop(inner: Arc<Inner>, mut refresh_token: String, cancel: Canc
             () = tokio::time::sleep(sleep_for) => {}
         }
 
+        // A sibling process may have rotated the token since this loop last looked; sending the spent one ends the login
+        if adopt_sibling_rotation(&inner, &mut refresh_token, &mut previous).await {
+            pending = None;
+            continue;
+        }
+
         let started = Instant::now();
         let result = tokio::select! {
             biased;
@@ -331,6 +346,7 @@ async fn refresh_loop(inner: Arc<Inner>, mut refresh_token: String, cancel: Canc
         };
         match result {
             Ok(outcome) => {
+                previous = None;
                 if let Some(rt) = outcome.new_refresh_token {
                     refresh_token = rt;
                 }
@@ -359,9 +375,27 @@ async fn refresh_loop(inner: Arc<Inner>, mut refresh_token: String, cancel: Canc
                 }
                 if let Some(rt) = error.new_refresh_token.clone() {
                     refresh_token = rt;
+                    previous = None;
                 }
                 let duration_secs = started.elapsed().as_secs_f64();
                 REFRESH_DURATION.observe(duration_secs);
+                // The IdP can reject a token a sibling replaced while this exchange was in flight: look at the disk again,
+                // a few times, since the sibling saves only after its own exchange returns
+                if error.terminal
+                    && adopt_after_rejection(&inner, &mut refresh_token, &mut previous, &cancel)
+                        .await
+                {
+                    pending = Some((Duration::ZERO, None));
+                    continue;
+                }
+                // One try only: `take` leaves nothing to fall back to
+                if error.terminal
+                    && let Some(token) = previous.take()
+                {
+                    refresh_token = token;
+                    pending = Some((Duration::ZERO, None));
+                    continue;
+                }
                 if error.terminal {
                     REFRESH_TOTAL
                         .with_label_values(&[OUTCOME_FAILED_TERMINAL])
@@ -406,6 +440,67 @@ async fn refresh_loop(inner: Arc<Inner>, mut refresh_token: String, cancel: Canc
             }
         }
     }
+}
+
+/// Reads of `auth.json` after a rejection, and the pause between them: a sibling that won the exchange saves its token
+/// a moment after the IdP answered it.
+const REJECTION_DISK_READS: u32 = 4;
+const REJECTION_DISK_READ_GAP: Duration = Duration::from_millis(500);
+
+/// [`adopt_sibling_rotation`] retried over a short bounded wait. `false` when nothing was adopted or the loop was cancelled.
+async fn adopt_after_rejection(
+    inner: &Inner,
+    refresh_token: &mut String,
+    previous: &mut Option<String>,
+    cancel: &CancellationToken,
+) -> bool {
+    for read in 0..REJECTION_DISK_READS {
+        if read > 0 {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                () = tokio::time::sleep(REJECTION_DISK_READ_GAP) => {}
+            }
+        }
+        if adopt_sibling_rotation(inner, refresh_token, previous).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Adopt what a sibling process stored for this login: its refresh token, and its access token when that lives longer than ours.
+/// Returns `true` when something was adopted. A token this process already held is never adopted, so a disk that only
+/// lags this process (an unsaved write) is not mistaken for a rotation.
+async fn adopt_sibling_rotation(
+    inner: &Inner,
+    refresh_token: &mut String,
+    previous: &mut Option<String>,
+) -> bool {
+    let Some(disk) = inner.disk.clone() else {
+        return false;
+    };
+    let reader = disk.clone();
+    let Some(found) = tokio::task::spawn_blocking(move || reader.read_foreign())
+        .await
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    disk.note(&found.refresh_token);
+    *previous = Some(std::mem::replace(refresh_token, found.refresh_token));
+    let snapshot = inner.snapshot.load();
+    if found.expires_at > snapshot.expires_at {
+        fuigo_secrets::sent_credentials::record(&found.access_token);
+        inner.snapshot.store(Arc::new(TokenSnapshot {
+            access_token: Arc::from(found.access_token),
+            expires_at: found.expires_at,
+            observed_ttl: snapshot.observed_ttl,
+        }));
+    }
+    tracing::info!("adopted the refresh token another process stored in auth.json");
+    true
 }
 
 fn next_sleep(inner: &Inner, fail_attempt: u32) -> (Duration, Option<f64>) {
@@ -594,6 +689,9 @@ async fn do_refresh(inner: &Inner, refresh_token: &str) -> Result<RefreshOutcome
     };
     let lead_secs = previous_expires_at.map(|exp| (exp - now).num_milliseconds() as f64 / 1000.0);
 
+    if let (Some(disk), Some(rt)) = (&inner.disk, &tokens.refresh_token) {
+        disk.note(rt);
+    }
     persist_refresh_event(
         inner,
         &tokens.access_token,

@@ -72,6 +72,7 @@ async fn selection_applies_to_the_sampling_config_and_is_persisted() {
                         SwitchContextWindow::Set(Some(w(400_000))),
                         &[100_000, 400_000],
                     ),
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -115,6 +116,7 @@ async fn a_window_the_model_does_not_list_is_refused_and_forgotten() {
                         SwitchContextWindow::Set(Some(w(400_000))),
                         &[100_000, 400_000],
                     ),
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -133,6 +135,7 @@ async fn a_window_the_model_does_not_list_is_refused_and_forgotten() {
                         SwitchContextWindow::Set(Some(w(900_000))),
                         &[100_000, 400_000],
                     ),
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -168,6 +171,7 @@ async fn a_plain_switch_carries_the_selection_only_while_the_new_model_lists_it(
                         SwitchContextWindow::Set(Some(w(400_000))),
                         &[100_000, 400_000],
                     ),
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -182,6 +186,7 @@ async fn a_plain_switch_carries_the_selection_only_while_the_new_model_lists_it(
                     true,
                     85.into(),
                     switch(SwitchContextWindow::Preserve, &[200_000, 400_000]),
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -197,6 +202,7 @@ async fn a_plain_switch_carries_the_selection_only_while_the_new_model_lists_it(
                     true,
                     85.into(),
                     switch(SwitchContextWindow::Preserve, &[128_000]),
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -231,6 +237,7 @@ async fn selected_window_is_the_compaction_basis_and_survives_server_overflow_ru
                         SwitchContextWindow::Set(Some(w(400_000))),
                         &[100_000, 400_000],
                     ),
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -289,6 +296,7 @@ async fn switch_threshold(
             true,
             threshold,
             switch(selection, &[256_000, 1_000_000, 2_000_000]),
+            None,
         )
         .await
         .unwrap();

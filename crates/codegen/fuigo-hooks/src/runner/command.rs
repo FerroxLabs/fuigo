@@ -11,7 +11,7 @@
 )]
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use fuigo_tools::util::ProcessGroup;
@@ -35,6 +35,12 @@ pub(crate) const MAX_OUTPUT_BYTES: usize =
     CAPTURE_HEADROOM_OVER_REPLACEMENT * MAX_HOOK_OUTPUT_REPLACEMENT_CHARS;
 
 const GATE_EXIT_CODE: i32 = 2;
+
+/// How long after a hook's own process exits its output is still read while a background child holds it open (the value
+/// Claude Code documents). The hook's remaining timeout shortens it, down to [`MIN_EXIT_GRACE`].
+const EXIT_GRACE: Duration = Duration::from_secs(10);
+/// Enough to collect what the hook wrote just before it exited at the end of its timeout.
+const MIN_EXIT_GRACE: Duration = Duration::from_millis(250);
 
 /// Killpg's a hook's process group unless the hook ran to completion.
 ///
@@ -213,12 +219,7 @@ pub(super) async fn run_command_hook_recording_env_file(
     let child_env = crate::env_expand::hook_child_env(
         Some(&command_str),
         &spec.extra_env,
-        !matches!(
-            crate::config::hook_origin(spec),
-            crate::config::HookOrigin::ProjectFile
-                | crate::config::HookOrigin::Plugin
-                | crate::config::HookOrigin::Agent
-        ),
+        crate::config::may_name_credentials(spec),
     );
 
     // The base command as (program, args, fixed env), so it can be rebuilt for the
@@ -262,7 +263,8 @@ pub(super) async fn run_command_hook_recording_env_file(
         }
     };
     #[cfg(unix)]
-    let env_root = Cow::Borrowed(ctx.workspace_root);
+    let env_root: Cow<'_, std::ffi::OsStr> =
+        Cow::Owned(fuigo_paths::path_from_key(ctx.workspace_root).into_os_string());
 
     let env_file = if spec.handler_type == crate::config::HandlerType::Command
         && super::accepts_changes(envelope.hook_event_name)
@@ -284,19 +286,20 @@ pub(super) async fn run_command_hook_recording_env_file(
         || tokio::process::Command::new(&program),
         |cmd, _hook| {
             // P189: spawn_placed has already registered the placement as the first pre_exec
-            // (apply_shell_environment_policy, detach_command and restrict_child_network all register one).
+            // (apply_shell_environment_policy, detach_command and restrict_hook_command all register one).
             cmd.args(&base_args).envs(base_env.iter().copied());
             fuigo_tools::util::apply_shell_environment_policy(cmd, None);
             fuigo_tools::util::detach_command(cmd);
-            fuigo_sandbox::child_net::restrict_child_network(cmd);
+            fuigo_sandbox::child_net::restrict_hook_command(cmd);
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
-                .current_dir(match envelope.hook_event_name {
+                // The session records its folder as key text: a folder whose name is not UTF-8 is opened by its real path.
+                .current_dir(fuigo_paths::path_from_key(match envelope.hook_event_name {
                     crate::event::HookEventName::CwdChanged
                     | crate::event::HookEventName::FileChanged => &envelope.cwd,
                     _ => ctx.workspace_root,
-                })
+                }))
                 // SECURITY: extra_env is applied before the FUIGO_* identity vars so a hook cannot spoof them. It is applied
                 // after `apply_shell_environment_policy`, which strips `FUIGO_API_KEY` by name, so the key reaches this child
                 // only through `child_env`, i.e. when this hook's config names it (P70a).
@@ -304,8 +307,8 @@ pub(super) async fn run_command_hook_recording_env_file(
                 .env("FUIGO_HOOK_EVENT", envelope.hook_event_name.to_string())
                 .env("FUIGO_HOOK_NAME", &spec.name)
                 .env("FUIGO_SESSION_ID", ctx.session_id)
-                .env("FUIGO_WORKSPACE_ROOT", env_root.as_ref())
-                .env("CLAUDE_PROJECT_DIR", env_root.as_ref())
+                .env("FUIGO_WORKSPACE_ROOT", &*env_root)
+                .env("CLAUDE_PROJECT_DIR", &*env_root)
                 .kill_on_drop(true);
             for name in ["FUIGO_ENV_FILE", "CLAUDE_ENV_FILE"] {
                 if let Some((file, _)) = &env_file {
@@ -373,25 +376,53 @@ pub(super) async fn run_command_hook_recording_env_file(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let timeout = Duration::from_millis(spec.timeout_ms);
-    let result = tokio::time::timeout(timeout, async move {
-        let write = async {
-            if let Some(mut stdin) = stdin {
-                let _ = stdin.write_all(stdin_json.as_bytes()).await;
-            }
-        };
-        let (_, stdout, stderr, status) = tokio::join!(
-            write,
-            read_capped(stdout_pipe),
-            read_capped(stderr_pipe),
-            child.wait()
-        );
-        Ok::<_, std::io::Error>(std::process::Output {
-            status: status?,
-            stdout: stdout?,
-            stderr: stderr?,
-        })
-    })
-    .await;
+    let stdout_kept = Captured::default();
+    let stderr_kept = Captured::default();
+    // A task of its own: a background child that keeps the pipes open is still read (and discarded) after the hook is
+    // done, so its next write does not fail.
+    let mut io = tokio::spawn({
+        let (stdout_kept, stderr_kept) = (stdout_kept.clone(), stderr_kept.clone());
+        async move {
+            let write = async {
+                if let Some(mut stdin) = stdin {
+                    let _ = stdin.write_all(stdin_json.as_bytes()).await;
+                }
+            };
+            let (_, stdout, stderr) = tokio::join!(
+                write,
+                read_capped(stdout_pipe, &stdout_kept),
+                read_capped(stderr_pipe, &stderr_kept),
+            );
+            stdout.and(stderr)
+        }
+    });
+    let running = Instant::now();
+    let mut held_open = false;
+    let result = match tokio::time::timeout(timeout, child.wait()).await {
+        Err(elapsed) => Err(elapsed),
+        Ok(Err(e)) => Ok(Err(e)),
+        Ok(Ok(status)) => {
+            let grace = timeout
+                .saturating_sub(running.elapsed())
+                .clamp(MIN_EXIT_GRACE, EXIT_GRACE);
+            let read = match tokio::time::timeout(grace, &mut io).await {
+                Ok(joined) => joined.unwrap_or_else(|e| Err(std::io::Error::other(e))),
+                Err(_) => {
+                    held_open = true;
+                    tracing::warn!(
+                        hook_name = %spec.name,
+                        "hook exited but a background process kept its output open; going on with what it wrote"
+                    );
+                    Ok(())
+                }
+            };
+            Ok(read.map(|()| std::process::Output {
+                status,
+                stdout: std::mem::take(&mut *lock(&stdout_kept)),
+                stderr: std::mem::take(&mut *lock(&stderr_kept)),
+            }))
+        }
+    };
 
     let elapsed = start.elapsed();
 
@@ -458,12 +489,18 @@ pub(super) async fn run_command_hook_recording_env_file(
             );
             // `failClosed`: exit 2 is the gate's own denial; any other way of not exiting 0 is an execution failure
             // that an allowing decision printed before it must not hide.
-            let exec_failure =
-                (exit_code != 0 && exit_code != GATE_EXIT_CODE).then(|| {
-                    match output.status.code() {
-                        Some(code) => format!("hook '{}' failed with exit code {code}", spec.name),
-                        None => format!("hook '{}' was terminated by a signal", spec.name),
-                    }
+            let exec_failure = (exit_code != 0 && exit_code != GATE_EXIT_CODE)
+                .then(|| match output.status.code() {
+                    Some(code) => format!("hook '{}' failed with exit code {code}", spec.name),
+                    None => format!("hook '{}' was terminated by a signal", spec.name),
+                })
+                .or_else(|| {
+                    held_open.then(|| {
+                        format!(
+                            "hook '{}' exited but a background process kept its output open",
+                            spec.name
+                        )
+                    })
                 });
             let result = super::enforce_fail_closed(
                 spec,
@@ -472,6 +509,18 @@ pub(super) async fn run_command_hook_recording_env_file(
                 super::gate_output_flaw(mode, &output.stdout, false, stdout_truncated),
                 exec_failure,
             );
+            // A permission allow skips the prompt, so one from output not read to the end does not count.
+            let result = if held_open
+                && matches!(mode, GateKind::Permission)
+                && matches!(result, HookRunnerResult::Allow { .. })
+            {
+                HookRunnerResult::Failed(format!(
+                    "hook '{}' exited but a background process kept its output open",
+                    spec.name
+                ))
+            } else {
+                result
+            };
             let result = if let Some((file, _dir)) = env_file {
                 collect_exports(file, result)
             } else {
@@ -1623,20 +1672,30 @@ fn parse_post_tool_use_result(
     (HookRunnerResult::PostToolUse { outcome, failure }, elapsed)
 }
 
+/// What was read of a hook's output so far, shared with the task that reads it.
+type Captured = Arc<Mutex<Vec<u8>>>;
+
+fn lock(kept: &Mutex<Vec<u8>>) -> MutexGuard<'_, Vec<u8>> {
+    kept.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Reads a pipe to EOF keeping at most `MAX_OUTPUT_BYTES + 1` bytes (one past the cap, so `truncate_output` still sees
 /// that the cap was exceeded) and discarding the rest as it arrives: a hook that prints without end neither grows
 /// memory nor blocks on a full pipe.
-async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
+async fn read_capped<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    kept: &Mutex<Vec<u8>>,
+) -> std::io::Result<()> {
     let Some(mut pipe) = pipe else {
-        return Ok(Vec::new());
+        return Ok(());
     };
-    let mut kept: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         let n = pipe.read(&mut chunk).await?;
         if n == 0 {
-            return Ok(kept);
+            return Ok(());
         }
+        let mut kept = lock(kept);
         let room = (MAX_OUTPUT_BYTES + 1).saturating_sub(kept.len());
         kept.extend_from_slice(&chunk[..n.min(room)]);
     }
@@ -2598,7 +2657,9 @@ mod tests {
     #[tokio::test]
     async fn read_capped_bounds_what_a_noisy_hook_can_buffer() {
         let flood = tokio::io::repeat(b'x').take(MAX_OUTPUT_BYTES as u64 * 8);
-        let kept = read_capped(Some(flood)).await.unwrap();
+        let kept = Captured::default();
+        read_capped(Some(flood), &kept).await.unwrap();
+        let kept = lock(&kept).clone();
         assert!(
             kept.len() <= MAX_OUTPUT_BYTES + 1,
             "kept {} bytes",
@@ -2608,8 +2669,9 @@ mod tests {
             truncate_output(&kept).1,
             "an over-cap stream is marked truncated"
         );
-        let small = read_capped(Some(&b"ok"[..])).await.unwrap();
-        assert_eq!(small, b"ok");
+        let small = Captured::default();
+        read_capped(Some(&b"ok"[..]), &small).await.unwrap();
+        assert_eq!(*lock(&small), b"ok");
     }
 
     #[test]
@@ -3131,6 +3193,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn subagent_start_observe_output_carries_additional_context() {
+        let mut envelope = make_envelope();
+        envelope.hook_event_name = crate::event::HookEventName::SubagentStart;
+        let ctx = r#"{"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"use staging"}}"#;
+        assert!(matches!(
+            PromptHookJson::observe_success(&envelope, ctx),
+            HookRunnerResult::Allow { additional_context: Some(ref c), .. } if c == "use staging"
+        ));
+        for quiet in [
+            "not json",
+            "",
+            r#"{"hookSpecificOutput":{"additionalContext":"  "}}"#,
+        ] {
+            assert!(
+                matches!(
+                    PromptHookJson::observe_success(&envelope, quiet),
+                    HookRunnerResult::Success
+                ),
+                "{quiet:?}"
+            );
+        }
+    }
+
     fn make_envelope() -> HookEventEnvelope {
         use crate::event::HookPayload;
         HookEventEnvelope {
@@ -3257,6 +3343,118 @@ mod tests {
         assert!(
             matches!(&result, HookRunnerResult::TimedOut(msg) if msg.contains("timed out")),
             "expected a timeout failure, got {result:?}"
+        );
+    }
+
+    fn stop_block_reason(result: &HookRunnerResult) -> Option<String> {
+        match result {
+            HookRunnerResult::Stop(outcome) => outcome.block_reason.clone(),
+            _ => None,
+        }
+    }
+
+    /// A background child that inherits the hook's stdout must not hold the turn for the hook's whole timeout.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_child_holding_stdout_ends_the_wait_after_the_grace_period() {
+        let mut spec =
+            make_shell_spec(r#"sleep 40 & echo '{"decision":"block","reason":"run the tests"}'"#);
+        spec.timeout_ms = 600_000;
+        let (result, elapsed, _) =
+            run_command_hook(&spec, &make_envelope(), &make_ctx(), GateKind::Stop).await;
+        assert_eq!(
+            stop_block_reason(&result).as_deref(),
+            Some("run the tests"),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(25), "waited {elapsed:?}");
+    }
+
+    /// A hook whose timeout is shorter than the grace period still counts as finished once its own process exits, and
+    /// the child it left behind runs on, still able to write to the stdout it inherited.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_child_holding_stdout_neither_times_out_the_hook_nor_dies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("child_done");
+        let mut spec = make_shell_spec(&format!(
+            r#"(sleep 10; echo still writing && echo done > {}) & echo '{{"decision":"block","reason":"kept"}}'"#,
+            marker.display()
+        ));
+        spec.timeout_ms = 3_000;
+        let (result, elapsed, _) =
+            run_command_hook(&spec, &make_envelope(), &make_ctx(), GateKind::Stop).await;
+        assert_eq!(
+            stop_block_reason(&result).as_deref(),
+            Some("kept"),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(8), "waited {elapsed:?}");
+        assert!(!marker.exists(), "the child is still running");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the child must outlive the hook");
+    }
+
+    /// A `failClosed` gate whose output was still open has not been read to the end, so its allow does not count.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_fail_closed_gate_with_its_stdout_held_open_does_not_allow() {
+        let mut spec = make_shell_spec(
+            r#"sleep 10 & echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#,
+        );
+        spec.event = crate::event::HookEventName::PreToolUse;
+        spec.timeout_ms = 3_000;
+        spec.fail_closed = true;
+        let (result, _, _) =
+            run_command_hook(&spec, &make_envelope(), &make_ctx(), GateKind::Tool).await;
+        assert!(
+            matches!(&result, HookRunnerResult::Failed(m) if m.contains("kept its output open")),
+            "{result:?}"
+        );
+    }
+
+    /// A permission allow grants without a prompt, so one from output still held open must not count; a deny does.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_permission_hook_with_its_stdout_held_open_denies_but_does_not_allow() {
+        let run = |behavior: &str| {
+            let mut spec = make_shell_spec(&format!(
+                r#"sleep 10 & echo '{{"hookSpecificOutput":{{"decision":{{"behavior":"{behavior}"}}}}}}'"#
+            ));
+            spec.event = crate::event::HookEventName::PermissionRequest;
+            spec.timeout_ms = 3_000;
+            async move {
+                run_command_hook(&spec, &make_envelope(), &make_ctx(), GateKind::Permission)
+                    .await
+                    .0
+            }
+        };
+        let (allow, deny) = tokio::join!(run("allow"), run("deny"));
+        assert!(
+            matches!(&allow, HookRunnerResult::Failed(m) if m.contains("kept its output open")),
+            "{allow:?}"
+        );
+        assert!(matches!(deny, HookRunnerResult::Deny { .. }), "{deny:?}");
+    }
+
+    /// The grace period starts at the hook's exit: a hook that works for longer than that still has its full timeout.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_slow_hook_keeps_its_full_timeout() {
+        let mut spec =
+            make_shell_spec(r#"sleep 11; echo '{"decision":"block","reason":"slow but done"}'"#);
+        spec.timeout_ms = 60_000;
+        let (result, _, _) =
+            run_command_hook(&spec, &make_envelope(), &make_ctx(), GateKind::Stop).await;
+        assert_eq!(
+            stop_block_reason(&result).as_deref(),
+            Some("slow but done"),
+            "{result:?}"
         );
     }
 

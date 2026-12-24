@@ -243,6 +243,7 @@ fn test_config(base_url: &str) -> SamplerConfig {
         subscription: None,
         subscription_resolver: None,
         header_injector: None,
+        stated_wait_cap: None,
         dispatch_gate: None,
         mtls_cert_dir: None,
         prompt_cache_ttl: None,

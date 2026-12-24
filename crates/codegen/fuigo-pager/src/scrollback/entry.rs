@@ -86,6 +86,9 @@ pub struct ScrollbackEntry {
     /// Raw mode: if true and block has_raw_mode(), render markdown as raw.
     pub raw: bool,
 
+    /// Pictures of this entry that were clicked open: path to the row cap chosen at click time. Empty means all small.
+    pub media_expanded: crate::inline_media_ffmpeg::MediaExpanded,
+
     /// Hook data attached to this entry (only meaningful for ToolCall blocks).
     pub hook_data: Option<super::blocks::tool::ToolCallHookData>,
 
@@ -172,6 +175,7 @@ impl ScrollbackEntry {
             display_mode,
             display_mode_pinned: false,
             raw: false,
+            media_expanded: Default::default(),
             hook_data: None,
             created_at: Some(Local::now()),
             finished_at: None,
@@ -203,6 +207,7 @@ impl ScrollbackEntry {
             display_mode,
             display_mode_pinned: false,
             raw: false,
+            media_expanded: Default::default(),
             hook_data: None,
             created_at: Some(Local::now()),
             finished_at: None,
@@ -247,6 +252,15 @@ impl ScrollbackEntry {
             }
             self.invalidate_cache();
         }
+    }
+
+    /// Grow the picture at `path` to at most `cap` rows, or shrink it back when it is already grown.
+    pub fn toggle_media_expanded(&mut self, path: &std::path::Path, cap: u16) {
+        if self.media_expanded.remove(path).is_none() {
+            self.media_expanded.insert(path.to_path_buf(), cap);
+        }
+        // The cached truncated height includes the picture rows
+        self.invalidate_width_caches();
     }
 
     pub fn display_mode(&self) -> DisplayMode {

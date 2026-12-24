@@ -69,6 +69,11 @@ async fn minimal_flush_left_no_hpad() {
     // Close the dropdown and clear the prompt so quit isn't intercepted
     harness.inject_keys(b"\x1b").expect("esc closes dropdown");
     harness.update(Duration::from_millis(100));
+    // Esc keeps the typed text, so the next prompt would become "/trarun ..."
+    harness
+        .inject_keys(b"\x15")
+        .expect("Ctrl+U clears the prompt");
+    harness.update(Duration::from_millis(100));
 
     // Permission modal: a scripted `run_terminal_command` tool call (no --yolo) opens the permission modal that replaces the prompt
     // Its rows must be flush-left too; previously the whole modal sat at the layout hpad (2 columns in)

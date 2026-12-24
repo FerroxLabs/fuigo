@@ -2,7 +2,7 @@
   "name": "fuigo",
   "displayName": "Fuigo",
   "description": "Fuigo coding agent in VS Code: chat panel, native permission prompts and edits.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "ferroxlabs",
   "license": "Apache-2.0",
   "icon": "media/icon.png",

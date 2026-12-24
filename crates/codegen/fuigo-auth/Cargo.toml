@@ -11,6 +11,7 @@ middleware = ["dep:reqwest-middleware", "dep:http", "dep:fuigo-extra-ca"]
 
 [dependencies]
 fuigo-extra-ca = { workspace = true, optional = true }
+fuigo-secrets = { workspace = true }
 async-trait = { workspace = true }
 http = { workspace = true, optional = true }
 reqwest = { workspace = true }

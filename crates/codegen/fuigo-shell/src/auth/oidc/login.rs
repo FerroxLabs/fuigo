@@ -629,7 +629,7 @@ pub async fn run_login_flow_with_config(
 /// Opens the sign-in page in the user's browser.
 #[cfg(not(test))]
 fn open_browser(url: &str) -> std::io::Result<()> {
-    webbrowser::open(url)
+    crate::auth::open_browser(url)
 }
 /// Test builds never launch a browser: the URL is recorded so a test can observe whether, and with
 /// what, the flow reached this point.

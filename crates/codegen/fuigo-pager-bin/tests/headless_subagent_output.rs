@@ -4,7 +4,7 @@
 use fuigo_test_support::{
     HeadlessResult, InferenceEndpoint, InferenceExpectation, InferenceRequestMatcher,
     MockInferenceServer, ScriptedResponse, TestSandbox, run_headless_in_sandbox,
-    run_headless_in_sandbox_borrowed, sse,
+    run_headless_in_sandbox_borrowed, run_headless_in_sandbox_borrowed_with_env, sse,
 };
 use serde_json::Value;
 
@@ -400,5 +400,65 @@ async fn a_workflow_agents_reply_is_not_in_the_answer() {
             answer.starts_with("Echo: ") && !answer.contains("workflow-agent-says-hi"),
             "{format}: {answer}"
         );
+    }
+}
+
+/// A requirements pin that turns a feature off holds against the environment in `-p`, for the main agent and for a
+/// subagent it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_feature_pinned_off_stays_off_in_print_mode_and_in_its_subagent() {
+    let pins = "[features]\npeer_messaging = false\n[memory]\nenabled = false\n";
+    // Peer messaging is never offered to a subagent, so the child shows memory only.
+    for (requirements, main, child) in [
+        (
+            "",
+            &["send_message", "memory_search"][..],
+            &["memory_search"][..],
+        ),
+        (pins, &[], &[]),
+    ] {
+        let server = MockInferenceServer::start()
+            .await
+            .expect("start the mock inference server");
+        server.preset_allow_access();
+        let _scripted = script_spawn(&server, "call-t", "child-says-hi");
+        let sandbox = TestSandbox::builder().mock_url(server.url()).build();
+        std::fs::write(sandbox.fuigo_home().join("requirements.toml"), requirements)
+            .expect("write the requirements file");
+        let mut cmd = tokio::process::Command::new(pager_binary());
+        cmd.args(["-p", "parent-asks", "--trust", "--yolo"])
+            .current_dir(sandbox.workspace());
+        let env = [("FUIGO_PEER_MESSAGING", "1"), ("FUIGO_MEMORY", "1")];
+        let result = run_headless_in_sandbox_borrowed_with_env(cmd, &sandbox, &env).await;
+        let bodies = server.request_bodies();
+        let offered = |of_child: bool| -> Vec<Vec<&str>> {
+            bodies
+                .iter()
+                .filter(|body| body.to_string().contains("parent-asks") != of_child)
+                .filter_map(|body| {
+                    let names: Vec<&str> = body["tools"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|t| t["function"]["name"].as_str().or(t["name"].as_str()))
+                        .collect();
+                    names.contains(&"read_file").then(|| {
+                        ["send_message", "memory_search"]
+                            .into_iter()
+                            .filter(|tool| names.contains(tool))
+                            .collect()
+                    })
+                })
+                .collect()
+        };
+        for (who, turns, expected) in [
+            ("main", offered(false), main),
+            ("child", offered(true), child),
+        ] {
+            assert!(
+                !turns.is_empty() && turns.iter().all(|tools| tools == expected),
+                "{who}, requirements {requirements:?}: {turns:?}\n{}",
+                result.stderr
+            );
+        }
     }
 }

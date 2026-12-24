@@ -300,3 +300,34 @@ fn remote_slot_problems_warn_while_remote_is_off_and_stop_when_on() {
     // SAFETY: as above.
     unsafe { std::env::remove_var("FUIGO_REMOTE") };
 }
+
+/// The server configs are made only for a profile that write-denies them, are bound from the start, and a linked one is
+/// a warning, never a refusal.
+#[cfg(target_os = "linux")]
+#[test]
+fn server_configs_are_seeded_and_bound_only_with_the_sandbox_on() {
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "hook_write_deny::tests::server_configs_are_seeded_and_bound_only_with_the_sandbox_on",
+    ) else {
+        return;
+    };
+    let lsp = home.join("lsp.json");
+    for profile in [ProfileName::Off, ProfileName::Devbox] {
+        let plan = prepare_hook_write_deny(&profile).unwrap();
+        assert!(matches!(plan, HookWriteDenyPrepare::NotRequired));
+        assert!(!lsp.exists(), "{profile}");
+    }
+    let plan = remote_slot_plan(&home).unwrap();
+    for name in fuigo_config::SPAWN_CONFIG_FILENAMES {
+        let path = home.join(name);
+        assert!(plan.leaves.iter().any(|leaf| leaf.path == path), "{name}");
+    }
+    std::fs::remove_file(&lsp).unwrap();
+    std::os::unix::fs::symlink(home.join("dotfiles.json"), &lsp).unwrap();
+    remote_slot_plan(&home).expect("a linked server config must not stop the sandbox");
+    let warnings = crate::sandbox_config_warnings();
+    assert!(
+        warnings.iter().any(|w| w.contains("lsp.json")),
+        "{warnings:?}"
+    );
+}

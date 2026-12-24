@@ -30,12 +30,12 @@ refuses() { # <name> <stderr-pattern> <command...>: passes when it fails and say
 # ---- fixtures: seven tarballs like the registry serves, and a fake npm over them ----
 FX=$WORK/registry
 mkdir -p "$FX"
-make_fixtures() { # <registry-dir> <version> [<meta optionalDependencies JSON>]: with pins, only the meta tarball
+make_fixtures() { # <registry-dir> <version> [<meta optionalDependencies JSON> [<meta fault>]]: with pins, only the meta tarball
 # shellcheck disable=SC2016 # JavaScript, not shell: the ${...} are template literals
 node -e '
   const fs = require("fs"), path = require("path"), zlib = require("zlib"), crypto = require("crypto");
   const {execFileSync} = require("child_process");
-  const [fx, version, pinsJson] = process.argv.slice(1);
+  const [fx, version, pinsJson, fault, metaDir] = process.argv.slice(1);
   const platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64"];
   // The meta package pins the six exactly, like the real one; a test can pass other pins.
   const pins = pinsJson ? JSON.parse(pinsJson) : Object.fromEntries(platforms.map(p => [`@fuigo/${p}`, version]));
@@ -43,8 +43,16 @@ node -e '
     const base = p ? `fuigo-${p}-${version}` : `fuigo-${version}`;
     const stage = path.join(fx, "stage-" + base, "package");
     fs.mkdirSync(path.join(stage, "bin"), {recursive: true});
+    // The meta package carries the launcher and repository of this checkout, like the real one; a fault breaks one.
+    const repository = {type: "git", url: fault === "repository" ? "git+https://github.com/other/fuigo.git"
+      : "git+https://github.com/FerroxLabs/fuigo.git", directory: "crates/codegen/fuigo-pager/npm/fuigo"};
     fs.writeFileSync(path.join(stage, "package.json"), JSON.stringify(p ? {name: `@fuigo/${p}`, version}
-      : {name: "fuigo", version, optionalDependencies: pins}));
+      : {name: "fuigo", version, repository, optionalDependencies: pins}));
+    if (!p) {
+      for (const f of fs.readdirSync(path.join(metaDir, "bin"))) fs.copyFileSync(path.join(metaDir, "bin", f), path.join(stage, "bin", f));
+      if (fault === "launcher-changed") fs.appendFileSync(path.join(stage, "bin", "fuigo-bootstrap.js"), "\n// changed\n");
+      if (fault === "launcher-extra") fs.writeFileSync(path.join(stage, "bin", "extra.js"), "");
+    }
     if (p) fs.writeFileSync(path.join(stage, "bin", p.startsWith("win32") ? "fuigo.exe.br" : "fuigo.br"),
       zlib.brotliCompressSync(Buffer.from(`executable for ${p}`)));
     execFileSync("tar", ["-czf", path.join(fx, base + ".tgz"), "-C", path.dirname(stage), "package"]);
@@ -52,8 +60,9 @@ node -e '
       "sha512-" + crypto.createHash("sha512").update(fs.readFileSync(path.join(fx, base + ".tgz"))).digest("base64"));
     fs.rmSync(path.dirname(stage), {recursive: true});
   }
-' "$@"
+' "$1" "$2" "${3:-}" "${4:-}" "$META_DIR"
 }
+META_DIR=$(cd "$HERE/../../crates/codegen/fuigo-pager/npm/fuigo" && pwd)
 make_fixtures "$FX" "$VERSION"
 
 make_shim() { # <dir> <registry-dir>
@@ -137,6 +146,18 @@ for pin_case in old:"$(six_pins 1.2.2)" missing:'{"@fuigo/darwin-arm64":"1.2.3"}
   make_fixtures "$WORK/registry-meta-$label" "$VERSION" "${pin_case#*:}"
   make_shim "$WORK/shim-meta-$label" "$WORK/registry-meta-$label"
   refuses "refuses an existing meta package with $label platform pins" "expected the six @fuigo/\\* platform packages pinned to exactly $VERSION" \
+    env PATH="$WORK/shim-meta-$label:$PATH" "$HERE/registry-release-inputs.sh" "$VERSION" "$WORK/meta-$label/bin" "$WORK/meta-$label/npm"
+done
+
+# Its launcher files and repository must be this checkout's: an existing meta package with other bin/ files
+# or another repository would run other code on every user machine.
+for fault_case in launcher-changed:"launcher bin/fuigo-bootstrap.js differs" launcher-extra:"has launcher files" \
+    repository:"repository is"; do
+  label=${fault_case%%:*}
+  cp -R "$FX" "$WORK/registry-meta-$label"
+  make_fixtures "$WORK/registry-meta-$label" "$VERSION" "$(six_pins "$VERSION")" "$label"
+  make_shim "$WORK/shim-meta-$label" "$WORK/registry-meta-$label"
+  refuses "refuses an existing meta package with a $label fault" "${fault_case#*:}" \
     env PATH="$WORK/shim-meta-$label:$PATH" "$HERE/registry-release-inputs.sh" "$VERSION" "$WORK/meta-$label/bin" "$WORK/meta-$label/npm"
 done
 

@@ -568,7 +568,7 @@ pub(super) async fn run_session(
         });
     }
     let _workflow_watch = crate::config::watcher::ProjectDiscoveryWatcher::start(
-        std::path::Path::new(session.session_info.cwd.as_str()),
+        &session.session_info.cwd_path(),
         &crate::util::fuigo_home::fuigo_home(),
     )
     .map(|(mut watcher, mut changes)| {
@@ -651,7 +651,7 @@ pub(super) async fn run_session(
             mcp_state.set_client_event_tx(Some(event_tx));
         }
         let dispatcher_session_id = session.session_info.id.0.to_string();
-        let dispatcher_cwd = std::path::PathBuf::from(session.session_info.cwd.as_str());
+        let dispatcher_cwd = session.session_info.cwd_path();
         let dispatcher_gateway = session.notifications.gateway.clone();
         let dispatcher_mcp_state = Arc::clone(&session.mcp_state);
         let shutdown_state = crate::session::mcp_dispatcher::new_shutdown_state();
@@ -738,6 +738,8 @@ pub(super) async fn run_session(
     // F3-SNAP-14 (R-99): a session that spawns, resumes or loads in a mode other than its stored one stores it before
     // the first command, so the marker never lags the mode the session runs in.
     session.set_permission_mode(None).await;
+    // The as-you-type suggestion in flight: a newer one replaces it.
+    let mut ai_suggest: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         tokio::select! {
                 biased;
@@ -1059,8 +1061,8 @@ pub(super) async fn run_session(
                             session.handle_session_mode(session_mode).await;
                             let _ = responds_to.send(());
                         }
-                        SessionCommand::SetSessionModel { sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, context_window_selection, supported_context_windows, auto, origin_auto, responds_to } => {
-                            let updated_model_id = session.handle_set_session_model(sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, crate::session::ContextWindowSwitch { selection: context_window_selection, supported: supported_context_windows, auto, origin_auto }).await;
+                        SessionCommand::SetSessionModel { sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, context_window_selection, supported_context_windows, auto, origin_auto, catalog_key, responds_to } => {
+                            let updated_model_id = session.handle_set_session_model(sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, crate::session::ContextWindowSwitch { selection: context_window_selection, supported: supported_context_windows, auto, origin_auto }, catalog_key).await;
                             let _ = responds_to.send(updated_model_id);
                         }
                         // Off the actor loop: a switch hook may run up to its timeout, and cancels must still land.
@@ -1074,8 +1076,8 @@ pub(super) async fn run_session(
                             let session = session.clone();
                             tokio::task::spawn_local(async move { session.handle_post_model_switch(switch).await });
                         }
-                        SessionCommand::SetReasoningEffort { effort, stands_in, responds_to } => {
-                            let result = session.handle_set_reasoning_effort(effort, stands_in).await;
+                        SessionCommand::SetReasoningEffort { effort, stands_in, catalog_key, responds_to } => {
+                            let result = session.handle_set_reasoning_effort(effort, stands_in, catalog_key).await;
                             let _ = responds_to.send(result);
                         }
                         SessionCommand::RebuildAgentForDefinition { definition, responds_to } => {
@@ -1200,7 +1202,7 @@ pub(super) async fn run_session(
                             // Report the folder-trust verdict so the flag matches the gated registry built above
                             let project_trusted =
                                 crate::agent::folder_trust::project_scope_allowed(
-                                    std::path::Path::new(&session.session_info.cwd),
+                                    &session.session_info.cwd_path(),
                                 );
 
                             let _ = respond_to.send(fuigo_hooks_plugins_types::HooksListResponse {
@@ -1473,7 +1475,7 @@ pub(super) async fn run_session(
                         SessionCommand::RefreshSkillBaseline => {
                             let s = session.clone();
                             tokio::task::spawn_local(async move {
-                                let cwd = s.tool_context.cwd.as_path().to_string_lossy();
+                                let cwd = s.tool_context.cwd.key();
                                 let skills_config = crate::util::config::load_config().await.skills;
                                 let pr = s.plugin_registry.borrow().clone();
                                 let project_trusted = crate::agent::folder_trust::project_scope_allowed(
@@ -1571,6 +1573,12 @@ pub(super) async fn run_session(
                         SessionCommand::GetRewindPoints { respond_to } => {
                             let response = session.get_rewind_points().await;
                             let _ = respond_to.send(response);
+                        }
+                        SessionCommand::RewindUndo { run, respond_to } => {
+                            let s = session.clone();
+                            tokio::task::spawn_local(async move {
+                                let _ = respond_to.send(s.handle_rewind_undo(run).await);
+                            });
                         }
                         SessionCommand::GetRewindFileCounts { respond_to } => {
                             let _ = respond_to.send(session.rewind_file_counts().await);
@@ -1815,7 +1823,7 @@ pub(super) async fn run_session(
                             for notice in crate::session::agent_mcp::apply_agent_mcp_overlay(
                                 &mut mcp_servers,
                                 session.agent.borrow().definition(),
-                                std::path::Path::new(&session.session_info.cwd),
+                                &session.session_info.cwd_path(),
                             ) {
                                 session.tell_config_notice(notice);
                             }
@@ -1995,7 +2003,7 @@ pub(super) async fn run_session(
 
                             let session_for_mcp = session.clone();
                             let sname = server_name.clone();
-                            let session_cwd = session.session_info.cwd.clone();
+                            let session_cwd = session.session_info.cwd_path();
                             tokio::task::spawn_local(async move {
                                 session_for_mcp.ensure_mcp_tools_initialized().await;
                                 // Grok r2 A3: this delayed save never records an approval of what is on disk NOW
@@ -2008,7 +2016,7 @@ pub(super) async fn run_session(
                                 if let Err(e) = crate::util::config::save_mcp_server_enabled_in(
                                     &sname,
                                     enabled,
-                                    std::path::Path::new(&session_cwd),
+                                    &session_cwd,
                                     approval,
                                 )
                                 .await
@@ -2024,7 +2032,7 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::ToggleMcpTool { server_name, tool_name, enabled, is_managed_gateway, respond_to } => {
                             if is_managed_gateway {
-                                let mut disabled_tools = crate::util::config::get_all_mcp_disabled_tools(std::path::Path::new(&session.session_info.cwd));
+                                let mut disabled_tools = crate::util::config::get_all_mcp_disabled_tools(&session.session_info.cwd_path());
                                 if tool_name.is_empty() {
                                     let set = disabled_tools
                                         .entry(crate::util::config::MANAGED_GATEWAY_DISABLED_CONNECTORS_KEY.to_string())
@@ -2289,7 +2297,7 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::GetManagedGatewayDisabledTools { respond_to } => {
                             let disabled_tools = crate::util::config::get_all_mcp_disabled_tools(
-                                std::path::Path::new(&session.session_info.cwd),
+                                &session.session_info.cwd_path(),
                             );
                             let _ = respond_to.send(disabled_tools);
                         }
@@ -2490,10 +2498,18 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::AISuggest { prefix, cwd, model_override, respond_to } => {
                             let s = session.clone();
-                            tokio::task::spawn_local(async move {
-                                let result = s.handle_ai_suggest(&prefix, &cwd, model_override.as_deref()).await;
+                            let task = tokio::task::spawn_local(async move {
+                                let mut respond_to = respond_to;
+                                // The requester stopped waiting (its short timeout, or a dropped connection): stop the model call
+                                let result = tokio::select! {
+                                    result = s.handle_ai_suggest(&prefix, &cwd, model_override.as_deref()) => result,
+                                    () = respond_to.closed() => return,
+                                };
                                 let _ = respond_to.send(result);
                             });
+                            if let Some(superseded) = ai_suggest.replace(task) {
+                                superseded.abort();
+                            }
                         }
                         SessionCommand::SuggestPrompt { model_override, respond_to } => {
                             let s = session.clone();

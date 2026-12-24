@@ -682,6 +682,8 @@ pub struct WelcomeRenderParams<'a> {
     pub pending_hint: Option<crate::views::shortcuts_bar::PendingHint>,
     pub startup_warnings: &'a [StartupWarning],
     pub pending_update_version: Option<&'a str>,
+    /// With `pending_update_version`: the package manager's command to run instead of the ctrl+u restart.
+    pub pending_update_command: Option<&'a str>,
     /// Recent foreign session offered on ctrl+u, suppressed by a pending update.
     pub foreign_resume_hint: Option<&'a fuigo_foreign_sessions::RecentForeignSession>,
     /// The credential in use, named ("Grok subscription", "Flux Router key"); `None` hides the footer note.
@@ -1539,35 +1541,62 @@ fn render_welcome_authenticating(
         // URL to copy, no browser handoff and nothing to wait for, so the screen
         // is just a heading, the masked box and where to get a key.
         AuthMode::ApiKey => {
+            // The Flux browser sign-in shows its URL above the same box.
+            let url_lines: u16 = match auth_url {
+                Some(url) => {
+                    let width = usize::from(content_area.width.max(1));
+                    u16::try_from(url.chars().count().div_ceil(width))
+                        .unwrap_or(4)
+                        .min(4)
+                        + 1
+                }
+                None => 0,
+            };
             let [_, _, _, msg_area, _, prompt_area, _, hint_area, _] = Layout::vertical([
                 Constraint::Length(top_pad),
                 Constraint::Length(logo_line_count),
-                Constraint::Length(1), // gap
-                Constraint::Length(2), // heading + provenance
-                Constraint::Length(2), // gap
-                Constraint::Length(3), // prompt box: border, field, border
-                Constraint::Length(1), // gap
-                Constraint::Length(1), // hints
+                Constraint::Length(1),             // gap
+                Constraint::Length(2 + url_lines), // heading + provenance (+ the sign-in URL)
+                Constraint::Length(2),             // gap
+                Constraint::Length(3),             // prompt box: border, field, border
+                Constraint::Length(1),             // gap
+                Constraint::Length(1),             // hints
                 Constraint::Min(0),
             ])
             .areas(content_area);
 
-            let lines = vec![
-                Line::from(Span::styled(
-                    "Paste your Flux Router API key",
-                    Style::default().fg(theme.gray_bright),
-                ))
-                .alignment(Alignment::Center),
-                Line::from(vec![
-                    Span::styled(
-                        "One key, every model. Get one at  ",
-                        Style::default().fg(theme.gray),
-                    ),
-                    Span::styled("fluxrouter.ai", Style::default().fg(theme.accent_user)),
-                ])
-                .alignment(Alignment::Center),
-            ];
-            Paragraph::new(lines).render(msg_area, buf);
+            let lines = match auth_url {
+                Some(url) => vec![
+                    Line::from(Span::styled(
+                        "Approve in the browser, or paste a key here. If the browser shows an error, paste a key instead.",
+                        Style::default().fg(theme.gray_bright),
+                    ))
+                    .alignment(Alignment::Center),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        url.to_string(),
+                        Style::default().fg(theme.accent_user),
+                    )),
+                ],
+                None => vec![
+                    Line::from(Span::styled(
+                        "Paste your Flux Router API key",
+                        Style::default().fg(theme.gray_bright),
+                    ))
+                    .alignment(Alignment::Center),
+                    Line::from(vec![
+                        Span::styled(
+                            "One key, every model. Get one at  ",
+                            Style::default().fg(theme.gray),
+                        ),
+                        Span::styled("fluxrouter.ai", Style::default().fg(theme.accent_user)),
+                    ])
+                    .alignment(Alignment::Center),
+                ],
+            };
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .render(msg_area, buf);
 
             // A key is ~51 chars; 56 columns shows one whole without scrolling,
             // and stops the box from spanning a wide terminal edge to edge.
@@ -1928,12 +1957,11 @@ fn render_welcome_done(
     let (key_l, key_q) = ("ctrl+l", if in_vscode_family { "ctrl+d" } else { "ctrl+q" });
 
     // Heights that don't depend on the menu, computed first so the menu builder can probe the layout to decide whether to add a Changelog row
-    // Startup-warning hint height (multi-line aware). It must pick the same entry `render_startup_warnings` draws; see `startup::banner_warning`.
-    let hint_height = crate::startup::banner_warning(p.startup_warnings).map_or(0u16, |w| {
-        let msg_lines = w.message.lines().count() as u16;
-        let action_line = if w.action.is_some() { 1 } else { 0 };
-        msg_lines + action_line + 1 // +1 for buffer spacing
-    });
+    // Startup-warning rows: the same rows `render_startup_warnings` draws, +1 for buffer spacing.
+    let hint_height = match banner_rows(p.startup_warnings, content_area) {
+        rows if rows.is_empty() => 0u16,
+        rows => rows.len() as u16 + 1,
+    };
     let has_update_tip = p.pending_update_version.is_some();
     let has_resume_tip = !has_update_tip && p.foreign_resume_hint.is_some();
     // Tip slot precedence: pending update, then privacy banner (wraps, so its height depends on width), then resume hint, then random tip
@@ -2057,7 +2085,8 @@ fn render_welcome_done(
     }
 
     // Render startup warning in the error area (same slot as auth errors).
-    let import_banner_rect = render_startup_warnings(layout.error, buf, theme, p.startup_warnings);
+    let import_banner_rect =
+        render_startup_warnings(layout.error, content_area, buf, theme, p.startup_warnings);
 
     // Hit-rects / truncation flag, set by whichever layout draws each block.
     let mut changelog_cta_rect: Option<Rect> = None;
@@ -2303,7 +2332,10 @@ fn render_welcome_done(
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("v{ver} available, press {key_name} to restart"),
+                    match p.pending_update_command {
+                        Some(cmd) => format!("Fuigo {ver} is available \u{2014} run: {cmd}"),
+                        None => format!("v{ver} available, press {key_name} to restart"),
+                    },
                     Style::default().fg(theme.accent_user),
                 ),
             ]);
@@ -2757,45 +2789,80 @@ fn render_auth_input_box(
     }
 }
 
-/// Render one startup warning centered in the given area.
-///
-/// `startup_warnings` can hold more than one entry; the WezTerm kitty-keyboard banner is prepended ahead of `summarize_warnings()` output.
-/// (See `diagnostics::assemble_startup_warnings`.)
-/// Only one is rendered: the severity-aware pick from `startup::banner_warning`, so a runtime-pushed Warning displaces an earlier Info entry.
-/// The output is one message line, one optional action line, plus a buffer row for spacing.
+/// The welcome banner's rows for a `content_area`-wide slot: every `Warning` entry, stacked in assemble order (one
+/// warning, e.g. a read-only launch folder, must not hide another); with none, the `startup::banner_warning` pick.
+/// Each message line and action is wrapped to fit. At most two fifths of the screen: past that, the oldest rows are cut
+/// and the first row counts them. The import-claude entry is skipped: the menu's import row carries that call to action.
+fn banner_rows(
+    warnings: &[StartupWarning],
+    content_area: Rect,
+) -> Vec<(String, crate::startup::WarningSeverity)> {
+    use crate::startup::WarningSeverity;
+    let shown: Vec<&StartupWarning> = if warnings
+        .iter()
+        .any(|w| w.severity == WarningSeverity::Warning)
+    {
+        warnings
+            .iter()
+            .filter(|w| w.severity == WarningSeverity::Warning)
+            .collect()
+    } else {
+        crate::startup::banner_warning(warnings)
+            .into_iter()
+            .collect()
+    };
+    let width = usize::from(content_area.width.saturating_sub(2).max(20));
+    let mut rows = Vec::new();
+    for w in shown {
+        if w.message.starts_with("Import Claude settings")
+            || w.message.starts_with("Claude settings detected")
+        {
+            continue;
+        }
+        for line in w.message.lines().chain(w.action.as_deref()) {
+            for row in textwrap::wrap(line, width) {
+                rows.push((row.into_owned(), w.severity));
+            }
+        }
+    }
+    let max = usize::from(content_area.height * 2 / 5).max(2);
+    if rows.len() > max {
+        let left_out = rows.len() - (max - 1);
+        rows.drain(..left_out);
+        let full = format!("... {left_out} more lines; make the window taller to see them.");
+        // The count row is not wrapped, so a narrow screen gets the short form.
+        let note = if full.chars().count() <= width {
+            full
+        } else {
+            format!("... {left_out} more")
+        };
+        rows.insert(0, (note, WarningSeverity::Warning));
+    }
+    rows
+}
+
+/// Render the startup warnings ([`banner_rows`]) centered in the given area, which the layout sized from the same rows.
 /// Severity controls color (yellow for `Warning`, dim for `Info`).
 fn render_startup_warnings(
     area: Rect,
+    content_area: Rect,
     buf: &mut Buffer,
     theme: &Theme,
     warnings: &[StartupWarning],
 ) -> Option<Rect> {
-    let w = crate::startup::banner_warning(warnings)?;
-
-    // Skip the import-claude startup warning entirely
-    // The import row in the menu carries the call-to-action with the same visual weight as every other welcome menu item
-    // Showing the warning text in addition to the menu row would be redundant
-    if w.message.starts_with("Import Claude settings")
-        || w.message.starts_with("Claude settings detected")
-    {
-        return None;
-    }
-    let color = match w.severity {
-        crate::startup::WarningSeverity::Warning => theme.warning,
-        crate::startup::WarningSeverity::Info => theme.gray_dim,
-    };
-    let style = Style::default().fg(color);
-
-    let mut lines: Vec<Line<'_>> = w
-        .message
-        .lines()
-        .map(|l| Line::from(Span::styled(l, style)).alignment(Alignment::Center))
+    let lines: Vec<Line<'_>> = banner_rows(warnings, content_area)
+        .into_iter()
+        .map(|(row, severity)| {
+            let color = match severity {
+                crate::startup::WarningSeverity::Warning => theme.warning,
+                crate::startup::WarningSeverity::Info => theme.gray_dim,
+            };
+            Line::from(Span::styled(row, Style::default().fg(color))).alignment(Alignment::Center)
+        })
         .collect();
-    if let Some(ref action) = w.action {
-        lines.push(Line::from(Span::styled(action.as_str(), style)).alignment(Alignment::Center));
+    if !lines.is_empty() {
+        Paragraph::new(lines).render(area, buf);
     }
-
-    Paragraph::new(lines).render(area, buf);
     None
 }
 
@@ -3202,6 +3269,7 @@ mod tests {
             pending_hint: None,
             startup_warnings: &[],
             pending_update_version: None,
+            pending_update_command: None,
             foreign_resume_hint: None,
             credential: None,
             session_picker_content_results: None,
@@ -3436,6 +3504,108 @@ mod tests {
         assert!(crate::startup::sandbox_unavailable_startup_warning(None).is_none());
     }
 
+    /// Every startup warning is on the first screen, stacked and wrapped: a read-only launch folder must not hide a
+    /// permission rule that did not load. At 80x24 the menu and the prompt still fit; an Info note yields to them.
+    #[test]
+    fn welcome_shows_every_startup_warning_stacked_and_wrapped() {
+        use crate::startup::WarningSeverity;
+        let _theme = crate::theme::cache::pin_theme();
+        let auth = AuthState::Done;
+        let warning = |message: &str| StartupWarning {
+            severity: WarningSeverity::Warning,
+            message: message.to_owned(),
+            action: None,
+        };
+        let warnings = vec![
+            warning(
+                "Sandbox profile read-only keeps the launch folder /work/project read-only; edits and commands that \
+                 write there will fail (a profile such as workspace can write there).",
+            ),
+            StartupWarning {
+                severity: WarningSeverity::Info,
+                message: "an info note".to_owned(),
+                action: None,
+            },
+            warning(
+                "1 permission rule on the command line did not load: --deny `Bogus(x)` (unknown tool).",
+            ),
+            StartupWarning {
+                action: Some("Start typing to see it in the session.".to_owned()),
+                ..warning(
+                    "1 hook load error (those hooks won't run): failed to parse hook file /h/hooks.json.",
+                )
+            },
+        ];
+        let mut params = render_params(&auth, &TrustState::Done, None);
+        params.startup_warnings = &warnings;
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        render_welcome(
+            area,
+            &mut buf,
+            &params,
+            &mut PromptWidget::new(),
+            &mut PickerState::default(),
+        );
+        let screen = buffer_text(&buf);
+        let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [
+            "keeps the launch folder /work/project read-only",
+            "workspace can write there).",
+            "--deny `Bogus(x)` (unknown tool).",
+            // A long path may wrap after a "/".
+            "failed to parse hook file /h/",
+            "Start typing to see it in the session.",
+            "Resume session",
+        ] {
+            assert!(flat.contains(text), "{text:?} missing:\n{screen}");
+        }
+        assert!(!flat.contains("an info note"), "{screen}");
+        assert!(screen.lines().all(|l| l.chars().count() <= 80));
+    }
+
+    /// Past two fifths of the screen the banner says how much it left out instead of pushing the menu off.
+    #[test]
+    fn welcome_banner_counts_the_rows_that_do_not_fit() {
+        let warnings: Vec<StartupWarning> = (0..12)
+            .map(|i| StartupWarning {
+                severity: crate::startup::WarningSeverity::Warning,
+                message: format!("warning {i}"),
+                action: None,
+            })
+            .collect();
+        let rows = banner_rows(&warnings, Rect::new(0, 0, 80, 24));
+        assert_eq!(rows.len(), 9);
+        // The oldest are cut; the newest stay.
+        assert_eq!(
+            rows[0].0,
+            "... 4 more lines; make the window taller to see them."
+        );
+        assert_eq!(rows[1].0, "warning 4");
+        assert_eq!(rows[8].0, "warning 11");
+        // On a narrow screen the count row is short enough not to clip.
+        let narrow = banner_rows(&warnings, Rect::new(0, 0, 24, 24));
+        assert!(narrow[0].0.starts_with("... 4 more"));
+        assert!(narrow[0].0.chars().count() <= 22, "{:?}", narrow[0].0);
+    }
+
+    /// `--deny` running without the leader is told on the banner too: the TUI paints over the stderr line.
+    #[test]
+    fn welcome_banner_shows_the_deny_leader_note() {
+        assert!(crate::app::banner_note_for(false).is_none());
+        let warnings = vec![crate::app::banner_note_for(true).unwrap()];
+        let rows = banner_rows(&warnings, Rect::new(0, 0, 100, 24));
+        let text = rows
+            .iter()
+            .map(|r| r.0.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("Leader mode is off: --deny rules are not applied"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn foreign_resume_tip_names_each_tool_and_age() {
         use fuigo_foreign_sessions::ForeignSessionTool;
@@ -3477,6 +3647,22 @@ mod tests {
         let text = render_done_text(&params);
         assert!(text.contains("v9.9.9 available"), "{text}");
         assert!(!text.contains("Coming from Cursor?"), "{text}");
+    }
+
+    #[test]
+    fn manual_update_tip_shows_the_manager_command_not_ctrl_u() {
+        let auth = AuthState::Done;
+        let trust = TrustState::Done;
+        let mut params = render_params(&auth, &trust, None);
+        params.pending_update_version = Some("9.9.9");
+        params.pending_update_command = Some("pnpm add -g fuigo@9.9.9");
+
+        let text = render_done_text(&params);
+        assert!(
+            text.contains("Fuigo 9.9.9 is available \u{2014} run: pnpm add -g fuigo@9.9.9"),
+            "{text}"
+        );
+        assert!(!text.contains("ctrl+u"), "{text}");
     }
 
     fn png() -> [u8; 8] {

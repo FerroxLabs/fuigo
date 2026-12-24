@@ -452,6 +452,18 @@ async fn resolved_model_read_is_bounded_and_falls_back_to_configured() {
         .expect("the model read must be bounded under a wedged child actor");
     assert_eq!(resolved.as_deref(), Some("configured-model"));
 }
+/// Clients that do not ask for cut calls must not see a bill marked incomplete because a report of them was lost.
+#[tokio::test]
+async fn a_lost_report_of_cut_calls_alone_is_not_a_miss() {
+    let mut child = fuigo_chat_state::UsageLedger::default();
+    child.record_cut_call("m", None);
+    let rows: Vec<_> = child.by_model.clone().into_iter().collect();
+    assert!(record_subagent_usage(None, Some(rows.clone()), None, false).await);
+    assert!(!record_subagent_usage(None, Some(rows), None, true).await);
+    child.record_main_loop_call("m", &Default::default(), None, None);
+    let rows: Vec<_> = child.by_model.into_iter().collect();
+    assert!(!record_subagent_usage(None, Some(rows), None, false).await);
+}
 /// Regression: a completed child's usage fold must not park forever behind
 /// a parent actor that never services `cmd_rx`; that leaked the child's
 /// session thread, fs watchers, and fds.
@@ -2602,6 +2614,8 @@ async fn startup_admission_timeout_is_failed_not_cancelled() {
 pub(super) fn test_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
     crate::agent::config::ModelEntry {
         info: crate::agent::config::ModelInfo {
+            upstream_model: None,
+            upstream_provider: None,
             user_selectable: true,
             id: None,
             model_family: None,

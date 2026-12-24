@@ -13,9 +13,14 @@ use fuigo_codebase_graph::{IndexManager, IndexManagerConfig, IndexManagerHandle}
 
 use fuigo_tools::util::fuigo_home::fuigo_home;
 
-/// Cache is stored in: `~/.fuigo/indexes/{url_encoded_cwd}/goto_index.bin`
+/// Cache is stored in: `~/.fuigo/indexes/{url_encoded_cwd}/goto_index.bin` (the cwd's SHA-256 when its encoding is over 200 bytes)
 pub fn get_index_cache_path(cwd: &Path) -> PathBuf {
-    let encoded = urlencoding::encode(&cwd.to_string_lossy()).into_owned();
+    let key = fuigo_paths::path_key(cwd);
+    let mut encoded = urlencoding::encode(&key).into_owned();
+    // One path component is limited to 255 bytes; a long cwd keys on its digest so the cache can still be written
+    if encoded.len() > 200 {
+        encoded = fuigo_file_utils::sha256_hex(key.as_bytes());
+    }
     fuigo_home()
         .join("indexes")
         .join(encoded)
@@ -41,9 +46,18 @@ impl CodebaseIndexManager {
         }
     }
 
-    /// Get or create the index for `cwd`. Returns `(handle, was_newly_spawned)`.
+    /// Get or create the index for `cwd`. Returns `(handle, was_newly_spawned)`, or `None` when `cwd` is not a trusted folder.
     /// Caller must hold the `Arc` to keep the index alive.
-    pub fn get_or_create(&mut self, cwd: PathBuf) -> (Arc<IndexManagerHandle>, bool) {
+    pub fn get_or_create(&mut self, cwd: PathBuf) -> Option<(Arc<IndexManagerHandle>, bool)> {
+        // Indexing reads and caches the whole tree, so it waits for folder trust like everything else that acts on a repository
+        if !crate::folder_trust::dir_trust(&cwd).is_trusted() {
+            tracing::info!(
+                cwd = %cwd.display(),
+                event = "index_untrusted",
+                "Codebase index not started: the folder is not trusted"
+            );
+            return None;
+        }
         self.indexes.retain(|_, weak| weak.strong_count() > 0);
 
         if let Some(handle) = self.indexes.get(&cwd).and_then(Weak::upgrade) {
@@ -52,7 +66,7 @@ impl CodebaseIndexManager {
                 event = "index_reused",
                 "Codebase index already running — reusing shared handle"
             );
-            return (handle, false);
+            return Some((handle, false));
         }
 
         // Create cache directory if needed
@@ -79,7 +93,7 @@ impl CodebaseIndexManager {
         let handle = IndexManager::spawn(config);
 
         self.indexes.insert(cwd, Arc::downgrade(&handle));
-        (handle, true)
+        Some((handle, true))
     }
 
     /// Get the running index for `cwd`, or `None` if not started or already reaped.
@@ -104,7 +118,7 @@ impl CodebaseIndexManager {
     pub fn ensure_all(&mut self, roots: &[PathBuf]) -> Vec<Arc<IndexManagerHandle>> {
         roots
             .iter()
-            .map(|root| self.get_or_create(root.clone()).0)
+            .filter_map(|root| self.get_or_create(root.clone()).map(|(handle, _)| handle))
             .collect()
     }
 
@@ -130,6 +144,20 @@ mod tests {
         // The cwd is URL-encoded into the directory name (`/` becomes `%2F`)
         assert!(cache_path.to_string_lossy().contains("%2F"));
         assert!(cache_path.to_string_lossy().ends_with("goto_index.bin"));
+    }
+
+    /// A long cwd must not become one path component past the 255-byte file-name limit, or the cache write fails.
+    #[test]
+    fn test_cache_path_component_fits_name_limit_for_long_cwd() {
+        let long = format!("/{}", "deeply/nested/".repeat(40));
+        let cache_path = get_index_cache_path(Path::new(&long));
+        let dir = cache_path.parent().unwrap().file_name().unwrap();
+        assert!(dir.len() <= 255, "cache dir name is {} bytes", dir.len());
+        assert_ne!(
+            cache_path,
+            get_index_cache_path(Path::new(&format!("{long}x"))),
+            "distinct cwds must keep distinct cache dirs"
+        );
     }
 
     // =========================================================================
@@ -165,8 +193,8 @@ mod tests {
         std::fs::create_dir_all(&inner).unwrap();
 
         let mut mgr = CodebaseIndexManager::new();
-        let outer_handle = mgr.get_or_create(outer.clone()).0;
-        let inner_handle = mgr.get_or_create(inner.clone()).0;
+        let outer_handle = mgr.get_or_create(outer.clone()).expect("trusted").0;
+        let inner_handle = mgr.get_or_create(inner.clone()).expect("trusted").0;
 
         let file = inner.join("src/main.rs");
         // While both are live, the longest prefix (`inner`) wins.
@@ -195,7 +223,7 @@ mod tests {
         std::fs::create_dir_all(&root_a).unwrap();
 
         let mut mgr = CodebaseIndexManager::new();
-        let (_handle, _) = mgr.get_or_create(root_a.clone());
+        let (_handle, _) = mgr.get_or_create(root_a.clone()).expect("trusted");
 
         // root_b was never indexed
         assert!(
@@ -218,7 +246,7 @@ mod tests {
         assert!(mgr.get(&root).is_none(), "no index before get_or_create");
 
         // Lazy-start: this is what start_codebase_index_for_code_nav calls.
-        let (handle, was_new) = mgr.get_or_create(root.clone());
+        let (handle, was_new) = mgr.get_or_create(root.clone()).expect("trusted");
         assert!(was_new, "first get_or_create must report newly spawned");
         assert_eq!(mgr.active_count(), 1);
 
@@ -241,7 +269,7 @@ mod tests {
         let root = temp.path().to_path_buf();
 
         let mut mgr = CodebaseIndexManager::new();
-        let (handle, _) = mgr.get_or_create(root.clone());
+        let (handle, _) = mgr.get_or_create(root.clone()).expect("trusted");
         assert_eq!(mgr.active_count(), 1, "index live while strong ref held");
         assert!(mgr.get(&root).is_some());
 
@@ -267,8 +295,8 @@ mod tests {
 
         let mut mgr = CodebaseIndexManager::new();
 
-        let (session_a, was_new_a) = mgr.get_or_create(root.clone());
-        let (session_b, was_new_b) = mgr.get_or_create(root.clone());
+        let (session_a, was_new_a) = mgr.get_or_create(root.clone()).expect("trusted");
+        let (session_b, was_new_b) = mgr.get_or_create(root.clone()).expect("trusted");
 
         assert!(was_new_a, "first session must spawn the index");
         assert!(!was_new_b, "second session must reuse the shared index");
@@ -314,8 +342,8 @@ mod tests {
         let root = temp.path().to_path_buf();
 
         let mut mgr = CodebaseIndexManager::new();
-        let (h1, was_new_1) = mgr.get_or_create(root.clone());
-        let (h2, was_new_2) = mgr.get_or_create(root.clone());
+        let (h1, was_new_1) = mgr.get_or_create(root.clone()).expect("trusted");
+        let (h2, was_new_2) = mgr.get_or_create(root.clone()).expect("trusted");
 
         assert!(was_new_1, "first call must report newly spawned");
         assert!(
@@ -327,5 +355,23 @@ mod tests {
             "second get_or_create must return the same Arc as the first (index reuse)"
         );
         assert_eq!(mgr.active_count(), 1, "only one index for one path");
+    }
+
+    /// Indexing reads and caches the whole tree, so it waits for folder trust: an untrusted folder starts no index.
+    #[test]
+    fn untrusted_folder_starts_no_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let mut mgr = CodebaseIndexManager::new();
+
+        let _untrusted = crate::folder_trust::TestFolderTrust::untrusted();
+        let started = mgr.get_or_create(root.clone());
+
+        assert_eq!(
+            mgr.active_count(),
+            0,
+            "an index started in an untrusted folder"
+        );
+        drop(started);
     }
 }

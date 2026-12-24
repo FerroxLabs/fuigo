@@ -313,6 +313,8 @@ Set, manage, or check an autonomous goal. Fuigo works across rounds and only mar
 
 Arguments are `<objective> [--budget <tokens>]`, or one of `status`, `pause`, `resume`, `clear`. The `--budget` here is a **token** budget for the goal run, separate from the agent-count budgets that workflows use. `/goal` appears when goal mode is enabled for the session. Which driver runs it depends on background workflows: with them on, the host evaluates each model round and runs adversarial verification on completion candidates; with them off, the legacy model-facing `update_goal` path reports progress and triggers verification.
 
+The budget counts every model request in full: all the input it sent (cached input included, at full weight) plus its output. The whole context is sent again with each request, so the total grows much faster than the context does. Child agents that the model starts during a goal turn count too, request by request. Agents run by a workflow are the exception: their requests are not charged to the goal. Planning, which runs before the first work request, counts only its final context size, and the requests that compact the conversation are not counted. With background workflows on, neither is the short check made after each round to judge whether the goal is met; the agents that review a completion claim during a turn are counted. `/goal status` shows the same total that the budget is checked against. When the budget is spent the goal stops; `/goal resume` cannot continue it, so use `/goal clear` and start a new one.
+
 ### `/deep-research <query>`
 
 Kick off a background research workflow. It plans a bounded set of questions, gathers structured claims with source evidence, cross-checks each claim on an independent verifier shard, and renders only the claims that survive, with their verified source locators. Failed shards, dropped claims, and researcher uncertainties are reported as coverage limitations, and the report is marked **Partial** whenever any remain.
@@ -405,7 +407,7 @@ Report an issue or send feedback. Opens a report pane: `Enter` sends, `Esc` disc
 /feedback Something isn't working correctly
 ```
 
-### `/btw`
+### `/btw` (alias: `/side`)
 
 Send an aside to the agent without interrupting the current task. In fullscreen, each question opens a tab. Press `F4` or click the panel to focus it. Use Left and Right to switch tabs and `x` to close the selected tab. A visible prompt suggestion still accepts Right or Tab. An unread answer has a ● until you view its tab. `Esc` also closes the selected tab. Closing a pending tab cancels its request. Closing a completed tab folds the answer into scrollback. When you resume a session, its five most recent saved side answers reopen as tabs.
 
@@ -602,7 +604,7 @@ Start voice dictation. `/voice talk` turns spoken conversation on or off; bare `
 
 List and message named sessions on this machine. See [Named Sessions](28-named-sessions.md).
 
-### `/remote` (alias: `/rc`)
+### `/remote` (aliases: `/rc`, `/remote-control`)
 
 Not available in this release; it arrives in a later release. Pair a phone and drive this session from it. `/remote` shows the status and starts pairing when no phone is paired; `/remote pair`, `/remote devices`, `/remote revoke <id>`, `/remote off` and `/remote on` do the rest. Available only when `remote_control = true` under `[features]` and a Murage sign-in is available. See [Remote Control from a Phone](30-remote-control.md).
 

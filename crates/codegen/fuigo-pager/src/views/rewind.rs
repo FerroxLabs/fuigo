@@ -50,6 +50,9 @@ pub struct HeadMoved {
 pub struct RewindPointsResponse {
     #[serde(alias = "rewindPoints")]
     pub rewind_points: Vec<RewindPointInfo>,
+    /// An unused undo record exists: the picker offers `u`.
+    #[serde(default, alias = "undoAvailable")]
+    pub undo_available: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -81,6 +84,41 @@ pub struct RewindResponse {
     /// Files restored with no identity check (an older record, a client's file system, Windows).
     #[serde(default)]
     pub unchecked: Vec<String>,
+    /// Paths the rewind deleted (files a command made that did not exist before).
+    #[serde(default, alias = "deletedFiles")]
+    pub deleted_files: Vec<String>,
+    /// The rewind saved copies first: `u` in /rewind puts them back.
+    #[serde(default, alias = "undoAvailable")]
+    pub undo_available: bool,
+    /// Files restored without a saved copy, so undo cannot bring their newer bytes back.
+    #[serde(default, alias = "noUndo")]
+    pub no_undo: Vec<String>,
+}
+
+/// A path an undo leaves as it is: it changed since the rewind.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct UndoSkip {
+    pub path: String,
+    #[serde(default)]
+    pub reason: String,
+    /// Where the saved copy goes beside it (a new name, never an existing file); `None` = no copy can be written.
+    #[serde(default)]
+    pub copy: Option<String>,
+}
+
+/// The engine's answer to `fuigo/rewind/undo`, for a preview (`run: false`) or a run.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
+pub struct RewindUndoResponse {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default, alias = "writeBack")]
+    pub write_back: Vec<String>,
+    #[serde(default)]
+    pub skipped: Vec<UndoSkip>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// What a rewind restores. Mirrors the engine's `RewindMode` (`fuigo-shell` `acp_types`).
@@ -105,37 +143,58 @@ impl RewindScope {
 /// The answer to a "files changed outside Fuigo" prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictChoice {
-    /// Restore the checkpoint anyway (the engine's `force`).
-    Overwrite,
+    /// Restore everything else; overwrite only the files toggled to overwrite, keep the rest (the default).
+    RestoreKeepMarked,
+    /// Restore the checkpoint over every listed file (the engine's `force`).
+    OverwriteAll,
     /// Rewind the conversation and leave every file as it is.
     KeepFiles,
     Cancel,
 }
 
-/// Rows of the conflict prompt for `scope`: key, label, choice. `KeepFiles` only makes sense when the conversation also rewinds.
-pub fn conflict_options(scope: RewindScope) -> Vec<(char, &'static str, ConflictChoice)> {
-    let mut rows = vec![(
-        'o',
-        "Overwrite them with the checkpoint",
-        ConflictChoice::Overwrite,
-    )];
+/// Rows of the conflict prompt for `scope` (after the file rows): key, label, choice. `KeepFiles` only makes sense
+/// when the conversation also rewinds.
+pub fn conflict_options(scope: RewindScope, files: usize) -> Vec<(char, String, ConflictChoice)> {
+    let mut rows = vec![
+        (
+            'r',
+            "Restore the rest, keep the marked files (Recommended)".to_string(),
+            ConflictChoice::RestoreKeepMarked,
+        ),
+        (
+            'o',
+            format!("Overwrite all {files}"),
+            ConflictChoice::OverwriteAll,
+        ),
+    ];
     if scope == RewindScope::All {
         rows.push((
             'c',
-            "Rewind the conversation only, keep these files",
+            "Conversation only".to_string(),
             ConflictChoice::KeepFiles,
         ));
     }
-    rows.push(('n', "Cancel", ConflictChoice::Cancel));
+    rows.push(('n', "Cancel".to_string(), ConflictChoice::Cancel));
     rows
 }
 
-const CONFLICT_LIST_MAX: usize = 4;
+/// File rows the conflict prompt shows at once; the list scrolls past this.
+const CONFLICT_LIST_MAX: usize = 6;
 
-/// (listed conflicts, whether a "+N more" line follows).
-fn conflict_list_rows(conflicts: &[RewindConflictInfo]) -> (usize, usize) {
-    let shown = conflicts.len().min(CONFLICT_LIST_MAX);
-    (shown, usize::from(conflicts.len() > shown))
+/// (first listed conflict, how many are listed): a window over the file rows that keeps the cursor on screen.
+fn conflict_window(files: usize, active_idx: usize) -> (usize, usize) {
+    let shown = files.min(CONFLICT_LIST_MAX);
+    let start = if active_idx < files {
+        (active_idx + 1).saturating_sub(shown)
+    } else {
+        0
+    };
+    (start, shown)
+}
+
+/// Rows the conflict prompt's cursor walks: one per file, then the options.
+fn conflict_rows(conflicts: &[RewindConflictInfo], scope: RewindScope) -> usize {
+    conflicts.len() + conflict_options(scope, conflicts.len()).len()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -151,6 +210,8 @@ pub enum RewindPhase {
     Picker {
         points: Vec<RewindPointInfo>,
         selected: usize,
+        /// An unused undo record exists: the footer key `u` (not a row) undoes the last rewind.
+        undo: bool,
     },
     CancelOffer {
         active_idx: usize,
@@ -172,12 +233,23 @@ pub enum RewindPhase {
         scope: RewindScope,
     },
     /// Files changed outside Fuigo since the checkpoint; nothing is overwritten until the user says so.
+    /// The cursor walks one row per file (Space or Enter toggles keep/overwrite; every file starts as keep), then the
+    /// options; it starts on the first option.
     Conflicts {
         target_prompt_index: usize,
         scope: RewindScope,
         conflicts: Vec<RewindConflictInfo>,
+        /// Per file: overwrite it (`true`) or keep it (`false`, the default).
+        overwrite: Vec<bool>,
         active_idx: usize,
     },
+    /// Asking the engine what an undo would write back.
+    UndoPreviewing,
+    /// What an undo writes back and what it leaves (with where each saved copy goes); Enter runs it, Esc backs out.
+    UndoConfirm {
+        response: RewindUndoResponse,
+    },
+    Undoing,
     Error {
         message: String,
     },
@@ -217,6 +289,12 @@ pub enum RewindInput {
     ConfirmScoped(usize, RewindScope),
     Conflict(ConflictChoice),
     PickerSelect(usize),
+    /// Toggle keep/overwrite on the conflict file row under the cursor.
+    ToggleConflict,
+    /// `u` in the picker: show what the undo of the last rewind would do.
+    UndoPreview,
+    /// Run the undo just previewed.
+    UndoRun,
     MoveUp,
     MoveDown,
     ConfirmCursor,
@@ -257,9 +335,14 @@ pub fn handle_rewind_key(state: &RewindState, key: &KeyEvent) -> RewindInput {
         return RewindInput::Consumed;
     }
     match &state.phase {
-        RewindPhase::Picker { points, selected } => match key.code {
+        RewindPhase::Picker {
+            points,
+            selected,
+            undo,
+        } => match key.code {
             KeyCode::Char('j') | KeyCode::Down => RewindInput::MoveDown,
             KeyCode::Char('k') | KeyCode::Up => RewindInput::MoveUp,
+            KeyCode::Char('u') if *undo => RewindInput::UndoPreview,
             KeyCode::Enter => {
                 if let Some(p) = points.get(*selected) {
                     RewindInput::PickerSelect(p.prompt_index)
@@ -298,12 +381,18 @@ pub fn handle_rewind_key(state: &RewindState, key: &KeyEvent) -> RewindInput {
             KeyCode::Esc => RewindInput::Dismissed,
             _ => RewindInput::Consumed,
         },
-        RewindPhase::Conflicts { scope, .. } => match key.code {
+        RewindPhase::Conflicts {
+            scope,
+            conflicts,
+            active_idx,
+            ..
+        } => match key.code {
             KeyCode::Char('j') | KeyCode::Down => RewindInput::MoveDown,
             KeyCode::Char('k') | KeyCode::Up => RewindInput::MoveUp,
+            KeyCode::Char(' ') if *active_idx < conflicts.len() => RewindInput::ToggleConflict,
             KeyCode::Enter => RewindInput::ConfirmCursor,
             KeyCode::Esc => RewindInput::Conflict(ConflictChoice::Cancel),
-            KeyCode::Char(c) => conflict_options(*scope)
+            KeyCode::Char(c) => conflict_options(*scope, conflicts.len())
                 .into_iter()
                 .find(|(k, _, _)| *k == c)
                 .map_or(RewindInput::Consumed, |(_, _, choice)| {
@@ -311,21 +400,30 @@ pub fn handle_rewind_key(state: &RewindState, key: &KeyEvent) -> RewindInput {
                 }),
             _ => RewindInput::Consumed,
         },
+        RewindPhase::UndoConfirm { response } => match key.code {
+            KeyCode::Enter if response.success => RewindInput::UndoRun,
+            KeyCode::Esc | KeyCode::Enter => RewindInput::Dismissed,
+            _ => RewindInput::Consumed,
+        },
         RewindPhase::Error { .. } => match key.code {
             KeyCode::Esc | KeyCode::Enter => RewindInput::DismissError,
             _ => RewindInput::Consumed,
         },
-        RewindPhase::Loading => match key.code {
+        RewindPhase::Loading | RewindPhase::UndoPreviewing => match key.code {
             KeyCode::Esc => RewindInput::Dismissed,
             _ => RewindInput::Consumed,
         },
-        RewindPhase::Executing { .. } | RewindPhase::Previewing { .. } => RewindInput::Consumed,
+        RewindPhase::Executing { .. } | RewindPhase::Previewing { .. } | RewindPhase::Undoing => {
+            RewindInput::Consumed
+        }
     }
 }
 
 pub fn move_cursor(phase: &mut RewindPhase, delta: i32) {
     match phase {
-        RewindPhase::Picker { points, selected } => {
+        RewindPhase::Picker {
+            points, selected, ..
+        } => {
             if points.is_empty() {
                 return;
             }
@@ -342,13 +440,31 @@ pub fn move_cursor(phase: &mut RewindPhase, delta: i32) {
             *active_idx = new as usize;
         }
         RewindPhase::Conflicts {
-            active_idx, scope, ..
+            active_idx,
+            scope,
+            conflicts,
+            ..
         } => {
-            let max = conflict_options(*scope).len() as i32 - 1;
+            let max = conflict_rows(conflicts, *scope) as i32 - 1;
             *active_idx = (*active_idx as i32 + delta).clamp(0, max) as usize;
         }
         _ => {}
     }
+}
+
+/// Flip keep/overwrite on the conflict file row under the cursor; `false` when the cursor is not on a file row.
+pub fn toggle_conflict(phase: &mut RewindPhase) -> bool {
+    if let RewindPhase::Conflicts {
+        overwrite,
+        active_idx,
+        ..
+    } = phase
+        && let Some(o) = overwrite.get_mut(*active_idx)
+    {
+        *o = !*o;
+        return true;
+    }
+    false
 }
 
 pub fn confirm_cursor(phase: &RewindPhase) -> RewindInput {
@@ -369,12 +485,20 @@ pub fn confirm_cursor(phase: &RewindPhase) -> RewindInput {
             _ => RewindInput::Dismissed,
         },
         RewindPhase::Conflicts {
-            scope, active_idx, ..
-        } => conflict_options(*scope)
-            .get(*active_idx)
-            .map_or(RewindInput::Consumed, |(_, _, choice)| {
-                RewindInput::Conflict(*choice)
-            }),
+            scope,
+            active_idx,
+            conflicts,
+            ..
+        } => match active_idx.checked_sub(conflicts.len()) {
+            None => RewindInput::ToggleConflict,
+            Some(i) => conflict_options(*scope, conflicts.len())
+                .get(i)
+                .map_or(RewindInput::Consumed, |(_, _, choice)| {
+                    RewindInput::Conflict(*choice)
+                }),
+        },
+        RewindPhase::UndoConfirm { response } if response.success => RewindInput::UndoRun,
+        RewindPhase::UndoConfirm { .. } => RewindInput::Dismissed,
         _ => RewindInput::Consumed,
     }
 }
@@ -396,7 +520,9 @@ pub fn rewind_row_at(phase: &RewindPhase, area: Rect, col: u16, row: u16) -> Opt
         return None;
     }
     match phase {
-        RewindPhase::Picker { points, selected } => crate::views::overlay_list::ListOverlay {
+        RewindPhase::Picker {
+            points, selected, ..
+        } => crate::views::overlay_list::ListOverlay {
             len: points.len(),
             selected: *selected,
         }
@@ -411,13 +537,19 @@ pub fn rewind_row_at(phase: &RewindPhase, area: Rect, col: u16, row: u16) -> Opt
             _ => None,
         },
         RewindPhase::Conflicts {
-            conflicts, scope, ..
+            conflicts,
+            scope,
+            active_idx,
+            ..
         } => {
-            let (shown, more) = conflict_list_rows(conflicts);
-            let first = area.y + 2 + (shown + more) as u16;
-            match row.checked_sub(first) {
-                Some(i) if (i as usize) < conflict_options(*scope).len() => Some(i as usize),
-                _ => None,
+            let (start, shown) = conflict_window(conflicts.len(), *active_idx);
+            let i = row.checked_sub(area.y + 2)? as usize;
+            if i < shown {
+                Some(start + i)
+            } else {
+                let opt = i - shown;
+                (opt < conflict_options(*scope, conflicts.len()).len())
+                    .then_some(conflicts.len() + opt)
             }
         }
         RewindPhase::Error { .. } => {
@@ -427,9 +559,12 @@ pub fn rewind_row_at(phase: &RewindPhase, area: Rect, col: u16, row: u16) -> Opt
                 None
             }
         }
-        RewindPhase::Loading | RewindPhase::Executing { .. } | RewindPhase::Previewing { .. } => {
-            None
-        }
+        RewindPhase::Loading
+        | RewindPhase::Executing { .. }
+        | RewindPhase::Previewing { .. }
+        | RewindPhase::UndoPreviewing
+        | RewindPhase::UndoConfirm { .. }
+        | RewindPhase::Undoing => None,
     }
 }
 
@@ -437,7 +572,9 @@ pub fn rewind_row_at(phase: &RewindPhase, area: Rect, col: u16, row: u16) -> Opt
 /// Returns `true` if the stored cursor changed.
 pub fn set_rewind_cursor(phase: &mut RewindPhase, idx: usize) -> bool {
     match phase {
-        RewindPhase::Picker { points, selected } => {
+        RewindPhase::Picker {
+            points, selected, ..
+        } => {
             if points.is_empty() {
                 return false;
             }
@@ -468,9 +605,12 @@ pub fn set_rewind_cursor(phase: &mut RewindPhase, idx: usize) -> bool {
             }
         }
         RewindPhase::Conflicts {
-            active_idx, scope, ..
+            active_idx,
+            scope,
+            conflicts,
+            ..
         } => {
-            let new = idx.min(conflict_options(*scope).len() - 1);
+            let new = idx.min(conflict_rows(conflicts, *scope) - 1);
             if *active_idx != new {
                 *active_idx = new;
                 true
@@ -485,7 +625,9 @@ pub fn set_rewind_cursor(phase: &mut RewindPhase, idx: usize) -> bool {
 /// The activation input for the current cursor position, equivalent to pressing Enter on the focused row. Used by mouse-click handling.
 pub fn rewind_activate(phase: &RewindPhase) -> RewindInput {
     match phase {
-        RewindPhase::Picker { points, selected } => points
+        RewindPhase::Picker {
+            points, selected, ..
+        } => points
             .get(*selected)
             .map(|p| RewindInput::PickerSelect(p.prompt_index))
             .unwrap_or(RewindInput::Consumed),
@@ -496,8 +638,10 @@ pub fn rewind_activate(phase: &RewindPhase) -> RewindInput {
 
 pub fn rewind_overlay_height(phase: &RewindPhase, screen_h: u16) -> u16 {
     let content = match phase {
-        RewindPhase::Loading => 2,
-        RewindPhase::Picker { points, selected } => {
+        RewindPhase::Loading | RewindPhase::UndoPreviewing | RewindPhase::Undoing => 2,
+        RewindPhase::Picker {
+            points, selected, ..
+        } => {
             return crate::views::overlay_list::ListOverlay {
                 len: points.len(),
                 selected: *selected,
@@ -510,9 +654,10 @@ pub fn rewind_overlay_height(phase: &RewindPhase, screen_h: u16) -> u16 {
         RewindPhase::Conflicts {
             conflicts, scope, ..
         } => {
-            let (shown, more) = conflict_list_rows(conflicts);
-            (1 + shown + more + conflict_options(*scope).len()) as u16
+            let shown = conflicts.len().min(CONFLICT_LIST_MAX);
+            (1 + shown + conflict_options(*scope, conflicts.len()).len()) as u16
         }
+        RewindPhase::UndoConfirm { response } => undo_lines(response).len() as u16,
         RewindPhase::Error { .. } => 4,
     };
     content + 1
@@ -544,26 +689,56 @@ pub fn render_rewind_overlay(buf: &mut Buffer, area: Rect, phase: &RewindPhase, 
         .add_modifier(Modifier::BOLD);
 
     match phase {
-        RewindPhase::Loading => {
+        RewindPhase::Loading | RewindPhase::UndoPreviewing | RewindPhase::Undoing => {
             let y = area.y + 1;
             buf.set_line_safe(
                 content_x,
                 y,
                 &Line::from(Span::styled(
-                    "Loading rewind points...",
+                    match phase {
+                        RewindPhase::Loading => "Loading rewind points...",
+                        RewindPhase::UndoPreviewing => "Checking what undo would write back...",
+                        _ => "Undoing the last rewind...",
+                    },
                     Style::default().fg(theme.gray),
                 )),
                 content_w,
             );
         }
-        RewindPhase::Picker { points, selected } => {
+        RewindPhase::UndoConfirm { response } => {
+            for (i, (text, title)) in undo_lines(response).into_iter().enumerate() {
+                let y = area.y + 1 + i as u16;
+                if y >= area.y + area.height {
+                    break;
+                }
+                let style = if title {
+                    title_style
+                } else {
+                    Style::default().fg(theme.text_primary)
+                };
+                let text: String =
+                    fuigo_pager_render::util::truncate_to_width(&text, content_w as usize)
+                        .into_owned();
+                buf.set_line_safe(
+                    content_x,
+                    y,
+                    &Line::from(Span::styled(text, style)),
+                    content_w,
+                );
+            }
+        }
+        RewindPhase::Picker {
+            points,
+            selected,
+            undo,
+        } => {
             // Shared list-overlay frame and row geometry (also used by /jump)
             // It applies the unfocus dim itself, so return before the shared blend at the bottom of this function
             crate::views::overlay_list::ListOverlay {
                 len: points.len(),
                 selected: *selected,
             }
-            .render(buf, area, "Rewind to which turn?", focused, |i, ctx| {
+            .render(buf, area, picker_title(*undo), focused, |i, ctx| {
                 let point = &points[i];
                 let dot_style = Style::default().fg(theme.gray).bg(ctx.row_bg);
                 let preview: String = crate::render::line_utils::truncate_str(
@@ -727,55 +902,66 @@ pub fn render_rewind_overlay(buf: &mut Buffer, area: Rect, phase: &RewindPhase, 
         RewindPhase::Conflicts {
             conflicts,
             scope,
+            overwrite,
             active_idx,
             ..
         } => {
             let mut y = area.y + 1;
+            let (start, shown) = conflict_window(conflicts.len(), *active_idx);
+            let title = if conflicts.len() > shown {
+                format!(
+                    "These files changed outside Fuigo since the checkpoint ({}-{} of {}; Space: keep/overwrite):",
+                    start + 1,
+                    start + shown,
+                    conflicts.len()
+                )
+            } else {
+                "These files changed outside Fuigo since the checkpoint (Space: keep/overwrite):"
+                    .to_string()
+            };
             buf.set_line_safe(
                 content_x,
                 y,
-                &Line::from(Span::styled(
-                    "These files changed outside Fuigo since the checkpoint:",
-                    title_style,
-                )),
+                &Line::from(Span::styled(title, title_style)),
                 content_w,
             );
             y += 1;
-            let (shown, more) = conflict_list_rows(conflicts);
-            for c in conflicts.iter().take(shown) {
-                let text = format!("{} ({})", c.path, c.conflict_type.replace('_', " "));
-                let text: String =
-                    fuigo_pager_render::util::truncate_to_width(&text, content_w as usize)
-                        .into_owned();
-                buf.set_line_safe(
+            for (i, c) in conflicts.iter().enumerate().skip(start).take(shown) {
+                let mark = if overwrite.get(i).copied().unwrap_or(false) {
+                    "overwrite"
+                } else {
+                    "keep"
+                };
+                let label = format!(
+                    "[{mark}] {} ({})",
+                    c.path,
+                    c.conflict_type.replace('_', " ")
+                );
+                render_radio_row(
+                    buf,
                     content_x,
                     y,
-                    &Line::from(Span::styled(text, Style::default().fg(theme.text_primary))),
                     content_w,
+                    ' ',
+                    &label,
+                    *active_idx == i,
+                    focused,
+                    &theme,
                 );
                 y += 1;
             }
-            if more == 1 {
-                buf.set_line_safe(
-                    content_x,
-                    y,
-                    &Line::from(Span::styled(
-                        format!("+{} more", conflicts.len() - shown),
-                        Style::default().fg(theme.gray),
-                    )),
-                    content_w,
-                );
-                y += 1;
-            }
-            for (n, (key, label, _)) in conflict_options(*scope).into_iter().enumerate() {
+            for (n, (key, label, _)) in conflict_options(*scope, conflicts.len())
+                .into_iter()
+                .enumerate()
+            {
                 render_radio_row(
                     buf,
                     content_x,
                     y,
                     content_w,
                     key,
-                    label,
-                    *active_idx == n,
+                    &label,
+                    *active_idx == conflicts.len() + n,
                     focused,
                     &theme,
                 );
@@ -820,6 +1006,71 @@ pub fn render_rewind_overlay(buf: &mut Buffer, area: Rect, phase: &RewindPhase, 
     if !focused {
         crate::render::color::blend_area(buf, area, Some((bg, 0.66)), None);
     }
+}
+
+/// The picker title; with an undo record it names the footer key `u`.
+fn picker_title(undo: bool) -> &'static str {
+    if undo {
+        "Rewind to which turn?  (u: undo the last rewind)"
+    } else {
+        "Rewind to which turn?"
+    }
+}
+
+/// The undo confirm's lines (text, is a title): what is written back, what is left (and where its saved copy goes),
+/// then the keys. Lists are capped so a large undo cannot fill the screen.
+pub fn undo_lines(response: &RewindUndoResponse) -> Vec<(String, bool)> {
+    const MAX: usize = 8;
+    let mut lines = Vec::new();
+    if !response.success {
+        lines.push(("Nothing to undo".to_string(), true));
+        lines.push((
+            response
+                .error
+                .clone()
+                .unwrap_or_else(|| "No rewind to undo.".to_string()),
+            false,
+        ));
+        lines.push(("Esc: back".to_string(), false));
+        return lines;
+    }
+    lines.push((
+        "Undo the last rewind? Files only; the conversation stays rewound.".to_string(),
+        true,
+    ));
+    if !response.write_back.is_empty() {
+        lines.push(("Writes back:".to_string(), false));
+        for p in response.write_back.iter().take(MAX) {
+            lines.push((format!("  {p}"), false));
+        }
+        if response.write_back.len() > MAX {
+            lines.push((
+                format!("  and {} more", response.write_back.len() - MAX),
+                false,
+            ));
+        }
+    }
+    if !response.skipped.is_empty() {
+        lines.push((
+            "Left as they are (changed since the rewind, never overwritten):".to_string(),
+            false,
+        ));
+        for s in response.skipped.iter().take(MAX) {
+            let text = match &s.copy {
+                Some(copy) => format!("  {} -> saved copy written as {copy}", s.path),
+                None => format!("  {} ({})", s.path, s.reason),
+            };
+            lines.push((text, false));
+        }
+        if response.skipped.len() > MAX {
+            lines.push((
+                format!("  and {} more", response.skipped.len() - MAX),
+                false,
+            ));
+        }
+    }
+    lines.push(("Enter: undo  Esc: back".to_string(), false));
+    lines
 }
 
 /// The picker row's shell part: `+N shell changes`, or `Shell changes unknown` when a command ran unsaved.
@@ -996,7 +1247,8 @@ mod tests {
                 path: "src/a.rs".into(),
                 conflict_type: "modified_externally".into(),
             }],
-            active_idx: 0,
+            overwrite: vec![false],
+            active_idx: 1,
         }
     }
 
@@ -1020,7 +1272,8 @@ mod tests {
         assert!(text.contains("changed outside Fuigo"), "{text}");
         assert!(text.contains("src/a.rs"), "{text}");
         assert!(text.contains("Overwrite"), "{text}");
-        assert!(text.contains("keep these files"), "{text}");
+        assert!(text.contains("Conversation only"), "{text}");
+        assert!(text.contains("[keep] src/a.rs"), "{text}");
         let st = RewindState {
             phase,
             anchor_entry_idx: 0,
@@ -1048,6 +1301,44 @@ mod tests {
         ));
     }
 
+    /// A long conflict list scrolls with the cursor; rows map to files, then to options; Space toggles only files.
+    #[test]
+    fn a_long_conflict_list_scrolls_and_space_toggles_a_file() {
+        let conflicts: Vec<RewindConflictInfo> = (0..10)
+            .map(|n| RewindConflictInfo {
+                path: format!("f{n}.txt"),
+                conflict_type: "modified_externally".into(),
+            })
+            .collect();
+        let mut phase = RewindPhase::Conflicts {
+            target_prompt_index: 1,
+            scope: RewindScope::All,
+            overwrite: vec![false; 10],
+            active_idx: 8,
+            conflicts,
+        };
+        let area = Rect::new(0, 0, 60, rewind_overlay_height(&phase, 40));
+        assert_eq!(rewind_row_at(&phase, area, 5, 2), Some(3));
+        assert_eq!(rewind_row_at(&phase, area, 5, 2 + 6), Some(10));
+        let st = RewindState {
+            phase: phase.clone(),
+            anchor_entry_idx: 0,
+            stashed_draft: None,
+            selected_prompt_index: Some(1),
+        };
+        assert!(matches!(
+            handle_rewind_key(&st, &key(KeyCode::Char(' '))),
+            RewindInput::ToggleConflict
+        ));
+        assert!(toggle_conflict(&mut phase));
+        let RewindPhase::Conflicts { overwrite, .. } = &phase else {
+            unreachable!()
+        };
+        assert!(overwrite[8] && overwrite.iter().filter(|o| **o).count() == 1);
+        move_cursor(&mut phase, 5);
+        assert!(!toggle_conflict(&mut phase), "an option row is not a file");
+    }
+
     fn confirm_state() -> RewindState {
         RewindState {
             phase: RewindPhase::Confirm {
@@ -1067,6 +1358,7 @@ mod tests {
         let phase = RewindPhase::Picker {
             points: vec![point(0), point(1), point(2)],
             selected: 0,
+            undo: false,
         };
         // Title is at y+1; rows start at y+2.
         assert_eq!(rewind_row_at(&phase, area(), 5, 1), None);
@@ -1130,6 +1422,7 @@ mod tests {
         let mut phase = RewindPhase::Picker {
             points: vec![point(0), point(1)],
             selected: 0,
+            undo: false,
         };
         assert!(set_rewind_cursor(&mut phase, 1));
         assert!(!set_rewind_cursor(&mut phase, 1)); // no change
@@ -1166,6 +1459,7 @@ mod tests {
         let picker = RewindPhase::Picker {
             points: vec![point(10), point(20)],
             selected: 1,
+            undo: false,
         };
         assert!(matches!(
             rewind_activate(&picker),
@@ -1268,6 +1562,7 @@ mod tests {
             phase: RewindPhase::Picker {
                 points: vec![],
                 selected: 0,
+                undo: false,
             },
             anchor_entry_idx: 0,
             stashed_draft: None,
@@ -1411,11 +1706,27 @@ mod tiny_buffer_tests {
             RewindPhase::Conflicts {
                 target_prompt_index: 0,
                 scope: RewindScope::All,
+                overwrite: vec![false; conflicts.len()],
+                active_idx: conflicts.len(),
                 conflicts,
-                active_idx: 0,
             },
             RewindPhase::Error {
                 message: "something went wrong while rewinding".into(),
+            },
+            RewindPhase::UndoPreviewing,
+            RewindPhase::Undoing,
+            RewindPhase::UndoConfirm {
+                response: RewindUndoResponse {
+                    success: true,
+                    available: true,
+                    write_back: vec!["src/a.rs".into()],
+                    skipped: vec![UndoSkip {
+                        path: "notes.md".into(),
+                        reason: String::new(),
+                        copy: Some("notes.md.fuigo-undo-1".into()),
+                    }],
+                    error: None,
+                },
             },
         ]
     }

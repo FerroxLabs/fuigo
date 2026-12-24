@@ -797,6 +797,25 @@ test('cleanup deletes only exact versioned binaries, never a user file or folder
     }
 });
 
+test('cleanup never deletes the binary fuigo currently links to, even an old one', () => {
+    if (process.platform === 'win32') return; // the canonical binary is a copy there, not a link
+    const dir = makeTmpDir();
+    try {
+        const binDir = path.join(dir, 'bin');
+        fs.mkdirSync(binDir, { recursive: true });
+        for (const v of ['1.0.53', '1.0.52', '1.0.51', '1.0.50']) fs.writeFileSync(path.join(binDir, `fuigo-${v}`), v);
+        // Another install switched the link to an older version after this one swapped it.
+        fs.symlinkSync('fuigo-1.0.50', path.join(binDir, 'fuigo'));
+        ageFiles(binDir);
+        shippedInstall.cleanupOldVersions(binDir, 'fuigo', '1.0.53', notInUse);
+        assert.deepStrictEqual(fs.readdirSync(binDir).sort(), ['fuigo', 'fuigo-1.0.50', 'fuigo-1.0.52', 'fuigo-1.0.53'],
+            'the linked target, the current and the previous binary stay');
+        assert.strictEqual(fs.readFileSync(path.join(binDir, 'fuigo'), 'utf8'), '1.0.50');
+    } finally {
+        cleanup(dir);
+    }
+});
+
 // ═══════════════════════════════════════════════════════════════════════
 // fuigo vs fuigo-pager Isolation Tests
 // ═══════════════════════════════════════════════════════════════════════
@@ -1323,6 +1342,80 @@ if (process.platform !== 'win32') {
         }
     });
 
+    test('installer: on Windows a copy that fails (a full disk) leaves the current fuigo.exe in place', () => {
+        const dir = makeTmpDir();
+        const real = { copyFileSync: fs.copyFileSync };
+        try {
+            const copy = loadInstallerCopy(dir, 'win32');
+            const bin = path.join(dir, 'bin');
+            fs.mkdirSync(bin);
+            const exe = path.join(bin, 'fuigo.exe');
+            fs.writeFileSync(exe, 'v1');
+            fs.writeFileSync(path.join(bin, 'fuigo-1.0.2.exe'), 'v2');
+            fs.copyFileSync = () => { throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' }); };
+            assert.throws(() => copy.swapCanonical(exe, 'fuigo-1.0.2.exe', path.join(bin, 'fuigo-1.0.2.exe')));
+            Object.assign(fs, real);
+            assert.strictEqual(fs.readFileSync(exe, 'utf8'), 'v1', 'the current exe is untouched');
+            assert.deepStrictEqual(fs.readdirSync(bin).sort(), ['fuigo-1.0.2.exe', 'fuigo.exe'], 'nothing left behind');
+        } finally {
+            Object.assign(fs, real);
+            cleanup(dir);
+        }
+    });
+
+    test('installer: a new config.toml appears whole: written beside it, then linked into place', () => {
+        const dir = makeTmpDir();
+        const realWrite = fs.writeFileSync;
+        const saved = process.env.FUIGO_NPM_REGISTRY;
+        try {
+            const copy = loadInstallerCopy(dir, process.platform);
+            const home = path.join(dir, 'home');
+            fs.mkdirSync(home);
+            const cfg = path.join(home, 'config.toml');
+            const direct = [];
+            fs.writeFileSync = (f, ...rest) => { if (f === cfg) direct.push(f); return realWrite(f, ...rest); };
+            process.env.FUIGO_NPM_REGISTRY = 'https://registry.invalid/';
+            copy.writeInstallerConfig(home);
+            fs.writeFileSync = realWrite;
+            assert.deepStrictEqual(direct, [], 'config.toml itself is never written in place');
+            assert.strictEqual(fs.readFileSync(cfg, 'utf8'), '[cli]\ninstaller = "npm"\nnpm_registry = "https://registry.invalid/"\n');
+            assert.strictEqual(fs.statSync(cfg).mode & 0o777, 0o600);
+            assert.deepStrictEqual(fs.readdirSync(home), ['config.toml'], 'no temp file left');
+        } finally {
+            fs.writeFileSync = realWrite;
+            if (saved === undefined) delete process.env.FUIGO_NPM_REGISTRY; else process.env.FUIGO_NPM_REGISTRY = saved;
+            cleanup(dir);
+        }
+    });
+
+    test('installer: only a kept stamp when this version\'s binary could not be replaced with the payload', () => {
+        const dir = makeTmpDir();
+        const realRename = fs.renameSync;
+        try {
+            const copy = loadInstallerCopy(dir, process.platform);
+            const fuigoHome = path.join(dir, 'home', '.fuigo');
+            const bin = path.join(fuigoHome, 'bin');
+            fs.mkdirSync(bin, { recursive: true });
+            const versioned = path.join(bin, 'fuigo-1.2.3');
+            fs.writeFileSync(versioned, 'OLD', { mode: 0o755 });
+            const vendor = path.join(dir, 'vendor');
+            fs.mkdirSync(vendor);
+            fs.writeFileSync(path.join(vendor, 'fuigo.br'), zlib.brotliCompressSync(Buffer.from('NEW')));
+            fs.renameSync = (a, b) => { if (b === versioned) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); return realRename(a, b); };
+            const got = copy.installCanonical({ fuigoHome, version: '1.2.3', brotliPath: path.join(vendor, 'fuigo.br'),
+                binaryPath: path.join(vendor, 'fuigo'), stamp: 'STAMP', pkgBinDir: path.join(dir, 'nowhere', 'bin'), argv1: null,
+                installOnly: false, globalKind: 'other' });
+            fs.renameSync = realRename;
+            assert.strictEqual(got, path.join(bin, 'fuigo'), 'the kept binary still runs');
+            assert.strictEqual(fs.readFileSync(versioned, 'utf8'), 'OLD');
+            assert.match(fs.readFileSync(path.join(bin, '.fuigo-npm-stamp'), 'utf8'), /^STAMP\nkept \d+$/,
+                'never the completed stamp: later launches try again');
+        } finally {
+            fs.renameSync = realRename;
+            cleanup(dir);
+        }
+    });
+
     test('installer: config.toml is edited as text: comments, layout and line endings stay; odd files are left alone', () => {
         const dir = makeTmpDir();
         const realRegistry = process.env.FUIGO_NPM_REGISTRY;
@@ -1418,6 +1511,13 @@ test('package.json declares no install script (npm 11 warns about every package 
     }
     assert.ok(!fs.existsSync(path.join(__dirname, '..', 'bin', 'post' + 'install.js')), 'the postinstall script must be gone');
     assert.ok(manifest.files.includes('bin/'), 'bin/ (launcher + installer) must ship');
+});
+
+test('the Linux platform packages declare no libc, so npm still installs them on Alpine with a glibc layer', () => {
+    for (const arch of ['x64', 'arm64']) {
+        const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', `fuigo-linux-${arch}`, 'package.json'), 'utf8'));
+        assert.strictEqual(pkg.libc, undefined, `fuigo-linux-${arch}`);
+    }
 });
 
 // ─── First-run install (runs the real bin/fuigo-bootstrap.js) ───────────
@@ -1828,6 +1928,126 @@ if (process.platform !== 'win32') {
         } finally { cleanup(dir); }
     });
 
+    test('a pnpm global is not npm-managed: it names its manager, records no installer, and says how to update it', () => {
+        if (!supported) return;
+        const dir = makeTmpDir();
+        try {
+            const home = mkHome(dir);
+            const d = path.join(dir, 'pn');
+            const sb = sandboxPackage(d, { nmDir: path.join(d, 'pnpm/global/5/node_modules'),
+                payload: 'L=$FUIGO_NPM_LOCAL M=$FUIGO_MANAGED_BY_NPM G=$FUIGO_GLOBAL_MANAGER' });
+            const res = run(sb, home, ['x'], { FUIGO_MANAGED_BY_NPM: '1' });
+            assert.strictEqual(res.stdout, 'L=1 M= G=pnpm x\n', res.stderr);
+            assert.ok(fs.existsSync(path.join(home, '.fuigo', 'bin', 'fuigo')), 'a global still manages ~/.fuigo/bin');
+            const cfg = path.join(home, '.fuigo', 'config.toml');
+            assert.ok(!fs.existsSync(cfg) || !/installer/.test(fs.readFileSync(cfg, 'utf8')), 'npm is not recorded as the installer');
+            // `npm i -g` moved ~/.fuigo/bin past this pnpm global: it keeps its own version and says how to update.
+            const npm = sandboxPackage(path.join(dir, 'g'), { version: '1.2.4', payload: 'new' });
+            assert.strictEqual(run(npm, home).status, 0);
+            const behind = run(sb, home, ['y']);
+            assert.strictEqual(behind.status, 0, behind.stderr);
+            assert.match(behind.stdout, /G=pnpm y\n$/);
+            assert.match(behind.stderr, /this pnpm global is fuigo 1\.2\.3, but \S+ is at 1\.2\.4/);
+            assert.match(behind.stderr, /Update it with: pnpm add -g fuigo@latest/);
+        } finally { cleanup(dir); }
+    });
+
+    test('the npm entry links to a hard link of the installed binary: one decompression, and removing ~/.fuigo leaves it working', () => {
+        if (!supported) return;
+        const dir = makeTmpDir();
+        try {
+            const sb = sandboxPackage(dir);
+            const home = mkHome(dir);
+            assert.strictEqual(run(sb, home, ['a']).stdout, 'v1 a\n');
+            const native = fs.statSync(path.join(sb.pkg, 'bin', 'fuigo-native'));
+            assert.strictEqual(native.ino, fs.statSync(path.join(home, '.fuigo', 'bin', 'fuigo-1.2.3')).ino, 'same file, not a second copy');
+            fs.rmSync(path.join(home, '.fuigo'), { recursive: true, force: true });
+            const again = spawnSync(path.join(sb.pkg, 'bin', 'fuigo'), ['b'], { encoding: 'utf8' });
+            assert.strictEqual(again.stdout, 'v1 b\n', again.stderr);
+        } finally { cleanup(dir); }
+    });
+
+    test('a kept install (an empty payload) runs the old binary but never links the npm entry to it', () => {
+        if (!supported) return;
+        const dir = makeTmpDir();
+        try {
+            const sb = sandboxPackage(dir);
+            const home = mkHome(dir);
+            const bin = path.join(home, '.fuigo', 'bin');
+            fs.mkdirSync(bin, { recursive: true });
+            fs.writeFileSync(path.join(bin, 'fuigo-1.2.3'), '#!/bin/sh\necho "old $*"\n', { mode: 0o755 });
+            fs.writeFileSync(path.join(dir, 'lib', 'node_modules', '@fuigo', platformKey, 'bin', 'fuigo.br'), zlib.brotliCompressSync(Buffer.alloc(0)));
+            assert.strictEqual(run(sb, home, ['a']).stdout, 'old a\n');
+            assert.ok(!fs.lstatSync(path.join(sb.pkg, 'bin', 'fuigo')).isSymbolicLink(), 'the node launcher stays, so the next launch retries');
+            assert.ok(!fs.existsSync(path.join(sb.pkg, 'bin', 'fuigo-native')));
+            const stampPath = path.join(bin, '.fuigo-npm-stamp');
+            assert.match(fs.readFileSync(stampPath, 'utf8'), /\nkept \d+$/, 'stamped as kept, never as a completed install');
+            // The next launch does not redo the install; one an hour later retries it.
+            const debug = { FUIGO_BOOTSTRAP_DEBUG: '1' };
+            const again = run(sb, home, ['b'], debug);
+            assert.strictEqual(again.stdout, 'old b\n');
+            assert.doesNotMatch(again.stderr, /vendored binary is empty/, again.stderr);
+            fs.writeFileSync(stampPath, fs.readFileSync(stampPath, 'utf8').replace(/kept \d+$/, `kept ${Date.now() - 2 * 3600 * 1000}`));
+            const later = run(sb, home, ['c'], debug);
+            assert.strictEqual(later.stdout, 'old c\n');
+            assert.match(later.stderr, /vendored binary is empty/, 'an hour later the install is tried again');
+        } finally { cleanup(dir); }
+    });
+
+    test('the per-user cache keeps the binary in use and the previous one, and removes older ones', () => {
+        const dir = makeTmpDir();
+        const saved = process.env.XDG_CACHE_HOME;
+        try {
+            process.env.XDG_CACHE_HOME = path.join(dir, 'cache');
+            const cache = path.join(dir, 'cache', 'fuigo');
+            fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
+            const old = ['1.0.0', '1.0.1', '1.0.2'].map((v, i) => {
+                const f = path.join(cache, `fuigo-${v}-${String(i).repeat(16)}`);
+                fs.writeFileSync(f, 'x', { mode: 0o755 });
+                const t = new Date(Date.now() - (10 - i) * 60000);
+                fs.utimesSync(f, t, t);
+                return f;
+            });
+            fs.writeFileSync(path.join(cache, 'fuigo-npm-root.json'), '{}');
+            const vendor = path.join(dir, 'vendor');
+            fs.mkdirSync(vendor);
+            fs.writeFileSync(path.join(vendor, 'fuigo.br'), zlib.brotliCompressSync(Buffer.from('NEW')));
+            const { userCacheBinary } = require('../bin/fuigo-install.js');
+            const got = userCacheBinary('1.2.3', path.join(vendor, 'fuigo.br'), path.join(vendor, 'fuigo'), path.join(dir, 'pkg', 'bin'));
+            assert.ok(got && got.startsWith(cache), String(got));
+            assert.deepStrictEqual(fs.readdirSync(cache).sort(), [path.basename(old[2]), path.basename(got), 'fuigo-npm-root.json'].sort());
+        } finally {
+            if (saved === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = saved;
+            cleanup(dir);
+        }
+    });
+
+    test('a project copy in a read-only node_modules runs from a per-user cache', () => {
+        if (!supported) return;
+        const dir = makeTmpDir();
+        // Root writes through a read-only directory: run the launcher as nobody then.
+        const asNobody = process.getuid() === 0 ? { uid: 65534, gid: 65534 } : {};
+        try {
+            fs.chmodSync(dir, 0o755);
+            const sb = sandboxPackage(path.join(dir, 'proj'), { local: true, payload: 'ro' });
+            const cache = path.join(dir, 'cache');
+            const home = mkHome(dir);
+            fs.mkdirSync(cache, { mode: 0o700 });
+            if (asNobody.uid !== undefined) { fs.chownSync(cache, 65534, 65534); fs.chownSync(home, 65534, 65534); }
+            const platformBin = path.join(dir, 'proj', 'node_modules', '@fuigo', platformKey, 'bin');
+            fs.chmodSync(platformBin, 0o555);
+            const res = run(sb, home, ['x'], { XDG_CACHE_HOME: cache }, asNobody);
+            assert.strictEqual(res.stdout, 'ro x\n', res.stderr);
+            assert.ok(!fs.existsSync(path.join(platformBin, 'fuigo')), 'nothing written beside the package');
+            assert.strictEqual(fs.readdirSync(path.join(cache, 'fuigo')).filter((f) => /^fuigo-1\.2\.3-[0-9a-f]{16}$/.test(f)).length, 1);
+            // The next launch reuses it.
+            assert.strictEqual(run(sb, home, ['y'], { XDG_CACHE_HOME: cache }, asNobody).stdout, 'ro y\n');
+        } finally {
+            try { fs.chmodSync(path.join(dir, 'proj', 'node_modules', '@fuigo', platformKey, 'bin'), 0o755); } catch {}
+            cleanup(dir);
+        }
+    });
+
     test('P30: a project whose root dir is named lib is local, not global', () => {
         if (!supported) return;
         const dir = makeTmpDir();
@@ -1971,6 +2191,32 @@ if (process.platform !== 'win32') {
         } finally { cleanup(dir); }
     });
 
+    test('on a musl system (no glibc loader) the launcher says glibc is needed, never that npm skipped optional dependencies', () => {
+        if (!supported || process.platform !== 'linux') return;
+        const dir = makeTmpDir();
+        try {
+            const home = mkHome(dir);
+            const sb = sandboxPackage(dir, { local: true });
+            // Node sees no glibc loader, as on Alpine without a glibc layer.
+            const preload = path.join(dir, 'no-glibc-loader.js');
+            fs.writeFileSync(preload, "const fs = require('fs'); const real = fs.existsSync;\n"
+                + "fs.existsSync = (p) => /\\/ld-linux-/.test(String(p)) ? false : real(p);\n");
+            const env = { NODE_OPTIONS: `--require=${preload}` };
+            const platformPkg = path.join(dir, 'node_modules', '@fuigo', platformKey);
+            for (const [label, drop] of [['platform package installed', false], ['platform package absent', true]]) {
+                if (drop) fs.rmSync(platformPkg, { recursive: true, force: true });
+                for (const extra of [{}, { FUIGO_INSTALL_ONLY: '1' }]) {
+                    const res = run(sb, home, ['arg'], { ...env, ...extra });
+                    const what = `${label}${extra.FUIGO_INSTALL_ONLY ? ', setup step' : ''}: ${res.stderr}`;
+                    assert.notStrictEqual(res.status, 0, what);
+                    assert.ok(/need glibc/.test(res.stderr), what);
+                    assert.ok(!/optional/i.test(res.stderr), what);
+                }
+            }
+            assert.ok(!fs.existsSync(path.join(home, '.fuigo', 'bin', 'fuigo')), 'nothing installed');
+        } finally { cleanup(dir); }
+    });
+
     test('a binary that cannot start gets a clear error, not a crash', () => {
         if (!supported) return;
         const dir = makeTmpDir();
@@ -1995,6 +2241,43 @@ console.log('\nglobal install detection\n');
 {
     const { classifyGlobal, globalPrefixes, npmrcPrefix, canonicalVersion } = require('../bin/fuigo-replace.js');
 
+    test('`npm root -g` runs from the user\'s home, never from the launch folder', () => {
+        const cp = require('child_process');
+        const { globalInstallKind } = require('../bin/fuigo-replace.js');
+        const dir = makeTmpDir();
+        const realExec = cp.execFileSync;
+        const seen = [];
+        try {
+            const pkgBin = path.join(dir, 'proj', 'node_modules', 'fuigo', 'bin');
+            fs.mkdirSync(pkgBin, { recursive: true });
+            fs.writeFileSync(path.join(dir, 'proj', 'package.json'), '{}');
+            fs.writeFileSync(path.join(pkgBin, '..', 'package.json'), '{"name":"fuigo","version":"9.9.9"}');
+            cp.execFileSync = (cmd, args, opts) => { seen.push({ cmd, args, opts }); return '/nonexistent/lib/node_modules\n'; };
+            assert.strictEqual(globalInstallKind(pkgBin), null);
+            assert.strictEqual(seen.length, 1, 'the ambiguous layout asks npm once');
+            assert.strictEqual(seen[0].opts.cwd, os.homedir());
+        } finally {
+            cp.execFileSync = realExec;
+            cleanup(dir);
+        }
+    });
+    test('an other-manager global reports its manager', () => {
+        const ctx = (env = {}) => ({ platform: 'linux', env, home: '/home/sean', prefixes: [] });
+        for (const [pkgBin, env, manager] of [
+            ['/home/sean/.local/share/pnpm/global/5/node_modules/fuigo/bin', {}, 'pnpm'],
+            ['/home/sean/.config/yarn/global/node_modules/fuigo/bin', {}, 'yarn'],
+            ['/home/sean/.bun/install/global/node_modules/fuigo/bin', {}, 'bun'],
+            ['/home/sean/.volta/tools/image/packages/fuigo/lib/node_modules/fuigo/bin', {}, 'volta'],
+            ['/opt/pn/global/5/node_modules/fuigo/bin', { PNPM_HOME: '/opt/pn' }, 'pnpm'],
+        ]) {
+            const c = ctx(env);
+            assert.strictEqual(classifyGlobal(pkgBin, c), 'other', pkgBin);
+            assert.strictEqual(c.manager, manager, pkgBin);
+        }
+        const npm = ctx();
+        assert.strictEqual(classifyGlobal('/usr/local/lib/node_modules/fuigo/bin', npm), 'npm');
+        assert.strictEqual(npm.manager, undefined);
+    });
     test('a Linux system without the glibc loader is detected; systems with it, and other OSes, are not', () => {
         const { missingGlibcLoader } = require('../bin/fuigo-replace.js');
         const none = () => false;

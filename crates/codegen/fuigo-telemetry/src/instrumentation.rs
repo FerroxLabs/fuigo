@@ -227,7 +227,7 @@ fn build_writer(path: Option<PathBuf>) -> BoxMakeWriter {
     };
 
     if let Some(parent) = path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
+        && let Err(err) = crate::appender::create_private_dir_all(parent)
     {
         fuigo_tty_utils::cli_eprintln!(
             "Failed to create instrumentation log directory {}: {}",
@@ -237,11 +237,7 @@ fn build_writer(path: Option<PathBuf>) -> BoxMakeWriter {
         return BoxMakeWriter::new(std::io::sink);
     }
 
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    let file = match crate::appender::open_private_append(&path) {
         Ok(file) => file,
         Err(err) => {
             fuigo_tty_utils::cli_eprintln!(
@@ -304,12 +300,14 @@ where
         return build_log_layer(InstrumentationMode::Disabled);
     }
 
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&path)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = match options.open(&path) {
         Ok(file) => file,
         Err(err) => {
             fuigo_tty_utils::cli_eprintln!(

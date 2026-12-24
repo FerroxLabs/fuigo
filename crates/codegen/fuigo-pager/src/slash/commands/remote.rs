@@ -1,4 +1,4 @@
-//! `/remote` (alias `/rc`): remote control from a phone (W-REMOTE 3.4). Bare `/remote` shows the status, or starts
+//! `/remote` (aliases `/rc`, `/remote-control`): remote control from a phone (W-REMOTE 3.4). Bare `/remote` shows the status, or starts
 //! pairing when no phone is paired; `pair`, `devices`, `revoke <id|all>`, `on` and `off` (this process only).
 
 use crate::app::actions::Action;
@@ -9,7 +9,7 @@ pub struct RemoteCommand;
 impl SlashCommand for RemoteCommand {
     slash_meta! {
         name: "remote",
-        aliases: ["rc"],
+        aliases: ["rc", "remote-control"],
         description: "Remote control from your phone: pair, devices, revoke, on, off",
         usage: "/remote [pair | devices | revoke <id|all> | on | off]",
         takes_args: true,

@@ -144,6 +144,8 @@ pub struct MemoryBackendParams {
     pub watcher: Option<Arc<MemoryFileWatcher>>,
     /// Seconds before a stale reindex claim is forcibly released.
     pub stale_claim_secs: i64,
+    /// Chunking config the index was built with; search re-chunks with it to validate hits.
+    pub index_config: fuigo_config_types::MemoryIndexConfig,
     pub search_source: MemorySearchSource,
     pub observation_sink: Arc<dyn MemoryObservationSink>,
     pub embedding_credentials: EndpointScopedCredentials,
@@ -222,6 +224,7 @@ pub struct MemoryBackendImpl {
     watcher: Option<Arc<MemoryFileWatcher>>,
     /// Stale claim threshold for reindex coordination.
     stale_claim_secs: i64,
+    index_config: fuigo_config_types::MemoryIndexConfig,
     session_id: String,
     search_source: MemorySearchSource,
     observation_sink: Arc<dyn MemoryObservationSink>,
@@ -243,6 +246,7 @@ impl MemoryBackendImpl {
             search_config: fuigo_config_types::MemorySearchConfig::default(),
             watcher: None,
             stale_claim_secs: 60,
+            index_config: Default::default(),
             session_id: String::new(),
             search_source: MemorySearchSource::Tool,
             observation_sink: noop_memory_observation_sink(),
@@ -305,6 +309,7 @@ impl MemoryBackendImpl {
         let mut backend = Self::new(db_path, storage)
             .with_session_id(params.session_id.clone())
             .with_search_config(params.search_config.clone());
+        backend.index_config = params.index_config.clone();
         backend.search_source = params.search_source;
         backend.observation_sink = params.observation_sink.clone();
         if let Some(ec) = &params.embed_config {
@@ -366,7 +371,7 @@ impl MemoryBackend for MemoryBackendImpl {
         let mut index = match super::index::MemoryIndex::open_or_create(
             &self.db_path,
             self.storage.clone(),
-            fuigo_config_types::MemoryIndexConfig::default(),
+            self.index_config.clone(),
             embed_dims,
         ) {
             Ok(index) => index,
@@ -440,8 +445,14 @@ impl MemoryBackend for MemoryBackendImpl {
                 Box::new(std::io::Error::other(e.to_string()))
                     as Box<dyn std::error::Error + Send + Sync>
             })?;
-            // Also covers a model switch with unchanged source files.
-            reindex_chunks = index.chunks_without_embeddings().unwrap_or_default();
+            // Also covers a model switch with unchanged source files. Take the claim so concurrent
+            // searches do not embed the same chunks twice; if another search holds it, leave them to it.
+            if needs_release || index.try_claim_reindex(self.stale_claim_secs) {
+                needs_release = true;
+                reindex_chunks = index.chunks_without_embeddings().unwrap_or_default();
+            } else {
+                reindex_chunks.clear();
+            }
         }
         let mut embedded_count: usize = 0;
         if !reindex_chunks.is_empty()
@@ -674,6 +685,7 @@ mod factory_tests {
             search_config: MemorySearchConfig::default(),
             watcher: None,
             stale_claim_secs: 60,
+            index_config: Default::default(),
             search_source: MemorySearchSource::Tool,
             observation_sink: noop_memory_observation_sink(),
             embedding_credentials: EndpointScopedCredentials::none(),
@@ -713,6 +725,42 @@ mod factory_tests {
             before + 1,
             "search counter must increment per search"
         );
+    }
+
+    /// Search re-chunks with the configured `[memory.index]` settings, so hits survive a custom chunk size.
+    #[tokio::test]
+    async fn test_search_uses_configured_index_chunking() {
+        let tmp = TempDir::new().unwrap();
+        init_sqlite_vec();
+        let storage = make_storage(&tmp);
+        let db_path = storage.workspace_dir().join("index.sqlite");
+        let index_config = fuigo_config_types::MemoryIndexConfig {
+            max_chunk_chars: 300,
+            ..Default::default()
+        };
+        let mut idx =
+            MemoryIndex::open_or_create(&db_path, storage.clone(), index_config.clone(), 4)
+                .unwrap();
+        let f = tmp.path().join("memory/test_ws/note.md");
+        let section =
+            |name: &str, c: char| format!("## {name}\n\n{}\n\n", c.to_string().repeat(200));
+        let body = format!(
+            "{}{}{}zebraquartz marker",
+            section("A", 'a'),
+            section("B", 'b'),
+            section("C", 'c')
+        );
+        std::fs::write(&f, body).unwrap();
+        idx.reindex_file(&f, "workspace").unwrap();
+        drop(idx);
+
+        let params = MemoryBackendParams {
+            index_config,
+            ..make_params_fts_only("test-index-config")
+        };
+        let backend = MemoryBackendImpl::from_session_params(storage, &params);
+        let results = backend.search("zebraquartz", 5, 0.0).await.unwrap();
+        assert!(!results.is_empty(), "hit must survive a custom chunk size");
     }
 
     /// from_session_params stores the search_config it was given.
@@ -1229,6 +1277,7 @@ mod factory_tests {
             search_config: MemorySearchConfig::default(),
             watcher: None,
             stale_claim_secs: 60,
+            index_config: Default::default(),
             search_source: MemorySearchSource::Tool,
             observation_sink: noop_memory_observation_sink(),
             // Trusted endpoint with no auth_credentials exercises the api_key_provider path

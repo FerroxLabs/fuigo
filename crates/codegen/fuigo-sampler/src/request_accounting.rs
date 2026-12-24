@@ -6,6 +6,22 @@ use std::sync::{Arc, Mutex};
 
 tokio::task_local! {
     static CURRENT: Arc<Mutex<Receipt>>;
+    static ON_LIABILITY: Box<dyn Fn(bool) + Send + Sync>;
+}
+
+/// Runs `call` and tells `on_change` whether its model request may be charged: `true` when the request is sent, `false`
+/// when it turns out that it was refused (an HTTP error status) or never left (no connection). Not called for a call
+/// that ends before it sends anything.
+pub async fn watch_liability<F: std::future::Future>(
+    on_change: impl Fn(bool) + Send + Sync + 'static,
+    call: F,
+) -> F::Output {
+    ON_LIABILITY.scope(Box::new(on_change), call).await
+}
+
+/// The request sent last was refused, or never reached the provider: nothing to charge.
+pub(crate) fn not_charged() {
+    let _ = ON_LIABILITY.try_with(|on_change| on_change(false));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -164,6 +180,7 @@ pub(crate) fn dispatched() {
     let _ = CURRENT.try_with(|state| {
         state.lock().unwrap_or_else(|e| e.into_inner()).dispatched = true;
     });
+    let _ = ON_LIABILITY.try_with(|on_change| on_change(true));
 }
 
 pub(crate) fn is_scoped() -> bool {

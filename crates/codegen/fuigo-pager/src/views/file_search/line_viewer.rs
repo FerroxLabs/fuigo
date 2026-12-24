@@ -728,7 +728,7 @@ impl LineViewerState {
     ///
     /// Returns `None` if the file can't be read.
     pub fn open(path: &Path, element_id: Option<ElementId>) -> Option<Self> {
-        let content = std::fs::read_to_string(path).ok()?;
+        let content = read_capped(path)?;
         Some(Self::from_content(path, &content, element_id))
     }
 
@@ -782,7 +782,7 @@ impl LineViewerState {
     /// Same as `open()` but renders the content as rich markdown instead of raw syntax-highlighted text.
     /// Source-line-based navigation is preserved.
     pub fn open_markdown(path: &Path, element_id: Option<ElementId>) -> Option<Self> {
-        let content = std::fs::read_to_string(path).ok()?;
+        let content = read_capped(path)?;
         Self::open_markdown_content(path.to_path_buf(), content, element_id)
     }
 
@@ -1186,6 +1186,35 @@ impl LineViewerState {
             ..ListPaneStyle::default()
         }
     }
+}
+
+/// Most bytes of a file the viewer reads, so a huge file cannot stall the UI thread while it is read and highlighted.
+const VIEW_BYTE_CAP: u64 = 2 * 1024 * 1024;
+
+/// `read_to_string` with a size cap: a longer file is cut at a character boundary and ends with a notice line.
+fn read_capped(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(VIEW_BYTE_CAP + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let truncated = buf.len() as u64 > VIEW_BYTE_CAP;
+    buf.truncate(VIEW_BYTE_CAP as usize);
+    let mut text = match String::from_utf8(buf) {
+        Ok(text) => text,
+        // The cut may land inside a character; anything else invalid is not text
+        Err(e) if truncated && e.utf8_error().error_len().is_none() => {
+            let valid = e.utf8_error().valid_up_to();
+            String::from_utf8_lossy(&e.as_bytes()[..valid]).into_owned()
+        }
+        Err(_) => return None,
+    };
+    if truncated {
+        text.push_str("\n[file truncated: showing the first 2 MB]\n");
+    }
+    Some(text)
 }
 
 /// Build syntax-highlighted source lines from file content.
@@ -2077,6 +2106,37 @@ pub use crate::render::color::dim_area;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_file_is_read_up_to_the_cap_and_marked_truncated() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("big.txt");
+        // 28-byte lines of 3-byte characters, about 3 MiB: the cap lands inside a character
+        std::fs::write(&path, "\u{20ac}".repeat(9).to_string() + "\n").unwrap();
+        let line = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, line.repeat(112_000)).unwrap();
+        let viewer = LineViewerState::open(&path, None).expect("opens");
+        assert!(
+            viewer.source_lines.len() < 80_000,
+            "{}",
+            viewer.source_lines.len()
+        );
+        let last = viewer.source_lines.last().expect("lines");
+        assert!(
+            last.plain_text.contains("file truncated"),
+            "{}",
+            last.plain_text
+        );
+        let small = dir.path().join("small.txt");
+        std::fs::write(&small, "hi\n").unwrap();
+        assert_eq!(
+            LineViewerState::open(&small, None)
+                .unwrap()
+                .source_lines
+                .len(),
+            1
+        );
+    }
 
     #[test]
     fn r2_5_resize_clears_all_plan_button_hits() {

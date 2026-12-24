@@ -64,6 +64,8 @@ fn apply_auth_header(req: &mut Request, token: &str, extensions: &mut http::Exte
         Ok(val) => {
             req.headers_mut()
                 .insert(reqwest::header::AUTHORIZATION, val);
+            // A credential actually sent, including one stamped after a refresh: log scrubbing must know it.
+            fuigo_secrets::sent_credentials::record(token);
             extensions.insert(StampedBearerFingerprint(BearerFingerprint::of(token)));
         }
         Err(e) => {
@@ -137,7 +139,8 @@ impl Middleware for AuthRetryMiddleware {
         // The destination as written, captured BEFORE the first stamp replaces a userinfo `Basic` header: every
         // stamp (the first and each post-refresh retry) is checked against it.
         let destination = destination_as_written(&req);
-        if let Some(ref token) = self.credentials.snapshot().token {
+        let mut stamped = self.credentials.snapshot().token;
+        if let Some(ref token) = stamped {
             refuse_unless_bearer_may_reach(self.credentials.as_ref(), &destination, token)?;
             apply_auth_header(&mut req, token, extensions);
         }
@@ -154,7 +157,10 @@ impl Middleware for AuthRetryMiddleware {
 
         let mut last_resp = resp;
         for _ in 0..self.max_retries {
-            if !self.credentials.refresh_after_unauthorized().await {
+            // A concurrent request may already have rotated the token: use it, do not refresh again.
+            let rotated = self.credentials.snapshot().token;
+            let already_rotated = rotated.is_some() && rotated != stamped;
+            if !already_rotated && !self.credentials.refresh_after_unauthorized().await {
                 break;
             }
             let Some(ref token) = self.credentials.snapshot().token else {
@@ -165,6 +171,7 @@ impl Middleware for AuthRetryMiddleware {
             };
             refuse_unless_bearer_may_reach(self.credentials.as_ref(), &destination, token)?;
             apply_auth_header(&mut retry, token, extensions);
+            stamped = Some(token.clone());
             last_resp = next.clone().run(retry, extensions).await?;
             if last_resp.status() != StatusCode::UNAUTHORIZED {
                 return Ok(last_resp);
@@ -179,6 +186,103 @@ impl Middleware for AuthRetryMiddleware {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bearer stamped after a refresh is a credential actually sent: log scrubbing must know it.
+    #[tokio::test]
+    async fn a_refreshed_bearer_is_recorded_as_sent() {
+        let (stale, fresh) = (
+            "stale-sent-token-0123456789abcdef",
+            "fresh-sent-token-0123456789abcdef",
+        );
+        let mut server = mockito::Server::new_async().await;
+        let _stale = server
+            .mock("GET", "/")
+            .match_header("authorization", format!("Bearer {stale}").as_str())
+            .with_status(401)
+            .create_async()
+            .await;
+        let _fresh = server
+            .mock("GET", "/")
+            .match_header("authorization", format!("Bearer {fresh}").as_str())
+            .with_status(200)
+            .create_async()
+            .await;
+        let p = Arc::new(SimulatedAuthManager::simulated(stale, fresh));
+        let client = build_client(p, 1).await;
+        let resp = client.get(server.url()).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let line = format!("leaked {fresh} here");
+        assert!(
+            !fuigo_secrets::sent_credentials::scrub(&line).contains(fresh),
+            "the refreshed bearer was not recorded"
+        );
+    }
+
+    /// Concurrent 401s: another request already rotated the token, so this one retries with it and does not refresh again.
+    struct RotatedProvider {
+        calls: Mutex<u32>,
+        refresh_count: Mutex<u32>,
+    }
+
+    impl HttpAuth for RotatedProvider {
+        fn apply(&self, b: reqwest::RequestBuilder, _: &str) -> reqwest::RequestBuilder {
+            b
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AuthCredentialProvider for RotatedProvider {
+        fn snapshot(&self) -> CredentialSnapshot {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            CredentialSnapshot {
+                token: Some(if *calls == 1 { "old" } else { "new" }.to_owned()),
+                ..Default::default()
+            }
+        }
+
+        async fn refresh_after_unauthorized(&self) -> bool {
+            *self.refresh_count.lock().unwrap() += 1;
+            true
+        }
+
+        fn bearer_may_reach(
+            &self,
+            _: &reqwest::Url,
+            _: &str,
+        ) -> Result<(), crate::BearerDestinationRefused> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn rotated_token_is_used_without_a_second_refresh() {
+        let mut server = mockito::Server::new_async().await;
+        let stale = server
+            .mock("GET", "/")
+            .match_header("authorization", "Bearer old")
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+        let fresh = server
+            .mock("GET", "/")
+            .match_header("authorization", "Bearer new")
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let p = Arc::new(RotatedProvider {
+            calls: Mutex::new(0),
+            refresh_count: Mutex::new(0),
+        });
+        let client = build_client(p.clone(), 1).await;
+        let resp = client.get(server.url()).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(*p.refresh_count.lock().unwrap(), 0);
+        stale.assert_async().await;
+        fresh.assert_async().await;
+    }
     use crate::{CredentialSnapshot, HttpAuth};
     use reqwest_middleware::ClientBuilder;
     use std::sync::Mutex;

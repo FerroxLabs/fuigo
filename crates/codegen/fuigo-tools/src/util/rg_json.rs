@@ -173,12 +173,17 @@ impl RgJsonStream {
             self.feed_count_null(&mut out);
             return out;
         }
-        while let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=i).collect();
-            if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+        let mut start = 0;
+        while let Some(rel) = self.buf[start..].iter().position(|b| *b == b'\n') {
+            let end = start + rel + 1;
+            let parsed = serde_json::from_slice::<Value>(&self.buf[start..end]);
+            start = end;
+            if let Ok(v) = parsed {
                 self.record(&v, &mut out);
             }
         }
+        // One drain for the whole chunk, not one per line.
+        self.buf.drain(..start);
         out
     }
 

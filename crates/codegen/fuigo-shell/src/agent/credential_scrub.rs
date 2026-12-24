@@ -7,6 +7,11 @@
 //! whatever method produced the error and whichever transport (stdio, the relay bridge, the in-process leader) carries
 //! it. Successful results are not touched: some carry data a client acts on.
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
+
 use agent_client_protocol::{self as acp};
 use fuigo_acp_lib::LineBufferedRead;
 use fuigo_telemetry::sent_credentials;
@@ -80,7 +85,61 @@ fn stamp_error_verdicts(err: &mut acp::Error) {
 /// ([`OVER_CAP_DATA_CAPABILITY`](crate::sampling::error::OVER_CAP_DATA_CAPABILITY)) leave only for a client whose
 /// `initialize` asked for them. Behind a leader ([`Self::behind_leader`]) they always pass: the leader fits them per
 /// client.
-pub struct ScrubSentCredentials<A>(A, std::cell::Cell<bool>, std::cell::Cell<bool>, bool);
+///
+/// The last field is whether the client reads partial costs, shared with the connection's [`FitPartialCost`].
+pub struct ScrubSentCredentials<A>(
+    A,
+    std::cell::Cell<bool>,
+    std::cell::Cell<bool>,
+    bool,
+    Arc<AtomicBool>,
+);
+
+/// Writes a direct connection's lines, each usage object fitted to the client
+/// ([`fit_partial_cost`](crate::extensions::notification::fit_partial_cost)). The ACP library hands over one whole line
+/// per write.
+struct FitPartialCost<W> {
+    inner: W,
+    wanted: Arc<AtomicBool>,
+    /// What is left to write of a line that was changed.
+    fitted: Option<Vec<u8>>,
+}
+
+impl<W: futures::AsyncWrite + Unpin> futures::AsyncWrite for FitPartialCost<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        line: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        if this.fitted.is_none() {
+            this.fitted = std::str::from_utf8(line).ok().and_then(|line| {
+                let wanted = this.wanted.load(Ordering::Relaxed);
+                let fitted = crate::extensions::notification::fit_partial_cost(line, wanted)?;
+                Some((fitted + "\n").into_bytes())
+            });
+        }
+        let Some(fitted) = &mut this.fitted else {
+            return Pin::new(&mut this.inner).poll_write(cx, line);
+        };
+        while !fitted.is_empty() {
+            match std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, fitted))? {
+                0 => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
+                n => drop(fitted.drain(..n)),
+            }
+        }
+        this.fitted = None;
+        Poll::Ready(Ok(line.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_close(cx)
+    }
+}
 
 const LAUNCH_CONFLICT: &str = "launchCredentialConflict";
 
@@ -95,6 +154,7 @@ impl<A> ScrubSentCredentials<A> {
             std::cell::Cell::new(false),
             std::cell::Cell::new(false),
             false,
+            Arc::default(),
         )
     }
 
@@ -105,6 +165,7 @@ impl<A> ScrubSentCredentials<A> {
             std::cell::Cell::new(false),
             std::cell::Cell::new(true),
             true,
+            Arc::default(),
         )
     }
 
@@ -134,6 +195,12 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
             self.2.set(crate::sampling::error::over_cap_data_wanted(
                 args.client_capabilities.meta.as_ref(),
             ));
+            self.4.store(
+                crate::extensions::notification::partial_cost_wanted(
+                    args.client_capabilities.meta.as_ref(),
+                ),
+                Ordering::Relaxed,
+            );
         }
         self.0.initialize(args).await.map_err(|e| self.fit(e))
     }
@@ -266,7 +333,13 @@ pub fn agent_side_connection<A>(
 where
     A: acp::Agent + 'static,
 {
-    connect(ScrubSentCredentials::new(agent), outgoing, incoming)
+    let agent = ScrubSentCredentials::new(agent);
+    let outgoing = FitPartialCost {
+        inner: outgoing,
+        wanted: Arc::clone(&agent.4),
+        fitted: None,
+    };
+    connect(agent, outgoing, incoming)
 }
 
 /// [`agent_side_connection`] for the agent behind a leader ([`ScrubSentCredentials::behind_leader`]).

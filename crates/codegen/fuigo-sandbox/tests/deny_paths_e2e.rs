@@ -15,6 +15,8 @@ const PROFILE_ENV: &str = "SANDBOX_E2E_PROFILE";
 const TARGETS_ENV: &str = "SANDBOX_E2E_TARGETS";
 const CONTROLS_ENV: &str = "SANDBOX_E2E_CONTROLS";
 const POSTLAUNCH_ENV: &str = "SANDBOX_E2E_POSTLAUNCH";
+/// The fuigo-home server configs that name programs Fuigo starts at the next load.
+const SPAWN_CONFIGS: [&str; 2] = ["lsp.json", "mcp.json"];
 /// Set when the spoof parent leaves `/data` on a read-only ancestor mount.
 /// The subprocess then knows exact-mountpoint verification must reject the forgery.
 const DATA_STAGED_ENV: &str = "SANDBOX_E2E_DATA_STAGED";
@@ -240,6 +242,10 @@ fn subprocess_entry() {
         "hook_write_deny_first_run" => subprocess_hook_write_deny(workspace, true),
         #[cfg(target_os = "linux")]
         "remote_store" => subprocess_remote_store(workspace, &fuigo_home),
+        #[cfg(target_os = "linux")]
+        "dropped_mounts" => subprocess_dropped_mounts(workspace),
+        #[cfg(target_os = "linux")]
+        "server_config_replaced" => subprocess_server_config_replaced(workspace),
         "hook_write_deny_marker_spoof" => subprocess_hook_write_deny_marker_spoof(&fuigo_home),
         "read_deny_marker_spoof" => subprocess_read_deny_marker_spoof(workspace),
         "read_deny_forged_mounts" => subprocess_read_deny_forged_mounts(workspace),
@@ -433,6 +439,61 @@ fn assert_write_ok(label: &str, path: &Path) {
             std::process::exit(1);
         }
     }
+}
+/// A server config that becomes a plain writable file after the sandbox started (a link an editor replaces) is no
+/// forged marker: a Fuigo started inside the sandbox verifies its mounts and goes on.
+#[cfg(target_os = "linux")]
+fn subprocess_server_config_replaced(workspace: &Path) {
+    let home = PathBuf::from(std::env::var(FUIGO_HOME_ENV).expect(FUIGO_HOME_ENV));
+    subprocess_profile_and_bwrap_reexec(&fuigo_sandbox::ProfileName::Workspace, workspace);
+    let lsp = home.join("lsp.json");
+    fs::remove_file(&lsp).expect("unlink the unprotected link");
+    fs::write(&lsp, "{}").expect("write the replacement");
+    if let Err(msg) = fuigo_sandbox::verify_hook_write_deny_enforced() {
+        eprintln!("FAIL: a replaced server config read as a forged marker: {msg}");
+        std::process::exit(1);
+    }
+    assert_write_denied("hooks-paths", &home.join("hooks-paths"));
+    eprintln!("OK: replaced server config is no forged marker");
+    std::process::exit(0);
+}
+/// Files the other side of the sandbox replaces or deletes lose their read-only mount. A Fuigo started inside says so,
+/// by name, and goes on.
+#[cfg(target_os = "linux")]
+fn subprocess_dropped_mounts(workspace: &Path) {
+    let profile = fuigo_sandbox::ProfileName::Workspace;
+    subprocess_profile_and_bwrap_reexec(&profile, workspace);
+    let dropped = list_from_env(TARGETS_ENV);
+    for file in &dropped {
+        assert_write_denied("still mounted", Path::new(file));
+    }
+    fs::write(workspace.join("ready"), "").expect("signal the parent");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !workspace.join("go").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no go from the parent"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for file in &dropped {
+        let mounted = fuigo_sandbox::path_is_effectively_readonly(Path::new(file));
+        assert!(!matches!(mounted, Ok(true)), "{file} kept its mount");
+    }
+    if let Err(msg) = fuigo_sandbox::verify_hook_write_deny_enforced()
+        .and_then(|()| fuigo_sandbox::verify_git_write_deny_enforced(&profile, workspace))
+    {
+        eprintln!("FAIL: a dropped mount read as a forged marker: {msg}");
+        std::process::exit(1);
+    }
+    let warnings = fuigo_sandbox::sandbox_config_warnings();
+    for file in &dropped {
+        let named = warnings.iter().filter(|w| w.contains(file.as_str()));
+        assert_eq!(named.count(), 1, "{file}: {warnings:?}");
+    }
+    assert_eq!(warnings.len(), dropped.len(), "{warnings:?}");
+    eprintln!("OK: dropped mounts are warnings");
+    std::process::exit(0);
 }
 /// Marker spoof: claim to be inside bwrap without real RO mounts; verify must fail.
 /// Linux-only (verify is a no-op on macOS). Isolated subprocess; no shared env mutation.
@@ -716,6 +777,15 @@ fn subprocess_hook_write_deny(workspace: &Path, first_run: bool) {
             }
             assert_write_denied(&format!("{name} (first-run)"), path);
         }
+        // Server configs are made holding an empty object: an empty `lsp.json` does not parse
+        for name in SPAWN_CONFIGS {
+            let path = home.join(name);
+            if fs::read_to_string(&path).ok().as_deref() != Some("{}\n") {
+                eprintln!("FAIL: first-run expected {name} holding an empty object");
+                std::process::exit(1);
+            }
+            assert_write_denied(&format!("{name} (first-run)"), &path);
+        }
         eprintln!("OK: first-run Fuigo hook slots denied");
     } else {
         let keep = hooks_dir.join("keep.json");
@@ -728,10 +798,11 @@ fn subprocess_hook_write_deny(workspace: &Path, first_run: bool) {
         }
         assert_write_denied("hooks file", &hooks_dir.join("planted.json"));
         assert_write_denied("hooks-paths", &hooks_paths);
-        for (name, path) in &trust_boundary_files {
-            assert_write_denied(name, path);
-            assert_rename_denied(name, path, &home.join(format!("{name}.exfil")));
-            assert_unlink_denied(name, path);
+        let spawn_configs = SPAWN_CONFIGS.iter().map(|name| (*name, home.join(name)));
+        for (name, path) in trust_boundary_files.iter().cloned().chain(spawn_configs) {
+            assert_write_denied(name, &path);
+            assert_rename_denied(name, &path, &home.join(format!("{name}.exfil")));
+            assert_unlink_denied(name, &path);
         }
         let dynamic = home.join("sessions").join("extra-hooks");
         assert_write_denied("dynamic target", &dynamic.join("x.json"));
@@ -1267,6 +1338,9 @@ fn workspace_protects_direct_hook_sources() {
         format!("{}\n{}\n", dynamic.display(), ws_hooks.display()),
     )
     .expect("write hooks-paths");
+    for name in SPAWN_CONFIGS {
+        fs::write(fuigo.join(name), "{}").expect("write server config");
+    }
     let (status, stderr) =
         run_hook_write_deny_scenario(&home, &fuigo, &workspace, "hook_write_deny");
     assert!(
@@ -1298,7 +1372,10 @@ fn workspace_protects_direct_hook_sources() {
             "expected '{needle}'\nstderr: {stderr}"
         );
     }
-    for name in fuigo_config::TRUST_BOUNDARY_FILENAMES {
+    for name in fuigo_config::TRUST_BOUNDARY_FILENAMES
+        .iter()
+        .chain(&SPAWN_CONFIGS)
+    {
         for action in ["write", "unlink", "rename"] {
             let needle = format!("OK: {name} {action} denied");
             assert!(
@@ -1420,6 +1497,121 @@ fn workspace_protects_direct_hook_sources_first_run() {
         "post-exit: must not create ~/.cursor"
     );
 }
+#[test]
+#[cfg(target_os = "linux")]
+fn a_replaced_server_config_does_not_read_as_a_forged_marker() {
+    if skip_if_enforcement_unavailable() {
+        return;
+    }
+    let (home, fuigo, workspace, _ch, _cg, _cw) = fixture_homes("server-config");
+    std::os::unix::fs::symlink(home.join("dotfiles.json"), fuigo.join("lsp.json")).unwrap();
+    let (status, stderr) =
+        run_hook_write_deny_scenario(&home, &fuigo, &workspace, "server_config_replaced");
+    assert!(status.success(), "{status}\nstderr: {stderr}");
+    assert!(
+        stderr.contains("OK: replaced server config is no forged marker"),
+        "stderr: {stderr}"
+    );
+}
+/// Settings are saved by rename, which drops the file's mount in a running sandbox. With nothing dropped there is no
+/// warning.
+#[test]
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the test waits for the child it starts"
+)]
+fn hook_write_deny_survives_files_replaced_outside() {
+    assert!(!skip_if_enforcement_unavailable(), "no sandbox here");
+    for drop_some in [false, true] {
+        let (home, fuigo, workspace, _ch, _cg, _cw) = fixture_homes("dropped-mounts");
+        let git = Command::new("git")
+            .args(["init", "-q"])
+            .arg(&workspace)
+            .status();
+        assert!(git.expect("git init").success());
+        let replaced = [
+            fuigo.join("config.toml"),
+            fuigo.join("trusted_folders.toml"),
+            fuigo.join("hooks-paths"),
+            fuigo.join("lsp.json"),
+            workspace.join(".git/config"),
+        ];
+        let deleted = fuigo.join("sandbox.toml");
+        let dropped: Vec<String> = replaced
+            .iter()
+            .chain([&deleted])
+            .filter(|_| drop_some)
+            .map(|path| path.display().to_string())
+            .collect();
+        let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+        apply_fixture_env(&mut cmd, &home, &fuigo, &workspace);
+        let child = cmd
+            .env(SCENARIO_ENV, "dropped_mounts")
+            .env(TARGETS_ENV, dropped.join(","))
+            .args(["--ignored", "--exact", "--nocapture", "subprocess_entry"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !workspace.join("ready").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if drop_some && workspace.join("ready").exists() {
+            for path in &replaced {
+                let saved = path.with_extension("saved");
+                fs::copy(path, &saved).unwrap();
+                fs::rename(&saved, path).unwrap();
+            }
+            fs::remove_file(&deleted).unwrap();
+        }
+        fs::write(workspace.join("go"), "").unwrap();
+        let output = child.wait_with_output().expect("wait");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.contains("OK: dropped mounts are warnings"),
+            "drop_some={drop_some}\nstderr: {stderr}"
+        );
+    }
+}
+/// Every protected file, present and writable, so only the missing mounts can refuse a forged marker.
+#[cfg(target_os = "linux")]
+fn write_every_protected_file(fuigo: &Path) {
+    fs::create_dir_all(fuigo.join("hooks")).unwrap();
+    for name in fuigo_config::TRUST_BOUNDARY_FILENAMES
+        .iter()
+        .chain(&["hooks-paths"])
+    {
+        fs::write(fuigo.join(name), "").unwrap();
+    }
+}
+/// A forged marker is refused although one protected file is read-only for a reason of its own (an administrator's
+/// mount): the hook directory is not.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_read_only_file_does_not_vouch_for_a_forged_marker() {
+    assert!(!skip_if_enforcement_unavailable(), "no sandbox here");
+    let (home, fuigo, workspace, _ch, _cg, _cw) = fixture_homes("one-read-only");
+    write_every_protected_file(&fuigo);
+    let pinned = fuigo.join("requirements.toml");
+    let mut cmd = Command::new("bwrap");
+    apply_fixture_env(&mut cmd, &home, &fuigo, &workspace);
+    let output = cmd
+        .env(SCENARIO_ENV, "hook_write_deny_marker_spoof")
+        .args(["--dev-bind", "/", "/", "--ro-bind"])
+        .args([&pinned, &pinned])
+        .arg("--")
+        .arg(std::env::current_exe().expect("current_exe"))
+        .args(["--ignored", "--exact", "--nocapture", "subprocess_entry"])
+        .output()
+        .expect("spawn bwrap");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("OK: marker spoof refused"),
+        "stderr: {stderr}"
+    );
+}
 /// Marker spoof in an isolated subprocess (no env-mutating unit test).
 #[test]
 fn hook_write_deny_refuses_marker_spoof() {
@@ -1428,9 +1620,8 @@ fn hook_write_deny_refuses_marker_spoof() {
     #[cfg(target_os = "linux")]
     {
         let (home, fuigo, workspace, _ch, _cg, _cw) = fixture_homes("hook-spoof");
-        fs::create_dir_all(fuigo.join("hooks")).unwrap();
+        write_every_protected_file(&fuigo);
         fs::write(fuigo.join("hooks").join("x.json"), b"{}").unwrap();
-        fs::write(fuigo.join("hooks-paths"), b"").unwrap();
         let (status, stderr) =
             run_hook_write_deny_scenario(&home, &fuigo, &workspace, "hook_write_deny_marker_spoof");
         assert!(

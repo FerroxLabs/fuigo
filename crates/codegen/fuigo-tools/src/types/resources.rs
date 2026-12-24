@@ -469,6 +469,10 @@ pub struct DisplayCwd(pub PathBuf);
 /// Empty when no managed Read denies apply.
 #[derive(Debug, Clone, Default)]
 pub struct DenyReadGlobs(pub Vec<String>);
+/// The session's `[shell_environment_policy]`, for the children the search tools start (ripgrep), as the shell tool's
+/// commands get it. Absent: the default policy.
+#[derive(Debug, Clone)]
+pub struct SearchEnvPolicy(pub crate::util::ShellEnvironmentPolicy);
 /// Read-deny glob patterns for ONE call, carried in the call's context extensions rather than the shared
 /// [`Resources`] (P173: a hub-routed call resolves the local policy per call; writing its globs into the shared
 /// resources would let a concurrent call replace them between the check and the search). The search tools apply
@@ -476,7 +480,7 @@ pub struct DenyReadGlobs(pub Vec<String>);
 #[derive(Debug, Clone, Default)]
 pub struct CallDenyReadGlobs(pub Vec<String>);
 /// The Read-deny globs a search tool excludes for this call: the toolset's [`DenyReadGlobs`] plus the call's own
-/// [`CallDenyReadGlobs`], without duplicates.
+/// [`CallDenyReadGlobs`], without duplicates, plus what the sandbox denies but can no longer hide.
 pub fn deny_read_globs_for_call(
     ctx: &fuigo_tool_runtime::ToolCallContext,
     resources: &Resources,
@@ -491,6 +495,12 @@ pub fn deny_read_globs_for_call(
                 globs.push(glob.clone());
             }
         }
+    }
+    // The sandbox itself keeps a denied file unreadable until it is replaced outside
+    for path in fuigo_sandbox::exposed_read_denies() {
+        let path = glob::Pattern::escape(&path.to_string_lossy());
+        globs.push(format!("{path}/**"));
+        globs.push(path);
     }
     globs
 }

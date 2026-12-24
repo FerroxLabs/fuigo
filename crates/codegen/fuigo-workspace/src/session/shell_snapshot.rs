@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -273,8 +274,9 @@ pub fn window_skips(w: &ShellWindow) -> impl Fn(&str) -> Option<SkipReason> + '_
 /// One pass's result, as a spawned task returns it.
 pub type PassResult = std::result::Result<SnapshotOutcome, SnapshotError>;
 
-/// A session's snapshot lifecycle (F3 §3.3), held on its `FileStateTracker` and driven by the shell: spawned at prompt
-/// start, joined before the first tool, ended at prompt end. A pass is never aborted (`snapshot()` is not cancel-safe
+/// A session's snapshot lifecycle (F3 §3.3), held on its `FileStateTracker` and driven by the shell: a warm pass at
+/// prompt start, then one window per batch of tool calls that runs a command, opened after its permission prompts and
+/// closed when the batch returns. A pass is never aborted (`snapshot()` is not cancel-safe
 /// mid-pass); one left running past its bound is kept here and awaited before the next.
 #[derive(Debug, Default)]
 pub struct ShellSnapshotSession {
@@ -282,12 +284,18 @@ pub struct ShellSnapshotSession {
     pub store: Option<std::result::Result<std::sync::Arc<ShellSnapshotStore>, DisabledReason>>,
     /// The running prompt's start pass and when it began.
     pub pending_start: Option<(DateTime<Utc>, tokio::task::JoinHandle<PassResult>)>,
-    /// The running prompt's joined start pass.
+    /// The open window's start pass and when it began: set while a batch of tool calls holds a window open, so a
+    /// nested batch (a recursive call, a skill fork, a script's inner calls) stays inside it.
     pub start: Option<(DateTime<Utc>, SnapshotOutcome)>,
     /// A pass still running past its bound.
     pub pending_end: Option<tokio::task::JoinHandle<PassResult>>,
+    /// End passes of closed windows still running; each stores its own window. Joined before the next batch's tools,
+    /// at prompt end and before a rewind plans.
+    pub outstanding: Vec<tokio::task::JoinHandle<()>>,
     /// A shell, MCP or subagent tool ran in the running prompt (the P-29 floor).
     pub shell_ran: bool,
+    /// A command was prepared and no window has covered it yet: the prompt ends unknown unless one does.
+    pub awaiting_window: bool,
     /// A command hook ran between prompts, on any event (R-45 (b)): the next prompt end marks its prompt shell-unknown.
     pub hook_ran: bool,
     /// A prompt is open (from its input, before `UserPromptSubmit`, to its end): a command hook then sets
@@ -309,11 +317,13 @@ struct StatKey {
     mode: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Cached {
     key: StatKey,
     /// Start of the pass that cached it: an mtime not older than this is racy (git's racy-clean rule).
     pass_start: SystemTime,
+    /// The last pass that found it unchanged or hashed it; an entry no pass of that number saw leaves the index.
+    seen: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -324,6 +334,27 @@ struct State {
     slow_strikes: u8,
     disabled: Option<DisabledReason>,
     temp_seq: u64,
+    pass_seq: u64,
+    /// The tree the private index held at its last write-tree; `None` once an update may have changed the index.
+    tree: Option<String>,
+    /// What the last full pass saw, for [`ShellSnapshotStore::snapshot_reusing`].
+    last: Option<Last>,
+    /// Passes [`ShellSnapshotStore::snapshot_reusing`] answered from `last`.
+    #[cfg(test)]
+    reused: usize,
+}
+
+/// What a full pass saw, kept so the next start pass can prove nothing it read has changed.
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct Last {
+    outcome: SnapshotOutcome,
+    /// The user's index and every file git reads ignore rules or settings from, as they were before the pass read them.
+    meta: Vec<(PathBuf, Option<StatKey>)>,
+    /// Repo paths it skipped, with their lstat.
+    skipped: Vec<(String, Option<StatKey>)>,
+    /// Repo paths git ignored (folders not looked into), with their type.
+    ignored: Vec<(String, Option<StatKey>)>,
 }
 
 /// One per session; methods serialise on an internal lock (the private index is single-writer).
@@ -334,6 +365,8 @@ pub struct ShellSnapshotStore {
     objects: PathBuf,
     /// The user's object store (`<common dir>/objects`), read as an alternate.
     alternates: PathBuf,
+    /// The user's git folder (its `index` is what `ls-files --cached` reads).
+    git_dir: Option<PathBuf>,
     scope: String,
     state: tokio::sync::Mutex<State>,
 }
@@ -569,7 +602,10 @@ fn stat_all(root: &Path, paths: &[String]) -> Vec<Seen> {
                 let p = paths[i].as_str();
                 let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
                 while let Some((top, _)) = stack.last()
-                    && !(dir == *top || dir.starts_with(&format!("{top}/")))
+                    && !(dir == *top
+                        || (dir.len() > top.len()
+                            && dir.as_bytes()[top.len()] == b'/'
+                            && dir.starts_with(*top)))
                 {
                     stack.pop();
                 }
@@ -757,6 +793,136 @@ mod walk {
     }
 }
 
+/// Whether a full pass now would see what `last` saw (the cache `stat` is that pass's): the user's index and the files
+/// git takes rules and settings from are the same; every path it skipped has the same lstat and every path git ignored
+/// the same type; every name under the scope is one it accounted for (a cached file, a skipped or ignored path, which
+/// are not looked into, or a folder, walked); and every cached file is there with the lstat it was cached with and not
+/// racy. Anything else is a change.
+#[cfg(unix)]
+fn unchanged(root: &Path, scope: &str, stat: &HashMap<String, Cached>, last: &Last) -> bool {
+    if last.meta.iter().any(|(p, was)| file_key(p) != *was) {
+        return false;
+    }
+    let paths =
+        |v: &[(String, Option<StatKey>)]| v.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+    let skipped_now = stat_all(root, &paths(&last.skipped));
+    if last
+        .skipped
+        .iter()
+        .zip(skipped_now)
+        .any(|((_, was), now)| now.ok().flatten().map(|(_, k)| k) != *was)
+    {
+        return false;
+    }
+    let ignored_now = stat_all(root, &paths(&last.ignored));
+    if last
+        .ignored
+        .iter()
+        .zip(ignored_now)
+        .any(|((_, was), now)| now.ok().flatten().map(|(kind, _)| type_stamp(kind)) != *was)
+    {
+        return false;
+    }
+    let stop: HashSet<&str> = last
+        .skipped
+        .iter()
+        .chain(&last.ignored)
+        .map(|(p, _)| p.as_str())
+        .collect();
+    // One level of folders at a time, its folders read in parallel.
+    let mut files = Vec::with_capacity(stat.len());
+    let mut level = vec![scope.to_owned()];
+    while !level.is_empty() {
+        let read = par_chunks(&level, |dirs| vec![read_accounted(root, dirs, stat, &stop)]);
+        level.clear();
+        for found in read {
+            let Some((f, d)) = found else {
+                return false;
+            };
+            files.extend(f);
+            level.extend(d);
+        }
+    }
+    if files.len() != stat.len() {
+        return false;
+    }
+    let now: Vec<(Seen, String)> = stat_all(root, &files).into_iter().zip(files).collect();
+    par_map(&now, |(now, p)| {
+        matches!(now, Ok(Some((_, key)))
+            if stat.get(p).is_some_and(|c| c.key == *key && key.mtime < c.pass_start))
+    })
+    .into_iter()
+    .all(|same| same)
+}
+
+/// The cached files and the folders directly in `dirs`, without the paths in `stop`; `None` when a name is neither, or
+/// a folder cannot be read.
+#[cfg(unix)]
+fn read_accounted(
+    root: &Path,
+    dirs: &[String],
+    stat: &HashMap<String, Cached>,
+    stop: &HashSet<&str>,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
+    for dir in dirs {
+        for entry in std::fs::read_dir(root.join(dir)).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            let path = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            if (dir.is_empty() && path == ".git") || stop.contains(path.as_str()) {
+                continue;
+            }
+            if entry.file_type().ok()?.is_dir() {
+                folders.push(path);
+            } else if stat.contains_key(&path) {
+                files.push(path);
+            } else {
+                return None;
+            }
+        }
+    }
+    Some((files, folders))
+}
+
+/// Without `openat`, nothing is proven unchanged: every pass is a full one.
+#[cfg(not(unix))]
+fn unchanged(_root: &Path, _scope: &str, _stat: &HashMap<String, Cached>, _last: &Last) -> bool {
+    false
+}
+
+/// Whether a file last changed before `pass_start` (git's racy-clean rule); an absent one did.
+fn older(key: &Option<StatKey>, pass_start: SystemTime) -> bool {
+    let start = pass_start
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i128);
+    key.is_none_or(|k| k.mtime < pass_start && k.ctime < start)
+}
+
+/// The stat of a rule file, through a link (dotfiles are often linked in).
+#[cfg(unix)]
+fn file_key(path: &Path) -> Option<StatKey> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::metadata(path).ok()?;
+    Some(StatKey {
+        dev: m.dev(),
+        size: m.size(),
+        mtime: m.modified().ok()?,
+        ctime: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
+        ino: m.ino(),
+        mode: m.mode(),
+    })
+}
+
+#[cfg(not(unix))]
+fn file_key(_path: &Path) -> Option<StatKey> {
+    None
+}
+
 fn link_target_bytes(path: &Path) -> Result<Vec<u8>> {
     let target = std::fs::read_link(path)?;
     #[cfg(unix)]
@@ -783,6 +949,7 @@ impl ShellSnapshotStore {
             "--show-toplevel",
             "--git-common-dir",
             "--show-prefix",
+            "--absolute-git-dir",
         ]);
         let out = run(probe, None).await.map_err(|_| DisabledReason::NotGit)?;
         let text = String::from_utf8(out).map_err(|_| DisabledReason::NotGit)?;
@@ -791,6 +958,7 @@ impl ShellSnapshotStore {
             return Err(DisabledReason::NotGit);
         };
         let scope = lines.next().unwrap_or("").trim_end_matches('/').to_owned();
+        let git_dir = lines.next().filter(|l| !l.is_empty()).map(PathBuf::from);
         let repo_root = PathBuf::from(top);
         // The trust judgment is made on the directory git actually runs in.
         judged_git(&repo_root)?;
@@ -805,6 +973,7 @@ impl ShellSnapshotStore {
             repo_root,
             objects,
             alternates: PathBuf::from(common).join("objects"),
+            git_dir,
             scope,
             state: tokio::sync::Mutex::new(State::default()),
         })
@@ -871,7 +1040,8 @@ impl ShellSnapshotStore {
             cmd.env_remove(var);
         }
         if private_index {
-            cmd.env("GIT_INDEX_FILE", self.dir.join("index"));
+            cmd.env("GIT_INDEX_FILE", self.dir.join("index"))
+                .args(["-c", "index.skipHash=true"]);
         }
         cmd.env("GIT_OBJECT_DIRECTORY", &self.objects)
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternates)
@@ -961,9 +1131,25 @@ impl ShellSnapshotStore {
         }
         let began = Instant::now();
         let pass_start = SystemTime::now();
+        // Before git reads them: a later change to the user's index or rules then differs from this.
+        let mut meta: Vec<(PathBuf, Option<StatKey>)> = match self.rule_files().await {
+            Some(paths) => paths
+                .into_iter()
+                .map(|p| {
+                    let key = file_key(&p);
+                    (p, key)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut reusable = !meta.is_empty() && meta.iter().all(|(_, k)| older(k, pass_start));
+        st.last = None;
+        st.pass_seq += 1;
+        let seq = st.pass_seq;
         let first = !st.first_pass_done;
         if first {
             // A process's first pass starts from an empty private index and cache.
+            st.tree = None;
             st.stat.clear();
             let _ = std::fs::remove_file(self.dir.join("index"));
         }
@@ -994,7 +1180,7 @@ impl ShellSnapshotStore {
         let ((listed_raw, listed_err), ignored_raw) =
             tokio::try_join!(run_full(ls, None), run(ign, None))?;
         let mut listed: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut prev: Option<&[u8]> = None;
         let mut skipped: Vec<(String, SkipReason)> = Vec::new();
         // A folder git could not open hides what is in it: unknown, never absent.
         for line in String::from_utf8_lossy(&listed_err).lines() {
@@ -1006,25 +1192,39 @@ impl ShellSnapshotStore {
             }
         }
         for f in nul_fields(&listed_raw) {
+            // Unmerged stages list a path more than once, one after another.
+            if prev == Some(f) {
+                continue;
+            }
+            prev = Some(f);
             let Ok(p) = std::str::from_utf8(f) else {
                 // Cannot be saved or named exactly: reported, lossily, as unknown.
                 let lossy = String::from_utf8_lossy(f);
                 skipped.push((lossy.trim_end_matches('/').to_owned(), SkipReason::Unknown));
                 continue;
             };
-            if !seen.insert(p.to_owned()) {
-                continue; // unmerged stages list a path more than once
-            }
             if let Some(dir) = p.strip_suffix('/') {
                 if on(knob::NESTED_REPO) {
                     skipped.push((dir.to_owned(), SkipReason::NestedRepo));
                 }
-            } else if is_secret_or_excluded(p) {
-                skipped.push((p.to_owned(), SkipReason::SecretName));
             } else {
                 listed.push(p.to_owned());
             }
         }
+        // The name checks run in parallel: on a big listing they are most of this step. A cached path passed its own.
+        let cache = &st.stat;
+        let secret = par_map(&listed, |p| {
+            !cache.contains_key(p) && is_secret_or_excluded(p)
+        });
+        let mut named = Vec::with_capacity(listed.len());
+        for (p, secret) in listed.into_iter().zip(secret) {
+            if secret {
+                skipped.push((p, SkipReason::SecretName));
+            } else {
+                named.push(p);
+            }
+        }
+        let listed = named;
 
         // 2. Stat check.
         let root = self.repo_root.clone();
@@ -1035,10 +1235,27 @@ impl ShellSnapshotStore {
         })
         .await
         .map_err(|e| anyhow!("stat pass: {e}"))?;
-        let mut keep: HashSet<String> = HashSet::new();
         let mut to_hash: Vec<(String, Kind, StatKey)> = Vec::new();
         let mut folders: Vec<String> = Vec::new();
-        for (p, s) in paths.into_iter().zip(stats) {
+        let paths: Vec<(String, Seen)> = paths.into_iter().zip(stats).collect();
+        // Unchanged since it was cached: marked as seen, and nothing more to do.
+        let cache = &st.stat;
+        let fresh = par_map(&paths, |(p, s)| {
+            let Ok(Some((_, key))) = s else {
+                return false;
+            };
+            cache.get(p).is_some_and(|c| {
+                let fresh = c.key == *key && key.mtime < c.pass_start;
+                if fresh {
+                    c.seen.store(seq, Ordering::Relaxed);
+                }
+                fresh
+            })
+        });
+        for ((p, s), fresh) in paths.into_iter().zip(fresh) {
+            if fresh {
+                continue;
+            }
             let Ok(s) = s else {
                 // R-23: a link or non-folder on the way, or any error: unknown, never absent.
                 skipped.push((p, SkipReason::Unknown));
@@ -1063,15 +1280,7 @@ impl ShellSnapshotStore {
                 }
                 _ => {}
             }
-            let fresh = st
-                .stat
-                .get(&p)
-                .is_some_and(|c| c.key == key && key.mtime < c.pass_start);
-            if fresh {
-                keep.insert(p);
-            } else {
-                to_hash.push((p, kind, key));
-            }
+            to_hash.push((p, kind, key));
         }
 
         // A folder at a listed path is a submodule (it holds a `.git`, or the index has a gitlink there: git lists nothing
@@ -1122,25 +1331,54 @@ impl ShellSnapshotStore {
         }
         let mut files = Vec::with_capacity(work.len());
         let mut temps = Vec::new();
-        for (p, kind, _) in &work {
-            let abs = self.repo_root.join(p);
-            if *kind == Kind::Link {
-                let tmp = self.stage(&mut st, &link_target_bytes(&abs).context("read link")?)?;
+        let mut readable = Vec::with_capacity(work.len());
+        for entry in work {
+            let abs = self.repo_root.join(&entry.0);
+            if entry.1 == Kind::Link {
+                let Ok(target) = link_target_bytes(&abs) else {
+                    skipped.push((entry.0, SkipReason::Unknown));
+                    continue;
+                };
+                let tmp = self.stage(&mut st, &target)?;
                 files.push(tmp.clone());
                 temps.push(tmp);
             } else {
                 files.push(abs);
             }
+            readable.push(entry);
         }
+        let mut work = readable;
         st.temp_seq += 1;
         let incoming = Incoming::new(self.dir.join(format!(
             "incoming-{}-{}",
             std::process::id(),
             st.temp_seq
         )))?;
-        let hashed = self
-            .hash_and_write(&mut work, &files, &mut skipped, &incoming.0)
-            .await;
+        // git stops at the first file it cannot open, and an editor's or a build's temporary file can be gone by now.
+        // What moved since its stat is unknown, and the rest is hashed. Every round leaves a path out, so this ends;
+        // an error with nothing moved fails the pass.
+        let hashed = loop {
+            let hashed = self
+                .hash_and_write(&mut work, &files, &mut skipped, &incoming.0)
+                .await;
+            if hashed.is_ok() {
+                break hashed;
+            }
+            let still = match self.unmoved(&work).await {
+                Ok(still) if still.contains(&false) => still,
+                _ => break hashed,
+            };
+            let mut rest = (Vec::new(), Vec::new());
+            for ((entry, file), same) in work.into_iter().zip(files).zip(still) {
+                if same {
+                    rest.0.push(entry);
+                    rest.1.push(file);
+                } else {
+                    skipped.push((entry.0, SkipReason::Unknown));
+                }
+            }
+            (work, files) = rest;
+        };
         for t in &temps {
             let _ = std::fs::remove_file(t);
         }
@@ -1150,18 +1388,9 @@ impl ShellSnapshotStore {
         // R-11(c): a path whose lstat moved while it was read may have been read through a swapped link. It is
         // unknown, and an object this pass created only for it leaves with `incoming`; an object that was already in
         // either store is never removed (R-23).
-        let (root, wpaths) = (
-            self.repo_root.clone(),
-            work.iter().map(|(p, _, _)| p.clone()).collect::<Vec<_>>(),
-        );
-        let again = tokio::task::spawn_blocking(move || stat_all(&root, &wpaths))
-            .await
-            .map_err(|e| anyhow!("stat pass: {e}"))?;
+        let still = self.unmoved(&work).await?;
         let (mut kept_work, mut kept_ids) = (Vec::new(), Vec::new());
-        for (((p, kind, key), id), now) in work.into_iter().zip(ids).zip(again) {
-            let same = matches!(now, Ok(Some((k, n))) if k == kind
-                && (n.dev, n.ino, n.size, n.mtime, n.ctime)
-                    == (key.dev, key.ino, key.size, key.mtime, key.ctime));
+        for (((p, kind, key), id), same) in work.into_iter().zip(ids).zip(still) {
             if same {
                 kept_work.push((p, kind, key));
                 kept_ids.push(id);
@@ -1179,50 +1408,63 @@ impl ShellSnapshotStore {
         let hashed_set: HashSet<&str> = work.iter().map(|(p, _, _)| p.as_str()).collect();
         let removed: Vec<String> = st
             .stat
-            .keys()
-            .filter(|p| !keep.contains(*p) && !hashed_set.contains(p.as_str()))
-            .cloned()
+            .iter()
+            .filter(|(p, c)| {
+                c.seen.load(Ordering::Relaxed) != seq && !hashed_set.contains(p.as_str())
+            })
+            .map(|(p, _)| p.clone())
             .collect();
-        if !removed.is_empty() {
-            let mut feed = Vec::new();
-            for p in &removed {
-                feed.extend_from_slice(p.as_bytes());
-                feed.push(0);
+        // Nothing changed since the last write-tree: the private index still holds that tree.
+        let tree = match st.tree.clone() {
+            Some(tree) if removed.is_empty() && work.is_empty() => tree,
+            _ => {
+                st.tree = None;
+                // The private index changes below, the cache only after write-tree: until then a failure means a full pass.
+                st.first_pass_done = false;
+                if !removed.is_empty() {
+                    let mut feed = Vec::new();
+                    for p in &removed {
+                        feed.extend_from_slice(p.as_bytes());
+                        feed.push(0);
+                    }
+                    let mut cmd = self.git(true)?;
+                    cmd.args(["update-index", "--force-remove", "-z", "--stdin"]);
+                    run(cmd, Some(feed)).await?;
+                    for p in &removed {
+                        st.stat.remove(p);
+                    }
+                }
+                if !work.is_empty() {
+                    let mut feed = Vec::new();
+                    for ((p, kind, _), id) in work.iter().zip(&ids) {
+                        let mode = git_mode(*kind);
+                        feed.extend_from_slice(format!("{mode:o} {id}\t{p}").as_bytes());
+                        feed.push(0);
+                    }
+                    let mut cmd = self.git(true)?;
+                    cmd.args(["update-index", "-z", "--replace", "--index-info"]);
+                    run(cmd, Some(feed)).await?;
+                }
+                let mut wt = self.git(true)?;
+                wt.arg("write-tree");
+                let tree = utf8(&run(wt, None).await?)?.trim().to_owned();
+                st.tree = Some(tree.clone());
+                tree
             }
-            let mut cmd = self.git(true)?;
-            cmd.args(["update-index", "--force-remove", "-z", "--stdin"]);
-            run(cmd, Some(feed)).await?;
-            for p in &removed {
-                st.stat.remove(p);
-            }
-        }
-        if !work.is_empty() {
-            let mut feed = Vec::new();
-            for ((p, kind, _), id) in work.iter().zip(&ids) {
-                let mode = git_mode(*kind);
-                feed.extend_from_slice(format!("{mode:o} {id}\t{p}").as_bytes());
-                feed.push(0);
-            }
-            let mut cmd = self.git(true)?;
-            cmd.args(["update-index", "-z", "--replace", "--index-info"]);
-            run(cmd, Some(feed)).await?;
-        }
-        let mut wt = self.git(true)?;
-        wt.arg("write-tree");
-        let tree = utf8(&run(wt, None).await?)?.trim().to_owned();
+        };
 
         // 5. HEAD.
-        let mut rp = self.git(false)?;
-        rp.args(["rev-parse", "-q", "--verify", "HEAD"]);
-        let head = run(rp, None)
-            .await
-            .ok()
-            .and_then(|o| String::from_utf8(o).ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let head = self.head().await?;
 
         for (p, _, key) in work {
-            st.stat.insert(p, Cached { key, pass_start });
+            st.stat.insert(
+                p,
+                Cached {
+                    key,
+                    pass_start,
+                    seen: AtomicU64::new(seq),
+                },
+            );
         }
         st.first_pass_done = true;
 
@@ -1250,6 +1492,26 @@ impl ShellSnapshotStore {
         })
         .await
         .map_err(|e| anyhow!("stat pass: {e}"))?;
+        // Another pass would leave out the same paths only when each has a lasting reason and has not changed since this
+        // pass began: not one caught mid-save, over a cap, or unreadable.
+        // shortcut: a `filter` path also ends the reuse (no attribute file is tracked), so git-lfs folders with one take
+        // full passes; track git's attribute files if that is too slow there.
+        reusable &= skipped.iter().zip(&stamps).all(|((_, reason), stamp)| {
+            matches!(
+                reason,
+                SkipReason::SecretName
+                    | SkipReason::TooLarge
+                    | SkipReason::NestedRepo
+                    | SkipReason::Submodule
+            ) && stamp.is_some()
+                && older(stamp, pass_start)
+        });
+        let last_skipped: Vec<(String, Option<StatKey>)> = skipped
+            .iter()
+            .map(|(p, _)| p.clone())
+            .zip(stamps.iter().copied())
+            .collect();
+        let mut last_ignored = Vec::new();
         let mut unknown = BTreeMap::new();
         for ((p, reason), stamp) in skipped.iter().zip(stamps) {
             if let Some(sp) = self.unknown_session_path(p) {
@@ -1267,11 +1529,40 @@ impl ShellSnapshotStore {
             let kinds = tokio::task::spawn_blocking(move || stat_all(&root, &walk))
                 .await
                 .map_err(|e| anyhow!("stat pass: {e}"))?;
-            for (p, seen) in ignored.iter().zip(kinds) {
-                if let Some(sp) = self.unknown_session_path(p) {
-                    let stamp = seen.ok().flatten().map(|(kind, _)| type_stamp(kind));
+            let mut ignored_dirs = Vec::new();
+            for (p, seen) in ignored.into_iter().zip(kinds) {
+                let seen_key = seen.ok().flatten().map(|(_, key)| key);
+                reusable &= seen_key.is_some() && older(&seen_key, pass_start);
+                let stamp = seen.ok().flatten().map(|(kind, _)| type_stamp(kind));
+                if let Some(sp) = self.unknown_session_path(&p) {
                     unknown.entry(sp).or_insert((SkipReason::Unknown, stamp));
                 }
+                if matches!(seen, Ok(Some((Kind::Dir, _)))) {
+                    ignored_dirs.push(p.clone());
+                }
+                // A rule file that is itself ignored still sets rules.
+                if p.rsplit('/').next() == Some(".gitignore") {
+                    let path = self.repo_root.join(&p);
+                    let key = file_key(&path);
+                    reusable &= older(&key, pass_start);
+                    meta.push((path, key));
+                }
+                last_ignored.push((p, stamp));
+            }
+            // A folder git shows as ignored only because all it holds is ignored (no rule names the folder) can gain a
+            // file git would list, unseen by a proof that does not look inside it: no reuse after this pass then.
+            if reusable && !ignored_dirs.is_empty() {
+                let mut feed = Vec::new();
+                for d in &ignored_dirs {
+                    feed.extend_from_slice(d.as_bytes());
+                    feed.push(0);
+                }
+                let mut ci = self.git(false)?;
+                ci.args(["check-ignore", "-z", "--stdin", "--no-index"]);
+                // Exit 1 = none of them is named by a rule.
+                reusable = run(ci, Some(feed))
+                    .await
+                    .is_ok_and(|out| nul_fields(&out).count() == ignored_dirs.len());
             }
         }
 
@@ -1286,12 +1577,143 @@ impl ShellSnapshotStore {
             })
             .collect();
         skipped.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(SnapshotOutcome {
+        let outcome = SnapshotOutcome {
             tree,
             head,
             skipped,
             unknown,
-        })
+        };
+        st.last = reusable.then(|| Last {
+            outcome: outcome.clone(),
+            meta,
+            skipped: last_skipped,
+            ignored: last_ignored,
+        });
+        Ok(outcome)
+    }
+
+    /// The user's index, and every file git takes ignore rules or settings from outside the walked folder; `None` when
+    /// they cannot all be named, or where [`unchanged`] proves nothing anyway.
+    async fn rule_files(&self) -> Option<Vec<PathBuf>> {
+        if cfg!(not(unix)) {
+            return None;
+        }
+        let git_dir = self.git_dir.as_ref()?;
+        let common = self.alternates.parent()?;
+        let mut files = vec![
+            git_dir.join("index"),
+            // A branch switch can switch an `includeIf` config file.
+            git_dir.join("HEAD"),
+            common.join("config"),
+            common.join("info").join("exclude"),
+            PathBuf::from("/etc/gitconfig"),
+        ];
+        let mut above = PathBuf::new();
+        for part in Path::new(&self.scope).components() {
+            files.push(self.repo_root.join(&above).join(".gitignore"));
+            above.push(part);
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(home) = &home {
+            files.push(home.join(".gitconfig"));
+        }
+        let user = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config")));
+        if let Some(user) = user {
+            files.push(user.join("git").join("config"));
+            files.push(user.join("git").join("ignore"));
+        }
+        // Each setting with the file it came from: included files too.
+        let mut list = self.git(false).ok()?;
+        list.args(["config", "--list", "--show-origin", "-z"]);
+        let out = run(list, None).await.ok()?;
+        let mut fields = out.split(|b| *b == 0);
+        while let (Some(origin), Some(entry)) = (fields.next(), fields.next()) {
+            if let Some(file) = std::str::from_utf8(origin).ok()?.strip_prefix("file:") {
+                let file = self.repo_root.join(file);
+                if files.last() != Some(&file) {
+                    files.push(file);
+                }
+            }
+            if let Some(path) = entry.strip_prefix(b"core.excludesfile\n") {
+                let path = std::str::from_utf8(path).ok()?;
+                files.push(match path.strip_prefix("~/") {
+                    Some(rest) => home.as_ref()?.join(rest),
+                    None if path.starts_with(['~', '%']) => return None,
+                    None => self.repo_root.join(path),
+                });
+            }
+        }
+        Some(files)
+    }
+
+    /// HEAD's commit id; `None` on an unborn branch.
+    async fn head(&self) -> Result<Option<String>> {
+        let mut rp = self.git(false)?;
+        rp.args(["rev-parse", "-q", "--verify", "HEAD"]);
+        Ok(run(rp, None)
+            .await
+            .ok()
+            .and_then(|o| String::from_utf8(o).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// [`Self::snapshot`], or the last full pass's outcome (HEAD read again) when nothing that pass read has changed
+    /// since: a batch's start pass right after the previous batch's end pass. Proven, never assumed (see
+    /// [`unchanged`]); anything it cannot prove takes a full pass.
+    pub async fn snapshot_reusing(&self) -> Result<SnapshotOutcome, SnapshotError> {
+        {
+            let mut st = self.state.lock().await;
+            if let (None, Some(last)) = (st.disabled, st.last.take()) {
+                // The cache moves to the blocking task and back; the lock is held throughout, so no pass runs.
+                // If this call is dropped before the cache is back, the next pass starts over.
+                let stat = std::mem::take(&mut st.stat);
+                let warm = std::mem::replace(&mut st.first_pass_done, false);
+                let root = self.repo_root.clone();
+                let scope = self.scope.clone();
+                let joined = tokio::task::spawn_blocking(move || {
+                    let same = unchanged(&root, &scope, &stat, &last);
+                    (stat, last, same)
+                })
+                .await;
+                if let Ok((stat, last, same)) = joined {
+                    st.stat = stat;
+                    st.first_pass_done = warm;
+                    if same {
+                        let mut outcome = last.outcome.clone();
+                        outcome.head = self.head().await?;
+                        st.last = Some(last);
+                        #[cfg(test)]
+                        {
+                            st.reused += 1;
+                        }
+                        return Ok(outcome);
+                    }
+                }
+            }
+        }
+        self.snapshot().await
+    }
+
+    /// Whether each path still has the kind and the lstat its entry holds.
+    async fn unmoved(&self, work: &[(String, Kind, StatKey)]) -> Result<Vec<bool>> {
+        let root = self.repo_root.clone();
+        let paths: Vec<String> = work.iter().map(|(p, _, _)| p.clone()).collect();
+        let now = tokio::task::spawn_blocking(move || stat_all(&root, &paths))
+            .await
+            .map_err(|e| anyhow!("stat pass: {e}"))?;
+        Ok(work
+            .iter()
+            .zip(now)
+            .map(|((_, kind, key), now)| {
+                matches!(now, Ok(Some((k, n))) if k == *kind
+                    && (n.dev, n.ino, n.size, n.mtime, n.ctime)
+                        == (key.dev, key.ino, key.size, key.mtime, key.ctime))
+            })
+            .collect())
     }
 
     /// Ids of `files` (one per `work` entry); writes the objects in neither store to `incoming`, up to
@@ -1627,8 +2049,18 @@ impl ShellSnapshotStore {
         for (i, r) in deleted {
             results[i] = Some(r.map(|()| Some(FileIdentity::deleted())));
         }
-        // Then writes.
+        // Then writes, their saved copies read by one git call per group, so a big restore never holds them all.
+        let mut blobs: Result<HashMap<String, Vec<u8>>> = Ok(HashMap::new());
         for (i, p) in paths.iter().enumerate() {
+            if i % RESTORE_READ_GROUP == 0 {
+                let wanted: Vec<&str> = paths[i..paths.len().min(i + RESTORE_READ_GROUP)]
+                    .iter()
+                    .filter_map(|p| entries.get(&self.to_repo_path(p)))
+                    .map(|(_, id)| id.as_str())
+                    .filter(|id| !missing.contains(*id))
+                    .collect();
+                blobs = self.read_blobs(&wanted).await;
+            }
             let Some((mode, id)) = entries.get(&self.to_repo_path(p)) else {
                 continue;
             };
@@ -1636,12 +2068,16 @@ impl ShellSnapshotStore {
                 results[i] = Some(Err(anyhow!("its saved copy is gone")));
                 continue;
             }
-            let mut cat = self.git(false)?;
-            cat.args(["cat-file", "blob", id]);
-            let bytes = match run(cat, None).await {
-                Ok(b) => b,
+            let bytes = match &mut blobs {
+                Ok(map) => match map.get(id) {
+                    Some(b) => b.clone(),
+                    None => {
+                        results[i] = Some(Err(anyhow!("its saved copy is unreadable")));
+                        continue;
+                    }
+                },
                 Err(e) => {
-                    results[i] = Some(Err(e.context("its saved copy is unreadable")));
+                    results[i] = Some(Err(anyhow!("its saved copy is unreadable: {e:#}")));
                     continue;
                 }
             };
@@ -1664,6 +2100,306 @@ impl ShellSnapshotStore {
             staged,
             _folders: folders,
         })
+    }
+}
+
+/// How many saved copies a restore reads per git call.
+const RESTORE_READ_GROUP: usize = 64;
+
+/// The undo records of the rewinds of a session, beside its snapshots: append-only, one JSON line each.
+pub const UNDO_FILE: &str = "rewind_undo.jsonl";
+
+/// Why a path has no saved copy when it cannot be read where it is (a folder, or a link on its way): restore decides
+/// for it, and refuses what it cannot do safely.
+pub const UNREADABLE: &str = "it is not a file Fuigo can read";
+/// Why a rewind left a path it could not save a copy of first.
+pub const NOT_SAVED: &str = "Fuigo could not save a copy first, so it left it as it is";
+
+/// One path of an undo record: what it held just before the rewind changed it (`saved`) and what the rewind leaves
+/// there (`left`); `None` = absent. Session paths.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UndoEntry {
+    pub path: String,
+    pub saved: Option<(u32, String)>,
+    pub left: Option<(u32, String)>,
+}
+
+/// One line of [`UNDO_FILE`]. Lines are only ever appended: a record before the rewind changes anything, then the paths
+/// it changed, then a use mark once it is undone.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "line", rename_all = "snake_case")]
+pub enum UndoLine {
+    Record {
+        id: String,
+        at: DateTime<Utc>,
+        /// A tree of every saved copy, so undo writes them back through the same no-follow restore.
+        tree: String,
+        entries: Vec<UndoEntry>,
+    },
+    Done {
+        id: String,
+        paths: Vec<String>,
+    },
+    Used {
+        id: String,
+    },
+}
+
+/// An unused undo record, with only the paths its rewind changed (all of them when that line is missing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoRecord {
+    pub id: String,
+    pub at: DateTime<Utc>,
+    pub tree: String,
+    pub entries: Vec<UndoEntry>,
+}
+
+impl ShellSnapshotStore {
+    /// Every blob among `ids`, by one `cat-file --batch`; an id git cannot read is left out.
+    pub async fn read_blobs(&self, ids: &[&str]) -> Result<HashMap<String, Vec<u8>>> {
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let mut feed = Vec::new();
+        for id in ids {
+            feed.extend_from_slice(id.as_bytes());
+            feed.push(b'\n');
+        }
+        let mut cmd = self.git(false)?;
+        cmd.args(["cat-file", "--batch"]);
+        let raw = run(cmd, Some(feed)).await?;
+        let mut rest = raw.as_slice();
+        while let Some(nl) = rest.iter().position(|b| *b == b'\n') {
+            let header = utf8(&rest[..nl])?;
+            rest = &rest[nl + 1..];
+            let parts: Vec<&str> = header.split(' ').collect();
+            let [id, "blob", size] = parts[..] else {
+                continue;
+            };
+            let size: usize = size.parse()?;
+            if rest.len() < size + 1 {
+                bail!("cat-file --batch output cut short");
+            }
+            out.insert(id.to_owned(), rest[..size].to_vec());
+            rest = &rest[size + 1..];
+        }
+        Ok(out)
+    }
+
+    /// Save what each session path holds now into the private store, before a rewind changes it: `Ok(Some)` = its
+    /// mode and blob (a link by its target text), `Ok(None)` = absent, `Err` = no copy could be saved (a secret name, a
+    /// folder or special file, an unreadable file, a full store). Every copy is written to the private store even when
+    /// the user's store already has it, so their gc cannot take it; no size cap but the store's applies.
+    pub async fn save_copies(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<std::result::Result<Option<(u32, String)>, String>>> {
+        let mut st = self.state.lock().await;
+        let repo_paths: Vec<String> = paths.iter().map(|p| self.to_repo_path(p)).collect();
+        let (root, walk_paths) = (self.repo_root.clone(), repo_paths.clone());
+        let stats = tokio::task::spawn_blocking(move || stat_all(&root, &walk_paths))
+            .await
+            .map_err(|e| anyhow!("stat: {e}"))?;
+        let mut room = MAX_STORE_BYTES.saturating_sub(dir_size(&self.objects));
+        let mut out: Vec<std::result::Result<Option<(u32, String)>, String>> = Vec::new();
+        let (mut files, mut slots, mut temps) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, (p, stat)) in repo_paths.iter().zip(stats).enumerate() {
+            let abs = self.repo_root.join(p);
+            let saved = match stat {
+                Ok(None) => Ok(None),
+                _ if is_secret_or_excluded(p) => Err("its name looks like a secret".to_owned()),
+                Ok(Some((kind @ (Kind::File { .. } | Kind::Link), key))) if key.size <= room => {
+                    room -= key.size;
+                    let file = if kind == Kind::Link {
+                        let tmp = self.stage(&mut st, &link_target_bytes(&abs)?)?;
+                        temps.push(tmp.clone());
+                        tmp
+                    } else {
+                        abs
+                    };
+                    slots.push((i, git_mode(kind)));
+                    files.push(file);
+                    Ok(None)
+                }
+                Ok(Some((Kind::File { .. } | Kind::Link, _))) => {
+                    Err("the snapshot store is full".to_owned())
+                }
+                _ => Err(UNREADABLE.to_owned()),
+            };
+            out.push(saved);
+        }
+        drop(st);
+        let ids = self.write_private(&files).await;
+        match ids {
+            Ok(ids) => {
+                for ((i, mode), id) in slots.into_iter().zip(ids) {
+                    out[i] = Ok(Some((mode, id)));
+                }
+            }
+            // One file git cannot read fails the whole call: each is tried on its own, so only that one goes unsaved.
+            Err(e) if slots.len() > 1 => {
+                for ((i, mode), file) in slots.into_iter().zip(&files) {
+                    out[i] = match self.write_private(std::slice::from_ref(file)).await {
+                        Ok(ids) => ids
+                            .into_iter()
+                            .next()
+                            .map(|id| Some((mode, id)))
+                            .ok_or_else(|| format!("{e:#}")),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                }
+            }
+            Err(e) => {
+                for (i, _) in slots {
+                    out[i] = Err(format!("{e:#}"));
+                }
+            }
+        }
+        for t in &temps {
+            let _ = std::fs::remove_file(t);
+        }
+        Ok(out)
+    }
+
+    /// `hash-object -w` of `files` into the private store only (no alternate, so nothing is skipped as already
+    /// stored), each object flushed to disk.
+    async fn write_private(&self, files: &[PathBuf]) -> Result<Vec<String>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut feed = Vec::new();
+        for f in files {
+            let s = f
+                .to_str()
+                .ok_or_else(|| anyhow!("non-UTF-8 path {}", f.display()))?;
+            stdin_path_line(s, &mut feed);
+        }
+        let mut cmd = self.git(false)?;
+        cmd.env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .args([
+                "-c",
+                "core.fsync=loose-object",
+                "-c",
+                "core.fsyncMethod=fsync",
+            ])
+            .args(["hash-object", "-w", "--no-filters", "--stdin-paths"]);
+        let ids: Vec<String> = utf8(&run(cmd, Some(feed)).await?)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        if ids.len() != files.len() {
+            bail!(
+                "hash-object returned {} ids for {} paths",
+                ids.len(),
+                files.len()
+            );
+        }
+        Ok(ids)
+    }
+
+    /// A tree of the saved entries (session paths), written to the private store with a throwaway index.
+    async fn saved_tree(&self, entries: &[UndoEntry]) -> Result<String> {
+        let index = self
+            .dir
+            .join(format!("undo-index-{}", uuid::Uuid::new_v4()));
+        let mut feed = Vec::new();
+        for e in entries {
+            if let Some((mode, id)) = &e.saved {
+                feed.extend_from_slice(
+                    format!("{mode:o} {id}\t{}", self.to_repo_path(&e.path)).as_bytes(),
+                );
+                feed.push(0);
+            }
+        }
+        let result = async {
+            let mut add = self.git(false)?;
+            add.env("GIT_INDEX_FILE", &index)
+                .args(["update-index", "-z", "--add", "--index-info"]);
+            run(add, Some(feed)).await?;
+            let mut wt = self.git(false)?;
+            wt.env("GIT_INDEX_FILE", &index).args([
+                "-c",
+                "core.fsync=loose-object",
+                "-c",
+                "core.fsyncMethod=fsync",
+                "write-tree",
+            ]);
+            Ok(utf8(&run(wt, None).await?)?.trim().to_owned())
+        }
+        .await;
+        let _ = std::fs::remove_file(&index);
+        result
+    }
+
+    /// Write a rewind's undo record, flushed, before the rewind changes anything. Returns its id.
+    pub async fn append_undo_record(&self, entries: Vec<UndoEntry>) -> Result<String> {
+        let tree = self.saved_tree(&entries).await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        self.append_undo(&UndoLine::Record {
+            id: id.clone(),
+            at: Utc::now(),
+            tree,
+            entries,
+        })?;
+        Ok(id)
+    }
+
+    /// Append one line to the undo file and flush it.
+    pub fn append_undo(&self, line: &UndoLine) -> Result<()> {
+        use std::io::Write;
+        let mut bytes = serde_json::to_vec(line)?;
+        bytes.push(b'\n');
+        // at-rest: verbatim:RewindStore (paths and git ids of the session's own rewinds)
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join(UNDO_FILE))
+            .context("open the undo file")?;
+        f.write_all(&bytes).context("write the undo file")?;
+        f.sync_all().context("flush the undo file")
+    }
+
+    /// The unused undo records, oldest first. A line that cannot be read is skipped.
+    pub fn undo_records(&self) -> Vec<UndoRecord> {
+        let Ok(text) = std::fs::read_to_string(self.dir.join(UNDO_FILE)) else {
+            return Vec::new();
+        };
+        let mut records: Vec<UndoRecord> = Vec::new();
+        let mut done: HashMap<String, Vec<String>> = HashMap::new();
+        let mut used: HashSet<String> = HashSet::new();
+        for line in text.lines() {
+            match serde_json::from_str::<UndoLine>(line) {
+                Ok(UndoLine::Record {
+                    id,
+                    at,
+                    tree,
+                    entries,
+                }) => records.push(UndoRecord {
+                    id,
+                    at,
+                    tree,
+                    entries,
+                }),
+                Ok(UndoLine::Done { id, paths }) => {
+                    done.insert(id, paths);
+                }
+                Ok(UndoLine::Used { id }) => {
+                    used.insert(id);
+                }
+                Err(_) => {}
+            }
+        }
+        records.retain(|r| !used.contains(&r.id));
+        for r in &mut records {
+            if let Some(paths) = done.get(&r.id) {
+                r.entries.retain(|e| paths.contains(&e.path));
+            }
+            // Only a path whose state the rewind changed needs undoing.
+            r.entries.retain(|e| e.saved != e.left);
+        }
+        records.retain(|r| !r.entries.is_empty());
+        records
     }
 }
 
@@ -1982,8 +2718,21 @@ mod confined {
             pub(super) identity: Option<FileIdentity>,
         }
 
-        pub(super) fn stage(dir: &Dir, mode: u32, bytes: &[u8]) -> Result<Temp> {
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "libc stat field widths differ by platform"
+        )]
+        pub(super) fn stage(dir: &Dir, mode: u32, bytes: &[u8], name: &OsStr) -> Result<Temp> {
             let fd = dir.0.as_raw_fd();
+            // The permission bits of the file it replaces stay (a 0600 file stays 0600); the exec bit follows `mode`.
+            let kept = cstr(name).ok().and_then(|c| {
+                // SAFETY: zeroed `stat` is a valid out-buffer; fd and name are valid.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let r =
+                    unsafe { libc::fstatat(fd, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+                (r == 0 && st.st_mode & libc::S_IFMT == libc::S_IFREG)
+                    .then_some(st.st_mode as u32 & 0o777)
+            });
             let link_target = (mode == 0o120000)
                 .then(|| CString::new(bytes.to_vec()))
                 .transpose()
@@ -2036,10 +2785,15 @@ mod confined {
             // R-71 (2): what the rename puts at the path, taken from the temp itself; `None` for a link.
             let mut identity = None;
             if let Some(mut file) = file {
-                let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+                let perm = match (kept, mode == 0o100755) {
+                    (Some(bits), true) => bits | ((bits & 0o444) >> 2),
+                    (Some(bits), false) => bits & !0o111,
+                    (None, true) => 0o755,
+                    (None, false) => 0o644,
+                };
                 let written = file.write_all(bytes).and_then(|()| {
                     // SAFETY: a valid open fd.
-                    if unsafe { libc::fchmod(file.as_raw_fd(), perm) } != 0 {
+                    if unsafe { libc::fchmod(file.as_raw_fd(), perm as libc::mode_t) } != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     Ok(())
@@ -2194,7 +2948,12 @@ mod confined {
             pub(super) identity: Option<FileIdentity>,
         }
 
-        pub(super) fn stage(dir: &Dir, mode: u32, bytes: &[u8]) -> Result<Temp> {
+        pub(super) fn stage(
+            dir: &Dir,
+            mode: u32,
+            bytes: &[u8],
+            _name: &std::ffi::OsStr,
+        ) -> Result<Temp> {
             let link_target = (mode == 0o120000)
                 .then(|| String::from_utf8(bytes.to_vec()))
                 .transpose()
@@ -2389,7 +3148,7 @@ mod confined {
     ) -> Result<Staged> {
         let (parents, name) = split(rel)?;
         let dir = folders.parent(&parents)?;
-        let temp = imp::stage(&dir, mode, bytes)?;
+        let temp = imp::stage(&dir, mode, bytes, name)?;
         Ok(Staged {
             dir,
             name: name.to_owned(),

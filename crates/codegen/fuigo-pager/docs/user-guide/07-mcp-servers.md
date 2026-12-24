@@ -134,6 +134,8 @@ url = "https://mcp.example.com/api"
 headers = { "Authorization" = "Bearer token" }
 ```
 
+Fuigo speaks streamable HTTP to every `url` server, including one marked `transport = "sse"`. It has no client for the legacy two-endpoint SSE protocol, so a server that offers only that fails the handshake (`fuigo mcp doctor` says so). Point `url` at the server's streamable HTTP endpoint (often `/mcp`), or bridge the server with a stdio proxy such as `npx mcp-remote <url>`.
+
 MCP data-plane requests (JSON-RPC and SSE) and the anonymous-access probe carry a
 default `User-Agent: fuigo-cli/<version>` header, where `<version>` is the Fuigo binary
 version. OAuth discovery, client registration, and token requests are issued by the

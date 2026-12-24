@@ -719,7 +719,7 @@ impl SessionActor {
         if input_origin.as_prompt_origin().adds_typed_paths() {
             self.permissions.note_user_text(
                 &super::turn::user_prompt_text(&prompt_blocks),
-                std::path::Path::new(self.session_info.cwd.as_str()),
+                &self.session_info.cwd_path(),
                 None,
             );
         }

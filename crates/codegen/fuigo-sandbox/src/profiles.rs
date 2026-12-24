@@ -523,7 +523,11 @@ impl ProfileName {
                 tracing::warn!(path = ?path, "Skipping non-UTF8 read_only path");
                 continue;
             };
-            caps = caps.allow_path(path_str, AccessMode::Read)?;
+            caps = if path.is_dir() {
+                caps.allow_path(path_str, AccessMode::Read)?
+            } else {
+                caps.allow_file(path_str, AccessMode::Read)?
+            };
         }
 
         // Read-write paths. nono/Landlock need the path to exist at
@@ -548,7 +552,11 @@ impl ProfileName {
                 tracing::warn!(path = ?grant, "Skipping non-UTF8 read_write path");
                 continue;
             };
-            caps = caps.allow_path(path_str, AccessMode::ReadWrite)?;
+            caps = if grant.is_dir() {
+                caps.allow_path(path_str, AccessMode::ReadWrite)?
+            } else {
+                caps.allow_file(path_str, AccessMode::ReadWrite)?
+            };
         }
 
         // Device special files (character devices like /dev/null, /dev/tty, etc.).
@@ -719,6 +727,7 @@ impl ProfileName {
                 read_write: essential_writable_paths(workspace)
                     .into_iter()
                     .chain(crate::switch_write_roots().iter().cloned())
+                    .chain(crate::paths::git_write_paths(workspace))
                     .collect(),
                 deny: vec![],
                 write_deny: resolve_write_deny(self)?,
@@ -777,7 +786,7 @@ impl ProfileName {
 
             Self::Strict | Self::Minimal => {
                 let home = fuigo_dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root"));
-                let system_read: Vec<PathBuf> = [
+                let mut system_read: Vec<PathBuf> = [
                     "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/dev", "/proc", "/sys",
                     "/tmp",
                     // Landlock realpath: /etc/resolv.conf often → /run/systemd/resolve/…
@@ -800,12 +809,22 @@ impl ProfileName {
                 // Landlock cannot carve children out of a write grant, so fuigo_home itself stays off read_write
                 // Only sessions/ is writable; events JSONL lives there
                 .chain(std::iter::once(fuigo_home()))
+                // A launch below a repository's top, in a linked worktree or a submodule: git, the trust check and
+                // the project config read the repository
+                .chain(crate::paths::git_read_paths(workspace))
+                // Git refuses to run when the user's global config exists but cannot be read
+                .chain(crate::git_write_deny::global_git_configs())
                 .collect();
+                // TLS clients read the CA files the environment names
+                system_read.extend(crate::paths::ca_read_paths(&system_read));
+                let mut read_write = essential_writable_paths_strict(workspace);
+                // A token renewal rewrites the login store in place; the rest of the fuigo home stays read-only
+                read_write.extend(crate::paths::auth_store_write_paths());
 
                 Ok(SandboxProfile {
                     name: self.to_string(),
                     read_only: system_read,
-                    read_write: essential_writable_paths_strict(workspace),
+                    read_write,
                     deny: vec![],
                     write_deny: resolve_write_deny(self)?,
                     git_write_deny: vec![],

@@ -248,8 +248,7 @@ pub(crate) async fn dispatch(
     authorize_request(&mut request, bearer, kind)?;
     crate::sent_credentials::record_request(&request, &[]);
     crate::request_accounting::clamp_deadline(&mut request)?;
-    let client = SubscriptionClient::new(kind.recipient())
-        .map_err(|_| SamplingError::InvalidConfiguration("subscription HTTP client unavailable"))?;
+    let client = subscription_client(kind.recipient())?;
     #[cfg(test)]
     let local = resolver.test_endpoint();
     #[cfg(test)]
@@ -271,7 +270,7 @@ pub(crate) async fn dispatch(
             fuigo_extra_ca::dispatch::execute(&client, request),
         )
         .await?
-        .unwrap();
+        .map_err(|error| crate::client::dispatch_error(error, header_timeout.is_some()))?;
         return classify(response, flux_routed).await;
     }
     // The resolver awaits above may have outlasted a park: re-check right before the send.
@@ -281,13 +280,17 @@ pub(crate) async fn dispatch(
     }
     admitted.disarm();
     crate::request_accounting::dispatched();
-    let response = within(header_timeout, client.execute(request))
-        .await?
-        .map_err(|_| {
-            SamplingError::InvalidConfiguration(
-                "subscription transport failed; no API-key fallback",
-            )
-        })?;
+    // A transport failure is a retryable network error, as on the API-key path; a refused recipient stays fatal
+    let sent = within(header_timeout, client.execute(request))
+        .await
+        .and_then(|sent| {
+            sent.map_err(|error| crate::client::dispatch_error(error, header_timeout.is_some()))
+        });
+    if sent.is_err() {
+        // The pooled connection may be the cause: the resend gets a fresh pool, as a client rebuild would give it
+        forget_subscription_client(kind.recipient());
+    }
+    let response = sent?;
     match classify(response, flux_routed).await {
         Err(mut error) => {
             error.assert_boundary_classified();
@@ -336,13 +339,14 @@ async fn classify(mut response: Response, flux_routed: bool) -> Result<Response>
     if status.is_success() {
         return Ok(response);
     }
+    crate::request_accounting::not_charged();
     // Read the headers before the body: `chunk()` borrows the response mutably.
     let mut upstream_headers = crate::client::upstream_headers(response.headers());
     upstream_headers.flux_routed = flux_routed;
     let retry_after_secs = crate::client::extract_retry_after(status, response.headers());
     let should_retry = crate::client::extract_should_retry(response.headers());
     let model_metadata = crate::client::extract_model_metadata(response.headers());
-    let body = read_bounded_error_body(&mut response).await;
+    let (body, _) = read_bounded_error_body(&mut response).await;
     // Only structured JSON envelopes survive `user_facing_api_error_message`; HTML edge pages
     // and plain-text dumps become status copy, so a raw body can never reach a log or the user.
     let provider = fuigo_sampling_types::user_facing_api_error_message(status, &body);
@@ -362,19 +366,54 @@ async fn classify(mut response: Response, flux_routed: bool) -> Result<Response>
 /// Bounded, best-effort read of an error body. A read that fails or times out partway yields
 /// what arrived: the status already decided retryability, and a failed read of an error body
 /// is not evidence the request was never delivered — the provider had already answered.
-async fn read_bounded_error_body(response: &mut Response) -> Vec<u8> {
+/// The flag is false when the read was cut by an error or the deadline rather than reaching the end or the cap.
+pub(crate) async fn read_bounded_error_body(response: &mut Response) -> (Vec<u8>, bool) {
     let mut body = Vec::new();
-    let _ = tokio::time::timeout(ERROR_BODY_READ_BUDGET, async {
-        while let Ok(Some(chunk)) = response.chunk().await {
-            let room = MAX_ERROR_BODY_BYTES.saturating_sub(body.len());
-            if room == 0 {
-                break;
+    let complete = tokio::time::timeout(ERROR_BODY_READ_BUDGET, async {
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let room = MAX_ERROR_BODY_BYTES.saturating_sub(body.len());
+                    if room == 0 {
+                        return true;
+                    }
+                    body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
+                Ok(None) => return true,
+                Err(_) => return false,
             }
-            body.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
     })
-    .await;
-    body
+    .await
+    .unwrap_or(false);
+    (body, complete)
+}
+
+/// One pooled client per recipient, so later turns reuse the open TCP+TLS connection instead of a new handshake each.
+static SUBSCRIPTION_CLIENTS: std::sync::Mutex<Vec<(Recipient, Arc<SubscriptionClient>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn subscription_clients()
+-> std::sync::MutexGuard<'static, Vec<(Recipient, Arc<SubscriptionClient>)>> {
+    SUBSCRIPTION_CLIENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn forget_subscription_client(recipient: Recipient) {
+    subscription_clients().retain(|(r, _)| *r != recipient);
+}
+
+fn subscription_client(recipient: Recipient) -> Result<Arc<SubscriptionClient>> {
+    let mut clients = subscription_clients();
+    if let Some((_, client)) = clients.iter().find(|(r, _)| *r == recipient) {
+        return Ok(client.clone());
+    }
+    let client = Arc::new(SubscriptionClient::new(recipient).map_err(|_| {
+        SamplingError::InvalidConfiguration("subscription HTTP client unavailable")
+    })?);
+    clients.push((recipient, client.clone()));
+    Ok(client)
 }
 
 /// Reasoning siblings precede the assistant item carrying their emitting model.

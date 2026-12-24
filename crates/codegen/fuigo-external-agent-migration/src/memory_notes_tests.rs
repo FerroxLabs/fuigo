@@ -44,6 +44,20 @@ fn scan_reads_notes_and_skips_index_and_non_notes() {
 }
 
 #[test]
+fn scan_reads_notes_from_a_custom_config_dir() {
+    let config = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mem = config
+        .path()
+        .join("projects")
+        .join(claude_project_slug(cwd.path()))
+        .join("memory");
+    write(&mem, "a.md", "first");
+    let items = scan_memory_notes_in(config.path(), cwd.path());
+    assert_eq!(items.len(), 1);
+}
+
+#[test]
 fn scan_skips_oversize_and_missing_dir() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();

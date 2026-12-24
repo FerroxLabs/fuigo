@@ -386,7 +386,7 @@ pub(super) fn protected_fuigo_config_file_with_home(
 ) -> Option<ProtectedEditReason> {
     let file = components.last().copied()?;
     let n = components.len();
-    use fuigo_sandbox::command::protected::GLOBAL_GRANTS_FILENAME;
+    use fuigo_sandbox::command::protected::{DAEMON_SETTINGS_FILENAME, GLOBAL_GRANTS_FILENAME};
     // Per-session grant stores: `{home}/sessions/<scope>/permission.toml` or `permission_<client>.toml` (permission/state.rs),
     // and the session's sandbox grants. Editing one grants the agent its own approvals.
     let sandbox_grants = file == GLOBAL_GRANTS_FILENAME;
@@ -414,6 +414,12 @@ pub(super) fn protected_fuigo_config_file_with_home(
     // u35 t1: the folder-trust store and the worktree registry (whose records give a worktree its trust key) decide
     // folder trust: an edit is a trust grant. The registry's per-host variant on a network mount is
     // `worktrees.h-<host>.db`; its sidecars are `-wal`, `-shm` and `-journal`.
+    // The user's `workspaced.toml` holds their `[sandbox] mode`: an edit can switch the sandbox off. A folder's own copy
+    // may only tighten the mode, so it stays editable.
+    if file == DAEMON_SETTINGS_FILENAME {
+        return fuigo_home_matches(user_fuigo_home, |home| path.parent() == Some(home))
+            .then_some(ProtectedEditReason::FuigoSandbox);
+    }
     let worktree_registry = file.starts_with("worktrees.")
         && [".db", ".db-wal", ".db-shm", ".db-journal"]
             .iter()
@@ -509,7 +515,7 @@ pub(crate) fn other_session_write_folded(
         roots.extend(fuigo_tools::util::path_match::system_names(&sessions));
         roots.push(sessions);
     }
-    let own = fuigo_config::encode_cwd_dirname(&session_cwd.to_string_lossy());
+    let own = fuigo_config::encode_cwd_dirname(&fuigo_paths::path_key(session_cwd));
     let own = std::ffi::OsStr::new(&own);
     // The same `~` the S1 guard expands (`GuardEnv::for_session`). With no `HOME` here the shell still has one (Git Bash
     // sets it from the profile directory), so the user's home stands in.

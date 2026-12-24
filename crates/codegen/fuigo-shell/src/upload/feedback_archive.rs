@@ -32,19 +32,13 @@ pub(crate) fn build_session_archive(
     session_id: &str,
     destination: &str,
 ) -> Result<Vec<u8>, ArchiveError> {
-    for key in held_first_party_keys() {
-        fuigo_telemetry::sent_credentials::record(&key);
-    }
+    record_held_credentials();
     build_session_archive_with_caps(session_dir, session_id, destination, &FEEDBACK_ARCHIVE_CAPS)
 }
 
-/// P149 (D2): `buf` as a trace upload may send it: the same scrub the `/feedback` archive applies to each packed file
-/// ([`scrub_sent_credentials`]: every credential this process sent, credential shapes, private-key blocks), after
-/// recording the first-party keys this process holds and the values of the variables it holds Fuigo's own secrets
-/// in (its key variables and every name a loaded config registered: a model `env_key`, an MCP bearer variable). A
-/// `fuigo trace` run sent nothing itself, so without the held values a key a session sent would leave in its files.
-/// Text only: the caller keeps binary payloads (images, archives) away from it. The local files are not changed.
-pub fn scrub_upload_text(buf: Vec<u8>) -> Vec<u8> {
+/// Record every credential this process holds, so the pack-time scrub replaces it: the first-party keys, and the values
+/// of the variables that hold Fuigo's own secrets. Shared by the `/feedback` archive and the trace upload.
+fn record_held_credentials() {
     for key in held_first_party_keys() {
         fuigo_telemetry::sent_credentials::record(&key);
     }
@@ -61,6 +55,16 @@ pub fn scrub_upload_text(buf: Vec<u8>) -> Vec<u8> {
             fuigo_telemetry::sent_credentials::record(&value);
         }
     }
+}
+
+/// P149 (D2): `buf` as a trace upload may send it: the same scrub the `/feedback` archive applies to each packed file
+/// ([`scrub_sent_credentials`]: every credential this process sent, credential shapes, private-key blocks), after
+/// recording the first-party keys this process holds and the values of the variables it holds Fuigo's own secrets
+/// in (its key variables and every name a loaded config registered: a model `env_key`, an MCP bearer variable). A
+/// `fuigo trace` run sent nothing itself, so without the held values a key a session sent would leave in its files.
+/// Text only: the caller keeps binary payloads (images, archives) away from it. The local files are not changed.
+pub fn scrub_upload_text(buf: Vec<u8>) -> Vec<u8> {
+    record_held_credentials();
     scrub_sent_credentials(buf)
 }
 

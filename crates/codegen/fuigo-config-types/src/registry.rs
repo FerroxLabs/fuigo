@@ -265,7 +265,7 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "peer_messaging",
         path: "features.peer_messaging",
         env: "FUIGO_PEER_MESSAGING",
-        // On since 1.0.51 (same machine only). Off: no peer tools, nothing is sent or admitted.
+        // On since 1.0.53 (same machine only). Off: no peer tools, nothing is sent or admitted.
         default_enabled: true,
         // Local-only feature: pin/env/config only, no remote tier.
         remote: None,
@@ -285,7 +285,8 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "dashboard_registry",
         path: "features.dashboard_registry",
         env: "FUIGO_DASHBOARD_REGISTRY",
-        // Off hides this process from other dashboards; peer messaging is a separate key.
+        // Off hides this process from other dashboards; peer messaging is a separate key. The default covers terminal
+        // sessions only: a process that an application drives serves the registry only when the key is set to true.
         default_enabled: true,
         // Local-only feature: pin/env/config only, no remote tier.
         remote: None,

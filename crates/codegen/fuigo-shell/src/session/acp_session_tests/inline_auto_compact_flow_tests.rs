@@ -1682,13 +1682,13 @@ async fn an_effort_change_to_a_tier_with_its_own_window_resizes_the_session() {
                 (cfg.model, cfg.context_window.get())
             };
             actor
-                .handle_set_reasoning_effort(ReasoningEffort::High, false)
+                .handle_set_reasoning_effort(ReasoningEffort::High, false, String::new())
                 .await
                 .unwrap();
             assert_eq!(now().await, ("flux-reasoning".to_owned(), 500_000));
             assert_eq!(r54_after_header(&actor, 1_000_000).await, 500_000);
             actor
-                .handle_set_reasoning_effort(ReasoningEffort::Medium, false)
+                .handle_set_reasoning_effort(ReasoningEffort::Medium, false, String::new())
                 .await
                 .unwrap();
             assert_eq!(now().await, ("flux-standard".to_owned(), 129_024));

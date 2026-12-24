@@ -56,3 +56,16 @@ fn help_and_version_create_no_fuigo_home() {
         );
     }
 }
+
+/// `du` only reports: with no Fuigo home it prints the empty report and creates nothing.
+#[test]
+fn du_creates_no_fuigo_home() {
+    for args in [&["du"][..], &["du", "--json"]] {
+        let (ok, created) = run_and_list_home(args);
+        assert!(ok, "{args:?} should exit 0");
+        assert!(
+            created.is_empty(),
+            "{args:?} left files behind: {created:?}"
+        );
+    }
+}

@@ -244,7 +244,7 @@ pub async fn spawn_fuigo_shell(
     let auth_manager_for_pager = auth_manager.clone();
 
     let skills_paths = agent_config.skills.paths.clone();
-    // F1 lane A: a headless run is listed by the registry but is not an interactive driver, so its sessions are never
+    // A headless run is not an interactive driver, so the registry does not list it by default and its sessions are never
     // opted in for inbound peer messages (only the TUI and the leader are).
     let interactive = !matches!(
         agent_config.mode,
@@ -369,7 +369,8 @@ async fn spawn_agent_thread_direct<A: agent_client_protocol::Agent + AgentThread
                 let agent_rc = spawn_agent(client_tx)?;
                 agent_rc.set_share_pool(share.pool());
                 // Peer host (both `peer_messaging` and `dashboard_registry` off: nothing happens): the inbox starts when the first
-                // session registers. Only the interactive pager arms as a driver that opts sessions in.
+                // session registers. Only the interactive pager arms as a driver, which opts sessions in and serves the
+                // registry by default.
                 if interactive {
                     fuigo_shell::agent::arm_peer_host_pager();
                 } else {

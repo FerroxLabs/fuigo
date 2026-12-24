@@ -1103,7 +1103,7 @@ impl SessionActor {
             let event_tx = mcp_state.client_event_tx();
             (server_config, meta_config, event_tx)
         };
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         let session_id = self.session_info.id.0.as_ref();
         let event_writer = self.events.writer();
         let ctx = crate::session::mcp_servers::McpSpawnCtx::for_session(
@@ -1297,7 +1297,7 @@ impl SessionActor {
             servers = ?attempt_tokens.keys().collect::<Vec<_>>(),
             "Retrying spawn of unreachable MCP servers"
         );
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         let oauth_config_map = self.spawn_oauth_config_map(cwd, &configs);
         let spawn_writer = self.events.writer();
         let ctx = crate::session::mcp_servers::McpSpawnCtx::for_session(
@@ -1477,9 +1477,8 @@ impl SessionActor {
     /// `maybe_inject_mcp_reminder` can then inject the next `<system-reminder>` at a turn boundary.
     /// The `search_tool` description itself stays static (cacheable).
     pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder(&self) {
-        let disabled_gateway_tools = crate::util::config::get_all_mcp_disabled_tools(
-            std::path::Path::new(&self.session_info.cwd),
-        );
+        let disabled_gateway_tools =
+            crate::util::config::get_all_mcp_disabled_tools(&self.session_info.cwd_path());
         self.refresh_mcp_snapshot_and_schedule_reminder_with_disabled(&disabled_gateway_tools)
             .await;
     }
@@ -1726,7 +1725,7 @@ impl SessionActor {
             return false;
         }
         drop(mcp_state);
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         let disabled = crate::util::config::disabled_mcp_server_names(cwd);
         !disabled.contains(server)
     }
@@ -1850,7 +1849,7 @@ impl SessionActor {
             let event_tx = mcp_state.client_event_tx();
             (server_config, meta_config, event_tx, mcp_state.generation())
         };
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         let session_id = self.session_info.id.0.as_ref();
         // MC-03: the installed object again through the gate (stdio carries no OAuth; nothing is read from disk).
         let admitted = crate::session::mcp_admission::admit_installed(std::slice::from_ref(
@@ -2006,8 +2005,8 @@ impl SessionActor {
             .startup_hints
             .parent_cwd
             .clone()
-            .unwrap_or_else(|| std::path::PathBuf::from(&self.session_info.cwd));
-        let own = std::path::PathBuf::from(&self.session_info.cwd);
+            .unwrap_or_else(|| self.session_info.cwd_path());
+        let own = self.session_info.cwd_path();
         let definition = self.agent.borrow().definition().clone();
         let turn = self.mcp_merge.turn.lock().await;
         let mut current = self.mcp_state.lock().await.configs.clone();
@@ -2048,7 +2047,7 @@ impl SessionActor {
             .startup_hints
             .parent_cwd
             .clone()
-            .unwrap_or_else(|| std::path::PathBuf::from(&self.session_info.cwd));
+            .unwrap_or_else(|| self.session_info.cwd_path());
         let agent = self.agent.borrow();
         let definition = agent.definition();
         let project_agent =
@@ -2079,7 +2078,7 @@ impl SessionActor {
         .with_deferred_check(self.stdio_start_check(&launches));
         crate::session::mcp_servers::start_mcp_servers(
             launches,
-            Some(std::path::Path::new(&self.session_info.cwd)),
+            Some(&self.session_info.cwd_path()),
             meta_config_map,
             &std::collections::HashMap::new(),
             &ctx,
@@ -2310,7 +2309,7 @@ impl SessionActor {
         let client_seed = self.initial_client_mcp_servers.borrow().clone();
         // The merge records held campaign definitions in the approvals store: blocking file I/O, off the session thread.
         // The live set is read after it, so a server removed or held meanwhile does not come back.
-        let cwd = std::path::PathBuf::from(&self.session_info.cwd);
+        let cwd = self.session_info.cwd_path();
         let parent_cwd = self.startup_hints.parent_cwd.clone();
         let compat = self.rebuild_spec.compat;
         let Ok((desired, notices)) = crate::session::managed_mcp::on_pool_in_scope(move || {
@@ -2349,6 +2348,13 @@ impl SessionActor {
         }
     }
 
+    /// Tell the user, once per file, about protected files the running sandbox no longer protects.
+    pub(super) fn tell_sandbox_notices(&self) {
+        for notice in fuigo_sandbox::protection_notices() {
+            self.tell_config_notice(notice);
+        }
+    }
+
     /// The admitted servers that may be installed now ([`crate::agent::folder_trust::installable_mcp_servers`]). Call it
     /// for the swap itself, with nothing awaited in between.
     pub(super) fn installable_mcp_servers(
@@ -2359,8 +2365,9 @@ impl SessionActor {
             .startup_hints
             .parent_cwd
             .as_deref()
-            .unwrap_or_else(|| std::path::Path::new(&self.session_info.cwd));
-        crate::agent::folder_trust::installable_mcp_servers(cwd, servers)
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| self.session_info.cwd_path());
+        crate::agent::folder_trust::installable_mcp_servers(&cwd, servers)
     }
 
     /// Install `desired` as the session's servers; returns whether anything changed. The caller holds the merge turn and,
@@ -2883,7 +2890,7 @@ impl SessionActor {
             );
             mcp_state.set_event_writer(self.events.writer());
             if mcp_state.disabled_tools.is_empty() {
-                let cwd = std::path::Path::new(&self.session_info.cwd);
+                let cwd: &std::path::Path = &self.session_info.cwd_path();
                 let dt = crate::util::config::get_all_mcp_disabled_tools(cwd);
                 if !dt.is_empty() {
                     tracing::info!(servers = dt.len(), "Loaded disabled_tools from config");
@@ -2937,7 +2944,7 @@ impl SessionActor {
             return;
         }
         {
-            let cwd = std::path::Path::new(&self.session_info.cwd);
+            let cwd: &std::path::Path = &self.session_info.cwd_path();
             self.events
                 .emit(crate::session::mcp_servers::build_config_resolved_event(
                     &mcp_server_configs,
@@ -3030,7 +3037,7 @@ impl SessionActor {
         );
         let session_id = self.session_info.id.0.as_ref();
         tokio::task::yield_now().await;
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         let start_servers: Vec<acp::McpServer> = configs_to_start
             .iter()
             .map(|a| a.server().clone())
@@ -3196,9 +3203,8 @@ impl SessionActor {
         let mcp_handshakes_done = Arc::clone(&self.mcp_handshakes_done);
         let session_id_owned = self.session_info.id.0.clone();
         let mcps_root_bg = self.cursor_mcps_root();
-        let disabled_gateway_tools_bg = crate::util::config::get_all_mcp_disabled_tools(
-            std::path::Path::new(&self.session_info.cwd),
-        );
+        let disabled_gateway_tools_bg =
+            crate::util::config::get_all_mcp_disabled_tools(&self.session_info.cwd_path());
         let server_transport_map: std::collections::HashMap<String, &'static str> =
             mcp_server_configs
                 .iter()
@@ -3208,7 +3214,7 @@ impl SessionActor {
             .iter()
             .map(|c| (mcp_server_name(c).to_string(), mcp_target_str(c)))
             .collect();
-        let scope_cwd = std::path::Path::new(self.session_info.cwd.as_str());
+        let scope_cwd: &std::path::Path = &self.session_info.cwd_path();
         let server_scope_map: std::collections::HashMap<String, &'static str> = mcp_server_configs
             .iter()
             .map(|c| {
@@ -7342,6 +7348,38 @@ done"#;
         (cmd_tx, chat_tx)
     }
 
+    /// `GetHooksList` reports the live folder-trust gate through the session's own command loop.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn hooks_list_project_trusted_follows_the_live_gate() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        use crate::session::SessionCommand;
+        let at = TrustHome::with_folder_plugin("");
+        local_rt(async {
+            at.grant();
+            let (actor, mut rx, event_rx) = at.plugin_actor().await;
+            tokio::task::spawn_local(async move { while rx.recv().await.is_some() {} });
+            let actor = Arc::new(actor);
+            let (cmd_tx, _chat_tx) = run_loop(&actor, event_rx);
+            let listed = async || {
+                let (respond_to, done) = tokio::sync::oneshot::channel();
+                assert!(
+                    cmd_tx
+                        .send(SessionCommand::GetHooksList { respond_to })
+                        .is_ok()
+                );
+                let reply = tokio::time::timeout(std::time::Duration::from_secs(30), done).await;
+                reply.expect("in time").expect("answered").project_trusted
+            };
+            assert!(listed().await, "trusted");
+            at.revoke();
+            assert!(!listed().await, "untrusted");
+        });
+    }
+
     /// R-435: a list merged while the folder was trusted and handled after the untrust installs none of its servers, its
     /// plugins' or its config file's, through the session's own command loop.
     #[cfg(unix)]
@@ -7703,8 +7741,8 @@ done"#;
     }
 
     /// R-440 (1): after `/untrust` in one session a tool call of another session of the folder, and of a running subagent,
-    /// runs no hook the folder contributed (its file, its plugin, its agent); the user's hook still runs. Trusted again,
-    /// the same hooks run in all of them without a restart.
+    /// runs no hook the folder contributed (its file, its plugin, its agent); the user's hook runs until the session is told
+    /// of the untrust. Trusted again, the hooks run in all of them without a restart.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -7742,27 +7780,33 @@ done"#;
                     .await,
                 "the session follows"
             );
+            // A session that is told, like the one that untrusted, reloads on the interactive rule: only managed hooks run,
+            // so none of the fixture's.
             assert_eq!(
                 at.hooks_of_a_call(&b).await,
-                ["user"],
+                Vec::<&str>::new(),
                 "another session, told of it"
             );
-            // The session that untrusted reloads on the interactive rule: only managed hooks run, so none of the fixture's.
             assert_eq!(
                 at.hooks_of_a_call(&a).await,
                 Vec::<&str>::new(),
                 "the session that untrusted"
             );
             a.rig.actor.handle_hooks_action(HooksAction::Trust).await;
-            for session in [&b, &child] {
-                assert_eq!(at.hooks_of_a_call(session).await, HOOKS, "trusted again");
-            }
-            // The test agent of `a` is not the folder's, so its reload does not bring `agent` back.
-            assert_eq!(
-                at.hooks_of_a_call(&a).await,
-                ["user", "folder", "plugin"],
-                "trusted again"
+            assert_eq!(at.hooks_of_a_call(&child).await, HOOKS, "trusted again");
+            assert!(b.cmd_tx.send(SessionCommand::FolderTrustChanged).is_ok());
+            assert!(
+                eventually(async || b.rig.actor.mcp_merge.hooks_trusted.get() == Some(true)).await,
+                "the session follows"
             );
+            // The test agent of `a` and `b` is not the folder's, so their reload does not bring `agent` back.
+            for session in [&a, &b] {
+                assert_eq!(
+                    at.hooks_of_a_call(session).await,
+                    ["user", "folder", "plugin"],
+                    "trusted again"
+                );
+            }
         });
     }
 

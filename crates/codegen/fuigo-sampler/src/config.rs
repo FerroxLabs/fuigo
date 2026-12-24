@@ -142,6 +142,10 @@ pub struct SamplerConfig {
     /// Gate awaited before each model request is dispatched (default none).
     #[serde(skip)]
     pub dispatch_gate: Option<SharedDispatchGate>,
+
+    /// Most of a coded refusal's own stated waits, in a row with no answer, that one request waits (default none).
+    #[serde(skip)]
+    pub stated_wait_cap: Option<std::time::Duration>,
 }
 
 /// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them.
@@ -189,6 +193,7 @@ impl std::fmt::Debug for SamplerConfig {
             doom_loop_recovery,
             header_injector,
             dispatch_gate,
+            stated_wait_cap,
         } = self;
         f.debug_struct("SamplerConfig")
             .field("subscription", subscription)
@@ -258,6 +263,7 @@ impl std::fmt::Debug for SamplerConfig {
                 &header_injector.as_ref().map(|_| "<dyn>"),
             )
             .field("dispatch_gate", &dispatch_gate.as_ref().map(|_| "<dyn>"))
+            .field("stated_wait_cap", stated_wait_cap)
             .finish()
     }
 }
@@ -306,6 +312,7 @@ impl Default for SamplerConfig {
             doom_loop_recovery: None,
             header_injector: None,
             dispatch_gate: None,
+            stated_wait_cap: None,
         }
     }
 }

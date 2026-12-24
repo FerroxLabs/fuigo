@@ -272,3 +272,19 @@ fn rules_format_back_to_the_compact_string() {
     );
     assert_eq!(f(ImportTool::Mcp, Some("srv"), Glob), "MCPTool(srv)");
 }
+
+#[test]
+fn rule_patterns_are_escaped_so_they_parse_back() {
+    let f = |pattern: &str| {
+        format_rule_string(&ImportPermission {
+            action: ImportRuleAction::Deny,
+            tool: ImportTool::Bash,
+            pattern: Some(pattern.to_string()),
+            pattern_mode: ImportPatternMode::Glob,
+        })
+    };
+    // A pattern ending in a backslash must not swallow the closing paren.
+    assert_eq!(f("dir\\"), "Bash(dir\\\\)");
+    // Parens in the pattern are escaped, as the rule parser expects.
+    assert_eq!(f("echo (x)"), "Bash(echo \\(x\\))");
+}

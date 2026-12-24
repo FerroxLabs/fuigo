@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use fuigo_file_utils::queue::{
     DEFAULT_MAX_AGE, EnqueueOutcome, QueueItemSidecar, SIDECAR_SUFFIX, UploadQueue,
-    temp_path_for_sidecar, try_remove_temp,
+    temp_path_for_pair_lock, temp_path_for_sidecar, try_lock_pair, try_remove_temp,
 };
 use prometheus::{IntCounter, IntCounterVec, register_int_counter, register_int_counter_vec};
 
@@ -117,6 +117,18 @@ pub async fn run_startup_recovery(workspace_home: &Path, queue: &UploadQueue) ->
     for sidecar_path in sidecars {
         report.sidecars_scanned += 1;
         let temp_path = temp_path_for_sidecar(&sidecar_path);
+        // A pair another live window owns is that window's to upload and delete; leave it alone.
+        let owner_guard = match temp_path.as_deref().map(try_lock_pair) {
+            Some(None) => {
+                tracing::info!(
+                    sidecar = %sidecar_path.display(),
+                    "restart recovery: pair is owned by another live process; leaving it"
+                );
+                continue;
+            }
+            Some(Some(guard)) => Some(guard),
+            None => None,
+        };
 
         let sidecar = match std::fs::read(&sidecar_path) {
             Ok(bytes) => match serde_json::from_slice::<QueueItemSidecar>(&bytes) {
@@ -132,11 +144,20 @@ pub async fn run_startup_recovery(workspace_home: &Path, queue: &UploadQueue) ->
                     continue;
                 }
             },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                // Not "gone": a transient or permission error says nothing about the data, so keep the pair for the next start
+                tracing::warn!(
+                    sidecar = %sidecar_path.display(),
+                    error = %e,
+                    "restart recovery: sidecar manifest unreadable; keeping pair for the next start"
+                );
+                continue;
+            }
             Err(e) => {
                 tracing::warn!(
                     sidecar = %sidecar_path.display(),
                     error = %e,
-                    "restart recovery: unreadable sidecar manifest; dropping pair"
+                    "restart recovery: sidecar manifest vanished; dropping pair"
                 );
                 record_lost(&mut report, "io_error");
                 delete_pair(&sidecar_path, temp_path.as_deref());
@@ -164,11 +185,19 @@ pub async fn run_startup_recovery(workspace_home: &Path, queue: &UploadQueue) ->
 
         let bytes = match std::fs::read(&temp_path) {
             Ok(b) => b,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(
+                    temp = %temp_path.display(),
+                    error = %e,
+                    "restart recovery: temp file unreadable; keeping pair for the next start"
+                );
+                continue;
+            }
             Err(e) => {
                 tracing::warn!(
                     temp = %temp_path.display(),
                     error = %e,
-                    "restart recovery: unreadable temp file; dropping pair"
+                    "restart recovery: temp file vanished; dropping pair"
                 );
                 record_lost(&mut report, "io_error");
                 delete_pair(&sidecar_path, Some(&temp_path));
@@ -214,12 +243,13 @@ pub async fn run_startup_recovery(workspace_home: &Path, queue: &UploadQueue) ->
             continue;
         }
 
+        // The queue takes its own ownership of the pair; two holders in one process would exclude each other.
+        drop(owner_guard);
         let outcome = queue.enqueue_recovered(&temp_path, &sidecar_path, &sidecar);
         match outcome {
             EnqueueOutcome::Enqueued
             | EnqueueOutcome::FellBackToInline
-            | EnqueueOutcome::Deduplicated
-            | EnqueueOutcome::Skipped { .. } => {
+            | EnqueueOutcome::Deduplicated => {
                 // The worker owns the original pair from here: it deletes both files on every terminal outcome, same as a normal enqueue
                 report.recovered += 1;
                 ORPHAN_RECOVERED
@@ -230,6 +260,14 @@ pub async fn run_startup_recovery(workspace_home: &Path, queue: &UploadQueue) ->
                     gcs_path = %sidecar.gcs_path,
                     ?outcome,
                     "restart recovery: re-enqueued orphaned archive"
+                );
+            }
+            EnqueueOutcome::Skipped { .. } => {
+                // Another window took the pair after this one dropped its guard: not recovered here.
+                tracing::info!(
+                    artifact = %sidecar.artifact_name,
+                    gcs_path = %sidecar.gcs_path,
+                    "restart recovery: another window took the orphaned archive"
                 );
             }
             EnqueueOutcome::Failed { reason } => {
@@ -342,6 +380,22 @@ pub fn purge_spilled_items(workspace_home: &Path) -> u32 {
     let mut removed = 0u32;
     for entry in entries.flatten() {
         let path = entry.path();
+        // A pair's lock file leaves with its temp file (the owner's guard removes it); only a stale one is removed here.
+        if let Some(temp) = temp_path_for_pair_lock(&path) {
+            if std::fs::symlink_metadata(&temp).is_err() {
+                remove_if_present(&path);
+            }
+            continue;
+        }
+        // Only files are ours to remove (checked again below, under the lock); locking a directory's name would leave a stray `.lock` behind.
+        if !path.is_file() {
+            continue;
+        }
+        // A pair another live window is still uploading is not this opt-out window's to delete.
+        let owner = temp_path_for_sidecar(&path).unwrap_or_else(|| path.clone());
+        let Some(_owned) = try_lock_pair(&owner) else {
+            continue;
+        };
         if path.is_file() && remove_if_present(&path) {
             removed += 1;
         }
@@ -591,9 +645,80 @@ mod tests {
     }
 
     #[test]
+    fn purge_leaves_no_lock_file_beside_a_directory() {
+        let home = tempfile::TempDir::new().unwrap();
+        let queue_dir = home.path().join("upload_queue");
+        std::fs::create_dir_all(queue_dir.join("scratch")).unwrap();
+        assert_eq!(purge_spilled_items(home.path()), 0);
+        assert!(!queue_dir.join("scratch.lock").exists());
+    }
+
+    #[test]
     fn purge_spilled_items_missing_dir_is_noop() {
         let home = tempfile::TempDir::new().unwrap();
         assert_eq!(purge_spilled_items(home.path()), 0);
+    }
+
+    /// A read error other than "gone" (here: the temp path cannot be read as a file) must keep the queued pair for the next start.
+    #[tokio::test]
+    async fn unreadable_temp_keeps_the_pair_instead_of_deleting_it() {
+        let home = tempfile::TempDir::new().unwrap();
+        let queue_dir = home.path().join("upload_queue");
+        std::fs::create_dir_all(&queue_dir).unwrap();
+        let (temp, sidecar) = write_orphan_pair(
+            &queue_dir,
+            "abcdef12_turn4_tool_state.json_111_0",
+            b"recoverable-archive-bytes",
+            "tool_state.json",
+            now_rfc3339(),
+        );
+        std::fs::remove_file(&temp).unwrap();
+        std::fs::create_dir(&temp).unwrap();
+
+        let queue = spawn_queue(home.path());
+        let report = run_startup_recovery(home.path(), &queue).await;
+
+        assert_eq!(report.recovered, 0);
+        assert!(
+            sidecar.exists(),
+            "the sidecar of an unreadable pair was deleted"
+        );
+        assert!(temp.exists(), "the temp of an unreadable pair was deleted");
+    }
+
+    /// A pair another live window still owns is neither re-enqueued by recovery nor deleted by the opt-out purge.
+    #[tokio::test]
+    async fn recovery_and_purge_leave_a_pair_another_window_owns() {
+        let home = tempfile::TempDir::new().unwrap();
+        let queue_dir = home.path().join("upload_queue");
+        std::fs::create_dir_all(&queue_dir).unwrap();
+        let (temp, sidecar) = write_orphan_pair(
+            &queue_dir,
+            "abcdef12_turn4_tool_state.json_222_0",
+            b"owned-elsewhere",
+            "tool_state.json",
+            now_rfc3339(),
+        );
+        let owner = fuigo_file_utils::queue::try_lock_pair(&temp).expect("lock is free");
+
+        let queue = spawn_queue(home.path());
+        let report = run_startup_recovery(home.path(), &queue).await;
+        assert_eq!(report.recovered, 0, "an owned pair is not re-enqueued");
+        assert!(temp.exists() && sidecar.exists());
+
+        assert_eq!(
+            purge_spilled_items(home.path()),
+            0,
+            "an owned pair is not purged"
+        );
+        assert!(temp.exists() && sidecar.exists());
+
+        drop(owner);
+        assert_eq!(
+            purge_spilled_items(home.path()),
+            2,
+            "released: purged as before"
+        );
     }
 
     #[tokio::test]

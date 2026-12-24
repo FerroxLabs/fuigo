@@ -77,3 +77,25 @@ fn binding_python_none_marker_is_absent() {
     let parsed = UpstreamError::default().with_body(402, body);
     assert!(serde_json::to_value(parsed).unwrap().get("type").is_none());
 }
+
+#[test]
+fn the_ordinary_path_flux_codes_keep_their_names() {
+    let names = [
+        "cloud_home_busy",
+        "too_many_home_replies",
+        "recent_stops",
+        "media_busy",
+    ];
+    let u = UpstreamError {
+        code: Some(names[0].into()),
+        codes: names.map(String::from).to_vec(),
+        ..Default::default()
+    };
+    let wire = serde_json::to_value(&u).unwrap();
+    assert_eq!(wire["code"], names[0]);
+    assert_eq!(wire["codes"], json!(names));
+    let mut raw = json!({"code": names[3], "codes": names});
+    fuigo_sampling_types::upstream_vocab::project_json(&mut raw);
+    assert_eq!(raw["code"], names[3]);
+    assert_eq!(raw["codes"], json!(names));
+}

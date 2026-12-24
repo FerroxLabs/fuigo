@@ -801,6 +801,7 @@ async fn provider_helper_env_scrubs_first_party_credentials() {
         "FUIGO_POLICY_PATH",
         "FUIGO_POLICY_SHA256",
         "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
         "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
         "FUIGO_TELEMETRY_EVENTS_API_KEY",
         "FUIGO_TELEMETRY_MIXPANEL_TOKEN",

@@ -897,14 +897,30 @@ pub(super) fn session_picker_entry_to_roster(
         },
     }
 }
-pub(super) async fn send_logout(tx: &AcpAgentTx) -> Result<(), String> {
+/// `keep_saved_key`: an account switch, which leaves the saved key alone. `Some`: a Flux browser key was signed out.
+pub(super) async fn send_logout(
+    tx: &AcpAgentTx,
+    keep_saved_key: bool,
+) -> Result<Option<fuigo_shell::auth::flux_signin::SignedOut>, String> {
     let req = acp::ExtRequest::new(
         "fuigo/auth/logout",
-        serde_json::value::to_raw_value(&serde_json::json!({}))
+        serde_json::value::to_raw_value(&serde_json::json!({ "keepSavedKey": keep_saved_key }))
             .expect("serialize auth/logout params")
             .into(),
     );
-    acp_send(req, tx).await.map(|_| ()).map_err(|error| acp_error_user_text(&error))
+    acp_send(req, tx)
+        .await
+        .map(|response| flux_sign_out(&response))
+        .map_err(|error| acp_error_user_text(&error))
+}
+/// What the agent says a Flux sign-out did, directly in the result or in the extension envelope's `result`.
+pub(super) fn flux_sign_out(
+    response: &acp::ExtResponse,
+) -> Option<fuigo_shell::auth::flux_signin::SignedOut> {
+    let value: serde_json::Value = serde_json::from_str(response.0.get()).ok()?;
+    let field = fuigo_shell::auth::flux_signin::SignedOut::FIELD;
+    let found = value.get(field).or_else(|| value.get("result")?.get(field))?;
+    serde_json::from_value(found.clone()).ok()
 }
 /// Best-effort `fuigo/auth/cancel`: stops the shell's device/loopback wait so a later login is single-flight.
 /// Errors are ignored; the UI already left `Authenticating`.
@@ -1963,15 +1979,17 @@ pub(super) fn persist_hint(
             TaskResult::CancelComplete
         });
 }
-/// Fire-and-forget blocking write of `[keys].vim` to config.toml.
+/// Fire-and-forget write of `[keys].vim` to config.toml, on the ordered config write queue so two quick changes
+/// commit in the order they were made (independent blocking writes could leave the older value).
 pub(super) fn persist_keys_vim(tasks: &mut JoinSet<TaskResult>, value: &'static str) {
+    let done = crate::config_write_queue::run(move || {
+        crate::config_toml_edit::set_keys_vim(value).map_err(|e| e.to_string())
+    });
     tasks.spawn(async move {
-        match tokio::task::spawn_blocking(move || crate::config_toml_edit::set_keys_vim(value))
-            .await
-        {
+        match done.await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("failed to persist [keys] vim: {e}"),
-            Err(e) => tracing::warn!("failed to persist [keys] vim (join error): {e}"),
+            Ok(Err(e)) => tracing::warn!("failed to persist [keys] vim: {}", e.acknowledge()),
+            Err(_) => tracing::warn!("failed to persist [keys] vim: the write queue went away"),
         }
         TaskResult::CancelComplete
     });

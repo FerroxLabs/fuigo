@@ -150,6 +150,10 @@ pub struct InlineMediaPlacement {
     /// True for an overlay/image tool-media placement.
     /// False for the text-`[Open]` placement (terminals without inline graphics), whose button is the `[Open]` text line itself.
     pub has_button_row: bool,
+    /// The entry the picture belongs to, so a click can change just that entry's picture.
+    pub entry_id: super::EntryId,
+    /// Small framed thumbnail, expanded picture, or unframed (video poster, text button).
+    pub size: crate::inline_media_ffmpeg::MediaSize,
 }
 
 /// A visible Mermaid diagram affordance row with its screen position and the diagram source its buttons act on.
@@ -709,7 +713,9 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
         let media_placements = if is_group_header && !verb_expanded_slot {
             Vec::new()
         } else {
-            entry.block.inline_media_placements(&ctx)
+            entry
+                .block
+                .inline_media_placements(&ctx, &entry.media_expanded)
         };
         for (media_idx, placement) in media_placements.into_iter().enumerate() {
             let image_offset = placement.row_offset as usize;
@@ -720,7 +726,12 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
             // Keep the image clear of the right-aligned timestamp overlay (message blocks reserve trailing columns for it)
             // Tool blocks reserve 0, so this is a no-op there
             // Several images share a row: each gets its own slot of the content width
-            let media_width = entry_content_area
+            let media_area = if placement.size == crate::inline_media_ffmpeg::MediaSize::Plain {
+                entry_content_area
+            } else {
+                entry_row_layout.content
+            };
+            let media_width = media_area
                 .width
                 .saturating_sub(ts_reserved)
                 .saturating_sub(placement.col)
@@ -730,7 +741,12 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
             if image_virtual_start < viewport_bottom
                 && image_virtual_end > viewport_start
                 && full_image_h >= 1
-                && media_width >= 4
+                && media_width
+                    >= if placement.size == crate::inline_media_ffmpeg::MediaSize::Plain {
+                        4
+                    } else {
+                        1
+                    }
             {
                 // Compute visible portion, cropping top and bottom.
                 // Results are narrowed to u16; they are viewport-relative offsets that always fit in screen coordinates
@@ -742,11 +758,13 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
 
                 if visible_h >= 1 {
                     // Tool media exposes its second output line as the click-to-copy filepath and reserves a button row
-                    // A prompt thumbnail has no path line: its second line is prompt text
+                    // A prompt or answer thumbnail has no path line: its second line is prompt or answer text
                     // The line names the first image only, so only that one takes the click
                     let filepath_virtual_y = content_y_start + 1;
-                    let filepath_screen_rect = if !matches!(entry.block, RenderBlock::UserPrompt(_))
-                        && media_idx == 0
+                    let filepath_screen_rect = if !matches!(
+                        entry.block,
+                        RenderBlock::UserPrompt(_) | RenderBlock::AgentMessage(_)
+                    ) && media_idx == 0
                         && filepath_virtual_y >= viewport_start
                         && filepath_virtual_y < viewport_bottom
                     {
@@ -763,7 +781,7 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
                     result.inline_media.push(InlineMediaPlacement {
                         info: placement.info,
                         screen_rect: ratatui::layout::Rect {
-                            x: entry_content_area.x + placement.col,
+                            x: media_area.x + placement.col,
                             y: screen_y,
                             width: media_width,
                             height: visible_h,
@@ -773,6 +791,8 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
                         filepath_screen_rect,
                         open_button_screen_rect: None,
                         has_button_row: true,
+                        entry_id: entry.id,
+                        size: placement.size,
                     });
                 }
             }
@@ -853,6 +873,7 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
                         height: 0,
                         is_video,
                         alt_text: String::new(),
+                        version: None,
                     },
                     screen_rect: ratatui::layout::Rect {
                         x: entry_content_area.x,
@@ -866,6 +887,8 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
                     open_button_screen_rect,
                     // Text-button placement: the button is the text [Open] line (`open_button_screen_rect`), not an image-overlay row
                     has_button_row: false,
+                    entry_id: entry.id,
+                    size: crate::inline_media_ffmpeg::MediaSize::Plain,
                 });
             }
         }

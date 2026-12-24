@@ -246,8 +246,8 @@ fn media_file_digest(path: &std::path::Path) -> Option<[u8; 32]> {
 /// It is used transiently for the current transmit/place.
 /// One giant image can thus neither flush the whole cache nor accumulate unbounded bytes across frames.
 fn cache_inline_media_bytes(
-    cache: &mut std::collections::HashMap<std::path::PathBuf, Vec<u8>>,
-    path: &std::path::Path,
+    cache: &mut std::collections::HashMap<crate::prompt_images::MediaKey, Vec<u8>>,
+    key: &crate::prompt_images::MediaKey,
     bytes: Vec<u8>,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
@@ -264,7 +264,7 @@ fn cache_inline_media_bytes(
             total -= evicted.len();
         }
     }
-    cache.insert(path.to_path_buf(), bytes);
+    cache.insert(key.clone(), bytes);
     None
 }
 
@@ -307,12 +307,13 @@ impl AgentView {
     ) -> Option<String> {
         use crate::prompt_images::decode_image_dimensions;
 
-        let path = &placement.info.path;
+        let key = placement.info.key();
+        let path = &key.path;
 
         // During inline video playback, transmit the current frame.
         let is_video_playing = self.inline_video.as_ref().is_some_and(|v| v.path == *path);
         if is_video_playing {
-            let vid_id = self.get_or_alloc_media_id(path);
+            let vid_id = self.get_or_alloc_media_id(&key);
             let video = self.inline_video.as_ref()?;
             let frame_data = &video.frames[video.current_frame];
             let (w, h) = decode_image_dimensions(frame_data)
@@ -334,14 +335,19 @@ impl AgentView {
         // Static image or video poster frame.
         // Allocate the Kitty id only *after* bytes are in hand: a not-yet-written path (or a failed read) must return `None` without recording an id
         // The next time the path is seen, `needs_transmit` would be false and only `place` (no `transmit`) would emit, leaving a blank image
-        let needs_transmit = !self.inline_media_ids.contains_key(path);
+        let needs_transmit = !self.inline_media_ids.contains_key(&key);
 
         // Cache bytes before any id allocation
         // Place-only frames after an eviction (id kept, cache dropped) must reload or they dead-end on a permanent spinner
         let mut oversized: Option<Vec<u8>> = None;
-        if !self.inline_media_cache.contains_key(path) {
+        if !self.inline_media_cache.contains_key(&key) {
             // A missing file keeps polling cheaply (generation may still be writing it) and never reaches the decode/ffmpeg work below
             let meta = std::fs::metadata(path).ok()?;
+            // A row that claimed an earlier version of a since-rewritten file shows nothing rather than the newer pixels
+            let current = crate::prompt_images::FileVersion::from_metadata(&meta);
+            if key.version.is_some() && key.version != current {
+                return None;
+            }
             // Both clocks are read right after the stat, so every write behind this stamp is
             // older than `now`: that is what lets a later verification rule out a same-tick write.
             let wall = std::time::SystemTime::now();
@@ -352,7 +358,7 @@ impl AgentView {
             // While the metadata cannot tell those apart, the digest does (`FailedMediaLoad`)
             let stamp = MediaFileStamp::from_metadata(&meta);
             if let Some(stamp) = stamp
-                && let Some(failed) = self.inline_media_load_failed.get_mut(path)
+                && let Some(failed) = self.inline_media_load_failed.get_mut(&key)
                 && failed.still_matches(&stamp, now, || media_file_digest(path))
             {
                 return None;
@@ -378,7 +384,10 @@ impl AgentView {
                 );
                 (loaded, digest)
             } else {
-                let raw = read_inline_image_capped(path, &meta);
+                // A local preview was checked against the allowed folders when claimed: a swapped folder is not read
+                let raw = crate::prompt_images::local_preview_path_unchanged(path)
+                    .then(|| read_inline_image_capped(path, &meta))
+                    .flatten();
                 let loaded = raw
                     .as_deref()
                     .and_then(crate::terminal::image::prepare_overlay_image_bytes);
@@ -388,32 +397,32 @@ impl AgentView {
                 match stamp {
                     Some(stamp) => {
                         self.inline_media_load_failed.insert(
-                            path.clone(),
+                            key.clone(),
                             FailedMediaLoad::record(stamp, digest, wall, now),
                         );
                     }
                     None => {
-                        self.inline_media_load_failed.remove(path);
+                        self.inline_media_load_failed.remove(&key);
                     }
                 }
                 return None;
             };
-            self.inline_media_load_failed.remove(path);
+            self.inline_media_load_failed.remove(&key);
             // Bound the cache: a long image-heavy session must not pin every encoded image for its lifetime
             // Evicting drops only CPU-side bytes; Kitty placements already transmitted stay valid on the GPU (`inline_media_ids` is kept)
-            // An evicted path re-reads from disk if it needs a re-transmit
+            // An evicted key re-reads from disk if it needs a re-transmit
             oversized = cache_inline_media_bytes(
                 &mut self.inline_media_cache,
-                path,
+                &key,
                 bytes,
                 INLINE_MEDIA_CACHE_MAX_BYTES,
             );
         }
         // Every failure above returned `None` before this, preserving the no-id-without-bytes invariant
-        let image_id = self.get_or_alloc_media_id(path);
+        let image_id = self.get_or_alloc_media_id(&key);
         let image_data: &[u8] = match &oversized {
             Some(bytes) => bytes,
-            None => self.inline_media_cache.get(path)?,
+            None => self.inline_media_cache.get(&key)?,
         };
         let mut transmit_esc = String::new();
         if needs_transmit {
@@ -425,7 +434,7 @@ impl AgentView {
         // iTerm2 has no place-only escape; re-emit when placement moves
         let emit_iterm = self
             .inline_media_iterm_emitted
-            .get(path)
+            .get(&key)
             .is_none_or(|last| *last != placement.screen_rect);
         let place_esc = crate::terminal::image::place_inline_image(
             image_data,
@@ -442,10 +451,65 @@ impl AgentView {
                 == crate::terminal::image::GraphicsProtocol::ITerm2
         {
             self.inline_media_iterm_emitted
-                .insert(path.clone(), placement.screen_rect);
+                .insert(key, placement.screen_rect);
         }
 
         Some(format!("{transmit_esc}{place_esc}"))
+    }
+
+    /// Draw the thin rounded frame around a picture and register its click area (frame included, visible part only).
+    /// The frame is drawn from the picture's full geometry, so a half scrolled-off picture shows only the frame rows still on screen.
+    pub(super) fn paint_media_frame(
+        &mut self,
+        buf: &mut Buffer,
+        placement: &crate::scrollback::render::InlineMediaPlacement,
+        theme: &Theme,
+    ) {
+        use ratatui::layout::Position;
+        let pane_top = self.pane_areas.scrollback.y;
+        let sb = self.last_scrollback_selection_model.content_area;
+        let rect = placement.screen_rect;
+        let top = i32::from(rect.y) - i32::from(placement.top_crop_rows) - 1;
+        let bottom = top + i32::from(placement.full_rows) + 1;
+        let (left, right) = (rect.x.saturating_sub(1), rect.x + rect.width);
+        let (hx, hy) = self.last_mouse_pos;
+        let hovered = i32::from(hy) >= top
+            && i32::from(hy) <= bottom
+            && hx >= left
+            && hx <= right
+            && sb.contains(Position::new(hx, hy));
+        let style = Style::default().fg(if hovered { theme.gray } else { theme.gray_dim });
+        let bar = "\u{2500}".repeat(usize::from(rect.width));
+        for y in top.max(i32::from(sb.y))..=bottom.min(i32::from(sb.y + sb.height) - 1) {
+            let (l, r, mid) = if y == top {
+                ("\u{256d}", "\u{256e}", bar.as_str())
+            } else if y == bottom {
+                ("\u{2570}", "\u{256f}", bar.as_str())
+            } else {
+                ("\u{2502}", "\u{2502}", "")
+            };
+            let y = y as u16;
+            buf.set_string_safe(left, y, l, style);
+            if !mid.is_empty() {
+                buf.set_string_safe(rect.x, y, mid, style);
+            }
+            buf.set_string_safe(right, y, r, style);
+        }
+        let visible_top = top.max(i32::from(sb.y));
+        let visible_bottom = bottom.min(i32::from(sb.y + sb.height) - 1);
+        if visible_top <= visible_bottom {
+            self.inline_media_hits.media_areas.push((
+                ratatui::layout::Rect::new(
+                    left,
+                    visible_top as u16,
+                    rect.width + 2,
+                    (visible_bottom - visible_top + 1) as u16,
+                ),
+                placement.info.path.clone(),
+                placement.entry_id,
+                top - i32::from(pane_top),
+            ));
+        }
     }
 
     /// Paint each visible Mermaid affordance row (`◇ mermaid [Open Image] [Copy Image Path] [Copy Source]`) and register its click hit-rects.
@@ -615,14 +679,14 @@ impl AgentView {
         self.mermaid_is_rendering(source)
     }
 
-    /// Get or allocate a Kitty image ID for the given media path.
-    fn get_or_alloc_media_id(&mut self, path: &std::path::Path) -> u32 {
-        if let Some(&id) = self.inline_media_ids.get(path) {
+    /// Get or allocate a Kitty image ID for the given media key.
+    fn get_or_alloc_media_id(&mut self, key: &crate::prompt_images::MediaKey) -> u32 {
+        if let Some(&id) = self.inline_media_ids.get(key) {
             return id;
         }
         let id = self.next_inline_media_id;
         self.next_inline_media_id += 1;
-        self.inline_media_ids.insert(path.to_path_buf(), id);
+        self.inline_media_ids.insert(key.clone(), id);
         id
     }
 
@@ -803,16 +867,34 @@ impl AgentView {
     ) -> Option<InputOutcome> {
         let pos = ratatui::layout::Position::new(col, row);
 
-        // [Open] button or inline image: open natively. Checked before the play targets so a video's [Open] button opens rather than plays.
+        // [Open] button: open natively. Checked before the play targets so a video's [Open] button opens rather than plays.
         let open_target = self
             .inline_media_hits
             .open_buttons
             .iter()
-            .chain(self.inline_media_hits.media_areas.iter())
             .find(|(rect, _)| rect.contains(pos))
             .map(|(_, path)| path.clone());
         if let Some(path) = open_target {
             self.open_media_natively(&path);
+            return Some(InputOutcome::Changed);
+        }
+
+        // A picture or its frame: that picture grows in place, or shrinks back
+        let picture = self
+            .inline_media_hits
+            .media_areas
+            .iter()
+            .find(|(rect, ..)| rect.contains(pos))
+            .map(|(_, path, id, top)| (path.clone(), *id, *top));
+        if let Some((path, id, top)) = picture {
+            // Frame (2), button row (1) and padding (1) come off the visible transcript height; never below a small picture
+            let cap = self
+                .last_scrollback_selection_model
+                .content_area
+                .height
+                .saturating_sub(4)
+                .max(crate::inline_media_ffmpeg::THUMBNAIL_MAX_ROWS);
+            self.scrollback.toggle_media_expanded(id, &path, cap, top);
             return Some(InputOutcome::Changed);
         }
 
@@ -1388,6 +1470,53 @@ mod tests {
         );
     }
 
+    /// A click on a picture (or its frame) grows just that picture, a second click shrinks it, and neither opens the
+    /// system app; the `[Open]` button still does.
+    #[test]
+    fn a_click_toggles_only_the_picture_hit_and_open_still_opens() {
+        use ratatui::layout::Rect;
+        let mut agent = make_agent();
+        let id = agent
+            .scrollback
+            .push_block(crate::scrollback::block::RenderBlock::stub(
+                "x",
+                ratatui::style::Color::Blue,
+            ));
+        let (a, b) = (
+            std::path::PathBuf::from("/tmp/a.png"),
+            std::path::PathBuf::from("/tmp/b.png"),
+        );
+        agent.pane_areas.scrollback = Rect::new(0, 0, 100, 40);
+        agent.inline_media_hits.media_areas = vec![
+            (Rect::new(0, 1, 30, 10), a.clone(), id, 1),
+            (Rect::new(40, 1, 30, 10), b.clone(), id, 1),
+        ];
+        agent.inline_media_hits.open_buttons = vec![(Rect::new(0, 12, 6, 1), a.clone())];
+        let open = |agent: &crate::app::agent_view::AgentView| {
+            let mut paths: Vec<_> = agent
+                .scrollback
+                .get_by_id(id)
+                .unwrap()
+                .media_expanded
+                .keys()
+                .cloned()
+                .collect();
+            paths.sort();
+            paths
+        };
+        assert!(agent.handle_inline_media_click(5, 5).is_some());
+        assert_eq!(open(&agent), vec![a.clone()], "only the hit picture grows");
+        assert!(agent.toast.is_none(), "a picture click opens nothing");
+        assert!(agent.handle_inline_media_click(45, 5).is_some());
+        assert_eq!(open(&agent), vec![a.clone(), b.clone()]);
+        assert!(agent.handle_inline_media_click(5, 5).is_some());
+        assert_eq!(open(&agent), vec![b.clone()], "a second click shrinks it");
+        assert!(agent.toast.is_none());
+        assert!(agent.handle_inline_media_click(2, 12).is_some());
+        assert!(agent.toast.is_some(), "[Open] still opens the file");
+        assert_eq!(open(&agent), vec![b], "[Open] does not resize");
+    }
+
     /// Installing freshly-extracted frames purges the PREVIOUS playback's frame set (deferred), and never purges on first install.
     #[test]
     #[serial_test::serial(MEMORY_RELEASE_DEFER)]
@@ -1424,7 +1553,7 @@ mod tests {
     #[test]
     fn oversized_media_bytes_stay_transient_and_never_accumulate() {
         let mut cache = std::collections::HashMap::new();
-        let p = |s: &str| std::path::PathBuf::from(s);
+        let p = |s: &str| crate::prompt_images::MediaKey::from(std::path::PathBuf::from(s));
 
         assert!(
             super::cache_inline_media_bytes(&mut cache, &p("/small"), vec![0; 4], 16).is_none()
@@ -1500,6 +1629,8 @@ mod tests {
             filepath_screen_rect: None,
             open_button_screen_rect: None,
             has_button_row: true,
+            entry_id: crate::scrollback::EntryId::new(0),
+            size: crate::inline_media_ffmpeg::MediaSize::Plain,
         };
         {
             let mut agent = make_agent();

@@ -1541,7 +1541,7 @@ fn managed_mcps_interactive_default_enabled() {
         None,
         || {
             let empty = toml::Value::Table(toml::map::Map::new());
-            let cfg = ManagedMcpsConfig::resolve(&empty, None, false);
+            let cfg = ManagedMcpsConfig::resolve(&empty, None, false, None);
             assert!(cfg.enabled);
         },
     );
@@ -1554,7 +1554,7 @@ fn managed_mcps_headless_default_disabled() {
         None,
         || {
             let empty = toml::Value::Table(toml::map::Map::new());
-            let cfg = ManagedMcpsConfig::resolve(&empty, None, true);
+            let cfg = ManagedMcpsConfig::resolve(&empty, None, true, None);
             assert!(!cfg.enabled);
         },
     );
@@ -1567,7 +1567,7 @@ fn managed_mcp_gateway_tools_default_disabled() {
         None,
         || {
             let empty = toml::Value::Table(toml::map::Map::new());
-            let cfg = ManagedMcpsConfig::resolve(&empty, None, false);
+            let cfg = ManagedMcpsConfig::resolve(&empty, None, false, None);
             assert!(!cfg.gateway_tools_enabled);
         },
     );
@@ -1590,7 +1590,7 @@ fn managed_mcp_gateway_tools_require_managed_master() {
                 managed_mcps_enabled: Some(false),
                 ..Default::default()
             };
-            let cfg = ManagedMcpsConfig::resolve(&config, Some(&remote), true);
+            let cfg = ManagedMcpsConfig::resolve(&config, Some(&remote), true, None);
             assert!(!cfg.enabled);
             assert!(!cfg.gateway_tools_enabled);
         },
@@ -1608,7 +1608,7 @@ fn managed_mcp_gateway_tools_remote_enabled() {
                 managed_mcp_gateway_tools_enabled: Some(true),
                 ..Default::default()
             };
-            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false);
+            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false, None);
             assert!(cfg.gateway_tools_enabled);
         },
     );
@@ -1625,7 +1625,7 @@ fn managed_mcp_gateway_tools_env_overrides_remote() {
                 managed_mcp_gateway_tools_enabled: Some(true),
                 ..Default::default()
             };
-            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false);
+            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false, None);
             assert!(!cfg.gateway_tools_enabled);
         },
     );
@@ -1642,7 +1642,7 @@ fn managed_mcp_gateway_tools_env_on_overrides_remote_off() {
                 managed_mcp_gateway_tools_enabled: Some(false),
                 ..Default::default()
             };
-            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false);
+            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false, None);
             assert!(cfg.gateway_tools_enabled);
         },
     );
@@ -1662,7 +1662,7 @@ fn managed_mcp_gateway_tools_enabled_with_managed_master() {
                 "#,
                 )
                 .unwrap();
-            let cfg = ManagedMcpsConfig::resolve(&config, None, false);
+            let cfg = ManagedMcpsConfig::resolve(&config, None, false, None);
             assert!(cfg.enabled);
             assert!(cfg.gateway_tools_enabled);
         },
@@ -4622,4 +4622,34 @@ fn sw_additional_directory_is_writable_under_the_switch() {
     assert!(stdout.contains("SW_EXTRA_OK"), "{stdout}");
     assert!(base.path().join("extra").join("in-extra").exists());
     assert!(!base.path().join("outside").join("escape").exists());
+}
+
+#[test]
+fn gpg_signing_is_detected_from_the_repository_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(dir.path()).unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let mut config = repo.config().unwrap();
+    config.set_bool("commit.gpgsign", false).unwrap();
+    config.set_bool("tag.gpgsign", false).unwrap();
+    assert!(!gpg_signing_configured(&sub));
+    config.set_bool("tag.gpgsign", true).unwrap();
+    assert!(gpg_signing_configured(&sub));
+    config.set_str("gpg.format", "ssh").unwrap();
+    assert!(!gpg_signing_configured(&sub));
+    config.set_str("gpg.format", "openpgp").unwrap();
+    config.set_bool("tag.gpgsign", false).unwrap();
+    config.set_bool("commit.gpgsign", true).unwrap();
+    assert!(gpg_signing_configured(&sub));
+    // Another signing program keeps nothing in ~/.gnupg
+    config.set_str("gpg.program", "gitsign").unwrap();
+    assert!(!gpg_signing_configured(&sub));
+    config.set_str("gpg.program", "/usr/local/bin/gpg2").unwrap();
+    assert!(gpg_signing_configured(&sub));
+    config.set_str("gpg.format", "x509").unwrap();
+    assert!(gpg_signing_configured(&sub));
+    config.set_str("gpg.x509.program", "gitsign").unwrap();
+    assert!(!gpg_signing_configured(&sub));
+    assert!(!gpg_signing_configured(&std::env::temp_dir().join("no-such-folder-for-gpg-check")));
 }

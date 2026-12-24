@@ -64,6 +64,10 @@ fn manual_install_cmd(channel: &str) -> String {
 }
 
 fn reinstall_hint(installer: &str, channel: &str) -> String {
+    // The error already carries that manager's command; a pnpm/yarn/bun/volta global must not be sent to npm.
+    if installer == "npm" && other_manager_global() {
+        return "Run the command above to update.".to_string();
+    }
     match installer {
         "npm" => "Please reinstall via npm:\n  npm i -g fuigo".to_string(),
         "gh-release" => "Please reinstall via GitHub Releases:\n  gh release download --repo FerroxLabs/fuigo --pattern 'fuigo-*' --output fuigo && chmod +x fuigo".to_string(),
@@ -178,6 +182,29 @@ pub struct UpdateStatus {
 }
 
 pub fn print_update_status(status: &UpdateStatus, json: bool) -> anyhow::Result<()> {
+    print_update_status_lines(status, json)?;
+    if !json && let Some(hint) = update_status_hint(status) {
+        fuigo_tty_utils::cli_println!("{hint}");
+    }
+    Ok(())
+}
+
+/// For a pnpm/yarn/bun/volta global, the line `fuigo update --check` adds: that manager's update command.
+pub fn update_status_hint(status: &UpdateStatus) -> Option<String> {
+    if status.installer.is_some() || !other_manager_global() {
+        return None;
+    }
+    let spec = match status.latest_version.as_deref() {
+        Some(latest) if status.update_available => format!("fuigo@{latest}"),
+        _ => npm_install_spec(None, &status.channel),
+    };
+    Some(other_manager_update_hint(
+        global_manager().unwrap_or_default(),
+        &spec,
+    ))
+}
+
+fn print_update_status_lines(status: &UpdateStatus, json: bool) -> anyhow::Result<()> {
     if json {
         let payload = serde_json::to_string(status)?;
         fuigo_tty_utils::cli_println!("{payload}");
@@ -190,10 +217,12 @@ pub fn print_update_status(status: &UpdateStatus, json: bool) -> anyhow::Result<
             fuigo_tty_utils::untrusted(&status.current_version),
             fuigo_tty_utils::untrusted(&status.channel)
         );
-        fuigo_tty_utils::cli_println!(
-            "Update check failed: {}",
-            fuigo_tty_utils::untrusted(&error)
-        );
+        let label = if status.installer.is_none() && other_manager_global() {
+            "Couldn't check"
+        } else {
+            "Update check failed"
+        };
+        fuigo_tty_utils::cli_println!("{label}: {}", fuigo_tty_utils::untrusted(&error));
         return Ok(());
     }
 
@@ -238,6 +267,22 @@ pub async fn check_update_status(update_config: &UpdateConfig) -> UpdateStatus {
     let auto_update = current_config.cli.auto_update;
     let channel = update_config.channel.clone();
 
+    if installer.is_none() && other_manager_global() {
+        let (latest_version, update_available, error) =
+            match other_manager_latest(update_config).await {
+                Ok((latest, newer)) => (Some(latest), newer, None),
+                Err(e) => (None, false, Some(e.to_string())),
+            };
+        return UpdateStatus {
+            current_version,
+            latest_version,
+            update_available,
+            installer,
+            channel,
+            auto_update,
+            error,
+        };
+    }
     let Some(ref inst) = installer else {
         return UpdateStatus {
             current_version,
@@ -290,7 +335,7 @@ pub async fn check_update_status(update_config: &UpdateConfig) -> UpdateStatus {
                 }
             }
             // Policy skips (anti-downgrade) or can't satisfy the floor: no upgrade.
-            UpdatePlan::Skip { latest } | UpdatePlan::Unavailable { latest, .. } => UpdateStatus {
+            UpdatePlan::Skip { latest } => UpdateStatus {
                 current_version,
                 latest_version: Some(latest),
                 update_available: false,
@@ -298,6 +343,18 @@ pub async fn check_update_status(update_config: &UpdateConfig) -> UpdateStatus {
                 channel,
                 auto_update,
                 error: None,
+            },
+            // Install mode fails here too, so a script gating on `--check` sees the same outcome.
+            UpdatePlan::Unavailable { latest, target } => UpdateStatus {
+                current_version,
+                latest_version: Some(latest.clone()),
+                update_available: false,
+                installer,
+                channel,
+                auto_update,
+                error: Some(format!(
+                    "The required minimum version ({target}) is newer than the latest available release ({latest}). Contact your administrator."
+                )),
             },
         },
         Err(err) => UpdateStatus {
@@ -389,6 +446,9 @@ pub struct EnsureLatestOutcome {
     pub relaunch_needed: bool,
 }
 
+/// The version this process last installed for an installer with no disk probe (npm); see [`ensure_latest_on_disk`].
+static CONVERGED_TARGET: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// One leader auto-update pass: converge the on-disk install to the channel pointer, downloading **only** when the disk is actually behind it.
 /// Then report whether the running process should relaunch onto the on-disk binary.
 ///
@@ -416,15 +476,28 @@ pub async fn ensure_latest_on_disk(update_config: &UpdateConfig) -> Result<Ensur
         return Ok(outcome);
     };
 
-    let effective_current =
-        disk_version_for_installer(installer).unwrap_or_else(get_installed_fuigo_version);
-    if needs_update(
-        &effective_current,
-        &target,
-        &update_config.channel,
-        allow_downgrade,
-    )
-    .unwrap_or(false)
+    let probe = disk_version_for_installer(installer);
+    // Without a disk probe (npm), a busy leader that defers its relaunch would see its own old version on every pass and
+    // reinstall the same target each cache TTL; remember what this process already installed.
+    let no_probe = !installer_manages_bin_entrypoints(installer);
+    let converged_here = no_probe
+        .then(|| {
+            CONVERGED_TARGET
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|v| *v == target)
+        })
+        .flatten();
+    let effective_current = probe.clone().unwrap_or_else(get_installed_fuigo_version);
+    if converged_here.is_none()
+        && needs_update(
+            &effective_current,
+            &target,
+            &update_config.channel,
+            allow_downgrade,
+        )
+        .unwrap_or(false)
         && match auto_update_block(&target) {
             Some(block) => {
                 tracing::warn!("{}", auto_update_block_notice(block, &target));
@@ -444,6 +517,9 @@ pub async fn ensure_latest_on_disk(update_config: &UpdateConfig) -> Result<Ensur
         // Failures keep it alive, so successes would under-report. The install is already done.
         fuigo_telemetry::session_ctx::drain_pending(fuigo_telemetry::session_ctx::CLI_DRAIN).await;
         outcome.installed = Some(target.clone());
+        if no_probe && let Ok(mut converged) = CONVERGED_TARGET.lock() {
+            *converged = Some(target.clone());
+        }
     }
 
     // Relaunch when the running binary differs from what's on disk in the channel's update direction
@@ -451,8 +527,9 @@ pub async fn ensure_latest_on_disk(update_config: &UpdateConfig) -> Result<Ensur
     // gh-release never relaunches DOWN (R110 U2): clients still running the newer version reject a lower leader and
     // would keep evicting it (Astra P110 r2 #1), so a leader keeps its version after an explicit `--force` downgrade
     let running = get_installed_fuigo_version();
-    if let Some(disk_now) =
-        disk_version_for_installer(installer).or_else(|| outcome.installed.clone())
+    if let Some(disk_now) = probe
+        .or_else(|| outcome.installed.clone())
+        .or(converged_here)
     {
         outcome.relaunch_needed =
             needs_update(&running, &disk_now, &update_config.channel, allow_downgrade)
@@ -496,6 +573,227 @@ fn env_installer() -> Option<&'static str> {
     None
 }
 
+/// The package manager behind a global install that is not npm's own: `FUIGO_GLOBAL_MANAGER` from the launcher
+/// (`pnpm`, `yarn`, `bun` or `volta`; any other non-empty value but `npm` is `"other"`), else the manager's global
+/// directory in this binary's path or, for the launcher's `~/.fuigo/bin/fuigo-<ver>`, in the package path its stamp records.
+/// shortcut: path matching is by directory name only; the launcher's variable is the reliable source.
+fn global_manager() -> Option<&'static str> {
+    global_manager_from(
+        std::env::var("FUIGO_GLOBAL_MANAGER").ok().as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
+/// A global install another package manager owns; an explicit `FUIGO_INSTALLER` still wins (the operator said what this is).
+pub fn other_manager_global() -> bool {
+    std::env::var_os("FUIGO_INSTALLER").is_none() && global_manager().is_some()
+}
+
+/// `fuigo update --check` exits 1 for a failed check, except a manager-owned install: it has no registry of its own to
+/// blame (a private or plain-http registry cannot be read), so it prints the reason and exits 0.
+pub fn update_check_failed_fatally(status: &UpdateStatus) -> bool {
+    status.error.is_some() && !(status.installer.is_none() && other_manager_global())
+}
+
+const CHECK_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn check_backoff_marker() -> std::path::PathBuf {
+    fuigo_home().join("update-check-failed")
+}
+
+/// A failed registry check for a manager-owned install saves no version cache, so remember the failure for an hour.
+fn check_backed_off() -> bool {
+    std::fs::metadata(check_backoff_marker())
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < CHECK_BACKOFF)
+}
+
+fn note_check_failed() {
+    let marker = check_backoff_marker();
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(marker, b"");
+}
+
+/// Only the launcher's `FUIGO_GLOBAL_MANAGER`.
+fn env_global_manager() -> Option<&'static str> {
+    global_manager_from(std::env::var("FUIGO_GLOBAL_MANAGER").ok().as_deref(), None)
+}
+
+/// Record what the launcher says about this install in `config.toml` (under the config lock, only when it differs):
+/// `installer = "npm"` for a global npm install, and the registry from `FUIGO_NPM_REGISTRY` when the launcher gives one.
+/// A pnpm/yarn/bun/volta global, and a local or npx copy, write nothing.
+pub async fn persist_env_installer() {
+    if is_npm_local_copy()
+        || global_manager().is_some()
+        || std::env::var_os("FUIGO_INSTALLER").is_some()
+        || std::env::var_os("FUIGO_MANAGED_BY_NPM").is_none()
+    {
+        return;
+    }
+    // A registry URL with credentials in it is never written to config.toml.
+    let registry = std::env::var("FUIGO_NPM_REGISTRY")
+        .ok()
+        .map(|r| r.trim().to_string())
+        .filter(|r| registry_safe_to_record(r));
+    let cfg = config::load_config().await;
+    let installer_differs = cfg.cli.installer.as_deref() != Some("npm");
+    let registry_differs = registry
+        .as_deref()
+        .is_some_and(|r| cfg.cli.npm_registry.as_deref() != Some(r));
+    if !installer_differs && !registry_differs {
+        return;
+    }
+    let _ = config::update_config(|st| {
+        st.cli.installer = Some("npm".to_string());
+        if let Some(r) = &registry {
+            st.cli.npm_registry = Some(r.clone());
+        }
+    })
+    .await;
+}
+
+fn global_manager_from(env: Option<&str>, exe: Option<&std::path::Path>) -> Option<&'static str> {
+    const MANAGERS: [&str; 4] = ["pnpm", "yarn", "bun", "volta"];
+    if let Some(v) = env.map(str::trim).filter(|v| !v.is_empty()) {
+        let v = v.to_ascii_lowercase();
+        if v == "npm" {
+            return None;
+        }
+        // An unknown manager is still not npm: never fall through to `npm i -g`.
+        return Some(MANAGERS.into_iter().find(|m| *m == v).unwrap_or("other"));
+    }
+    let exe = exe?;
+    manager_in_path(&exe.to_string_lossy()).or_else(|| {
+        launcher_stamp_package_dir(
+            exe,
+            &fuigo_home().join("bin"),
+            &get_installed_fuigo_version(),
+        )
+        .and_then(|dir| manager_in_path(&dir))
+    })
+}
+
+fn manager_in_path(path: &str) -> Option<&'static str> {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
+    if path.contains("/pnpm/global/") || path.contains("/.pnpm/") {
+        Some("pnpm")
+    } else if path.contains("/.bun/install/global/") {
+        Some("bun")
+    } else if path.contains("/yarn/global/")
+        || path.contains("/.yarn/global/")
+        || path.contains("/yarn/data/global/")
+    {
+        Some("yarn")
+    } else if path.contains("/.volta/tools/image/packages/") {
+        Some("volta")
+    } else {
+        None
+    }
+}
+
+/// The package bin dir the npm launcher recorded in `<home_bin>/.fuigo-npm-stamp` (`[version, dir, payload]`), when
+/// this process runs from `home_bin` (the launcher's `fuigo-<ver>`, or the `fuigo.exe` copy on Windows) at that version.
+fn launcher_stamp_package_dir(
+    exe: &std::path::Path,
+    home_bin: &std::path::Path,
+    running_version: &str,
+) -> Option<String> {
+    if dunce::canonicalize(exe).ok()?.parent()? != dunce::canonicalize(home_bin).ok()? {
+        return None;
+    }
+    let stamp = std::fs::read_to_string(home_bin.join(".fuigo-npm-stamp")).ok()?;
+    let fields: Vec<serde_json::Value> = serde_json::from_str(&stamp).ok()?;
+    // A stamp from another version's install says nothing about this binary.
+    if fields.first()?.as_str()? != running_version {
+        return None;
+    }
+    fields.get(1)?.as_str().map(str::to_string)
+}
+
+/// The install command of a pnpm/yarn/bun/volta global's manager; `None` for a manager we do not know.
+fn other_manager_command(manager: &str, spec: &str) -> Option<String> {
+    Some(match manager {
+        "pnpm" => format!("pnpm add -g {spec}"),
+        "yarn" => format!("yarn global add {spec}"),
+        "bun" => format!("bun add -g {spec}"),
+        "volta" => format!("volta install {spec}"),
+        _ => return None,
+    })
+}
+
+/// What `fuigo update` says for a pnpm/yarn/bun/volta global: that manager's own command, not `npm i -g`.
+fn other_manager_update_hint(manager: &str, spec: &str) -> String {
+    let Some(command) = other_manager_command(manager, spec) else {
+        return format!(
+            "Fuigo was installed with a package manager other than npm, so it does not update itself. \
+             Update it with the package manager you installed it with ({spec})."
+        );
+    };
+    format!(
+        "Fuigo was installed with {manager}, so it is updated with {manager}, not npm. Run:\n  {command}"
+    )
+}
+
+/// For a pnpm/yarn/bun/volta global: the release the update policy allows, read from the registry over HTTPS (never
+/// npm), and whether it is newer than this process.
+async fn other_manager_latest(update_config: &UpdateConfig) -> Result<(String, bool)> {
+    let latest = crate::version::fetch_registry_version(
+        &update_config.channel,
+        update_config.npm_registry.as_deref(),
+    )
+    .await?;
+    Ok(match plan_for(&config::VersionPolicy::resolve(), latest) {
+        UpdatePlan::Install { target, .. } => {
+            let newer = needs_update(
+                &get_installed_fuigo_version(),
+                &target,
+                &update_config.channel,
+                false,
+            )
+            .unwrap_or(false);
+            (target, newer)
+        }
+        UpdatePlan::Skip { latest } | UpdatePlan::Unavailable { latest, .. } => (latest, false),
+    })
+}
+
+fn other_manager_notice(manager: &str, current: &str, latest: &str) -> String {
+    format!(
+        "A new version of Fuigo is available: {current} -> {latest}\n{}",
+        other_manager_update_hint(manager, &format!("fuigo@{latest}"))
+    )
+}
+
+/// What `fuigo update` prints for a pnpm/yarn/bun/volta global (`None` for any other install): the update notice with
+/// that manager's command, found without npm. Nothing is installed.
+pub async fn other_manager_update_message(
+    pinned_version: Option<&str>,
+    update_config: &UpdateConfig,
+) -> Option<String> {
+    if !other_manager_global() {
+        return None;
+    }
+    let manager = global_manager().unwrap_or_default();
+    if pinned_version.is_some() {
+        return Some(other_manager_update_hint(
+            manager,
+            &npm_install_spec(pinned_version, &update_config.channel),
+        ));
+    }
+    let current = get_installed_fuigo_version();
+    Some(match other_manager_latest(update_config).await {
+        Ok((latest, true)) => other_manager_notice(manager, &current, &latest),
+        Ok((_, false)) => format!("Already up to date ({current})."),
+        Err(_) => {
+            other_manager_update_hint(manager, &npm_install_spec(None, &update_config.channel))
+        }
+    })
+}
+
 /// Whether this process runs from a project-local or `npx` copy of the npm package.
 ///
 /// The npm launcher marks only a GLOBAL install `FUIGO_MANAGED_BY_NPM` (see `fuigo-bootstrap.js`); any other copy gets
@@ -505,6 +803,7 @@ fn env_installer() -> Option<&'static str> {
 /// (the operator said what this is).
 pub fn is_npm_local_copy() -> bool {
     std::env::var_os("FUIGO_INSTALLER").is_none()
+        && env_global_manager().is_none()
         && std::env::var_os("FUIGO_NPM_LOCAL").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
@@ -514,7 +813,9 @@ not update itself and leaves your global install alone. To update it, run `npm i
 `npx fuigo@latest`.";
 
 pub async fn get_installer() -> Option<&'static str> {
-    if is_npm_local_copy() {
+    // A local copy, or a pnpm/yarn/bun/volta global (whatever config.toml says, a stale "npm" included), has no installer:
+    // automatic updates never start npm, and `fuigo update` names that manager's command.
+    if is_npm_local_copy() || other_manager_global() {
         return None;
     }
     if let Some(i) = env_installer() {
@@ -599,6 +900,8 @@ fn installer_allows_forced_downgrade(installer: &str) -> bool {
 pub struct UpdateAvailable {
     /// The latest version string (e.g. "0.1.200").
     pub latest_version: String,
+    /// `Some` for a pnpm/yarn/bun/volta global: that manager's command. Nothing is installed; the TUI shows the command.
+    pub manual_command: Option<String>,
 }
 
 /// Outcome of [`check_update_background`].
@@ -628,7 +931,7 @@ impl BackgroundUpdateCheck {
 /// Only the restart hint is shown.
 pub async fn check_update_background(update_config: &UpdateConfig) -> BackgroundUpdateCheck {
     let Some(installer) = get_installer().await else {
-        return BackgroundUpdateCheck::none();
+        return other_manager_background_update(update_config).await;
     };
 
     heal_managed_install(installer).await;
@@ -714,8 +1017,43 @@ pub async fn check_update_background(update_config: &UpdateConfig) -> Background
     BackgroundUpdateCheck {
         update: Some(UpdateAvailable {
             latest_version: target_version,
+            manual_command: None,
         }),
         download,
+    }
+}
+
+/// The startup check for a pnpm/yarn/bun/volta global: once per cache window, tell the TUI the manager's command.
+async fn other_manager_background_update(update_config: &UpdateConfig) -> BackgroundUpdateCheck {
+    if !other_manager_global() || is_version_cache_fresh().await || check_backed_off() {
+        return BackgroundUpdateCheck::none();
+    }
+    let cli = config::load_config().await.cli;
+    if cli.auto_update == Some(false) {
+        return BackgroundUpdateCheck::none();
+    }
+    let Ok((latest, newer)) = other_manager_latest(update_config).await else {
+        note_check_failed();
+        return BackgroundUpdateCheck::none();
+    };
+    let stable_ptr = try_fetch_stable_pointer().await;
+    write_version_cache(&latest, stable_ptr.as_deref()).await;
+    let manual_command = other_manager_command(
+        global_manager().unwrap_or_default(),
+        &format!("fuigo@{latest}"),
+    );
+    if !newer
+        || manual_command.is_none()
+        || cli.dismissed_version.as_deref() == Some(latest.as_str())
+    {
+        return BackgroundUpdateCheck::none();
+    }
+    BackgroundUpdateCheck {
+        update: Some(UpdateAvailable {
+            latest_version: latest,
+            manual_command,
+        }),
+        download: None,
     }
 }
 
@@ -727,6 +1065,30 @@ pub async fn run_update_if_available(
     update_config: &UpdateConfig,
 ) -> Result<bool> {
     let Some(inst) = get_installer().await else {
+        // A pnpm/yarn/bun/volta global is only told, once per cache window; its own manager installs.
+        if other_manager_global() && !is_version_cache_fresh().await && !check_backed_off() {
+            let cli = config::load_config().await.cli;
+            if cli.auto_update == Some(false) {
+                return Ok(false);
+            }
+            match other_manager_latest(update_config).await {
+                Err(_) => note_check_failed(),
+                Ok((latest, newer)) => {
+                    let stable_ptr = try_fetch_stable_pointer().await;
+                    write_version_cache(&latest, stable_ptr.as_deref()).await;
+                    if newer && cli.dismissed_version.as_deref() != Some(latest.as_str()) {
+                        fuigo_tty_utils::cli_eprintln!(
+                            "{}",
+                            other_manager_notice(
+                                global_manager().unwrap_or_default(),
+                                &get_installed_fuigo_version(),
+                                &latest
+                            )
+                        );
+                    }
+                }
+            }
+        }
         return Ok(false);
     };
 
@@ -987,6 +1349,13 @@ pub async fn run_install_script(
     let started = Instant::now();
     // Internal reports the version it actually activated; npm/gh-release resolve their own artifact, so the requested target stands in
     let result: Result<Option<String>> = match installer {
+        "npm" if other_manager_global() => Err(anyhow::anyhow!(
+            "{}",
+            other_manager_update_hint(
+                global_manager().unwrap_or_default(),
+                &npm_install_spec(target, &update_config.channel)
+            )
+        )),
         "npm" => {
             // An automatic check must not re-run a ~150 MB npm install for a version whose setup step just failed.
             if !matches!(trigger, CliUpdateTrigger::UserCommand)
@@ -1632,6 +2001,7 @@ async fn staging_path(dest: &std::path::Path) -> Result<std::path::PathBuf> {
     secure_staging_parent(parent)?;
     for _ in 0..STAGING_NAME_ATTEMPTS {
         let dir = unique_temp_sibling(dest, "tmp");
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -2402,15 +2772,26 @@ async fn windows_replace_exe(src: &std::path::Path, dest: &std::path::Path) -> R
     let old = dest.with_file_name(format!("{file_name}.old"));
 
     sweep_old_exe_backups(&old).await;
+    sweep_stale_exe_temps(dest).await;
 
-    match tokio::fs::copy(src, dest).await {
-        Ok(_) => return Ok(()),
+    // Copy to a sibling first: a kill or a full disk mid-copy then leaves a stray temp file, never a short `dest`.
+    let tmp = unique_temp_sibling(dest, "tmp");
+    if let Err(e) = tokio::fs::copy(src, &tmp).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
+    // `rename` replaces an existing file (MoveFileExW with MOVEFILE_REPLACE_EXISTING).
+    match tokio::fs::rename(&tmp, dest).await {
+        Ok(()) => return Ok(()),
         // ERROR_SHARING_VIOLATION (32) / ERROR_ACCESS_DENIED (5): exe is locked by a running process
         // Fall through to rename-and-replace
         Err(e) if matches!(e.raw_os_error(), Some(32) | Some(5)) => {
             tracing::debug!("exe locked, falling back to rename: {e}");
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
     }
 
     // A .old that survived the sweep is locked; renaming onto it would need to delete-replace it and fail, so divert to a guaranteed-free name
@@ -2447,18 +2828,20 @@ async fn windows_replace_exe(src: &std::path::Path, dest: &std::path::Path) -> R
             _ => break,
         }
     }
-    rename_result.map_err(|e| {
-        anyhow::anyhow!(
+    if let Err(e) = rename_result {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(anyhow::anyhow!(
             "cannot rename locked executable {}: {e}\n\
              Close all running fuigo sessions and retry.",
             dest.display(),
-        )
-    })?;
-    match tokio::fs::copy(src, dest).await {
-        Ok(_) => Ok(()),
+        ));
+    }
+    match tokio::fs::rename(&tmp, dest).await {
+        Ok(()) => Ok(()),
         Err(e) => {
             // Rollback: restore the old binary so the install isn't broken.
             let _ = tokio::fs::rename(&aside, dest).await;
+            let _ = tokio::fs::remove_file(&tmp).await;
             Err(e.into())
         }
     }
@@ -2495,12 +2878,46 @@ async fn sweep_old_exe_backups(old: &std::path::Path) {
     }
 }
 
+/// Remove `<exe>.<pid>-<seq>.tmp` copies a killed updater left beside `dest` (named like the downloads sweep's temps):
+/// only when the process in the name is gone, so a running updater's copy stays.
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn sweep_stale_exe_temps(dest: &std::path::Path) {
+    let (Some(dir), Some(exe_name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let prefix = format!("{exe_name}.");
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let pid = rest
+            .strip_suffix(".tmp")
+            .and_then(|id| id.split_once('-'))
+            .filter(|_| crate::cleanup_downloads::is_updater_temp_name(rest))
+            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+        if let Some(pid) = pid
+            && !fuigo_shell::util::is_process_alive(pid)
+        {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
 fn installer_manages_bin_entrypoints(installer: &str) -> bool {
     matches!(installer, "internal" | "gh-release")
 }
 
 #[cfg_attr(not(any(unix, windows)), allow(clippy::unused_async))]
 async fn heal_managed_install(installer: &str) {
+    persist_env_installer().await;
     if !installer_manages_bin_entrypoints(installer) {
         return;
     }
@@ -2528,10 +2945,12 @@ async fn reconcile_agent_to_fuigo(bin_dir: &std::path::Path) {
     if tokio::fs::metadata(&fuigo_link).await.is_err() {
         return;
     }
-    if let Ok(agent_target) = tokio::fs::read_link(&agent_link).await
-        && agent_target == fuigo_target
-    {
-        return;
+    match tokio::fs::read_link(&agent_link).await {
+        Ok(agent_target) if agent_target == fuigo_target => return,
+        Ok(_) => {}
+        // A regular file the user put there is not ours to replace; only a missing entry is healed.
+        Err(_) if tokio::fs::symlink_metadata(&agent_link).await.is_ok() => return,
+        Err(_) => {}
     }
     match atomic_symlink_swap(&fuigo_target, &agent_link).await {
         Ok(()) => tracing::info!(
@@ -2593,6 +3012,9 @@ async fn agent_exe_differs(
     }
 }
 
+/// Deadline for one `gh release download`.
+const GH_RELEASE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
 /// Download a single asset from a GitHub release via `gh release download` to `dest`.
 /// Callers pass a fresh temp path: `dest` must never be a file anything runs (R110 U1).
 async fn gh_release_download(tag: &str, pattern: &str, dest: &std::path::Path) -> Result<()> {
@@ -2621,9 +3043,16 @@ async fn gh_release_download(tag: &str, pattern: &str, dest: &std::path::Path) -
     .stderr(Stdio::piped());
     fuigo_tools::util::detach_command(&mut cmd);
     cmd.envs(fuigo_tools::util::pager_env());
-    let output = cmd.output().await?;
+    let ran = crate::npm_command::run_tree_bounded(&mut cmd, GH_RELEASE_DOWNLOAD_TIMEOUT).await;
 
     pb.finish_and_clear();
+    let output = match ran? {
+        crate::npm_command::Bounded::Done(output) => output,
+        crate::npm_command::Bounded::TimedOut => anyhow::bail!(
+            "gh release download of {pattern} timed out after {} min",
+            GH_RELEASE_DOWNLOAD_TIMEOUT.as_secs() / 60
+        ),
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2783,6 +3212,7 @@ async fn install_gh_release(target: Option<&str>) -> Result<()> {
 
     // Atomic swap of ~/.fuigo/bin/{fuigo,agent} -> downloaded binary.
     swap_managed_bin_links(&binary_path, &bin_dir).await?;
+    clear_start_failure_for(&version);
 
     // Update fuigo-latest -> versioned binary so any existing symlinks that route
     // through it (e.g. /usr/local/bin/fuigo -> ~/.fuigo/downloads/fuigo-latest)
@@ -2862,6 +3292,16 @@ impl Drop for TempNpmrc {
     }
 }
 
+/// The user's own npm config (`NPM_CONFIG_USERCONFIG`, else `~/.npmrc`); empty when there is none or it cannot be read.
+fn existing_user_npmrc() -> String {
+    let path = std::env::var_os("NPM_CONFIG_USERCONFIG")
+        .or_else(|| std::env::var_os("npm_config_userconfig"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| fuigo_dirs::home_dir().map(|h| h.join(".npmrc")));
+    path.and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default()
+}
+
 /// Creates a temporary .npmrc file with the NPM token if present.
 /// Returns its guard, or None if no token was set.
 fn create_temp_npmrc(npm_registry: Option<&str>) -> Result<Option<TempNpmrc>> {
@@ -2878,7 +3318,13 @@ fn create_temp_npmrc(npm_registry: Option<&str>) -> Result<Option<TempNpmrc>> {
                     format!("{}{}{}", host, port_suffix, u.path().trim_end_matches('/'))
                 })
                 .unwrap_or_else(|| "registry.npmjs.org".to_string());
-            let npmrc_content = format!("//{}/:_authToken={}\n", registry_host, token);
+            // npm's `--userconfig` replaces the user's file, so carry its prefix, proxy and CA settings over; the token line
+            // comes last so it wins over any older token for the same host.
+            let mut npmrc_content = existing_user_npmrc();
+            if !npmrc_content.is_empty() && !npmrc_content.ends_with('\n') {
+                npmrc_content.push('\n');
+            }
+            npmrc_content.push_str(&format!("//{}/:_authToken={}\n", registry_host, token));
             // The guard (and so the directory) exists before the token is written, so every failure below still
             // removes both.
             let guard = TempNpmrc(npmrc_path, dir);
@@ -2908,7 +3354,10 @@ fn create_temp_npmrc(npm_registry: Option<&str>) -> Result<Option<TempNpmrc>> {
 #[cfg(target_os = "macos")]
 fn warn_if_other_fuigo_processes_running() {
     let my_pid = std::process::id().to_string();
-    let mut cmd = Command::new("pgrep");
+    let Ok(pgrep) = crate::npm_command::trusted_program("pgrep") else {
+        return;
+    };
+    let mut cmd = Command::new(pgrep);
     cmd.args(["-f", "fuigo"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3514,6 +3963,10 @@ pub fn npm_setup_failed_recently_for_test(version: &str) -> bool {
 }
 
 pub async fn apply_channel_switch(channel_switch: Option<&str>, update_config: &mut UpdateConfig) {
+    // A local or npx copy never updates, so it must not rewrite the shared channel either.
+    if is_npm_local_copy() {
+        return;
+    }
     if let Some(ch) = channel_switch
         && update_config.channel != ch
     {
@@ -3547,6 +4000,11 @@ pub async fn run_update(
             return Ok(None);
         }
         None => {
+            if let Some(message) = other_manager_update_message(pinned_version, update_config).await
+            {
+                fuigo_tty_utils::cli_eprintln!("{message}");
+                return Ok(None);
+            }
             fuigo_tty_utils::cli_eprintln!(
                 "Auto-update is not available for manual installations."
             );

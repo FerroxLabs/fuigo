@@ -636,3 +636,28 @@ fn child_view_for_live_update_hydrates_a_resumed_child_before_returning_it() {
     );
     set_replay_fuigo_home_for_tests(None);
 }
+
+/// The plan file sits in the session's own folder: a long UTF-8 folder uses the shortened name the session uses, and a
+/// short folder resolves to the same path as before (plain URL-encoded folder name).
+#[test]
+fn plan_file_path_long_utf8_folder_matches_the_session_dir() {
+    let mut view = make_min_child_view();
+    let short = "/home/user/project";
+    view.session.cwd = PathBuf::from(short);
+    assert_eq!(
+        view.plan_file_path().unwrap(),
+        fuigo_config::sessions_root()
+            .join(urlencoding::encode(short).as_ref())
+            .join("child")
+            .join("plan.md")
+    );
+    let long = format!("/work/{}", "d".repeat(300));
+    view.session.cwd = PathBuf::from(&long);
+    assert_eq!(
+        view.plan_file_path().unwrap(),
+        fuigo_config::sessions_root()
+            .join(fuigo_config::encode_cwd_dirname(&long))
+            .join("child")
+            .join("plan.md")
+    );
+}

@@ -168,13 +168,13 @@ impl MvpAgent {
     fn grant_targets(&self, key: &std::path::Path) -> Vec<ReloadTarget> {
         let mut targets = Vec::new();
         self.session_registry.for_each_resident(|sid, h| {
-            if fuigo_workspace::trust::workspace_key(std::path::Path::new(&h.info.cwd)) == key {
+            if fuigo_workspace::trust::workspace_key(&h.info.cwd_path()) == key {
                 targets.push(ReloadTarget {
                     session_id: sid.clone(),
                     cmd_tx: h.cmd_tx.clone(),
                     initial_client_mcp_servers: h.initial_client_mcp_servers.clone(),
                     plugins: h.plugin_registry.clone(),
-                    cwd: PathBuf::from(&h.info.cwd),
+                    cwd: h.info.cwd_path(),
                 });
             }
         });

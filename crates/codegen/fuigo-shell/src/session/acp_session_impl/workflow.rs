@@ -12,9 +12,7 @@ impl SessionActor {
     ) {
         #[cfg(test)]
         crate::session::slash_authority::record_workflow_discovery_call();
-        crate::session::workflow::registry::workflow_snapshot(Some(std::path::Path::new(
-            self.session_info.cwd.as_str(),
-        )))
+        crate::session::workflow::registry::workflow_snapshot(Some(&self.session_info.cwd_path()))
     }
 
     /// Model-facing catalog of launchable workflows.
@@ -163,8 +161,7 @@ impl SessionActor {
                 let tracker = self.workflow_tracker().await;
                 tracker.lock().list()
             };
-            let savable =
-                savable_definition_names(std::path::Path::new(self.session_info.cwd.as_str()));
+            let savable = savable_definition_names(&self.session_info.cwd_path());
             return format_manage_needs_name(op, &runs, &savable);
         }
 
@@ -353,7 +350,7 @@ impl SessionActor {
                     );
                 }
                 match crate::session::workflow::registry::save_project_workflow(
-                    std::path::Path::new(self.session_info.cwd.as_str()),
+                    &self.session_info.cwd_path(),
                     &definition_name,
                     &script,
                 ) {

@@ -38,6 +38,10 @@ pub struct MarketplaceRelativePath(String);
 
 impl MarketplaceRelativePath {
     pub fn parse(input: &str) -> Result<Self, MarketplacePathError> {
+        // The repo root itself: a marketplace whose single plugin sits at the top.
+        if matches!(input, "." | "./") {
+            return Ok(Self(".".to_owned()));
+        }
         let stripped = input.strip_prefix("./").unwrap_or(input);
         if stripped.is_empty() {
             return Err(MarketplacePathError::Empty);
@@ -234,6 +238,21 @@ mod tests {
             MarketplaceRelativePath::parse("").unwrap_err(),
             MarketplacePathError::Empty
         );
+    }
+
+    #[test]
+    fn marketplace_relative_path_accepts_the_repo_root() {
+        for root in [".", "./"] {
+            let path = MarketplaceRelativePath::parse(root).unwrap();
+            assert_eq!(path.as_str(), ".");
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(
+                dunce::canonicalize(path.join_under(dir.path()).unwrap()).unwrap(),
+                dunce::canonicalize(dir.path()).unwrap()
+            );
+        }
+        assert!(MarketplaceRelativePath::parse("./.").is_err());
+        assert!(MarketplaceRelativePath::parse("a/./b").is_err());
     }
 
     #[test]

@@ -338,12 +338,18 @@ impl SessionWriter {
         let now = Instant::now();
         let retry_until = now + lock::CONTENDED_RETRY.min(deadline.saturating_duration_since(now));
         loop {
+            if !matches!(*self.0.hold(), HoldState::Unattached) {
+                return Ok(());
+            }
+            // The lock-file open can stall on a wedged mount, so it runs off the runtime and outside the state mutex.
+            let attempt = lock::try_acquire_blocking(dir, &key).await;
             {
                 let mut state = self.0.hold();
                 if !matches!(*state, HoldState::Unattached) {
+                    // Attached meanwhile: the hold just taken is a re-entrant one; dropping it releases only itself.
                     return Ok(());
                 }
-                match lock::try_acquire(dir, &key) {
+                match attempt {
                     Attempt::Held(held) => {
                         *state = HoldState::Held(held);
                         self.create_lock_sidecars();
@@ -378,7 +384,10 @@ impl SessionWriter {
         if matches!(*state, HoldState::ReleasedForWipe) {
             return Err(Refusal::Gone);
         }
-        loop {
+        // A delete is one deliberate request: it tries the lock for real, whatever cooldown earlier errors left behind.
+        lock::transient_failures().remove(&key);
+        // A passing error is retried a few times, then treated as "cannot lock" for this check (the consent path).
+        for _ in 0..10 {
             match lock::try_acquire(dir, &key) {
                 Attempt::Held(hold) => {
                     *state = HoldState::Held(hold);
@@ -386,10 +395,10 @@ impl SessionWriter {
                 }
                 Attempt::Contended => return Err(Refusal::HeldElsewhere),
                 Attempt::Unlockable => return Ok(false),
-                // The lock classifies repeated failures as Unlockable after eight attempts.
-                Attempt::Transient => continue,
+                Attempt::Transient => {}
             }
         }
+        Ok(false)
     }
 
     /// Wait until no writer of `id` exists in this process, or until `deadline`. `true` when free.

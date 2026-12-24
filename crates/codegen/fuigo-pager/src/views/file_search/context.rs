@@ -30,9 +30,13 @@ pub struct AtContext {
 }
 
 impl AtContext {
-    /// Whether the query requests directory-only results (ends with `/`).
+    /// Whether the query requests directory-only results (ends with a path separator).
     pub fn is_dir_mode(&self) -> bool {
-        self.query.ends_with('/')
+        self.is_dir_mode_for(cfg!(windows))
+    }
+
+    pub(crate) fn is_dir_mode_for(&self, windows: bool) -> bool {
+        self.query.ends_with(|c| is_path_separator_for(c, windows))
     }
 
     /// Whether the query requests hidden/gitignored files (starts with `!`).
@@ -127,10 +131,36 @@ pub fn detect_with_drill(
     })
 }
 
-/// Whether a matcher query names a folder outside the workspace root: it starts with `/`, `~/` or `../`.
+/// Whether a matcher query names a folder outside the workspace root: it starts with `/`, `~/` or `../`, and on
+/// Windows also `\\`, `~\\`, `..\\` or a drive (`C:\\`, `C:/`).
 /// The picker lists such a folder directly instead of fuzzy-searching the workspace tree.
 pub fn is_outside_query(query: &str) -> bool {
-    query.starts_with('/') || query.starts_with("~/") || query.starts_with("../")
+    outside_query(query, cfg!(windows))
+}
+
+/// [`is_outside_query`] with the platform passed in, so both forms are testable anywhere.
+fn outside_query(query: &str, windows: bool) -> bool {
+    if query.starts_with('/') || query.starts_with("~/") || query.starts_with("../") {
+        return true;
+    }
+    let b = query.as_bytes();
+    windows
+        && (query.starts_with('\\')
+            || query.starts_with("~\\")
+            || query.starts_with("..\\")
+            || (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'/' | b'\\')))
+}
+
+/// Whether `c` separates folders in an `@` path: `/`, and on Windows also `\\`.
+pub(crate) fn is_path_separator(c: char) -> bool {
+    is_path_separator_for(c, cfg!(windows))
+}
+
+pub(crate) fn is_path_separator_for(c: char, windows: bool) -> bool {
+    c == '/' || (windows && c == '\\')
 }
 
 /// Normalize a display path (strip leading `./`).
@@ -141,6 +171,13 @@ pub fn normalize_display_path(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trailing_backslash_is_dir_mode_on_windows_only() {
+        let ctx = detect("@src\\", 5).unwrap();
+        assert!(ctx.is_dir_mode_for(true));
+        assert!(!ctx.is_dir_mode_for(false));
+    }
 
     #[test]
     fn basic_at_token() {
@@ -242,6 +279,17 @@ mod tests {
         }
         for q in ["", "src/", "~", "..", "~user/x", ".hidden", "a/../b", "./x"] {
             assert!(!is_outside_query(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn windows_outside_queries_take_drives_and_backslashes() {
+        for q in ["C:\\", "c:/Users", "\\share", "~\\Doc", "..\\sib"] {
+            assert!(outside_query(q, true), "{q}");
+            assert!(!outside_query(q, false), "{q} is a plain name on unix");
+        }
+        for q in ["C:", "CC:\\x", "src\\x", "1:/x"] {
+            assert!(!outside_query(q, true), "{q}");
         }
     }
 

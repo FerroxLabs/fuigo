@@ -545,10 +545,11 @@ async fn await_callback_or_disk_token(
         token_before_browser,
     );
     let (callback_server, callback_rx) = start_oauth_callback_server(listener);
+    // Stops the listener however this wait ends, a cancelled caller included.
+    let _callback_server = AbortOnDrop(callback_server);
 
     tokio::select! {
         result = callback_rx => {
-            callback_server.abort();
             let callback = result
                 .map_err(|_| "Callback channel dropped".to_string())?
                 .map_err(|e| format!("OAuth callback failed: {e}"))?;
@@ -559,14 +560,12 @@ async fn await_callback_or_disk_token(
             tracing::info!(server = server_name, "MCP OAuth authentication successful");
         }
         _ = poll_store => {
-            callback_server.abort();
             tracing::info!(
                 server = server_name,
                 "Fresh tokens detected on disk from another auth flow; skipping callback wait"
             );
         }
         _ = tokio::time::sleep(BROWSER_AUTH_TIMEOUT) => {
-            callback_server.abort();
             tracing::warn!(
                 server = server_name,
                 timeout_secs = BROWSER_AUTH_TIMEOUT.as_secs(),
@@ -580,6 +579,15 @@ async fn await_callback_or_disk_token(
     }
 
     Ok(())
+}
+
+/// Aborts the task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Pass RFC 9207 `iss` when present (required if the AS advertises it). A refused token endpoint is named in the error.
@@ -688,7 +696,10 @@ fn start_oauth_callback_server(
                     }
                 };
 
-                if let Some(tx) = tx.lock().await.take() {
+                // Only a redirect carrying `state` ends the sign-in: a stray request to the port must not consume it.
+                if params.get("state").is_some_and(|s| !s.is_empty())
+                    && let Some(tx) = tx.lock().await.take()
+                {
                     let _ = tx.send(result);
                 }
 
@@ -1188,5 +1199,62 @@ mod tests {
 
     fn urlencoding_encode(s: &str) -> String {
         s.replace(':', "%3A").replace('/', "%2F")
+    }
+
+    /// A request to the callback port without `state` (a probe, a favicon, a stray visit) must not end the sign-in.
+    #[tokio::test]
+    async fn callback_without_state_does_not_consume_the_sign_in() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (server, mut rx) = start_oauth_callback_server(listener);
+
+        reqwest::get(format!("http://{addr}/callback"))
+            .await
+            .unwrap();
+        reqwest::get(format!("http://{addr}/callback?code=c0"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "a stray request ended the sign-in"
+        );
+
+        reqwest::get(format!("http://{addr}/callback?code=c1&state=s1"))
+            .await
+            .unwrap();
+        let payload = rx.await.unwrap().unwrap();
+        assert_eq!(
+            (payload.code.as_str(), payload.state.as_str()),
+            ("c1", "s1")
+        );
+        server.abort();
+    }
+
+    /// A cancelled consent wait stops its callback listener.
+    #[tokio::test]
+    async fn cancelled_consent_wait_stops_the_callback_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manager = Arc::new(Mutex::new(
+            crate::http_policy::auth_manager("http://127.0.0.1:1/mcp")
+                .await
+                .unwrap(),
+        ));
+        let wait = await_callback_or_disk_token("cancel", "not a url", &manager, listener, None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), wait)
+                .await
+                .is_err(),
+            "the wait must still be pending when it is cancelled"
+        );
+        let mut stopped = false;
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(addr).await.is_err() {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(stopped, "the callback listener outlived the cancelled wait");
     }
 }

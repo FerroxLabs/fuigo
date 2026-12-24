@@ -29,7 +29,7 @@ const RIGHT: &[u8] = b"\x1b[C";
 const ESC: &[u8] = b"\x1b";
 
 const FOCUSED_HINT: &str = "Tab:next answer";
-const PARKED_HINT: &str = "Tab/Space:question";
+const PARKED_HINT: &str = "Tab:question";
 
 fn ask_user_question_args() -> String {
     let option =

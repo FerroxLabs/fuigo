@@ -688,8 +688,14 @@ impl SessionActor {
         self: &Arc<Self>,
         request: TurnInputRequest,
     ) -> PromptTurnResult {
-        let terminal = self.refusal_prompt.lock().unwrap().state
-            == fuigo_sampling_types::refusal::PromptState::Terminal;
+        let (was_terminal, wake_exempt) = {
+            let prompt = self.refusal_prompt.lock().unwrap();
+            (
+                prompt.state == fuigo_sampling_types::refusal::PromptState::Terminal,
+                prompt.wake_exempt,
+            )
+        };
+        let terminal = was_terminal && !wake_exempt;
         let starts_prompt = matches!(
             request.input_origin.as_prompt_origin(),
             super::super::PromptOrigin::User
@@ -709,12 +715,18 @@ impl SessionActor {
             self.clear_terminal_prompt()?;
         }
         *self.tool_context.turn_limit.lock() = None;
-        *self.refusal_prompt.lock().unwrap() = fuigo_sampling_types::refusal::PromptSM::new(false);
+        {
+            // A new prompt starts a fresh monitor, but the opener's wait cap lives as long as the session
+            let mut prompt = self.refusal_prompt.lock().unwrap();
+            let wait_capped = prompt.wait_capped;
+            *prompt = fuigo_sampling_types::refusal::PromptSM::new(false);
+            prompt.wait_capped = wait_capped;
+        }
         super::sampler_turn::bind_refusal_prompt(
             &self.session_info.id.to_string(),
             &self.refusal_prompt,
         );
-        if terminal
+        if was_terminal
             && matches!(
                 request.input_origin.as_prompt_origin(),
                 super::super::PromptOrigin::User
@@ -747,7 +759,7 @@ impl SessionActor {
             let shell_cwd = self.rebuild_spec.terminal_backend.get_shell_cwd().await;
             self.permissions.note_user_text(
                 &text,
-                std::path::Path::new(self.session_info.cwd.as_str()),
+                &self.session_info.cwd_path(),
                 shell_cwd.as_deref(),
             );
         }
@@ -769,6 +781,7 @@ impl SessionActor {
         for message in admin_notices {
             self.send_fuigo_notification_transient(FuigoSessionUpdate::ConfigNotice { message });
         }
+        self.tell_sandbox_notices();
         fuigo_telemetry::unified_log::info(
             "shell.handle_prompt.start",
             Some(self.session_info.id.0.as_ref()),
@@ -856,7 +869,21 @@ impl SessionActor {
                     slash_commands::SkillSlashRewrite::RewriteToRun
                 };
                 let availability = self.command_availability().await;
-                let (workflow_registry, named_workflows) = self.named_workflow_snapshot();
+                // Only a slash prompt can name a workflow; skip the disk scan otherwise.
+                let (workflow_registry, named_workflows) =
+                    match crate::session::slash_authority::resolve(
+                        policy.authority,
+                        &prompt_blocks,
+                        &[],
+                    ) {
+                        crate::session::slash_authority::AuthorityResolution::NotSlash => {
+                            (None, Vec::new())
+                        }
+                        _ => {
+                            let (registry, listings) = self.named_workflow_snapshot();
+                            (Some(registry), listings)
+                        }
+                    };
                 let resolved = slash_commands::resolve_human_intent(
                     prompt_blocks,
                     &slash_skills,
@@ -865,7 +892,7 @@ impl SessionActor {
                     &named_workflows,
                     loop_fire_mode,
                 );
-                (resolved, slash_skills, Some(workflow_registry))
+                (resolved, slash_skills, workflow_registry)
             }
             InputAuthority::ModelAuthoredUntrusted
             | InputAuthority::RuntimeControl
@@ -1163,11 +1190,15 @@ impl SessionActor {
         // generation or normal inference can consume its completion capacity.
         let budget = fuigo_sampler::execution_budget::process_budget()
             .map_err(crate::acp_error::internal_error)?;
-        let active_goal = self.goal_tracker.lock().status()
-            == Some(crate::session::goal_tracker::GoalStatus::Active);
+        let opened_goal = self
+            .goal_tracker
+            .lock()
+            .snapshot()
+            .filter(|goal| goal.status == crate::session::goal_tracker::GoalStatus::Active)
+            .map(|goal| goal.goal_id.clone());
         let _execution = if crate::session::execution_state::should_track_execution(
             budget.is_some(),
-            active_goal,
+            opened_goal.is_some(),
             self.max_turns.is_some(),
             self.tool_context.task_output_token_budget.is_some(),
             self.startup_hints.execution_parent_grant.is_some(),
@@ -1177,12 +1208,7 @@ impl SessionActor {
                     .as_ref()
                     .and_then(|budget| budget.remaining_calls())
                     .unwrap_or(u64::MAX);
-                let goal_id = self
-                    .goal_tracker
-                    .lock()
-                    .snapshot()
-                    .filter(|goal| goal.status == crate::session::goal_tracker::GoalStatus::Active)
-                    .map(|goal| goal.goal_id.clone());
+                let goal_id = opened_goal.clone();
                 let deadline_ms =
                     budget
                         .as_ref()
@@ -1494,7 +1520,7 @@ impl SessionActor {
                 crate::session::placeholder_images::recover_orphan_placeholders(
                     &query,
                     &mut raw_images,
-                    std::path::Path::new(&self.session_info.cwd),
+                    &self.session_info.cwd_path(),
                 )
             };
             if recovered > 0 {
@@ -2278,7 +2304,8 @@ impl SessionActor {
         // carries on to the goal harness's turn-end check, which stops the goal budget-limited; a headless run has no later
         // turn, so the run ended at this answer because the budget did and reports it as the budget's typed denial (exit 3).
         // The goal is stopped here, by the same transition the turn-end check would make, so the error that follows is not
-        // read as an infrastructure failure that pauses a goal still active.
+        // read as an infrastructure failure that pauses a goal still active. A goal harness's in-turn round check may have
+        // stopped it already: that counts when the goal was Active as this turn opened.
         if self.attach_non_interactive.get()
             && matches!(
                 &result,
@@ -2287,7 +2314,11 @@ impl SessionActor {
                     ..
                 })
             )
-            && let Some(denial) = self.goal_budget_spent_denial().await
+            && let Some(denial) = self.goal_budget_spent_denial().await.or_else(|| {
+                opened_goal
+                    .as_deref()
+                    .and_then(|goal_id| self.goal_budget_stopped_denial(goal_id))
+            })
         {
             // The answer completed: say so on the error, with its structured output, so the headless run still
             // writes the answer in its one result document instead of an error document without it.
@@ -3507,6 +3538,25 @@ impl SessionActor {
                 let state = execution.snapshot().await.map_err(|_| {
                     crate::acp_error::session_storage("Execution state unavailable")
                 })?;
+                // The goal panel follows the spend round by round instead of jumping at the turn's end. Not logged: the
+                // turn's end writes the total.
+                let goal_id = self
+                    .goal_tracker
+                    .lock()
+                    .snapshot()
+                    .map(|goal| goal.goal_id.clone());
+                if goal_id.is_some_and(|goal_id| {
+                    execution.is_goal_record(&self.session_info.id.to_string(), &goal_id)
+                        && self.raise_goal_spend(&goal_id, state.total_tokens)
+                }) {
+                    let current_tokens = self.chat_state_handle.get_total_tokens().await as i64;
+                    let (tokens_used, finished_marginal) = self.goal_tokens(current_tokens);
+                    self.goal_notify_sender().emit_goal_updated_ephemeral(
+                        &mut self.goal_tracker.lock(),
+                        tokens_used,
+                        finished_marginal,
+                    );
+                }
                 if state.phase == crate::session::execution_state::Phase::Terminal
                     || state.completion_admitted
                 {

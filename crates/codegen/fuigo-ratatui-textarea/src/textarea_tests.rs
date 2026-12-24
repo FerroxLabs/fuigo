@@ -243,7 +243,7 @@ fn rejected_adapter_plan_has_no_side_effects() {
     assert_eq!(textarea.kill_buffer, "sentinel");
     assert_eq!(textarea.preferred_col, Some(3));
     assert_eq!(textarea.scroll_override, Some(2));
-    assert!(textarea.wrap_cache.borrow().is_some());
+    assert!(textarea.wrap_cache.borrow()[0].is_some());
     assert!(!textarea.can_undo());
 }
 
@@ -6780,4 +6780,50 @@ fn mark_follows_the_text_through_undo_redo_kill_and_yank() {
     t.input(ctrl('u'));
     t.input(ctrl('y'));
     assert_eq!((t.text(), t.mark()), ("typed", 0));
+}
+
+#[test]
+fn desired_height_clamps_past_u16_rows() {
+    let t = ta_with(&"x\n".repeat(70_000));
+    assert_eq!(t.desired_height(20), u16::MAX);
+}
+
+fn scrollbar_prompt() -> TextArea {
+    ta_with(&"word ".repeat(400))
+}
+
+#[test]
+fn redrawing_a_scrolled_prompt_wraps_nothing_again() {
+    let t = scrollbar_prompt();
+    let area = Rect::new(0, 0, 20, 5);
+    let mut buf = Buffer::empty(area);
+    let mut state = TextAreaState::default();
+    let mut frame = || {
+        let height = t.desired_height(area.width);
+        StatefulWidgetRef::render_ref(&(&t), area, &mut buf, &mut state);
+        height
+    };
+    frame();
+    perf_counters::take(&perf_counters::WRAP_BYTES);
+    frame();
+    assert_eq!(perf_counters::take(&perf_counters::WRAP_BYTES), 0);
+}
+
+#[test]
+fn edits_keep_both_wrap_widths_current() {
+    let mut t = scrollbar_prompt();
+    for at in [0, 7, t.text().len()] {
+        t.desired_height(20);
+        t.desired_height(19);
+        t.set_cursor(at);
+        t.insert_str("inserted words here ");
+        let fresh = ta_with(t.text());
+        for width in [19, 20] {
+            assert_eq!(
+                *t.wrapped_lines(width),
+                *fresh.wrapped_lines(width),
+                "width {width}, at {at}"
+            );
+        }
+    }
 }

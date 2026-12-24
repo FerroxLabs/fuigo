@@ -1,5 +1,7 @@
 //! The message envelope the sending host stamps (S2.5, S5.6, S7.2). Every field except the body is
 //! a claim by a cooperative same-user process (S3.7); only the mode-equality hold relies on them.
+//! A socket receiver keeps the mode and operator only when the sending process is the live listener of the host it
+//! names; otherwise they become unknown. A mode that passes is still only claimed.
 
 use serde::{Deserialize, Serialize};
 

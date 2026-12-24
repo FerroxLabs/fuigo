@@ -60,6 +60,7 @@ markup5ever_rcdom = "0.38"
 reqwest = { workspace = true, features = ["rustls-tls", "json", "gzip", "brotli", "deflate"] }
 pulldown-cmark = { workspace = true }
 regex = { workspace = true }
+same-file = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -119,6 +120,8 @@ libc = { workspace = true }
 windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+# The end-to-end tests of what a running sandbox still protects need the kernel enforcement.
+fuigo-sandbox = { path = "../fuigo-sandbox", features = ["enforce"] }
 # The pause seams for CT-W3b.
 fuigo-session-writer = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }

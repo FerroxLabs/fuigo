@@ -1502,6 +1502,10 @@ impl AgentDefinition {
         {
             return AgentScope::Bundled;
         }
+        // A repo's Claude-format definitions are project agents, not built-ins.
+        if path_str.contains(".claude/agents/") || path_str.contains(".claude\\agents\\") {
+            return AgentScope::Project;
+        }
         AgentScope::BuiltIn
     }
 }
@@ -2597,6 +2601,16 @@ description: Test default tool config
         assert_eq!(def.name, "file-test");
         assert_eq!(def.source_path, Some(file_path));
     }
+    #[test]
+    fn a_definition_read_from_an_arbitrary_path_is_not_built_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(".claude").join("agents").join("mine.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "---\nname: mine\ndescription: d\n---\nbody\n").unwrap();
+        let def = AgentDefinition::from_file(&file).unwrap();
+        assert_eq!(def.scope, AgentScope::Project);
+    }
+
     #[test]
     fn test_scope_from_path_detects_bundled_agents() {
         let tmp = tempfile::tempdir().unwrap();

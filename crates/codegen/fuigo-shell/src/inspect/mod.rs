@@ -300,6 +300,9 @@ pub(crate) struct HookEntry {
     pub disabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compatibility_status: Option<CompatEntryStatus>,
+    /// Listed for display only: a session skips this hook until the folder is trusted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub untrusted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -867,48 +870,70 @@ fn list_hooks(
     let (registry, _errors) =
         crate::util::hooks::assemble_hooks(&config_layers, git_root, &all_on, project_trusted);
 
+    let to_entry = |h: &fuigo_hooks::config::HookSpec, untrusted: bool| {
+        // Classify via the shared `hook_origin` (typed provenance and the file-tier name prefix), the same classifier telemetry uses
+        // That way admin/system hooks are not mislabeled and inspect cannot diverge from telemetry
+        use fuigo_hooks::config::HookOrigin as O;
+        // Config-layer hooks store the layer's directory in `source_dir`; rejoin the tier's filename so inspect shows the actual config file
+        let config_file = |name: &str| h.source_dir.join(name);
+        let path = h.source_dir.clone();
+        let source = match fuigo_hooks::config::hook_origin(h) {
+            O::SystemManaged | O::Managed => ConfigSource::Managed {
+                path: Some(config_file(fuigo_config::MANAGED_CONFIG_FILENAME)),
+            },
+            O::Requirements => ConfigSource::Managed {
+                path: Some(config_file(fuigo_config::REQUIREMENTS_FILENAME)),
+            },
+            O::UserConfig => ConfigSource::ConfigToml {
+                path: config_file(fuigo_config::USER_CONFIG_FILENAME),
+            },
+            O::ProjectFile => ConfigSource::Project { path },
+            // File/plugin/agent/unknown hooks are user-scoped for display.
+            O::UserFile | O::Plugin | O::Agent | O::Unknown => ConfigSource::User { path },
+        };
+        let vendor = derive_vendor(&h.source_dir.display().to_string()).map(String::from);
+        HookEntry {
+            event: h.event.to_string(),
+            hook_type: h.handler_type.as_str().to_string(),
+            target: h
+                .command
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .or_else(|| h.url.clone())
+                .unwrap_or_default(),
+            source,
+            matcher: h.configured_matcher.clone(),
+            vendor,
+            disabled: false,
+            compatibility_status: None,
+            untrusted,
+        }
+    };
     let mut entries: Vec<HookEntry> = registry
         .all_hooks()
         .into_iter()
-        .map(|h| {
-            // Classify via the shared `hook_origin` (typed provenance and the file-tier name prefix), the same classifier telemetry uses
-            // That way admin/system hooks are not mislabeled and inspect cannot diverge from telemetry
-            use fuigo_hooks::config::HookOrigin as O;
-            // Config-layer hooks store the layer's directory in `source_dir`; rejoin the tier's filename so inspect shows the actual config file
-            let config_file = |name: &str| h.source_dir.join(name);
-            let path = h.source_dir.clone();
-            let source = match fuigo_hooks::config::hook_origin(h) {
-                O::SystemManaged | O::Managed => ConfigSource::Managed {
-                    path: Some(config_file(fuigo_config::MANAGED_CONFIG_FILENAME)),
-                },
-                O::Requirements => ConfigSource::Managed {
-                    path: Some(config_file(fuigo_config::REQUIREMENTS_FILENAME)),
-                },
-                O::UserConfig => ConfigSource::ConfigToml {
-                    path: config_file(fuigo_config::USER_CONFIG_FILENAME),
-                },
-                O::ProjectFile => ConfigSource::Project { path },
-                // File/plugin/agent/unknown hooks are user-scoped for display.
-                O::UserFile | O::Plugin | O::Agent | O::Unknown => ConfigSource::User { path },
-            };
-            let vendor = derive_vendor(&h.source_dir.display().to_string()).map(String::from);
-            HookEntry {
-                event: h.event.to_string(),
-                hook_type: h.handler_type.as_str().to_string(),
-                target: h
-                    .command
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .or_else(|| h.url.clone())
-                    .unwrap_or_default(),
-                source,
-                matcher: h.configured_matcher.clone(),
-                vendor,
-                disabled: false,
-                compatibility_status: None,
-            }
-        })
+        .map(|h| to_entry(h, false))
         .collect();
+    if !project_trusted {
+        // Display only: what folder trust would load but this session skips. `registry` stays the live set, so nothing
+        // listed here can run.
+        let (with_trust, _) =
+            crate::util::hooks::assemble_hooks(&config_layers, git_root, &all_on, true);
+        let mut live: Vec<(String, String)> = registry
+            .all_hooks()
+            .iter()
+            .map(|h| (h.name.clone(), h.event.to_string()))
+            .collect();
+        for h in with_trust.all_hooks() {
+            let key = (h.name.clone(), h.event.to_string());
+            match live.iter().position(|k| *k == key) {
+                Some(at) => {
+                    live.swap_remove(at);
+                }
+                None => entries.push(to_entry(h, true)),
+            }
+        }
+    }
 
     // Plugin hooks
     for p in discovered_plugins {
@@ -929,6 +954,7 @@ fn list_hooks(
                 vendor: None,
                 disabled: false,
                 compatibility_status: None,
+                untrusted: false,
             });
         } else if p.manifest.inline_hooks().is_some() {
             entries.push(HookEntry {
@@ -940,6 +966,7 @@ fn list_hooks(
                 vendor: None,
                 disabled: false,
                 compatibility_status: None,
+                untrusted: false,
             });
         }
     }
@@ -1982,12 +2009,22 @@ fn print_human(r: &InspectReport, out: &mut impl Write) -> std::io::Result<()> {
         },
         |h| {
             let status = disabled_compat_tags(h.disabled, h.compatibility_status);
-            format!(
-                "{}{}{}",
-                h.source.display_label(),
-                vendor_tag(&h.vendor),
-                status,
-            )
+            let untrusted = if h.untrusted {
+                " [untrusted] needs folder trust"
+            } else {
+                ""
+            };
+            if h.untrusted {
+                // Short on purpose: the label column is capped, and the note must survive the cap.
+                format!("{}{untrusted}", h.source.display_label())
+            } else {
+                format!(
+                    "{}{}{}",
+                    h.source.display_label(),
+                    vendor_tag(&h.vendor),
+                    status,
+                )
+            }
         },
     )?;
 
@@ -3228,6 +3265,57 @@ mod tests {
         };
         write_inspect(&report, false, &mut out)
             .expect_err("non-broken-pipe IO errors must surface");
+    }
+
+    /// Hooks a session skips for want of folder trust are listed with a note, and still do not load.
+    #[test]
+    #[serial_test::serial]
+    fn untrusted_project_hooks_are_listed_with_a_note_and_still_do_not_load() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = fuigo_test_support::EnvGuard::set("FUIGO_HOME", home.path());
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".claude")).unwrap();
+        std::fs::write(
+            repo.path().join(".claude/settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"untrusted-probe-hook"}]}]}}"#,
+        )
+        .unwrap();
+        let (live, _) = crate::util::hooks::assemble_hooks(
+            &fuigo_config::hook_config_layers(),
+            Some(repo.path()),
+            &fuigo_tools::types::compat::CompatConfig::default(),
+            false,
+        );
+        assert!(
+            !live
+                .all_hooks()
+                .iter()
+                .any(|h| h.command_raw.as_deref() == Some("untrusted-probe-hook")),
+            "an untrusted project hook must not be in the live registry"
+        );
+        for trusted in [false, true] {
+            let mut r = empty_report();
+            r.hooks = list_hooks(Some(repo.path()), trusted, &[]);
+            let mut raw = Vec::new();
+            print_human(&r, &mut raw).expect("write");
+            let text = String::from_utf8(raw).expect("utf8");
+            let rows: Vec<&str> = text
+                .lines()
+                .skip_while(|l| !l.contains("Hooks ("))
+                .skip(1)
+                .take_while(|l| l.starts_with("  \u{2514}"))
+                .collect();
+            assert_eq!(rows.len(), 1, "trusted={trusted}: {text}");
+            assert_eq!(
+                rows[0].contains("[untrusted] needs folder trust"),
+                !trusted,
+                "trusted={trusted}: {}",
+                rows[0]
+            );
+        }
     }
 
     /// P181 (Grok round S3): hostile bytes in a git root, an instruction path, a skill, a plugin, an MCP server and a

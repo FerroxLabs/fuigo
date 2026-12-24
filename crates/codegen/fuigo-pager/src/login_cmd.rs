@@ -135,6 +135,49 @@ async fn flux() -> anyhow::Result<()> {
             .find(|d| d.env_var == var)
             .map(|d| d.key().to_owned())
             .ok_or_else(|| anyhow::anyhow!("{var} changed while signing in; try again"))?
+    } else if std::io::stdin().is_terminal()
+        && let Some(attempt) = flux_browser_attempt().await
+    {
+        use fuigo_shell::auth::flux_signin::Finished;
+        fuigo_tty_utils::cli_eprintln!(
+            "Sign in to Flux Router for Fuigo:\n{}",
+            fuigo_tty_utils::untrusted(&attempt.authorization_url())
+        );
+        if fuigo_shell::auth::open_browser(attempt.authorization_url()).is_err() {
+            fuigo_tty_utils::cli_eprintln!("Open the URL above in your browser.");
+        }
+        fuigo_tty_utils::cli_eprintln!(
+            "Approve in the browser, or paste a key here. Input is hidden."
+        );
+        // A prompt that cannot read (or an empty line) leaves the browser to finish alone.
+        let pasted = async {
+            match subscription::prompt_secret().await {
+                Ok(key) if !key.trim().is_empty() => key,
+                _ => std::future::pending().await,
+            }
+        };
+        match attempt
+            .race_with_paste(
+                std::path::PathBuf::from(&home),
+                tokio_util::sync::CancellationToken::new(),
+                pasted,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        {
+            // Already saved by the sign-in itself.
+            Finished::Minted(key) => {
+                let explicit = fuigo_shell::config::load_agent_config_disk_only()
+                    .ok()
+                    .and_then(|c| c.models.default);
+                fuigo_tty_utils::cli_eprintln!(
+                    "{}",
+                    ProviderStatus::flux_login_summary(&tail_mask(&key), explicit.as_deref())
+                );
+                return Ok(());
+            }
+            Finished::Pasted(key) => key,
+        }
     } else {
         if std::io::stdin().is_terminal() {
             fuigo_tty_utils::cli_eprintln!(
@@ -161,6 +204,14 @@ async fn flux() -> anyhow::Result<()> {
         ProviderStatus::flux_login_summary(&tail_mask(&key), explicit.as_deref())
     );
     Ok(())
+}
+
+/// The browser sign-in, when this build and configuration offer it; `None` keeps the paste prompt alone.
+async fn flux_browser_attempt() -> Option<fuigo_shell::auth::flux_signin::FluxSignIn> {
+    let config = fuigo_shell::config::load_agent_config_disk_only().ok()?;
+    fuigo_shell::auth::flux_signin::FluxSignIn::start(&config)
+        .await
+        .ok()
 }
 
 pub async fn run_acp_terminal_login() -> anyhow::Result<()> {
@@ -344,7 +395,7 @@ async fn picker() -> anyhow::Result<Next> {
         Some(PickerChoice::Exit) => Ok(Next::Done),
         Some(PickerChoice::ProviderKey) => provider_key_list(&status).await,
         // The terminal picker has no sign-out rows (`/login` does); `fuigo logout` removes a subscription.
-        None | Some(PickerChoice::SignOut(_)) => {
+        None | Some(PickerChoice::SignOut(_) | PickerChoice::SignOutFlux) => {
             fuigo_tty_utils::cli_eprintln!("Not an option. Run `fuigo login` again.");
             Ok(Next::Exit(2))
         }

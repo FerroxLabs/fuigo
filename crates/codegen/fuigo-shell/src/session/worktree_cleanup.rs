@@ -19,7 +19,7 @@ pub(crate) async fn cleanup_worktree_on_failure(
         return;
     }
     let wt = Path::new(worktree_path);
-    let is_jj = find_git_root_from_path(Path::new(source_cwd))
+    let is_jj = find_git_root_from_path(&fuigo_paths::path_from_key(source_cwd))
         .ok()
         .is_some_and(|root| fuigo_workspace::session::git::detect_vcs_kind(&root).is_jj());
     if is_jj {
@@ -60,7 +60,7 @@ pub(crate) async fn cleanup_worktree_on_failure(
     if !fuigo_fast_worktree::dest_is_known_unmounted(wt) {
         return;
     }
-    let Ok(root) = find_git_root_from_path(Path::new(source_cwd)) else {
+    let Ok(root) = find_git_root_from_path(&fuigo_paths::path_from_key(source_cwd)) else {
         return;
     };
     let wt_path = PathBuf::from(wt);

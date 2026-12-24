@@ -361,7 +361,7 @@ fn scan_directory_in(
         .into_iter()
         .filter_map(|path| {
             let script = read_trusted_source_in(&path, contain).ok()?;
-            let meta = parse_workflow(&script, Some(&path))
+            let meta = parse_scanned_workflow(&path, &script)
                 .map_err(|error| {
                     if let Some(errors) = errors.as_deref_mut() {
                         let file = path.file_name().unwrap_or_default().to_string_lossy();
@@ -396,6 +396,25 @@ fn scan_directory_in(
             })
         })
         .collect()
+}
+
+/// [`parse_workflow`] for a scanned file, skipped while the script at that path reads the same.
+fn parse_scanned_workflow(path: &Path, script: &str) -> Result<WorkflowMeta, String> {
+    type Parsed = BTreeMap<PathBuf, (String, Result<WorkflowMeta, String>)>;
+    static CACHE: std::sync::Mutex<Parsed> = std::sync::Mutex::new(BTreeMap::new());
+    let lock = || {
+        CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    if let Some((cached, meta)) = lock().get(path)
+        && cached == script
+    {
+        return meta.clone();
+    }
+    let meta = parse_workflow(script, Some(path)).map_err(|error| error.to_string());
+    lock().insert(path.to_path_buf(), (script.to_owned(), meta.clone()));
+    meta
 }
 
 /// Names of bundled workflows that replace a compiled-in workflow without being the bundle updater's own
@@ -565,7 +584,12 @@ pub(crate) fn resolve_inline(script: String) -> Result<ResolvedWorkflow, Resolve
     })
 }
 
+#[cfg(test)]
+thread_local!(static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 fn parse_workflow(script: &str, path: Option<&Path>) -> Result<WorkflowMeta, ResolveError> {
+    #[cfg(test)]
+    PARSE_CALLS.set(PARSE_CALLS.get() + 1);
     let meta = extract_meta(script)?;
     validate_workflow_name(&meta.name)?;
     if let Some(path) = path {
@@ -838,8 +862,11 @@ fn atomic_create_new(target: &Path, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()?;
         #[cfg(unix)]
         std::fs::hard_link(&temp, target)?;
+        // A move that never replaces the target. Unlike a hard link it works on exFAT, FAT32 and shares.
         #[cfg(windows)]
-        atomic_rename_noreplace_windows(&temp, target)?;
+        tempfile::TempPath::from_path(&temp)
+            .persist_noclobber(target)
+            .map_err(|error| error.error)?;
         if let Ok(dir) = std::fs::File::open(parent) {
             let _ = dir.sync_all();
         }
@@ -847,21 +874,6 @@ fn atomic_create_new(target: &Path, bytes: &[u8]) -> io::Result<()> {
     })();
     let _ = std::fs::remove_file(&temp);
     result
-}
-
-#[cfg(windows)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "Windows twin of atomic_create_new: publishes a workflow script under <workspace>/.fuigo/workflows (project tree); not inside a session folder"
-)]
-fn atomic_rename_noreplace_windows(source: &Path, target: &Path) -> io::Result<()> {
-    if target.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "destination already exists",
-        ));
-    }
-    std::fs::rename(source, target)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -927,6 +939,29 @@ mod tests {
             resolve_inline("x".repeat(MAX_WORKFLOW_SOURCE_BYTES as usize + 1)),
             Err(ResolveError::SourceTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn unchanged_scripts_are_not_recompiled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached.rhai");
+        std::fs::write(&path, script("cached")).unwrap();
+        let before = PARSE_CALLS.get();
+        assert_eq!(scan_directory(dir.path(), "user").len(), 1);
+        assert_eq!(scan_directory(dir.path(), "user").len(), 1);
+        assert_eq!(PARSE_CALLS.get() - before, 1);
+        std::fs::write(&path, script("cached") + "\n").unwrap();
+        assert_eq!(scan_directory(dir.path(), "user").len(), 1);
+        assert_eq!(PARSE_CALLS.get() - before, 2);
+
+        // Same length, same mtime, different text.
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, script("cached").replace("\"d\"", "\"e\"") + "\n").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        let entries = scan_directory(dir.path(), "user");
+        assert_eq!(entries[0].meta.description, "e");
+        assert_eq!(PARSE_CALLS.get() - before, 3);
     }
 
     #[test]

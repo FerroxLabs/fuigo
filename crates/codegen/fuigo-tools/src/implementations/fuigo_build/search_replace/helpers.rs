@@ -93,38 +93,90 @@ pub(crate) fn replace_using_positions(
     (new_text, new_positions)
 }
 
-/// Build edit details for each replacement.
+/// Most text, summed over the fields of all details of one edit, that the details carry. Clients get each byte twice
+/// (raw output and diff `_meta`). Ordinary edits are a few KiB; only very long lines or very many matches reach this.
+pub(crate) const MAX_EDIT_DETAIL_BYTES: usize = 256 * 1024;
+
+/// Build the edit details for the replacements, in whole lines: a copied patch must describe exactly the edit made.
+///
+/// `old` and `new` are each `(matched, raw)`: the text the positions index into, and the same lines with the file's own
+/// line endings (the same string where nothing was normalised). `old_lens` are the lengths of the replaced spans and
+/// `new_len` that of each replacement. Replacements whose context would overlap share one detail, so no detail shows
+/// another's change as unchanged text. Above [`MAX_EDIT_DETAIL_BYTES`] there are no details at all.
 pub(crate) fn build_edit_details(
-    new_text: &str,
-    old_string: &str,
-    new_string: &str,
+    (old_text, old_raw): (&str, &str),
+    (new_text, new_raw): (&str, &str),
     new_positions: &[usize],
+    old_lens: &[usize],
+    new_len: usize,
     context_lines: usize,
 ) -> Vec<SearchReplaceEditDetail> {
-    let mut details: Vec<SearchReplaceEditDetail> = Vec::with_capacity(new_positions.len());
-    for &start_pos in new_positions {
-        let (_snippet, context_before, context_after) =
-            render_snippet(new_text, new_string, start_pos, context_lines);
-        let line_range_new = compute_line_range(new_text, start_pos, new_string);
-        // Extract the leading text on the line before the match starts.
-        // This is the text between the last '\n' before start_pos and start_pos itself.
-        let line_start = new_text[..start_pos]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let line_prefix = new_text[line_start..start_pos].to_owned();
+    let old_lines: Vec<&str> = old_raw.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new_raw.split_inclusive('\n').collect();
+    let line_of = |text: &str, pos: usize| text[..pos].matches('\n').count();
+    let at_line_end = |text: &str, pos: usize| pos == 0 || text[..pos].ends_with('\n');
 
-        details.push(SearchReplaceEditDetail {
-            old_string: old_string.to_owned(),
-            old_line: line_range_new.start_line + 1,
-            new_string: new_string.to_owned(),
-            new_line: line_range_new.start_line + 1,
-            context_before,
-            context_after,
-            line_prefix,
-        });
+    // Half-open line ranges: (old start, old end, new start, new end).
+    let mut blocks: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let (mut added, mut removed) = (0, 0);
+    for (&new_pos, &old_len) in new_positions.iter().zip(old_lens) {
+        let old_pos = new_pos + removed - added;
+        let (old_end, new_end) = (old_pos + old_len, new_pos + new_len);
+        (added, removed) = (added + new_len, removed + old_len);
+        // Unless both sides already stop at a line end, the rest of the last touched line belongs to the change.
+        let tail = usize::from(!(at_line_end(old_text, old_end) && at_line_end(new_text, new_end)));
+        let block = (
+            line_of(old_text, old_pos),
+            (line_of(old_text, old_end) + tail).min(old_lines.len()),
+            line_of(new_text, new_pos),
+            (line_of(new_text, new_end) + tail).min(new_lines.len()),
+        );
+        match blocks.last_mut() {
+            Some(last) if block.0 <= last.1 + 2 * context_lines => {
+                last.1 = last.1.max(block.1);
+                last.3 = last.3.max(block.3);
+            }
+            _ => blocks.push(block),
+        }
     }
-    details
+
+    // All or nothing: a patch of only some blocks would not be the edit. Without details the pager shows the diff
+    // block's strings and offers no patch. Summed from slices, before anything is copied.
+    let len = |lines: &[&str]| lines.iter().map(|line| line.len()).sum::<usize>();
+    let bytes: usize = blocks
+        .iter()
+        .map(|&(old_from, old_to, new_from, new_to)| {
+            let shown_from = new_from.saturating_sub(context_lines);
+            let shown_to = (new_to + context_lines).min(new_lines.len());
+            len(&old_lines[old_from..old_to]) + len(&new_lines[shown_from..shown_to])
+        })
+        .sum();
+    if bytes > MAX_EDIT_DETAIL_BYTES {
+        return Vec::new();
+    }
+
+    blocks
+        .into_iter()
+        .map(|(old_from, old_to, new_from, new_to)| {
+            // The shown lines reach the end of the file when the context after them does.
+            let reaches_end = old_to + context_lines >= old_lines.len();
+            SearchReplaceEditDetail {
+                old_string: old_lines[old_from..old_to].concat(),
+                old_line: old_from + 1,
+                new_string: new_lines[new_from..new_to].concat(),
+                new_line: new_from + 1,
+                context_before: new_lines[new_from.saturating_sub(context_lines)..new_from]
+                    .concat(),
+                context_after: new_lines[new_to..(new_to + context_lines).min(new_lines.len())]
+                    .concat(),
+                line_prefix: String::new(),
+                old_ends_without_newline: reaches_end
+                    && SearchReplaceEditDetail::ends_without_newline(old_raw),
+                new_ends_without_newline: reaches_end
+                    && SearchReplaceEditDetail::ends_without_newline(new_raw),
+            }
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -266,6 +318,19 @@ pub(crate) fn replace_normalized_matches(
 mod tests {
     use super::*;
 
+    /// Clients read `[]` as "too large", so the limit is exact: details of [`MAX_EDIT_DETAIL_BYTES`] are sent, one byte
+    /// more sends none.
+    #[test]
+    fn details_are_sent_up_to_the_limit_and_not_one_byte_above() {
+        let old = "a".repeat(MAX_EDIT_DETAIL_BYTES / 2);
+        for (extra, want) in [(0, 1), (1, 0)] {
+            let new = "b".repeat(MAX_EDIT_DETAIL_BYTES / 2 + extra);
+            let details =
+                build_edit_details((&old, &old), (&new, &new), &[0], &[old.len()], new.len(), 3);
+            assert_eq!(details.len(), want, "{extra} over the limit");
+        }
+    }
+
     #[test]
     fn render_snippet_middle_of_file_contexts() {
         let new_text = "one\ntwo NEW here\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
@@ -360,6 +425,34 @@ mod tests {
                 end_line: 4
             }
         );
+    }
+
+    /// The details say where the file really ends without a newline, and only there.
+    #[test]
+    fn edit_details_mark_a_missing_newline_only_at_the_end_of_the_file() {
+        let flags = |new_text: &str, old: &str, new: &str| {
+            let pos = new_text.find(new).unwrap();
+            let old_text = new_text.replacen(new, old, 1);
+            let d = build_edit_details(
+                (&old_text, &old_text),
+                (new_text, new_text),
+                &[pos],
+                &[old.len()],
+                new.len(),
+                3,
+            )
+            .remove(0);
+            (d.old_ends_without_newline, d.new_ends_without_newline)
+        };
+        assert_eq!(flags("first\nnew", "old", "new"), (true, true));
+        assert_eq!(flags("first\nnew\n", "old\n", "new\n"), (false, false));
+        // The old file ended without one, the edit added it.
+        assert_eq!(flags("first\nnew\n", "old", "new\n"), (true, false));
+        // Far from the end: the snippet's last line is not the file's.
+        let long = "new\n1\n2\n3\n4\n5";
+        assert_eq!(flags(long, "old", "new"), (false, false));
+        // Within the context lines of an end without a newline.
+        assert_eq!(flags("new\n1\n2", "old", "new"), (true, true));
     }
 
     #[test]

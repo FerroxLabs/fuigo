@@ -58,7 +58,32 @@ pub struct CreateWorktreeResult {
 
 /// Execute worktree creation plan. This is a blocking operation.
 pub(crate) fn execute_plan(plan: WorktreePlan) -> Result<CreateWorktreeResult> {
+    // Linked and git-checkout creation register the worktree inside the source's git folder: fail early and clearly
+    // when that folder is read-only (a sandbox profile) instead of half-way through.
+    if matches!(
+        plan.creation_mode,
+        crate::CreationMode::Linked | crate::CreationMode::GitCheckout
+    ) && let Ok(repo) = gix::discover(&plan.source)
+    {
+        probe_git_dir_writable(repo.common_dir())?;
+    }
     execute::execute_create_worktree(plan)
+}
+
+/// Prove the git folder takes a new file by creating one (`access()` is not answered by Landlock). The name is random:
+/// several worktrees can be created at once.
+fn probe_git_dir_writable(git_dir: &std::path::Path) -> Result<()> {
+    match tempfile::Builder::new()
+        .prefix(".fuigo-write-probe-")
+        .tempfile_in(git_dir)
+    {
+        Ok(_) => Ok(()),
+        Err(error) => anyhow::bail!(
+            "cannot create a worktree: the git folder {} is not writable ({error}). A sandbox profile that keeps it \
+             read-only blocks this; use a profile that allows git writes, or run outside the sandbox",
+            git_dir.display()
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -76,6 +101,49 @@ mod tests {
     }
     use fuigo_test_utils::git::{git_commit_all, init_git_repo};
     use tempfile::TempDir;
+
+    #[test]
+    fn git_dir_probe_names_the_unwritable_path() {
+        let temp = TempDir::new().unwrap();
+        assert!(probe_git_dir_writable(temp.path()).is_ok());
+        assert_eq!(
+            std::fs::read_dir(temp.path()).unwrap().count(),
+            0,
+            "probe file removed"
+        );
+        let file = temp.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let err = probe_git_dir_writable(&file).unwrap_err().to_string();
+        assert!(
+            err.contains(&file.display().to_string()) && err.contains("sandbox"),
+            "{err}"
+        );
+    }
+
+    /// Several agents of one process create their worktrees at the same moment (`/best-of-n`), and a crash can leave a
+    /// probe file behind: neither says the folder is read-only.
+    #[test]
+    fn git_dir_probes_of_one_process_do_not_collide() {
+        let temp = TempDir::new().unwrap();
+        let stale = format!(".fuigo-write-probe-{}", std::process::id());
+        std::fs::write(temp.path().join(&stale), "").unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..200 {
+                        probe_git_dir_writable(temp.path()).unwrap();
+                    }
+                });
+            }
+        });
+        let left: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from(stale)]);
+    }
 
     #[test]
     fn test_create_worktree_simple() {

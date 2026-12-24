@@ -157,7 +157,7 @@ fn agent_metadata(agent: &AgentView) -> MemberMetadata {
         .try_into()
         .unwrap_or(i64::MAX);
     MemberMetadata {
-        cwd: Some(agent.session.cwd.display().to_string()),
+        cwd: Some(fuigo_paths::path_key(&agent.session.cwd)),
         title: truncate(
             crate::views::session_title::rename_source_title(agent),
             MAX_TITLE_BYTES,

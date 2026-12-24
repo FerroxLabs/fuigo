@@ -471,16 +471,27 @@ fn post_publish_failures_rollback_existing_and_remove_new_target() {
     }
 }
 
+/// A save by another writer between publish and verify is not rolled back over: the file keeps
+/// that writer's bytes, both errors are reported, and the backup of the original stays.
 #[test]
-fn verification_failure_rolls_back_exact_original() {
+fn a_save_after_publish_is_kept_not_rolled_back() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("config.rc");
     fs::write(&path, "original\n").unwrap();
     let plan = ManagedConfig::plan(request(&path, &[("item", "body")])).unwrap();
     let error = ManagedConfig::apply_with_observer(plan, &CorruptTemp).unwrap_err();
-    assert!(matches!(error, ManagedConfigError::Verification { .. }));
-    assert_eq!(fs::read_to_string(&path).unwrap(), "original\n");
-    assert!(artifacts(temp.path()).is_empty());
+    let ManagedConfigError::Recovery { primary, recovery } = error else {
+        panic!("expected a recovery error, got {error:?}");
+    };
+    assert!(matches!(*primary, ManagedConfigError::Verification { .. }));
+    assert!(matches!(*recovery, ManagedConfigError::Verification { .. }));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "corrupt");
+    let kept: Vec<String> = artifacts(temp.path()).into_iter().collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(
+        fs::read_to_string(temp.path().join(&kept[0])).unwrap(),
+        "original\n"
+    );
 }
 
 #[test]

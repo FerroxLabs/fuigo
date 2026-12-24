@@ -193,7 +193,7 @@ impl SessionActor {
         pool: &SharePool,
         launch: AdmittedMcpLaunch,
     ) -> Result<Reserved, String> {
-        let cwd = std::path::PathBuf::from(&self.session_info.cwd);
+        let cwd = self.session_info.cwd_path();
         let stamp = crate::util::config::mcp_approvals::read_stamp(launch.server())
             .ok_or_else(|| "Private".to_string())?;
         // Judged as the private start check judges it (a folder's config file or plugin), not by the stamp alone.
@@ -257,7 +257,7 @@ impl SessionActor {
         let incarnation =
             SessionIncarnation(INCARNATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
         let gate = share_call_gate(
-            std::path::PathBuf::from(&self.session_info.cwd),
+            self.session_info.cwd_path(),
             &name,
             stamp.key,
             stamp.digest,

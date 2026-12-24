@@ -397,7 +397,7 @@ fn resolve_cwd(
 ) -> Result<PathBuf, acp::Error> {
     // Prefer direct cwd if provided
     if let Some(cwd_str) = cwd {
-        return Ok(PathBuf::from(cwd_str));
+        return Ok(fuigo_paths::path_from_key(&cwd_str));
     }
 
     // Fall back to session's cwd

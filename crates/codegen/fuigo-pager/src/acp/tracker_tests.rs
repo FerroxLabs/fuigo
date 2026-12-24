@@ -859,6 +859,51 @@ fn streaming_execute_in_progress() {
     assert_eq!(tracker.pending_tools.len(), 1);
     assert!(sb.get(0).unwrap().is_running);
 }
+/// Incremental mode sends an empty `output` plus the new chunk: the block must show every chunk so far.
+#[test]
+fn streaming_execute_delta_updates_accumulate() {
+    use fuigo_tools::types::output::{BashOutput, ToolOutput};
+    let delta_update = |chunk: &[u8]| {
+        let bash = BashOutput {
+            output: Vec::new(),
+            output_for_prompt: String::new(),
+            exit_code: 0,
+            command: String::new(),
+            truncated: false,
+            signal: None,
+            timed_out: false,
+            description: None,
+            current_dir: String::new(),
+            output_file: String::new(),
+            total_bytes: 0,
+            output_delta: Some(chunk.to_vec()),
+            cwd_after: None,
+            was_bare_echo: false,
+        };
+        acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+            acp::ToolCallId::new(Arc::from("tc1")),
+            acp::ToolCallUpdateFields::new()
+                .status(Some(acp::ToolCallStatus::InProgress))
+                .raw_output(serde_json::to_value(ToolOutput::Bash(bash)).ok()),
+        ))
+    };
+    let mut sb = ScrollbackState::new();
+    let mut tracker = AcpUpdateTracker::new();
+    tracker.handle_update(
+        tool_call("tc1", acp::ToolKind::Execute, "Execute `make`"),
+        &meta(),
+        &mut sb,
+    );
+    for chunk in [&b"one\n"[..], b"two\n", b"three\n"] {
+        tracker.handle_update(delta_update(chunk), &meta(), &mut sb);
+    }
+    match &sb.get(0).unwrap().block {
+        RenderBlock::ToolCall(ToolCallBlock::Execute(exec)) => {
+            assert_eq!(exec.output.as_deref(), Some("one\ntwo\nthree\n"));
+        }
+        other => panic!("Expected Execute block, got {:?}", other),
+    }
+}
 /// Streaming execute: completed update replaces block with final output.
 #[test]
 fn streaming_execute_completion() {
@@ -5673,8 +5718,8 @@ fn mcp_raw_output(text: String) -> serde_json::Value {
     );
     serde_json::to_value(fuigo_tools::types::output::ToolOutput::MCP(mcp)).unwrap()
 }
-/// A direct MCP call (the model called `server__tool` itself): raw input is the bare arguments, and the
-/// text still carries every data URI.
+/// A direct MCP call (the model called `server__tool` itself) as older versions saved it: raw input is the bare
+/// arguments, and the text still carries every data URI.
 fn direct_mcp_image_call(images: usize) -> acp::ToolCall {
     let text = std::iter::once("Took a screenshot".to_string())
         .chain(std::iter::repeat_n(
@@ -5838,6 +5883,25 @@ fn mcp_image_result_gets_an_inline_thumbnail() {
     assert_eq!(media.path, path);
     assert_eq!((media.width, media.height), (64, 32));
     assert!(!media.is_video);
+    assert_eq!(block.more_images, 0);
+}
+/// A result cut at the MCP cap still carries its placeholder, so its saved preview shows.
+#[test]
+fn a_truncated_mcp_result_shows_its_saved_preview() {
+    use crate::scrollback::block::BlockContent;
+    let _modes = crate::theme::cache::pin_theme();
+    let _kitty = crate::terminal::image::set_protocol_for_test(
+        crate::terminal::image::GraphicsProtocol::Kitty,
+    );
+    let mut tc = mcp_image_tool_call(1);
+    tc.raw_output = Some(mcp_raw_output(format!(
+        "{}\n{}\n\n[MCP output truncated: showing first 19.5 KB of 29.3 KB.]",
+        "x".repeat(20_000),
+        fuigo_tools::util::base64_images::IMAGE_CONTENT_PLACEHOLDER
+    )));
+    let (dir, path) = saved_preview_for(&tc);
+    let block = use_tool_block_in(&tc, Some(dir.path()));
+    assert_eq!(block.inline_media().expect("thumbnail").path, path);
     assert_eq!(block.more_images, 0);
 }
 /// Only the first image has a saved preview: one thumbnail, and the rest are counted for the `+N more` line.
@@ -6058,4 +6122,156 @@ fn every_sent_image_echo_becomes_a_prompt_thumbnail_once() {
             .collect::<Vec<_>>(),
         saved
     );
+}
+/// An answer's local image: the tracker of a pager that draws thumbnails, in workspace `ws`, after one answer `text`.
+fn answer_media(ws: &std::path::Path, text: &str) -> Vec<crate::prompt_images::InlineMediaInfo> {
+    use crate::scrollback::block::BlockContent;
+    let mut tracker = AcpUpdateTracker::new();
+    let mut sb = ScrollbackState::new();
+    tracker.set_session_cwd(ws);
+    tracker.set_mcp_preview_session(&acp::SessionId::new("s-answer-img"), ws);
+    tracker.handle_update(
+        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+            acp::TextContent::new(text),
+        ))),
+        &NotificationMeta::default(),
+        &mut sb,
+    );
+    tracker.finish_turn(&mut sb);
+    (0..sb.len())
+        .filter_map(|i| sb.get(i))
+        .filter(|e| matches!(e.block, RenderBlock::AgentMessage(_)))
+        .flat_map(|e| e.block.inline_media_all())
+        .collect()
+}
+/// A screenshot the agent saved with a shell command and linked in its answer shows as a thumbnail under the answer
+/// on a Kitty-protocol terminal; the link text stays, and without graphics the answer is text only.
+#[test]
+fn answer_link_to_a_local_png_shows_a_thumbnail() {
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+    let _modes = crate::theme::cache::pin_theme();
+    let ws = tempfile::tempdir().unwrap();
+    mcp_test_png(&ws.path().join("shot.png"));
+    let text = "Saved the page as [screenshot](shot.png).";
+    {
+        let _kitty = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let media = answer_media(ws.path(), text);
+        assert_eq!(media.len(), 1, "one thumbnail under the answer");
+        assert!(media[0].path.ends_with("shot.png"));
+        assert_eq!((media[0].width, media[0].height), (64, 32));
+    }
+    let _plain = set_protocol_for_test(GraphicsProtocol::None);
+    assert!(
+        answer_media(ws.path(), text).is_empty(),
+        "no graphics: text only"
+    );
+}
+/// An answer naming an image over the size cap, or a remote URL, keeps the link text only.
+#[test]
+fn answer_link_to_an_oversized_or_remote_image_stays_text() {
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+    let _modes = crate::theme::cache::pin_theme();
+    let _kitty = set_protocol_for_test(GraphicsProtocol::Kitty);
+    let ws = tempfile::tempdir().unwrap();
+    image::RgbaImage::from_pixel(8193, 1, image::Rgba([1, 2, 3, 255]))
+        .save_with_format(ws.path().join("huge.png"), image::ImageFormat::Png)
+        .unwrap();
+    assert!(answer_media(ws.path(), "See `huge.png`.").is_empty());
+    assert!(answer_media(ws.path(), "See ![x](https://example.com/shot.png).").is_empty());
+}
+fn read_image_tool_call(path: &std::path::Path) -> acp::ToolCall {
+    let output = ToolOutput::ReadFile(ReadFileOutput::ImageContent(
+        fuigo_tools::types::output::ImageContent {
+            data: String::new(),
+            mime_type: "image/png".into(),
+            annotations: None,
+            uri: None,
+            meta: None,
+        },
+    ));
+    acp::ToolCall::new(acp::ToolCallId::new(Arc::from("read-img")), "Read")
+        .kind(acp::ToolKind::Read)
+        .status(acp::ToolCallStatus::Completed)
+        .content(vec![])
+        .raw_input(Some(
+            serde_json::json!({ "target_file": path.to_string_lossy() }),
+        ))
+        .raw_output(Some(serde_json::to_value(output).unwrap()))
+        .locations(vec![])
+}
+fn read_block_of(
+    tc: &acp::ToolCall,
+    cwd: &std::path::Path,
+    previews: Option<&std::path::Path>,
+) -> ToolCallBlock {
+    let RenderBlock::ToolCall(block) = tool_call_to_block_with(tc, Some(cwd), previews) else {
+        panic!("expected a tool block");
+    };
+    block
+}
+/// An image the Read tool opens shows as a thumbnail under its row, which stays out of folded runs; a pager that
+/// draws no thumbnails (no preview folder) or a terminal without graphics keeps the text row; an oversized image
+/// gets no thumbnail.
+#[test]
+fn read_of_a_png_shows_a_thumbnail() {
+    use crate::scrollback::block::BlockContent;
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+    let _modes = crate::theme::cache::pin_theme();
+    let ws = tempfile::tempdir().unwrap();
+    let images = tempfile::tempdir().unwrap();
+    let png = ws.path().join("page.png");
+    mcp_test_png(&png);
+    let tc = read_image_tool_call(&png);
+    {
+        let _kitty = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let block = read_block_of(&tc, ws.path(), Some(images.path()));
+        let media = block.inline_media().expect("Read image shows inline");
+        assert!(media.path.ends_with("page.png"));
+        assert_eq!((media.width, media.height), (64, 32));
+        assert!(
+            block.verb_group_kind().is_none(),
+            "stays out of folded runs"
+        );
+        let without = read_block_of(&tc, ws.path(), None);
+        assert!(without.inline_media().is_none());
+        assert!(without.verb_group_kind().is_some());
+        let huge = ws.path().join("huge.png");
+        image::RgbaImage::from_pixel(1, 8193, image::Rgba([1, 2, 3, 255]))
+            .save_with_format(&huge, image::ImageFormat::Png)
+            .unwrap();
+        let block = read_block_of(&read_image_tool_call(&huge), ws.path(), Some(images.path()));
+        assert!(block.inline_media().is_none(), "over the size cap");
+    }
+    let _plain = set_protocol_for_test(GraphicsProtocol::None);
+    let block = read_block_of(&tc, ws.path(), Some(images.path()));
+    assert!(block.inline_media().is_none(), "no graphics: text only");
+}
+
+/// Details left out for size: the diff is shown, but no patch is made of it and no neighbour is merged into it.
+#[test]
+fn edit_without_details_is_shown_but_offers_no_patch() {
+    std::thread::spawn(|| {
+        crate::appearance::cache::set_collapsed_edit_blocks(true);
+        let mut tracker = AcpUpdateTracker::new();
+        let mut sb = ScrollbackState::new();
+        run_edit(&mut tracker, &mut sb, "a", "a.rs", 3);
+        let diff = acp::Diff::new("a.rs", "new")
+            .old_text(Some("old".to_string()))
+            .meta(serde_json::json!({ "details": [] }).as_object().cloned());
+        tracker.handle_update(edit_tool_start("b"), &meta(), &mut sb);
+        let mut done = edit_tool_complete("b", "a.rs", 9);
+        let acp::SessionUpdate::ToolCallUpdate(update) = &mut done else {
+            unreachable!()
+        };
+        update.fields.content = Some(vec![acp::ToolCallContent::Diff(diff)]);
+        tracker.handle_update(done, &meta(), &mut sb);
+
+        assert_eq!(sb.len(), 2);
+        assert!(edit_block_at(&sb, 0).copy_text().contains("@@"));
+        let omitted = edit_block_at(&sb, 1);
+        assert_eq!(omitted.count_changes(), (1, 1));
+        assert_eq!(omitted.copy_text(), "");
+    })
+    .join()
+    .unwrap();
 }

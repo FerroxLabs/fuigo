@@ -4,6 +4,7 @@ use base64::{Engine as _, engine::general_purpose};
 use fuigo_tools::util::truncate::estimate_tokens;
 use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use tracing::warn;
 #[cfg(test)]
@@ -67,6 +68,13 @@ pub fn render_file_bytes(
     let end_line = file_ref.end_line;
     file_content
         .map(|file_content| {
+            if let (Some(s), Some(e)) = (start_line, end_line)
+                && s > e
+            {
+                return format!(
+                    r#"<file_contents path="{path}" startLine="{s}" endLine="{e}" skipped="true" reason="invalid line range: start line {s} is after end line {e}. Use {path}:{e}-{s} instead."/>"#
+                );
+            }
             let lines: Vec<&str> = file_content.lines().collect();
             let line_offset = start_line.unwrap_or(1);
             let start_idx = (line_offset.saturating_sub(1)).min(lines.len());
@@ -86,10 +94,7 @@ pub fn render_file_bytes(
                 _ => r#"isFullFile="true""#.to_string(),
             };
             if estimate_tokens(&file_content) > MAX_FILE_TOKENS {
-                return format!(
-                r#"<file_contents path="{path}" {attrs} skipped="true" reason="file too large (~{} estimated tokens, limit {MAX_FILE_TOKENS}). Use read_file tool to read specific sections."/>"#,
-                estimate_tokens(&file_content),
-            );
+                return too_large_stub(&path, &attrs, estimate_tokens(&file_content));
             }
             format!(
             r#"<file_contents path="{path}" {attrs}>
@@ -98,6 +103,30 @@ pub fn render_file_bytes(
         )
         })
 }
+/// A file over this many bytes is over [`MAX_FILE_TOKENS`] whatever its text (a token is estimated at four bytes, and
+/// numbering the lines only adds), so a whole-file mention of it is stubbed from its size, before it is read.
+const MAX_WHOLE_FILE_BYTES: u64 = MAX_FILE_TOKENS as u64 * 8;
+
+fn too_large_stub(path: &str, attrs: &str, tokens: usize) -> String {
+    format!(
+        r#"<file_contents path="{path}" {attrs} skipped="true" reason="file too large (~{tokens} estimated tokens, limit {MAX_FILE_TOKENS}). Use read_file tool to read specific sections."/>"#
+    )
+}
+
+/// The stub for a whole-file mention of a file `len` bytes long that is too large whatever its content, so it is never
+/// read just to be skipped. A line range is read as before.
+pub fn oversize_stub(file_ref: &FileReference, len: u64) -> Option<String> {
+    if file_ref.start_line.is_some() || len <= MAX_WHOLE_FILE_BYTES {
+        return None;
+    }
+    let tokens = usize::try_from(len / 4).unwrap_or(usize::MAX);
+    Some(too_large_stub(
+        &file_ref.path.to_string_lossy(),
+        r#"isFullFile="true""#,
+        tokens,
+    ))
+}
+
 /// What [`file_identity`] captures: (device, inode) on unix; on Windows an open handle, which `same_file` compares
 /// by volume and file index.
 #[cfg(unix)]
@@ -163,8 +192,11 @@ const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 /// The bytes of `path` opened again followed (through a reparse point's filter), only while that is still the file
 /// `first` holds (round-5 L4). Any other file, a DFS link's target included, reads nothing (round-7 M3: no swap window).
 #[cfg(windows)]
-fn read_followed(path: &std::path::Path, first: &same_file::Handle) -> Option<Vec<u8>> {
-    use std::io::Read as _;
+fn read_followed(
+    path: &std::path::Path,
+    first: &same_file::Handle,
+    lines: Option<(usize, usize)>,
+) -> Option<Vec<u8>> {
     use std::os::windows::fs::OpenOptionsExt;
     let followed = std::fs::OpenOptions::new()
         .read(true)
@@ -176,7 +208,7 @@ fn read_followed(path: &std::path::Path, first: &same_file::Handle) -> Option<Ve
         return None;
     }
     let mut bytes = Vec::new();
-    second.as_file().read_to_end(&mut bytes).ok()?;
+    read_lines(second.as_file(), lines, &mut bytes).ok()?;
     Some(bytes)
 }
 
@@ -221,14 +253,17 @@ fn reparse_tag(file: &std::fs::File) -> Option<u32> {
 /// (see [`file_identity`]): a path swapped since the open (its leaf for a symlink, or a directory on the way) reads
 /// nothing. The open handle pins the file, so its identity cannot be reused in between (round-3 R3-5).
 pub fn read_same_file(path: &std::path::Path, file: std::fs::File) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let identity = file_identity(path)?;
+    read_same_file_lines(path, file, None)
+}
+
+/// [`read_same_file`], reading only up to the end line of an inclusive 1-indexed line range when one is given.
+pub fn read_same_file_lines(
+    path: &std::path::Path,
+    file: std::fs::File,
+    lines: Option<(usize, usize)>,
+) -> Option<Vec<u8>> {
     let handle = same_file::Handle::from_file(file).ok()?;
-    #[cfg(unix)]
-    let same = (handle.dev(), handle.ino()) == identity;
-    #[cfg(windows)]
-    let same = handle == identity;
-    if !same {
+    if !names_same_file(path, &handle) {
         return None;
     }
     // A reparse point that is no link (a cloud placeholder, a deduplicated file) is the file itself: read it through
@@ -237,19 +272,88 @@ pub fn read_same_file(path: &std::path::Path, file: std::fs::File) -> Option<Vec
     let tag = reparse_tag(handle.as_file());
     #[cfg(windows)]
     if let Some(tag) = tag.filter(|tag| tag & IO_REPARSE_TAG_NAME_SURROGATE == 0) {
-        return read_followed(path, &handle);
+        return read_followed(path, &handle, lines);
     }
     let mut bytes = Vec::new();
-    let read = handle.as_file().read_to_end(&mut bytes);
+    let read = read_lines(handle.as_file(), lines, &mut bytes);
     // A placeholder whose tag Windows hides may read nothing through the reparse-point handle: read it followed, if
     // still the same file (round-6 L8); a different file reads nothing, never the empty first read (round-7). A link's
     // own entry (a visible name-surrogate tag) reads nothing.
     #[cfg(windows)]
     if tag.is_none() && (read.is_err() || bytes.is_empty()) {
-        return read_followed(path, &handle);
+        return read_followed(path, &handle, lines);
     }
     read.ok()?;
     Some(bytes)
+}
+
+/// A longer line ends a ranged read: the range is then over [`MAX_FILE_TOKENS`] anyway, or the line lies before it.
+const MAX_RANGED_LINE_BYTES: u64 = MAX_WHOLE_FILE_BYTES;
+
+/// All of `file`, or with `lines` only its lines up to the end line, each before the start line kept as an empty
+/// line (so numbering holds) and none read past [`MAX_RANGED_LINE_BYTES`], so a range of a huge file reads little.
+fn read_lines(
+    file: &std::fs::File,
+    lines: Option<(usize, usize)>,
+    bytes: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use std::io::{BufRead as _, Read as _};
+    let Some((start, end)) = lines else {
+        let mut file = file;
+        return file.read_to_end(bytes).map(|_| ());
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut cut = false;
+    for number in 1..=end {
+        line.clear();
+        let read = (&mut reader)
+            .take(MAX_RANGED_LINE_BYTES + 1)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        if number < start {
+            bytes.push(b'\n');
+        } else {
+            bytes.extend_from_slice(&line);
+        }
+        cut = u64::try_from(read).unwrap_or(u64::MAX) > MAX_RANGED_LINE_BYTES;
+        if cut {
+            break;
+        }
+    }
+    // A line cut short may end inside a character.
+    if cut && let Cow::Owned(text) = String::from_utf8_lossy(bytes) {
+        *bytes = text.into_bytes();
+    }
+    Ok(())
+}
+
+/// Whether `path` names the file `handle` holds now (see [`file_identity`]).
+fn names_same_file(path: &std::path::Path, handle: &same_file::Handle) -> bool {
+    let Some(identity) = file_identity(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let same = (handle.dev(), handle.ino()) == identity;
+    #[cfg(windows)]
+    let same = *handle == identity;
+    same
+}
+
+/// The length of `file` (from [`open_before_check`]), only while it is still the file `path` names, as
+/// [`read_same_file`] checks: a file swapped since the open tells nothing.
+pub fn same_file_len(path: &std::path::Path, file: &std::fs::File) -> Option<u64> {
+    let handle = same_file::Handle::from_file(file.try_clone().ok()?).ok()?;
+    if !names_same_file(path, &handle) {
+        return None;
+    }
+    // A directory has a size too, but is no file to stub.
+    file.metadata()
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len())
 }
 
 const FILE_REGEX: &str = r"^(?:file://)?([^#]+)(?:#L(\d+)-L?(\d+))?$";
@@ -804,5 +908,76 @@ mod tests {
         assert!(rendered.contains("<file_contents"), "got: {rendered}");
         assert!(rendered.contains(r#"isFullFile="true""#), "got: {rendered}");
         assert!(!rendered.contains("code_selection"), "got: {rendered}");
+    }
+    /// A reversed range (`@file.rs:20-10`) explains itself instead of panicking, inside the file or past its end.
+    #[test]
+    fn a_reversed_line_range_is_an_error_not_a_panic() {
+        let text: String = (1..=15).map(|n| format!("line {n}\n")).collect();
+        for token in ["@file.rs:20-10", "@file.rs:5-3"] {
+            let file_ref = FileReference::parse(token).unwrap();
+            let rendered = render_file_bytes(&file_ref, Some(text.clone().into_bytes()), false)
+                .expect("the mention renders");
+            assert!(
+                rendered.contains("invalid line range") && !rendered.contains("line 1\n"),
+                "{token}: {rendered}"
+            );
+        }
+    }
+    /// A ranged read stops at the end line, keeps the lines before the start empty, and stops at an overlong line.
+    #[test]
+    fn a_ranged_read_stops_at_the_end_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
+        let read = |lines| read_same_file_lines(&file, open_before_check(&file).unwrap(), lines);
+        assert_eq!(read(Some((2, 3))).as_deref(), Some(&b"\ntwo\nthree\n"[..]));
+        assert_eq!(
+            read(Some((3, 9))).as_deref(),
+            Some(&b"\n\nthree\nfour\n"[..])
+        );
+        assert_eq!(read(None).as_deref(), Some(&b"one\ntwo\nthree\nfour\n"[..]));
+        let long = "é".repeat(usize::try_from(MAX_RANGED_LINE_BYTES).unwrap());
+        std::fs::write(&file, format!("{long}\nnext\n")).unwrap();
+        let bytes = read(Some((1, 2))).unwrap();
+        assert!(
+            String::from_utf8(bytes.clone()).is_ok(),
+            "a cut line stays text"
+        );
+        assert!(bytes.len() < long.len() && !bytes.ends_with(b"next\n"));
+    }
+    /// A whole-file mention of a huge file (a sparse 1 GiB file here) is stubbed from the size of the file it opened,
+    /// without reading it; a line range of it, or a file under the bound, is read as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_huge_whole_file_mention_is_stubbed_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let huge = dir.path().join("huge.log");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        let opened = open_before_check(&huge).unwrap();
+        let len = same_file_len(&huge, &opened).expect("the opened file is still the path's");
+        assert_eq!(len, 1 << 30);
+        let whole = FileReference::parse(&format!("@{}", huge.display())).unwrap();
+        let stub = oversize_stub(&whole, len).expect("a huge whole-file mention is stubbed");
+        assert!(
+            stub.contains(r#"skipped="true""#) && stub.contains(r#"isFullFile="true""#),
+            "{stub}"
+        );
+        let ranged = FileReference::parse(&format!("@{}:1-2", huge.display())).unwrap();
+        assert_eq!(oversize_stub(&ranged, len), None, "a line range is read");
+        assert_eq!(oversize_stub(&whole, MAX_WHOLE_FILE_BYTES), None);
+        // Under the bound, the stub decision is still the token count of the text, as before.
+        let text = "x".repeat(usize::try_from(MAX_WHOLE_FILE_BYTES).unwrap());
+        let rendered = render_file_bytes(&whole, Some(text.into_bytes()), false).unwrap();
+        assert!(rendered.contains(r#"skipped="true""#), "{rendered}");
+        // A directory, however large, is no file: it gets no size stub.
+        let dir_handle = open_before_check(dir.path()).unwrap();
+        assert_eq!(same_file_len(dir.path(), &dir_handle), None);
+        // A path swapped since the open tells nothing about the file it names now.
+        std::fs::remove_file(&huge).unwrap();
+        std::fs::write(&huge, "small").unwrap();
+        assert_eq!(same_file_len(&huge, &opened), None);
     }
 }

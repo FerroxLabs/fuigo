@@ -27,11 +27,11 @@ impl AgentView {
     /// Resolve the absolute path to the plan file for this session.
     pub(crate) fn plan_file_path(&self) -> Option<std::path::PathBuf> {
         let session_id = self.session.session_id.as_ref()?;
-        let cwd_str = self.session.cwd.to_string_lossy().into_owned();
-        let encoded_cwd = urlencoding::encode(&cwd_str);
+        let encoded_cwd =
+            fuigo_config::encode_cwd_dirname(&fuigo_paths::path_key(&self.session.cwd));
         Some(
             fuigo_config::sessions_root()
-                .join(encoded_cwd.as_ref())
+                .join(encoded_cwd)
                 .join(session_id.0.as_ref())
                 .join("plan.md"),
         )

@@ -12,6 +12,7 @@ const listeners = new Set<() => void>();
 const fire = () => listeners.forEach((l) => l());
 
 export function addPending(it: ContextItem): void {
+  if (items.some((x) => x.path === it.path && x.startLine === it.startLine && x.endLine === it.endLine && x.text === it.text)) return;
   items.push(it);
   if (items.length > MAX_PENDING_ITEMS) items.shift();
   fire();

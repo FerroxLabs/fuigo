@@ -141,7 +141,8 @@ impl AgentView {
         // ── File search intercept ───────────────────────────────────────
         // When the @-completion dropdown is visible, the widget handles Tab (accept), Enter (accept), Esc (dismiss), and the arrow keys
         // They must run BEFORE the action registry: otherwise Tab would jump to scrollback and Enter would send the prompt
-        if self.prompt.file_search_visible() {
+        // A paste chord is left to the deferred paste pipeline below, so the image/path probe still runs with the dropdown open
+        if self.prompt.file_search_visible() && !crate::input::key::is_paste_key(key) {
             match self.prompt.handle_key(key) {
                 PromptEvent::Edited => {
                     // Check if the prompt wants to open a line viewer.

@@ -697,6 +697,10 @@ impl SamplingError {
     /// Never reachable from a 4xx or a request-shaped stream error, whatever the message text.
     /// Transient: worth a short, bounded retry at the call site.
     pub fn is_overloaded(&self) -> bool {
+        // A coded Flux refusal says its own cause; it is not a generic overload.
+        if crate::refusal::named_code(&self.upstream()).is_some() {
+            return false;
+        }
         match self {
             SamplingError::Api {
                 status, message, ..
@@ -1083,7 +1087,11 @@ impl UpstreamError {
         let headers = serde_json::Value::Object(headers);
         let u = crate::refusal::fuigo_upstream(status, &headers, &body);
         let flux_routed = self.flux_routed;
-        let client_hold = self.client_hold.clone().from_body(&body);
+        let mut client_hold = self.client_hold.clone().from_body(&body);
+        // Messages and Responses carry Flux's code in `error.code`; chat's holds the HTTP status there.
+        if flux_routed {
+            client_hold.code = client_hold.code.or_else(|| u.client_hold.code.clone());
+        }
         let long_wait = self.limit_retry_after_s;
         self = u;
         self.limit_retry_after_s = long_wait.or(self.limit_retry_after_s);
@@ -1125,7 +1133,7 @@ impl UpstreamError {
                 .into_iter()
                 .flatten()
             {
-                if !signals.codes.contains(code) {
+                if !signals.codes.contains(code) && !crate::refusal::is_code_only(code) {
                     signals.codes.push(code.clone());
                 }
             }
@@ -1345,13 +1353,15 @@ pub fn try_parse_stream_error_for_request(data: &str, flux_routed: bool) -> Opti
             error_code: code.map(ApiErrorCode::parse),
             upstream_state: None,
             upstream_type: None,
-            upstream_details: UpstreamError {
-                flux_routed,
-                ..Default::default()
-            }
-            .with_body(
-                500,
-                &serde_json::to_vec(&body).expect("error envelope serialization"),
+            upstream_details: crate::refusal::end_mid_reply(
+                UpstreamError {
+                    flux_routed,
+                    ..Default::default()
+                }
+                .with_body(
+                    500,
+                    &serde_json::to_vec(&body).expect("error envelope serialization"),
+                ),
             ),
         });
     }
@@ -1362,11 +1372,13 @@ pub fn try_parse_stream_error_for_request(data: &str, flux_routed: bool) -> Opti
         ..
     } = try_parse_error(data)?;
     tracing::warn!(error_type, message, "Server-side stream error");
-    let mut upstream = UpstreamError {
-        flux_routed,
-        ..Default::default()
-    }
-    .with_body(0, data.as_bytes());
+    let mut upstream = crate::refusal::end_mid_reply(
+        UpstreamError {
+            flux_routed,
+            ..Default::default()
+        }
+        .with_body(0, data.as_bytes()),
+    );
     upstream.http_status = None;
     Some(SamplingError::StreamError {
         upstream,

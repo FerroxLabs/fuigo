@@ -672,6 +672,9 @@ pub struct PromptWidget {
     hovered_image_element_id: Option<fuigo_ratatui_textarea::ElementId>,
     /// Image shown immediately after insertion without moving the edit cursor.
     post_insert_image_preview: Option<(fuigo_ratatui_textarea::ElementId, usize)>,
+    /// Cursor offset right after an inline paste that ended in `\`: that backslash is pasted text, not a typed continuation
+    /// marker. Cleared by the next key (bare Enter excepted) and by the next paste.
+    pasted_backslash_end: Option<usize>,
     /// Monotonic counter for image display numbering (1-based).
     /// Reset on prompt clear. Only increases within a single prompt lifetime.
     pub image_counter: usize,
@@ -745,6 +748,7 @@ impl PromptWidget {
             image_undo_stash: Vec::new(),
             hovered_image_element_id: None,
             post_insert_image_preview: None,
+            pasted_backslash_end: None,
             image_counter: 0,
             compact: false,
             cmd_a_select_all_enabled: cmd_a_select_all_supported(
@@ -1843,6 +1847,9 @@ impl PromptWidget {
 
     fn handle_key_tracked(&mut self, key: &KeyEvent) -> PromptEvent {
         self.post_insert_image_preview = None;
+        if !(key.code == KeyCode::Enter && key.modifiers.is_empty()) {
+            self.pasted_backslash_end = None;
+        }
         // One-shot signals describe THIS keypress only; values the caller didn't consume must not leak into the next keypress
         self.undo_tip_fire = false;
         self.plan_nudge_fire = false;
@@ -2037,6 +2044,7 @@ impl PromptWidget {
                     return PromptEvent::Ignored;
                 }
                 self.insert_replacing_selection(&text);
+                self.pasted_backslash_end = text.ends_with('\\').then(|| self.textarea.cursor());
                 return PromptEvent::Edited;
             }
             crate::clipboard::log_paste_key_empty_host_clipboard("prompt_widget_inline");
@@ -2375,9 +2383,22 @@ impl PromptWidget {
 
     /// If the character immediately before the cursor is `\`, replace it with a newline and return `true` (continuation applied).
     /// Returns `false` when no continuation is needed.
-    fn apply_backslash_continuation(&mut self) -> bool {
+    /// True when a typed `\` sits right before the cursor.
+    /// A `\` inside an atomic element (a paste chip) is pasted content, not a continuation marker, and deleting it would delete the whole chip.
+    fn backslash_before_cursor(&self) -> bool {
         let cursor = self.textarea.cursor();
-        if cursor > 0 && self.textarea.text().as_bytes().get(cursor - 1) == Some(&b'\\') {
+        cursor > 0
+            && self.pasted_backslash_end != Some(cursor)
+            && self.textarea.text().as_bytes().get(cursor - 1) == Some(&b'\\')
+            && !self
+                .textarea
+                .elements()
+                .iter()
+                .any(|e| e.range.contains(&(cursor - 1)))
+    }
+
+    fn apply_backslash_continuation(&mut self) -> bool {
+        if self.backslash_before_cursor() {
             self.textarea.delete_backward(1);
             self.textarea.insert_str("\n");
             return true;
@@ -2460,11 +2481,7 @@ impl PromptWidget {
             return false;
         }
         // Check backslash continuation: a trailing `\` means send would do continuation, not send
-        let cursor = self.textarea.cursor();
-        if cursor > 0 && text.as_bytes().get(cursor - 1) == Some(&b'\\') {
-            return false;
-        }
-        true
+        !self.backslash_before_cursor()
     }
 
     /// Handle a mouse event.
@@ -2537,6 +2554,7 @@ impl PromptWidget {
             return PromptEvent::Ignored;
         }
         self.post_insert_image_preview = None;
+        self.pasted_backslash_end = None;
 
         let text = normalize_line_breaks(text);
         let text = &text;
@@ -2579,6 +2597,7 @@ impl PromptWidget {
                 .insert_element(text, KIND_PASTE, Some(display));
         } else {
             self.textarea.insert_str(text);
+            self.pasted_backslash_end = text.ends_with('\\').then(|| self.textarea.cursor());
         }
         if replacing_selection {
             self.textarea.end_undo_group();

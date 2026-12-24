@@ -627,7 +627,7 @@ async fn r2_a_finished_exchange_does_not_hold_its_permit_for_the_write_deadline(
 mod f1a {
     use super::*;
     use crate::agent::roster::{RosterActivity, RosterEntry, RosterOrigin};
-    use crate::peer_inbox::directory::{ConnHost, PeerDirectory};
+    use crate::peer_inbox::directory::{ConnHost, Origin, PeerDirectory};
     use crate::peer_inbox::host::{
         RegistryEntry, RegistryPort, RegistryRequest, force_dashboard_registry_for_test,
     };
@@ -707,7 +707,7 @@ mod f1a {
             entry("s-a", "first\u{202E}", RosterActivity::NeedsInput),
         ]);
         dir.set_registry(port);
-        let host = ConnHost::new(dir.clone());
+        let host = ConnHost::new(dir.clone(), Origin::InProcess);
         let Reply::Roster { rows, more } = ask(&host, Op::Roster { page: 0 }).await else {
             panic!("not a roster reply");
         };
@@ -766,7 +766,7 @@ mod f1a {
                 .collect(),
         );
         dir.set_registry(port);
-        let host = ConnHost::new(dir);
+        let host = ConnHost::new(dir, Origin::InProcess);
         let Reply::Roster { rows: p0, more: m0 } = ask(&host, Op::Roster { page: 0 }).await else {
             panic!()
         };
@@ -795,7 +795,7 @@ mod f1a {
         let dir = directory_with(&["s-a"]);
         let (port, stops) = pump(vec![entry("s-a", "t", RosterActivity::Idle)]);
         dir.set_registry(port);
-        let host = ConnHost::new(dir);
+        let host = ConnHost::new(dir, Origin::InProcess);
         assert!(matches!(
             ask(&host, Op::Roster { page: 0 }).await,
             Reply::Unavailable { .. }

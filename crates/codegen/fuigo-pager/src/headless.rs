@@ -108,6 +108,30 @@ pub struct HeadlessOptions {
     pub memory_enabled_override: Option<bool>,
     /// `--no-session-persistence` (F12): nothing under `FUIGO_HOME/sessions` is written; the session id is still reported.
     pub no_session_persistence: bool,
+    /// `--no-subagents`: no agent of this run is offered the subagent tool.
+    pub no_subagents: bool,
+    /// `--no-plan`: no agent of this run is offered the plan mode tools.
+    pub no_plan: bool,
+}
+
+/// The tools the user denied, plus those `--no-subagents` and `--no-plan` turn off. Denying them, instead of picking
+/// another agent, keeps the agent the user chose. Full ids: a bare `Task` deny would also turn off background commands.
+pub(crate) fn cli_denied_tools(
+    disallowed: Option<&str>,
+    no_subagents: bool,
+    no_plan: bool,
+) -> Option<Vec<String>> {
+    let mut denied = parse_comma_list(disallowed);
+    for (flag, id) in [
+        (no_subagents, "FuigoBuild:task"),
+        (no_plan, "FuigoBuild:enter_plan_mode"),
+        (no_plan, "FuigoBuild:exit_plan_mode"),
+    ] {
+        if flag {
+            denied.get_or_insert_default().push(id.to_owned());
+        }
+    }
+    denied
 }
 
 /// Process exit code for a run that ended because a permission was denied.
@@ -1513,7 +1537,7 @@ async fn open_session_with_id(
     session_id: &str,
     deadline: RunDeadline,
 ) -> anyhow::Result<OpenedSession> {
-    let cwd_str = cwd.to_string_lossy();
+    let cwd_str = fuigo_paths::path_key(cwd);
     crate::app::session_startup::ensure_session_id_available(session_id, &cwd_str)?;
     let mcp_servers =
         cli_config::load_mcp_servers(cwd, &fuigo_tools::types::compat::CompatConfig::default());
@@ -1555,10 +1579,10 @@ async fn fork_then_open(
         effective_fork_new_cwd, ensure_session_id_available, fork_response_error,
         fork_response_new_session_id, fork_session_params, parent_session_is_worktree,
     };
-    let launch_cwd_str = launch_cwd.to_string_lossy().into_owned();
+    let launch_cwd_str = fuigo_paths::path_key(launch_cwd);
     // Match interactive: child lands under the parent session cwd, not the launch cwd.
     let new_cwd_str = effective_fork_new_cwd(&launch_cwd_str, parent_cwd);
-    let write_cwd = PathBuf::from(&new_cwd_str);
+    let write_cwd = fuigo_paths::path_from_key(&new_cwd_str);
     if let Some(nid) = new_id {
         ensure_session_id_available(nid, &new_cwd_str)?;
     }
@@ -2340,7 +2364,7 @@ async fn run_single_turn_inner(
         options.pinned_local_resume_cwd.as_deref(),
         options.cwd.as_deref(),
     ) {
-        (Some(project), _) => PathBuf::from(project),
+        (Some(project), _) => fuigo_paths::path_from_key(project),
         (None, Some(path)) => dunce::canonicalize(path)?,
         (None, None) => std::env::current_dir()?,
     };
@@ -2407,7 +2431,11 @@ async fn run_single_turn_inner(
 
     agent_config.cli_agent_overrides = fuigo_shell::agent::config::CliAgentOverrides {
         tools: parse_comma_list(options.cli_tools.as_deref()),
-        disallowed_tools: parse_comma_list(options.cli_disallowed_tools.as_deref()),
+        disallowed_tools: cli_denied_tools(
+            options.cli_disallowed_tools.as_deref(),
+            options.no_subagents,
+            options.no_plan,
+        ),
         permission_rules: parse_permission_rules_strict(&options.allow_rules, &options.deny_rules)?,
         max_turns: options.max_turns,
         permission_mode: parse_permission_mode_flag(options.permission_mode_flag.as_deref())?,
@@ -2547,7 +2575,7 @@ async fn run_single_turn_inner(
         emitter.on_error(&e.to_string(), None);
     })?;
 
-    let cwd_str = cwd.to_string_lossy().to_string();
+    let cwd_str = fuigo_paths::path_key(&cwd);
     let mut materialize_ctx = headless_materialize_ctx(
         options.resume_title_pinned,
         options.restore_code,

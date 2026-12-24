@@ -731,7 +731,7 @@ async fn run_read_one(
     invoking_param_names: &crate::types::resources::InvokingToolParamNames,
     byte_budget: usize,
 ) -> Result<ReadFileOutput, fuigo_tool_runtime::ToolError> {
-    let (cwd, display_cwd, fs, hints_enabled);
+    let (cwd, display_cwd, fs, hints_enabled, hint_deny_globs);
     {
         let res = resources.lock().await;
         cwd = match cwd_override {
@@ -741,6 +741,11 @@ async fn run_read_one(
         display_cwd = res.get::<DisplayCwd>().map(|d| d.0.clone());
         fs = res.require::<FileSystem>()?.0.clone();
         hints_enabled = res.get::<PathNotFoundHints>().is_some_and(|h| h.0);
+        // No call context here: the toolset's rules.
+        hint_deny_globs = res
+            .get::<crate::types::resources::DenyReadGlobs>()
+            .map(|d| d.0.clone())
+            .unwrap_or_default();
     }
     let joined_path = resolve_model_path(&cwd, display_cwd.as_deref(), &input.path);
     let whole_read_policy = {
@@ -799,6 +804,7 @@ async fn run_read_one(
                         &cwd,
                         &display_dcwd,
                         hints_enabled && verified_skill_suggestion.is_none(),
+                        &hint_deny_globs,
                     )
                     .await;
                     if let Some(suggestion) = verified_skill_suggestion {

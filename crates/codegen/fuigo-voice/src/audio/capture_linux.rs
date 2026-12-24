@@ -344,7 +344,10 @@ pub fn spawn_pcm_capture(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_reader = Arc::clone(&stop);
     let device = recorder.program();
-    let reader = thread::spawn(move || pipe::forward_pcm(stdout, pcm_tx, stop_reader, device));
+    let shed = Arc::default();
+    let shed_reader = Arc::clone(&shed);
+    let reader =
+        thread::spawn(move || pipe::forward_pcm(stdout, pcm_tx, stop_reader, device, shed_reader));
 
     tracing::info!(
         recorder = recorder.program(),
@@ -352,7 +355,7 @@ pub fn spawn_pcm_capture(
         "voice capture stream (subprocess)"
     );
 
-    Ok(CaptureHandle::new(child, stop, reader))
+    Ok(CaptureHandle::new(child, stop, reader, shed))
 }
 
 /// The recorder capture would try first, without recording ([`crate::probe::input_device_info`]).

@@ -2244,7 +2244,7 @@ fn resolve_deployment_key_when_no_session_or_api_key() {
 
 #[test]
 #[serial]
-fn resolve_deployment_key_outranks_ambient_api_key() {
+fn resolve_api_key_outranks_deployment_key() {
     let _key = EnvGuard::set("FUIGO_API_KEY", "stray-env-key");
     let endpoints = config::EndpointsConfig {
         deployment_key: Some("deploy-key".to_owned()),
@@ -2252,8 +2252,8 @@ fn resolve_deployment_key_outranks_ambient_api_key() {
     };
     assert_eq!(
         ModelFetchAuth::resolve(&endpoints, false),
-        ModelFetchAuth::Deployment,
-        "managed deployment_key should outrank an ambient FUIGO_API_KEY",
+        ModelFetchAuth::ApiKey,
+        "a deployment key cannot fetch the list without a login, so the API key must",
     );
     assert_eq!(
         ModelFetchAuth::resolve(&endpoints, true),
@@ -2401,6 +2401,8 @@ fn make_entry_config_with_id(
     name: Option<&str>,
 ) -> config::ModelEntryConfig {
     config::ModelEntryConfig {
+        upstream_model: None,
+        upstream_provider: None,
         id: id.map(|s| s.to_owned()),
         model_family: None,
         model: model.to_owned(),
@@ -4065,4 +4067,28 @@ fn failover_to_a_shared_wire_name_returns_the_catalog_key_it_checked() {
         .clone();
     assert_eq!(child.info.base_url, catalog.info.base_url);
     assert_eq!(child.info.base_url, "https://b.invalid");
+}
+
+#[test]
+fn a_new_session_started_on_a_bare_id_saves_the_key_of_the_row_it_runs_on() {
+    let mut models = IndexMap::new();
+    models.insert(
+        "chatgpt/gpt-6.2-astra".to_string(),
+        make_model_entry("gpt-6.2-astra"),
+    );
+    models.insert(
+        "openai-key/gpt-6.2-astra".to_string(),
+        make_model_entry("gpt-6.2-astra"),
+    );
+    let key = |id: &str, variant: bool| {
+        session_start_key(&models, &acp::ModelId::new(id), variant)
+            .0
+            .to_string()
+    };
+    // The sampling config is built from the last row that sends the id; that row is the one to save.
+    assert_eq!(key("gpt-6.2-astra", false), "openai-key/gpt-6.2-astra");
+    // A key, an effort variant's id and an id the catalog does not know are saved as given.
+    assert_eq!(key("chatgpt/gpt-6.2-astra", false), "chatgpt/gpt-6.2-astra");
+    assert_eq!(key("gpt-6.2-astra-high", true), "gpt-6.2-astra-high");
+    assert_eq!(key("not-listed", false), "not-listed");
 }

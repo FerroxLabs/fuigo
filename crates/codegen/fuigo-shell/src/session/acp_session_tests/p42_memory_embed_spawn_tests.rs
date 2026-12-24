@@ -658,6 +658,7 @@ fn check_non_interactive_cap(max_tokens: Option<u64>, expected: u8) {
                     supported_context_windows: vec![],
                     auto: false,
                     origin_auto: None,
+                    catalog_key: None,
                     responds_to,
                 })
                 .unwrap();
@@ -685,4 +686,30 @@ fn explicit_max_tokens_applies_to_non_interactive_session() {
     if child("explicit_max_tokens_applies_to_non_interactive_session") {
         check_non_interactive_cap(Some(250_000), 25);
     }
+}
+
+/// The tracker handle a spawned session hands out rejects through the session's own writer, so `/rewind` learns of it.
+#[test]
+fn a_spawned_session_has_the_reject_writer() {
+    if !child("a_spawned_session_has_the_reject_writer") {
+        return;
+    }
+    run(async {
+        let (_auth_dir, am) = manager();
+        let cwd = tempfile::tempdir().unwrap();
+        let session = spawn_session(
+            "reject-writer",
+            cwd.path(),
+            "http://127.0.0.1:9",
+            BYOK,
+            am,
+            crate::config::MemoryConfig::default(),
+            85.into(),
+            None,
+        )
+        .await;
+        let handle = &session._handle;
+        assert!(handle.tool_context.hunk_tracker_handle.has_reject_writer());
+        assert!(handle.hunk_tracker_handle.has_reject_writer());
+    });
 }

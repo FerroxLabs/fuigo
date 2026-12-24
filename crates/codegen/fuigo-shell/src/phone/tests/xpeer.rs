@@ -1546,3 +1546,113 @@ async fn notice_release_and_drain_work_through_a_leader() {
     assert!(enter.is_empty(), "revoked: nothing enters ({outcomes:?})");
     let _ = (a.me, b.me);
 }
+
+/// A real machine driver whose link the test plays, peer-ready as `me` and listed alone.
+async fn played(
+    relay: &fixture::Relay,
+    me: Endpoint,
+    cancel: &CancellationToken,
+) -> (impl Sized, mpsc::Sender<Event>, MachineControl) {
+    let (home, _key) = paired_home();
+    let (mut link, to_driver, control) = Link::new(Synthetic::new(), home.path(), "Desk")
+        .with_destination(Destination::fixture(WSS, relay.dial()), true)
+        .with_machines(Arc::new(|| true))
+        .with_machine_driver()
+        .machine_driver(
+            mpsc::channel(8).0,
+            cancel,
+            watch::channel(Default::default()).0,
+            watch::channel(Default::default()).0,
+        );
+    let outgoing = link.machine_outgoing.take().expect("driver frames");
+    link.peer_observed.send_replace(Some((SUB, 1)));
+    let alone = MachineSeen {
+        endpoint: me,
+        machine_id: [me[0]; 16],
+        label: "Self".to_owned(),
+    };
+    for event in [MachineEvent::Ready(me), MachineEvent::Presence(vec![alone])] {
+        to_driver.send(Event::Machine(event)).await.unwrap();
+    }
+    (
+        (link, outgoing, home),
+        to_driver,
+        control.expect("switch on"),
+    )
+}
+
+async fn offered(control: &MachineControl) -> String {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    control.commands.send(PairCommand::Offer(tx)).await.unwrap();
+    tokio::time::timeout(WAIT, rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .1
+}
+
+/// The driver runs one input at a time: once it has taken everything queued here (its command channel), what reaches
+/// it afterwards is handled after that.
+async fn taken<T>(queue: &mpsc::Sender<T>) {
+    assert!(eventually(WAIT, || queue.capacity() == queue.max_capacity()).await);
+}
+
+/// The paste can reach B before the 21 that lists the offering machine: B holds the entry until that machine is
+/// listed, and says it is not connected only after waiting as long as any pairing command does.
+#[tokio::test]
+async fn an_entry_waits_until_the_offering_machine_is_listed() {
+    use crate::phone::peer_pairing::{PairError, PeerOffer};
+    const A_E: Endpoint = [1; 8];
+    const B_E: Endpoint = [2; 8];
+    let relay = fixture::start().await;
+    let cancel = CancellationToken::new();
+    let (_a_keep, _a_in, a) = played(&relay, A_E, &cancel).await;
+    let (_b_keep, b_in, mut b) = played(&relay, B_E, &cancel).await;
+    let paste = offered(&a).await;
+    // B's own offer answers only once B is ready and listed, so the entry below finds B that way.
+    offered(&b).await;
+    let offer = PeerOffer::decode(&paste, WSS, unix_now()).unwrap();
+    let row = |endpoint, machine_id| MachineSeen {
+        endpoint,
+        machine_id,
+        label: "M".to_owned(),
+    };
+    let listed = |rows| Event::Machine(MachineEvent::Presence(rows));
+    let own = row(B_E, [B_E[0]; 16]);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let enter = PairCommand::Enter(paste.clone().into(), tx);
+    b.commands.send(enter).await.unwrap();
+    taken(&b.commands).await;
+    let both = vec![own.clone(), row(offer.endpoint, offer.machine_id)];
+    b_in.send(listed(both)).await.unwrap();
+    let entered = tokio::time::timeout(WAIT, rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("entered once A is listed");
+
+    b_in.send(listed(vec![own])).await.unwrap();
+    // The link's events reach the driver through a forwarder, so wait for what the driver does with the new list: it
+    // ends the attempt with A.
+    while tokio::time::timeout(WAIT, b.events.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .attempt
+        != entered
+    {}
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let enter = PairCommand::Enter(paste.into(), tx);
+    b.commands.send(enter).await.unwrap();
+    taken(&b.commands).await;
+    tokio::time::pause();
+    tokio::time::advance(PAIRING_START + Duration::from_secs(1)).await;
+    assert_eq!(
+        rx.await.unwrap(),
+        Err(PairError::NotPresent.to_string()),
+        "never listed"
+    );
+    cancel.cancel();
+}

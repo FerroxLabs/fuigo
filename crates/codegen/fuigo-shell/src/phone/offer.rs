@@ -21,6 +21,12 @@ pub(super) fn valid_label(label: &str) -> bool {
     (1..=128).contains(&label.len()) && !label.chars().any(char::is_control)
 }
 
+/// A name a phone or machine brings to a new pairing: a valid label with no bidi control, so it cannot reorder the
+/// text it is shown in. Stored rows keep `valid_label`, so a name saved before this check never breaks the file.
+pub(super) fn valid_device_name(label: &str) -> bool {
+    valid_label(label) && !label.contains(fuigo_peer::BIDI_CONTROLS)
+}
+
 impl Offer {
     pub fn new(
         now: u64,

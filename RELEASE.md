@@ -188,7 +188,8 @@ its own `directory`; `sync-version.js` stamps it and `--check` fails on drift, a
 `verify-package-archives.js` and `verify-published-platform.js` require it in the packed and
 the published manifest, and, under Actions, equal to `GITHUB_REPOSITORY`, because npm refuses a
 provenance publish whose `repository.url` does not match the repository that built it),
-`id-token: write` on the publish job only, and `--provenance` on both publish commands.
+`id-token: write` on the `publish` and `publish-meta` jobs only (and `sign`, which never publishes to
+npm), and `--provenance` on both publish commands.
 Nothing proves the attestation itself until a real tagged run publishes, and no step verifies
 it afterwards: the `github-release` job trusts the registry tarballs after the `dist.integrity`
 match and the signature identity check, not after an attestation check.
@@ -226,7 +227,7 @@ gh release download v<version> --repo FerroxLabs/fuigo \
 carried an asset under that name (v1.0.7 to v1.0.11 shipped only the npm
 tarballs), so that path had stopped updating at 1.0.11.
 
-The `github-release` job in `release.yml` runs after `verify-published`,
+The `github-release` job in `release.yml` runs after `verify-published` and `verify-meta`,
 only on a tag ref, and is the only job with `contents: write`. It uses the
 runner's `gh` CLI, no third-party action. `scripts/release/github-release-assets.sh`
 lays out 15 assets:
@@ -328,8 +329,38 @@ primary category, use the existing exact mirror tag, title the release
 Publish a stable release and verify the listing and both usage examples.
 Repeat the release form for later versions that should appear on the listing.
 
-**Recovering after npm published all seven packages.** If only `verify-published`
-or `github-release` failed, use "Re-run failed jobs" on the publishing run, including
+**Recovering with six platform packages and no meta package.** The meta package `fuigo`
+publishes in its own job, `publish-meta`, only after `verify-published` has installed and run
+all six platform packages from the registry. So a failure in `verify-published` or
+`publish-meta` leaves the six `@fuigo/*` packages on npm and `fuigo@<V>` unpublished. Users
+cannot install that version yet, but nothing irreversible points at it. Do not publish the
+meta package by hand: npm accepts it only through trusted publishing from this workflow, and
+the job publishes the exact tarball it verified.
+
+`publish-meta` is bound to the `npm-publish` environment like `publish`, so it asks for a
+**second approval** once `verify-published` passes, which can be hours after the first. The
+version is not installable until that approval is given: stay with the run, or come back
+to approve it. To resume:
+
+1. Find out why the job failed. A registry that was slow to show a package is fixed by
+   waiting. A platform package that fails `verify-published` (wrong stamp, does not run,
+   wrong architecture) is a broken release: never pin it. Fix the cause and release a new
+   version instead.
+2. If the failure was transient, use "Re-run failed jobs" on the publishing run. It re-runs
+   the failed job and the ones after it (`verify-published` if that failed, then
+   `publish-meta`, `verify-meta` and `github-release`); a job that passed keeps its result.
+3. If that run can no longer be re-run (its artifacts have expired, or it was a promotion run
+   that stopped partway), dispatch a full build on the tag (`dry_run=false`, no
+   `from_trial_run`). The publish job finds the six packages, checks each with
+   `verify-published-platform.js --no-exec`, and skips them. Then `verify-published` runs them
+   natively, and `publish-meta` publishes the meta package from this run's tarball.
+4. If `fuigo@<V>` turns out to exist already, `publish-meta` accepts it only when its six
+   `optionalDependencies` pin exactly `<V>` and the registry serves it byte for byte as the
+   tarball this run packed (its `dist.integrity`). Otherwise the job fails, and the version
+   must be replaced by a new release.
+
+**Recovering after npm published all seven packages.** If only `verify-published`,
+`verify-meta` or `github-release` failed, use "Re-run failed jobs" on the publishing run, including
 a promotion run. This starts from the failed job and uses the tag's copy of the
 workflow and scripts. For a script bug, finish by hand from a checkout of the
 fixed scripts whose `crates/codegen/fuigo-pager/npm/fuigo/package.json` version equals

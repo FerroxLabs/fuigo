@@ -7,11 +7,25 @@ use tokio::sync::mpsc;
 
 use crate::actor::HunkTrackerActor;
 use crate::events::HunkEvent;
-use crate::types::{FileContentStatus, Hunk, HunkAction, TrackingMode};
+use crate::types::{FileContentStatus, Hunk, HunkAction, HunkActionError, TrackingMode};
 
 /// Run a git command in the given directory with deterministic author/committer.
 fn git(dir: &Path, args: &[&str]) -> String {
     fuigo_test_utils::git::run_git(dir, args)
+}
+
+/// The session's writer without its records: compare, then write.
+fn plain_writer() -> crate::RejectWriter {
+    crate::RejectWriter::new(|w: crate::RejectWrite| async move {
+        if std::fs::read(&w.path).ok() != w.expected {
+            return Ok(false);
+        }
+        match w.new {
+            Some(text) => std::fs::write(&w.path, text)?,
+            None => std::fs::remove_file(&w.path)?,
+        }
+        Ok(true)
+    })
 }
 
 /// Test helper that creates an actor with a temp directory and git repo
@@ -52,7 +66,8 @@ impl TestHarness {
             event_tx,
             mode,
             cancellation_token,
-        );
+        )
+        .with_reject_writer(plain_writer());
 
         Self {
             handle,
@@ -89,17 +104,25 @@ impl TestHarness {
     }
 
     /// Record an agent write (uses absolute path)
-    /// Also writes to disk to simulate what a real agent tool would do.
+    /// Also writes to disk to simulate what a real agent tool would do,
+    /// passing the file's prior content as the real writers do.
     fn agent_write(&self, path: &str, content: &str, prompt_index: usize) {
         let abs_path = self.working_dir.join(path);
+        let is_new_file = !abs_path.exists();
+        let previous = std::fs::read_to_string(&abs_path).ok();
         // Write to disk first (simulating what a real agent tool does)
         if let Some(parent) = abs_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
         std::fs::write(&abs_path, content).expect("Failed to write file");
         // Then notify the hunk tracker
-        self.handle
-            .record_agent_write(abs_path, content.to_string(), prompt_index, None);
+        self.handle.record_agent_write(
+            abs_path,
+            content.to_string(),
+            prompt_index,
+            previous,
+            is_new_file,
+        );
     }
 
     /// Record an agent write with previous content (uses absolute path).
@@ -112,6 +135,7 @@ impl TestHarness {
         previous_content: Option<&str>,
     ) {
         let abs_path = self.working_dir.join(path);
+        let is_new_file = !abs_path.exists();
         // Write to disk first (simulating what a real agent tool does)
         if let Some(parent) = abs_path.parent() {
             std::fs::create_dir_all(parent).ok();
@@ -123,6 +147,7 @@ impl TestHarness {
             content.to_string(),
             prompt_index,
             previous_content.map(|s| s.to_string()),
+            is_new_file,
         );
     }
 
@@ -663,10 +688,11 @@ EXTERNAL
 
     assert_eq!(
         summary.turns.len(),
-        1,
-        "Agent edits re-attribute hunks to the latest prompt_index"
+        2,
+        "A later write elsewhere in the file leaves a hunk with its own turn"
     );
-    assert_eq!(summary.turns[0].prompt_index, 1);
+    assert_eq!(summary.turns[0].prompt_index, 0);
+    assert_eq!(summary.turns[1].prompt_index, 1);
     assert_eq!(
         summary.pending_hunks, 2,
         "Only agent hunks should count toward totals"
@@ -1933,45 +1959,25 @@ async fn test_new_file_without_previous_content_shows_all_lines() {
     );
 }
 
-/// Test that git HEAD baseline takes precedence over previous_content.
-///
-/// When a file IS in git HEAD, the baseline should come from git HEAD,
-/// not from previous_content. previous_content is only a fallback.
+/// What the file held before the agent's first write is its diff base, not git
+/// HEAD: the user's own uncommitted edit is never part of the agent's hunk.
 #[tokio::test]
-async fn test_git_baseline_takes_precedence_over_previous_content() {
+async fn test_previous_content_takes_precedence_over_git_baseline() {
     let mut harness = TestHarness::new();
+    harness.write_baseline("committed.txt", "one\ntwo\nthree\n");
 
-    // Commit a baseline to git
-    harness.write_baseline("committed.txt", "original line 1\noriginal line 2\n");
-
-    // Agent edits the file. previous_content doesn't match git HEAD
-    // (e.g., maybe the file was externally modified before this write).
-    // The git HEAD baseline should be used, NOT previous_content.
     harness.agent_write_with_previous(
         "committed.txt",
-        "original line 1\nmodified line 2\n",
+        "MINE\ntwo\nTHREE\n",
         0,
-        Some("some other content\n"), // previous_content differs from git HEAD
+        Some("MINE\ntwo\nthree\n"),
     );
     harness.settle().await;
 
     let hunks = harness.get_all_hunks().await;
-    assert_eq!(hunks.len(), 1, "Should have 1 hunk");
-
-    // Diff should be against git HEAD ("original line 2\n" → "modified line 2\n")
-    assert_eq!(
-        hunks[0].line_info.old_count, 1,
-        "Should have 1 old line (from git baseline)"
-    );
-    assert_eq!(
-        hunks[0].line_info.new_count, 1,
-        "Should have 1 new line (replacement)"
-    );
-    assert_eq!(
-        hunks[0].old_text,
-        Some("original line 2\n".to_string()),
-        "Old text should come from git HEAD, not previous_content"
-    );
+    assert_eq!(hunks.len(), 1, "{hunks:?}");
+    assert_eq!(hunks[0].old_text.as_deref(), Some("three\n"));
+    assert_eq!(hunks[0].new_text, "THREE\n");
 }
 
 // =========================================================================
@@ -3851,7 +3857,7 @@ async fn test_get_all_file_contents_binary_file() {
     std::fs::write(&abs_path, binary_content).unwrap();
     harness
         .handle
-        .record_agent_write(abs_path, binary_content.to_string(), 0, None);
+        .record_agent_write(abs_path, binary_content.to_string(), 0, None, true);
     harness.settle().await;
 
     let entries = harness.handle.get_all_file_contents().await;
@@ -4871,7 +4877,13 @@ async fn set_working_dir_rebases_file_state_keys() {
 
     let mut actor = direct_actor(&old, TrackingMode::AgentOnly);
     actor
-        .record_agent_write(old.join("foo.rs"), "fn main() { 1 }\n".into(), 0, None)
+        .record_agent_write(
+            old.join("foo.rs"),
+            "fn main() { 1 }\n".into(),
+            0,
+            None,
+            true,
+        )
         .await;
     assert!(
         actor.file_states.contains_key(&old.join("foo.rs")),
@@ -4902,7 +4914,7 @@ async fn set_working_dir_rebases_file_state_keys() {
     );
 
     actor
-        .record_agent_write(new.join("bar.rs"), "fn bar() {}\n".into(), 0, None)
+        .record_agent_write(new.join("bar.rs"), "fn bar() {}\n".into(), 0, None, true)
         .await;
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     actor
@@ -4935,10 +4947,22 @@ async fn set_working_dir_merges_colliding_guest_and_old_cwd_keys() {
 
     let mut actor = direct_actor(&old, TrackingMode::AgentOnly);
     actor
-        .record_agent_write(old.join("foo.rs"), "fn main() { old }\n".into(), 0, None)
+        .record_agent_write(
+            old.join("foo.rs"),
+            "fn main() { old }\n".into(),
+            0,
+            None,
+            true,
+        )
         .await;
     actor
-        .record_agent_write(new.join("foo.rs"), "fn main() { guest }\n".into(), 0, None)
+        .record_agent_write(
+            new.join("foo.rs"),
+            "fn main() { guest }\n".into(),
+            0,
+            None,
+            true,
+        )
         .await;
     assert_eq!(actor.file_states.len(), 2);
 
@@ -5076,11 +5100,23 @@ async fn agent_only_refresh_scopes_scan_to_tracked_paths() {
     // still reporting it dirty) and modifies a tracked one.
     std::fs::write(wd.join("agent_new.txt"), "agent created\n").unwrap();
     actor
-        .record_agent_write(wd.join("agent_new.txt"), "agent created\n".into(), 0, None)
+        .record_agent_write(
+            wd.join("agent_new.txt"),
+            "agent created\n".into(),
+            0,
+            None,
+            true,
+        )
         .await;
     std::fs::write(wd.join("tracked.txt"), "agent modified\n").unwrap();
     actor
-        .record_agent_write(wd.join("tracked.txt"), "agent modified\n".into(), 0, None)
+        .record_agent_write(
+            wd.join("tracked.txt"),
+            "agent modified\n".into(),
+            0,
+            None,
+            false,
+        )
         .await;
 
     actor.refresh_all_baselines().await;
@@ -5129,7 +5165,7 @@ async fn agent_only_scope_outside_working_dir_skips_scan_not_full_scan() {
 
     let mut actor = direct_actor(temp.path(), TrackingMode::AgentOnly);
     actor
-        .record_agent_write(outside_file, "outside\n".into(), 0, None)
+        .record_agent_write(outside_file, "outside\n".into(), 0, None, true)
         .await;
     assert!(
         !actor.file_states.is_empty(),
@@ -5160,7 +5196,7 @@ async fn agent_only_empty_scope_refresh_clears_stale_caches() {
 
     let mut actor = direct_actor(wd, TrackingMode::AgentOnly);
     actor
-        .record_agent_write(outside_file, "outside\n".into(), 0, None)
+        .record_agent_write(outside_file, "outside\n".into(), 0, None, true)
         .await;
 
     // Explicit command path: a full scan populates the caches repo-wide.
@@ -5266,15 +5302,17 @@ async fn test_reject_hunk_keeps_saved_edit_the_tracker_missed() {
     let hunks = harness.get_all_hunks().await;
     assert_eq!(hunks.len(), 1);
 
-    // The user edits another line and saves; the tracker is never told.
+    // The user edits the very next line and saves; the tracker is never told.
     std::fs::write(harness.working_dir.join("saved.rs"), "a\nB\nUSER\n").unwrap();
 
-    assert!(harness.reject_hunk(&hunks[0].id).await);
+    // One changed block now holds both parties' lines: the reject asks, as it
+    // does when the tracker saw the save.
+    assert!(!harness.reject_hunk(&hunks[0].id).await);
     harness.settle().await;
 
     let content = std::fs::read_to_string(harness.working_dir.join("saved.rs")).unwrap();
     assert_eq!(
-        content, "a\nb\nUSER\n",
+        content, "a\nB\nUSER\n",
         "the saved edit must survive the reject"
     );
 }
@@ -5290,16 +5328,17 @@ async fn test_reject_file_keeps_saved_edit_the_tracker_missed() {
 
     std::fs::write(harness.working_dir.join("saved2.rs"), "a\nB\nUSER\nd\nE\n").unwrap();
 
-    harness
+    // The saved line touches the agent's: the reject asks and writes nothing.
+    let result = harness
         .handle
         .file_action(harness.abs_path("saved2.rs"), HunkAction::Reject)
-        .await
-        .unwrap();
+        .await;
+    assert!(result.is_err(), "{result:?}");
     harness.settle().await;
 
     let content = std::fs::read_to_string(harness.working_dir.join("saved2.rs")).unwrap();
     assert_eq!(
-        content, "a\nb\nUSER\nd\ne\n",
+        content, "a\nB\nUSER\nd\nE\n",
         "the saved edit must survive a file-level reject"
     );
 }
@@ -5399,4 +5438,698 @@ async fn test_trusted_folder_status_scan_still_tracks_dirty_files() {
             .any(|p| dunce::canonicalize(p).ok().as_ref() == Some(&canon)),
         "trusted folder scan must still find the dirty file, got {tracked:?}"
     );
+}
+
+// =========================================================================
+// Reject undoes the agent's changes, never the user's
+// =========================================================================
+
+const TEN: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+
+impl TestHarness {
+    fn disk(&self, path: &str) -> String {
+        std::fs::read_to_string(self.abs_path(path)).expect("read file")
+    }
+
+    /// The user saves `content`; with `seen`, the watcher event is handled too.
+    async fn user_save(&mut self, path: &str, content: &str, seen: bool) {
+        std::fs::write(self.abs_path(path), content).expect("write file");
+        if seen {
+            self.handle.handle_file_change(self.abs_path(path));
+            self.settle().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_and_all_reject_keep_a_user_edit_made_before_the_agent_write() {
+    for mode in [TrackingMode::AgentOnly, TrackingMode::AllDirty] {
+        for all in [false, true] {
+            let mut h = TestHarness::with_mode(mode);
+            h.write_baseline("a.txt", TEN);
+            h.write_baseline("b.txt", "x\ny\n");
+            h.user_save("a.txt", &TEN.replace("1\n", "ONE\n"), true)
+                .await;
+            h.user_save("b.txt", "x\nY\n", true).await;
+            let edited = TEN.replace("1\n", "ONE\n");
+            h.agent_write("a.txt", &edited.replace("10\n", "TEN\n"), 0);
+            h.settle().await;
+
+            let result = if all {
+                h.handle.all_action(HunkAction::Reject).await
+            } else {
+                h.handle
+                    .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+                    .await
+            };
+            assert!(result.is_ok(), "{mode:?} all={all}: {result:?}");
+            assert_eq!(h.disk("a.txt"), edited, "{mode:?} all={all}");
+            assert_eq!(h.disk("b.txt"), "x\nY\n", "{mode:?} all={all}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_reject_keeps_a_user_edit_made_between_two_agent_writes() {
+    for seen in [true, false] {
+        let mut h = TestHarness::new();
+        h.write_baseline("a.txt", TEN);
+        h.agent_write("a.txt", &TEN.replace("2\n", "TWO\n"), 0);
+        h.settle().await;
+        let user = TEN.replace("2\n", "TWO\n").replace("8\n", "EIGHT\n");
+        h.user_save("a.txt", &user, seen).await;
+        h.agent_write("a.txt", &user.replace("5\n", "FIVE\n"), 1);
+        h.settle().await;
+
+        let result = h
+            .handle
+            .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+            .await;
+        assert!(result.is_ok(), "seen={seen}: {result:?}");
+        assert_eq!(
+            h.disk("a.txt"),
+            TEN.replace("8\n", "EIGHT\n"),
+            "seen={seen}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn file_reject_after_a_partial_accept_keeps_the_accepted_hunk_and_the_user_edit() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", TEN);
+    let user = TEN.replace("1\n", "ONE\n");
+    h.user_save("a.txt", &user, false).await;
+    h.agent_write(
+        "a.txt",
+        &user.replace("4\n", "FOUR\n").replace("8\n", "EIGHT\n"),
+        0,
+    );
+    h.settle().await;
+
+    let hunks = h.get_all_hunks().await;
+    let four = hunks
+        .iter()
+        .find(|x| x.new_text == "FOUR\n")
+        .expect("hunk for line 4");
+    assert!(h.accept_hunk(&four.id).await);
+    let result = h
+        .handle
+        .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(h.disk("a.txt"), user.replace("4\n", "FOUR\n"));
+}
+
+#[tokio::test]
+async fn reject_refuses_a_file_whose_content_before_the_agent_is_unknown() {
+    // A checkpoint written before the base was recorded.
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", TEN);
+    h.agent_write("a.txt", &TEN.replace("2\n", "TWO\n"), 0);
+    h.settle().await;
+    let snap = h.handle.snapshot_state().await.expect("snapshot");
+    let file_states = snap
+        .file_states
+        .iter()
+        .map(|(p, s)| {
+            let mut v = serde_json::to_value(s).expect("to json");
+            v.as_object_mut().expect("object").remove("pre_agent");
+            (p.clone(), serde_json::from_value(v).expect("from json"))
+        })
+        .collect();
+    h.handle.restore_state(crate::types::HunkTrackerSnapshot {
+        file_states,
+        ..snap
+    });
+    h.settle().await;
+    let result = h
+        .handle
+        .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+        .await;
+    let err = result.expect_err("refused").to_string();
+    assert!(err.contains("does not know"), "{err}");
+    assert_eq!(h.disk("a.txt"), TEN.replace("2\n", "TWO\n"));
+
+    // A write that does not say what the file held before.
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", TEN);
+    h.write_baseline("b.txt", TEN);
+    h.agent_write_with_previous("a.txt", &TEN.replace("2\n", "TWO\n"), 0, None);
+    h.agent_write("b.txt", &TEN.replace("3\n", "THREE\n"), 0);
+    h.settle().await;
+    for turn in [false, true] {
+        let result = if turn {
+            h.handle.turn_action(0, HunkAction::Reject).await
+        } else {
+            h.handle
+                .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+                .await
+        };
+        assert!(result.is_err(), "turn={turn}: {result:?}");
+        assert_eq!(h.disk("a.txt"), TEN.replace("2\n", "TWO\n"), "turn={turn}");
+    }
+    // The other file of the turn still went.
+    assert_eq!(h.disk("b.txt"), TEN);
+    // One hunk at a time still works: the user sees the exact lines.
+    let hunk = h.get_hunks_for_path("a.txt").await.remove(0);
+    assert!(h.reject_hunk(&hunk.id).await);
+    assert_eq!(h.disk("a.txt"), TEN);
+}
+
+#[tokio::test]
+async fn reject_restores_crlf_and_a_missing_last_newline_byte_for_byte() {
+    let before = "a\r\nb\r\nc";
+    for file in [false, true] {
+        let mut h = TestHarness::new();
+        h.write_baseline("a.txt", before);
+        h.agent_write("a.txt", "a\r\nB\r\nC", 0);
+        h.settle().await;
+        if file {
+            let result = h
+                .handle
+                .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+                .await;
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            let hunk = h.get_all_hunks().await.remove(0);
+            assert!(h.reject_hunk(&hunk.id).await);
+        }
+        assert_eq!(
+            std::fs::read(h.abs_path("a.txt")).expect("read"),
+            before.as_bytes(),
+            "file={file}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reject_refuses_when_the_user_saved_inside_the_agent_hunk() {
+    for seen in [false, true] {
+        let mut h = TestHarness::new();
+        h.write_baseline("a.txt", TEN);
+        h.agent_write("a.txt", &TEN.replace("5\n", "FIVE\n"), 0);
+        h.settle().await;
+        let user = TEN.replace("5\n", "FIVE and mine\n");
+        h.user_save("a.txt", &user, seen).await;
+
+        let result = h
+            .handle
+            .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+            .await;
+        assert!(result.is_err(), "seen={seen}: {result:?}");
+        assert_eq!(h.disk("a.txt"), user, "seen={seen}");
+        let hunk = h.get_all_hunks().await.remove(0);
+        assert!(!h.reject_hunk(&hunk.id).await, "seen={seen}");
+        assert_eq!(h.disk("a.txt"), user, "seen={seen}");
+    }
+}
+
+#[tokio::test]
+async fn reject_does_not_delete_a_created_file_the_user_rewrote() {
+    for seen in [false, true] {
+        let mut h = TestHarness::new();
+        h.agent_write("notes.md", "agent\n", 0);
+        h.settle().await;
+        let user: String = (0..200).map(|i| format!("mine {i}\n")).collect();
+        h.user_save("notes.md", &user, seen).await;
+
+        let result = h.handle.all_action(HunkAction::Reject).await;
+        assert!(result.is_err(), "seen={seen}: {result:?}");
+        assert_eq!(h.disk("notes.md"), user, "seen={seen}");
+    }
+}
+
+#[tokio::test]
+async fn reject_anyway_needs_the_hash_the_user_was_shown() {
+    use crate::types::{HunkActionError, RejectConflict};
+    for created in [false, true] {
+        let mut h = TestHarness::new();
+        let before = if created {
+            h.agent_write("a.txt", "agent\n", 0);
+            None
+        } else {
+            h.write_baseline("a.txt", TEN);
+            h.agent_write("a.txt", &TEN.replace("5\n", "FIVE\n"), 0);
+            Some(TEN)
+        };
+        h.settle().await;
+        let user = "FIVE and mine\n";
+        h.user_save("a.txt", user, true).await;
+        let path = h.abs_path("a.txt");
+        let shown = match h.handle.file_action(path.clone(), HunkAction::Reject).await {
+            Err(HunkActionError::Refused { conflicts, .. }) => conflicts[0].hash.clone(),
+            other => panic!("expected a conflict, got {other:?}"),
+        };
+        assert_eq!(shown, crate::types::content_hash(Some(user.as_bytes())));
+
+        // No list: nothing written.
+        assert!(h.handle.force_reject(vec![]).await.expect("ok").is_empty());
+        assert_eq!(h.disk("a.txt"), user);
+        // A stale hash: a conflict again, nothing written.
+        let stale = RejectConflict {
+            path: path.clone(),
+            hash: crate::types::content_hash(Some(b"other")),
+        };
+        assert!(h.handle.force_reject(vec![stale]).await.is_err());
+        assert_eq!(h.disk("a.txt"), user);
+        // The shown hash: the content before the agent's first edit, whole.
+        let ok = RejectConflict {
+            path: path.clone(),
+            hash: shown,
+        };
+        assert!(h.handle.force_reject(vec![ok]).await.is_ok());
+        match before {
+            Some(text) => assert_eq!(h.disk("a.txt"), text),
+            None => assert!(!path.exists()),
+        }
+        assert!(h.get_all_hunks().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_save_the_tracker_missed_stays_the_users_after_a_hunk_reject() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", TEN);
+    h.agent_write(
+        "a.txt",
+        &TEN.replace("2\n", "TWO\n").replace("8\n", "EIGHT\n"),
+        0,
+    );
+    h.settle().await;
+    let user = TEN
+        .replace("2\n", "TWO\n")
+        .replace("5\n", "FIVE\n")
+        .replace("8\n", "EIGHT\n");
+    h.user_save("a.txt", &user, false).await;
+    let two = h
+        .get_all_hunks()
+        .await
+        .into_iter()
+        .find(|x| x.new_text == "TWO\n")
+        .expect("hunk for line 2");
+    assert!(h.reject_hunk(&two.id).await);
+    let result = h
+        .handle
+        .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(h.disk("a.txt"), TEN.replace("5\n", "FIVE\n"));
+}
+
+#[tokio::test]
+async fn a_writer_that_says_whether_the_file_is_new() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", TEN);
+    let edited = TEN.replace("2\n", "TWO\n");
+    std::fs::write(h.abs_path("a.txt"), &edited).expect("write");
+    h.handle
+        .record_agent_write(h.abs_path("a.txt"), edited.clone(), 0, None, false);
+    std::fs::write(h.abs_path("b.txt"), "new\n").expect("write");
+    h.handle
+        .record_agent_write(h.abs_path("b.txt"), "new\n".into(), 0, None, true);
+    h.settle().await;
+
+    let refused = h
+        .handle
+        .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(h.disk("a.txt"), edited);
+    // A later write that does say what the file held does not make the base known.
+    h.agent_write("a.txt", &edited.replace("9\n", "NINE\n"), 1);
+    h.settle().await;
+    assert!(
+        h.handle
+            .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+            .await
+            .is_err()
+    );
+
+    let deleted = h
+        .handle
+        .file_action(h.abs_path("b.txt"), HunkAction::Reject)
+        .await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+    assert!(!h.abs_path("b.txt").exists());
+}
+
+#[tokio::test]
+async fn reject_all_sources_also_reverts_the_users_hunks() {
+    let mut h = TestHarness::with_mode(TrackingMode::AllDirty);
+    h.write_baseline("b.txt", "x\ny\n");
+    h.user_save("b.txt", "x\nY\n", true).await;
+    let plain = h.handle.all_action(HunkAction::Reject).await;
+    assert!(plain.expect("ok").is_empty());
+    assert_eq!(h.disk("b.txt"), "x\nY\n");
+    let all = h.handle.reject_all_sources(None).await;
+    assert_eq!(all.expect("ok").len(), 1);
+    assert_eq!(h.disk("b.txt"), "x\ny\n");
+}
+
+#[tokio::test]
+async fn an_agent_write_that_joins_the_users_edit_asks_before_a_reject() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", TEN);
+    let first = TEN.replace("4\n", "FOUR\n");
+    h.agent_write("a.txt", &first, 0);
+    h.settle().await;
+    let user = first.replace("6\n", "SIX\n");
+    h.user_save("a.txt", &user, true).await;
+    // The agent edits the line between: one hunk now holds both parties' lines.
+    let joined = user.replace("5\n", "FIVE\n");
+    h.agent_write("a.txt", &joined, 1);
+    h.settle().await;
+
+    let result = h.handle.all_action(HunkAction::Reject).await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(h.disk("a.txt"), joined);
+}
+
+#[tokio::test]
+async fn both_parts_of_an_agent_hunk_the_user_split_ask_before_a_reject() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", TEN);
+    let agent = TEN.replace("4\n5\n6\n", "FOUR\nFIVE\nSIX\n");
+    h.agent_write("a.txt", &agent, 0);
+    h.settle().await;
+    let user = agent.replace("FIVE\n", "5\n");
+    h.user_save("a.txt", &user, true).await;
+
+    let hunks = h.get_all_hunks().await;
+    assert_eq!(hunks.len(), 2, "{hunks:?}");
+    assert!(
+        hunks
+            .iter()
+            .all(|x| x.source.is_agent_edit() && x.user_touched),
+        "{hunks:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_users_identical_edit_above_the_agents_stays_the_users() {
+    let mut h = TestHarness::new();
+    let base = "foo\n1\n2\n3\nfoo\n";
+    h.write_baseline("a.txt", base);
+    h.agent_write("a.txt", "foo\n1\n2\n3\nbar\n", 0);
+    h.settle().await;
+    h.user_save("a.txt", "bar\n1\n2\n3\nbar\n", true).await;
+
+    let result = h.handle.all_action(HunkAction::Reject).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(h.disk("a.txt"), "bar\n1\n2\n3\nfoo\n");
+}
+
+#[tokio::test]
+async fn a_missed_save_that_removed_the_lines_between_two_hunks_asks() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", "x\nmid\nx\n");
+    h.agent_write("a.txt", "A\nmid\nA\n", 0);
+    h.settle().await;
+    h.user_save("a.txt", "A\n", false).await;
+
+    let result = h.handle.all_action(HunkAction::Reject).await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(h.disk("a.txt"), "A\n");
+}
+
+#[tokio::test]
+async fn an_agent_write_the_watcher_saw_first_is_not_the_users() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", TEN);
+    let c1 = TEN.replace("5\n", "FIVE\n");
+    h.agent_write("a.txt", &c1, 0);
+    h.settle().await;
+    // The second write's bytes reach the tracker through the watcher first.
+    let c2 = TEN.replace("5\n", "FIVE again\n").replace("9\n", "NINE\n");
+    h.user_save("a.txt", &c2, true).await;
+    h.agent_write_with_previous("a.txt", &c2, 1, Some(&c1));
+    h.settle().await;
+
+    let hunks = h.get_all_hunks().await;
+    assert!(
+        hunks
+            .iter()
+            .all(|x| x.source.is_agent_edit() && !x.user_touched),
+        "{hunks:?}"
+    );
+    let result = h
+        .handle
+        .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(h.disk("a.txt"), TEN);
+}
+
+#[tokio::test]
+async fn an_unknown_base_ends_with_the_agents_last_pending_hunk() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", TEN);
+    let c1 = TEN.replace("5\n", "FIVE\n");
+    std::fs::write(h.abs_path("a.txt"), &c1).expect("write");
+    h.handle
+        .record_agent_write(h.abs_path("a.txt"), c1.clone(), 0, None, false);
+    h.settle().await;
+    h.handle
+        .file_action(h.abs_path("a.txt"), HunkAction::Accept)
+        .await
+        .expect("accept");
+
+    h.agent_write("a.txt", &c1.replace("9\n", "NINE\n"), 1);
+    h.settle().await;
+    let result = h
+        .handle
+        .file_action(h.abs_path("a.txt"), HunkAction::Reject)
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(h.disk("a.txt"), c1);
+}
+
+#[tokio::test]
+async fn reject_without_a_writer_fails_and_leaves_the_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (event_tx, _events) = mpsc::unbounded_channel();
+    let handle = HunkTrackerActor::spawn(
+        "no-writer".to_string(),
+        dir.path().to_path_buf(),
+        event_tx,
+        TrackingMode::AgentOnly,
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "agent\n").expect("write");
+    handle.record_agent_write(
+        path.clone(),
+        "agent\n".into(),
+        0,
+        Some("base\n".into()),
+        false,
+    );
+    let result = handle.file_action(path.clone(), HunkAction::Reject).await;
+    assert!(
+        matches!(&result, Err(HunkActionError::Failed { failures, .. }) if failures.len() == 1),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "agent\n");
+    assert_eq!(handle.get_all_hunks().await.len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reject_all_goes_on_past_a_file_it_cannot_change() {
+    let mut h = TestHarness::new();
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+    for name in names {
+        h.write_baseline(name, "base\n");
+        h.agent_write(name, "agent\n", 0);
+    }
+    h.settle().await;
+    let target = h.abs_path("target");
+    std::fs::write(&target, "agent\n").expect("write");
+    std::fs::remove_file(h.abs_path("c.txt")).expect("remove");
+    std::os::unix::fs::symlink(&target, h.abs_path("c.txt")).expect("link");
+
+    match h.handle.all_action(HunkAction::Reject).await {
+        Err(HunkActionError::Failed {
+            failures,
+            affected,
+            conflicts,
+            unknown_base,
+        }) => {
+            assert_eq!(affected.len(), 4);
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert_eq!(failures[0].0, h.abs_path("c.txt"));
+            assert!(failures[0].1.contains("symbolic link"), "{failures:?}");
+            assert!(conflicts.is_empty() && unknown_base.is_empty());
+        }
+        other => panic!("not a partial result: {other:?}"),
+    }
+    for name in names.into_iter().filter(|n| *n != "c.txt") {
+        assert_eq!(h.disk(name), "base\n", "{name}");
+    }
+    assert_eq!(std::fs::read_to_string(&target).expect("read"), "agent\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reject_of_a_path_that_became_a_pipe_fails_at_once() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", "base\n");
+    h.agent_write("a.txt", "agent\n", 0);
+    h.settle().await;
+    let path = h.abs_path("a.txt");
+    std::fs::remove_file(&path).expect("remove");
+    let made = Command::new("mkfifo").arg(&path).status().expect("mkfifo");
+    assert!(made.success());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        h.handle.file_action(path, HunkAction::Reject),
+    )
+    .await
+    .expect("must not wait for the pipe");
+    assert!(
+        matches!(result, Err(HunkActionError::Failed { .. })),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn forced_reject_that_writes_nothing_is_never_a_success() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", "base\n");
+    h.agent_write("a.txt", "agent\n", 0);
+    h.settle().await;
+    let accepted = h.handle.all_action(HunkAction::Accept).await;
+    assert!(accepted.is_ok(), "{accepted:?}");
+    for name in ["a.txt", "never-seen.txt"] {
+        let path = h.abs_path(name);
+        let hash = crate::types::content_hash(std::fs::read(&path).ok().as_deref());
+        let approved = vec![crate::types::RejectConflict {
+            path: path.clone(),
+            hash,
+        }];
+        let result = h.handle.force_reject(approved).await;
+        assert!(
+            matches!(&result, Err(HunkActionError::Failed { failures, .. })
+                if failures.len() == 1 && failures[0].0 == path
+                    && failures[0].1.contains("no agent change is left")),
+            "{name}: {result:?}"
+        );
+    }
+    assert_eq!(h.disk("a.txt"), "agent\n");
+}
+
+#[tokio::test]
+async fn reject_never_deletes_an_untracked_file_whose_old_bytes_are_unknown() {
+    let mut h = TestHarness::new();
+    let path = h.abs_path("latin1.txt");
+    std::fs::write(&path, "agent\n").expect("write");
+    // The tool could not report the old bytes: they were not UTF-8.
+    h.handle
+        .record_agent_write(path.clone(), "agent\n".into(), 0, None, false);
+    h.settle().await;
+    let hash = crate::types::content_hash(Some(b"agent\n"));
+    let approved = vec![crate::types::RejectConflict {
+        path: path.clone(),
+        hash,
+    }];
+    for result in [
+        h.handle.file_action(path.clone(), HunkAction::Reject).await,
+        h.handle.reject_all_sources(Some(path.clone())).await,
+        h.handle.reject_all_sources(None).await,
+        h.handle.force_reject(approved).await,
+    ] {
+        assert!(
+            matches!(&result, Err(HunkActionError::Refused { unknown_base, .. })
+                if *unknown_base == vec![path.clone()]),
+            "{result:?}"
+        );
+        assert_eq!(h.disk("latin1.txt"), "agent\n");
+    }
+}
+
+#[tokio::test]
+async fn the_watcher_event_of_a_rejects_own_write_is_not_a_user_edit() {
+    let mut h = TestHarness::new();
+    h.write_baseline("a.txt", TEN);
+    let edited = TEN.replace("2\n", "TWO\n").replace("8\n", "EIGHT\n");
+    h.agent_write("a.txt", &edited, 0);
+    h.settle().await;
+    let two = h
+        .get_all_hunks()
+        .await
+        .into_iter()
+        .find(|x| x.new_text == "TWO\n")
+        .expect("hunk for line 2");
+    assert!(h.reject_hunk(&two.id).await);
+    h.handle.handle_file_change(h.abs_path("a.txt"));
+    h.settle().await;
+    let hunks = h.get_all_hunks().await;
+    assert_eq!(hunks.len(), 1, "{hunks:?}");
+    assert!(hunks[0].source.is_agent_edit() && !hunks[0].user_touched);
+    let result = h.handle.all_action(HunkAction::Reject).await;
+    assert!(result.is_ok(), "{result:?}");
+    h.handle.handle_file_change(h.abs_path("a.txt"));
+    h.settle().await;
+    assert!(h.get_all_hunks().await.is_empty());
+    assert_eq!(h.disk("a.txt"), TEN);
+}
+
+#[tokio::test]
+async fn a_reject_after_the_tracker_is_gone_is_an_error() {
+    let gone = crate::HunkTrackerHandle::noop();
+    let path = PathBuf::from("/w/a.txt");
+    for result in [
+        gone.file_action(path.clone(), HunkAction::Reject).await,
+        gone.all_action(HunkAction::Reject).await,
+        gone.turn_action(0, HunkAction::Reject).await,
+        gone.reject_all_sources(None).await,
+        gone.reject_all_sources(Some(path.clone())).await,
+        gone.file_action(path.clone(), HunkAction::Accept).await,
+        gone.all_action(HunkAction::Accept).await,
+        gone.turn_action(0, HunkAction::Accept).await,
+        gone.force_reject(vec![crate::types::RejectConflict {
+            path,
+            hash: crate::types::content_hash(None),
+        }])
+        .await,
+    ] {
+        let Err(HunkActionError::Failed { failures, .. }) = result else {
+            panic!("nothing was changed: {result:?}");
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[0].1,
+            "Nothing was changed: this session does not track changes"
+        );
+    }
+}
+
+mod ownership;
+
+/// A git index cut shorter than its header plus checksum is skipped like an
+/// empty one. gix-index would panic slicing the checksum off; that aborts a
+/// release build, and here it would leave the stale cache in place.
+#[tokio::test]
+async fn a_truncated_index_is_skipped_like_an_empty_one() {
+    let temp = scoped_scan_fixture();
+    let index = temp.path().join(".git/index");
+    let whole = std::fs::read(&index).unwrap();
+    let mut actor = direct_actor(temp.path(), TrackingMode::AgentOnly);
+    for len in [1, 12, 20, 31] {
+        std::fs::write(&index, &whole).unwrap();
+        actor.refresh_git_dirty_cache(None).await;
+        assert!(
+            actor.git_dirty_cache.contains(Path::new("tracked.txt")),
+            "the whole index must show the dirty file, got {:?}",
+            actor.git_dirty_cache
+        );
+        std::fs::write(&index, &whole[..len]).unwrap();
+        actor.refresh_git_dirty_cache(None).await;
+        assert!(
+            actor.git_dirty_cache.is_empty(),
+            "a {len}-byte index must be skipped, not crash the scan; got {:?}",
+            actor.git_dirty_cache
+        );
+    }
 }

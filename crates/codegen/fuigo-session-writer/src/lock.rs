@@ -39,15 +39,21 @@ leader (`--leader`) to use it from several windows.";
 /// this only rides out a momentary hold, such as a starting window's `session_open_elsewhere` check.
 pub(crate) const CONTENDED_RETRY: Duration = Duration::from_millis(300);
 pub(crate) const CONTENDED_POLL: Duration = Duration::from_millis(10);
-/// How many passing lock errors in a row one session folder may have before its lock is given up for the process
-/// (as for a filesystem without locks), so an error that never clears is not retried, with a failing open, on every write.
+/// How many passing lock errors in a row one session folder may have before its lock is only retried once per
+/// [`TRANSIENT_COOLDOWN`], so an error that never clears is not retried, with a failing open, on every write. The lock is
+/// never given up for good: a descriptor limit or a momentary EIO clears, and the session must then be protected again.
 const MAX_TRANSIENT_FAILURES: u32 = 8;
+#[cfg(not(test))]
+const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const TRANSIENT_COOLDOWN: Duration = Duration::from_millis(200);
 
-/// Consecutive passing lock errors, by session directory.
-static TRANSIENT: LazyLock<Mutex<HashMap<PathBuf, u32>>> =
+/// Consecutive passing lock errors and the time of the last, by session directory.
+static TRANSIENT: LazyLock<Mutex<HashMap<PathBuf, (u32, std::time::Instant)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn transient_failures() -> MutexGuard<'static, HashMap<PathBuf, u32>> {
+pub(crate) fn transient_failures()
+-> MutexGuard<'static, HashMap<PathBuf, (u32, std::time::Instant)>> {
     TRANSIENT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -104,7 +110,23 @@ thread_local! {
     pub static FAIL_LOCK_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test seam: milliseconds the next lock-file open on this thread sleeps before it opens (a wedged mount).
+    pub static SLOW_LOCK_OPEN_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn slow_open_seam() {
+    let ms = SLOW_LOCK_OPEN_MS.with(|n| n.replace(0));
+    if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
 fn open_lock_file(session_dir: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(any(test, feature = "test-support"))]
+    slow_open_seam();
     #[cfg(any(test, feature = "test-support"))]
     if FAIL_LOCK_OPENS.with(|n| {
         let left = n.get();
@@ -136,7 +158,7 @@ pub async fn acquire(session_dir: &Path) -> Result<Option<SessionWriterLock>, He
     let key = key_for(session_dir);
     let deadline = tokio::time::Instant::now() + CONTENDED_RETRY;
     loop {
-        match try_acquire(session_dir, &key) {
+        match try_acquire_blocking(session_dir, &key).await {
             Attempt::Held(lock) => return Ok(Some(lock)),
             // Nothing held now; the writer's own attach retries a transient failure on its next mutating call.
             Attempt::Unlockable | Attempt::Transient => return Ok(None),
@@ -184,28 +206,80 @@ fn classify(session_dir: &Path, key: &Path, error: &std::io::Error) -> Attempt {
         return Attempt::Unlockable;
     }
     let mut failures = transient_failures();
-    let count = failures.entry(key.to_path_buf()).or_insert(0);
-    *count += 1;
-    if *count >= MAX_TRANSIENT_FAILURES {
-        failures.remove(key);
-        tracing::warn!(dir = %session_dir.display(), %error, "session writer lock keeps failing; giving up on it for this session");
-        return Attempt::Unlockable;
+    let entry = failures
+        .entry(key.to_path_buf())
+        .or_insert((0, std::time::Instant::now()));
+    entry.0 += 1;
+    entry.1 = std::time::Instant::now();
+    if entry.0 == MAX_TRANSIENT_FAILURES {
+        tracing::warn!(dir = %session_dir.display(), %error, "session writer lock keeps failing; retrying it only occasionally");
     }
     Attempt::Transient
 }
 
+/// [`try_acquire`] on a blocking thread: opening the lock file can stall for a long time on a wedged network mount,
+/// and an async caller must not park a runtime worker on it.
+pub(crate) async fn try_acquire_blocking(session_dir: &Path, key: &Path) -> Attempt {
+    let (dir, key) = (session_dir.to_path_buf(), key.to_path_buf());
+    // The test seams are thread-local: carry them to the blocking thread and back.
+    #[cfg(any(test, feature = "test-support"))]
+    let seams = (
+        FAIL_LOCK_OPENS.with(|n| n.get()),
+        SLOW_LOCK_OPEN_MS.with(|n| n.get()),
+    );
+    let joined = tokio::task::spawn_blocking(move || {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            FAIL_LOCK_OPENS.with(|n| n.set(seams.0));
+            SLOW_LOCK_OPEN_MS.with(|n| n.set(seams.1));
+        }
+        let attempt = try_acquire(&dir, &key);
+        #[cfg(any(test, feature = "test-support"))]
+        let left = (
+            FAIL_LOCK_OPENS.with(|n| n.get()),
+            SLOW_LOCK_OPEN_MS.with(|n| n.get()),
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        return (attempt, left);
+        #[cfg(not(any(test, feature = "test-support")))]
+        attempt
+    })
+    .await;
+    #[cfg(any(test, feature = "test-support"))]
+    return match joined {
+        Ok((attempt, left)) => {
+            FAIL_LOCK_OPENS.with(|n| n.set(left.0));
+            SLOW_LOCK_OPEN_MS.with(|n| n.set(left.1));
+            attempt
+        }
+        Err(_) => Attempt::Transient,
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
+    joined.unwrap_or(Attempt::Transient)
+}
+
 pub(crate) fn try_acquire(session_dir: &Path, key: &Path) -> Attempt {
+    if let Some(lock) = reenter(key) {
+        return Attempt::Held(lock);
+    }
+    if transient_failures().get(key).is_some_and(|(count, at)| {
+        *count >= MAX_TRANSIENT_FAILURES && at.elapsed() < TRANSIENT_COOLDOWN
+    }) {
+        return Attempt::Transient;
+    }
+    // Opened before `held()` is taken: a slow open (a wedged mount) must not stall every other session's acquire.
+    let file = match open_lock_file(session_dir) {
+        Ok(file) => file,
+        Err(error) => return classify(session_dir, key, &error),
+    };
     let mut held = held();
     if let Some(entry) = held.get_mut(key) {
+        // Another thread attached while this one opened; use its hold and drop this handle.
         entry.holders += 1;
         return Attempt::Held(SessionWriterLock {
             key: key.to_path_buf(),
         });
     }
-    let file = match open_lock_file(session_dir) {
-        Ok(file) => file,
-        Err(error) => return classify(session_dir, key, &error),
-    };
     match file.try_lock() {
         Ok(()) => {
             transient_failures().remove(key);
@@ -217,6 +291,16 @@ pub(crate) fn try_acquire(session_dir: &Path, key: &Path) -> Attempt {
         Err(std::fs::TryLockError::WouldBlock) => Attempt::Contended,
         Err(std::fs::TryLockError::Error(error)) => classify(session_dir, key, &error),
     }
+}
+
+/// Join this process's existing hold on `key`, if it has one.
+fn reenter(key: &Path) -> Option<SessionWriterLock> {
+    let mut held = held();
+    let entry = held.get_mut(key)?;
+    entry.holders += 1;
+    Some(SessionWriterLock {
+        key: key.to_path_buf(),
+    })
 }
 
 fn report_unlockable(session_dir: &Path, error: &std::io::Error) {
@@ -239,10 +323,9 @@ pub fn dir_open_elsewhere(session_dir: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    let held = held();
-    if held.contains_key(&key_for(session_dir)) {
-        return false;
-    }
+    // Opened (and the key resolved) before `held()` is taken: a wedged mount must not stall every other session.
+    #[cfg(any(test, feature = "test-support"))]
+    slow_open_seam();
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -250,6 +333,11 @@ pub fn dir_open_elsewhere(session_dir: &Path) -> bool {
     else {
         return false;
     };
+    let key = key_for(session_dir);
+    let held = held();
+    if held.contains_key(&key) {
+        return false;
+    }
     match file.try_lock() {
         Ok(()) => {
             let _ = file.unlock();

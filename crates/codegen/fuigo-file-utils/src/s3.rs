@@ -102,6 +102,21 @@ pub(crate) async fn build_s3_client(
     credentials_file: Option<&str>,
     endpoint_url: Option<&str>,
 ) -> anyhow::Result<aws_sdk_s3::Client> {
+    let sdk_config = s3_sdk_config(region, credentials_content, credentials_file).await?;
+    let mut builder =
+        aws_sdk_s3::config::Builder::from(&sdk_config).force_path_style(endpoint_url.is_some());
+    if let Some(url) = endpoint_url {
+        builder = builder.endpoint_url(url);
+    }
+    Ok(aws_sdk_s3::Client::from_conf(builder.build()))
+}
+
+/// The shared SDK configuration: inline or file credentials when given, otherwise the ambient AWS chain.
+async fn s3_sdk_config(
+    region: &str,
+    credentials_content: Option<&str>,
+    credentials_file: Option<&str>,
+) -> anyhow::Result<aws_config::SdkConfig> {
     let proxy_config = aws_smithy_http_client::proxy::ProxyConfig::from_env();
     let http_client = aws_smithy_http_client::Builder::new().build_with_connector_fn(
         move |settings, _runtime_components| {
@@ -134,23 +149,9 @@ pub(crate) async fn build_s3_client(
 
     if let Some(ref content) = resolved_content {
         config_loader = config_loader.credentials_provider(parse_aws_credentials(content)?);
-    } else if endpoint_url.is_some() {
-        config_loader = config_loader.credentials_provider(aws_sdk_s3::config::Credentials::new(
-            "test",
-            "test",
-            None,
-            None,
-            "fuigo-shell-test",
-        ));
     }
 
-    let sdk_config = config_loader.load().await;
-    let mut builder =
-        aws_sdk_s3::config::Builder::from(&sdk_config).force_path_style(endpoint_url.is_some());
-    if let Some(url) = endpoint_url {
-        builder = builder.endpoint_url(url);
-    }
-    Ok(aws_sdk_s3::Client::from_conf(builder.build()))
+    Ok(config_loader.load().await)
 }
 
 /// Static access-key credentials for presigning S3 URLs.
@@ -688,6 +689,22 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::sync::RwLock;
+
+    /// A custom endpoint must not replace the ambient AWS credential chain with fixed test credentials.
+    #[tokio::test]
+    async fn custom_endpoint_without_credentials_uses_the_ambient_chain() {
+        use aws_sdk_s3::config::ProvideCredentials as _;
+        let config = s3_sdk_config("us-east-1", None, None).await.unwrap();
+        if let Some(provider) = config.credentials_provider()
+            && let Ok(credentials) = provider.provide_credentials().await
+        {
+            assert_ne!(
+                credentials.access_key_id(),
+                "test",
+                "fixed test credentials were installed"
+            );
+        }
+    }
 
     /// In-progress multipart uploads: upload_id -> (key, parts: part_number -> bytes).
     type MultipartUploads = HashMap<String, (String, HashMap<i32, Vec<u8>>)>;

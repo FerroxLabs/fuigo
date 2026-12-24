@@ -122,3 +122,34 @@ async fn request_bounds_reject_oversized_headers_and_bodies() {
     );
     handle.shutdown().await.unwrap();
 }
+
+mod head_scan_cursor {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct OneByte(Vec<u8>, usize);
+
+    impl AsyncRead for OneByte {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.1 < self.0.len() {
+                buf.put_slice(&[self.0[self.1]]);
+                self.1 += 1;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn terminator_split_across_reads_is_found() {
+        let data = b"GET / HTTP/1.1\r\nHost: a\r\n\r\nBODY".to_vec();
+        let mut stream = OneByte(data, 0);
+        let (head, rest) = crate::request::read_head(&mut stream, 1024).await.unwrap();
+        assert_eq!(head, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        assert!(rest.is_empty());
+    }
+}

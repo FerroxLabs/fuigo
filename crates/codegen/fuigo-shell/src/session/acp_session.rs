@@ -1975,6 +1975,14 @@ mod managed_gateway_descriptor_tests {
 #[cfg(test)]
 #[path = "acp_session_tests/bang_controls_tests.rs"]
 mod bang_controls_tests;
+/// Edit diffs name the path the tool writes.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create files and symlinks in test-owned temp dirs"
+)]
+#[cfg(all(test, unix))]
+#[path = "acp_session_tests/edit_diff_path_tests.rs"]
+mod edit_diff_path_tests;
 /// ToolBridge must route file operations through the injected FileSystem, not direct disk I/O.
 /// When `.with_fs()` is dropped from the builder, tools fall back to LocalFs and ACP client-side enforcement stops working.
 #[cfg(test)]
@@ -2491,6 +2499,7 @@ mod chat_history_integrity_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/context_window_switch_tests.rs"]
 mod context_window_switch_tests;
+
 #[cfg(test)]
 #[path = "acp_session_tests/turn/disk_full_tests.rs"]
 mod disk_full_tests;
@@ -2500,6 +2509,9 @@ mod empty_response_retry_status_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/feedback_turn_lookup_tests.rs"]
 mod feedback_turn_lookup_tests;
+#[cfg(test)]
+#[path = "acp_session_tests/goal/goal_budget_count_tests.rs"]
+mod goal_budget_count_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/goal_latch_tests.rs"]
 mod goal_latch_tests;
@@ -2578,6 +2590,9 @@ mod media_gen_batch_limit_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/memory_config_tests.rs"]
 mod memory_config_tests;
+#[cfg(test)]
+#[path = "acp_session_tests/model_key_persist_tests.rs"]
+mod model_key_persist_tests;
 #[allow(
     clippy::disallowed_methods,
     reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"

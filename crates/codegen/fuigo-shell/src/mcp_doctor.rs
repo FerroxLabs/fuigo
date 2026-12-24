@@ -395,11 +395,38 @@ fn format_mcp_error(label: &str, err: &mcp_servers::McpError) -> Check {
             source.to_string(),
             "check command and permissions",
         ),
+        McpError::AuthRequired { .. } => Check::fail(
+            "sign-in required",
+            err.to_string(),
+            "run `fuigo mcp login <server>`",
+        ),
+        McpError::HandshakeFailed { .. }
+            if err.failure_kind() == fuigo_mcp::servers::McpFailureKind::NeedsAuth =>
+        {
+            Check::fail(
+                "sign-in required",
+                err.to_string(),
+                "run `fuigo mcp login <server>`",
+            )
+        }
         McpError::HandshakeFailed { source, .. } => {
             Check::fail("handshake failed", source.to_string(), "check server logs")
         }
         _ => Check::fail(label, err.to_string(), "check server logs"),
     }
+}
+
+/// Fuigo has no legacy SSE client: an `sse` server is spoken to over streamable HTTP, so a server that only offers
+/// the old two-endpoint SSE protocol fails the handshake. Say so instead of "check server logs".
+fn legacy_sse_hint(transport: &str, mut check: Check) -> Check {
+    if transport == "sse" && !check.passed && check.label == "handshake failed" {
+        check.hint = Some(
+            "Fuigo talks streamable HTTP to `sse` servers; a legacy SSE-only server fails here. \
+             Point `url` at its streamable HTTP endpoint (often `/mcp`) or bridge it with a stdio proxy"
+                .to_string(),
+        );
+    }
+    check
 }
 
 // ── Per-server orchestration ────────────────────────────────────
@@ -449,7 +476,7 @@ async fn check_server(
             checks.push(check);
             match check_handshake(&client).await {
                 Err(check) => {
-                    checks.push(check);
+                    checks.push(legacy_sse_hint(&transport, check));
                 }
                 Ok((service, check)) => {
                     checks.push(check);
@@ -987,6 +1014,27 @@ pub fn print_report(report: &DoctorReport) {
 mod tests {
     use super::*;
     use mcp_servers::McpError;
+
+    #[test]
+    fn auth_required_points_at_mcp_login() {
+        let check = format_mcp_error(
+            "handshake failed",
+            &McpError::AuthRequired {
+                server: "linear".into(),
+            },
+        );
+        assert_eq!(check.label, "sign-in required");
+        assert!(check.hint.as_deref().unwrap().contains("fuigo mcp login"));
+    }
+
+    #[test]
+    fn legacy_sse_handshake_failure_explains_the_transport() {
+        let failed = || Check::fail("handshake failed", "boom", "check server logs");
+        let sse = legacy_sse_hint("sse", failed());
+        assert!(sse.hint.as_deref().unwrap().contains("streamable HTTP"));
+        let http = legacy_sse_hint("http", failed());
+        assert_eq!(http.hint.as_deref(), Some("check server logs"));
+    }
 
     #[test]
     fn timeout_gets_specific_hint() {

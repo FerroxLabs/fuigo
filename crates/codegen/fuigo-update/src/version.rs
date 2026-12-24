@@ -199,6 +199,43 @@ async fn fetch_npm_version(channel: &str, npm_registry: Option<&str>) -> Result<
     fetch_npm_tag("latest", npm_registry).await
 }
 
+/// The latest version from the npm registry's dist-tags over HTTPS, without running npm: for a global another package
+/// manager owns, where npm may be absent. Alpha takes the greater of `alpha` and `latest`, as [`fetch_npm_version`] does.
+/// A registry that needs credentials is not asked (the client refuses userinfo URLs).
+pub async fn fetch_registry_version(channel: &str, npm_registry: Option<&str>) -> Result<String> {
+    let base = npm_registry
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or("https://registry.npmjs.org");
+    let url = format!(
+        "{}/-/package/{NPM_PACKAGE}/dist-tags",
+        base.trim_end_matches('/')
+    );
+    let client =
+        fuigo_extra_ca::public_download::PublicDownloadClient::new(Duration::from_secs(10))?;
+    // Errors never echo the URL: a registry URL can carry a token.
+    let resp = client
+        .get(&url)
+        .await
+        .map_err(|e| anyhow::anyhow!("npm registry request failed: {e}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!("npm registry answered HTTP {}", resp.status());
+    }
+    let tags: std::collections::HashMap<String, Value> = serde_json::from_str(&resp.text().await?)?;
+    let tag = |t: &str| {
+        tags.get(t)
+            .and_then(Value::as_str)
+            .filter(|v| semver::Version::parse(v).is_ok())
+            .map(str::to_string)
+    };
+    let latest =
+        tag("latest").ok_or_else(|| anyhow::anyhow!("npm registry has no latest version"))?;
+    match tag("alpha") {
+        Some(alpha) if channel == "alpha" => semver_max(&alpha, &latest),
+        _ => Ok(latest),
+    }
+}
+
 /// Test-only entry point: invokes the private [`fetch_npm_tag`] for tests that swap in a fake `npm` via PATH.
 #[doc(hidden)]
 pub async fn fetch_npm_tag_for_test(tag: &str, npm_registry: Option<&str>) -> Result<String> {
@@ -415,8 +452,14 @@ pub(crate) fn npm_error_summary(stderr: &str) -> String {
     if out.len() < line.len() {
         out.push('…');
     }
+    if matches!(code, Some("E401" | "E403" | "ENEEDAUTH")) {
+        out.push_str(NPM_CREDENTIALS_NEXT_STEP);
+    }
     out
 }
+
+/// Appended when the registry rejected the credentials: what to do, and that nothing changed.
+const NPM_CREDENTIALS_NEXT_STEP: &str = " Check your npm login or registry token (`npm whoami`), then run `fuigo update` again. Your installed version is unchanged.";
 
 /// Test-only entry point: [`npm_view_version`] with an explicit bound.
 #[doc(hidden)]
@@ -446,6 +489,8 @@ pub async fn fetch_gh_release_version(channel: &str) -> Result<String> {
 /// a newer line is not pushed out of the window by later releases of older lines (Astra P110 r1 #5); `gh` pages
 /// the query, so a repository with few releases costs one request.
 const GH_RELEASE_LIST_LIMIT: &str = "1000";
+/// Deadline for `gh release list`, which a stalled network would otherwise hold open for ever.
+const GH_RELEASE_LIST_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// The highest version among the releases `gh release list` returned, not the newest created one
 /// (R110 U2): an older-line release created later (a hotfix, a backfill) must never become "latest".
@@ -473,11 +518,21 @@ async fn fetch_gh_release_latest(exclude_pre: bool) -> Result<String> {
     if exclude_pre {
         args.push("--exclude-pre-releases");
     }
-    let mut cmd = Command::new("gh");
-    cmd.args(&args).stdin(std::process::Stdio::null());
+    let mut cmd = Command::new(crate::npm_command::trusted_program("gh")?);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     fuigo_tools::util::detach_command(&mut cmd);
     cmd.envs(fuigo_tools::util::pager_env());
-    let output = cmd.output().await?;
+    let output =
+        match crate::npm_command::run_tree_bounded(&mut cmd, GH_RELEASE_LIST_TIMEOUT).await? {
+            crate::npm_command::Bounded::Done(output) => output,
+            crate::npm_command::Bounded::TimedOut => anyhow::bail!(
+                "gh release list did not answer within {} s",
+                GH_RELEASE_LIST_TIMEOUT.as_secs()
+            ),
+        };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -838,7 +893,7 @@ npm error A complete log of this run can be found in: C:\\Users\\a\\npm-cache\\_
         let forbidden = "npm error code E403\nnpm error 403 403 Forbidden - GET https://m.example/fuigo\nnpm error 403 In most cases";
         assert_eq!(
             npm_error_summary(forbidden),
-            "E403: 403 Forbidden - GET https://m.example/fuigo"
+            format!("E403: 403 Forbidden - GET https://m.example/fuigo{NPM_CREDENTIALS_NEXT_STEP}")
         );
         assert_eq!(
             npm_error_summary("npm ERR! code E404\nnpm ERR! 404 Not Found - GET x"),
@@ -849,6 +904,20 @@ npm error A complete log of this run can be found in: C:\\Users\\a\\npm-cache\\_
         let long = format!("npm error code X\nnpm error {}", "y".repeat(400));
         let got = npm_error_summary(&long);
         assert!(got.chars().count() <= 301 && !got.contains('\n'), "{got}");
+    }
+
+    /// A rejected npm login says what to do next and that the installed version is unchanged.
+    #[test]
+    fn npm_credential_errors_name_the_next_step() {
+        for code in ["E401", "E403", "ENEEDAUTH"] {
+            let got = npm_error_summary(&format!("npm error code {code}\nnpm error nope"));
+            assert!(got.starts_with(&format!("{code}: nope")), "{got}");
+            assert!(
+                got.contains("npm login") && got.contains("unchanged"),
+                "{got}"
+            );
+        }
+        assert!(!npm_error_summary("npm error code E404\nnpm error gone").contains("unchanged"));
     }
 
     #[test]

@@ -452,6 +452,34 @@ matching `[features]` keys and a requirements pin still decide on their own, on 
 session with `startupHints.nonInteractive` never makes these calls. When several clients share a session, one that
 declares it is enough.
 
+## Client capability: `fuigo/partialCost`
+
+A model call can be cut. It counts as cut from the moment its request is sent until its usage is recorded, so a call that
+is cancelled, times out or loses its connection is cut even if no response had begun, and so is one that ended without a
+usage report. A retry may have succeeded since. A request the provider refused with an HTTP error status, or that could
+not connect, is not cut. The provider may have charged for a cut call, so the turn may have cost more than Fuigo can
+count. A call whose reply reported its usage but was not accepted (it was empty, ran out of output tokens before an
+answer, or was cancelled before it was recorded) is marked the same way, with that usage counted. So is the call of a
+`prompt` hook that timed out or broke off.
+
+A client that can show such an amount says so on `initialize`:
+
+```json
+{
+  "clientCapabilities": { "_meta": { "fuigo/partialCost": true } }
+}
+```
+
+Usage objects that include a cut call (`_meta.usage` of a prompt result, `data.promptUsage` of a prompt error, `usage`
+of the live `turn_completed` update and of `fuigo/session/usage`) then have `usageIsIncomplete: true` and
+`costIsPartial: true`, with the tokens and the `costUsdTicks` that are known. `modelUsage` rows are marked the same way.
+A missing `costUsdTicks` means the cost is unknown, not zero. When the count is incomplete for another reason as well,
+such as a subagent still running, no cost is sent.
+
+Anything but `true` counts as no, and usage then leaves cut calls out without a mark, as in earlier versions. Behind a
+leader each client gets the form it asked for. Stored sessions keep the form without cut calls, so a replayed
+`turn_completed` has it too.
+
 ## Initialize `_meta`: `fuigo/permissionPrompts`
 
 Fuigo sends `session/request_permission` to clients it recognises (its own TUI, web, desktop and IDE extensions). Any
@@ -613,6 +641,10 @@ try {
 | `fuigo/models/list` | extension method | List models |
 | `fuigo/commands/list` | extension method | List slash commands |
 | `fuigo/interject` | extension method | Add a message to a running turn |
+| `projectTrusted` | `session/prompt` response `_meta` | `true` when the folder was trusted both when the prompt was received and when the turn ended. Present on turns that ran the model; treat a missing value as not trusted |
+
+The `_fuigo/hooks/list` extension method lists a session's hooks. Its reply carries `projectTrusted`, whether the
+session's folder is trusted at the time of the call.
 
 #### ACP registry terminal sign-in
 

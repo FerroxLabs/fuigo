@@ -795,7 +795,8 @@ fn write_in_place(target: &Path, contents: &[u8]) -> std::io::Result<()> {
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                // `target` is already resolved: a link there now was swapped in
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
                 .open(target)
             {
                 Err(e)

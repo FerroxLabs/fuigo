@@ -36,6 +36,15 @@ impl Classification {
     pub fn is_terminal(&self) -> bool {
         matches!(self.action, Action::Stop | Action::Pause)
     }
+    /// Whether the prompt it ends also holds later non-user wakes. A reply Flux cut short for its own reasons ends
+    /// that request for good, but the session carries on with whatever wakes it next.
+    pub fn holds_wakes(&self) -> bool {
+        self.is_terminal()
+            && !matches!(
+                self.reason.as_str(),
+                "replyEnded" | "billingDegraded" | "waitOver"
+            )
+    }
     pub fn refresh_eligible(&self, status: u16, refreshable: bool) -> bool {
         refreshable
             && status == 401
@@ -63,16 +72,48 @@ pub const FINAL_ORDER: &[(&str, &str)] = &[
     ("monthly_cap", "spendCap"),
     ("daily_cap", "spendCap"),
     ("hourly_burn_limit", "hourly"),
+    // Cloud home refusals and reply endings that the same request can never get past.
+    ("cloud_home_key_revoked", "homeKey"),
+    ("cloud_home_key_malformed", "homeKey"),
+    ("cloud_home_stopped", "homeStopped"),
+    ("cloud_home_ip_refused", "homeIpRefused"),
+    ("cloud_home_unfunded", "homeUnfunded"),
+    ("cloud_home_call_too_large", "callTooLarge"),
+    ("provider_silent", "replyEnded"),
+    ("reply_time_limit", "replyEnded"),
+    ("cloud_home_billing_identity_missing", "homeKey"),
+    ("conflicting_credentials", "homeKey"),
+    ("elevation_not_available_for_cloud_home", "homeRefused"),
+    ("cost_unbounded", "callTooLarge"),
+    ("memory_unavailable_for_cloud_home", "homeRefused"),
 ];
 pub const TRANSIENT: &[&str] = &[
     "batch_concurrency",
     "batch_rate",
     "billing_system_degraded",
+    "cloud_home_billing_gate_off",
+    "cloud_home_busy",
+    "cloud_home_gate_disabled",
+    "cloud_home_gate_unavailable",
+    "cloud_home_state_lost",
     "key_rate_limit",
     "model_cooling_down",
     "provider_rate_limited",
     "tier_rpm_limit",
 ];
+/// Flux refusals worth only a few attempts in all: a quick resend rarely gets past them, and a stream Flux
+/// cannot meter gets the same answer every time.
+pub const BOUNDED: &[&str] = &[
+    "billing_system_degraded",
+    "cloud_home_billing_gate_off",
+    "cloud_home_gate_disabled",
+    "cloud_home_gate_unavailable",
+    "cloud_home_state_lost",
+    "provider_rate_limited",
+];
+pub const BOUNDED_ATTEMPTS: u32 = 3;
+/// Mid-reply this code ends the reply for good; sending it again is the user's choice.
+const MID_REPLY_FINAL: &str = "billing_system_degraded";
 const OVERRIDE_TEXT: &[(&[&str], &str)] = &[
     (
         &["Free tier monthly allowance exhausted. Upgrade to Builder"],
@@ -168,8 +209,42 @@ pub struct Signals {
     pub wait: Option<u64>,
     pub hold_header: bool,
 }
+/// Known Flux codes that take the ordinary path of their status; known so that they beat a stale header.
+pub const KNOWN: &[&str] = &["media_busy", "recent_stops", "too_many_home_replies"];
+/// Names that decide only from Flux's code field. A Flux that sends no code may still put one in the old `error`
+/// field or the header; that refusal keeps the handling of its status.
+const CODE_ONLY: &[&str] = &[
+    "cloud_home_billing_gate_off",
+    "cloud_home_billing_identity_missing",
+    "cloud_home_busy",
+    "cloud_home_call_too_large",
+    "cloud_home_gate_disabled",
+    "cloud_home_gate_unavailable",
+    "cloud_home_ip_refused",
+    "cloud_home_key_malformed",
+    "cloud_home_key_revoked",
+    "cloud_home_state_lost",
+    "cloud_home_stopped",
+    "cloud_home_unfunded",
+    "conflicting_credentials",
+    "cost_unbounded",
+    "elevation_not_available_for_cloud_home",
+    "memory_unavailable_for_cloud_home",
+    "provider_silent",
+    "reply_time_limit",
+];
+pub(crate) fn is_code_only(c: &str) -> bool {
+    CODE_ONLY.contains(&c)
+}
+/// Names that no Flux put in the code field before it had one for every refusal.
+fn is_new(c: &str) -> bool {
+    is_code_only(c) || KNOWN.contains(&c)
+}
 fn vocab(c: &str) -> bool {
-    FINAL_ORDER.iter().any(|(k, _)| *k == c) || TRANSIENT.contains(&c) || c == "concurrency"
+    FINAL_ORDER.iter().any(|(k, _)| *k == c)
+        || TRANSIENT.contains(&c)
+        || c == "concurrency"
+        || KNOWN.contains(&c)
 }
 fn codes(values: impl IntoIterator<Item = Option<String>>) -> Vec<String> {
     let mut out = Vec::new();
@@ -179,6 +254,55 @@ fn codes(values: impl IntoIterator<Item = Option<String>>) -> Vec<String> {
         }
     }
     out
+}
+/// The known code in the field Flux keeps for it: `provider_specific_fields.code` on chat, `error.code` elsewhere.
+/// Where `error.code` and an older field name two different long-known codes, the older field still wins.
+fn code_field(e: &Value) -> Option<String> {
+    let p = &e["provider_specific_fields"];
+    let pe = &p["error"];
+    slug(&p["code"]).filter(|c| vocab(c)).or_else(|| {
+        slug(&e["code"]).filter(|c| {
+            let agrees = |v: &Value| slug(v).is_none_or(|old| old == *c || !vocab(&old));
+            vocab(c) && (is_new(c) || [&e["error"], pe, &pe["state"]].into_iter().all(agrees))
+        })
+    })
+}
+/// The code slots of an error object, in reading order. With a known code the old `error` field is not read.
+fn body_codes(e: &Value) -> [Option<String>; 9] {
+    let pe = &e["provider_specific_fields"]["error"];
+    let named = code_field(e);
+    let old = |v: &Value| slug(v).filter(|_| named.is_none());
+    [
+        named.clone(),
+        slug(&e["state"]),
+        old(&e["error"]),
+        slug(&e["code"]).filter(|c| !is_status(c)),
+        slug(&e["type"]),
+        old(pe),
+        slug(&pe["state"]),
+        slug(&pe["type"]),
+        old(&pe["error"]),
+    ]
+}
+/// The known codes that decide. A known code field beats the header; without one, [`CODE_ONLY`] names do not count.
+fn read_codes(
+    named: Option<&str>,
+    held: Option<String>,
+    body: impl IntoIterator<Item = Option<String>>,
+) -> Vec<String> {
+    if named.is_some() {
+        return codes(body);
+    }
+    let mut all = codes([held].into_iter().chain(body));
+    all.retain(|c| !is_code_only(c));
+    all
+}
+/// Whether `code` says all there is to say, so that words in its text cannot turn it into something else.
+fn code_beats_text(code: &str) -> bool {
+    code == "cloud_home_busy" || BOUNDED.contains(&code) || KNOWN.contains(&code)
+}
+fn is_status(code: &str) -> bool {
+    code.bytes().all(|b| b.is_ascii_digit())
 }
 fn header<'a>(headers: &'a Value, name: &str) -> Option<&'a Value> {
     headers
@@ -213,40 +337,47 @@ pub fn extract(
         })
         .or_else(|| text_wait(&text, now))
         .map(|w| w.clamp(1, 7200));
+    let named = code_field(e);
     Signals {
         endpoint: endpoint.into(),
         status,
-        codes: codes([
+        codes: read_codes(
+            named.as_deref(),
             header(headers, "x-flux-hold-reason").and_then(slug),
-            slug(&e["state"]),
-            slug(&e["error"]),
-            slug(&e["code"]),
-            slug(&e["type"]),
-            slug(pe),
-            slug(&pe["state"]),
-            slug(&pe["type"]),
-            slug(&pe["error"]),
-        ]),
+            body_codes(e),
+        ),
         limit: slug(&e["limit"])
             .or_else(|| slug(&p["limit"]))
             .or_else(|| slug(&pe["limit"])),
-        text,
+        text: if named.as_deref().is_some_and(code_beats_text) {
+            String::new()
+        } else {
+            text
+        },
         wait,
         hold_header: header(headers, "x-flux-hold-reason").is_some(),
     }
 }
 pub fn from_upstream(u: &UpstreamError, text: &str, now: DateTime<Utc>) -> Signals {
+    let named = u.client_hold.code.as_deref().filter(|c| vocab(c));
     Signals {
         endpoint: "resp".into(),
         status: u.http_status.unwrap_or(0),
-        codes: codes(
-            [u.hold_reason.clone()]
-                .into_iter()
-                .chain(u.codes.iter().cloned().map(Some))
-                .chain([u.state.clone(), u.code.clone(), u.error_type.clone()]),
+        codes: read_codes(
+            named,
+            u.hold_reason.clone(),
+            u.codes.iter().cloned().map(Some).chain([
+                u.state.clone(),
+                u.code.clone(),
+                u.error_type.clone(),
+            ]),
         ),
         limit: u.limit.clone(),
-        text: text.into(),
+        text: if named.is_some_and(code_beats_text) {
+            String::new()
+        } else {
+            text.into()
+        },
         wait: u
             .retry_after_s
             .or_else(|| text_wait(text, now))
@@ -369,6 +500,74 @@ pub fn decide_for_request(s: &Signals, flux_routed: bool) -> Classification {
     decide(s)
 }
 
+/// The attempt cap for a Flux refusal in [`BOUNDED`], for Flux-routed requests only.
+pub fn bounded_attempts(u: &UpstreamError) -> Option<u32> {
+    named_code(u)
+        .is_some_and(|c| BOUNDED.contains(&c))
+        .then_some(BOUNDED_ATTEMPTS)
+}
+
+/// The known Flux code a Flux-routed refusal carries in its code field.
+pub fn named_code(u: &UpstreamError) -> Option<&str> {
+    u.client_hold
+        .code
+        .as_deref()
+        .filter(|c| u.flux_routed && vocab(c))
+}
+
+/// The wait a coded refusal states, in full: a resend inside it cannot get through. A provider's rate limit is
+/// left out, as its hint can be hours.
+pub fn stated_wait(u: &UpstreamError) -> Option<std::time::Duration> {
+    named_code(u).filter(|c| code_beats_text(c) && *c != "provider_rate_limited")?;
+    let class = u.classification();
+    u.limit_retry_after_s
+        .or(u.retry_after_s)
+        // The wait can also come from the text ("Retry in 120s"); only a backoff's is never a default.
+        .or_else(|| match class.action {
+            Action::Backoff => class.wait.parse().ok(),
+            _ => None,
+        })
+        .filter(|secs| *secs > 0)
+        .map(std::time::Duration::from_secs)
+}
+
+/// The wait a capped session counts: [`stated_wait`], and a provider's own rate-limit hint as well.
+pub fn capped_wait(u: &UpstreamError) -> Option<std::time::Duration> {
+    stated_wait(u).or_else(|| {
+        (named_code(u) == Some("provider_rate_limited"))
+            .then(|| u.limit_retry_after_s.or(u.retry_after_s))
+            .flatten()
+            .filter(|secs| *secs > 0)
+            .map(std::time::Duration::from_secs)
+    })
+}
+
+/// A reply that a Flux code ended mid-stream: [`MID_REPLY_FINAL`] is final here although it is transient before a reply.
+pub fn end_mid_reply(mut u: UpstreamError) -> UpstreamError {
+    if u.flux_routed && u.codes.iter().any(|c| c == MID_REPLY_FINAL) {
+        u.classification = Some(Classification {
+            reason: "billingDegraded".into(),
+            action: Action::Stop,
+            wait: "-".into(),
+        });
+    }
+    u
+}
+
+/// Most of a coded refusal's own stated waits, in a row with no answer between, that a capped session waits.
+pub const STATED_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// A refusal whose next stated wait would pass [`STATED_WAIT_CAP`]: final here, with its own code and text, and it
+/// does not hold later wakes.
+pub fn end_wait_over(mut u: UpstreamError) -> UpstreamError {
+    u.classification = Some(Classification {
+        reason: "waitOver".into(),
+        action: Action::Stop,
+        wait: "-".into(),
+    });
+    u
+}
+
 impl Classification {
     pub fn pass() -> Self {
         Self {
@@ -405,30 +604,30 @@ pub fn fuigo_upstream(status: u16, headers: &Value, body: &Value) -> UpstreamErr
     let e = &body["error"];
     let p = &e["provider_specific_fields"];
     let pe = &p["error"];
-    let code = slug(&e["error"])
+    let named = code_field(e);
+    // Without a code the client reads "other" for a name that only the code field may set.
+    let shown = |c: String| {
+        if named.is_none() && is_new(&c) {
+            "other".to_owned()
+        } else {
+            c
+        }
+    };
+    let code = named
+        .clone()
+        .or_else(|| slug(&e["error"]))
         .or_else(|| slug(pe))
         .or_else(|| slug(&pe["state"]))
         .or_else(|| slug(&pe["type"]))
-        .or_else(|| slug(&e["code"]).filter(|s| !s.chars().all(char::is_numeric)));
+        .or_else(|| slug(&e["code"]).filter(|s| !s.chars().all(char::is_numeric)))
+        .map(shown);
     let resets = if json_truthy(&e["resets_at"]) {
         &e["resets_at"]
     } else {
         &p["resets_at"]
     };
     let mut all_codes = Vec::new();
-    for code in [
-        slug(&e["state"]),
-        slug(&e["error"]),
-        slug(&e["code"]).filter(|c| !c.bytes().all(|b| b.is_ascii_digit())),
-        slug(&e["type"]),
-        slug(pe),
-        slug(&pe["state"]),
-        slug(&pe["type"]),
-        slug(&pe["error"]),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    for code in body_codes(e).into_iter().flatten().map(shown) {
         if !all_codes.contains(&code) {
             all_codes.push(code);
         }
@@ -436,7 +635,10 @@ pub fn fuigo_upstream(status: u16, headers: &Value, body: &Value) -> UpstreamErr
     UpstreamError {
         flux_routed: true,
         classification: None,
-        client_hold: Default::default(),
+        client_hold: crate::error::ClientHold {
+            code: named.clone(),
+            ..Default::default()
+        },
         codes: all_codes,
         http_status: Some(status),
         error_type: slug(&e["type"]).or_else(|| {
@@ -445,9 +647,11 @@ pub fn fuigo_upstream(status: u16, headers: &Value, body: &Value) -> UpstreamErr
                 .filter(|s| crate::upstream_vocab::LITELLM_EXCEPTIONS.contains(s))
                 .map(str::to_owned)
         }),
-        state: slug(&e["state"]),
+        state: slug(&e["state"]).map(shown),
         code,
-        hold_reason: header(headers, "x-flux-hold-reason").and_then(slug),
+        hold_reason: header(headers, "x-flux-hold-reason")
+            .and_then(slug)
+            .map(shown),
         limit: slug(&e["limit"])
             .or_else(|| slug(&p["limit"]))
             .or_else(|| slug(&pe["limit"])),
@@ -500,6 +704,11 @@ pub struct PromptSM {
     pub side: usize,
     pub refreshes: usize,
     pub resubmits: usize,
+    /// The terminal state came from a refusal that does not hold later wakes ([`Classification::holds_wakes`]).
+    pub wake_exempt: bool,
+    /// The session was opened by a client other than our own terminal screen, so stated waits are capped
+    /// ([`STATED_WAIT_CAP`]); such a client gives up on a turn that stays silent for 120 s.
+    pub wait_capped: bool,
     pub violations: Vec<String>,
 }
 impl PromptSM {
@@ -513,6 +722,8 @@ impl PromptSM {
             side: 0,
             refreshes: 0,
             resubmits: 0,
+            wake_exempt: false,
+            wait_capped: false,
             violations: vec![],
         }
     }
@@ -590,6 +801,7 @@ impl PromptSM {
         };
         if kind == "refresh_resubmit" {
             self.state = PromptState::Terminal;
+            self.wake_exempt = false;
             return;
         }
         if result.is_terminal() {
@@ -601,6 +813,7 @@ impl PromptSM {
             } else {
                 PromptState::Terminal
             };
+            self.wake_exempt = self.state == PromptState::Terminal && !result.holds_wakes();
         }
     }
     pub fn verdict(&self) -> (&str, usize, &str) {

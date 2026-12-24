@@ -160,7 +160,10 @@ async fn deliver_local(
     watch: bool,
 ) -> DeliveryOutcome {
     use super::conn::InboxHost;
-    let host = super::directory::ConnHost::new(inbox.directory().clone());
+    let host = super::directory::ConnHost::new(
+        inbox.directory().clone(),
+        super::directory::Origin::InProcess,
+    );
     host.peer_hello(inbox.host_id());
     host.send_watched(to, envelope, watch).await
 }

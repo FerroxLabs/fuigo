@@ -215,10 +215,21 @@ fn walkdir_recurse(
 /// Execute worktree creation. This is a blocking operation.
 pub(crate) fn execute_create_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResult> {
     let source = plan.source.clone();
+    let dirty = matches!(
+        plan.working_tree,
+        crate::WorkingTreeMode::PreserveWorkingTree
+    );
     let start = std::time::Instant::now();
     let result = execute_create_worktree_dispatch(plan)?;
     crate::metrics::record_grove_wt_create(result.resolved_strategy, start.elapsed());
     record_main_repo_marker(&source, &result.worktree_path);
+    crate::start_record::record_start_state(
+        &result.worktree_path,
+        crate::start_record::StartState::MadeFrom {
+            source: &source,
+            dirty,
+        },
+    );
     Ok(result)
 }
 
@@ -258,6 +269,13 @@ fn execute_create_worktree_dispatch(plan: WorktreePlan) -> Result<CreateWorktree
 
     match &plan.creation_mode {
         CreationMode::Linked | CreationMode::Standalone => {
+            // An untrusted source gets no worktree from any strategy: the snapshot fast paths below are refused here
+            // like the copy fallbacks they precede.
+            if let Ok(source_root) = git::find_worktree_root(&plan.source)
+                && !fuigo_tty_utils::repo_exec_allowed(&source_root)
+            {
+                return Err(fuigo_tty_utils::RepoUntrusted { dir: source_root }.into());
+            }
             // Track why fast paths were skipped so the copy fallback error
             // (if any) includes context about what was tried first.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -938,6 +956,7 @@ fn execute_copy_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResult> {
     // Get modified files from source (for dirty state preservation or clean modes).
     // This runs in parallel with worktree creation conceptually, but since we're sync now,
     // we run it after worktree add for simplicity (the worktree add is typically fast).
+    let _destination = fuigo_sandbox::prepare_worktree_add(&source, Some(&dest));
     git::worktree_add_no_checkout(&source, &dest_str, &git_ref)?;
     tracing::debug!(elapsed = ?start.elapsed(), "git worktree add --no-checkout complete");
 
@@ -1164,6 +1183,15 @@ fn execute_standalone_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResul
         return Err(fuigo_tty_utils::RepoUntrusted { dir: source_root }.into());
     }
 
+    // The clean modes skip the source's dirty files, so they need the scan before the copy. Run it before anything is
+    // created: a scan that fails (a damaged index) then leaves no partial `dest` and no copy thread behind.
+    let clean_scan = match &working_tree {
+        WorkingTreeMode::PreserveWorkingTree => None,
+        WorkingTreeMode::CleanTracked | WorkingTreeMode::CleanAll => {
+            Some(git::get_modified_files(&source_root)?)
+        }
+    };
+
     // Ensure parent and dest directories exist.
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| {
@@ -1232,8 +1260,8 @@ fn execute_standalone_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResul
     let modified_scan_handle;
     let mut dirty_files_report = None;
 
-    match &working_tree {
-        WorkingTreeMode::PreserveWorkingTree => {
+    match clean_scan {
+        None => {
             // Modified files are only needed for the background index stat update,
             // not the copy itself — start the scan in a background thread. On an
             // early return its handle is dropped (detached); harmless, as the
@@ -1256,9 +1284,8 @@ fn execute_standalone_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResul
                     .context("failed to spawn modified files scan thread")?,
             );
         }
-        WorkingTreeMode::CleanTracked | WorkingTreeMode::CleanAll => {
-            // Need modified files before copy to skip them.
-            let modified_result = git::get_modified_files(&source_root)?;
+        Some(modified_result) => {
+            // Scanned above, before `dest` existed; the copy skips these.
             let modified_files_in_source = Arc::new(modified_result.paths);
             dirty_files_report = Some(modified_result.report);
             modified_files_for_skip = Some(Arc::clone(&modified_files_in_source));
@@ -1476,6 +1503,7 @@ fn execute_git_checkout_worktree(plan: WorktreePlan) -> Result<CreateWorktreeRes
     // Run `git -c checkout.workers=N worktree add --detach <dest> <ref>`.
     // checkout.workers enables parallel checkout so git populates the
     // working tree using multiple threads.
+    let _destination = fuigo_sandbox::prepare_worktree_add(&source_root, Some(dest));
     let output = git::checkout::git_command_judged(&source_root)?
         .arg("-c")
         .arg(format!("checkout.workers={workers}"))
@@ -1614,6 +1642,44 @@ mod tests {
         // the removal path nor the orphan scanner treats this as a live worktree.
         assert!(dest.symlink_metadata().is_err(), "symlink must be removed");
         assert!(!meta_path.exists(), "metadata must be removed");
+    }
+
+    /// A clean-mode standalone create whose source index is damaged fails with that error and leaves no `dest`.
+    #[test]
+    fn standalone_clean_create_with_a_damaged_index_fails_and_leaves_no_dest() {
+        fuigo_test_utils::require_git!();
+        use fuigo_test_utils::git::{git_commit_all, init_git_repo};
+
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        init_git_repo(&source);
+        std::fs::write(source.join("f.txt"), "x").unwrap();
+        git_commit_all(&source, "init");
+        std::fs::write(source.join(".git/index"), b"not an index").unwrap();
+        let dest = tmp.path().join("dest");
+        let plan = WorktreePlan {
+            source: source.clone(),
+            dest: dest.clone(),
+            git_ref: "HEAD".to_string(),
+            parallelism: 1,
+            channel_buffer: 16,
+            working_tree: WorkingTreeMode::CleanAll,
+            ignored_files: IgnoredFilesMode::Skip,
+            ignored_parallelism: 1,
+            creation_mode: crate::CreationMode::Standalone,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            btrfs_delegate: None,
+            worktree_id: crate::worktree::plan::worktree_id_from_path(&dest),
+            nfs: None,
+        };
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute_standalone_worktree(plan)
+        }))
+        .expect("a damaged index must not panic")
+        .expect_err("a damaged index must fail the dirty scan");
+        assert!(format!("{error:#}").contains("is damaged"), "{error:#}");
+        assert!(!dest.exists(), "partial dest left behind: {dest:?}");
     }
 
     /// Build a `WorktreePlan` whose delegate is the recording mock, for driving

@@ -93,8 +93,10 @@ pub enum CwdScope {
 pub(crate) fn cwd_match_keys(cwd: &str) -> Vec<String> {
     let trimmed = cwd.trim_end_matches('/');
     let mut keys = vec![trimmed.to_owned()];
-    if let Ok(real) = dunce::canonicalize(trimmed) {
-        let real = real.to_string_lossy().trim_end_matches('/').to_owned();
+    if let Ok(real) = dunce::canonicalize(fuigo_paths::path_from_key(trimmed)) {
+        let real = fuigo_paths::path_key(&real)
+            .trim_end_matches('/')
+            .to_owned();
         if real != keys[0] {
             keys.push(real);
         }
@@ -226,7 +228,7 @@ pub(crate) async fn fetch_lanes(
         } else {
             retain_matching_cwd(&mut remote, &exact_keys);
         }
-        local.retain(|s| Path::new(&s.info.cwd).is_absolute());
+        local.retain(|s| s.info.cwd_path().is_absolute());
     }
     // `fuigo --resume <uuid>` resolves across every cwd
     // Promote an exact UUID hit from any local directory into the lane before merge filters

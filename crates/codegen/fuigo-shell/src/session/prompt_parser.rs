@@ -1,7 +1,8 @@
 use crate::session::user_message::user_query;
 use agent_client_protocol::{self as acp, ImageContent};
 use fuigo_workspace::file_system::{
-    FileReference, open_before_check, read_same_file, render_embedded_resource, render_file_bytes,
+    FileReference, open_before_check, oversize_stub, read_same_file_lines,
+    render_embedded_resource, render_file_bytes, same_file_len,
 };
 use fuigo_workspace::permission::{AccessKind, Decision, PermissionHandle};
 use serde::Deserialize;
@@ -179,16 +180,28 @@ pub(crate) async fn parse_prompt_with_skills(
             }
             continue;
         }
-        let bytes = match (target, opened) {
+        let read = match (target, opened) {
             (Some(target), Some(opened)) => {
-                tokio::task::spawn_blocking(move || read_same_file(&target, opened))
-                    .await
-                    .ok()
-                    .flatten()
+                let mention = file_ref.clone();
+                let lines = file_ref.start_line.zip(file_ref.end_line);
+                // A whole-file mention of a huge file is stubbed from its size (once it is the checked file), unread.
+                tokio::task::spawn_blocking(move || {
+                    match same_file_len(&target, &opened)
+                        .and_then(|len| oversize_stub(&mention, len))
+                    {
+                        Some(stub) => Err(stub),
+                        None => Ok(read_same_file_lines(&target, opened, lines)),
+                    }
+                })
+                .await
+                .unwrap_or(Ok(None))
             }
-            _ => None,
+            _ => Ok(None),
         };
-        let rendered_file = render_file_bytes(&file_ref, bytes, is_cursor);
+        let rendered_file = match read {
+            Ok(bytes) => render_file_bytes(&file_ref, bytes, is_cursor),
+            Err(stub) => Some(stub),
+        };
         let success = rendered_file.is_some();
         tracing::info_span!("at_mention", mention_type = "file", success).in_scope(|| {});
         if let Some(rendered_file) = rendered_file {
@@ -355,13 +368,24 @@ Below are some potentially helpful/relevant pieces of information for figuring o
 /// This only maps the typed text to a path.
 /// Reading it still happens only for a human-typed prompt (`file_expansion_allowed`), exactly as for an absolute `@/path` today.
 fn resolve_reference_path(raw: &str, working_directory: &Path, home: Option<&Path>) -> PathBuf {
+    resolve_reference_path_for(raw, working_directory, home, cfg!(windows))
+}
+
+fn resolve_reference_path_for(
+    raw: &str,
+    working_directory: &Path,
+    home: Option<&Path>,
+    windows: bool,
+) -> PathBuf {
     let raw = match raw.strip_prefix('!') {
         Some(rest) if !rest.is_empty() && !working_directory.join(raw).exists() => rest,
         _ => raw,
     };
     let expanded = match (raw, home) {
         ("~", Some(home)) => home.to_path_buf(),
-        (_, Some(home)) if raw.starts_with("~/") => home.join(&raw[2..]),
+        (_, Some(home)) if raw.starts_with("~/") || (windows && raw.starts_with("~\\")) => {
+            home.join(&raw[2..])
+        }
         _ => PathBuf::from(raw),
     };
     working_directory.join(expanded)
@@ -395,7 +419,8 @@ fn collect_file_references(message: &str) -> Vec<String> {
         }
         let rest = &message[start..];
         let token = rest.split_whitespace().next().unwrap_or("");
-        if !token.is_empty() {
+        // The same reference twice attaches the file once
+        if !token.is_empty() && !paths.iter().any(|p| p == token) {
             paths.push(token.to_string());
         }
         i = start + token.len().max(1);
@@ -527,6 +552,16 @@ fn render_open_files(paths: &[String]) -> String {
 )]
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_backslash_home_prefix_expands_on_windows_only() {
+        use std::path::Path;
+        let (wd, home) = (Path::new("/work"), Path::new("/home/u"));
+        let resolve =
+            |windows| super::resolve_reference_path_for("~\\a.txt", wd, Some(home), windows);
+        assert_eq!(resolve(true), home.join("a.txt"));
+        assert_eq!(resolve(false), wd.join("~\\a.txt"));
+    }
+
     use super::*;
     /// Assemble a `render_message` result into a flat string for test assertions.
     fn assemble(parts: (String, String), is_cursor: bool) -> String {
@@ -631,6 +666,11 @@ mod tests {
     fn test_collect_multiple_references() {
         let tokens = collect_file_references("check @foo.rs and @bar/baz.rs");
         assert_eq!(tokens, vec!["foo.rs", "bar/baz.rs"]);
+    }
+    #[test]
+    fn test_collect_repeated_reference_once() {
+        let tokens = collect_file_references("diff @a.rs against @b.rs then @a.rs and @a.rs:1-2");
+        assert_eq!(tokens, vec!["a.rs", "b.rs", "a.rs:1-2"]);
     }
     #[test]
     fn test_collect_reference_with_line_range() {
@@ -1258,6 +1298,51 @@ mod tests {
                     assert!(
                         images.is_empty() && notices.len() == 1,
                         "{path}: {notices:?}"
+                    );
+                }
+            })
+            .await;
+    }
+    /// A whole-file mention of a huge file (sparse, 1 GiB) attaches the size stub without reading the file; a line
+    /// range of it still attaches those lines.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_huge_file_mention_is_stubbed_unread() {
+        /// The bytes this process has read so far (`rchar`), where the platform tells.
+        fn bytes_read_by_process() -> Option<u64> {
+            let io = std::fs::read_to_string("/proc/self/io").ok()?;
+            io.lines()
+                .find_map(|line| line.strip_prefix("rchar: "))?
+                .trim()
+                .parse()
+                .ok()
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let huge = std::fs::File::create(dir.path().join("huge.log")).unwrap();
+                std::io::Write::write_all(&mut &huge, b"FIRST_LINE_MARKER\n").unwrap();
+                huge.set_len(1 << 30).unwrap();
+                let gate = read_gate_rules(dir.path(), false, true, &[]);
+                let parsed = parse_text(dir.path(), &gate, "see @huge.log").await;
+                let assembled = parsed.assemble();
+                assert!(
+                    assembled.contains(r#"skipped="true""#)
+                        && !assembled.contains("FIRST_LINE_MARKER"),
+                    "{assembled}"
+                );
+                let before = bytes_read_by_process();
+                let parsed = parse_text(dir.path(), &gate, "see @huge.log:1").await;
+                assert!(
+                    parsed.assemble().contains("1→FIRST_LINE_MARKER"),
+                    "a line range is read"
+                );
+                // Only up to the end line is read, not the 1 GiB file (other tests share the counter: a loose bound).
+                if let (Some(before), Some(after)) = (before, bytes_read_by_process()) {
+                    assert!(
+                        after - before < 256 << 20,
+                        "a ranged mention read {} bytes",
+                        after - before
                     );
                 }
             })

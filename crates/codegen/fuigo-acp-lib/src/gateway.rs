@@ -105,31 +105,117 @@ pub type AcpClientGatewayReceiver = AcpGatewayReceiver<acp::ClientSide, acp::Cli
 pub type AcpClientGatewaySender = AcpGatewaySender<acp::ClientSide>;
 
 /// The message as JSON for the debug log: without the model-switch confirm token in its `_meta` (a single-use secret),
-/// and with every sign-in URL (it carries the OAuth state) replaced.
+/// and with every sign-in URL (it carries the OAuth state) and credential replaced.
 fn loggable<T: Serialize>(message: &T) -> serde_json::Value {
     let mut value = serde_json::to_value(message).unwrap_or_default();
     if let Some(meta) = value.get_mut("_meta").and_then(|m| m.as_object_mut()) {
         meta.remove("fuigo/modelSwitchConfirm");
     }
-    redact_auth_urls(&mut value);
+    redact_secrets(&mut value);
     value
 }
 
-fn redact_auth_urls(value: &mut serde_json::Value) {
+/// Whether a field of this name holds a secret: a sign-in URL (`authUrl` from the MCP server status push, `auth_url`
+/// from the reply of Fuigo's own sign-in), an API key or token (`fuigo/setApiKey`, `fuigo/getApiKey`,
+/// `fuigo/auth/getBearerToken`, `authenticate` `_meta["fuigo/apiKey"]`), or an MCP server's `env` and `headers`.
+fn is_secret_field(name: &str) -> bool {
+    let name = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "authurl"
+            | "auth_url"
+            | "key"
+            | "apikey"
+            | "api_key"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "authorization"
+            | "password"
+            | "secret"
+            | "env"
+            | "headers"
+    ) || name.starts_with("bearer")
+}
+
+fn redact_secrets(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(fields) => {
-            for (key, field) in fields {
-                // `authUrl`: the MCP server status push; `auth_url`: the reply of Fuigo's own sign-in.
-                if matches!(key.as_str(), "authUrl" | "auth_url") {
+            let server = is_mcp_server_entry(fields);
+            for (key, field) in fields.iter_mut() {
+                // An absent value (`"key": null`) stays visible: it tells that no key was set.
+                if is_secret_field(key) && !field.is_null() {
                     *field = "[redacted]".into();
+                } else if key == "code" && field.is_string() {
+                    // The code pasted into `fuigo/auth/submit_code`; a numeric error code stays.
+                    *field = "[redacted]".into();
+                } else if key == "url"
+                    && let Some(url) = field.as_str()
+                {
+                    *field = redact_url(url).into();
+                } else if key == "args"
+                    && server
+                    && let Some(args) = field.as_array()
+                {
+                    *field = format!("<{} args redacted>", args.len()).into();
+                } else if key == "mcpServers"
+                    && let Some(servers) = field.as_array_mut()
+                {
+                    // Each entry is a server's, whatever its shape (an ACP stdio server has no `type`).
+                    for server in servers {
+                        if let Some(args) = server.get_mut("args")
+                            && let Some(count) = args.as_array().map(Vec::len)
+                        {
+                            *args = format!("<{count} args redacted>").into();
+                        }
+                        redact_secrets(server);
+                    }
                 } else {
-                    redact_auth_urls(field);
+                    redact_secrets(field);
                 }
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_auth_urls),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_secrets),
         _ => {}
     }
+}
+
+/// An MCP server's entry: its `args` can carry a credential (`postgresql://user:pass@host`), unlike a terminal's.
+fn is_mcp_server_entry(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+    matches!(
+        fields.get("type").and_then(|t| t.as_str()),
+        Some("stdio" | "http" | "sse" | "managedGateway")
+    ) && (fields.contains_key("command") || fields.contains_key("url"))
+}
+
+/// `url` without its user info, query and fragment, which can carry a credential (`?apiKey=`, `user:pass@`).
+fn redact_url(url: &str) -> String {
+    let (base, cut_tail) = match url.find(['?', '#']) {
+        Some(end) => (&url[..end], true),
+        None => (url, false),
+    };
+    let (scheme, rest) = base.split_once("://").unwrap_or(("", base));
+    let host_start = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(host_start);
+    let (authority, cut_user) = match authority.rfind('@') {
+        Some(at) => (&authority[at + 1..], true),
+        None => (authority, false),
+    };
+    let mut out = if scheme.is_empty() {
+        String::new()
+    } else {
+        format!("{scheme}://")
+    };
+    if cut_user {
+        out.push_str("[redacted]@");
+    }
+    out.push_str(authority);
+    out.push_str(path);
+    if cut_tail {
+        out.push_str("?[redacted]");
+    }
+    out
 }
 
 fn before_request<T: AcpRequest>(args: &AcpArgs<T>, tracing: bool) -> Option<String> {

@@ -109,6 +109,22 @@ fn open_owner_only_with(
     Ok(file)
 }
 
+/// Whether `path` is non-empty and does not end in a newline.
+fn tail_is_torn(path: &Path) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let mut last = [0u8; 1];
+    len > 0
+        && file.seek(SeekFrom::Start(len - 1)).is_ok()
+        && file.read_exact(&mut last).is_ok()
+        && last[0] != b'\n'
+}
+
 impl EventWriter {
     /// Open the session's `events.jsonl` through its writer (owner-only, created if missing). Every clone of the
     /// returned writer holds a clone of `writer` until it drops.
@@ -120,7 +136,13 @@ impl EventWriter {
                 e
             })
             .ok()
-            .map(Sink::Session);
+            .map(|log| {
+                // A writer that died mid-line left no newline; end it so the next event is not merged into it.
+                if tail_is_torn(log.path()) {
+                    let _ = log.write_all(b"\n");
+                }
+                Sink::Session(log)
+            });
         Self::with_sink(sink)
     }
 
@@ -285,6 +307,27 @@ mod tests {
     where
         EventWriter: Send + Sync + Clone,
     {
+    }
+
+    /// A torn last line (a writer that died mid-line) must not swallow the next event the reopened writer emits.
+    #[test]
+    fn reopened_writer_does_not_merge_into_a_torn_last_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(EVENTS_FILE), b"{\"type\":\"turn_sta").unwrap();
+        let writer =
+            SessionWriter::try_claim("events-torn-test".to_owned(), dir.path()).expect("claim");
+        EventWriter::open(&writer).emit(Event::TurnEnded {
+            outcome: TurnOutcomeLabel::Completed,
+            cancellation_category: None,
+            cancellation_context: None,
+        });
+        let text = std::fs::read_to_string(dir.path().join(EVENTS_FILE)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(lines[1]).is_ok(),
+            "{text}"
+        );
     }
 
     /// P113 (CIE-01): both writers pass every string through the sent-credential scrub, nested JSON included, and the

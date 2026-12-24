@@ -288,7 +288,13 @@ impl ChatStateActor {
     pub(super) fn push_message(&mut self, item: ConversationItem) {
         let count_in_delta = !matches!(item, ConversationItem::Assistant(_));
         if count_in_delta {
-            let estimated_tokens = super::state::estimate_item_tokens(&item);
+            let mut estimated_tokens = super::state::estimate_item_tokens(&item);
+            // `estimate_item_tokens` leaves tool-result images out (request estimates add them separately), so a
+            // turn heavy with images would otherwise pass preflight and then overflow at the provider.
+            if let ConversationItem::ToolResult(tr) = &item {
+                estimated_tokens +=
+                    fuigo_token_estimation::estimate_image_tokens(tr.images.len() as u64);
+            }
             self.state.estimated_tokens_since_model += estimated_tokens;
             tracing::debug!(
                 item_kind = item_kind_str(&item),
@@ -529,11 +535,7 @@ impl ChatStateActor {
         api_duration_ms: Option<u64>,
         cost_usd_ticks: Option<i64>,
     ) {
-        let model_key = match model_id.as_deref() {
-            Some(id) if !id.is_empty() => id,
-            _ => self.state.sampling_config.model.as_str(),
-        }
-        .to_owned();
+        let model_key = self.usage_model_key(model_id);
         self.state
             .prompt_usage
             .get_or_insert_default()
@@ -544,6 +546,27 @@ impl ChatStateActor {
             api_duration_ms,
             cost_usd_ticks,
         );
+    }
+
+    fn usage_model_key(&self, model_id: Option<String>) -> String {
+        model_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| self.state.sampling_config.model.clone())
+    }
+
+    pub(super) fn record_cut_model_call(
+        &mut self,
+        model_id: Option<String>,
+        unrecorded: Option<&fuigo_sampling_types::AttemptAccounting>,
+    ) {
+        let model_key = self.usage_model_key(model_id);
+        self.state
+            .prompt_usage
+            .get_or_insert_default()
+            .record_cut_call(&model_key, unrecorded);
+        self.state
+            .session_usage
+            .record_cut_call(&model_key, unrecorded);
     }
 
     pub(super) fn record_subagent_usage(

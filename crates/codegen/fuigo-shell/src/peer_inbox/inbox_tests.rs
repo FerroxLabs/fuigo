@@ -19,7 +19,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use super::conn::{ConnError, InboxHost, serve_one};
 use super::dial::{DialError, Locations, dial, try_hello};
-use super::directory::{ConnHost, PeerDirectory};
+use super::directory::{ConnHost, Origin, PeerDirectory};
 use super::inbox::{PeerInbox, StartOptions};
 use super::reap::{LOCATOR_NAME, remove_row};
 use super::{CheckedDir, Disabled, read_locator, update_locator};
@@ -1280,7 +1280,7 @@ async fn a_delivery_is_one_channel_send_so_a_cancelled_send_is_whole_or_absent()
     }))
     .await
     .unwrap();
-    let host = ConnHost::new(dir);
+    let host = ConnHost::new(dir, Origin::InProcess);
     let r = serve_one(
         server,
         Hello::new(hid("0123456789abcdef0123456789abcdef")),

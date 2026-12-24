@@ -401,6 +401,7 @@ async fn rewind_cancels_detached_image_strip_before_it_runs() {
                 rewind_actor
                     .handle_rewind(RewindRequest {
                         approved_conflicts: None,
+                        keep_conflicts: vec![],
                         target_prompt_index: 1,
                         force: true,
                         mode: RewindMode::ConversationOnly,
@@ -467,6 +468,7 @@ async fn rejected_rewind_preserves_queued_image_strip() {
                 rewind_actor
                     .handle_rewind(RewindRequest {
                         approved_conflicts: None,
+                        keep_conflicts: vec![],
                         target_prompt_index: usize::MAX,
                         force: true,
                         mode: RewindMode::ConversationOnly,
@@ -585,6 +587,7 @@ async fn failed_compaction_replay_preserves_queued_image_strip() {
                 rewind_actor
                     .handle_rewind(RewindRequest {
                         approved_conflicts: None,
+                        keep_conflicts: vec![],
                         target_prompt_index: 1,
                         force: true,
                         mode: RewindMode::ConversationOnly,

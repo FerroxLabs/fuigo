@@ -190,6 +190,17 @@ pub(crate) fn copy_parallel(
                 .map(|ft| ft.is_symlink())
                 .unwrap_or(false);
 
+            // Opening a FIFO with no writer blocks the worker for good, and a device can read forever. A socket is left
+            // to the copy, which fails on it as it always has (a tracked socket aborts the create).
+            #[cfg(unix)]
+            if file_type.as_ref().is_some_and(|ft| {
+                use std::os::unix::fs::FileTypeExt as _;
+                ft.is_fifo() || ft.is_char_device() || ft.is_block_device()
+            }) {
+                files_skipped.fetch_add(1, Ordering::Relaxed);
+                return WalkState::Continue;
+            }
+
             let kind = if is_dir {
                 CopyEntryKind::Dir
             } else if is_symlink {
@@ -384,6 +395,40 @@ mod tests {
         assert!(dest.path().join("file2.txt").exists());
         assert!(dest.path().join("subdir/file3.txt").exists());
         assert_eq!(result.copied_paths.len(), 4); // 3 files + 1 dir
+    }
+
+    /// An untracked FIFO in the source must be skipped; opening it for reading would block a copy worker forever.
+    #[cfg(unix)]
+    #[test]
+    fn test_copy_parallel_skips_a_fifo() {
+        let src = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+        std::fs::write(src.path().join("file.txt"), "x").unwrap();
+        let fifo = std::ffi::CString::new(src.path().join("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (src_path, dest_path) = (src.path().to_path_buf(), dest.path().to_path_buf());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let config = ParallelCopyConfig {
+                num_workers: 2,
+                channel_buffer: 64,
+                respect_gitignore: false,
+                ..Default::default()
+            };
+            let _ = tx.send(copy_parallel(
+                &src_path,
+                &dest_path,
+                config,
+                CancellationToken::new(),
+            ));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("copy hung on a FIFO")
+            .unwrap();
+        assert_eq!(result.stats.files_copied, 1);
+        assert!(!dest.path().join("pipe").exists());
     }
 
     #[test]

@@ -834,8 +834,10 @@ fn load_definitions_from_dir(
         Err(_) => return,
     };
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    // Sorted so the agent list (rendered into the task tool description) and the same-name winner do not follow directory order.
+    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
@@ -1051,6 +1053,27 @@ mod tests {
         let names: Vec<_> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(names.contains(&"test-agent"));
         assert!(names.contains(&"another"));
+    }
+
+    #[test]
+    fn dir_agents_load_in_file_name_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("agents");
+        fs::create_dir_all(&dir).unwrap();
+        let names: Vec<String> = (0..24).map(|i| format!("agent-{i:02}")).collect();
+        for name in names.iter().rev() {
+            write_agent_file(&dir, &format!("{name}.md"), name, "d");
+        }
+        let mut defs = Vec::new();
+        load_definitions_from_dir(
+            &dir,
+            AgentScope::Project,
+            &mut defs,
+            &mut std::collections::HashSet::new(),
+            &mut SkillWalk::follow_links(),
+        );
+        let got: Vec<_> = defs.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(got, names);
     }
 
     #[test]

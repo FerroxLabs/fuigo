@@ -10,7 +10,9 @@
 // is in use: that failure keeps the existing file and the launch goes on.
 // A destination that is a symlink or not a regular file is left alone.
 //
-// Returns true when destPath holds a usable binary afterwards.
+// Returns true when destPath holds the vendored binary afterwards (written, or already identical),
+// 'kept' when it holds an existing file that could not be replaced with it (usable, but not this
+// payload), and false when there is nothing usable.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -31,17 +33,18 @@ function readVendored(brotliPath, binaryPath) {
 function installVendorBinary(brotliPath, binaryPath, destPath) {
     let st = null;
     try { st = fs.lstatSync(destPath); } catch {}
+    const kept = st !== null && 'kept';
     if (st && !st.isFile()) {
         debug(`${destPath} is not a regular file, left as is`);
-        return true;
+        return 'kept';
     }
     let data;
-    try { data = readVendored(brotliPath, binaryPath); } catch { return st !== null; }
-    if (data === null) return st !== null;
+    try { data = readVendored(brotliPath, binaryPath); } catch { return kept; }
+    if (data === null) return kept;
     // An empty vendored file is a broken package, never a newer binary: it must not replace a good one.
     if (data.length === 0) {
         debug(`vendored binary is empty, ${st ? 'keeping the existing file' : 'nothing installed'}`);
-        return st !== null;
+        return kept;
     }
     if (st && st.size === data.length) {
         try {
@@ -58,7 +61,7 @@ function installVendorBinary(brotliPath, binaryPath, destPath) {
         return true;
     } catch (e) {
         debug(`could not replace ${destPath} (${e.code ?? e.message}), keeping the existing file`);
-        return st !== null;
+        return kept;
     } finally {
         // Only a temp file this call created is removed ('wx' fails when the name already exists).
         if (created) { try { fs.unlinkSync(tmp); } catch {} }
@@ -163,22 +166,26 @@ function classifyGlobal(pkgBinDir, ctx) {
     const xdgConfig = env.XDG_CONFIG_HOME || (home ? join(home, '.config') : '');
     const xdgData = env.XDG_DATA_HOME || (home ? join(home, '.local', 'share') : '');
     const voltaHome = env.VOLTA_HOME || (win ? local && join(local, 'Volta') : home && join(home, '.volta'));
+    // [manager, store]; the manager is reported in ctx.manager when the answer is 'other'.
     const others = [
         // Yarn classic: `yarn global dir`
-        win ? local && join(local, 'Yarn', 'Data', 'global') : xdgConfig && join(xdgConfig, 'yarn', 'global'),
-        !win && home && join(home, '.yarn', 'global'),
+        ['yarn', win ? local && join(local, 'Yarn', 'Data', 'global') : xdgConfig && join(xdgConfig, 'yarn', 'global')],
+        ['yarn', !win && home && join(home, '.yarn', 'global')],
         // pnpm: $PNPM_HOME, else the per-OS default
-        env.PNPM_HOME,
-        win ? local && join(local, 'pnpm') : (ctx.platform === 'darwin' && home ? join(home, 'Library', 'pnpm') : xdgData && join(xdgData, 'pnpm')),
+        ['pnpm', env.PNPM_HOME],
+        ['pnpm', win ? local && join(local, 'pnpm') : (ctx.platform === 'darwin' && home ? join(home, 'Library', 'pnpm') : xdgData && join(xdgData, 'pnpm'))],
         // bun
-        env.BUN_INSTALL ? join(env.BUN_INSTALL, 'install', 'global') : home && join(home, '.bun', 'install', 'global'),
+        ['bun', env.BUN_INSTALL ? join(env.BUN_INSTALL, 'install', 'global') : home && join(home, '.bun', 'install', 'global')],
         // Volta keeps each global package in its own image
-        voltaHome && join(voltaHome, 'tools', 'image', 'packages'),
-    ].filter(Boolean);
+        ['volta', voltaHome && join(voltaHome, 'tools', 'image', 'packages')],
+    ].filter(([, o]) => o);
     const marked = locations.map(fwd);
-    if (locations.some((l) => others.some((o) => within(l, o)))
-        || marked.some((m) => /\/(pnpm|yarn)\/global\//.test(m) || /\/yarn\/data\/global\//.test(m)
-            || m.includes('/.bun/install/global/') || m.includes('/volta/tools/image/packages/'))) {
+    const markers = [['pnpm', /\/pnpm\/global\//], ['yarn', /\/yarn\/(data\/)?global\//], ['bun', /\/\.bun\/install\/global\//],
+        ['volta', /\/volta\/tools\/image\/packages\//]];
+    const manager = others.find(([, o]) => locations.some((l) => within(l, o)))?.[0]
+        ?? markers.find(([, re]) => marked.some((m) => re.test(m)))?.[0];
+    if (manager) {
+        ctx.manager = manager;
         return 'other';
     }
 
@@ -288,9 +295,9 @@ function npmrcPrefix(text, env, home) {
 const NPM_ROOT_TIMEOUT_MS = 5000;
 const NPM_ROOT_CACHE_MAX = 64;
 
-// Per-user cache files outside the package, most preferred first. Never under ~/.fuigo: a
-// project-local copy must not create Fuigo's home.
-function userNpmRootCacheFiles() {
+// Per-user cache directories outside the package, most preferred first. Never under ~/.fuigo: a
+// project-local copy must not create Fuigo's home. Check each with secureEntry before use.
+function userCacheDirs() {
     const env = process.env;
     const dirs = [];
     if (process.platform === 'win32') {
@@ -303,7 +310,11 @@ function userNpmRootCacheFiles() {
     try { uid = typeof process.getuid === 'function' ? String(process.getuid()) : os.userInfo().username; } catch {}
     // The tmpdir is shared and world-writable: only usable where we can verify ownership.
     if (typeof process.getuid === 'function') dirs.push(path.join(os.tmpdir(), `fuigo-${uid}`));
-    return dirs.map((d) => path.join(d, 'fuigo-npm-root.json'));
+    return dirs;
+}
+
+function userNpmRootCacheFiles() {
+    return userCacheDirs().map((d) => path.join(d, 'fuigo-npm-root.json'));
 }
 
 // lstat is injectable so tests can simulate another owner without needing root.
@@ -366,7 +377,8 @@ function writeNpmRootCache(pkgDir, key, roots) {
     return false;
 }
 
-function globalInstallKind(pkgBinDir) {
+// `out.manager` names the package manager of an 'other' global (pnpm, yarn, bun, volta).
+function globalInstallKind(pkgBinDir, out = {}) {
     const realOf = (x) => { try { return fs.realpathSync(x); } catch { return x; } };
     const env = process.env;
     const home = os.homedir();
@@ -401,15 +413,19 @@ function globalInstallKind(pkgBinDir) {
         if (cached) return cached;
         let out = '';
         try {
+            // cwd is the user's home, never the launch directory: on Windows the shell would run an
+            // npm.cmd from the current directory before the one on PATH.
             out = cp.execFileSync(win ? 'npm.cmd' : 'npm', ['root', '-g'], {
-                encoding: 'utf8', timeout: NPM_ROOT_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'], shell: win,
+                encoding: 'utf8', timeout: NPM_ROOT_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'], shell: win, cwd: home,
             }).trim().split(/\r?\n/).pop();
         } catch { return []; }
         if (!out) return [];
         writeNpmRootCache(pkgDir, key, [out]);
         return [out];
     };
-    return classifyGlobal(pkgBinDir, ctx);
+    const kind = classifyGlobal(pkgBinDir, ctx);
+    out.manager = ctx.manager ?? null;
+    return kind;
 }
 
 // "X.Y.Z[-pre]" -> comparable parts, or null when it is not a version.
@@ -483,6 +499,6 @@ function missingGlibcLoader(ctx = { platform: process.platform, arch: process.ar
 }
 
 module.exports = {
-    installVendorBinary, ensureFuigoHome, installStamp, STAMP_NAME,
+    installVendorBinary, ensureFuigoHome, installStamp, STAMP_NAME, userCacheDirs, secureEntry,
     globalInstallKind, npmRootCacheHooks, classifyGlobal, globalPrefixes, npmrcPrefix, parseVersion, compareVersions, canonicalVersion, missingGlibcLoader,
 };

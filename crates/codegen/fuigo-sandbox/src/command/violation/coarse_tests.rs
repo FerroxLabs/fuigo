@@ -741,3 +741,35 @@ fn denial_text_with_unsafe_characters_is_escaped_and_never_proposed_as_a_path() 
         super::as_path_token("/tmp/ok", false)
     );
 }
+
+/// What git printed on macOS when a write-denied tracked file (a hook's target) stopped it: the path is relative to the
+/// top of the working tree, wherever git ran, and has no `./`. It is read when it names a protected file and only then.
+#[test]
+fn a_relative_path_git_names_is_read_when_it_is_protected() {
+    let ws = Path::new(CWD);
+    let mut policy = workspace_policy(ws);
+    let lines = [
+        "error: unable to unlink old 'scripts/hook.sh': Operation not permitted\nfatal: Could not reset index file to revision 'two'.\n",
+        "warning: unable to unlink 'scripts/hook.sh': Operation not permitted\nerror: unable to write file 'scripts/hook.sh' mode 100644: Operation not permitted\n",
+    ];
+    for line in lines {
+        assert_eq!(
+            Some(unknown(line.trim())),
+            decode_coarse(line, ws, &policy),
+            "unprotected: {line}"
+        );
+    }
+    policy.protected = vec![crate::command::protected::Protected::Path {
+        path: ws.join("scripts/hook.sh"),
+    }];
+    let expected = write(&format!("{CWD}/scripts/hook.sh"));
+    for line in lines {
+        for cwd in [ws.to_path_buf(), ws.join("sub")] {
+            assert_eq!(
+                Some(expected.clone()),
+                decode_coarse(line, &cwd, &policy),
+                "{line}"
+            );
+        }
+    }
+}

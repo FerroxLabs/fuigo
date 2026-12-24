@@ -118,6 +118,9 @@ pub struct AcpConnection {
     /// In-process mode shares the agent's instance (single token cache); leader mode builds a dedicated one off the same local `auth.json`.
     /// Either way it resolves a fresh bearer per request via the refresh chain.
     pub auth_manager: std::sync::Arc<fuigo_shell::auth::AuthManager>,
+    /// Leader mode: the command-line flags that have no effect there, one note each. Printed to stderr before the TUI
+    /// takes the screen, so the TUI shows them too. Empty for an in-process agent, which applies every flag.
+    pub leader_flag_notes: Vec<String>,
 }
 
 /// CLI flags that affect agent configuration, threaded from PagerArgs.
@@ -166,6 +169,9 @@ pub struct ConnectFlags {
     /// CLI permission rules from the --allow and --deny flags.
     /// Not supported in leader mode (agent config is set at leader startup).
     pub permission_rules: Vec<fuigo_workspace::permission::types::PermissionRule>,
+    /// Whether `--allow`/`--deny` were given at all, including rules that did not parse (and so are not in
+    /// `permission_rules`): leader mode applies none of them and must say so.
+    pub cli_permission_flags: bool,
     /// Built-in tools to allow, from `--tools`. Not supported in leader mode (agent config is set at leader startup).
     pub cli_tools: Option<Vec<String>>,
     /// Built-in tools to remove, from `--disallowed-tools`. Not supported in leader mode.
@@ -278,6 +284,7 @@ pub async fn connect(cancel: &CancellationToken, flags: ConnectFlags) -> Result<
         session_recap_available,
         feedback_trace_offer,
         auth_manager,
+        leader_flag_notes: Vec::new(),
     })
 }
 
@@ -326,7 +333,7 @@ pub async fn connect_via_leader(
 
     // These flags are baked into the agent at startup
     // In leader mode the agent is already running, so per-client overrides cannot be applied
-    warn_unsupported_leader_flags(&flags);
+    let leader_flag_notes = warn_unsupported_leader_flags(&flags);
 
     apply_config_writes(&flags);
 
@@ -446,13 +453,15 @@ pub async fn connect_via_leader(
         session_recap_available,
         feedback_trace_offer,
         auth_manager,
+        leader_flag_notes,
     })
 }
 
 /// Warn about flags that only take effect in direct-spawn mode.
 ///
 /// In leader mode the agent is already running; these per-agent settings cannot be changed after the fact.
-fn warn_unsupported_leader_flags(flags: &ConnectFlags) {
+/// Returns the same notes for the TUI, which takes the screen right after.
+fn warn_unsupported_leader_flags(flags: &ConnectFlags) -> Vec<String> {
     // eprintln rather than tracing::warn: this runs before pager TUI tracing is initialised, so tracing output would be silently dropped
     for flag in unsupported_leader_flags(flags) {
         fuigo_tty_utils::cli_eprintln!(
@@ -461,6 +470,22 @@ fn warn_unsupported_leader_flags(flags: &ConnectFlags) {
             fuigo_tty_utils::untrusted(flag)
         );
     }
+    leader_flag_notes(flags)
+}
+
+/// One note per flag the leader ignores, for the TUI. Not `--subagents`: it is on unless `--no-subagents` is given, so
+/// it is no choice the user made.
+fn leader_flag_notes(flags: &ConnectFlags) -> Vec<String> {
+    unsupported_leader_flags(flags)
+        .into_iter()
+        .filter(|flag| *flag != "--subagents")
+        .map(|flag| {
+            format!(
+                "{flag}: not applied, because Fuigo is running with the leader (its agent config is set when the \
+                 leader starts). Start with --no-leader to use it."
+            )
+        })
+        .collect()
 }
 
 /// `--tools` and `--disallowed-tools` restrict the built-in tools of every session this agent creates, as they do with `-p`.
@@ -487,7 +512,7 @@ fn unsupported_leader_flags(flags: &ConnectFlags) -> Vec<&'static str> {
     if flags.subagents {
         out.push("--subagents");
     }
-    if !flags.permission_rules.is_empty() {
+    if flags.cli_permission_flags || !flags.permission_rules.is_empty() {
         out.push("--allow/--deny permission rules");
     }
     if flags.cli_tools.is_some() {
@@ -1213,6 +1238,30 @@ mod tests {
         assert!(detected.contains(&"--disable-web-search"));
         assert!(detected.contains(&"--storage-mode"));
         assert!(detected.contains(&"--subagents"));
+    }
+
+    /// `--allow`/`--deny` that the leader ignores are named for the TUI, also when none of the rules parsed.
+    #[test]
+    fn leader_flag_notes_name_cli_rules_even_when_none_parsed() {
+        let flags = ConnectFlags {
+            cli_permission_flags: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            leader_flag_notes(&flags),
+            vec![
+                "--allow/--deny permission rules: not applied, because Fuigo is running with the leader (its agent \
+                 config is set when the leader starts). Start with --no-leader to use it."
+                    .to_string()
+            ]
+        );
+        assert!(leader_flag_notes(&ConnectFlags::default()).is_empty());
+        // As `run()` builds them without flags: subagents on by default.
+        let defaults = ConnectFlags {
+            subagents: true,
+            ..Default::default()
+        };
+        assert!(leader_flag_notes(&defaults).is_empty());
     }
 
     #[test]

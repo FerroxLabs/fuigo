@@ -80,10 +80,17 @@ impl HashlineEditTool {
         cwd: &std::path::Path,
         display_dcwd: &std::path::Path,
         hints_enabled: bool,
+        hint_deny_globs: &[String],
     ) -> crate::types::output::SearchReplaceOutput {
-        let msg =
-            format_not_found_error(display_path, joined_path, cwd, display_dcwd, hints_enabled)
-                .await;
+        let msg = format_not_found_error(
+            display_path,
+            joined_path,
+            cwd,
+            display_dcwd,
+            hints_enabled,
+            hint_deny_globs,
+        )
+        .await;
         crate::types::output::SearchReplaceOutput::FileNotFound(msg)
     }
 }
@@ -112,6 +119,14 @@ fn to_search_replace(
                     context_before: String::new(),
                     context_after: String::new(),
                     line_prefix: String::new(),
+                    old_ends_without_newline:
+                        crate::types::output::SearchReplaceEditDetail::ends_without_newline(
+                            old_content,
+                        ),
+                    new_ends_without_newline:
+                        crate::types::output::SearchReplaceEditDetail::ends_without_newline(
+                            new_text,
+                        ),
                 }]
             } else {
                 let old_lines: Vec<&str> = old_content.split('\n').collect();
@@ -155,6 +170,8 @@ fn to_search_replace(
                             context_before,
                             context_after,
                             line_prefix: String::new(),
+                            old_ends_without_newline: false,
+                            new_ends_without_newline: false,
                         }
                     })
                     .collect()
@@ -304,7 +321,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
         }
 
         let tool_call_id = ctx.call_id.as_str().to_owned();
-        let (cwd, display_cwd, fs, scheme, hints_enabled, notification_handle) = {
+        let (cwd, display_cwd, fs, scheme, hints_enabled, hint_deny_globs, notification_handle) = {
             let res = resources.lock().await;
             let cwd = match ctx.extensions.get::<fuigo_tool_runtime::Cwd>() {
                 Some(dir) => dir.0.clone(),
@@ -321,6 +338,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                 .build_scheme()
                 .map_err(fuigo_tool_runtime::ToolError::invalid_arguments)?;
             let hints_enabled = res.get::<PathNotFoundHints>().is_some_and(|h| h.0);
+            let hint_deny_globs = crate::types::resources::deny_read_globs_for_call(&ctx, &res);
             let notification_handle = res
                 .get::<NotificationHandle>()
                 .map_or_else(ToolNotificationHandle::noop, |h| h.0.clone());
@@ -330,6 +348,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                 fs,
                 scheme,
                 hints_enabled,
+                hint_deny_globs,
                 notification_handle,
             )
         };
@@ -388,6 +407,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                                             &cwd,
                                             &display_dcwd,
                                             hints_enabled,
+                                            &hint_deny_globs,
                                         )
                                         .await
                                     }
@@ -425,6 +445,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                         &cwd,
                         &display_dcwd,
                         hints_enabled,
+                        &hint_deny_globs,
                     )
                     .await);
                 }
@@ -458,6 +479,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                             &cwd,
                             &display_dcwd,
                             hints_enabled,
+                            &hint_deny_globs,
                         )
                         .await
                     }

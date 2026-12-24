@@ -56,8 +56,10 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 
 fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let segments = ip.segments();
-    if matches!(segments, [0, 0, 0, 0, 0, 0 | 0xffff, _, _])
-        || matches!(segments, [0x64, 0xff9b, 0, 0, 0, 0, _, _])
+    if matches!(
+        segments,
+        [0, 0, 0, 0, 0, 0 | 0xffff, _, _] | [0, 0, 0, 0, 0xffff, 0, _, _]
+    ) || matches!(segments, [0x64, 0xff9b, 0, 0, 0, 0, _, _])
     {
         let octets = ip.octets();
         return Some(Ipv4Addr::new(
@@ -70,6 +72,18 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn siit_translated_addresses_follow_the_embedded_ipv4_rule() {
+        for value in [
+            "::ffff:0:10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+        ] {
+            assert!(!is_public_ip(value.parse().unwrap()), "{value}");
+        }
+        assert!(is_public_ip("::ffff:0:8.8.8.8".parse().unwrap()));
+    }
 
     #[test]
     fn rejects_private_reserved_and_embedded_addresses() {

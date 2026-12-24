@@ -1565,6 +1565,15 @@ fn minimal_update_notice_commits_a_system_block() {
 }
 
 #[test]
+fn minimal_manual_update_notice_names_the_manager_command() {
+    let mut app = test_app_with_agent();
+    commit_minimal_manual_update_notice(&mut app, "9.9.9", "pnpm add -g fuigo@9.9.9");
+    let text = last_system_text(&app, AgentId(0));
+    assert!(text.contains("pnpm add -g fuigo@9.9.9"), "got: {text:?}");
+    assert!(!text.contains("Restart"), "got: {text:?}");
+}
+
+#[test]
 fn minimal_update_notice_no_active_agent_is_noop() {
     let mut app = test_app();
     // Must not panic and must not require an agent.
@@ -1805,4 +1814,29 @@ fn r6_4_logout_lock_timeout_has_specific_short_toast() {
         "Sign-out is busy in another window. Try again shortly."
     );
     assert!(toast.len() <= 120);
+}
+
+/// A save that a confining sandbox profile refused names the profile; other failures, and every failure without a
+/// sandbox, keep their text.
+#[test]
+fn a_save_failure_names_the_sandbox_profile_only_for_a_write_refusal() {
+    use crate::app::dispatch::status::write_hint_for;
+    assert_eq!(
+        write_hint_for(Some("strict"), "Read-only file system (os error 30)"),
+        " The sandbox profile strict does not allow writing there."
+    );
+    assert!(write_hint_for(Some("minimal"), "Permission denied (os error 13)").contains("minimal"));
+    assert!(
+        write_hint_for(Some("strict"), "Operation not permitted (os error 1)").contains("strict")
+    );
+    assert_eq!(write_hint_for(None, "Permission denied (os error 13)"), "");
+    assert_eq!(
+        write_hint_for(Some("strict"), "No space left on device (os error 28)"),
+        ""
+    );
+    assert_eq!(
+        write_hint_for(Some("strict"), "Key has been revoked (os error 130)"),
+        ""
+    );
+    assert!(!write_hint_for(Some("p\u{1b}[2J"), "(os error 13)").contains('\u{1b}'));
 }

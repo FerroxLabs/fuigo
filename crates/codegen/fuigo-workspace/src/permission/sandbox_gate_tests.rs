@@ -894,6 +894,11 @@ async fn a_protected_target_is_denied_at_once_with_its_own_text() {
             .contains("This target is protected and can never be allowed; the user has been told."),
         "{model_text}"
     );
+    // A tracked script is protected because a git hook links to it: the text must say so
+    assert!(
+        model_text.contains("a file that a git hook links to"),
+        "{model_text}"
+    );
     let card = transport.wait_for_prompt().await;
     assert_eq!(
         Some(&json!("informational")),

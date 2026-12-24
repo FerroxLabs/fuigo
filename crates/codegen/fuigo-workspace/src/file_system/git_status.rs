@@ -50,6 +50,42 @@ fn collapse_status_spaces(s: &str) -> String {
     out
 }
 
+/// The git verbs that only read. Each can still start a program the repository names: a content filter, a signature
+/// check, the fetch of a missing object.
+const READ_ONLY_VERBS: &[&str] = &[
+    "cat-file",
+    "diff",
+    "hash-object",
+    "log",
+    "ls-files",
+    "ls-tree",
+    "rev-parse",
+    "status",
+];
+
+/// The judged git reader for `args`, starting neither the fsmonitor, the external diff nor the textconv program that a
+/// repository's config names. Content filters stay: without them a git-lfs file reads as changed. Every call
+/// has the sandbox's file limits of a command, and so has what it starts. One that only reads has the network limits
+/// too; the others may need the network, for a fetch, a push or a git hook.
+pub fn git_command_pinned(
+    cwd: &Path,
+    args: &[&str],
+) -> Result<std::process::Command, fuigo_tty_utils::RepoUntrusted> {
+    let mut cmd = fuigo_tty_utils::git_command_in(cwd)?;
+    cmd.args(["-c", FsmonitorOverride::Disabled.git_config_arg()]);
+    if let Some((verb, rest)) = args.split_first() {
+        cmd.arg(verb);
+        if *verb == "diff" {
+            cmd.args(["--no-ext-diff", "--no-textconv"]);
+        }
+        cmd.args(rest);
+        if READ_ONLY_VERBS.contains(verb) {
+            fuigo_sandbox::child_net::restrict_child_network_std(&mut cmd);
+        }
+    }
+    Ok(cmd)
+}
+
 #[tracing::instrument(skip_all)]
 pub async fn git_status_short_pinned(
     working_directory: impl Into<PathBuf>,

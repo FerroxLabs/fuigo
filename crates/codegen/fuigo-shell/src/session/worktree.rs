@@ -9,6 +9,33 @@ use fuigo_workspace::session::git::find_git_root_from_path;
 pub use fuigo_workspace::worktree::*;
 use std::path::Path;
 const WORKTREE_LOG: &str = "fuigo_worktree";
+tokio::task_local! {
+    /// The agent's runtime, for work on the subagent runtime: every thread of that one has the sandbox's limits.
+    pub(crate) static AGENT_RUNTIME: tokio::runtime::Handle;
+}
+/// Run `work`, which opens the worktree registry, on the agent's blocking pool: under a strict profile the threads that
+/// run the agent and its subagents may not write the registry.
+pub(crate) async fn on_agent_pool<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let agent = AGENT_RUNTIME
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| tokio::runtime::Handle::current());
+    agent
+        .spawn_blocking(work)
+        .await
+        .context("the worktree registry task failed")?
+}
+/// Whether `root` is still the folder its WorktreeCreate hook made.
+async fn is_original_hook_folder(root: &Path) -> Result<bool> {
+    let root = root.to_path_buf();
+    on_agent_pool(move || {
+        Ok(open_db()?
+            .hook_path(&root)?
+            .is_some_and(|owner| owner.is_original_folder()))
+    })
+    .await
+}
 impl From<ShellWorktreeType> for WorktreeType {
     fn from(t: ShellWorktreeType) -> Self {
         match t {
@@ -58,7 +85,7 @@ async fn create_worktree_for_resume(
         cancellation_token: None,
         resolved_dest_path: None,
     };
-    let source = std::path::Path::new(source_cwd);
+    let source: &Path = &fuigo_paths::path_from_key(source_cwd);
     if find_git_root_from_path(source)
         .ok()
         .is_some_and(|root| fuigo_workspace::session::git::detect_vcs_kind(&root).is_jj())
@@ -157,7 +184,7 @@ pub(crate) async fn resume_session_in_worktree(
         effective_restore_code = req.restore_code.unwrap_or(restore_code_default),
         "RESTORE_CODE_DEBUG: resume_session_in_worktree entry"
     );
-    let cwd_path = std::path::Path::new(req.source_cwd.as_str());
+    let cwd_path: &Path = &fuigo_paths::path_from_key(&req.source_cwd);
     let local_resolution = if crate::session::persistence::is_pinned_local_resume(req.meta.as_ref())
     {
         crate::session::persistence::check_pinned_local_resume(&req.session_id, &req.source_cwd)?;
@@ -260,7 +287,7 @@ async fn restore_remote_session_into_worktree(
         "memory.tar.gz",
         turn,
     );
-    let effective_cwd = resume_worktree_cwd(&wt_resp, &req.source_cwd)?;
+    let effective_cwd = resume_worktree_cwd(&wt_resp, &req.source_cwd).await?;
     let state_dl_future = async {
         Err(anyhow::anyhow!(
             "session-state archive restore unavailable in this build"
@@ -370,7 +397,7 @@ async fn resume_local_session_in_worktree(
         restore_degree: None,
     };
     if req.restore_code.unwrap_or(restore_code_default) {
-        let is_jj = find_git_root_from_path(std::path::Path::new(resolved_source_cwd))
+        let is_jj = find_git_root_from_path(&fuigo_paths::path_from_key(resolved_source_cwd))
             .ok()
             .is_some_and(|root| fuigo_workspace::session::git::detect_vcs_kind(&root).is_jj());
         if !is_jj {
@@ -389,9 +416,7 @@ async fn resume_local_session_in_worktree(
             );
             if wt_resp.hook_owned {
                 anyhow::ensure!(
-                    open_db()?
-                        .hook_path(Path::new(&wt_resp.worktree_path))?
-                        .is_some_and(|owner| owner.is_original_folder()),
+                    is_original_hook_folder(Path::new(&wt_resp.worktree_path)).await?,
                     "WorktreeCreate folder missing or changed"
                 );
             }
@@ -427,7 +452,7 @@ async fn resume_local_session_in_worktree(
         .as_ref()
         .map(|c| c.warnings.clone())
         .unwrap_or_default();
-    let effective_cwd = resume_worktree_cwd(&wt_resp, resolved_source_cwd)?;
+    let effective_cwd = resume_worktree_cwd(&wt_resp, resolved_source_cwd).await?;
     let fork_req = ForkSessionRequest {
         source_session_id: resolved_session_id.to_owned(),
         source_cwd: resolved_source_cwd.to_owned(),
@@ -461,7 +486,7 @@ async fn resume_local_session_in_worktree(
         meta: policy_meta,
     })
 }
-fn resume_worktree_cwd(
+async fn resume_worktree_cwd(
     tree: &CreateWorktreeFromWorktreeResponse,
     source_cwd: &str,
 ) -> Result<String> {
@@ -469,21 +494,22 @@ fn resume_worktree_cwd(
     let root = Path::new(&tree.worktree_path);
     let cwd = effective_worktree_path(
         root,
-        Path::new(source_cwd),
-        tree.source_git_root.as_deref().map(Path::new),
+        &fuigo_paths::path_from_key(source_cwd),
+        tree.source_git_root
+            .as_deref()
+            .map(fuigo_paths::path_from_key)
+            .as_deref(),
     );
     let cwd = if tree.hook_owned {
         anyhow::ensure!(
-            open_db()?
-                .hook_path(root)?
-                .is_some_and(|owner| owner.is_original_folder()),
+            is_original_hook_folder(root).await?,
             "WorktreeCreate folder missing or changed"
         );
         contained_hook_worktree_cwd(root, &cwd)?
     } else {
         cwd
     };
-    Ok(cwd.to_string_lossy().into_owned())
+    Ok(fuigo_paths::path_key(&cwd))
 }
 
 async fn finish_worktree_fork(
@@ -567,7 +593,8 @@ pub(crate) async fn rehydrate_session_in_worktree(
             warnings: vec![],
         });
     }
-    open_db()?.ensure_no_hook_overlap(worktree_path)?;
+    let checked = worktree_path.to_path_buf();
+    on_agent_pool(move || open_db()?.ensure_no_hook_overlap(&checked)).await?;
     if !worktree_path.exists() {
         tracing::info!(session_id = %req.session_id, %worktree_path_str, "rehydrate: creating worktree");
         if let Some(parent) = worktree_path.parent() {

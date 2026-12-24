@@ -13,6 +13,9 @@ use crate::session::persistence::PersistenceMsg;
 pub const INLINE_IMAGE_PREVIEWS_CAPABILITY: &str = "fuigo/inlineImagePreviews";
 /// Per-session spelling a leader injects into session `_meta` (a leader multiplexes clients).
 pub const CLIENT_INLINE_IMAGE_PREVIEWS_META: &str = "clientInlineImagePreviews";
+/// Sent once by a client that learned only after `initialize` that it draws MCP image thumbnails (a Ghostty reached
+/// over SSH, known by its XTVERSION reply). A leader consumes it and tells the agent the sessions the client views.
+pub const INLINE_IMAGE_PREVIEWS_ON_METHOD: &str = "fuigo/inline_image_previews_on";
 
 /// Session-scoped client gates shared by [`NotificationSender`] and [`crate::session::SessionHandle`].
 #[derive(Clone)]

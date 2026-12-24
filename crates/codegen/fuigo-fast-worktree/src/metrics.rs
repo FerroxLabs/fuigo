@@ -37,7 +37,7 @@ pub fn record_grove_wt_create(strategy: &'static str, duration: Duration) {
     };
     counter.fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
-    test_thread::bump(metric_strategy);
+    test_thread::bump(metric_strategy, duration);
     LAST_DURATION_NS.store(duration.as_nanos() as u64, Ordering::Relaxed);
     tracing::info!(
         metric = "grove_wt_create_duration_seconds",
@@ -74,20 +74,28 @@ pub fn grove_wt_create_last_duration_ns() -> u64 {
 /// thread, so this view counts only what the current test did.
 #[cfg(test)]
 pub(crate) mod test_thread {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
+    use std::time::Duration;
 
     thread_local! {
         static COUNTS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+        static LAST_DURATION: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     }
 
-    pub(super) fn bump(strategy: &str) {
+    pub(super) fn bump(strategy: &str, duration: Duration) {
+        LAST_DURATION.set(duration);
         COUNTS.with(|c| *c.borrow_mut().entry(strategy.to_owned()).or_insert(0) += 1);
     }
 
     /// Creates of `strategy` recorded by the current thread only (same label mapping as `grove_wt_create_count`).
     pub(crate) fn count(strategy: &str) -> u64 {
         COUNTS.with(|c| c.borrow().get(strategy).copied().unwrap_or(0))
+    }
+
+    /// Duration of the last create the current thread recorded.
+    pub(crate) fn last_duration() -> Duration {
+        LAST_DURATION.get()
     }
 }
 
@@ -100,7 +108,7 @@ mod tests {
         let before = test_thread::count("copy");
         record_grove_wt_create("copy", Duration::from_millis(12));
         assert_eq!(test_thread::count("copy"), before + 1);
-        assert!(grove_wt_create_last_duration_ns() >= 12_000_000);
+        assert_eq!(test_thread::last_duration(), Duration::from_millis(12));
     }
 
     #[test]

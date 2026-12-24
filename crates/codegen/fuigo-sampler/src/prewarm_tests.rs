@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use super::first_use::{Freshness, classify_first_use};
 use super::{
     MAX_TRACKED_ORIGINS, PrewarmOutcome, WarmLookup, WarmState, endpoint_origin,
-    has_room_after_sweep, note_first_sampling_use, should_dial, warm_state,
+    has_room_after_sweep, note_first_use_in, should_dial, warm_state,
 };
 
 #[test]
@@ -209,12 +209,23 @@ fn first_use_span_records_freshness_once_per_origin() {
     let origin = endpoint_origin(url).expect("dialable origin");
     warm_state().insert(origin.clone(), WarmState::Warmed(Instant::now()));
 
+    let noted = std::sync::Mutex::new(std::collections::HashSet::new());
     let capture = std::sync::Arc::new(span_capture::Capture::new(
         "sampler.transport_prewarm_first_use",
     ));
+    // A callsite first hit while only one subscriber is alive takes its interest from the hitting thread's
+    // default. Another test's thread has none, which would switch this span off for the whole process. With a
+    // second subscriber alive, registration asks all of them.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     tracing::subscriber::with_default(capture.clone(), || {
-        note_first_sampling_use(url);
-        note_first_sampling_use(url);
+        // Another thread reaches the callsite first, as a concurrent test's request can.
+        std::thread::spawn(|| {
+            crate::prewarm::note_first_sampling_use("https://first-use-elsewhere.test/v1")
+        })
+        .join()
+        .unwrap();
+        note_first_use_in(&noted, url);
+        note_first_use_in(&noted, url);
     });
 
     let fields = capture.fields.lock().unwrap();

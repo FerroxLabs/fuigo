@@ -36,6 +36,31 @@ fn os_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
     stream.peer_cred().map(|cred| cred.uid())
 }
 
+/// The pid of the process at the other end of a connected unix socket, from the kernel: the connecting process on an
+/// accepted stream, the listening process on a dialed one. Unlike a pid a peer reports, the peer cannot choose it.
+/// `None` when the query fails or gives 0 (a peer in another pid namespace, for one). `side` and `key_path` only key the
+/// test seam.
+#[cfg(unix)]
+pub(crate) fn os_peer_pid(
+    side: Side,
+    stream: &tokio::net::UnixStream,
+    key_path: &Path,
+) -> Option<u32> {
+    #[cfg(test)]
+    if let Some(pid) = seam::pid(side, key_path) {
+        return pid.filter(|p| *p != 0);
+    }
+    let _ = (side, key_path);
+    kernel_peer_pid(stream).filter(|p| *p != 0)
+}
+
+#[cfg(unix)]
+fn kernel_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+    // Linux `SO_PEERCRED`, macOS `LOCAL_PEEREPID`: the peer's pid as of its connect (client) or listen (server).
+    let pid = stream.peer_cred().ok()?.pid()?;
+    u32::try_from(pid).ok()
+}
+
 #[cfg(unix)]
 fn our_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
@@ -173,7 +198,7 @@ pub(super) fn bind_private(path: &Path) -> std::io::Result<LeaderListener> {
 /// Test-only injection of the credential query result, keyed by side and socket path so parallel tests never see
 /// each other's setting.
 #[cfg(test)]
-pub(super) mod seam {
+pub(crate) mod seam {
     use super::Side;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -187,6 +212,21 @@ pub(super) mod seam {
     }
 
     static SEAMS: Mutex<Vec<(Side, PathBuf, Inject)>> = Mutex::new(Vec::new());
+    /// What the kernel pid query reports for a side and socket path (`None`: the query fails).
+    static PIDS: Mutex<Vec<(Side, PathBuf, Option<u32>)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn set_pid(side: Side, path: &Path, pid: Option<u32>) {
+        let mut pids = PIDS.lock().unwrap();
+        pids.retain(|(s, p, _)| !(*s == side && p == path));
+        pids.push((side, path.to_path_buf(), pid));
+    }
+
+    pub(super) fn pid(side: Side, path: &Path) -> Option<Option<u32>> {
+        let pids = PIDS.lock().unwrap();
+        pids.iter()
+            .find(|(s, p, _)| *s == side && p == path)
+            .map(|(_, _, pid)| *pid)
+    }
 
     pub(crate) fn set(side: Side, path: &Path, inject: Inject) {
         SEAMS

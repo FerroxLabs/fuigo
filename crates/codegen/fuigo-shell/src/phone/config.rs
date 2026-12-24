@@ -43,6 +43,19 @@ impl RemoteConfig {
             .unwrap_or_default()
     }
 
+    /// The device name a Flux sign-in sends: `[remote].machine_label` exactly as the user wrote it, trimmed,
+    /// without control characters and at most 64 characters; otherwise "Fuigo on <OS>". Never the hostname.
+    pub fn explicit_machine_label() -> String {
+        let raw = fuigo_config::load_from_disk().ok().and_then(|layer| {
+            layer
+                .get("remote")?
+                .get("machine_label")?
+                .as_str()
+                .map(str::to_owned)
+        });
+        machine_label_from(raw.as_deref())
+    }
+
     pub fn pairing_page(&self) -> Option<&'static str> {
         let origin = super::page_origin()?;
         self.page_url
@@ -50,6 +63,29 @@ impl RemoteConfig {
             .is_none_or(|configured| configured == origin)
             .then_some(origin)
     }
+}
+
+fn machine_label_from(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    let cleaned = cleaned.trim_end();
+    if !cleaned.is_empty() {
+        return cleaned.to_owned();
+    }
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "linux" => "Linux",
+        "windows" => "Windows",
+        other => other,
+    };
+    format!("Fuigo on {os}")
 }
 
 pub fn enabled() -> bool {
@@ -212,5 +248,29 @@ mod tests {
         .unwrap();
         assert!(!enabled());
         assert!(!fuigo_config::remote_control_enabled());
+    }
+}
+
+#[cfg(test)]
+mod machine_label_tests {
+    use super::machine_label_from;
+
+    #[test]
+    fn the_default_label_names_the_os_never_the_host() {
+        let label = machine_label_from(None);
+        assert!(label.starts_with("Fuigo on "), "{label}");
+        assert_ne!(
+            Some(label.clone()),
+            gethostname::gethostname().into_string().ok()
+        );
+        assert_eq!(machine_label_from(Some("  \t ")), label);
+    }
+
+    #[test]
+    fn an_explicit_label_is_trimmed_capped_and_cleaned() {
+        assert_eq!(machine_label_from(Some("  my box  ")), "my box");
+        assert_eq!(machine_label_from(Some("a\u{1b}[31mb\nc")), "a[31mbc");
+        let long = "x".repeat(100);
+        assert_eq!(machine_label_from(Some(&long)).chars().count(), 64);
     }
 }

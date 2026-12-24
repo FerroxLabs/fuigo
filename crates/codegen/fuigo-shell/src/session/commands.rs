@@ -396,6 +396,9 @@ pub enum SessionCommand {
         effort: fuigo_sampling_types::ReasoningEffort,
         /// The session runs a model that stands in for the saved one, which is kept.
         stands_in: bool,
+        /// The session's catalog key: where the effort routes to another id and back, the key names the row the
+        /// session runs on when several rows send one id from one endpoint.
+        catalog_key: String,
         responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
     },
     SetSessionModel {
@@ -423,6 +426,10 @@ pub enum SessionCommand {
         auto: bool,
         /// R-132: see [`ContextWindowSwitch::origin_auto`].
         origin_auto: Option<bool>,
+        /// The catalog key the switch chose, saved as the session's model. Several rows can send the same model id
+        /// from the same endpoint, so only this key says which one. `None` (an effort variant, an older caller) resolves
+        /// the key from the sampling config instead.
+        catalog_key: Option<String>,
         responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
     },
     /// F4 B4: run the `PreModelSwitch` hooks for a switch `apply` is about to make, before it touches the session (the
@@ -536,6 +543,11 @@ pub enum SessionCommand {
     },
     GetRewindPoints {
         respond_to: oneshot::Sender<RewindPointsResponse>,
+    },
+    /// `fuigo/rewind/undo`: put back the newest rewind's saved copies (`run`), or preview them.
+    RewindUndo {
+        run: bool,
+        respond_to: oneshot::Sender<crate::session::acp_types::RewindUndoResponse>,
     },
     /// Local file-snapshot counts keyed by `prompt_index`, read straight from the file-state tracker.
     /// The tracker is independent of the chat-state prompt index, which is empty in bridge mode.

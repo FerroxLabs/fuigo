@@ -139,7 +139,10 @@ fn split_token<'a>(
     // A quoted or escaped `~` is shell-literal; the general path matches it against cwd entries instead
     if tok.value == "~" && tok.dir_value_len.is_none() && tok.plain_mask.first() == Some(&true) {
         return SplitToken {
-            list_dir: home.map_or_else(|| Path::new(cwd).join("~"), Path::to_path_buf),
+            list_dir: home.map_or_else(
+                || fuigo_paths::path_from_key(cwd).join("~"),
+                Path::to_path_buf,
+            ),
             match_prefix: "",
             raw_dir: "~/".to_owned(),
         };
@@ -152,11 +155,11 @@ fn split_token<'a>(
         lookup,
     );
     let list_dir = if expanded.as_os_str().is_empty() {
-        PathBuf::from(cwd)
+        fuigo_paths::path_from_key(cwd)
     } else if expanded.is_absolute() {
         expanded
     } else {
-        Path::new(cwd).join(expanded)
+        fuigo_paths::path_from_key(cwd).join(expanded)
     };
     SplitToken {
         list_dir,

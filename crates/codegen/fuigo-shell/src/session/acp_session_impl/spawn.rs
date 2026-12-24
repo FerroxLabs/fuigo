@@ -822,6 +822,12 @@ pub(crate) async fn spawn_session_actor(
         fuigo_workspace::session::git::find_git_root_from_path(tool_context.cwd.as_path())
             .unwrap_or_else(|_| tool_context.cwd.to_path_buf());
     let chat_state_handle_for_handle = chat_state_handle.clone();
+    tool_context.hunk_tracker_handle = with_reject_writer(
+        tool_context.hunk_tracker_handle.clone(),
+        tool_context.cwd.to_path_buf(),
+        file_state_tracker.clone(),
+        persistence.tx.clone(),
+    );
     let hunk_tracker_handle_for_bridge = tool_context.hunk_tracker_handle.clone();
     let hunk_tracker_handle = tool_context.hunk_tracker_handle.clone();
     let prompt_index_for_bridge = tool_context.prompt_index.clone();
@@ -1077,6 +1083,9 @@ pub(crate) async fn spawn_session_actor(
                 .map_or_else(Default::default, |mc| mc.search.clone()),
             watcher,
             stale_claim_secs: watcher_config.stale_claim_secs,
+            index_config: memory_config
+                .as_ref()
+                .map_or_else(Default::default, |mc| mc.index.clone()),
             search_source: crate::session::memory::MemorySearchSource::Tool,
             observation_sink: std::sync::Arc::new(
                 crate::session::memory_observation::TelemetryMemoryObservationSink {
@@ -1587,12 +1596,11 @@ pub(crate) async fn spawn_session_actor(
         None
     };
     let force_compact = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let resolved_workspace_root = fuigo_workspace::session::git::find_git_root_from_path(
-        std::path::Path::new(&session_info.cwd),
-    )
-    .ok()
-    .map(|p| p.to_string_lossy().to_string())
-    .unwrap_or_else(|| session_info.cwd.clone());
+    let resolved_workspace_root =
+        fuigo_workspace::session::git::find_git_root_from_path(&session_info.cwd_path())
+            .ok()
+            .map(|p| fuigo_paths::path_key(&p))
+            .unwrap_or_else(|| session_info.cwd.clone());
     let current_prompt_id = std::sync::Arc::new(std::sync::Mutex::new(None));
     let pending_interactions: crate::session::pending_interaction::PendingInteractions =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -1643,7 +1651,7 @@ pub(crate) async fn spawn_session_actor(
                 // A subagent's override IS its parent's live registry: it inherits the parent's gate, never re-derives it
                 Some(override_reg)
             } else {
-                let cwd_path = std::path::Path::new(&session_info.cwd);
+                let cwd_path: &std::path::Path = &session_info.cwd_path();
                 let project_trusted =
                     SessionActor::session_hook_trust(cwd_path, remote_settings.as_ref());
                 hooks_trusted = Some(project_trusted);
@@ -1656,7 +1664,7 @@ pub(crate) async fn spawn_session_actor(
                 ))
             }
         } else {
-            let cwd_path = std::path::Path::new(&session_info.cwd);
+            let cwd_path: &std::path::Path = &session_info.cwd_path();
             let project_trusted =
                 SessionActor::session_hook_trust(cwd_path, remote_settings.as_ref());
             hooks_trusted = Some(project_trusted);
@@ -1767,7 +1775,7 @@ pub(crate) async fn spawn_session_actor(
         crate::session::workflow::manager::WorkflowManager::new(
             session_info.id.0.to_string(),
             Some(workflow_session_dir),
-            std::path::PathBuf::from(session_info.cwd.as_str()),
+            session_info.cwd_path(),
             workflow_tracker.clone(),
             workflow_store,
             workflow_notify,
@@ -1792,7 +1800,7 @@ pub(crate) async fn spawn_session_actor(
     >();
     {
         let manager = workflow_manager.clone();
-        let launch_cwd = std::path::PathBuf::from(session_info.cwd.as_str());
+        let launch_cwd = session_info.cwd_path();
         let launch_session_dir = crate::session::persistence::session_dir(&session_info);
         tokio::spawn(async move {
             use crate::session::workflow::registry;
@@ -2035,7 +2043,7 @@ pub(crate) async fn spawn_session_actor(
         );
     }
     let vcs_kind = {
-        let root = std::path::Path::new(&session_info.cwd);
+        let root: &std::path::Path = &session_info.cwd_path();
         match fuigo_workspace::session::git::discover_git_root(root) {
             fuigo_workspace::session::git::GitDiscoveryResult::Found(git_root) => {
                 fuigo_workspace::session::git::detect_vcs_kind(&git_root)
@@ -2053,11 +2061,10 @@ pub(crate) async fn spawn_session_actor(
     let repo_status_plan = if matches!(vcs_kind, fuigo_workspace::session::git::VcsKind::None) {
         RepoStatusPlan::NoRepo
     } else {
-        let prefix_cwd = std::path::PathBuf::from(
-            prompt_display_cwd
-                .clone()
-                .unwrap_or_else(|| session_info.cwd.clone()),
-        );
+        let prefix_cwd = prompt_display_cwd
+            .clone()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| session_info.cwd_path());
         if suppress_status_body {
             RepoStatusPlan::RootOnly {
                 root: discover_vcs_root(&prefix_cwd),
@@ -2083,7 +2090,17 @@ pub(crate) async fn spawn_session_actor(
     .map_err(|e| {
         fuigo_agent::AgentBuildError::InvalidConfig(format!("Could not load held wakes: {e}"))
     })?;
-    let refusal_prompt = held_wakes.refusal_prompt();
+    let mut refusal_prompt = held_wakes.refusal_prompt();
+    // Whoever opens the session decides: any client but our own terminal screen (headless `-p` included) caps stated
+    // waits; a subagent follows its parent.
+    refusal_prompt.wait_capped = if startup_hints.is_subagent {
+        startup_hints
+            .parent_session_id
+            .as_deref()
+            .is_some_and(super::sampler_turn::session_wait_capped)
+    } else {
+        super::sampler_turn::client_caps_stated_waits(client_type)
+    };
     let ship_guard = tool_context.ship_guard.clone();
     let session = Arc::new_cyclic(|weak: &std::sync::Weak<SessionActor>| SessionActor {
         status_wake: Default::default(),
@@ -2416,6 +2433,7 @@ pub(crate) async fn spawn_session_actor(
         &session.refusal_prompt,
     );
     if goal_was_restored {
+        session.refresh_goal_spend().await;
         let current_tokens = session.chat_state_handle.get_total_tokens().await as i64;
         let (tokens_used, finished_marginal) = session.goal_tokens(current_tokens);
         session.goal_notify_sender().emit_goal_updated(
@@ -3602,4 +3620,23 @@ pub(super) async fn repair_legacy_browser_head(
         );
         tracing::info!(session_id = %session_info.id.0, "repaired a stored browser-mode system head from an earlier version");
     }
+}
+
+/// The session's hunk tracker with the writer its rejects go through: each one is recorded in `tracker`, the records
+/// `/rewind` reads, and saved with them.
+pub(super) fn with_reject_writer(
+    hunk_tracker: fuigo_hunk_tracker::HunkTrackerHandle,
+    cwd: std::path::PathBuf,
+    tracker: Arc<FileStateTracker>,
+    persistence_tx: tokio::sync::mpsc::UnboundedSender<crate::session::persistence::PersistenceMsg>,
+) -> fuigo_hunk_tracker::HunkTrackerHandle {
+    hunk_tracker.with_reject_writer(fuigo_workspace::session::reject_write::reject_writer(
+        move || cwd.clone(),
+        tracker,
+        move |row| {
+            let _ = persistence_tx.send(crate::session::persistence::PersistenceMsg::RewindPoint(
+                row,
+            ));
+        },
+    ))
 }

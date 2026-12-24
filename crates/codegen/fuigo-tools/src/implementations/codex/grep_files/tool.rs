@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::time::timeout;
 
+use crate::implementations::fuigo_build::grep::SKIPPED_FILES_NOTE;
 use crate::implementations::fuigo_build::grep::ripgrep::rg_path;
 use crate::types::output::CodexGrepFilesOutput;
 use crate::types::requirements::Expr;
@@ -79,12 +80,14 @@ async fn run_rg_search(
     limit: usize,
     cwd: &Path,
 ) -> Result<Vec<String>, String> {
-    run_rg_search_excluding(pattern, include, search_path, limit, cwd, &[]).await
+    run_rg_search_excluding(pattern, include, search_path, limit, cwd, &[], None)
+        .await
+        .map(|(files, _)| files)
 }
 
 /// Run `rg --files-with-matches` skipping the managed Read-deny globs ([`DenyReadGlobs`]), as the fuigo-build grep does: a
 /// search under a permitted root never reports a policy-forbidden file. The excludes come after the caller's `include`
-/// so they win (ripgrep applies the last matching glob).
+/// so they win (ripgrep applies the last matching glob). Also returns whether files were skipped as unreadable.
 ///
 /// [`DenyReadGlobs`]: crate::types::resources::DenyReadGlobs
 async fn run_rg_search_excluding(
@@ -94,15 +97,27 @@ async fn run_rg_search_excluding(
     limit: usize,
     cwd: &Path,
     deny_read_globs: &[String],
-) -> Result<Vec<String>, String> {
+    env_policy: Option<&crate::util::ShellEnvironmentPolicy>,
+) -> Result<(Vec<String>, bool), String> {
     let results = crate::util::read_deny::ResultFilter::new(cwd, search_path, deny_read_globs);
     if results.is_active() {
-        return run_rg_search_filtered(pattern, include, search_path, limit, cwd, results).await;
+        return run_rg_search_filtered(
+            pattern,
+            include,
+            search_path,
+            limit,
+            cwd,
+            results,
+            env_policy,
+        )
+        .await
+        .map(|files| (files, false));
     }
     let rg_exec = rg_path().map_err(|e| e.to_string())?;
     let mut command = Command::new(rg_exec);
     command
         .current_dir(cwd)
+        .arg("--no-config")
         .arg("--files-with-matches")
         .arg("--sortr=modified")
         .arg("--regexp")
@@ -117,7 +132,7 @@ async fn run_rg_search_excluding(
     }
 
     command.arg("--").arg(search_path);
-    crate::util::detach_search_command(&mut command);
+    crate::util::detach_search_command(&mut command, env_policy);
 
     let output = timeout(COMMAND_TIMEOUT, command.output())
         .await
@@ -127,8 +142,9 @@ async fn run_rg_search_excluding(
         })?;
 
     match output.status.code() {
-        Some(0) => Ok(parse_results(&output.stdout, limit)),
-        Some(1) => Ok(Vec::new()),
+        Some(0) => Ok((parse_results(&output.stdout, limit), false)),
+        Some(1) => Ok((Vec::new(), false)),
+        Some(2) if !output.stdout.is_empty() => Ok((parse_results(&output.stdout, limit), true)),
         _ => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             Err(format!("rg failed: {stderr}"))
@@ -144,6 +160,7 @@ async fn run_rg_search_filtered(
     limit: usize,
     cwd: &Path,
     results: crate::util::read_deny::ResultFilter,
+    env_policy: Option<&crate::util::ShellEnvironmentPolicy>,
 ) -> Result<Vec<String>, String> {
     let rg_exec = rg_path().map_err(|e| e.to_string())?;
     let mut command = Command::new(rg_exec);
@@ -152,6 +169,7 @@ async fn run_rg_search_filtered(
         command.current_dir(cwd);
     }
     command
+        .arg("--no-config")
         .arg("--json")
         .arg("--max-count")
         .arg("1")
@@ -165,7 +183,7 @@ async fn run_rg_search_filtered(
     }
 
     command.arg("--").arg(search_path);
-    crate::util::detach_search_command(&mut command);
+    crate::util::detach_search_command(&mut command, env_policy);
 
     let output = timeout(COMMAND_TIMEOUT, command.output())
         .await
@@ -290,8 +308,14 @@ impl fuigo_tool_runtime::Tool for CodexGrepFilesTool {
         let resources = shared_resources(&ctx)?;
 
         let cwd = crate::types::tool_metadata::resolve_cwd(&ctx, &resources).await?;
-        let deny_read_globs =
-            crate::types::resources::deny_read_globs_for_call(&ctx, &*resources.lock().await);
+        let (deny_read_globs, env_policy) = {
+            let res = resources.lock().await;
+            (
+                crate::types::resources::deny_read_globs_for_call(&ctx, &res),
+                res.get::<crate::types::resources::SearchEnvPolicy>()
+                    .map(|p| p.0.clone()),
+            )
+        };
 
         // Validation (exact codex rules)
         let pattern = input.pattern.trim().to_string();
@@ -357,17 +381,23 @@ impl fuigo_tool_runtime::Tool for CodexGrepFilesTool {
             limit,
             &cwd,
             &deny_read_globs,
+            env_policy.as_ref(),
         )
         .await;
 
         match results {
-            Ok(files) if files.is_empty() => Ok(CodexGrepFilesOutput::NoMatches(
+            Ok((files, _)) if files.is_empty() => Ok(CodexGrepFilesOutput::NoMatches(
                 "No matches found.".to_string(),
             )),
-            Ok(files) => {
+            Ok((files, skipped)) => {
                 let file_count = files.len();
+                let mut content = files.join("\n");
+                if skipped {
+                    content.push('\n');
+                    content.push_str(SKIPPED_FILES_NOTE);
+                }
                 Ok(CodexGrepFilesOutput::Matches {
-                    content: files.join("\n"),
+                    content,
                     file_count,
                 })
             }
@@ -517,10 +547,18 @@ mod tests {
         std::fs::write(tmp.path().join("open.txt"), "needle").unwrap();
         let deny = vec!["**/secrets/**".to_owned()];
         for include in [None, Some("*.txt")] {
-            let results =
-                run_rg_search_excluding("needle", include, tmp.path(), 100, tmp.path(), &deny)
-                    .await
-                    .unwrap();
+            let results = run_rg_search_excluding(
+                "needle",
+                include,
+                tmp.path(),
+                100,
+                tmp.path(),
+                &deny,
+                None,
+            )
+            .await
+            .unwrap()
+            .0;
             assert_eq!(results.len(), 1, "{results:?} (include {include:?})");
             assert!(results[0].contains("open.txt"), "{results:?}");
         }
@@ -557,6 +595,48 @@ mod tests {
     }
 
     // ── Tool-level tests ────────────────────────────────────────
+
+    /// The user's own ripgrep configuration file does not change what the tool runs, with Read rules or without.
+    #[tokio::test]
+    async fn the_users_ripgrep_config_is_not_read() {
+        if !rg_available() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("file.txt"), "needle\n").unwrap();
+        let config = tmp.path().join("ripgreprc");
+        std::fs::write(&config, "--no-such-flag\n").unwrap();
+        let policy = crate::util::ShellEnvironmentPolicy {
+            set: [(
+                "RIPGREP_CONFIG_PATH".to_string(),
+                config.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        for deny in [vec![], vec!["secrets/**".to_string()]] {
+            let mut resources = Resources::new();
+            resources.insert(Cwd(tmp.path().to_path_buf()));
+            resources.insert(crate::types::resources::DenyReadGlobs(deny));
+            resources.insert(crate::types::resources::SearchEnvPolicy(policy.clone()));
+            let mut ctx = fuigo_tool_runtime::ToolCallContext::default();
+            ctx.extensions.insert(resources.into_shared());
+            let result = fuigo_tool_runtime::Tool::run(
+                &CodexGrepFilesTool,
+                ctx,
+                CodexGrepFilesInput {
+                    pattern: "needle".to_string(),
+                    include: None,
+                    path: None,
+                    limit: 100,
+                },
+            )
+            .await
+            .unwrap();
+            let shown = format!("{result:?}");
+            assert!(shown.contains("file.txt"), "{shown}");
+        }
+    }
 
     #[tokio::test]
     async fn tool_reports_empty_pattern_error() {

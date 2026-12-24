@@ -265,30 +265,54 @@ pub fn load_notice(session_id: &str, load_errors: &[String]) -> Option<String> {
         IGNORED_SETTING_MARK, NEVER_FIRES_MARK, UNSUPPORTED_EVENT_MARK, UNSUPPORTED_GATE_MARK,
         UNSUPPORTED_HANDLER_MARK,
     };
+    let marks = [
+        UNSUPPORTED_GATE_MARK,
+        UNSUPPORTED_EVENT_MARK,
+        NEVER_FIRES_MARK,
+        UNSUPPORTED_HANDLER_MARK,
+        IGNORED_SETTING_MARK,
+    ];
+    let marked = |e: &str| marks.iter().any(|m| e.contains(m));
     let new: Vec<&String> = with_session(session_id, |b| {
         load_errors
             .iter()
-            .filter(|e| {
-                [
-                    UNSUPPORTED_GATE_MARK,
-                    UNSUPPORTED_EVENT_MARK,
-                    NEVER_FIRES_MARK,
-                    UNSUPPORTED_HANDLER_MARK,
-                    IGNORED_SETTING_MARK,
-                ]
-                .iter()
-                .any(|m| e.contains(m))
-                    && b.load_noted.insert((*e).clone())
-            })
+            .filter(|e| (marked(e) || is_load_failure(e)) && b.load_noted.insert((*e).clone()))
             .collect()
     });
+    let mut parts = Vec::new();
+    // Loudest first: a file or hook that did not load at all.
+    let failed: Vec<&&String> = new.iter().filter(|e| !marked(e)).collect();
+    if !failed.is_empty() {
+        const SHOWN: usize = 3;
+        let mut list = failed
+            .iter()
+            .take(SHOWN)
+            .map(|e| {
+                // The parser's detail comes from the file: first line only, no control characters.
+                e.lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        if failed.len() > SHOWN {
+            list.push_str(&format!("; and {} more", failed.len() - SHOWN));
+        }
+        parts.push(format!(
+            "{} hook load {} (those hooks won't run): {list}.",
+            failed.len(),
+            if failed.len() == 1 { "error" } else { "errors" }
+        ));
+    }
     let named = |mark: &str| -> Vec<&str> {
         new.iter()
             .filter_map(|e| e.rsplit_once(mark).map(|(_, name)| name))
             .collect()
     };
     let hooks = |n: usize| if n == 1 { "hook" } else { "hooks" };
-    let mut parts = Vec::new();
     let gates = named(UNSUPPORTED_GATE_MARK);
     if !gates.is_empty() {
         parts.push(format!(
@@ -356,6 +380,15 @@ pub fn load_notice(session_id: &str, load_errors: &[String]) -> Option<String> {
     }
     parts.push("/hooks for details.".to_string());
     Some(parts.join(" "))
+}
+
+/// A load error that dropped a hook file or a hook, by its [`crate::error::HookError`] text: `ReadFile` and `ParseFile`
+/// ("failed to ... hook file"), and the per-hook `InvalidMatcher`, `InvalidConfig` and `UnsupportedHandlerType`
+/// ("hook <name> in <path>: ..."). Other session notes in the same list (the hook env file's) are not load errors.
+fn is_load_failure(error: &str) -> bool {
+    error.starts_with("failed to read hook file ")
+        || error.starts_with("failed to parse hook file ")
+        || error.starts_with("hook ")
 }
 
 /// Whether a hook can run.
@@ -570,7 +603,8 @@ mod tests {
         let notice = load_notice(session, &errors).expect("a notice");
         assert_eq!(
             notice,
-            "2 imported hooks won't run: TaskCreated, ConfigChange would have blocked actions; Fuigo has no such event. \
+            "1 hook load error (those hooks won't run): failed to parse hook file /h/settings.json: bad. \
+             2 imported hooks won't run: TaskCreated, ConfigChange would have blocked actions; Fuigo has no such event. \
              1 imported hook won't run: prompt on Notification (that event takes no prompt or agent hooks). \
              1 imported hook never fires: PreSkillShellCommand (Fuigo skills run no injected shell lines; your PreToolUse hooks still see shell tool calls). \
              1 imported hook never fires: InstructionsLoaded (Fuigo has no such event). /hooks for details."
@@ -585,7 +619,65 @@ mod tests {
             load_notice(session, &errors).is_some(),
             "a reload may show it again"
         );
-        assert_eq!(load_notice("health-load-notice-empty", &errors[5..]), None);
+        assert_eq!(
+            load_notice("health-load-notice-parse-only", &errors[5..]).as_deref(),
+            Some(
+                "1 hook load error (those hooks won't run): failed to parse hook file /h/settings.json: bad. \
+                 /hooks for details."
+            )
+        );
+    }
+
+    /// A hook file that does not parse or cannot be read, and a hook that does not load, are told at session start:
+    /// first line of each, no control characters, a few named and the rest counted, once per session. Other notes in
+    /// the list (the hook env file's) are not load errors.
+    #[test]
+    fn load_notice_tells_hooks_that_did_not_load() {
+        use crate::error::HookError;
+        let path = std::path::Path::new("/h/hooks.json");
+        let errors: Vec<String> = vec![
+            HookError::ParseFile {
+                path: path.into(),
+                detail: "expected value\x1b[2J at line 1\n  {bad".into(),
+            }
+            .to_string(),
+            HookError::ReadFile {
+                path: path.into(),
+                source: std::io::Error::other("denied"),
+            }
+            .to_string(),
+            HookError::InvalidConfig {
+                name: "h".into(),
+                path: path.into(),
+                detail: "command handler requires a 'command' field".into(),
+            }
+            .to_string(),
+            HookError::UnsupportedHandlerType {
+                name: "u".into(),
+                path: path.into(),
+                handler_type: "x".into(),
+            }
+            .to_string(),
+            "Hook env file contained protected variable names. Fuigo ignored those entries.".into(),
+        ];
+        let session = "health-load-notice-failed";
+        let notice = load_notice(session, &errors).expect("a notice");
+        assert_eq!(
+            notice,
+            "4 hook load errors (those hooks won't run): failed to parse hook file /h/hooks.json: expected value [2J at \
+             line 1; failed to read hook file /h/hooks.json: denied; hook h in /h/hooks.json: command handler requires a \
+             'command' field; and 1 more. /hooks for details."
+        );
+        assert_eq!(
+            load_notice(session, &errors),
+            None,
+            "shown once per session"
+        );
+        assert_eq!(
+            load_notice("health-load-notice-env-note", &errors[4..]),
+            None,
+            "the env file note is not a load error"
+        );
     }
 
     /// R-17 (g) (h): notes on hooks that still run are counted in the notice, grouped by setting; a gate event Fuigo

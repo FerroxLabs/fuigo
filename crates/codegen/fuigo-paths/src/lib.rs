@@ -50,6 +50,67 @@ pub fn from_relative_path(root: &Path, rel_path: &Path) -> PathBuf {
     }
 }
 
+/// Separates a [`path_key`]'s lossy spelling from the raw path it encodes.
+const RAW_KEY_MARKER: &str = "\u{FFFD}#";
+
+/// The text a folder is recorded under: a session's `cwd`, its history bucket, its grant store.
+///
+/// A UTF-8 path is its own text, exactly as before. Any other path is its lossy spelling, [`RAW_KEY_MARKER`] and the
+/// raw OS path in hex (bytes on Unix, UTF-16 units on Windows), so two folders whose names differ only in bytes
+/// that are not UTF-8 never share a key. A UTF-8 path that contains the marker is encoded too, so keys stay unique.
+/// [`path_from_key`] gives the real path back.
+pub fn path_key(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) if !text.contains(RAW_KEY_MARKER) => text.to_owned(),
+        _ => format!(
+            "{}{RAW_KEY_MARKER}{}",
+            path.to_string_lossy(),
+            raw_hex(path.as_os_str())
+        ),
+    }
+}
+
+/// The real path a [`path_key`] names. Text that is not an encoded key (any plain path) is its own path.
+pub fn path_from_key(key: &str) -> PathBuf {
+    key.rsplit_once(RAW_KEY_MARKER)
+        .and_then(|(_, hex)| os_from_hex(hex))
+        .map(PathBuf::from)
+        .filter(|path| path_key(path) == key)
+        .unwrap_or_else(|| PathBuf::from(key))
+}
+
+#[cfg(unix)]
+fn raw_hex(os: &OsStr) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
+    os.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(unix)]
+fn os_from_hex(hex: &str) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    Some(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(windows)]
+fn raw_hex(os: &OsStr) -> String {
+    use std::os::windows::ffi::OsStrExt as _;
+    os.encode_wide().map(|u| format!("{u:04x}")).collect()
+}
+
+#[cfg(windows)]
+fn os_from_hex(hex: &str) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt as _;
+    let units = (0..hex.len())
+        .step_by(4)
+        .map(|i| u16::from_str_radix(hex.get(i..i + 4)?, 16).ok())
+        .collect::<Option<Vec<u16>>>()?;
+    Some(std::ffi::OsString::from_wide(&units))
+}
+
 /// Resolve `.` and `..` components without touching the filesystem.
 ///
 /// Use only for lexical display or containment.
@@ -124,47 +185,60 @@ pub fn system_name(_path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// An absolute UTF-8 path.
+/// An absolute path.
+///
+/// The real path is kept as an OS path, so a folder whose name is not UTF-8 still works. `text` is its lossy
+/// UTF-8 spelling, used only by the `&str` views (display, keys); anything that touches the file system uses `as_path`.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-#[repr(transparent)]
-pub struct AbsPathBuf(camino::Utf8PathBuf);
+pub struct AbsPathBuf {
+    path: PathBuf,
+    text: String,
+}
 
 impl AbsPathBuf {
-    /// Create from a PathBuf. Errors if not absolute or not UTF-8.
+    fn from_path(path: PathBuf) -> Self {
+        let text = path.to_string_lossy().into_owned();
+        Self { path, text }
+    }
+
+    /// Create from a PathBuf. Errors if not absolute.
     pub fn new(path: std::path::PathBuf) -> Result<Self, AbsPathError> {
         if !path.is_absolute() {
             return Err(AbsPathError::NotAbsolute {
                 input: path.display().to_string(),
             });
         }
-        match camino::Utf8PathBuf::from_path_buf(path) {
-            Ok(utf8) => Ok(Self(utf8)),
-            Err(p) => Err(AbsPathError::NotUtf8(p)),
-        }
+        Ok(Self::from_path(path))
     }
 
+    /// Lossy UTF-8 spelling: for display and keys, never for opening files.
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        &self.text
+    }
+
+    /// The text this folder is recorded under: [`path_key`]. Equals [`Self::as_str`] for a UTF-8 path.
+    pub fn key(&self) -> String {
+        path_key(&self.path)
     }
 
     pub fn as_path(&self) -> &std::path::Path {
-        self.0.as_std_path()
+        &self.path
     }
 
     pub fn to_path_buf(&self) -> std::path::PathBuf {
-        self.as_path().to_path_buf()
+        self.path.clone()
     }
 
     pub fn into_string(self) -> String {
-        self.0.into_string()
+        self.text
     }
 
     pub fn join(&self, path: impl AsRef<str>) -> Self {
-        Self(self.0.join(path.as_ref()))
+        Self::from_path(self.path.join(path.as_ref()))
     }
 
     pub fn is_dir(&self) -> bool {
-        self.0.is_dir()
+        self.path.is_dir()
     }
 
     /// Check if `self` contains `path` (normalizing `.`/`..`).
@@ -175,25 +249,25 @@ impl AbsPathBuf {
 
 impl std::fmt::Display for AbsPathBuf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        f.write_str(&self.text)
     }
 }
 
 impl AsRef<str> for AbsPathBuf {
     fn as_ref(&self) -> &str {
-        self.0.as_str()
+        &self.text
     }
 }
 
 impl AsRef<std::path::Path> for AbsPathBuf {
     fn as_ref(&self) -> &std::path::Path {
-        self.0.as_std_path()
+        &self.path
     }
 }
 
 impl AsRef<OsStr> for AbsPathBuf {
     fn as_ref(&self) -> &OsStr {
-        self.0.as_os_str()
+        self.path.as_os_str()
     }
 }
 
@@ -261,7 +335,14 @@ impl RelPathBuf {
     /// Create from a string or PathBuf. Errors if absolute or not UTF-8.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, RelPathError> {
         let path = path.into();
-        if path.is_absolute() {
+        // `D:foo` and `\foo` are not absolute on Windows, but they do not stay under a root either.
+        let rooted = path.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        });
+        if path.is_absolute() || rooted {
             return Err(RelPathError::NotRelative {
                 input: path.display().to_string(),
             });
@@ -361,12 +442,7 @@ impl TryFrom<camino::Utf8PathBuf> for RelPathBuf {
     type Error = RelPathError;
 
     fn try_from(path: camino::Utf8PathBuf) -> Result<Self, Self::Error> {
-        if path.is_absolute() {
-            return Err(RelPathError::NotRelative {
-                input: path.into_string(),
-            });
-        }
-        Ok(Self(path))
+        Self::new(path.into_std_path_buf())
     }
 }
 
@@ -386,10 +462,70 @@ impl From<RelPathBuf> for camino::Utf8PathBuf {
 mod tests {
     use super::*;
 
+    /// Unproven off Windows: a drive-relative or rooted path is not relative there.
+    #[cfg(windows)]
+    #[test]
+    fn rel_path_rejects_drive_relative_and_rooted_paths() {
+        assert!(RelPathBuf::new("D:foo").is_err());
+        assert!(RelPathBuf::new("\\foo").is_err());
+        assert!(RelPathBuf::try_from(camino::Utf8PathBuf::from("D:foo")).is_err());
+        assert!(RelPathBuf::new("src/a.rs").is_ok());
+    }
+
     #[test]
     fn test_abs_path_buf_new_relative_fails() {
         let result = AbsPathBuf::new(PathBuf::from("relative/path"));
         assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abs_path_buf_keeps_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = PathBuf::from(std::ffi::OsString::from_vec(b"/a/bad\xffdir".to_vec()));
+        let abs = AbsPathBuf::new(raw.clone()).unwrap();
+        assert_eq!(abs.as_path(), raw);
+        assert_eq!(abs.as_str(), "/a/bad\u{fffd}dir");
+        assert_eq!(abs.join("x").as_path(), raw.join("x"));
+    }
+
+    /// Pin: a UTF-8 path's key is its plain spelling, so nothing recorded under it moves.
+    #[test]
+    fn path_key_of_a_utf8_path_is_its_text() {
+        for text in ["/w/plain dir", "/w/a\u{FFFD}b", "relative", ""] {
+            assert_eq!(path_key(Path::new(text)), text);
+            assert_eq!(path_from_key(text), PathBuf::from(text));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_twins_get_distinct_keys_that_round_trip() {
+        use std::os::unix::ffi::OsStringExt;
+        let twin = |raw: &[u8]| PathBuf::from(std::ffi::OsString::from_vec(raw.to_vec()));
+        let (ff, fe) = (twin(b"/w/a\xffb"), twin(b"/w/a\xfeb"));
+        let (ff_key, fe_key) = (path_key(&ff), path_key(&fe));
+        assert_ne!(ff_key, fe_key);
+        assert!(ff_key.starts_with("/w/a\u{FFFD}b"), "{ff_key}");
+        assert_eq!(path_from_key(&ff_key), ff);
+        assert_eq!(path_from_key(&fe_key), fe);
+        assert_eq!(AbsPathBuf::new(ff.clone()).unwrap().key(), ff_key);
+    }
+
+    /// A UTF-8 path that already looks like a key is encoded as well, so it never collides with the folder it imitates.
+    #[cfg(unix)]
+    #[test]
+    fn a_utf8_path_spelled_like_a_key_keeps_its_own_key() {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/w/a\xffb".to_vec()));
+        let imitation = PathBuf::from(path_key(&odd));
+        assert_ne!(path_key(&imitation), path_key(&odd));
+        assert_eq!(path_from_key(&path_key(&imitation)), imitation);
+        // A recorded key that is not a real encoding reads back as the plain path it spells.
+        assert_eq!(
+            path_from_key("/w/x\u{FFFD}#zz"),
+            PathBuf::from("/w/x\u{FFFD}#zz")
+        );
     }
 
     #[cfg(unix)]

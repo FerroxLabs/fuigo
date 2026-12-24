@@ -9,6 +9,8 @@ fn run_child(test: &str, worktree: &Path, source: &Path, envs: &[(&str, &std::ff
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
         .args([test, "--exact", "--ignored", "--test-threads=1"])
+        // Other tests move this process into folders they then delete, and no repository opens from a deleted folder.
+        .current_dir(source)
         .env(CHILD_WORKTREE, worktree)
         .env(CHILD_SOURCE, source);
     for (key, value) in envs {
@@ -21,6 +23,14 @@ fn run_child(test: &str, worktree: &Path, source: &Path, envs: &[(&str, &std::ff
         "{report}{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The gate names why it kept a worktree only in its log, so a child writes that log where [`run_child`] shows it.
+fn log_to_stderr() {
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 #[test]
@@ -243,6 +253,7 @@ fn answer_queued_after_the_deadline_is_not_accepted() {
 #[test]
 #[ignore = "run by git_dir_in_the_environment_does_not_change_the_verdict"]
 fn verdict_under_a_foreign_git_dir() {
+    log_to_stderr();
     let worktree = std::env::var_os(CHILD_WORKTREE)
         .expect("the parent sets CHILD_WORKTREE; without it this test proves nothing");
     assert!(
@@ -258,6 +269,7 @@ fn verdict_under_a_foreign_git_dir() {
 #[test]
 #[ignore = "run by git_configuration_in_the_environment_does_not_reach_the_snapshot"]
 fn snapshot_under_a_foreign_clean_filter() {
+    log_to_stderr();
     let worktree = PathBuf::from(
         std::env::var_os(CHILD_WORKTREE)
             .expect("the parent sets CHILD_WORKTREE; without it this test proves nothing"),

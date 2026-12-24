@@ -591,6 +591,105 @@ fn a_lasting_lock_file_error_stops_being_retried() {
     );
 }
 
+/// A lock error that outlasts the retry budget slows the retries down but never gives the lock up for good: once the
+/// filesystem recovers, the next write after the cooldown takes the hold again.
+#[cfg(unix)]
+#[test]
+fn a_lock_error_that_outlasts_the_retry_budget_recovers_later() {
+    let dir = tempfile::tempdir().expect("dir");
+    let id = unique_id("ss1");
+    let session = dir.path().join(&id);
+    std::fs::create_dir_all(&session).expect("mkdir");
+    let writer = SessionWriter::try_claim(&id, &session).expect("slot");
+    crate::lock::FAIL_LOCK_OPENS.with(|n| n.set(1000));
+    for _ in 0..30 {
+        writer.append_sync("updates.jsonl", b"x\n").expect("write");
+    }
+    crate::lock::FAIL_LOCK_OPENS.with(|n| n.set(0));
+    std::thread::sleep(Duration::from_millis(400));
+    writer.append_sync("updates.jsonl", b"y\n").expect("write");
+    assert!(
+        !foreign_could_take(&session),
+        "the lock must be taken again once the error clears"
+    );
+}
+
+/// A slow lock-file open (a wedged mount) on one session must not stall another session's acquire.
+#[cfg(unix)]
+#[test]
+fn a_slow_lock_open_does_not_stall_another_sessions_acquire() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    std::fs::create_dir_all(&a).expect("mkdir");
+    std::fs::create_dir_all(&b).expect("mkdir");
+    let slow = {
+        let a = a.clone();
+        std::thread::spawn(move || {
+            crate::lock::SLOW_LOCK_OPEN_MS.with(|n| n.set(800));
+            let key = crate::lock::key_for(&a);
+            crate::lock::try_acquire(&a, &key)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    let started = std::time::Instant::now();
+    let key = crate::lock::key_for(&b);
+    let other = crate::lock::try_acquire(&b, &key);
+    assert!(matches!(other, crate::lock::Attempt::Held(_)));
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "waited {:?} behind another session's open",
+        started.elapsed()
+    );
+    drop(slow.join().expect("join"));
+}
+
+/// A slow probe (a listing on a wedged mount) must not stall another session's acquire either.
+#[test]
+fn a_slow_probe_does_not_stall_another_sessions_acquire() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    std::fs::create_dir_all(&a).expect("mkdir");
+    std::fs::create_dir_all(&b).expect("mkdir");
+    std::fs::write(a.join(SESSION_WRITER_LOCK_FILE), b"").expect("lock file");
+    let slow = std::thread::spawn(move || {
+        crate::lock::SLOW_LOCK_OPEN_MS.with(|n| n.set(800));
+        crate::lock::dir_open_elsewhere(&a)
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    let started = std::time::Instant::now();
+    let key = crate::lock::key_for(&b);
+    let other = crate::lock::try_acquire(&b, &key);
+    assert!(matches!(other, crate::lock::Attempt::Held(_)));
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "waited {:?} behind another session's probe",
+        started.elapsed()
+    );
+    assert!(!slow.join().expect("join"));
+}
+
+/// The async `acquire` must not park a runtime worker on a slow lock-file open: another task on the same
+/// single-threaded runtime keeps ticking while the open sleeps.
+#[tokio::test(flavor = "current_thread")]
+async fn async_acquire_does_not_park_the_runtime_on_a_slow_lock_open() {
+    let dir = tempfile::tempdir().expect("dir");
+    let session = dir.path().join("slow");
+    std::fs::create_dir_all(&session).expect("mkdir");
+    crate::lock::SLOW_LOCK_OPEN_MS.with(|n| n.set(600));
+    let start = std::time::Instant::now();
+    let ticker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        start.elapsed()
+    });
+    let held = crate::lock::acquire(&session).await;
+    assert!(matches!(held, Ok(Some(_))));
+    let first_tick = ticker.await.expect("ticker");
+    assert!(
+        first_tick < Duration::from_millis(300),
+        "the runtime was parked for {first_tick:?}"
+    );
+}
+
 /// Audit S12-F7: a symlink planted at a session file name is refused: the append fails and the link's target keeps its
 /// bytes and its mode.
 #[cfg(unix)]

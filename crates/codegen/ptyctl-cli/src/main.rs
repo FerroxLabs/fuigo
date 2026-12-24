@@ -138,7 +138,7 @@ async fn main() -> anyhow::Result<()> {
                         "command": info.command,
                         "started_at": info.started_at,
                         // "server_alive", not "alive": /query/status's "alive" means child-alive, which diverges under --linger.
-                        "server_alive": registry::server_alive(info.port).await,
+                        "server_alive": registry::server_alive(info.port, &info.token).await,
                     }));
                 }
                 println!("{}", serde_json::to_string_pretty(&items)?);
@@ -155,7 +155,7 @@ async fn main() -> anyhow::Result<()> {
                         .pid
                         .map(|p| p.to_string())
                         .unwrap_or_else(|| "?".into());
-                    let server = if registry::server_alive(info.port).await {
+                    let server = if registry::server_alive(info.port, &info.token).await {
                         "live"
                     } else {
                         "dead"

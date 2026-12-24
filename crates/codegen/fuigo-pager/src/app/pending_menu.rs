@@ -30,6 +30,10 @@ pub enum PendingMenuRow {
     UseDetectedKey,
     /// Type a Flux key by hand.
     EnterApiKey,
+    /// Sign in to Flux Router in the browser, or paste a key on the same screen.
+    FluxSignIn,
+    /// Remove the saved Flux key from this machine (`/login` only).
+    SignOutFlux,
     /// Sign in with a ChatGPT or Grok subscription.
     SignIn(SubscriptionProvider),
     /// The list of provider API keys.
@@ -165,12 +169,14 @@ pub fn pending_menu_rows(status: &ProviderStatus, modal: bool) -> Vec<PendingMen
         .iter()
         .map(|row| match row.choice {
             PickerChoice::Flux if status.flux_env_var().is_some() => PendingMenuRow::UseDetectedKey,
+            PickerChoice::Flux if status.flux_browser_signin => PendingMenuRow::FluxSignIn,
             PickerChoice::Flux => PendingMenuRow::EnterApiKey,
             PickerChoice::Chatgpt => PendingMenuRow::SignIn(SubscriptionProvider::Chatgpt),
             PickerChoice::Xai => PendingMenuRow::SignIn(SubscriptionProvider::Xai),
             PickerChoice::ProviderKey => PendingMenuRow::ProviderKeys,
             PickerChoice::Sso => PendingMenuRow::Login,
             PickerChoice::SignOut(provider) => PendingMenuRow::SignOut(provider),
+            PickerChoice::SignOutFlux => PendingMenuRow::SignOutFlux,
             PickerChoice::Exit if modal => PendingMenuRow::Cancel,
             PickerChoice::Exit => PendingMenuRow::Quit,
         })
@@ -284,6 +290,27 @@ mod tests {
             !pending_menu_rows(&s, false)
                 .iter()
                 .any(|r| matches!(r, PendingMenuRow::SignOut(_)))
+        );
+    }
+
+    /// The browser row exists only when the sign-in is available; the environment-key row is unchanged.
+    #[test]
+    fn the_flux_row_opens_the_browser_sign_in_only_when_available() {
+        let off = status(&[], false);
+        assert_eq!(
+            pending_menu_rows(&off, false)[0],
+            PendingMenuRow::EnterApiKey
+        );
+        let mut on = status(&[], false);
+        on.flux_browser_signin = true;
+        let rows = pending_menu_rows(&on, false);
+        assert_eq!(rows[0], PendingMenuRow::FluxSignIn);
+        assert_eq!(rows.len(), pending_menu_rows(&off, false).len());
+        let mut env = status(&[("FLUX_API_KEY", "sk\x2dflux-abcdefgh-1234")], false);
+        env.flux_browser_signin = true;
+        assert_eq!(
+            pending_menu_rows(&env, false)[0],
+            PendingMenuRow::UseDetectedKey
         );
     }
 

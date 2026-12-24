@@ -531,6 +531,9 @@ fn bridge_channels_with_owners(
                 let inflight_r = inflight.clone();
                 let tokens = std::rc::Rc::new(std::cell::RefCell::new(ReconnectTokens::default()));
                 let tokens_r = tokens.clone();
+                // The writer notes what a reconnect must register with (previews turned on after connect)
+                let reconnector = reconnector.map(std::rc::Rc::new);
+                let reconnector_w = reconnector.clone();
 
                 // Reader: forwards leader IPC lines into the incoming simplex pipe read by ClientSideConnection
                 let cancel_r = bridge_cancel.clone();
@@ -713,6 +716,9 @@ fn bridge_channels_with_owners(
                                         let pending = line.trim_end();
                                         if pending.is_empty() {
                                             continue;
+                                        }
+                                        if let Some(reconnector) = &reconnector_w {
+                                            reconnector.note_outbound(pending);
                                         }
                                         let outbound = tokens.borrow_mut().on_outbound(pending).unwrap_or_else(|| pending.to_string());
                                         match forward_outbound_line_tracked(

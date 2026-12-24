@@ -137,7 +137,7 @@ Alias: `/title`. `/rename --auto` clears a manual title and re-enables auto-titl
 
 ## The /rewind Command
 
-`/rewind` (alias `/undo`) rewinds to an earlier turn, dropping later turns. The confirm step offers conversation and files (the default), conversation only, or files only. Files are restored from Fuigo's checkpoints, which cover edits made by its file tools and, in a git folder, changes made by shell commands, MCP tools and subagents (see below). Changes you made outside Fuigo are not tracked. If you changed a file since Fuigo's last change to it, the file is listed and left alone unless you choose to overwrite it. The result lists the files that were restored.
+`/rewind` (alias `/undo`) rewinds to an earlier turn, dropping later turns. The confirm step offers conversation and files (the default), conversation only, or files only. Files are restored from Fuigo's checkpoints, which cover edits made by its file tools and, in a git folder, changes made by shell commands, MCP tools and subagents (see below). Changes you made outside Fuigo are not tracked. If you changed a file since Fuigo's last change to it, the file is listed and left alone unless you choose to overwrite it. The result lists the files that were restored and deleted, and those left as they are.
 
 ```
 /rewind
@@ -152,11 +152,29 @@ When you run `/rewind` or `/undo` (or press **Esc Esc** within 800ms while idle 
 
 When **Confirm before rewind** is on (default in `/settings`), every pick asks for confirmation (Yes, conversation and files / conversation only / files only / Yes, and don't ask again / No). **Yes, and don't ask again** turns that setting off. With the setting off, picks run immediately. **Conversation only** truncates the history and leaves every file as it is.
 
+When files changed since Fuigo's last change to them, the rewind stops before changing anything and lists them, one row per file. Each row starts as **keep**; move to a row and press **Space** (or **Enter**) to switch it to **overwrite**. Then choose:
+
+- **Restore the rest, keep the marked files** (the default): restores everything else and leaves each file marked **keep** as it is (listed under **Not restored**).
+- **Overwrite all N**: restores every listed file too.
+- **Conversation only**: rewinds the conversation and leaves every file as it is.
+- **Cancel**: changes nothing.
+
+The result lists the files restored, the files deleted and the files not restored. When Fuigo saved a copy of what it replaced or deleted, the result ends with "Undo with `u` in /rewind. The conversation stays rewound."
+
+An edit you make to a file while a command or subagent is running, to the same file it changes, counts as part of that turn: the rewind reverts it without asking, and undoing the rewind (`u`) brings it back.
+
+### Undoing a rewind
+
+Open `/rewind` and press **u** (shown in the picker title when there is something to undo). Fuigo first shows what the undo writes back and what it leaves; press **Enter** to run it or **Esc** to back out. Undo puts back the files the last rewind replaced or deleted; it does not bring back the conversation, which stays rewound. Each **u** undoes one rewind, newest first.
+
+Undo never overwrites: a file that changed after the rewind is left as it is, and the copy Fuigo saved goes beside it under a new name (for example `notes.md.fuigo-undo-1`), never over an existing file. A file the rewind restored without a saved copy (listed in the result) cannot be brought back by undo. When undo cannot put a file back (a read-only folder, a full disk), it names the file and the reason, and the undo stays available, so you can press **u** again. Undo waits until a running turn has finished.
+
 ### Shell changes
 
-Shell snapshots are off by default; turn them on as described at the end of this section. With them on, in a trusted git folder, Fuigo takes a snapshot of the files in the current folder at the start of each turn, and another at its end when a command ran. `/rewind` with files puts back what commands changed, byte for byte (line endings, binary files, the executable bit and symbolic links included). Snapshots are kept inside the session folder; Fuigo never writes your `.git` folder, index, HEAD or refs.
+Shell snapshots are off by default; turn them on as described at the end of this section. With them on, in a trusted git folder, Fuigo takes a snapshot of the files in the current folder just before each group of tool calls that runs a command (after you answer any permission prompt), and another when that group ends. A file you save while the model replies or while Fuigo waits for you is in no snapshot, so `/rewind` leaves it; a file you save while a command runs is restored with the command's changes, and undo (`u`) brings it back. `/rewind` with files puts back what commands changed, byte for byte (line endings, binary files, the executable bit and symbolic links included). Snapshots are kept inside the session folder; Fuigo never writes your `.git` folder, index, HEAD or refs.
 
 - The picker shows `+N shell changes` on a turn whose commands changed files, and **Shell changes unknown** on a turn that ran a command Fuigo could not snapshot.
+- A file that changed between two of a turn's commands, or between a command and a file tool's edit, is listed as a conflict before you confirm.
 - When a turn you undo has unknown changes, the confirm step says so and why: those files stay as they are.
 - A file whose earlier state Fuigo could not read (for example one below a folder that is now a symbolic link, or inside a nested repository) is listed as a conflict before you confirm and is never deleted or overwritten. `/rewind` never deletes a file that already existed when the turn started.
 - `/rewind` never writes through a symbolic link a command made: a file a command replaced with a link (or that sits below one) stays as it is and is listed under **Not restored**. So does a file a command turned into a folder that holds files.
@@ -337,7 +355,7 @@ To reclaim space, run `fuigo worktree gc --max-age 7d --dry-run`, then the same 
 Untracked rows are not in the registry, so gc never visits them. Remove one with `fuigo worktree rm --dry-run <path>`, then without `--dry-run`.
 ```
 
-`AGE` is the value `fuigo worktree gc` measures: time since the worktree was last accessed, or since it was created when that is more recent. Session and agent activity update it; a shell or editor left open in the directory does not. An untracked worktree has no registry entry, so its age comes from the newest file underneath it.
+`AGE` is the value `fuigo worktree gc` measures: time since the worktree was last accessed, or since it was created when that is more recent. Session and agent activity update it; a shell or editor left open in the directory does not. An untracked worktree has no registry entry, so its age comes from the newest file underneath it. On Windows, removing an untracked worktree needs `--force`, because Fuigo cannot tell whether a program is using it.
 
 Sizes are physical block counts on Unix and logical file sizes elsewhere, matching what `fuigo worktree show` reports. A worktree clone shares storage with its source and each copy counts in full, so the total can exceed both `du -sh` and the space actually in use. When the total exceeds the used space on the volume, the report says so. `--json` carries the same figures as `volume_capacity_bytes` and `volume_available_bytes`.
 

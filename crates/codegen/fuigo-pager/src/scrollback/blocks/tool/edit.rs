@@ -797,6 +797,8 @@ pub struct EditToolCallBlock {
     /// (apply_patch emits one Diff per file; only the first becomes hunks.)
     /// Suppresses the diffstat suffix; `ScrollbackState`'s materialize policy keeps such blocks expanded.
     pub summary_untrusted: bool,
+    /// The hunks have no real line numbers (details left out for size): shown, but never copied as a patch.
+    pub no_patch: bool,
     /// Cached `(insertions, deletions)` count, computed eagerly from hunks.
     change_counts: (usize, usize),
     /// Hunk-only first paint; may upgrade to FileScoped via the edit-HL worker.
@@ -840,6 +842,7 @@ impl EditToolCallBlock {
             },
             display_name,
             summary_untrusted: false,
+            no_patch: false,
             change_counts,
             highlight: EditHighlightPhase::HunkOnly,
         }
@@ -908,6 +911,9 @@ impl EditToolCallBlock {
 
     /// Get copyable text as a unified diff patch, suitable for `git apply` or clipboard sharing.
     pub fn copy_text(&self) -> String {
+        if self.no_patch {
+            return String::new();
+        }
         diff_hunks_to_patch(&self.path, &self.hunks)
     }
 

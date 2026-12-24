@@ -199,6 +199,32 @@ pub(super) fn dispatch_open_folder_trust(app: &mut AppView) -> Vec<Effect> {
     }]
 }
 
+/// [`scrub_error_for_toast`] for a failed save, naming the sandbox profile when it is the likely cause.
+pub(super) fn save_error_for_toast(error: &str) -> String {
+    format!(
+        "{}{}",
+        scrub_error_for_toast(error),
+        sandbox_write_hint(error)
+    )
+}
+
+/// When a sandbox profile confines this process and `error` is a write refusal (EPERM, EACCES, EROFS), a sentence
+/// naming the profile, to end a save-failure message. Empty otherwise, so the text without a sandbox is unchanged.
+pub(super) fn sandbox_write_hint(error: &str) -> String {
+    write_hint_for(fuigo_sandbox::requested_confinement_profile(), error)
+}
+
+pub(super) fn write_hint_for(profile: Option<&str>, error: &str) -> String {
+    const WRITE_REFUSALS: [&str; 3] = ["(os error 1)", "(os error 13)", "(os error 30)"];
+    match profile {
+        Some(profile) if WRITE_REFUSALS.iter().any(|code| error.contains(code)) => format!(
+            " The sandbox profile {} does not allow writing there.",
+            fuigo_tty_utils::scrub_unsafe_display(profile, Some(' '))
+        ),
+        _ => String::new(),
+    }
+}
+
 /// The toast for [`dispatch_decline_folder_trust`]'s result.
 pub(super) fn decline_toast(shown: &str, saved: &Result<(), std::io::Error>) -> String {
     match saved {
@@ -209,7 +235,8 @@ pub(super) fn decline_toast(shown: &str, saved: &Result<(), std::io::Error>) -> 
         // is still trusted there (Fable r1 M2).
         Err(error) => format!(
             "Couldn't save that you stopped trusting {shown} ({error}); the folder is still trusted. Check that your \
-             Fuigo home is writable."
+             Fuigo home is writable.{}",
+            sandbox_write_hint(&error.to_string())
         ),
     }
 }
@@ -567,6 +594,21 @@ pub(crate) fn commit_minimal_update_notice(app: &mut AppView, latest_version: &s
     {
         agent.scrollback.push_block(RenderBlock::system(format!(
             "Update available: v{latest_version}. Restart to apply."
+        )));
+    }
+}
+
+/// The same one-line notice for a pnpm/yarn/bun/volta install, which updates with its own manager's command.
+pub(crate) fn commit_minimal_manual_update_notice(
+    app: &mut AppView,
+    latest_version: &str,
+    command: &str,
+) {
+    if let ActiveView::Agent(id) = app.active_view
+        && let Some(agent) = app.agents.get_mut(&id)
+    {
+        agent.scrollback.push_block(RenderBlock::system(format!(
+            "Update available: v{latest_version}. Run: {command}"
         )));
     }
 }

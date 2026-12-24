@@ -3,6 +3,24 @@ use crate::remote::DEFAULT_CONTEXT_WINDOW;
 use fuigo_agent::prompt::context::PromptAudience;
 use fuigo_chat_state::conversation_util::replace_or_insert_system_head;
 impl SessionActor {
+    /// The model id to save for the session: the catalog key of the row in use, so a resume or restart picks the same
+    /// row when several rows send the same model id (a subscription row and an API-key row).
+    fn persisted_model_id(
+        &self,
+        catalog_key: Option<&str>,
+        model: &str,
+        base_url: &str,
+        backend: &fuigo_sampler::ApiBackend,
+    ) -> acp::ModelId {
+        let models = self.models_manager.models();
+        acp::ModelId::new(catalog_key_for_sampling(
+            &models,
+            catalog_key,
+            model,
+            base_url,
+            backend,
+        ))
+    }
     /// The one place a rewritten system prompt is composed after spawn (model switch, harness rebuild).
     /// A client `systemPromptOverride` wins verbatim, as at spawn.
     /// Otherwise the freshly rendered `template` gets back the `<human_rules>` block (`_meta.rules`) of `current_system`.
@@ -26,6 +44,7 @@ impl SessionActor {
         skip_prompt_rewrite: bool,
         auto_compact_threshold: crate::session::AutoCompactThreshold,
         context_window: crate::session::ContextWindowSwitch,
+        catalog_key: Option<String>,
     ) -> Result<acp::ModelId, acp::Error> {
         // The new model's instructions are read into the history and written back: no idle commit in between.
         let _idle_hold = self.hold_idle_work().await;
@@ -194,11 +213,17 @@ impl SessionActor {
             );
         }
         let agent_name = self.agent.borrow().definition().name.clone();
+        let persisted_model = self.persisted_model_id(
+            catalog_key.as_deref(),
+            &sampling_config.model,
+            &sampling_config.base_url,
+            &sampling_config.api_backend,
+        );
         let _ = self
             .notifications
             .persistence_tx
             .send(PersistenceMsg::CurrentModel {
-                model_id: Some(model_id.clone()),
+                model_id: Some(persisted_model),
                 agent_name: Some(agent_name),
                 reasoning_effort: Some(sampling_config.reasoning_effort),
                 context_window: Some(selection),
@@ -251,12 +276,14 @@ impl SessionActor {
         self: &std::sync::Arc<Self>,
         effort: fuigo_sampling_types::ReasoningEffort,
         stands_in: bool,
+        catalog_key: String,
     ) -> Result<acp::ModelId, acp::Error> {
         let Some(mut cfg) = self.chat_state_handle.get_sampling_config().await else {
             return Err(crate::acp_error::internal_error(
                 "session has no sampling config",
             ));
         };
+        let model_before = cfg.model.clone();
         if !self
             .models_manager
             .model_supports_reasoning_effort(&cfg.model)
@@ -265,7 +292,13 @@ impl SessionActor {
                 "the session's current model does not support reasoning effort",
             ));
         }
-        if let Some(routed) = self.models_manager.model_for_effort(&cfg.model, effort) {
+        // The row the session was switched to routes the effort: with rows sharing one id, the id alone names the last.
+        let lookup = if catalog_key.is_empty() {
+            cfg.model.clone()
+        } else {
+            catalog_key.clone()
+        };
+        if let Some(routed) = self.models_manager.model_for_effort(&lookup, effort) {
             // P169 (Astra r1 #6): the fleet `allowed_models` pin binds the per-effort model id.
             if !self.models_manager.effort_route_allowed(&routed) {
                 return Err(crate::acp_error::invalid_params(
@@ -277,7 +310,7 @@ impl SessionActor {
             if routed != cfg.model
                 && let Some(window) = self
                     .models_manager
-                    .window_for_effort(&cfg.model, effort, false)
+                    .window_for_effort(&lookup, effort, false)
                 && !self.is_context_window_fixed(cfg.context_window)
             {
                 cfg.context_window = window;
@@ -288,6 +321,14 @@ impl SessionActor {
         }
         cfg.reasoning_effort = Some(effort);
         let model_id = acp::ModelId::new(cfg.model.clone());
+        // Only a changed id (an effort variant) is saved: an unchanged model keeps the key saved when it was chosen.
+        let model_changed = cfg.model != model_before;
+        let persisted_model = self.persisted_model_id(
+            Some(&catalog_key),
+            &cfg.model,
+            &cfg.base_url,
+            &cfg.api_backend,
+        );
         self.compaction.density.take();
         self.chat_state_handle.update_sampling_config(cfg);
         let agent_name = self.agent.borrow().definition().name.clone();
@@ -295,7 +336,7 @@ impl SessionActor {
             .notifications
             .persistence_tx
             .send(PersistenceMsg::CurrentModel {
-                model_id: (!stands_in).then(|| model_id.clone()),
+                model_id: (!stands_in && model_changed).then_some(persisted_model),
                 agent_name: Some(agent_name),
                 reasoning_effort: Some(Some(effort)),
                 context_window: None,
@@ -409,8 +450,7 @@ impl SessionActor {
                 &self.hook_resolved_workspace_root,
             );
             let load_errors = self.hook_load_errors.borrow().clone();
-            let project_trusted =
-                Self::session_hook_trust(std::path::Path::new(&self.session_info.cwd), None);
+            let project_trusted = Self::session_hook_trust(&self.session_info.cwd_path(), None);
             self.send_fuigo_notification(FuigoSessionUpdate::HooksChanged {
                 hooks,
                 project_trusted,
@@ -785,6 +825,40 @@ fn pending_switch_confirms()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The catalog key of the row a sampling config was built from: the key the switch chose when it names a row that
+/// sends `model`. Without one, a key, or a model id only one row sends, maps
+/// directly; of several rows that send the id, the last one with the config's endpoint and backend. When nothing
+/// settles it (or the id is an effort variant's own), the id is kept: the restore maps it as it always did.
+fn catalog_key_for_sampling(
+    models: &indexmap::IndexMap<String, crate::agent::config::ModelEntry>,
+    catalog_key: Option<&str>,
+    model: &str,
+    base_url: &str,
+    backend: &fuigo_sampler::ApiBackend,
+) -> String {
+    if let Some(key) = catalog_key
+        && models.get(key).is_some_and(|e| e.info.model == model)
+    {
+        return key.to_owned();
+    }
+    if models.contains_key(model) {
+        return model.to_owned();
+    }
+    let mut same_id = models.iter().filter(|(_, e)| e.info.model == model);
+    let Some(first) = same_id.next() else {
+        return model.to_owned();
+    };
+    let rows: Vec<_> = std::iter::once(first).chain(same_id).collect();
+    if let [(key, _)] = rows.as_slice() {
+        return (*key).clone();
+    }
+    let trim = |url: &str| url.trim_end_matches('/').to_owned();
+    rows.iter()
+        .rev()
+        .find(|(_, e)| trim(&e.info.base_url) == trim(base_url) && &e.info.api_backend == backend)
+        .map_or_else(|| model.to_owned(), |(key, _)| (*key).clone())
+}
+
 /// Take the session's pending confirmation; `true` only when the token, the target model and the expiry all match.
 fn take_switch_confirm(session_key: &str, token: uuid::Uuid, to_model: &str, now: Instant) -> bool {
     pending_switch_confirms()
@@ -801,3 +875,139 @@ mod u39_scheduler_handle_tests;
 #[cfg(test)]
 #[path = "../acp_session_tests/model_switch_hook_tests.rs"]
 mod model_switch_hook_tests;
+
+#[cfg(test)]
+mod catalog_key_tests {
+    use super::catalog_key_for_sampling;
+    use crate::agent::config::ModelEntry;
+    use fuigo_sampler::ApiBackend;
+
+    fn row(model: &str, base: &str, backend: ApiBackend) -> ModelEntry {
+        let mut e = ModelEntry::fallback(model, &Default::default());
+        e.info.base_url = base.to_owned();
+        e.info.api_backend = backend;
+        e
+    }
+
+    fn catalog() -> indexmap::IndexMap<String, ModelEntry> {
+        [
+            (
+                "chatgpt/gpt-6.2-astra",
+                row(
+                    "gpt-6.2-astra",
+                    "https://chatgpt.test/backend",
+                    ApiBackend::Responses,
+                ),
+            ),
+            (
+                "openai-key/gpt-6.2-astra",
+                row(
+                    "gpt-6.2-astra",
+                    "https://api.openai.test/v1",
+                    ApiBackend::Responses,
+                ),
+            ),
+            (
+                "openai-key/gpt-4o",
+                row(
+                    "gpt-4o",
+                    "https://api.openai.test/v1",
+                    ApiBackend::ChatCompletions,
+                ),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+    }
+
+    #[test]
+    fn same_id_rows_save_the_key_of_the_row_in_use() {
+        let models = catalog();
+        let key = |url: &str| {
+            catalog_key_for_sampling(&models, None, "gpt-6.2-astra", url, &ApiBackend::Responses)
+        };
+        assert_eq!(
+            key("https://chatgpt.test/backend/"),
+            "chatgpt/gpt-6.2-astra"
+        );
+        assert_eq!(
+            key("https://api.openai.test/v1"),
+            "openai-key/gpt-6.2-astra"
+        );
+    }
+
+    #[test]
+    fn single_row_key_and_unknown_ids() {
+        let models = catalog();
+        let b = &ApiBackend::ChatCompletions;
+        assert_eq!(
+            catalog_key_for_sampling(&models, None, "gpt-4o", "x", b),
+            "openai-key/gpt-4o"
+        );
+        assert_eq!(
+            catalog_key_for_sampling(&models, None, "chatgpt/gpt-6.2-astra", "x", b),
+            "chatgpt/gpt-6.2-astra"
+        );
+        assert_eq!(
+            catalog_key_for_sampling(&models, None, "nope", "x", b),
+            "nope"
+        );
+        // Ambiguous and unmatched: the id is kept.
+        assert_eq!(
+            catalog_key_for_sampling(
+                &models,
+                None,
+                "gpt-6.2-astra",
+                "https://other",
+                &ApiBackend::Responses
+            ),
+            "gpt-6.2-astra"
+        );
+    }
+
+    #[test]
+    fn rows_sharing_id_and_endpoint_keep_the_row_the_switch_chose() {
+        let mut models = catalog();
+        models.insert(
+            "openai-key-b/gpt-6.2-astra".to_owned(),
+            row(
+                "gpt-6.2-astra",
+                "https://api.openai.test/v1",
+                ApiBackend::Responses,
+            ),
+        );
+        // Only the key the switch chose can tell these two rows apart.
+        assert_eq!(
+            catalog_key_for_sampling(
+                &models,
+                Some("openai-key/gpt-6.2-astra"),
+                "gpt-6.2-astra",
+                "https://api.openai.test/v1",
+                &ApiBackend::Responses
+            ),
+            "openai-key/gpt-6.2-astra"
+        );
+        assert_eq!(
+            catalog_key_for_sampling(
+                &models,
+                Some("openai-key-b/gpt-6.2-astra"),
+                "gpt-6.2-astra",
+                "https://api.openai.test/v1",
+                &ApiBackend::Responses
+            ),
+            "openai-key-b/gpt-6.2-astra"
+        );
+        // A key that does not send the id is ignored.
+        assert_eq!(
+            catalog_key_for_sampling(
+                &models,
+                Some("openai-key/gpt-4o"),
+                "gpt-6.2-astra",
+                "https://chatgpt.test/backend",
+                &ApiBackend::Responses
+            ),
+            "chatgpt/gpt-6.2-astra"
+        );
+    }
+}

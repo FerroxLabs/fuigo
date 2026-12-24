@@ -4,11 +4,14 @@
 //
 //   node verify-published-platform.js <platform> [--digest-out <file>]
 //   node verify-published-platform.js <platform> --no-exec
+//   node verify-published-platform.js <platform> --no-meta-install [--digest-out <file>]
 //
 // `--no-exec` is for the publish job, which runs on Linux x64 and must check platform packages an
 // earlier run already published BEFORE the meta package pins them. It cannot run five of the six
 // binaries, so instead of `--version` it requires the binary to contain the stamp literal
 // "<version> (<tree12>)" that build.rs compiles in. It skips the digests and the meta-package install.
+// `--no-meta-install` is for the checks that run before the meta package is published: everything
+// but the meta-package install (linux-x64 and darwin-arm64 only), which runs once it exists.
 //
 // Every npm call goes through pinned-npm.js: the same isolation as `public_npm` in
 // scripts/release/registry-release-inputs.sh (empty environment, no npmrc, both registries
@@ -31,6 +34,7 @@ const digestFlag = args.indexOf('--digest-out');
 const digestOut = digestFlag === -1 ? null : args[digestFlag + 1];
 assert(digestFlag === -1 || digestOut, '--digest-out needs a file');
 const noExec = args.includes('--no-exec');
+const noMetaInstall = args.includes('--no-meta-install');
 assert(!(noExec && digestOut), '--no-exec records no digests');
 const version = require('../package.json').version;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuigo-published-check-'));
@@ -83,7 +87,7 @@ try {
         fs.writeFileSync(digestOut, JSON.stringify({platform, name: manifest.name, version,
             integrity: packed.integrity, sha256}, null, 2) + '\n');
     }
-    if (!noExec && (platform === 'linux-x64' || platform === 'darwin-arm64')) {
+    if (!noExec && !noMetaInstall && (platform === 'linux-x64' || platform === 'darwin-arm64')) {
         const prefix = path.join(dir, 'installed');
         const env = {...process.env, HOME: dir, FUIGO_HOME: path.join(dir, 'installed-home')};
         // npm itself stays pinned; only its lifecycle scripts see the scratch HOME/FUIGO_HOME.

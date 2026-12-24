@@ -74,7 +74,7 @@ pub(super) fn partition_session_rules(
             ]
         })
         .unwrap_or_default();
-    let on_disk_cwd = std::path::Path::new(session_cwd);
+    let on_disk_cwd: &std::path::Path = &fuigo_paths::path_from_key(session_cwd);
     let on_disk_root = git2::Repository::discover(on_disk_cwd)
         .ok()
         .and_then(|repo| repo.workdir().map(std::path::Path::to_path_buf))
@@ -594,12 +594,11 @@ impl SessionActor {
     }
     #[tracing::instrument(skip_all)]
     pub(super) async fn build_user_message_prefix(&self) -> RenderedPrefix {
-        let display_path = self
+        let cwd: &std::path::Path = &self
             .display_cwd
             .get()
-            .map(|s| s.as_str())
-            .unwrap_or(&self.session_info.cwd);
-        let cwd = std::path::Path::new(display_path);
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.session_info.cwd_path());
         use fuigo_agent::prompt::user_message::UserMessageTemplate;
         let (template, include_verification) = {
             let agent = self.agent.borrow();
@@ -851,9 +850,8 @@ impl SessionActor {
         mcps_root: Option<&std::path::Path>,
     ) -> Vec<fuigo_agent::prompt::user_message::McpServerEntry> {
         use fuigo_agent::prompt::user_message::McpServerEntry;
-        let disabled_gateway_tools = crate::util::config::get_all_mcp_disabled_tools(
-            std::path::Path::new(&self.session_info.cwd),
-        );
+        let disabled_gateway_tools =
+            crate::util::config::get_all_mcp_disabled_tools(&self.session_info.cwd_path());
         let catalog = {
             let state = self.managed_mcp_handle.lock().await;
             if state.gateway_tools_active {

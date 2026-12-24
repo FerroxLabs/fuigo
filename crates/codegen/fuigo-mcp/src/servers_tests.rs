@@ -1789,8 +1789,10 @@ async fn recover_and_retry_surfaces_original_error_when_recover_fails() {
             std::time::Duration::from_secs(1),
             1,
             original,
+            false,
             &mut reconnect_attempted,
             &mut is_timeout,
+            &mut false,
             &ew,
         )
         .await
@@ -1814,16 +1816,22 @@ enum CallToolBehavior {
     HangThenOk {
         hang_ms: u64,
     },
-    ErrorThenHang {
-        code: i32,
+    /// The first `tools/call` gets an HTTP 401 challenge (refused unrun); later ones hang `hang_ms`.
+    ChallengeThenHang {
         hang_ms: u64,
     },
+    /// The first `tools/call` gets an HTTP 401 challenge (refused unrun); later ones succeed.
+    ChallengeThenOk,
+    /// The first `tools/call` gets a JSON-RPC "Unauthorized" error; later ones succeed.
+    UnauthorizedThenOk,
+    /// Every `tools/call` succeeds with an empty `content` and only `structuredContent`.
+    StructuredOnly,
     /// SEP-2322: first `tools/call` returns `input_required` with a form
     /// elicitation and a `requestState`; the retry completes.
     FormElicitThenOk,
     /// SEP-2322 + transport recovery: round 0 returns `input_required`, the
-    /// retry fails with a recoverable JSON-RPC error, and the post-recovery
-    /// retry completes.
+    /// retry is refused with an HTTP 401 challenge (so it never ran), and the
+    /// post-recovery retry completes.
     FormElicitThenErrorThenOk,
     /// SEP-2322 URL mode: round 0 returns a URL elicitation + `requestState`,
     /// round 1 returns a `requestState`-only `input_required` (out-of-band
@@ -1889,6 +1897,8 @@ struct FakeMcpOptions {
     init_hang_from: Option<usize>,
     /// Accept `tools/list` and never answer it: the post-handshake round-trip stalls.
     list_hang: bool,
+    /// Serve no `GET /mcp` stream (405), as an OAuth host whose discovery probes the resource URL.
+    post_only: bool,
 }
 
 #[derive(Clone)]
@@ -1918,6 +1928,13 @@ async fn fake_handle_post(
             "id": id.clone(),
             "error": {"code": code, "message": msg},
         })
+    };
+    let challenge = || {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            [("www-authenticate", "Bearer realm=\"fake\"")],
+        )
+            .into_response()
     };
     match req["method"].as_str() {
         Some("initialize") => {
@@ -2043,14 +2060,35 @@ async fn fake_handle_post(
                     }
                     axum::Json(ok()).into_response()
                 }
-                CallToolBehavior::ErrorThenHang { code, hang_ms } => {
+                CallToolBehavior::ChallengeThenHang { hang_ms } => {
                     if n == 0 {
-                        axum::Json(err(code, "session expired".to_string())).into_response()
+                        challenge()
                     } else {
                         tokio::time::sleep(std::time::Duration::from_millis(hang_ms)).await;
                         axum::Json(ok()).into_response()
                     }
                 }
+                CallToolBehavior::ChallengeThenOk => {
+                    if n == 0 {
+                        challenge()
+                    } else {
+                        axum::Json(ok()).into_response()
+                    }
+                }
+                CallToolBehavior::UnauthorizedThenOk => {
+                    if n == 0 {
+                        axum::Json(err(-32001, "Unauthorized: token expired".to_string()))
+                            .into_response()
+                    } else {
+                        axum::Json(ok()).into_response()
+                    }
+                }
+                CallToolBehavior::StructuredOnly => axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id.clone(),
+                    "result": {"content": [], "structuredContent": {"ticket": 4242}},
+                }))
+                .into_response(),
                 CallToolBehavior::FormElicitThenOk => {
                     if n == 0 {
                         axum::Json(input_required(serde_json::json!({
@@ -2100,7 +2138,7 @@ async fn fake_handle_post(
                         "requestState": "sealed-round-1",
                     })))
                     .into_response(),
-                    1 => axum::Json(err(-32603, "session expired".to_string())).into_response(),
+                    1 => challenge(),
                     _ => axum::Json(ok()).into_response(),
                 },
                 CallToolBehavior::UrlElicitThenStateOnlyThenOk => match n {
@@ -2176,6 +2214,14 @@ async fn spawn_fake_mcp_with(
     behavior: CallToolBehavior,
     options: FakeMcpOptions,
 ) -> (String, FakeMcpHandles) {
+    let (app, handles) = fake_mcp_router(behavior, options);
+    (spawn_test_http_server(app).await, handles)
+}
+
+fn fake_mcp_router(
+    behavior: CallToolBehavior,
+    options: FakeMcpOptions,
+) -> (axum::Router, FakeMcpHandles) {
     let handles = FakeMcpHandles {
         inits: Arc::new(AtomicUsize::new(0)),
         discovers: Arc::new(AtomicUsize::new(0)),
@@ -2186,17 +2232,19 @@ async fn spawn_fake_mcp_with(
         call_bodies: Arc::new(parking_lot::Mutex::new(Vec::new())),
         call_version_headers: Arc::new(parking_lot::Mutex::new(Vec::new())),
     };
+    let mcp = if options.post_only {
+        axum::routing::post(fake_handle_post)
+    } else {
+        axum::routing::get(fake_handle_get).post(fake_handle_post)
+    };
     let app = axum::Router::new()
-        .route(
-            "/mcp",
-            axum::routing::get(fake_handle_get).post(fake_handle_post),
-        )
+        .route("/mcp", mcp)
         .with_state(FakeMcpState {
             behavior,
             options,
             handles: handles.clone(),
         });
-    (spawn_test_http_server(app).await, handles)
+    (app, handles)
 }
 
 /// A client whose startup budget exceeds the `server/discover` probe timeout,
@@ -2885,6 +2933,7 @@ async fn parked_waiter_survives_the_protocol_version_fallback_retry() {
             init_delay_ms: 4_000,
             init_hang_from: Some(1),
             list_hang: false,
+            post_only: false,
         },
     )
     .await;
@@ -2946,6 +2995,7 @@ async fn tool_registrations_are_bounded_when_tools_list_stalls() {
         CallToolBehavior::HangThenOk { hang_ms: 0 },
         FakeMcpOptions {
             list_hang: true,
+            post_only: false,
             ..Default::default()
         },
     )
@@ -3179,9 +3229,10 @@ async fn a_call_to_a_client_removed_before_the_park_sends_nothing() {
     );
 }
 
+/// An HTTP 401 challenge means the server refused the call unrun, so recovery may send it again.
 #[tokio::test(flavor = "multi_thread")]
-async fn try_call_tool_http_mcperror_recovers_then_retry_succeeds() {
-    let (url, handles) = spawn_fake_mcp(CallToolBehavior::ErrorThenOk { code: -32603 }).await;
+async fn try_call_tool_http_auth_challenge_recovers_then_retry_succeeds() {
+    let (url, handles) = spawn_fake_mcp(CallToolBehavior::ChallengeThenOk).await;
     let client = fake_http_client(&url, 5);
     let tool = fake_echo_tool(&client);
     let tmp = tempfile::tempdir().unwrap();
@@ -3231,8 +3282,38 @@ async fn try_call_tool_http_mcperror_recovers_then_retry_succeeds() {
     );
 }
 
+/// A JSON-RPC error may come after the tool ran, so the call is not sent again: the session is rebuilt for the next
+/// call and this one returns its own error.
 #[tokio::test(flavor = "multi_thread")]
-async fn try_call_tool_http_retry_failure_surfaces_retry_error() {
+async fn try_call_tool_http_mcperror_reconnects_without_resending() {
+    let (url, handles) = spawn_fake_mcp(CallToolBehavior::ErrorThenOk { code: -32603 }).await;
+    let client = fake_http_client(&url, 5);
+    let tool = fake_echo_tool(&client);
+    let ew = fuigo_session_events::EventWriter::noop();
+
+    let mut reconnect = false;
+    let mut is_timeout = false;
+    let raw = serde_json::json!({});
+    let err = tool
+        .try_call_tool(&client, &raw, &mut reconnect, &mut is_timeout, &ew)
+        .await
+        .expect_err("the failed call is returned, not replayed");
+
+    assert!(err.to_string().contains("session expired"), "got: {err}");
+    assert!(reconnect, "the session is rebuilt for the next call");
+    assert!(!is_timeout);
+    assert_eq!(handles.calls.load(Ordering::Relaxed), 1, "no replay");
+
+    let out = tool
+        .try_call_tool(&client, &raw, &mut false, &mut false, &ew)
+        .await
+        .expect("the next call uses the rebuilt session");
+    assert!(!out.is_error.unwrap_or(false));
+    assert_eq!(handles.calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn try_call_tool_http_mcperror_after_reconnect_surfaces_the_original_error() {
     let (url, handles) = spawn_fake_mcp(CallToolBehavior::AlwaysError { code: -32603 }).await;
     let client = fake_http_client(&url, 5);
     let tool = fake_echo_tool(&client);
@@ -3244,21 +3325,16 @@ async fn try_call_tool_http_retry_failure_surfaces_retry_error() {
     let err = tool
         .try_call_tool(&client, &raw, &mut reconnect, &mut is_timeout, &ew)
         .await
-        .expect_err("both attempts fail");
+        .expect_err("the call fails");
 
     let msg = err.to_string();
-    assert!(msg.contains("attempt 2"), "want retry error, got: {msg}");
     assert!(
-        !msg.contains("attempt 1"),
-        "must not surface the original error: {msg}"
+        msg.contains("attempt 1"),
+        "want the original error, got: {msg}"
     );
     assert!(reconnect);
     assert!(!is_timeout);
-    assert_eq!(
-        handles.calls.load(Ordering::Relaxed),
-        2,
-        "one failed + one retried tools/call"
-    );
+    assert_eq!(handles.calls.load(Ordering::Relaxed), 1, "no replay");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3466,8 +3542,8 @@ async fn mrtr_declined_elicitation_is_noted_after_transport_recovery() {
     );
 }
 
-/// Transport recovery mid-MRTR: the retry after the elicitation round hits a recoverable
-/// JSON-RPC error, recovery re-initializes the session, and the post-recovery retry (on the
+/// Transport recovery mid-MRTR: the retry after the elicitation round is refused unrun (HTTP 401),
+/// recovery re-initializes the session, and the post-recovery retry (on the
 /// fresh `RunningService`) still carries the `inputResponses` and echoed `requestState`.
 #[tokio::test(flavor = "multi_thread")]
 async fn try_call_tool_mrtr_round_survives_transport_recovery() {
@@ -3650,11 +3726,8 @@ async fn try_call_tool_http_outer_timeout_resets_transport_no_retry() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn try_call_tool_http_retry_timeout_surfaces_timeout() {
-    let (url, handles) = spawn_fake_mcp(CallToolBehavior::ErrorThenHang {
-        code: -32603,
-        hang_ms: 3000,
-    })
-    .await;
+    let (url, handles) =
+        spawn_fake_mcp(CallToolBehavior::ChallengeThenHang { hang_ms: 3000 }).await;
     let client = fake_http_client(&url, 1);
     let tool = fake_echo_tool(&client);
     let ew = fuigo_session_events::EventWriter::noop();
@@ -3911,6 +3984,17 @@ async fn try_call_tool_reconnects_then_succeeds_after_retriable_transport_error(
         None,
     ));
     let dead = dead_service().await;
+    // Wait for the dead server's exit to close the session, so the call fails before it is sent.
+    for _ in 0..500 {
+        if dead.peer().is_transport_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dead.peer().is_transport_closed(),
+        "the dead session never closed"
+    );
     *client.state.lock().await = ClientState::Ready {
         service: dead,
         _connected: fuigo_telemetry::activity::MCP_SERVERS_CONNECTED.enter(),
@@ -6276,6 +6360,7 @@ const P113_INTERNAL_SECRETS: &[&str] = &[
     "FUIGO_INTERNAL_OTLP_HEADERS",
     "OTEL_EXPORTER_OTLP_HEADERS",
     "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
     "FUIGO_TELEMETRY_EVENTS_API_KEY",
     "FUIGO_TELEMETRY_MIXPANEL_TOKEN",
@@ -7293,13 +7378,12 @@ const SH_IMAGE_SERVER: &str = r#"while IFS= read -r line; do
   esac
 done"#;
 
-/// R-449 note 4: a direct MCP call through `McpErasedTool::run` (the production path) saves its first image as a PNG
-/// preview named by its call id when the attached client draws thumbnails, and writes nothing when it does not. The
-/// tool's text is unchanged and carries no path either way.
+/// An MCP image call through the session's toolset (the production path), direct or by `use_tool`, saves its image as a
+/// PNG preview named by its call id when the attached client draws thumbnails, and writes nothing when it does not. The
+/// image leaves the text for the model's image channel and the output carries no path either way.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_direct_mcp_image_call_saves_a_preview_only_for_a_client_that_draws_it() {
-    use fuigo_tool_runtime::Tool as _;
+async fn an_mcp_image_call_saves_a_preview_only_for_a_client_that_draws_it() {
     use fuigo_tools::types::resources::{
         InlineImagePreviews, Resources, SessionFolder, SessionFolderWriter,
     };
@@ -7334,39 +7418,63 @@ async fn a_direct_mcp_image_call_saves_a_preview_only_for_a_client_that_draws_it
         .await
         .owned_clients
         .insert("pw".to_string(), client);
-    for drawn in [false, true] {
-        let session = dir.path().join(format!("session-{drawn}"));
+    let direct = ("pw__shot", serde_json::json!({}));
+    let by_use_tool = (
+        "use_tool",
+        serde_json::json!({"tool_name": "pw__shot", "tool_input": {}}),
+    );
+    for (drawn, (called, args)) in [
+        (false, direct.clone()),
+        (true, direct),
+        (false, by_use_tool.clone()),
+        (true, by_use_tool),
+    ] {
+        let session = dir.path().join(format!("session-{called}-{drawn}"));
         std::fs::create_dir_all(&session).unwrap();
         let mut resources = Resources::new();
         resources.insert(SessionFolder(session.clone()));
         resources.insert(SessionFolderWriter(
-            fuigo_session_writer::SessionWriter::try_claim(format!("s-{drawn}"), &session).unwrap(),
+            fuigo_session_writer::SessionWriter::try_claim(format!("s-{called}-{drawn}"), &session)
+                .unwrap(),
         ));
         resources.insert(InlineImagePreviews(Arc::new(
             std::sync::atomic::AtomicBool::new(drawn),
         )));
-        let ctx = fuigo_tools::types::tool_metadata::test_ctx_with_call_id(
-            Arc::new(Mutex::new(resources)),
-            "call-shot",
-        );
+        let toolset = Arc::new(fuigo_tools::registry::types::FinalizedToolset::empty_for_test());
+        *toolset.resources.lock().await = resources;
+        toolset
+            .register_tool(
+                "use_tool".into(),
+                fuigo_tools::implementations::use_tool::UseTool,
+                None,
+            )
+            .unwrap();
+        toolset
+            .register_tool(
+                "pw__shot".into(),
+                McpErasedTool {
+                    tool: tool.tool.clone(),
+                },
+                None,
+            )
+            .unwrap();
         let saved =
             session
                 .join("images")
                 .join(fuigo_tools::util::mcp_truncate::mcp_preview_file_name(
                     "call-shot",
                 ));
-        let out = tool
-            .run(ctx, serde_json::json!({}))
+        let out = toolset
+            .call(called, args, "call-shot", None)
             .await
-            .expect("the call is answered");
+            .expect("the call is answered")
+            .output;
         let ToolOutput::MCP(mcp) = &out else {
             panic!("expected MCP output: {out:?}");
         };
         let (MCPOutputDetails::OkayOutput(text) | MCPOutputDetails::Error(text)) = mcp.output();
-        assert!(
-            text.starts_with("Took a screenshot\ndata:image/png;base64,"),
-            "text unchanged: {text:.80}"
-        );
+        assert!(!text.contains("base64,"), "no image data in {text:.80}");
+        assert_eq!(mcp.extracted_images.len(), 1, "the model gets the image");
         let json = serde_json::to_string(&out).unwrap();
         assert!(
             !json.contains(&session.display().to_string()),
@@ -7746,4 +7854,474 @@ async fn share_pool_clean_exit_survives_group_eperm() {
         .expect("leader wait");
     assert!(matches!(rx.await, Ok(true)));
     assert!(child.id().is_none());
+}
+
+// ---- A failed MCP tool call is sent again only when the server provably did not run it ----
+
+/// The fake `/mcp` of [`spawn_fake_mcp`] on an OAuth host: valid authorization-server metadata and a `/token` endpoint
+/// that always issues a fresh token, so a re-auth by refresh succeeds. Returns an OAuth client for it with a stored
+/// login, and the fake's handles.
+async fn fake_oauth_mcp(
+    behavior: CallToolBehavior,
+    tool_timeout_sec: u64,
+) -> (Arc<McpClient>, FakeMcpHandles) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{base}/mcp");
+    let (app, handles) = fake_mcp_router(
+        behavior,
+        FakeMcpOptions {
+            post_only: true,
+            ..Default::default()
+        },
+    );
+    let doc_base = base.clone();
+    let app = app
+        .route(
+            "/token",
+            axum::routing::post(|| async {
+                (
+                    [("content-type", "application/json")],
+                    r#"{"access_token":"at-new","token_type":"Bearer","expires_in":3600,"refresh_token":"rt-new"}"#,
+                )
+            }),
+        )
+        .fallback(move |uri: axum::http::Uri| {
+            let doc_base = doc_base.clone();
+            async move {
+                use axum::response::IntoResponse as _;
+                if !uri.path().contains("oauth-authorization-server") {
+                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                }
+                axum::Json(serde_json::json!({
+                    "issuer": format!("{doc_base}/mcp"),
+                    "authorization_endpoint": format!("{doc_base}/authorize"),
+                    "token_endpoint": format!("{doc_base}/token"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                }))
+                .into_response()
+            }
+        });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    store_token("fake", &url, 3600, 0, true);
+    let adapter = crate::credentials::McpCredentialStoreAdapter::new(
+        "fake".to_string(),
+        url::Url::parse(&url).unwrap(),
+    );
+    let observed = adapter.observed();
+    let mut manager = crate::http_policy::auth_manager(&url).await.unwrap();
+    manager.set_credential_store(adapter);
+    let overrides = McpClientTimeoutOverrides {
+        startup_timeout_sec: Some(5),
+        tool_timeout_sec: Some(tool_timeout_sec),
+        ..Default::default()
+    };
+    let client = Arc::new(McpClient::new_http_auth(
+        "fake".to_string(),
+        HttpConfig {
+            url,
+            headers: vec![],
+            local_agent_endpoint: false,
+            bearer_token_file: None,
+            headers_helper: None,
+        },
+        Arc::new(tokio::sync::Mutex::new(manager)),
+        observed,
+        None,
+        Some(&overrides),
+        None,
+    ));
+    (client, handles)
+}
+
+/// A timed-out OAuth tool call is never sent again after a re-auth: the server may have run it.
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_tool_call_that_times_out_is_not_replayed() {
+    use fuigo_tool_runtime::Tool as _;
+    let (client, handles) = fake_oauth_mcp(CallToolBehavior::HangThenOk { hang_ms: 3000 }, 1).await;
+    let out = fake_echo_tool(&client)
+        .run(
+            fuigo_tool_runtime::ToolCallContext::default(),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(
+        handles.calls.load(Ordering::Relaxed),
+        1,
+        "the timed-out call was sent again: {out:?}"
+    );
+    let err = out.expect_err("the call timed out");
+    assert!(err.to_string().contains("timed out"), "got: {err}");
+}
+
+/// A credential refusal is still sent again after a re-auth: the server refused it unrun.
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_tool_call_refused_for_auth_is_sent_again_after_reauth() {
+    use fuigo_tool_runtime::Tool as _;
+    let (client, handles) = fake_oauth_mcp(CallToolBehavior::UnauthorizedThenOk, 5).await;
+    let out = fake_echo_tool(&client)
+        .run(
+            fuigo_tool_runtime::ToolCallContext::default(),
+            serde_json::json!({}),
+        )
+        .await
+        .expect("the call succeeds after re-auth");
+    assert_eq!(handles.calls.load(Ordering::Relaxed), 2);
+    let ToolOutput::MCP(mcp) = out else {
+        panic!("not an MCP output");
+    };
+    assert!(mcp.auth_retry_attempted, "the re-auth path ran");
+}
+
+#[test]
+fn request_never_executed_only_for_refusals_and_unsent_requests() {
+    use rmcp::transport::DynamicTransportError;
+    use rmcp::transport::streamable_http_client::{AuthRequiredError, StreamableHttpError};
+    let send = |error: Box<dyn std::error::Error + Send + Sync>| {
+        ServiceError::TransportSend(DynamicTransportError::from_parts(
+            "test",
+            std::any::TypeId::of::<()>(),
+            error,
+        ))
+    };
+    let http = |e: StreamableHttpError<reqwest::Error>| send(Box::new(e));
+    let auth_json = ServiceError::McpError(rmcp::ErrorData::new(
+        rmcp::model::ErrorCode(-32001),
+        "Unauthorized: token expired",
+        None,
+    ));
+
+    assert!(request_never_executed(&http(
+        StreamableHttpError::AuthRequired(AuthRequiredError::new("Bearer".to_string()))
+    )));
+    assert!(request_never_executed(&http(
+        StreamableHttpError::SessionExpired
+    )));
+    assert!(request_never_executed(&send(Box::new(
+        std::io::Error::from(std::io::ErrorKind::BrokenPipe)
+    ))));
+    assert!(request_never_executed(&auth_json));
+    assert!(is_auth_service_error(&auth_json));
+
+    assert!(!request_never_executed(&ServiceError::TransportClosed));
+    assert!(!request_never_executed(&mcp_service_err(-32603)));
+    assert!(!request_never_executed(&http(
+        StreamableHttpError::SessionRecoveryTimeout
+    )));
+    assert!(!request_never_executed(&ServiceError::Timeout {
+        timeout: std::time::Duration::from_secs(1),
+    }));
+    assert!(!is_auth_service_error(&mcp_service_err(-32603)));
+}
+
+/// A result that carries only `structuredContent` reaches the model as that JSON, not as an empty success.
+#[tokio::test(flavor = "multi_thread")]
+async fn structured_only_result_is_not_an_empty_success() {
+    use fuigo_tool_runtime::Tool as _;
+    let (url, _handles) = spawn_fake_mcp(CallToolBehavior::StructuredOnly).await;
+    let client = fake_http_client(&url, 5);
+    let out = fake_echo_tool(&client)
+        .run(
+            fuigo_tool_runtime::ToolCallContext::default(),
+            serde_json::json!({}),
+        )
+        .await
+        .expect("the call succeeds");
+    let ToolOutput::MCP(mcp) = out else {
+        panic!("not an MCP output");
+    };
+    let MCPOutputDetails::OkayOutput(text) = mcp.output() else {
+        panic!("not a success: {:?}", mcp.output());
+    };
+    assert!(text.contains("4242"), "structured content lost: {text:?}");
+}
+
+/// A stdio line longer than the frame cap closes the transport instead of growing the buffer without bound.
+#[tokio::test]
+async fn stdio_frame_over_the_cap_closes_the_transport() {
+    use tokio::io::AsyncWriteExt as _;
+    let (client_read, mut server_write) = tokio::io::duplex(1 << 20);
+    let (_server_read, client_write) = tokio::io::duplex(1024);
+    let mut transport = ResilientRwTransport::new(
+        client_read,
+        client_write,
+        "big".to_string(),
+        fuigo_session_events::EventWriter::noop(),
+    );
+    const CAP_MIB: usize = 64;
+    let writer = tokio::spawn(async move {
+        let chunk = vec![b'x'; 1 << 20];
+        for _ in 0..=CAP_MIB {
+            if server_write.write_all(&chunk).await.is_err() {
+                return;
+            }
+        }
+        // Keep the pipe open: only the cap may end the read.
+        std::future::pending::<()>().await;
+    });
+    let received = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        <ResilientRwTransport<_, _> as rmcp::transport::Transport<RoleClient>>::receive(
+            &mut transport,
+        ),
+    )
+    .await
+    .expect("the oversized line must end the read, not wait for more");
+    assert!(received.is_none());
+    assert!(transport.partial_line.capacity() <= (CAP_MIB + 1) << 20);
+    writer.abort();
+}
+
+/// A stdio handshake cancelled mid-flight leaves the client `Empty` (a Stdio child cannot be restored), not
+/// `Initializing` for good.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_stdio_handshake_does_not_leave_the_client_initializing() {
+    let client = fake_stdio_client_with_overrides(McpClientTimeoutOverrides {
+        startup_timeout_sec: Some(30),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            client.ensure_initialized()
+        )
+        .await
+        .is_err(),
+        "`sleep` never answers, so the handshake is still running when it is cancelled"
+    );
+    assert_eq!(client.state_kind().await, ClientStateKind::Empty);
+}
+
+/// The in-process bridge's per-call backstop allows the longest per-tool timeout.
+#[tokio::test]
+async fn acp_bridge_backstop_allows_the_longest_per_tool_timeout() {
+    use crate::acp_transport::AcpReverseInvoker;
+    struct Recorder(Arc<parking_lot::Mutex<Vec<std::time::Duration>>>);
+    #[async_trait::async_trait]
+    impl AcpReverseInvoker for Recorder {
+        async fn invoke(
+            &self,
+            _server_id: &str,
+            message: serde_json::Value,
+            timeout: std::time::Duration,
+        ) -> Result<serde_json::Value, String> {
+            self.0.lock().push(timeout);
+            Ok(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": {"code": -32601, "message": "Method not found"},
+            }))
+        }
+    }
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let client = McpClient::new_acp(
+        "acp-srv".to_string(),
+        "srv_0".to_string(),
+        Arc::new(Recorder(Arc::clone(&seen))),
+        Some(&McpClientTimeoutOverrides {
+            startup_timeout_sec: Some(5),
+            tool_timeout_sec: Some(60),
+            tool_timeouts: Some(HashMap::from([("slow".to_string(), 900)])),
+            ..Default::default()
+        }),
+        None,
+    );
+    let _ = client.ensure_initialized().await;
+    let seen = seen.lock().clone();
+    assert!(!seen.is_empty(), "the bridge was not used");
+    assert!(
+        seen.iter()
+            .all(|t| *t == std::time::Duration::from_secs(900)),
+        "backstop {seen:?}"
+    );
+}
+
+/// When the stderr log cannot be opened the pipe is still drained, so the server never dies of SIGPIPE.
+#[cfg(unix)]
+#[tokio::test]
+async fn stderr_is_drained_when_the_log_cannot_be_opened() {
+    crate::isolate_fuigo_home_for_tests();
+    let name = format!("stderr-drain-{}", std::process::id());
+    // A directory where the log file belongs makes the open fail.
+    std::fs::create_dir_all(
+        fuigo_config::logs_dir()
+            .join("mcp")
+            .join(format!("{}.stderr.log", sanitize_mcp_log_filename(&name))),
+    )
+    .unwrap();
+    #[allow(clippy::disallowed_methods, reason = "a test child, killed on drop")]
+    let mut child = tokio::process::Command::new("sh")
+        .args(["-c", "sleep 0.3; i=0; while [ $i -lt 2000 ]; do echo stderr-line-padding-padding-padding >&2; i=$((i+1)); done"])
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    drain_mcp_stderr_to_log(&name, child.stderr.take().unwrap());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait())
+        .await
+        .expect("child exits")
+        .unwrap();
+    assert!(
+        status.success(),
+        "the server died writing stderr: {status:?}"
+    );
+}
+
+/// A stateful server that was restarted: it refuses the first session and serves any later one.
+#[derive(Clone)]
+struct RestartedServer {
+    /// The HTTP 400 body for a `tools/call` on a session it does not hold, or for every call when `always` is set.
+    refusal: &'static str,
+    json: bool,
+    always: bool,
+    /// When set, the call runs on any session and answers with this in place of success.
+    ran_answer: Option<serde_json::Value>,
+    inits: Arc<AtomicUsize>,
+    posts: Arc<AtomicUsize>,
+    ran: Arc<AtomicUsize>,
+}
+
+async fn restarted_server_post(
+    axum::extract::State(server): axum::extract::State<RestartedServer>,
+    headers: axum::http::HeaderMap,
+    axum::Json(req): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let id = req["id"].clone();
+    match req["method"].as_str() {
+        Some("initialize") => {
+            let session = format!("s{}", server.inits.fetch_add(1, Ordering::SeqCst) + 1);
+            let result = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {
+                "protocolVersion": req["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "restarted", "version": "0.0.0"},
+            }});
+            ([("mcp-session-id", session)], axum::Json(result)).into_response()
+        }
+        Some("tools/call") => {
+            server.posts.fetch_add(1, Ordering::SeqCst);
+            let stale = headers
+                .get("mcp-session-id")
+                .is_some_and(|s| s.as_bytes() == b"s1");
+            if server.always || (stale && server.ran_answer.is_none()) {
+                let content_type = if server.json {
+                    "application/json"
+                } else {
+                    "text/plain"
+                };
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    [("content-type", content_type)],
+                    server.refusal,
+                )
+                    .into_response();
+            }
+            server.ran.fetch_add(1, Ordering::SeqCst);
+            let mut response = server.ran_answer.clone().unwrap_or_else(
+                || serde_json::json!({"result": {"content": [{"type": "text", "text": "ok"}]}}),
+            );
+            response["jsonrpc"] = "2.0".into();
+            response["id"] = id;
+            axum::Json(response).into_response()
+        }
+        _ if id.is_null() => axum::http::StatusCode::ACCEPTED.into_response(),
+        _ => axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": id,
+            "error": {"code": -32601, "message": "method not found"}}))
+        .into_response(),
+    }
+}
+
+async fn call_restarted_server(
+    refusal: &'static str,
+    json: bool,
+    always: bool,
+    ran_answer: Option<serde_json::Value>,
+) -> (
+    Result<rmcp::model::CallToolResult, fuigo_tool_runtime::ToolError>,
+    RestartedServer,
+) {
+    let server = RestartedServer {
+        refusal,
+        json,
+        always,
+        ran_answer,
+        inits: Arc::new(AtomicUsize::new(0)),
+        posts: Arc::new(AtomicUsize::new(0)),
+        ran: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = axum::Router::new()
+        .route(
+            "/mcp",
+            axum::routing::get(|| async { axum::http::StatusCode::METHOD_NOT_ALLOWED })
+                .post(restarted_server_post),
+        )
+        .with_state(server.clone());
+    let client = fake_http_client(&spawn_test_http_server(app).await, 5);
+    let out = fake_echo_tool(&client)
+        .try_call_tool(
+            &client,
+            &serde_json::json!({}),
+            &mut false,
+            &mut false,
+            &fuigo_session_events::EventWriter::noop(),
+        )
+        .await;
+    (out, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_session_is_reconnected_and_the_call_sent_once_more() {
+    for (refusal, json) in [
+        (
+            r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: No valid session ID provided"},"id":null}"#,
+            true,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":"server-error","error":{"code":-32600,"message":"Bad Request: No valid session ID provided"}}"#,
+            true,
+        ),
+        ("Bad Request: No valid session ID provided", false),
+        (r#"{"error":"Session not found"}"#, true),
+    ] {
+        let (out, server) = call_restarted_server(refusal, json, false, None).await;
+        let out = out.unwrap_or_else(|e| panic!("{refusal}: {e}"));
+        assert!(!out.is_error.unwrap_or(false), "{refusal}");
+        assert_eq!(server.ran.load(Ordering::SeqCst), 1, "{refusal}: ran once");
+        assert_eq!(server.posts.load(Ordering::SeqCst), 2, "{refusal}");
+        assert_eq!(server.inits.load(Ordering::SeqCst), 2, "{refusal}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_that_ran_and_reports_a_session_error_is_not_sent_again() {
+    for answer in [
+        serde_json::json!({"result": {"isError": true,
+            "content": [{"type": "text", "text": "No valid session ID provided"}]}}),
+        serde_json::json!({"error": {"code": -32000, "message": "No valid session ID provided"}}),
+    ] {
+        let (_, server) = call_restarted_server("", false, false, Some(answer.clone())).await;
+        assert_eq!(server.ran.load(Ordering::SeqCst), 1, "{answer}");
+        assert_eq!(server.posts.load(Ordering::SeqCst), 1, "{answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_bad_request_is_not_sent_again() {
+    for (refusal, json) in [
+        ("Bad Request: session_name must be a string", false),
+        (
+            r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: malformed body"},"id":null}"#,
+            true,
+        ),
+    ] {
+        let (out, server) = call_restarted_server(refusal, json, true, None).await;
+        assert!(out.is_err(), "{refusal}");
+        assert_eq!(server.posts.load(Ordering::SeqCst), 1, "{refusal}");
+    }
 }

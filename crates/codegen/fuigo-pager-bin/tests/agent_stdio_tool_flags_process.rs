@@ -22,6 +22,10 @@ fn pager_binary() -> std::path::PathBuf {
 async fn offered(flags: &[&str], overlay: &str) -> Vec<String> {
     let server = MockInferenceServer::start().await.expect("mock server");
     let (_, body) = first_turn(&server, flags, overlay).await;
+    tool_names(&body)
+}
+
+fn tool_names(body: &Value) -> Vec<String> {
     body["tools"]
         .as_array()
         .into_iter()
@@ -32,14 +36,27 @@ async fn offered(flags: &[&str], overlay: &str) -> Vec<String> {
 }
 
 async fn first_turn(server: &MockInferenceServer, flags: &[&str], overlay: &str) -> (Value, Value) {
+    first_turn_with(server, flags, &[("FUIGO_CONFIG", overlay)], "").await
+}
+
+async fn first_turn_with(
+    server: &MockInferenceServer,
+    flags: &[&str],
+    env: &[(&str, &str)],
+    requirements: &str,
+) -> (Value, Value) {
     server.preset_allow_access();
     let sandbox = TestSandbox::builder().mock_url(server.url()).build();
+    if !requirements.is_empty() {
+        std::fs::write(sandbox.fuigo_home().join("requirements.toml"), requirements)
+            .expect("write the requirements file");
+    }
     let work = git_workdir();
     let mut cmd = tokio::process::Command::new(pager_binary());
     sandbox.apply_to_tokio_command(&mut cmd);
     cmd.args(flags)
         .args(["agent", "--no-leader", "stdio"])
-        .env("FUIGO_CONFIG", overlay)
+        .envs(env.iter().copied())
         .current_dir(work.workspace())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -199,5 +216,28 @@ async fn round3_read_file_and_its_editor_leave_agent_stdio() {
             .collect();
         // R2 restores read_file for search_replace in both cases.
         assert_eq!(left, expected);
+    }
+}
+
+/// A requirements pin holds against the environment in a real `agent stdio` process, not only in the resolver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_stdio_keeps_a_pinned_switch_off_against_the_environment() {
+    const TOOLS: [&str; 3] = ["send_message", "spawn_subagent", "memory_search"];
+    let env = [
+        ("FUIGO_PEER_MESSAGING", "1"),
+        ("FUIGO_SUBAGENTS", "1"),
+        ("FUIGO_MEMORY", "1"),
+    ];
+    let pins = "[features]\npeer_messaging = false\n[subagents]\nenabled = false\n[memory]\nenabled = false\n";
+    for (requirements, expected) in [("", &TOOLS[..]), (pins, &[])] {
+        let server = MockInferenceServer::start().await.expect("mock server");
+        let (_, body) = first_turn_with(&server, &[], &env, requirements).await;
+        let names = tool_names(&body);
+        assert!(names.iter().any(|name| name == "read_file"), "{names:?}");
+        let offered: Vec<&str> = TOOLS
+            .into_iter()
+            .filter(|tool| names.iter().any(|name| name == tool))
+            .collect();
+        assert_eq!(offered, expected, "requirements: {requirements:?}");
     }
 }

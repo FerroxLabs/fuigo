@@ -148,10 +148,7 @@ const PRUNE_STEP_TURNS: usize = 5;
 
 /// `config` with the turns since the trimming edge last moved added to every age limit. The only edge there is: requests,
 /// the retained history and a restored session all clear at it, so none of them moves the prefix of another.
-pub(super) fn stepped_limits(
-    config: &PruningConfig,
-    conversation: &[ConversationItem],
-) -> PruningConfig {
+pub fn stepped_limits(config: &PruningConfig, conversation: &[ConversationItem]) -> PruningConfig {
     let shift = conversation
         .iter()
         .filter(|item| starts_prune_turn(item))
@@ -167,7 +164,7 @@ pub(super) fn stepped_limits(
 /// Check whether pruning should run based on context utilization.
 ///
 /// Returns `true` when `total_tokens` (of the untrimmed request) exceeds 50% of `context_window`.
-pub(crate) fn should_prune(total_tokens: u64, context_window: std::num::NonZeroU64) -> bool {
+pub fn should_prune(total_tokens: u64, context_window: std::num::NonZeroU64) -> bool {
     total_tokens > context_window.get() / 2
 }
 
@@ -180,7 +177,7 @@ pub(crate) fn should_prune(total_tokens: u64, context_window: std::num::NonZeroU
 /// [`UserItem::prompt_index`], so a runtime item counts when it carries that. One from before the field existed does not.
 ///
 /// [`UserItem::prompt_index`]: fuigo_sampling_types::UserItem::prompt_index
-fn starts_prune_turn(item: &ConversationItem) -> bool {
+pub fn starts_prune_turn(item: &ConversationItem) -> bool {
     let ConversationItem::User(user) = item else {
         return false;
     };

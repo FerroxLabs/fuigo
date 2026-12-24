@@ -104,3 +104,122 @@ async fn the_debug_log_holds_no_sign_in_url() {
         "the sign-in URL is logged: {log}"
     );
 }
+
+/// With the debug log on, no credential a message carries reaches it: the key `fuigo/setApiKey` sends, a key or token
+/// a reply returns (`fuigo/getApiKey`, `fuigo/auth/getBearerToken`), on both hops and in the response.
+#[tokio::test]
+async fn the_debug_log_holds_no_api_key() {
+    const KEY: &str = "sk-FAKE-SET-KEY";
+    const TOKEN: &str = "FAKE-BEARER-TOKEN";
+    let log = Log::default();
+    let _log = tracing::subscriber::set_default(log.clone());
+    let pager = Pager(Arc::new(Mutex::new(Vec::new())));
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (sender, receiver) = acp_gateway::<acp::AgentSide, _>(pager);
+            tokio::task::spawn_local(receiver.with_tracing(true).run());
+            let sender = sender.with_tracing(true);
+            let reply = sender
+                .ext_method(acp::ExtRequest::new(
+                    "fuigo/setApiKey",
+                    raw(json!({ "key": KEY })),
+                ))
+                .await
+                .unwrap();
+            assert!(reply.0.get().contains(KEY), "the reply itself is complete");
+            sender
+                .ext_method(acp::ExtRequest::new(
+                    "fuigo/auth/getBearerToken",
+                    raw(json!({ "success": true, "data": { "token": TOKEN } })),
+                ))
+                .await
+                .unwrap();
+        })
+        .await;
+    let log = log.0.lock().unwrap();
+    assert_eq!(
+        log.matches("[redacted]").count(),
+        6,
+        "both hops and the response of each: {log}"
+    );
+    assert!(!log.contains(KEY), "an API key is logged: {log}");
+    assert!(!log.contains(TOKEN), "a bearer token is logged: {log}");
+}
+
+/// The key a client supplies in `authenticate` (`_meta["fuigo/apiKey"]`) and the secrets an MCP server is configured
+/// with (`env`, `headers`) are redacted; the rest of the message stays readable, and an absent key stays visible.
+#[test]
+fn the_logged_message_redacts_credentials_and_keeps_the_rest() {
+    let authenticate = json!({
+        "methodId": "fuigo-api-key",
+        "_meta": { "fuigo/apiKey": { "key": "sk-FAKE-AUTH", "persist": true } }
+    });
+    let logged = super::loggable(&authenticate).to_string();
+    assert!(!logged.contains("sk-FAKE-AUTH"), "{logged}");
+    assert!(logged.contains("fuigo-api-key"), "{logged}");
+
+    let new_session = json!({
+        "cwd": "/w",
+        "mcpServers": [{
+            "name": "srv",
+            "env": [{ "name": "GITHUB_TOKEN", "value": "FAKE-ENV-SECRET" }],
+            "headers": [{ "name": "Authorization", "value": "Bearer FAKE-HEADER" }]
+        }],
+        "refresh_token": "FAKE-REFRESH",
+        "apiKey": "FAKE-API-KEY"
+    });
+    let logged = super::loggable(&new_session).to_string();
+    for secret in [
+        "FAKE-ENV-SECRET",
+        "FAKE-HEADER",
+        "FAKE-REFRESH",
+        "FAKE-API-KEY",
+    ] {
+        assert!(!logged.contains(secret), "{secret}: {logged}");
+    }
+    assert!(logged.contains("srv") && logged.contains("/w"), "{logged}");
+
+    // An MCP server's URL keeps scheme, host and path; its stdio `args` are counted only. A terminal's `args` stay.
+    let servers = json!({
+        "mcpServers": [
+            { "name": "pg", "command": "npx", "args": ["server-postgres", "postgresql://u:FAKE-PASS@db/x"] },
+            { "type": "http", "name": "web", "url": "https://user:FAKE-USERINFO@mcp.example.com/mcp?apiKey=FAKE-QUERY#FAKE-FRAG" }
+        ],
+        "servers": [{ "type": "stdio", "name": "listed", "command": "x", "args": ["--token=FAKE-LISTED"] }]
+    });
+    let logged = super::loggable(&servers).to_string();
+    for secret in [
+        "FAKE-PASS",
+        "FAKE-USERINFO",
+        "FAKE-QUERY",
+        "FAKE-FRAG",
+        "FAKE-LISTED",
+    ] {
+        assert!(!logged.contains(secret), "{secret}: {logged}");
+    }
+    assert!(
+        logged.contains("https://[redacted]@mcp.example.com/mcp?[redacted]"),
+        "{logged}"
+    );
+    assert!(
+        logged.contains("<2 args redacted>") && logged.contains("npx"),
+        "{logged}"
+    );
+    let terminal = json!({ "command": "ls", "args": ["-la"] });
+    assert_eq!(
+        super::loggable(&terminal),
+        terminal,
+        "a terminal's args stay"
+    );
+
+    // The code pasted into `fuigo/auth/submit_code` is redacted; a numeric error code stays.
+    let logged = super::loggable(&json!({ "code": "FAKE-AUTH-CODE" })).to_string();
+    assert!(!logged.contains("FAKE-AUTH-CODE"), "{logged}");
+    assert_eq!(
+        super::loggable(&json!({ "code": -32600 })),
+        json!({ "code": -32600 })
+    );
+
+    let no_key = super::loggable(&json!({ "key": null })).to_string();
+    assert_eq!(no_key, r#"{"key":null}"#);
+}

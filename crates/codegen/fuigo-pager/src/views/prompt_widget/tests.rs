@@ -747,6 +747,92 @@
         assert_eq!(pw.textarea.text(), "hello\n");
     }
 
+    /// A paste chip whose text ends in `\` must never be eaten by backslash continuation.
+    fn paste_ending_in_backslash() -> PromptWidget {
+        let mut pw = PromptWidget::new();
+        let block: String = (0..40).map(|i| format!("line {i} \\\n")).collect::<String>() + "last \\";
+        assert_eq!(pw.handle_paste(&block), PromptEvent::Edited);
+        assert_eq!(pw.textarea.elements().len(), 1);
+        pw
+    }
+
+    #[test]
+    fn pasted_block_ending_in_backslash_is_not_deleted_by_continuation() {
+        let mut pw = paste_ending_in_backslash();
+        let before = pw.textarea.text().to_string();
+        assert!(!pw.apply_backslash_continuation());
+        assert_eq!(pw.textarea.text(), before);
+        assert_eq!(pw.textarea.elements().len(), 1);
+    }
+
+    #[test]
+    fn pasted_block_ending_in_backslash_is_sent_on_enter() {
+        let mut pw = paste_ending_in_backslash();
+        assert!(pw.can_send());
+        let sent = pw.try_send().expect("paste must be sent, not swallowed");
+        assert!(sent.ends_with("last \\"));
+    }
+
+    #[test]
+    fn typed_backslash_after_chip_still_continues() {
+        let mut pw = paste_ending_in_backslash();
+        pw.textarea.insert_str("\\");
+        assert!(pw.apply_backslash_continuation());
+        assert_eq!(pw.textarea.elements().len(), 1);
+    }
+
+    fn press(pw: &mut PromptWidget, code: KeyCode) {
+        pw.handle_key(&KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn enter(pw: &mut PromptWidget) -> EnterOutcome {
+        pw.route_enter(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    }
+
+    /// A short paste goes in as plain text; its final `\` is pasted, so Enter sends it whole.
+    #[test]
+    fn short_paste_ending_in_backslash_is_sent_on_enter() {
+        for pasted in ["foo\\", "a\nb\\"] {
+            let mut pw = PromptWidget::new();
+            assert_eq!(pw.handle_paste(pasted), PromptEvent::Edited);
+            assert!(pw.textarea.elements().is_empty());
+            assert!(pw.can_send());
+            assert!(matches!(enter(&mut pw), EnterOutcome::Submit));
+            assert_eq!(pw.try_send().as_deref(), Some(pasted));
+        }
+    }
+
+    #[test]
+    fn backslash_typed_after_a_short_paste_continues() {
+        let mut pw = PromptWidget::new();
+        pw.handle_paste("foo\\");
+        press(&mut pw, KeyCode::Char('\\'));
+        assert!(matches!(enter(&mut pw), EnterOutcome::NewlineInserted));
+        assert_eq!(pw.textarea.text(), "foo\\\n");
+    }
+
+    #[test]
+    fn backslash_retyped_in_place_of_a_pasted_one_continues() {
+        let mut pw = PromptWidget::new();
+        pw.handle_paste("foo\\");
+        press(&mut pw, KeyCode::Backspace);
+        press(&mut pw, KeyCode::Char('\\'));
+        assert!(matches!(enter(&mut pw), EnterOutcome::NewlineInserted));
+        assert_eq!(pw.textarea.text(), "foo\n");
+    }
+
+    #[test]
+    fn earlier_paste_does_not_block_a_typed_backslash_after_a_clear() {
+        let mut pw = PromptWidget::new();
+        pw.handle_paste("foo\\");
+        pw.textarea.set_text("");
+        for ch in ['f', 'o', 'o', '\\'] {
+            press(&mut pw, KeyCode::Char(ch));
+        }
+        assert!(matches!(enter(&mut pw), EnterOutcome::NewlineInserted));
+        assert_eq!(pw.textarea.text(), "foo\n");
+    }
+
     #[test]
     fn can_send_basic() {
         let mut pw = PromptWidget::new();

@@ -69,7 +69,7 @@ async fn handle_internal(
         InternalMethod::ReloadModelsCache => handle_reload_models_cache(agent),
         InternalMethod::AuthCleared => handle_auth_cleared(agent),
         // Both arrive as notifications, so they never reach this request path.
-        InternalMethod::EvictSessions | InternalMethod::ClientGone => {
+        InternalMethod::EvictSessions | InternalMethod::ClientGone | InternalMethod::PreviewsOn => {
             Err(crate::acp_error::method_not_found(format!(
                 "{} is a notification, not a request",
                 args.method
@@ -611,7 +611,7 @@ async fn handle_update_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequest) -> 
         let h = agent
             .resident_handle(&params.session_id)
             .ok_or_else(|| crate::acp_error::invalid_params("unknown session id"))?;
-        let cwd = std::path::PathBuf::from(&h.info.cwd);
+        let cwd = h.info.cwd_path();
         (h, cwd)
     };
 
@@ -748,12 +748,12 @@ async fn handle_reload_project_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequ
     }
 
     let params: Params = parse_params(args)?;
-    let target_cwd = std::path::PathBuf::from(&params.cwd);
+    let target_cwd = fuigo_paths::path_from_key(&params.cwd);
 
     // Collect (session_id, cwd) pairs once so we don't hold the `sessions` RefCell borrow across `.await` points
     let mut session_ids = Vec::new();
     agent.for_each_resident(|sid, h| {
-        session_ids.push((sid.clone(), std::path::PathBuf::from(&h.info.cwd)));
+        session_ids.push((sid.clone(), h.info.cwd_path()));
     });
     session_ids.retain(|(_, cwd)| cwd_matches(cwd, &target_cwd));
 
@@ -877,11 +877,11 @@ fn handle_auth_cleared(agent: &MvpAgent) -> ExtResult {
 
 async fn handle_plugins_reload(agent: &MvpAgent) -> ExtResult {
     // Rebuild the shared registry so future/new sessions clone the latest.
-    let session_cwd = agent.resident_ids().into_iter().next().and_then(|id| {
-        agent
-            .resident_handle(&id)
-            .map(|h| std::path::PathBuf::from(&h.info.cwd))
-    });
+    let session_cwd = agent
+        .resident_ids()
+        .into_iter()
+        .next()
+        .and_then(|id| agent.resident_handle(&id).map(|h| h.info.cwd_path()));
     let mut plugins = agent.cfg.borrow().plugins.clone();
     plugins.merge_claude_enabled_plugins(session_cwd.as_deref());
     let disk_cfg = plugins.to_discovery_config();
@@ -952,7 +952,7 @@ async fn handle_commands_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
     // In desktop-to-docker (and ssh) setups the agent's launch CWD is unrelated to the user's chosen workspace dir
     // Relying on snapshot() alone meant the post-start pull returned no project plugin skills until the user manually reloaded
     let plugin_reg = if let Some(cwd_str) = &req.cwd {
-        let cwd = Path::new(cwd_str);
+        let cwd: &Path = &fuigo_paths::path_from_key(cwd_str);
 
         // Folder-trust gates repo-local project plugins (hooks/MCP)
         // Resolve and record the verdict for this cwd (honoring the real remote) BEFORE the plugins-config read below

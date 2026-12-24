@@ -661,6 +661,7 @@ pub(crate) enum InternalMethod {
     AuthCleared,
     ClientGone,
     EvictSessions,
+    PreviewsOn,
     ReloadAllMcpServers,
     ReloadModels,
     ReloadModelsCache,
@@ -674,6 +675,7 @@ impl InternalMethod {
         match self {
             Self::AuthCleared => "fuigo/internal/auth_cleared",
             Self::ClientGone => "fuigo/internal/client_gone",
+            Self::PreviewsOn => "fuigo/internal/previews_on",
             Self::EvictSessions => "fuigo/internal/evict_sessions",
             Self::ReloadAllMcpServers => "fuigo/internal/reload_all_mcp_servers",
             Self::ReloadModels => "fuigo/internal/reload_models",

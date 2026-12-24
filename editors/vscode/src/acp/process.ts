@@ -57,6 +57,34 @@ export async function resolveBinary(configured: string | undefined): Promise<str
   return candidates.find(isExecutable);
 }
 
+/** taskkill arguments that end a process and every process it started. */
+export const treeKillArgs = (pid: number) => ['/pid', String(pid), '/T', '/F'];
+
+/** PowerShell arguments that print the pids a process started, one per line (the agent under cmd.exe). */
+export const childQueryArgs = (pid: number) =>
+  ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${pid}').ProcessId`];
+
+export const parsePids = (out: string) => out.split(/\s+/).filter((s) => /^\d+$/.test(s)).map(Number);
+
+type ExecFile = (file: string, args: string[], cb: (err: Error | null, stdout?: string) => void) => unknown;
+
+/**
+ * End a process tree with taskkill, retried once. If both fail, end the shell's children (the agent) and then the shell;
+ * the children are listed first, while their parent link still names the shell.
+ */
+export function killTree(pid: number, exec: ExecFile, kill: (pid: number) => void): void {
+  exec('taskkill', treeKillArgs(pid), (err) => {
+    if (!err) return;
+    exec('taskkill', treeKillArgs(pid), (again) => {
+      if (!again) return;
+      exec('powershell', childQueryArgs(pid), (qerr, out) => {
+        for (const c of qerr ? [] : parsePids(String(out ?? ''))) kill(c);
+        kill(pid);
+      });
+    });
+  });
+}
+
 /** Spawn `<bin> agent stdio` and expose its stdio as a line transport. */
 export function spawnAgent(bin: string, cwd: string, log: (s: string) => void): Transport {
   // npm's Windows shim is a .cmd, which needs cmd.exe; quote the path so spaces or & in it stay one argument.
@@ -83,7 +111,9 @@ export function spawnAgent(bin: string, cwd: string, log: (s: string) => void): 
     onClose: (cb) => void closeCbs.push(cb),
     close: () => {
       child.stdin.end();
-      child.kill('SIGTERM');
+      // A .cmd launch runs the agent under cmd.exe; SIGTERM would end only the shell and leak the agent.
+      if (shell && child.pid) killTree(child.pid, execFile, (pid) => { try { process.kill(pid); } catch { /* already gone */ } });
+      else child.kill('SIGTERM');
     },
   };
 }

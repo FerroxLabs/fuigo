@@ -8,7 +8,8 @@
 //!   The memo is keyed on `(fence_info, body)`, so syntect runs once per distinct fence body instead of once per streamed chunk.
 //!   A re-run cost ~50 to 100 ms; one recorded UI freeze hit 4.5 s.
 //!
-//! Both paths are byte-identical to a one-shot batch render.
+//! Both paths are byte-identical to a one-shot batch render, except a still-streaming trailing line longer than
+//! [`TENTATIVE_HIGHLIGHT_CAP_BYTES`], which shows plain until its newline arrives.
 //! Invalidation is wholesale: the streaming renderer drops this struct on any theme/style/width reset.
 //!
 //! # Invariants relied upon (open-block path)
@@ -37,6 +38,10 @@ type HlLine = Vec<(SyntectStyle, String)>;
 /// An entry count would overflow on one large fence.
 /// If live bodies ever exceed the budget the memo degrades to recomputing each pass, never to unbounded memory or wrong output.
 const CLOSED_MEMO_CAP_BYTES: usize = 256 * 1024;
+
+/// Longest still-streaming (newline-free) trailing line that is highlighted on every pass.
+/// Each pass re-highlights that line from its start, so an uncapped long line costs O(L²) over the stream.
+const TENTATIVE_HIGHLIGHT_CAP_BYTES: usize = 4 * 1024;
 
 /// Streaming syntect caches for fenced code blocks in the unfrozen tail (see module docs).
 /// Holds incremental state for the single still-open trailing block, plus a memo for closed blocks the tail re-parses every pass.
@@ -203,6 +208,8 @@ impl OpenCodeHighlighter {
                         .collect();
                 self.committed_lines.push(highlighted);
                 self.committed_len += line.len();
+            } else if line.len() > TENTATIVE_HIGHLIGHT_CAP_BYTES {
+                tentative = Some(vec![(highlighter.get_default(), line.to_string())]);
             } else {
                 // The trailing line has no `\n` yet: it is still streaming and may be extended by the next push
                 // Highlight it on CLONES so the committed state stays anchored at the last `\n`
@@ -394,5 +401,23 @@ mod tests {
             assert_eq!(got, batch(syn, "yaml", &body), "iteration {i}");
         }
         assert!(cache.closed_memo_bytes() <= CLOSED_MEMO_CAP_BYTES);
+    }
+
+    #[test]
+    fn long_streaming_line_is_plain_until_its_newline() {
+        let syn = test_syntect();
+        let mut cache = OpenCodeHighlighter::new(syn);
+        let head = "fn a() {}\n";
+        let long = "let x = 1; ".repeat(TENTATIVE_HIGHLIGHT_CAP_BYTES / 8);
+        let text = format!("{head}{long}");
+        let got = cache.highlight(syn, "rust", 0, &text).expect("hl");
+        let highlighter = Highlighter::new(&syn.theme);
+        // Committed lines keep their colours; the over-cap trailing line is one plain segment
+        assert_eq!(got[..1], batch(syn, "rust", head)[..]);
+        assert_eq!(got[1], vec![(highlighter.get_default(), long.clone())]);
+        // Once the newline arrives the line is highlighted like a batch render
+        let done = format!("{text}\n");
+        let got = cache.highlight(syn, "rust", 0, &done).expect("hl");
+        assert_eq!(got, batch(syn, "rust", &done));
     }
 }

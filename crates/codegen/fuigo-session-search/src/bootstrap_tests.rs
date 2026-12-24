@@ -85,6 +85,73 @@ impl SessionSource for FakeSource {
     }
 }
 
+/// A store whose listing misses one session that `load_session` still finds: another window indexed it after the listing.
+struct LateSource {
+    listed: FakeSource,
+    late: IndexableSession,
+}
+
+#[async_trait::async_trait]
+impl SessionSource for LateSource {
+    async fn list_sessions(&self) -> io::Result<Vec<IndexableSession>> {
+        self.listed.list_sessions().await
+    }
+
+    async fn load_session(
+        &self,
+        session_id: &str,
+        cwd: &str,
+    ) -> io::Result<Option<IndexableSession>> {
+        if session_id == self.late.session_id {
+            return Ok(Some(self.late.clone()));
+        }
+        self.listed.load_session(session_id, cwd).await
+    }
+}
+
+fn indexable(id: &str) -> IndexableSession {
+    IndexableSession {
+        session_id: id.to_string(),
+        cwd: "/ws".to_string(),
+        updated_at_unix: 1_700_000_000,
+        title: format!("session {id}"),
+        updates_path: None,
+    }
+}
+
+#[tokio::test]
+async fn prune_keeps_a_session_another_window_indexed_after_the_listing() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = search_db_path(tmp.path());
+    with_search_index(&db_path, |index| {
+        index.upsert_doc(&crate::doc::build_session_doc(
+            &indexable("late"),
+            "x".to_string(),
+        ))?;
+        index.upsert_doc(&crate::doc::build_session_doc(
+            &indexable("gone"),
+            "x".to_string(),
+        ))
+    })
+    .unwrap();
+    let source = LateSource {
+        listed: FakeSource::empty(),
+        late: indexable("late"),
+    };
+    bootstrap_with_lease_inner(
+        tmp.path(),
+        &source,
+        no_content,
+        &Arc::new(BootstrapProgress::default()),
+        &TEST_TIMING,
+        BootstrapRole::Launch,
+    )
+    .await
+    .unwrap();
+    let ids = with_search_index(&db_path, |index| index.all_indexed_session_ids()).unwrap();
+    assert_eq!(ids, vec!["late".to_string()], "late kept, gone pruned");
+}
+
 fn no_content(_path: &Path) -> io::Result<(String, u64)> {
     Ok((String::new(), 0))
 }

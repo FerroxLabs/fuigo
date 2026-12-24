@@ -22,13 +22,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::conn::serve_one;
 use super::dial::Locations;
-use super::directory::{ConnHost, PeerDirectory};
+use super::directory::{ConnHost, Origin, PeerDirectory};
 use super::reap::{
     LOCATOR_NAME, ReapReport, TRY_GAP, decode_rows, encode_rows, is_our_socket, mode_of, reap_pass,
     sock_name, unlink_if_identity,
 };
 use super::{CheckedDir, Disabled, update_locator, update_locator_rewriting};
-use crate::leader::peer_check::{PeerVerdict, Side, bind_private_with, verdict_for};
+use crate::leader::peer_check::{PeerVerdict, Side, bind_private_with, os_peer_pid, verdict_for};
 
 /// How long a shutting-down host waits for its `exited` notices to be delivered (S9.2).
 pub(crate) const ANNOUNCE_BUDGET: Duration = Duration::from_secs(3);
@@ -389,6 +389,7 @@ impl PeerInbox {
         let task = tokio::spawn(accept_loop(
             listener,
             p.sock_path,
+            p.loc.clone(),
             Hello::new(p.host_id.clone()),
             directory.clone(),
             token.clone(),
@@ -545,6 +546,7 @@ impl Drop for PeerInbox {
 async fn accept_loop(
     listener: UnixListener,
     sock_path: PathBuf,
+    loc: Locations,
     our: Hello,
     directory: Arc<PeerDirectory>,
     token: CancellationToken,
@@ -567,11 +569,12 @@ async fn accept_loop(
             drop(stream);
             continue;
         };
-        let (our, directory, token, path) = (
+        let (our, directory, token, path, loc) = (
             our.clone(),
             directory.clone(),
             token.clone(),
             sock_path.clone(),
+            loc.clone(),
         );
         // One task per connection. A panic stays inside it (the runtime catches it; the permit is released on
         // unwind), so the loop never goes down with a connection.
@@ -581,7 +584,11 @@ async fn accept_loop(
             if verdict_for(Side::Server, &stream, &path) != PeerVerdict::Accept {
                 return;
             }
-            let host = ConnHost::new(directory);
+            let origin = Origin::Socket {
+                peer_pid: os_peer_pid(Side::Server, &stream, &path),
+                loc,
+            };
+            let host = ConnHost::new(directory, origin);
             tokio::select! {
                 () = token.cancelled() => {}
                 // `serve_one` bounds the whole exchange, host call included, by the 10 s deadline and drops the

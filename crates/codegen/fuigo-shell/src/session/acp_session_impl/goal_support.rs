@@ -1683,6 +1683,42 @@ impl SessionActor {
         (ratcheted, finished_subagent_sum)
     }
 
+    /// Raise the goal's spend to what its execution record has charged, and say whether it rose. The record is what stops the
+    /// goal: it counts every request's full input and output, child agents included, where [`Self::goal_tokens`] sees only
+    /// context growth. The larger of the two is kept, never the sum, so a child agent is not counted twice.
+    pub(crate) async fn refresh_goal_spend(&self) -> bool {
+        let goal_id = self
+            .goal_tracker
+            .lock()
+            .snapshot()
+            .map(|goal| goal.goal_id.clone());
+        let Some(goal_id) = goal_id else { return false };
+        let Some(record) = crate::session::execution_state::Execution::read_goal(
+            &self.notifications.persistence_tx,
+            &self.session_info.id.to_string(),
+            &goal_id,
+        )
+        .await
+        else {
+            return false;
+        };
+        self.raise_goal_spend(&goal_id, record.total_tokens)
+    }
+
+    /// [`Self::refresh_goal_spend`] for a caller that already holds the record's total.
+    pub(crate) fn raise_goal_spend(&self, goal_id: &str, charged: u64) -> bool {
+        let charged = i64::try_from(charged).unwrap_or(i64::MAX);
+        let mut tracker = self.goal_tracker.lock();
+        // The goal may have been cleared or replaced during the read.
+        match tracker.snapshot_mut() {
+            Some(goal) if goal.goal_id == goal_id && charged > goal.tokens_used_high_water => {
+                goal.tokens_used_high_water = charged;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Thin wrapper around [`Self::goal_tokens`] returning only the ratcheted total.
     /// Inherits the high-water-mark side-effect.
     pub(crate) fn goal_tokens_used(&self, current_session_tokens: i64) -> i64 {

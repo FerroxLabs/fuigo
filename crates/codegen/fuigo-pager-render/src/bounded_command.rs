@@ -40,7 +40,9 @@ pub fn run_bounded(
     #[allow(clippy::disallowed_methods)] // the child is waited for and reaped below on every path
     let mut child = cmd.spawn().map_err(BoundedError::Spawn)?;
     let mut pipe = child.stdout.take();
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Never joined: a grandchild that keeps stdout open would hold the caller; the reader ends when the pipe closes
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = pipe.as_mut() {
             let _ = pipe
@@ -48,7 +50,7 @@ pub fn run_bounded(
                 .take(max_stdout as u64 + 1)
                 .read_to_end(&mut buf);
         }
-        buf
+        let _ = tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -56,18 +58,24 @@ pub fn run_bounded(
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
                 kill_group_and_reap(&mut child);
-                let _ = reader.join();
                 return Err(BoundedError::Timeout);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {
                 kill_group_and_reap(&mut child);
-                let _ = reader.join();
                 return Err(BoundedError::Wait(e));
             }
         }
     };
-    let mut stdout = reader.join().unwrap_or_default();
+    // The helper exited; its output must still arrive within the budget (a short grace past it), or a grandchild
+    // still holding stdout is killed with the group.
+    let grace = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(100));
+    let Ok(mut stdout) = rx.recv_timeout(grace) else {
+        kill_group_and_reap(&mut child);
+        return Err(BoundedError::Timeout);
+    };
     let truncated = stdout.len() > max_stdout;
     stdout.truncate(max_stdout);
     Ok(BoundedOutput {
@@ -120,6 +128,17 @@ mod tests {
         cmd.args(["-c", "sleep 30 & wait"]);
         let start = Instant::now();
         let r = run_bounded(detached(cmd), Duration::from_millis(200), 1024);
+        assert!(matches!(r, Err(BoundedError::Timeout)), "got {r:?}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The helper exits at once but leaves a grandchild holding stdout: the call still returns at the budget.
+    #[test]
+    fn grandchild_holding_the_pipe_after_the_helper_exits_does_not_block() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & exit 0"]);
+        let start = Instant::now();
+        let r = run_bounded(detached(cmd), Duration::from_millis(300), 1024);
         assert!(matches!(r, Err(BoundedError::Timeout)), "got {r:?}");
         assert!(start.elapsed() < Duration::from_secs(10));
     }

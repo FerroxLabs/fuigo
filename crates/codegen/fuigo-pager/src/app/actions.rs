@@ -803,6 +803,10 @@ pub enum Action {
     CancelSignIn,
     /// Remove a signed-in subscription from this machine (`/login`). Tokens are deleted locally, not revoked.
     SignOutSubscription(fuigo_shell::auth::subscription::SubscriptionProvider),
+    /// Start the Flux Router browser sign-in (its screen also takes a pasted key).
+    SignInFlux,
+    /// Remove the saved Flux key from this machine (`/login`). The key is not revoked.
+    SignOutFlux,
     /// Show the provider-API-key page of the picker.
     ProviderKeysPage,
     /// Return from the provider-API-key page to the main picker.
@@ -1180,6 +1184,10 @@ pub enum Action {
     RewindCancelOffer,
     RewindDismiss,
     RewindDismissError,
+    /// `u` in the rewind picker: preview the undo of the last rewind.
+    RewindUndoPreview,
+    /// Run the undo just previewed.
+    RewindUndoRun,
     /// Open the `/jump` turn picker.
     JumpShowPicker,
     /// Jump to a turn by its prompt's stable id and close the picker.
@@ -2446,6 +2454,13 @@ pub enum Effect {
         request_seq: u64,
         provider: fuigo_shell::auth::subscription::SubscriptionProvider,
     },
+    /// Sign in with Flux Router in the browser; the URL is published for [`Effect::PollSubscriptionUrl`].
+    /// Aborting the task before the callback cancels the attempt.
+    FluxSignIn {
+        request_seq: u64,
+    },
+    /// Clear the saved Flux key through the agent and rebuild its model list.
+    FluxSignOut,
     /// Delete a subscription's stored accounts and rebuild the agent's model list.
     SubscriptionSignOut {
         provider: fuigo_shell::auth::subscription::SubscriptionProvider,
@@ -2866,6 +2881,14 @@ pub enum Effect {
         /// With `force`: the conflicts the user chose to overwrite. The engine overwrites no other, so a file that
         /// changed after a clean preview stops the rewind instead.
         approved: Vec<String>,
+        /// With `force`: the conflicts the user chose to keep; restored in neither domain and listed as not restored.
+        keep: Vec<String>,
+    },
+    /// `fuigo/rewind/undo`: a preview (`run: false`) or the undo of the last rewind.
+    RewindUndo {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
+        run: bool,
     },
     /// Fetch billing/credit usage from the agent's `fuigo/billing` extension.
     /// When `silent` is true the result updates `credit_balance` without pushing a system message into scrollback.
@@ -3442,6 +3465,19 @@ pub enum TaskResult {
         request_seq: u64,
         meta: Option<serde_json::Value>,
     },
+    /// A Flux key from the browser was saved to `auth.json` but not applied to the running session.
+    FluxStored {
+        request_seq: u64,
+    },
+    /// A Flux key from the browser sign-in was signed out. `logged_out`: as part of `/logout`.
+    FluxRevoked {
+        outcome: fuigo_shell::auth::flux_signin::SignedOut,
+        logged_out: bool,
+    },
+    /// The saved Flux key was removed (or the removal failed).
+    FluxSignedOut {
+        error: Option<String>,
+    },
     /// A subscription's accounts were removed from this machine (or the removal failed).
     SubscriptionSignedOut {
         provider: fuigo_shell::auth::subscription::SubscriptionProvider,
@@ -3837,6 +3873,8 @@ pub enum TaskResult {
     RewindPointsLoaded {
         agent_id: AgentId,
         points: Vec<crate::views::rewind::RewindPointInfo>,
+        /// An unused undo record exists.
+        undo_available: bool,
     },
     RewindPointsFailed {
         agent_id: AgentId,
@@ -3847,6 +3885,15 @@ pub enum TaskResult {
         response: crate::views::rewind::RewindResponse,
     },
     RewindExecuteFailed {
+        agent_id: AgentId,
+        error: String,
+    },
+    RewindUndoComplete {
+        agent_id: AgentId,
+        run: bool,
+        response: crate::views::rewind::RewindUndoResponse,
+    },
+    RewindUndoFailed {
         agent_id: AgentId,
         error: String,
     },

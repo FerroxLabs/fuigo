@@ -133,6 +133,11 @@ pub(crate) fn check_copy_failures(
 fn load_index(source_root: &Path) -> Result<gix::index::File> {
     let repo = gix::discover(source_root)
         .map_err(|e| anyhow::anyhow!("failed to discover git repo: {e}"))?;
+    if let Some(damaged) = crate::git::status::damaged_index(repo.git_dir(), repo.object_hash()) {
+        return Err(
+            damaged.context("could not tell whether the files that failed to copy are tracked")
+        );
+    }
     let index = repo
         .index_or_load_from_head()
         .map_err(|e| anyhow::anyhow!("failed to load git index: {e}"))

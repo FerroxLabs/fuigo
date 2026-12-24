@@ -55,6 +55,31 @@ pub(crate) fn resolve_boundary(
     {
         profile.read_write.push(workspace.to_path_buf());
     }
+    warn_read_only_launch_folder(name, workspace, profile);
+}
+
+/// Say once, at startup, when the profile leaves the launch folder read-only: otherwise the first sign is a failed edit.
+/// The note reaches stderr and the welcome screen (the sandbox startup warnings). Warn, never refuse.
+fn warn_read_only_launch_folder(name: &ProfileName, workspace: &Path, profile: &SandboxProfile) {
+    if *name == ProfileName::Off {
+        return;
+    }
+    let root = canonical_path(workspace);
+    let writable = profile
+        .read_write
+        .iter()
+        .any(|path| root.starts_with(canonical_path(&workspace.join(path))));
+    if !writable {
+        crate::startup_warnings::warn_once(
+            format!("read-only-launch-folder:{name}:{}", root.display()),
+            format!(
+                // The welcome banner breaks the line at the first "; ".
+                "Sandbox profile {name} keeps the launch folder {} read-only; edits and commands that write there \
+                 will fail (a profile such as workspace can write there).",
+                root.display()
+            ),
+        );
+    }
 }
 
 #[cfg(all(feature = "enforce", unix, test))]

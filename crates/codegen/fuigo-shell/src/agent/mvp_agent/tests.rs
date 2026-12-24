@@ -3752,6 +3752,8 @@ mod parse_json_object_env_tests {
 fn find_model_by_id_prefers_key_then_falls_back_to_slug() {
     let entry = |model: &str| ModelEntry {
         info: config::ModelInfo {
+            upstream_model: None,
+            upstream_provider: None,
             user_selectable: true,
             id: None,
             variants: Vec::new(),
@@ -8628,6 +8630,7 @@ async fn acp_config_effort_applies_and_revalidates_after_waiting_for_lock() {
                 effort,
                 stands_in,
                 responds_to,
+                ..
             } => {
                 assert!(!stands_in);
                 assert_eq!(effort, ReasoningEffort::High);
@@ -11341,6 +11344,46 @@ async fn client_gone_stops_previews_where_nobody_left_draws_them() {
     }
 }
 
+/// A Ghostty reached over SSH is known by its XTVERSION reply, after `initialize`. Without a leader the notice turns
+/// previews on for the running session and for sessions created after it.
+#[tokio::test]
+async fn a_late_previews_notice_turns_previews_on_in_direct_mode() {
+    use crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD;
+    use agent_client_protocol::Agent;
+    use std::sync::atomic::Ordering;
+    let (agent, sid, _rx) = switch_hooks_agent("previews-on-direct-test", "test-model", None);
+    let handle = agent.resident_handle(&sid).expect("resident");
+    handle.set_inline_image_previews_wanted(false);
+    let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1);
+    assert!(!agent.inline_previews_for(None, &init));
+    let params = serde_json::value::to_raw_value(&serde_json::json!({})).unwrap();
+    agent
+        .ext_notification(acp::ExtNotification::new(INLINE_IMAGE_PREVIEWS_ON_METHOD, params.into()))
+        .await
+        .expect("notice");
+    assert!(handle.client_caps.inline_image_previews.load(Ordering::Relaxed), "the running session saves previews");
+    assert!(agent.inline_previews_for(None, &init), "a session created later does too");
+}
+
+/// Under a leader the agent takes the sessions from the leader's own notice: only those named turn on.
+#[tokio::test]
+async fn the_leaders_previews_notice_turns_on_the_named_sessions_only() {
+    use crate::leader::protocol::InternalMethod;
+    use agent_client_protocol::Agent;
+    use std::sync::atomic::Ordering;
+    let (agent, sid, _rx) = switch_hooks_agent("previews-on-leader-test", "test-model", None);
+    let handle = agent.resident_handle(&sid).expect("resident");
+    for (named, drawing) in [(serde_json::json!([]), false), (serde_json::json!([sid.0.as_ref()]), true)] {
+        handle.set_inline_image_previews_wanted(false);
+        let params = serde_json::value::to_raw_value(&serde_json::json!({ "sessions": named })).unwrap();
+        agent
+            .ext_notification(acp::ExtNotification::new(InternalMethod::PreviewsOn.name(), params.into()))
+            .await
+            .expect("previews_on");
+        assert_eq!(handle.client_caps.inline_image_previews.load(Ordering::Relaxed), drawing, "{named}");
+    }
+}
+
 #[tokio::test]
 async fn f7_registers_a_client_pick_and_runs_hooks_even_when_pinned() {
     use crate::session::{ModelSwitchOrigin, SessionCommand as C};
@@ -11388,4 +11431,45 @@ async fn f7_registers_a_client_pick_and_runs_hooks_even_when_pinned() {
         () = actor => set.await.unwrap(),
     };
     assert!(agent.session_model_pinned(&sid));
+}
+
+/// The switch sends the actor the catalog key of the row it resolved, for the key and for a bare wire id alike.
+#[tokio::test]
+async fn a_switch_sends_the_actor_the_resolved_catalog_key() {
+    use agent_client_protocol::Agent;
+    use crate::agent::config::{EndpointsConfig, ModelEntry};
+    for (asked, expected) in [
+        ("openai-key/gpt-6.2-astra", "openai-key/gpt-6.2-astra"),
+        ("openai-key-b/gpt-6.2-astra", "openai-key-b/gpt-6.2-astra"),
+        // A bare id from an ACP or headless client: the last row that sends it.
+        ("gpt-6.2-astra", "openai-key-b/gpt-6.2-astra"),
+    ] {
+        let (agent, sid, mut rx) = switch_hooks_agent("key-sent-test", "test-model", None);
+        for key in ["chatgpt/gpt-6.2-astra", "openai-key/gpt-6.2-astra", "openai-key-b/gpt-6.2-astra"] {
+            let mut entry = ModelEntry::fallback("gpt-6.2-astra", &EndpointsConfig::default());
+            entry.info.user_selectable = true;
+            agent.models_manager.insert_test_entry(key, entry);
+        }
+        let mut sent = None;
+        let (result, ()) = tokio::join!(agent.set_session_model(set_model_request(&sid, asked)), async {
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    crate::session::SessionCommand::GetActiveAgent { responds_to } => {
+                        let _ = responds_to.send(None);
+                    }
+                    crate::session::SessionCommand::PreModelSwitch { responds_to, .. } => {
+                        let _ = responds_to.send(Ok(()));
+                    }
+                    crate::session::SessionCommand::SetSessionModel { catalog_key, sampling_config, responds_to, .. } => {
+                        sent = Some(catalog_key);
+                        let _ = responds_to.send(Ok(acp::ModelId::new(sampling_config.model.clone())));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(sent, Some(Some(expected.to_owned())), "asked for {asked}");
+    }
 }

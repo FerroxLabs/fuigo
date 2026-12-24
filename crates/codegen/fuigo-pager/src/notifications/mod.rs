@@ -27,6 +27,21 @@ pub struct NotificationEvent {
     pub session_id: Option<String>,
 }
 
+/// The configured hooks that fire for `kind`. An empty `events` list means every event; `only_unfocused` waits for the
+/// user to be away.
+fn matching_hooks<'a>(
+    hooks: &'a [NotificationHook],
+    kind: &NotificationEventKind,
+    focused: bool,
+) -> Vec<&'a NotificationHook> {
+    hooks
+        .iter()
+        .filter(|h| {
+            (h.events.is_empty() || h.events.contains(kind)) && !(h.only_unfocused && focused)
+        })
+        .collect()
+}
+
 pub struct NotificationService {
     config: NotificationConfig,
     pub focus_tracker: focus::FocusTracker,
@@ -108,6 +123,7 @@ impl NotificationService {
     /// For `ApprovalRequired` events, the caller must check [`should_suppress_permission_notification`] first.
     /// Call [`mark_permission_notified`] after a successful emit to avoid repeated bells during concurrent permission requests.
     pub fn notify(&self, event: NotificationEvent) {
+        self.run_matching_hooks(&event);
         if !self.is_event_enabled(&event.kind) {
             return;
         }
@@ -124,6 +140,27 @@ impl NotificationService {
                 event_kind: event.kind.as_str(),
                 was_focused: self.focus_tracker.is_focused(),
             });
+        }
+    }
+
+    /// Run the user's `[[ui.notifications.hooks]]` for this event, in a trusted folder only (a hook command may come
+    /// from a project config).
+    fn run_matching_hooks(&self, event: &NotificationEvent) {
+        if self.config.hooks.is_empty() {
+            return;
+        }
+        let trusted = std::env::current_dir()
+            .map(|dir| fuigo_tty_utils::repo_exec_allowed(&dir))
+            .unwrap_or(false);
+        if !trusted {
+            return;
+        }
+        for hook in matching_hooks(
+            &self.config.hooks,
+            &event.kind,
+            self.focus_tracker.is_focused(),
+        ) {
+            hooks::run_hook(hook, event);
         }
     }
 
@@ -347,6 +384,38 @@ pub fn load_notification_config(raw_config: &toml::Value) -> NotificationConfig 
 mod tests {
     use super::*;
     use crate::terminal::{TerminalContext, TerminalName};
+
+    fn hook(events: Vec<NotificationEventKind>, only_unfocused: bool) -> NotificationHook {
+        NotificationHook {
+            command: "true".into(),
+            events,
+            only_unfocused,
+            timeout_secs: 10,
+        }
+    }
+
+    /// `[[ui.notifications.hooks]]` entries fire for their events; `only_unfocused` waits for the user to be away.
+    #[test]
+    fn hooks_match_by_event_and_focus() {
+        let hooks = vec![
+            hook(vec![NotificationEventKind::TurnComplete], true),
+            hook(vec![], false),
+        ];
+        let kind = NotificationEventKind::TurnComplete;
+        assert_eq!(matching_hooks(&hooks, &kind, true).len(), 1);
+        assert_eq!(matching_hooks(&hooks, &kind, false).len(), 2);
+        let other = NotificationEventKind::ApprovalRequired;
+        assert_eq!(matching_hooks(&hooks, &other, false).len(), 1);
+    }
+
+    /// `notify` is where hooks run: the dead `run_hook` has a caller.
+    #[test]
+    fn notify_calls_the_matching_hooks() {
+        let src = include_str!("mod.rs");
+        let body = &src[src.find("pub fn notify(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("run_matching_hooks"));
+    }
 
     /// Shutdown's title reset and progress clear ride the writer queue; nothing is written
     /// inline under the stderr lock (that deadlocks when the terminal stops reading).

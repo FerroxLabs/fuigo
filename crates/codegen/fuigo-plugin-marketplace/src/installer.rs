@@ -12,7 +12,13 @@ use fuigo_agent::plugins::install_registry::{
 };
 use fuigo_agent::plugins::manifest::{ManifestLoadResult, load_manifest, name_from_dirname};
 
+use crate::git::{acquire_cache_lock, run_git_timed};
 use crate::types::{MarketplaceEntry, MarketplaceRelativePath};
+
+/// Deadline for one installer git step (clone, fetch, checkout).
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// How long an update waits for another window updating the same plugin.
+const UPDATE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug)]
 pub enum MarketplaceInstallResult {
@@ -69,29 +75,68 @@ pub fn install_from_marketplace(
             Ok(MarketplaceInstallResult::Installed { repo_key })
         }
         Err(InstallError::AlreadyInstalled { key }) => {
-            // Remove old installation and retry so re-install works after uninstall.
-            let old_path = registry.install_dir().join(&key);
-            if old_path.exists() {
-                let _ = std::fs::remove_dir_all(&old_path);
-            }
-            // Also remove the symlink if it's one.
-            let _ = std::fs::remove_file(&old_path);
-            registry.remove(&key);
-            registry.save()?;
-            // Retry: registry no longer has the key
-            match git_install::install_from_source(&source, registry, false) {
-                Ok(result) => {
-                    let repo_key = result.repo_key.clone();
-                    let mut repo = git_install::build_installed_repo(&result, &source);
-                    repo.marketplace = Some(provenance);
-                    registry.insert(repo_key.clone(), repo);
-                    registry.save()?;
-                    Ok(MarketplaceInstallResult::Installed { repo_key })
-                }
-                Err(e) => Err(e),
-            }
+            replace_installed(registry, &key, |registry| {
+                let result = git_install::install_from_source(&source, registry, false)?;
+                let repo_key = result.repo_key.clone();
+                let mut repo = git_install::build_installed_repo(&result, &source);
+                repo.marketplace = Some(provenance);
+                registry.insert(repo_key.clone(), repo);
+                registry.save()?;
+                Ok(MarketplaceInstallResult::Installed { repo_key })
+            })
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Swap in a reinstall without losing the working version: the old install moves aside and its registry row is
+/// dropped in memory only; `attempt` installs and saves; on any failure the old install and row come back.
+fn replace_installed<T>(
+    registry: &mut InstallRegistry,
+    key: &str,
+    attempt: impl FnOnce(&mut InstallRegistry) -> Result<T, InstallError>,
+) -> Result<T, InstallError> {
+    let install_dir = registry.install_dir().to_path_buf();
+    std::fs::create_dir_all(&install_dir).map_err(|e| InstallError::Io {
+        path: install_dir.clone(),
+        source: e,
+    })?;
+    // The same per-plugin lock an update takes, so a reinstall and an update of one plugin take turns.
+    let _lock = acquire_cache_lock(
+        &install_dir.join(format!(".lock-{key}")),
+        UPDATE_LOCK_TIMEOUT,
+    )
+    .map_err(|detail| InstallError::InstallFailed { detail })?;
+    let path = install_dir.join(key);
+    // A crash in an earlier reinstall leaves the old version in a backup: put it back before swapping.
+    restore_lone_backup(&install_dir, key, &path);
+    let backup = install_dir.join(format!(".backup-{key}-{}", staging_nonce()));
+    let moved = path.symlink_metadata().is_ok();
+    if moved {
+        std::fs::rename(&path, &backup).map_err(|e| InstallError::Io {
+            path: path.clone(),
+            source: e,
+        })?;
+    }
+    let old_row = registry.remove(key);
+    match attempt(registry) {
+        Ok(value) => {
+            if moved {
+                let _ = remove_path_if_exists(&backup);
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            registry.remove(key);
+            let _ = remove_path_if_exists(&path);
+            if moved {
+                let _ = std::fs::rename(&backup, &path);
+            }
+            if let Some(row) = old_row {
+                registry.insert(key.to_owned(), row);
+            }
+            Err(error)
+        }
     }
 }
 
@@ -163,29 +208,20 @@ pub fn install_from_remote_url(
             Ok(MarketplaceInstallResult::Installed { repo_key })
         }
         Err(InstallError::AlreadyInstalled { key }) => {
-            let old_path = registry.install_dir().join(&key);
-            if old_path.exists() {
-                let _ = std::fs::remove_dir_all(&old_path);
-            }
-            let _ = std::fs::remove_file(&old_path);
-            registry.remove(&key);
-            registry.save()?;
-            match git_install::install_from_source_with_label(
-                &source,
-                registry,
-                require_sha,
-                Some(plugin_name),
-            ) {
-                Ok(result) => {
-                    let repo_key = result.repo_key.clone();
-                    let mut repo = git_install::build_installed_repo(&result, &source);
-                    repo.marketplace = Some(provenance);
-                    registry.insert(repo_key.clone(), repo);
-                    registry.save()?;
-                    Ok(MarketplaceInstallResult::Installed { repo_key })
-                }
-                Err(e) => Err(e),
-            }
+            replace_installed(registry, &key, |registry| {
+                let result = git_install::install_from_source_with_label(
+                    &source,
+                    registry,
+                    require_sha,
+                    Some(plugin_name),
+                )?;
+                let repo_key = result.repo_key.clone();
+                let mut repo = git_install::build_installed_repo(&result, &source);
+                repo.marketplace = Some(provenance);
+                registry.insert(repo_key.clone(), repo);
+                registry.save()?;
+                Ok(MarketplaceInstallResult::Installed { repo_key })
+            })
         }
         Err(e) => Err(e),
     }
@@ -272,10 +308,18 @@ pub fn update_from_marketplace_entry_transactional(
         source: e,
     })?;
 
+    // One update of a plugin at a time across windows: the swap and the registry save happen under this lock.
+    let _update_lock = acquire_cache_lock(
+        &install_dir.join(format!(".lock-{repo_key}")),
+        UPDATE_LOCK_TIMEOUT,
+    )
+    .map_err(|detail| InstallError::InstallFailed { detail })?;
+
     let nonce = staging_nonce();
     let staging_path = install_dir.join(format!(".staging-{repo_key}-{nonce}"));
     let backup_path = install_dir.join(format!(".backup-{repo_key}-{nonce}"));
     let final_path = old_repo.path.clone();
+    restore_lone_backup(&install_dir, &repo_key, &final_path);
 
     remove_path_if_exists(&staging_path)?;
     remove_path_if_exists(&backup_path)?;
@@ -304,7 +348,18 @@ pub fn update_from_marketplace_entry_transactional(
         return Err(e);
     }
 
-    let plugins = match discover_plugins_in_dir(&staging_path, remote_subdir.as_deref()) {
+    // A manifest-free plugin keeps the name it was installed under.
+    let root_name = match old_repo.plugins.iter().next() {
+        Some((name, plugin)) if old_repo.plugins.len() == 1 && plugin.subdir.is_none() => {
+            Some(name.clone())
+        }
+        _ => name_from_dirname(&final_path),
+    };
+    let plugins = match discover_plugins_in_dir_named(
+        &staging_path,
+        remote_subdir.as_deref(),
+        root_name.as_deref(),
+    ) {
         Ok(plugins) if !plugins.is_empty() => plugins,
         Ok(_) => {
             let _ = remove_path_if_exists(&staging_path);
@@ -453,6 +508,40 @@ pub fn find_installed_marketplace_plugin(
     None
 }
 
+/// A crash between the two renames of an update leaves the registry pointing at a missing folder and the previous
+/// version in `.backup-<key>-<pid>-<nanos>`: put it back.
+fn restore_lone_backup(install_dir: &Path, key: &str, final_path: &Path) {
+    if final_path.symlink_metadata().is_ok() {
+        return;
+    }
+    let prefix = format!(".backup-{key}-");
+    let Ok(entries) = std::fs::read_dir(install_dir) else {
+        return;
+    };
+    let newest = entries
+        .flatten()
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix(&prefix).is_some_and(|rest| {
+                    let parts: Vec<_> = rest.split('-').collect();
+                    parts.len() == 2
+                        && parts
+                            .iter()
+                            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                })
+            })
+        })
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+    if let Some(backup) = newest {
+        match std::fs::rename(backup.path(), final_path) {
+            Ok(()) => {
+                tracing::warn!(path = %final_path.display(), "restored a plugin from an interrupted update")
+            }
+            Err(error) => tracing::warn!(%error, "could not restore a plugin backup"),
+        }
+    }
+}
+
 fn staging_nonce() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -518,17 +607,9 @@ fn clone_repo_to_path(
         cmd.arg("--branch").arg(r);
     }
     cmd.arg("--").arg(url).arg(&target_abs);
-    let output = output_or_spawn_error(&mut cmd, "git clone")
-        .map_err(|detail| InstallError::InstallFailed { detail })?;
-    if !output.status.success() {
+    if let Err(detail) = run_git_timed(&mut cmd, "clone", GIT_TIMEOUT) {
         let _ = remove_path_if_exists(target);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(InstallError::InstallFailed {
-            detail: format!(
-                "git clone failed (exit {}):\n{stderr}",
-                output.status.code().unwrap_or(-1)
-            ),
-        });
+        return Err(InstallError::InstallFailed { detail });
     }
     Ok(())
 }
@@ -567,40 +648,21 @@ fn clone_repo_at_sha(url: &str, sha: &str, target: &Path) -> Result<(), InstallE
     Ok(())
 }
 
-/// Runs `cmd` to completion. A failed spawn reads as `what` failing to run (a missing git says so plainly).
-fn output_or_spawn_error(
-    cmd: &mut std::process::Command,
-    what: &str,
-) -> Result<std::process::Output, String> {
-    cmd.output()
-        .map_err(|e| git_install::git_spawn_error(what, &e))
-}
-
 fn run_git_in(cwd: &Path, args: &[&str]) -> Result<(), String> {
-    run_git_in_capture(cwd, args).map(|_| ())
-}
-
-fn run_git_in_capture(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     // The user's install of the plugin checkout it just cloned (not judged).
     let mut cmd = fuigo_tty_utils::git_command_user_invoked(cwd);
     git_install::restrict_git_protocols(&mut cmd);
     cmd.args(args);
-    let output = output_or_spawn_error(&mut cmd, &format!("git {}", args.first().unwrap_or(&"")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "git {} failed (exit {}):\n{stderr}",
-            args.first().unwrap_or(&""),
-            output.status.code().unwrap_or(-1)
-        ));
-    }
-    Ok(output)
+    run_git_timed(&mut cmd, args.first().copied().unwrap_or(""), GIT_TIMEOUT)
 }
 
 fn read_head_commit(repo_path: &Path) -> Option<String> {
-    run_git_in_capture(repo_path, &["rev-parse", "HEAD"])
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    let mut cmd = fuigo_tty_utils::git_command_user_invoked(repo_path);
+    git_install::restrict_git_protocols(&mut cmd);
+    cmd.args(["rev-parse", "HEAD"]);
+    // One local ref read, no network. It needs stdout, which the timed runner discards.
+    let output = cmd.output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 struct StagedPlugin {
@@ -609,9 +671,19 @@ struct StagedPlugin {
     version: Option<String>,
 }
 
+#[cfg(test)]
 fn discover_plugins_in_dir(
     root: &Path,
     subdir: Option<&str>,
+) -> Result<Vec<StagedPlugin>, InstallError> {
+    discover_plugins_in_dir_named(root, subdir, None)
+}
+
+/// `root_name` names a manifest-free plugin at the root of `root` (the staging folder's own name is meaningless).
+fn discover_plugins_in_dir_named(
+    root: &Path,
+    subdir: Option<&str>,
+    root_name: Option<&str>,
 ) -> Result<Vec<StagedPlugin>, InstallError> {
     let scan_root = match subdir {
         Some(s) => {
@@ -641,7 +713,9 @@ fn discover_plugins_in_dir(
         None => root.to_path_buf(),
     };
 
-    if let Some(plugin) = try_load_plugin(&scan_root, subdir) {
+    if let Some(plugin) =
+        try_load_plugin_named(&scan_root, subdir, root_name.filter(|_| subdir.is_none()))
+    {
         return Ok(vec![plugin]);
     }
 
@@ -666,6 +740,14 @@ fn discover_plugins_in_dir(
 }
 
 fn try_load_plugin(dir: &Path, subdir: Option<&str>) -> Option<StagedPlugin> {
+    try_load_plugin_named(dir, subdir, None)
+}
+
+fn try_load_plugin_named(
+    dir: &Path,
+    subdir: Option<&str>,
+    name_override: Option<&str>,
+) -> Option<StagedPlugin> {
     match load_manifest(dir) {
         Ok(ManifestLoadResult::Found(manifest)) => {
             return Some(StagedPlugin {
@@ -684,7 +766,10 @@ fn try_load_plugin(dir: &Path, subdir: Option<&str>) -> Option<StagedPlugin> {
     let has_hooks = dir.join("hooks").join("hooks.json").is_file();
 
     if has_skills || has_agents || has_mcp || has_hooks {
-        let name = name_from_dirname(dir)?;
+        let name = match name_override {
+            Some(name) => name.to_owned(),
+            None => name_from_dirname(dir)?,
+        };
         Some(StagedPlugin {
             name,
             subdir: subdir.map(|s| s.to_string()),
@@ -720,7 +805,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let entry = entry?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
+        let file_type = entry.file_type()?;
+        // A link is skipped, as the install copier does: following it would read outside the plugin folder.
+        if file_type.is_symlink() {
+            tracing::warn!(path = %src_path.display(), "marketplace update skipped a symbolic link");
+            continue;
+        }
+        if file_type.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else {
             std::fs::copy(&src_path, &dst_path)?;
@@ -743,7 +834,7 @@ mod tests {
     #[allow(clippy::disallowed_methods)] // a spawn that must fail: the binary does not exist
     fn a_missing_git_binary_says_install_git_at_install() {
         let mut cmd = Command::new("/nonexistent/no-git");
-        let err = output_or_spawn_error(&mut cmd, "git clone").unwrap_err();
+        let err = run_git_timed(&mut cmd, "clone", GIT_TIMEOUT).unwrap_err();
         assert_eq!(
             err,
             "git is not installed. Install git, then restart Fuigo."
@@ -996,6 +1087,237 @@ mod tests {
             MarketplaceInstallResult::Installed { repo_key } => repo_key,
             MarketplaceInstallResult::AlreadyInstalled { repo_key } => repo_key,
         }
+    }
+
+    /// A reinstall that fails keeps the working previous version and its registry row.
+    #[test]
+    fn failed_reinstall_keeps_the_previous_version() {
+        with_test_registry(|registry| {
+            let marketplace = tempfile::tempdir().unwrap();
+            write_plugin(marketplace.path(), "demo", "1.0.0", "old");
+            let repo_key = install_test_plugin(registry, marketplace.path(), "demo");
+            // The source now has no plugin in it, so the reinstall fails after the conflict is found.
+            let plugin_dir = marketplace.path().join("plugins").join("demo");
+            std::fs::remove_dir_all(&plugin_dir).unwrap();
+            std::fs::create_dir_all(&plugin_dir).unwrap();
+            let result = install_from_marketplace(
+                marketplace.path(),
+                "plugins/demo",
+                provenance(marketplace.path(), "plugins/demo"),
+                registry,
+            );
+            assert!(result.is_err(), "reinstall of an empty plugin must fail");
+            assert_eq!(
+                std::fs::read_to_string(registry.install_dir().join(&repo_key).join("marker.txt"))
+                    .unwrap(),
+                "old"
+            );
+            assert!(registry.get_repo(&repo_key).is_some());
+            let leftovers = std::fs::read_dir(registry.install_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".backup-"))
+                .count();
+            assert_eq!(leftovers, 0, "the backup is put back, not left behind");
+        });
+    }
+
+    fn write_manifest_free_plugin(marketplace: &Path, name: &str, marker: &str) {
+        let plugin_dir = marketplace.join("plugins").join(name);
+        let skill_dir = plugin_dir.join("skills").join("demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "# Demo").unwrap();
+        std::fs::write(plugin_dir.join("marker.txt"), marker).unwrap();
+    }
+
+    fn update_local(
+        registry: &mut InstallRegistry,
+        marketplace: &Path,
+        name: &str,
+    ) -> Result<MarketplaceUpdateResult, InstallError> {
+        let subdir = format!("plugins/{name}");
+        let entry = crate::scan_marketplace(marketplace)
+            .entries
+            .into_iter()
+            .find(|p| p.relative_path == subdir)
+            .unwrap();
+        update_from_marketplace_entry_transactional(
+            marketplace,
+            &entry,
+            provenance(marketplace, &subdir),
+            registry,
+            false,
+        )
+    }
+
+    /// An update copies files, never what a link points at.
+    #[cfg(unix)]
+    #[test]
+    fn update_does_not_copy_through_symlinks() {
+        with_test_registry(|registry| {
+            let marketplace = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("secret"), "TOPSECRET").unwrap();
+            write_plugin(marketplace.path(), "demo", "1.0.0", "old");
+            let key = install_test_plugin(registry, marketplace.path(), "demo");
+            write_plugin(marketplace.path(), "demo", "2.0.0", "new");
+            std::os::unix::fs::symlink(
+                outside.path().join("secret"),
+                marketplace.path().join("plugins/demo/leak.txt"),
+            )
+            .unwrap();
+            update_local(registry, marketplace.path(), "demo").unwrap();
+            let leaked = registry.install_dir().join(&key).join("leak.txt");
+            assert!(
+                leaked.symlink_metadata().is_err(),
+                "a link must not be copied in as a regular file"
+            );
+        });
+    }
+
+    /// A manifest-free plugin keeps its name across an update (it is not named after the staging folder).
+    #[test]
+    fn update_keeps_the_name_of_a_manifest_free_plugin() {
+        with_test_registry(|registry| {
+            let marketplace = tempfile::tempdir().unwrap();
+            write_manifest_free_plugin(marketplace.path(), "free", "old");
+            let key = install_test_plugin(registry, marketplace.path(), "free");
+            let names = |registry: &InstallRegistry| -> Vec<String> {
+                registry
+                    .get_repo(&key)
+                    .unwrap()
+                    .plugins
+                    .keys()
+                    .cloned()
+                    .collect()
+            };
+            let before = names(registry);
+            assert_eq!(before.len(), 1);
+            write_manifest_free_plugin(marketplace.path(), "free", "new");
+            update_local(registry, marketplace.path(), "free").unwrap();
+            assert_eq!(names(registry), before);
+        });
+    }
+
+    /// A crash between the two renames leaves only `.backup-<key>-*`; the next update restores it first.
+    #[test]
+    fn update_restores_a_lone_backup_left_by_a_crash() {
+        with_test_registry(|registry| {
+            let marketplace = tempfile::tempdir().unwrap();
+            write_plugin(marketplace.path(), "demo", "1.0.0", "old");
+            let key = install_test_plugin(registry, marketplace.path(), "demo");
+            let installed = registry.get_repo(&key).unwrap().path.clone();
+            let backup = registry.install_dir().join(format!(".backup-{key}-999-1"));
+            std::fs::rename(&installed, &backup).unwrap();
+            write_plugin(marketplace.path(), "demo", "2.0.0", "new");
+            update_local(registry, marketplace.path(), "demo").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(installed.join("marker.txt")).unwrap(),
+                "new"
+            );
+            assert!(backup.symlink_metadata().is_err(), "backup consumed");
+        });
+    }
+
+    /// A reinstall takes the same per-plugin lock an update does.
+    #[test]
+    fn reinstall_waits_for_the_per_plugin_lock() {
+        use fs2::FileExt as _;
+        with_test_registry(|registry| {
+            let marketplace = tempfile::tempdir().unwrap();
+            write_plugin(marketplace.path(), "demo", "1.0.0", "old");
+            let key = install_test_plugin(registry, marketplace.path(), "demo");
+            let lock_path = registry.install_dir().join(format!(".lock-{key}"));
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            lock.lock_exclusive().unwrap();
+            std::thread::scope(|scope| {
+                let handle = scope.spawn(|| {
+                    install_from_marketplace(
+                        marketplace.path(),
+                        "plugins/demo",
+                        provenance(marketplace.path(), "plugins/demo"),
+                        registry,
+                    )
+                    .map(|_| ())
+                });
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                assert!(
+                    !handle.is_finished(),
+                    "reinstall must wait for the held lock"
+                );
+                lock.unlock().unwrap();
+                handle.join().unwrap().unwrap();
+            });
+        });
+    }
+
+    /// A crash inside an earlier reinstall leaves only `.backup-<key>-*`; the next reinstall restores and then consumes it.
+    #[test]
+    fn reinstall_cleans_up_a_lone_backup_left_by_a_crash() {
+        with_test_registry(|registry| {
+            let marketplace = tempfile::tempdir().unwrap();
+            write_plugin(marketplace.path(), "demo", "1.0.0", "old");
+            let key = install_test_plugin(registry, marketplace.path(), "demo");
+            let installed = registry.get_repo(&key).unwrap().path.clone();
+            let backup = registry.install_dir().join(format!(".backup-{key}-999-1"));
+            std::fs::rename(&installed, &backup).unwrap();
+            write_plugin(marketplace.path(), "demo", "2.0.0", "new");
+            install_from_marketplace(
+                marketplace.path(),
+                "plugins/demo",
+                provenance(marketplace.path(), "plugins/demo"),
+                registry,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(installed.join("marker.txt")).unwrap(),
+                "new"
+            );
+            assert!(backup.symlink_metadata().is_err(), "backup consumed");
+        });
+    }
+
+    /// Two updates of one plugin take turns: a held per-plugin lock makes the second wait.
+    #[test]
+    fn update_waits_for_the_per_plugin_lock() {
+        use fs2::FileExt as _;
+        with_test_registry(|registry| {
+            let marketplace = tempfile::tempdir().unwrap();
+            write_plugin(marketplace.path(), "demo", "1.0.0", "old");
+            let key = install_test_plugin(registry, marketplace.path(), "demo");
+            write_plugin(marketplace.path(), "demo", "2.0.0", "new");
+            let lock_path = registry.install_dir().join(format!(".lock-{key}"));
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            lock.lock_exclusive().unwrap();
+            std::thread::scope(|scope| {
+                let handle =
+                    scope.spawn(|| update_local(registry, marketplace.path(), "demo").map(|_| ()));
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                assert!(!handle.is_finished(), "update must wait for the held lock");
+                lock.unlock().unwrap();
+                handle.join().unwrap().unwrap();
+            });
+        });
+    }
+
+    /// Installer git (clone, fetch, checkout) runs under a deadline, not bare `output()`.
+    #[test]
+    fn installer_git_runs_under_a_deadline() {
+        let src = include_str!("installer.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(prod.contains("run_git_timed("));
+        assert!(!prod.contains("output_or_spawn_error(&mut cmd, \"git clone\")"));
+        assert!(!prod.contains("fn output_or_spawn_error"));
     }
 
     #[test]

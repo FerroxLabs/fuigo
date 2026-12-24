@@ -1,5 +1,23 @@
 //! Seccomp: child network filter (pre_exec) and process-wide namespace lockdown.
 
+use std::path::Path;
+
+use fuigo_tty_utils::repo_exec::RepoExecClass;
+
+/// Who is about to run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Runs<'a> {
+    /// A command of the agent. Its thread already has the profile's limits.
+    Command,
+    /// The user's own program, which may be what guards an edit: an exposed file does not stop it.
+    Hook,
+    /// Fuigo's own work that may start programs a repository names.
+    Own,
+    /// One of Fuigo's own git, jj and direnv commands, in this folder.
+    #[cfg_attr(not(all(feature = "enforce", unix)), allow(dead_code))]
+    RepoExec(RepoExecClass<'a>, Option<&'a Path>),
+}
+
 #[cfg(target_os = "linux")]
 mod ns_lockdown {
     use libc::sock_filter;
@@ -282,36 +300,90 @@ pub unsafe fn install_namespace_lockdown_filter() -> std::io::Result<()> {
 /// That covers terminal commands, stdio MCP servers, hook commands, alternate bash tools, and shell state capture.
 /// It also covers LSP servers, notification hooks, and `.envrc` evaluators.
 /// Trusted infrastructure children the agent itself drives intentionally keep the parent's network.
-/// Those are git/VCS, the bwrap re-exec, clipboard/image helpers, and the updater.
-/// No-op when the sandbox does not restrict child networking, and on non-Linux targets.
+/// Those are git/VCS calls that write or fetch (not those that only read; see [`restrict_child_files_std`]), the bwrap
+/// re-exec, clipboard/image helpers, and the updater.
+///
+/// The same step keeps the command away from protected files that were replaced outside the sandbox
+/// ([`crate::mount_watch`]): it closes the top level of the Fuigo home, or, once a read-denied file is exposed, prints
+/// why and exits instead of running the command. No-op without a sandbox, and on non-Linux targets.
 pub fn restrict_child_network(cmd: &mut tokio::process::Command) {
-    #[cfg(target_os = "linux")]
-    if crate::should_restrict_child_network() {
-        let filter = prebuilt_child_network_filter();
-        // SAFETY: the closure only runs prctl against the parent-built
-        // program — async-signal-safe, no allocation or locking after fork.
-        unsafe {
-            cmd.pre_exec(move || install_child_network_filter(filter));
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = cmd;
+    restrict(cmd, Runs::Command);
 }
 
-/// Std twin of [`restrict_child_network`] with the same gate and parent-built filter.
-pub fn restrict_child_network_std(cmd: &mut std::process::Command) {
+/// [`restrict_child_network`] for a hook command: it also runs while a read-denied file is exposed. A hook that does not
+/// run allows what it was there to block.
+pub fn restrict_hook_command(cmd: &mut tokio::process::Command) {
+    restrict(cmd, Runs::Hook);
+}
+
+fn restrict(cmd: &mut tokio::process::Command, runs: Runs<'_>) {
     #[cfg(target_os = "linux")]
-    if crate::should_restrict_child_network() {
-        use std::os::unix::process::CommandExt;
-        let filter = prebuilt_child_network_filter();
-        // SAFETY: the closure only runs prctl against the parent-built
-        // program — async-signal-safe, no allocation or locking after fork.
+    if let Some(setup) = child_setup(runs, true) {
+        // SAFETY: see `child_setup`
         unsafe {
-            cmd.pre_exec(move || install_child_network_filter(filter));
+            cmd.pre_exec(setup);
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = cmd;
+    let _ = (cmd, runs);
+}
+
+/// Std twin of [`restrict_child_network`].
+pub fn restrict_child_network_std(cmd: &mut std::process::Command) {
+    restrict_std(cmd, Runs::Command, true);
+}
+
+/// [`restrict_child_network_std`] without the network filter, for Fuigo's own gh calls: what a repository makes them
+/// start has the file limits of a command, on every thread.
+pub fn restrict_child_files_std(cmd: &mut std::process::Command) {
+    restrict_std(cmd, Runs::Own, false);
+}
+
+/// [`restrict_child_files_std`] for Fuigo's own git, jj and direnv calls, which also write the folders of their `class`.
+#[cfg(all(feature = "enforce", unix))]
+pub(crate) fn restrict_repo_exec_std(cmd: &mut std::process::Command, class: RepoExecClass<'_>) {
+    let dir = cmd.get_current_dir().map(Path::to_path_buf);
+    restrict_std(cmd, Runs::RepoExec(class, dir.as_deref()), false);
+}
+
+fn restrict_std(cmd: &mut std::process::Command, runs: Runs<'_>, network: bool) {
+    #[cfg(target_os = "linux")]
+    if let Some(setup) = child_setup(runs, network) {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: see `child_setup`
+        unsafe {
+            cmd.pre_exec(setup);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (cmd, runs, network);
+}
+
+/// What a restricted child does between fork and exec, or `None` when there is nothing to do. Everything it needs is
+/// built here, in the parent: the closure only makes system calls, so it is async-signal-safe.
+#[cfg(target_os = "linux")]
+fn child_setup(
+    runs: Runs<'_>,
+    network: bool,
+) -> Option<impl FnMut() -> std::io::Result<()> + Send + Sync + use<>> {
+    let guard = crate::mount_watch::child_guard(runs);
+    let filter =
+        (network && crate::should_restrict_child_network()).then(prebuilt_child_network_filter);
+    if guard.is_none() && filter.is_none() {
+        return None;
+    }
+    Some(move || {
+        // SAFETY: after fork, before exec; neither step allocates or locks
+        unsafe {
+            if let Some(guard) = &guard {
+                guard.enter();
+            }
+            match filter {
+                Some(filter) => install_child_network_filter(filter),
+                None => Ok(()),
+            }
+        }
+    })
 }
 
 /// # Safety

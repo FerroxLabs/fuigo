@@ -4496,7 +4496,8 @@ impl AgentView {
                 if !crate::terminal::image::scrollback_inline_overlay_active() {
                     continue;
                 }
-                if !self.inline_media_cache.contains_key(path) && placement.screen_rect.height >= 1
+                let key = placement.info.key();
+                if !self.inline_media_cache.contains_key(&key) && placement.screen_rect.height >= 1
                 {
                     let rect = placement.screen_rect;
                     let center_x = |len: usize| rect.x + rect.width.saturating_sub(len as u16) / 2;
@@ -4517,7 +4518,10 @@ impl AgentView {
                         let spinner_frames = crate::glyphs::braille_spinner_frames();
                         let tick = self.scrollback.current_tick() as usize;
                         let spinner = spinner_frames[tick % spinner_frames.len()];
-                        let label = format!("{spinner} Loading...");
+                        let label: String = inline_media_placeholder(&key, spinner)
+                            .chars()
+                            .take(usize::from(rect.width))
+                            .collect();
                         let cy = rect.y + rect.height / 2;
                         buf.set_string_safe(
                             center_x(label.len()),
@@ -4527,11 +4531,16 @@ impl AgentView {
                         );
                     }
                 }
-                if let Some(esc) = self.build_inline_media_escapes(placement) {
+                let esc = self.build_inline_media_escapes(placement);
+                let shown = esc.is_some();
+                if let Some(esc) = esc {
                     all_escapes.push_str(&esc);
-                    if let Some(&id) = self.inline_media_ids.get(path) {
+                    if let Some(&id) = self.inline_media_ids.get(&key) {
                         this_frame_ids.insert(id);
                     }
+                }
+                // A grown picture whose file cannot load still takes the click that shrinks it
+                if shown || placement.size == crate::inline_media_ffmpeg::MediaSize::Expanded {
                     let rect = placement.screen_rect;
                     if !placement.has_button_row {
                         continue;
@@ -4602,10 +4611,12 @@ impl AgentView {
                             ));
                         }
                     } else {
-                        self.inline_media_hits
-                            .media_areas
-                            .push((rect, path.clone()));
-                        if button_visible {
+                        if placement.size != crate::inline_media_ffmpeg::MediaSize::Plain {
+                            self.paint_media_frame(buf, placement, &theme);
+                        }
+                        if button_visible
+                            && placement.size != crate::inline_media_ffmpeg::MediaSize::Small
+                        {
                             let open_label = "[Open]";
                             let copy_label = "[Copy]";
                             let gap = 3u16;
@@ -4849,6 +4860,18 @@ fn retain_uncovered_affordances(
 ) -> Vec<crate::scrollback::render::DiagramAffordancePlacement> {
     placements.retain(|p| !occluders.iter().any(|r| p.screen_rect.intersects(*r)));
     placements
+}
+
+/// What an inline image's rows say while its pixels are not on screen. A local preview whose file was rewritten or
+/// removed since its row claimed it never loads, so it says that instead of loading forever.
+pub(super) fn inline_media_placeholder(
+    key: &crate::prompt_images::MediaKey,
+    spinner: impl std::fmt::Display,
+) -> String {
+    if key.version.is_some() && key.version != crate::prompt_images::FileVersion::of(&key.path) {
+        return "Image changed".to_owned();
+    }
+    format!("{spinner} Loading...")
 }
 
 #[cfg(test)]

@@ -57,7 +57,15 @@ fn read_toml_file_quiet(path: &Path, blank: BlankRead) -> Result<toml::Value, Qu
 }
 
 fn read_toml_file_as(path: &Path, blank: BlankRead) -> std::io::Result<toml::Value> {
-    match read_toml_file_quiet(path, blank) {
+    logged_read(path, read_toml_file_quiet(path, blank))
+}
+
+/// A quiet read's result with its failure logged.
+fn logged_read(
+    path: &Path,
+    read: Result<toml::Value, QuietReadError>,
+) -> std::io::Result<toml::Value> {
+    match read {
         Ok(v) => Ok(v),
         Err(QuietReadError::Syntax(detail)) => {
             tracing::error!(file = %path.display(), "config toml has syntax errors: {detail}");
@@ -106,28 +114,30 @@ const BLANK_STAMP_CACHE: bool = cfg!(unix);
 fn read_user_layer_once_confirmed(path: &Path) -> Result<toml::Value, QuietReadError> {
     let raw = std::fs::read_to_string(path);
     let blank = matches!(&raw, Ok(s) if s.trim().is_empty());
-    let mut cache = CONFIRMED_BLANK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Held only to look up or record, never across the wait: other files' reads must not queue behind it
+    let cache = || {
+        CONFIRMED_BLANK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
     if !blank {
-        cache.remove(path);
-        drop(cache);
+        cache().remove(path);
         return read_toml_file_quiet(path, BlankRead::ConfirmStable);
     }
     let stamp = FileStamp::of(path);
-    if BLANK_STAMP_CACHE && stamp.is_some() && cache.get(path) == stamp.as_ref() {
+    if BLANK_STAMP_CACHE && stamp.is_some() && cache().get(path) == stamp.as_ref() {
         return Ok(toml::Value::Table(toml::map::Map::new()));
     }
     match confirm_blank(path) {
         Ok(again) if again.trim().is_empty() => {
             match FileStamp::of(path).filter(|_| BLANK_STAMP_CACHE) {
-                Some(s) => cache.insert(path.to_path_buf(), s),
-                None => cache.remove(path),
+                Some(s) => cache().insert(path.to_path_buf(), s),
+                None => cache().remove(path),
             };
             Ok(toml::Value::Table(toml::map::Map::new()))
         }
         Ok(again) => {
-            cache.remove(path);
+            cache().remove(path);
             toml::from_str::<toml::Value>(&again)
                 .map_err(|e| QuietReadError::Syntax(toml_error_detail(&again, &e)))
         }
@@ -457,11 +467,13 @@ pub fn load_managed_config() -> std::io::Result<toml::Value> {
 /// With no resolvable user home, returns an empty table rather than reading a cwd-relative `.fuigo/<filename>`.
 /// The cwd fallback would silently promote an untrusted project `.fuigo` to the user tier.
 ///
-/// A blank file is re-checked before it is believed (see [`confirm_blank`]).
+/// A blank file is re-checked before it is believed, once per untouched blank file (see
+/// [`read_user_layer_once_confirmed`]).
 fn load_user_config_layer(home: Option<&Path>, filename: &str) -> std::io::Result<toml::Value> {
     match home {
         Some(g) => {
-            let mut v = read_toml_file_as(&g.join(filename), BlankRead::ConfirmStable)?;
+            let path = g.join(filename);
+            let mut v = logged_read(&path, read_user_layer_once_confirmed(&path))?;
             expand_env_vars_in_toml(&mut v);
             apply_version_overrides_with_registered(&mut v)?;
             Ok(v)
@@ -1147,6 +1159,30 @@ fn expand_env_vars_in_string_keeping(input: &str, key_default_resolves: bool) ->
 
 #[cfg(test)]
 mod tests {
+
+    /// A blank user-tier layer (the empty `managed_config.toml` slot the sandbox leaves) is confirmed once, not on every
+    /// load: startup and every session load read it again. Content is still read, and its syntax error still refused.
+    #[test]
+    fn a_blank_user_tier_layer_is_confirmed_once_across_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MANAGED_CONFIG_FILENAME);
+        std::fs::write(&path, "").unwrap();
+        blank_hook::set(None);
+        for _ in 0..5 {
+            let v = load_user_config_layer(Some(dir.path()), MANAGED_CONFIG_FILENAME).unwrap();
+            assert!(v.as_table().is_some_and(toml::map::Map::is_empty));
+        }
+        assert_eq!(
+            blank_hook::fired(),
+            if cfg!(unix) { 1 } else { 5 },
+            "waits for five loads of one untouched blank file"
+        );
+        std::fs::write(&path, "[cli]\ntheme = \"dark\"\n").unwrap();
+        let v = load_user_config_layer(Some(dir.path()), MANAGED_CONFIG_FILENAME).unwrap();
+        assert_eq!(v["cli"]["theme"].as_str(), Some("dark"));
+        std::fs::write(&path, "[cli\n").unwrap();
+        assert!(load_user_config_layer(Some(dir.path()), MANAGED_CONFIG_FILENAME).is_err());
+    }
 
     /// u35 r1 (Fable M): the always-approve lock re-reads the user file on every hub judgement; a blank file pays the
     /// confirm wait once, not per call, and any write to it is confirmed again.

@@ -42,6 +42,46 @@ pub fn repo_exec_allowed(dir: &Path) -> bool {
     }
 }
 
+/// Whose work a command built here does: a sandbox lets each write its own folders beside the profile's grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoExecClass<'a> {
+    /// Fuigo's work in the user's repository.
+    Repository,
+    /// Installing, updating and publishing plugins.
+    Plugins,
+    /// Deleting the refs of these names, for which git starts no other program.
+    DeleteRefs(&'a [&'a str]),
+}
+
+/// What a sandbox puts on a command built here, whose working directory is already set.
+pub type RepoExecLimits = fn(&mut std::process::Command, RepoExecClass<'_>);
+
+static LIMITS: std::sync::OnceLock<RepoExecLimits> = std::sync::OnceLock::new();
+
+/// Give each command built here from now on, and what a repository makes it start, the limits of the sandbox this
+/// process is in (once per process; the first install stays).
+pub fn install_repo_exec_limits(limits: RepoExecLimits) {
+    let _ = LIMITS.set(limits);
+}
+
+/// Whether commands built here get a sandbox's limits.
+pub fn repo_exec_limits_installed() -> bool {
+    LIMITS.get().is_some()
+}
+
+fn apply_limits(cmd: &mut std::process::Command, class: RepoExecClass<'_>) {
+    if let Some(limits) = LIMITS.get() {
+        limits(cmd, class);
+    }
+}
+
+/// `cmd`, which has no directory yet, with the limits.
+#[cfg(any(test, feature = "unjudged-repo-exec"))]
+pub(crate) fn limited(mut cmd: std::process::Command) -> std::process::Command {
+    apply_limits(&mut cmd, RepoExecClass::Repository);
+    cmd
+}
+
 /// A gated builder refused: `dir` is not a trusted folder (or no judge is installed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoUntrusted {
@@ -67,7 +107,11 @@ impl From<RepoUntrusted> for std::io::Error {
     }
 }
 
-fn judged(dir: &Path, cmd: std::process::Command) -> Result<std::process::Command, RepoUntrusted> {
+fn judged(
+    dir: &Path,
+    class: RepoExecClass<'_>,
+    cmd: std::process::Command,
+) -> Result<std::process::Command, RepoUntrusted> {
     if !repo_exec_allowed(dir) {
         tracing::debug!(dir = %dir.display(), "folder trust: repository tool not started in an untrusted folder");
         return Err(RepoUntrusted {
@@ -76,17 +120,52 @@ fn judged(dir: &Path, cmd: std::process::Command) -> Result<std::process::Comman
     }
     let mut cmd = cmd;
     cmd.current_dir(dir);
+    apply_limits(&mut cmd, class);
     Ok(cmd)
 }
 
 /// [`crate::git_command`] (a reader: `--no-optional-locks`) that runs in `dir`, judged on `dir`.
 pub fn git_command_in(dir: &Path) -> Result<std::process::Command, RepoUntrusted> {
-    judged(dir, crate::git_command_reader_unjudged())
+    judged(
+        dir,
+        RepoExecClass::Repository,
+        crate::git_command_reader_unjudged(),
+    )
 }
 
 /// [`crate::git_command_locking`] (a writer) that runs in `dir`, judged on `dir`.
 pub fn git_command_locking_in(dir: &Path) -> Result<std::process::Command, RepoUntrusted> {
-    judged(dir, crate::git_command_locking_unjudged())
+    judged(
+        dir,
+        RepoExecClass::Repository,
+        crate::git_command_locking_unjudged(),
+    )
+}
+
+/// `git update-ref` in `dir`, judged on `dir`, for deleting the refs `names` (the caller tells git too) and nothing
+/// else: the only git that a sandbox lets write the whole `.git` folder, because a delete needs a lock file there. Not
+/// when a link leads the log of one of them to another place in that folder: the delete then fails. With the hooks
+/// off and no fetch of missing objects, git starts no other program for it. Git 2.54 is the exception: it takes hooks
+/// from the settings too and has no switch for them, which 2.55 has.
+pub fn git_command_delete_refs_in(
+    dir: &Path,
+    names: &[&str],
+) -> Result<std::process::Command, RepoUntrusted> {
+    let mut cmd = judged(
+        dir,
+        RepoExecClass::DeleteRefs(names),
+        crate::git_command_locking_unjudged(),
+    )?;
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
+    let no_hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    cmd.args(["-c", &format!("core.hooksPath={no_hooks}")]);
+    // The first covers the hooks folder, this one the hooks newer git takes from the settings
+    cmd.args([
+        "-c",
+        "hook.reference-transaction.enabled=false",
+        "update-ref",
+    ]);
+    Ok(cmd)
 }
 
 /// The git at `program` (an absolute path the caller vetted) that runs in `dir`, judged on `dir`.
@@ -94,17 +173,30 @@ pub fn git_command_at_in(
     program: &Path,
     dir: &Path,
 ) -> Result<std::process::Command, RepoUntrusted> {
-    judged(dir, crate::git_command_at_unjudged(program))
+    judged(
+        dir,
+        RepoExecClass::Repository,
+        crate::git_command_at_unjudged(program),
+    )
+}
+
+/// [`git_command_in`] for a plugin source Fuigo fetches by itself.
+pub fn git_command_plugins_in(dir: &Path) -> Result<std::process::Command, RepoUntrusted> {
+    judged(
+        dir,
+        RepoExecClass::Plugins,
+        crate::git_command_reader_unjudged(),
+    )
 }
 
 /// `jj` that runs in `dir`, judged on `dir` (stdin null, secrets removed, pager suppressed).
 pub fn jj_command_in(dir: &Path) -> Result<std::process::Command, RepoUntrusted> {
-    judged(dir, tool_command("jj"))
+    judged(dir, RepoExecClass::Repository, tool_command("jj"))
 }
 
 /// `direnv` that runs in `dir`, judged on `dir` (stdin null, secrets removed). The caller adds its own environment.
 pub fn direnv_command_in(dir: &Path) -> Result<std::process::Command, RepoUntrusted> {
-    judged(dir, tool_command("direnv"))
+    judged(dir, RepoExecClass::Repository, tool_command("direnv"))
 }
 
 /// Git for a Fuigo-managed worktree operation: judged on `source_repo` (the repository the worktree belongs to) AND
@@ -141,6 +233,7 @@ pub fn git_command_for_worktree(
     }
     let mut cmd = crate::git_command_reader_unjudged();
     cmd.current_dir(run_dir);
+    apply_limits(&mut cmd, RepoExecClass::Repository);
     Ok(cmd)
 }
 
@@ -253,6 +346,7 @@ pub fn git_command_locking_for_worktree(
     if let Some(dir) = reader.get_current_dir() {
         cmd.current_dir(dir);
     }
+    apply_limits(&mut cmd, RepoExecClass::Repository);
     Ok(cmd)
 }
 
@@ -263,6 +357,7 @@ pub fn git_command_global() -> std::process::Command {
     let mut cmd = crate::git_command_reader_unjudged();
     let outside = outside_every_repository();
     cmd.current_dir(&outside);
+    apply_limits(&mut cmd, RepoExecClass::Repository);
     cmd.env("GIT_CEILING_DIRECTORIES", &outside);
     cmd
 }
@@ -272,6 +367,7 @@ pub fn git_command_global() -> std::process::Command {
 pub fn git_command_user_invoked(dir: &Path) -> std::process::Command {
     let mut cmd = crate::git_command_reader_unjudged();
     cmd.current_dir(dir);
+    apply_limits(&mut cmd, RepoExecClass::Plugins);
     cmd
 }
 
@@ -279,6 +375,7 @@ pub fn git_command_user_invoked(dir: &Path) -> std::process::Command {
 pub fn git_command_locking_user_invoked(dir: &Path) -> std::process::Command {
     let mut cmd = crate::git_command_locking_unjudged();
     cmd.current_dir(dir);
+    apply_limits(&mut cmd, RepoExecClass::Repository);
     cmd
 }
 
@@ -311,6 +408,37 @@ mod tests {
         let cmd = jj_command_in(&dir).expect("allowed");
         assert_eq!(cmd.get_program(), "jj");
         assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+    }
+
+    #[test]
+    fn every_builder_applies_the_limits_once() {
+        let _serial = JUDGE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        thread_local!(static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        install_repo_exec_limits(|cmd, _| {
+            // The limits depend on the folder, so one set later would not count
+            if cmd.get_current_dir().is_some() {
+                CALLS.set(CALLS.get() + 1);
+            }
+        });
+        assert!(repo_exec_limits_installed());
+        let dir = std::env::temp_dir();
+        let calls = |built: std::process::Command| {
+            drop(built);
+            CALLS.replace(0)
+        };
+        assert_eq!(calls(git_command_in(&dir).unwrap()), 1);
+        assert_eq!(calls(git_command_locking_in(&dir).unwrap()), 1);
+        assert_eq!(calls(git_command_plugins_in(&dir).unwrap()), 1);
+        assert_eq!(calls(git_command_delete_refs_in(&dir, &[]).unwrap()), 1);
+        assert_eq!(calls(jj_command_in(&dir).unwrap()), 1);
+        assert_eq!(calls(direnv_command_in(&dir).unwrap()), 1);
+        assert_eq!(
+            calls(git_command_for_worktree(&dir, &dir, &dir).unwrap()),
+            1
+        );
+        assert_eq!(calls(git_command_global()), 1);
+        assert_eq!(calls(git_command_user_invoked(&dir)), 1);
+        assert_eq!(calls(git_command_locking_user_invoked(&dir)), 1);
     }
 
     #[test]

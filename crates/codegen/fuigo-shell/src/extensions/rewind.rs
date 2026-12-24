@@ -2,6 +2,7 @@
 //!
 //! - `rewind/execute`: rewind a session to a target prompt index, optionally forcing past in-flight prompts and choosing a `RewindMode`.
 //! - `rewind/points`: list the prompt indices that can be rewound to.
+//! - `rewind/undo`: put back what the newest rewind replaced (files only), or with `run: false` preview it.
 //!
 //! Local mode dispatches [`handle`]. In gateway-bridge mode the agent's routing hook calls [`handle_bridge`].
 //! That composes the server's conversation rewind with the local file half, so the pager-facing ACP response is identical either way.
@@ -18,6 +19,7 @@ pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     match args.method.as_ref() {
         "fuigo/rewind/execute" => handle_execute(agent, args).await,
         "fuigo/rewind/points" => handle_points(agent, args).await,
+        "fuigo/rewind/undo" => handle_undo(agent, args).await,
         _ => Err(crate::acp_error::unknown_ext_method(&args.method)),
     }
 }
@@ -33,6 +35,8 @@ struct RewindSessionRequest {
     force: bool,
     #[serde(default, alias = "approvedConflicts")]
     approved_conflicts: Option<Vec<String>>,
+    #[serde(default, alias = "keepConflicts")]
+    keep_conflicts: Vec<String>,
     #[serde(default)]
     mode: Option<RewindMode>,
 }
@@ -74,6 +78,7 @@ async fn handle_execute(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
                 target_prompt_index,
                 force: request.force,
                 approved_conflicts: request.approved_conflicts,
+                keep_conflicts: request.keep_conflicts,
                 mode: request.mode.unwrap_or(RewindMode::All),
             },
             respond_to: tx,
@@ -92,6 +97,29 @@ async fn handle_points(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     handle
         .cmd_tx
         .send(SessionCommand::GetRewindPoints { respond_to: tx })
+        .map_err(|_| crate::acp_error::session_unavailable("failed to send command"))?;
+    let result = rx
+        .await
+        .map_err(|_| crate::acp_error::session_unavailable("session failed to respond"))?;
+    to_raw_response(&result)
+}
+#[derive(Deserialize)]
+struct RewindUndoRequest {
+    #[serde(alias = "sessionId")]
+    session_id: String,
+    #[serde(default)]
+    run: bool,
+}
+async fn handle_undo(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
+    let request: RewindUndoRequest = parse_params(args)?;
+    let handle = lookup_session(agent, request.session_id)?;
+    let (tx, rx) = oneshot::channel();
+    handle
+        .cmd_tx
+        .send(SessionCommand::RewindUndo {
+            run: request.run,
+            respond_to: tx,
+        })
         .map_err(|_| crate::acp_error::session_unavailable("failed to send command"))?;
     let result = rx
         .await

@@ -197,6 +197,9 @@ impl ModeTracker {
     }
 }
 
+/// Most kitty-keyboard pops written on exit.
+const KITTY_POP_CAP: u32 = 64;
+
 /// Disable sequences for exactly the latched state in `snapshot`.
 ///
 /// Nothing latched yields an empty vec: clean exits must stay byte-transparent.
@@ -218,7 +221,8 @@ pub(crate) fn restore_bytes(snapshot: ModeSnapshot) -> Vec<u8> {
         }
     }
     // One pop per net push: unwinds the child's stack entries exactly and leaves any enclosing context's entries alone
-    for _ in 0..snapshot.kitty_depth {
+    // Capped: a child that pushes without end must not make exit write billions of pops
+    for _ in 0..snapshot.kitty_depth.min(KITTY_POP_CAP) {
         out.extend_from_slice(b"\x1b[<u");
     }
     if snapshot.modes & ALT_1047 != 0 {
@@ -323,6 +327,16 @@ mod tests {
         // Autowrap reset, ANSI insert mode, SGR color, cursor restore.
         let out = restore_for(&[b"\x1b[?7l", b"\x1b[4h", b"\x1b[31m", b"\x1b[u"]);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn kitty_pops_on_exit_are_capped() {
+        let tracker = ModeTracker::new();
+        for _ in 0..1000 {
+            tracker.observe_csi(b"\x1b[>1u");
+        }
+        let out = restore_bytes(tracker.snapshot());
+        assert_eq!(out.len(), 64 * b"\x1b[<u".len());
     }
 
     #[test]

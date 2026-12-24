@@ -48,8 +48,9 @@ pub(super) fn back_up_unsynced_policy_files(
             continue;
         }
         let path = home.join(name);
-        // A symlink is removed or replaced as a link: its target, wherever it is, is untouched.
-        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        // A symlink is removed or replaced as a link: its target, wherever it is, is untouched. An empty file holds
+        // nothing to lose (the sandbox makes empty slots on every start).
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
             continue;
         }
         let mut backup = home.join(format!("{name}.user-{now}.bak"));
@@ -87,8 +88,18 @@ pub(super) fn back_up_unsynced_policy_files(
 pub(super) fn remove_managed_config_files(home: &std::path::Path) {
     let kept = back_up_unsynced_policy_files(home);
     let mut artifacts_removed = kept.is_empty();
+    let marker_present =
+        std::fs::symlink_metadata(home.join(fuigo_config::MANAGED_CONFIG_CACHE_FILE)).is_ok();
+    // The policy files come first in the list. If one of them stays and there is no marker, the sidecars and
+    // their temp files stay too: they are then the only sign that it came from a sync, and the next cleanup needs it.
     for name in MANAGED_ARTIFACT_FILES {
-        if !kept.iter().any(|(k, _)| *k == name) {
+        let is_policy = name == fuigo_config::MANAGED_CONFIG_FILENAME
+            || name == fuigo_config::REQUIREMENTS_FILENAME;
+        if !is_policy && !artifacts_removed && !marker_present {
+            continue;
+        }
+        // An empty slot the sync never wrote carries no policy; the sandbox binds it read-only, so leave it
+        if !kept.iter().any(|(k, _)| *k == name) && !is_empty_unsynced_slot(home, name) {
             artifacts_removed &= remove_synced_file(home, name, "removed managed config file");
         }
     }
@@ -102,27 +113,62 @@ pub(super) fn remove_managed_config_files(home: &std::path::Path) {
         );
         let _ = std::fs::remove_file(staged_refresh_path(home));
     }
-    let atomic_write_tmp_prefixes = [
-        format!("{}.", fuigo_config::MANAGED_CONFIG_CACHE_FILE),
-        format!("{}.", fuigo_config::signed_policy::SIGNATURE_SIDECAR_FILE),
-        format!(
-            "{}.",
-            fuigo_config::signed_policy::MANAGED_IDENTITY_SIDECAR_FILE
-        ),
-    ];
-    if let Ok(entries) = std::fs::read_dir(home) {
+    if (artifacts_removed || marker_present)
+        && let Ok(entries) = std::fs::read_dir(home)
+    {
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let is_write_tmp = name.ends_with(".tmp")
-                && atomic_write_tmp_prefixes
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix.as_str()));
-            if is_write_tmp {
+            if is_sync_write_tmp(&entry.file_name().to_string_lossy()) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
+}
+
+fn is_empty_unsynced_slot(home: &std::path::Path, name: &str) -> bool {
+    [
+        fuigo_config::MANAGED_CONFIG_FILENAME,
+        fuigo_config::REQUIREMENTS_FILENAME,
+    ]
+    .contains(&name)
+        && !fuigo_config::managed_marker_records_file(home, name)
+        && std::fs::symlink_metadata(home.join(name)).is_ok_and(|m| m.is_file() && m.len() == 0)
+}
+
+/// The files only a sync writes: its marker and the two signature sidecars.
+const SYNC_RECORD_FILES: [&str; 3] = [
+    fuigo_config::MANAGED_CONFIG_CACHE_FILE,
+    fuigo_config::signed_policy::SIGNATURE_SIDECAR_FILE,
+    fuigo_config::signed_policy::MANAGED_IDENTITY_SIDECAR_FILE,
+];
+
+/// A temp file left by an interrupted write of one of [`SYNC_RECORD_FILES`].
+fn is_sync_write_tmp(name: &str) -> bool {
+    name.ends_with(".tmp")
+        && SYNC_RECORD_FILES.iter().any(|record| {
+            name.strip_prefix(record)
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
+}
+
+/// Whether anything in `home` shows that a sync ran here and was not fully cleaned up. Only existence counts: a
+/// corrupt marker, a marker that does not record a file, or a sidecar without a marker can all be an interrupted
+/// apply or cleanup, so none of them proves that a policy file is the user's own. An unreadable home counts as synced.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "managed config under FUIGO_HOME; not inside a session folder"
+)]
+fn has_sync_trace(home: &std::path::Path) -> bool {
+    if std::fs::symlink_metadata(staged_refresh_path(home)).is_ok() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return true;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        SYNC_RECORD_FILES.contains(&name.as_ref()) || is_sync_write_tmp(&name)
+    })
 }
 
 /// Returns whether the path is gone (removed or already absent); `false` = removal failed.
@@ -197,6 +243,7 @@ pub(super) fn team_principal_signed_in() -> std::io::Result<bool> {
 }
 
 /// Best-effort; a fail_closed opt-in is kept — swapping `auth.json` must not escape policy.
+/// In a home with no trace of a sync, the policy files are the user's own: they stay and keep applying.
 pub fn clear_orphan() {
     if resolve_deployment_key().is_some() {
         return;
@@ -217,6 +264,9 @@ pub fn clear_orphan() {
         tracing::info!(
             "keeping fail_closed managed policy on disk; no team principal present to own a clear"
         );
+        return;
+    }
+    if !has_sync_trace(&home) {
         return;
     }
     remove_managed_config_files(&home);
@@ -391,6 +441,7 @@ pub(super) fn apply_managed_config(
                     }
                 }
             }
+            None if is_empty_unsynced_slot(home, name) => {}
             None => match remove_managed_path(&path) {
                 Ok(true) => {
                     tracing::info!("removed managed config artifact the server no longer serves");
@@ -708,17 +759,20 @@ pub(crate) fn resolve_deployment_id(deployment_key: Option<&str>) -> Option<Stri
 }
 
 pub(crate) fn resolve_deployment_key() -> Option<String> {
+    let from_toml = |root: toml::Value| {
+        root.get("endpoints")?
+            .get("deployment_key")?
+            .as_str()
+            .map(|s| s.to_owned())
+    };
     let config_val = crate::config::load_effective_config()
         .map_err(|e| tracing::warn!("failed to load config files for deployment key: {e}"))
         .ok()
-        .and_then(|root| {
-            root.get("endpoints")?
-                .get("deployment_key")?
-                .as_str()
-                .map(|s| s.to_owned())
-        });
+        .and_then(from_toml);
+    // The pin takes the tier above the environment.
+    let pinned = crate::config::load_merged_requirements().and_then(from_toml);
     crate::agent::config::resolve_string_flag(
-        None,
+        pinned.as_deref(),
         "FUIGO_DEPLOYMENT_KEY",
         config_val.as_deref(),
         None,

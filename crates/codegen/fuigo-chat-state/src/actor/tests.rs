@@ -488,6 +488,26 @@ async fn push_tool_result_appends_and_persists() {
 }
 
 #[tokio::test]
+async fn pushed_tool_result_images_count_toward_the_preflight_estimate() {
+    use fuigo_sampling_types::ContentPart;
+    let h = TestHarness::new();
+    let before = h.handle.get_estimated_total_tokens().await;
+    h.handle
+        .push_tool_result(ConversationItem::tool_result_with_images(
+            "call-1",
+            "ok",
+            vec![ContentPart::Image {
+                url: "data:image/png;base64,AAAA".into(),
+            }],
+        ));
+    let after = h.handle.get_estimated_total_tokens().await;
+    assert!(
+        after - before >= fuigo_token_estimation::estimate_image_tokens(1),
+        "an image in a tool result must be counted: {before} -> {after}"
+    );
+}
+
+#[tokio::test]
 async fn record_token_usage_emits_event() {
     let mut h = TestHarness::new();
     h.handle.record_token_usage(1000);

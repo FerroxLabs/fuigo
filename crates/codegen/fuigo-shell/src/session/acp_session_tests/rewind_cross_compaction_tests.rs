@@ -146,8 +146,9 @@ async fn run_rewind_scenario() {
         .replace(Some(("test".to_owned(), 30_000, 60_000)));
 
     let resp = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 3,
             force: true,
             mode: RewindMode::ConversationOnly,
@@ -208,8 +209,9 @@ async fn run_files_only_bound_scenario() {
 
     // Out-of-range FilesOnly is exempt: it reverts nothing (no snapshots) but succeeds
     let oor = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 5,
             force: true,
             mode: RewindMode::FilesOnly,
@@ -224,8 +226,9 @@ async fn run_files_only_bound_scenario() {
 
     // In-range FilesOnly also succeeds.
     let in_range = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 1,
             force: true,
             mode: RewindMode::FilesOnly,
@@ -239,8 +242,9 @@ async fn run_files_only_bound_scenario() {
 
     // ConversationOnly is still bounded by the chat-state index.
     let convo = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 5,
             force: true,
             mode: RewindMode::ConversationOnly,
@@ -334,8 +338,9 @@ async fn run_clears_marker_scenario() {
 
     // Rewind to prompt 3, before the compaction point (5), so the summary is dropped from the rebuilt conversation and the marker must be cleared
     let resp = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 3,
             force: true,
             mode: RewindMode::ConversationOnly,
@@ -455,8 +460,9 @@ async fn run_forked_rewind_scenario() {
 
     // Rewind to a post-compaction target: replay must load the checkpoint file from the forked session dir
     let resp = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 6,
             force: true,
             mode: RewindMode::ConversationOnly,
@@ -575,8 +581,9 @@ async fn run_failed_replay_scenario() {
         .await;
 
     let resp = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 6,
             force: true,
             mode: RewindMode::All,
@@ -667,8 +674,9 @@ async fn run_cross_compaction_rewind_all_scenario() {
         .await;
 
     let resp = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 3,
             force: true,
             mode: RewindMode::All,
@@ -744,8 +752,9 @@ async fn run_pre_compaction_checkpoint_gone_scenario() {
     record_prompt_6_edits(&actor, root).await;
 
     let resp = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 3,
             force: true,
             mode: RewindMode::All,
@@ -822,8 +831,9 @@ async fn run_older_checkpoint_gone_scenario() {
     record_prompt_6_edits(&actor, root).await;
 
     let resp = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 6,
             force: true,
             mode: RewindMode::All,
@@ -917,12 +927,13 @@ async fn run_partial_file_revert_scenario() {
 
     let request = || RewindRequest {
         approved_conflicts: None,
+        keep_conflicts: vec![],
         target_prompt_index: 1,
         force: true,
         mode: RewindMode::All,
     };
     let resp = actor
-        .handle_rewind(request())
+        .handle_rewind_approving_all(request())
         .await
         .expect("handle_rewind ok");
 
@@ -975,7 +986,7 @@ async fn run_partial_file_revert_scenario() {
     std::fs::remove_dir_all(root.join("created")).unwrap();
     std::fs::write(root.join("created"), "agent created").unwrap();
     let retry = actor
-        .handle_rewind(request())
+        .handle_rewind_approving_all(request())
         .await
         .expect("handle_rewind ok");
     assert!(retry.success, "{retry:?}");
@@ -1039,8 +1050,9 @@ async fn run_unreadable_snapshots_scenario() {
         .await;
 
     let resp = actor
-        .handle_rewind(RewindRequest {
+        .handle_rewind_approving_all(RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 1,
             force: true,
             mode: RewindMode::All,
@@ -1121,18 +1133,19 @@ async fn run_malformed_snapshot_row_scenario() {
 
     let request = || RewindRequest {
         approved_conflicts: None,
+        keep_conflicts: vec![],
         target_prompt_index: 1,
         force: true,
         mode: RewindMode::All,
     };
     let first = actor
-        .handle_rewind(request())
+        .handle_rewind_approving_all(request())
         .await
         .expect("handle_rewind ok");
     // A lenient load (as a cancel or a conversation-only rewind makes) now consumes the deferred source.
     let _ = actor.file_state_tracker.max_prompt_index().await;
     let second = actor
-        .handle_rewind(request())
+        .handle_rewind_approving_all(request())
         .await
         .expect("handle_rewind ok");
 
@@ -1250,6 +1263,7 @@ async fn run_rewind_replacement_failure_scenario() {
     };
     let request = || RewindRequest {
         approved_conflicts: None,
+        keep_conflicts: vec![],
         target_prompt_index: 1,
         force: true,
         mode: RewindMode::All,
@@ -1260,7 +1274,7 @@ async fn run_rewind_replacement_failure_scenario() {
 
     test_seam::fail_history_replacements(&info.id.0, usize::MAX);
     let resp = actor
-        .handle_rewind(request())
+        .handle_rewind_approving_all(request())
         .await
         .expect("handle_rewind ok");
     barrier().await;
@@ -1317,7 +1331,7 @@ async fn run_rewind_replacement_failure_scenario() {
     // Replacements work again: the same rewind completes from the kept snapshots.
     test_seam::fail_history_replacements(&info.id.0, 0);
     let retry = actor
-        .handle_rewind(request())
+        .handle_rewind_approving_all(request())
         .await
         .expect("handle_rewind ok");
     barrier().await;
@@ -1423,13 +1437,14 @@ async fn run_torn_middle_row_scenario() {
     actor.chat_state_handle.restore_snapshot(snap);
     let request = |target_prompt_index, mode| RewindRequest {
         approved_conflicts: None,
+        keep_conflicts: vec![],
         target_prompt_index,
         force: true,
         mode,
     };
 
     let refused = actor
-        .handle_rewind(request(2, RewindMode::All))
+        .handle_rewind_approving_all(request(2, RewindMode::All))
         .await
         .expect("handle_rewind ok");
     let error = refused.error.clone().unwrap_or_default();
@@ -1466,7 +1481,7 @@ async fn run_torn_middle_row_scenario() {
     assert!(drained_truncate_requests(&persistence_rx).is_empty());
 
     let restored = actor
-        .handle_rewind(request(4, RewindMode::All))
+        .handle_rewind_approving_all(request(4, RewindMode::All))
         .await
         .expect("handle_rewind ok");
     assert!(
@@ -1489,7 +1504,7 @@ async fn run_torn_middle_row_scenario() {
     assert_eq!(drained_truncate_requests(&persistence_rx), vec![4]);
 
     let conversation_only = actor
-        .handle_rewind(request(2, RewindMode::ConversationOnly))
+        .handle_rewind_approving_all(request(2, RewindMode::ConversationOnly))
         .await
         .expect("handle_rewind ok");
     assert!(
@@ -1589,6 +1604,7 @@ async fn run_rewind_points_rewrite_failure_scenario() {
         .await;
     let request = |mode| RewindRequest {
         approved_conflicts: None,
+        keep_conflicts: vec![],
         target_prompt_index: 1,
         force: true,
         mode,
@@ -1596,7 +1612,7 @@ async fn run_rewind_points_rewrite_failure_scenario() {
 
     // 1. The lock is held elsewhere: refused, nothing changed, nothing rewritten.
     let refused = actor
-        .handle_rewind(request(RewindMode::All))
+        .handle_rewind_approving_all(request(RewindMode::All))
         .await
         .expect("handle_rewind ok");
     assert!(!refused.success, "{refused:?}");
@@ -1630,7 +1646,7 @@ async fn run_rewind_points_rewrite_failure_scenario() {
     // is kept, so the same rewind can run again (the files were reverted, and the message says so).
     *script.lock().unwrap() = (false, true);
     let incomplete = actor
-        .handle_rewind(request(RewindMode::All))
+        .handle_rewind_approving_all(request(RewindMode::All))
         .await
         .expect("handle_rewind ok");
     assert!(
@@ -1670,7 +1686,7 @@ async fn run_rewind_points_rewrite_failure_scenario() {
     // 3. The same rewind, once the rewrite works, completes.
     *script.lock().unwrap() = (false, false);
     let finished = actor
-        .handle_rewind(request(RewindMode::All))
+        .handle_rewind_approving_all(request(RewindMode::All))
         .await
         .expect("handle_rewind ok");
     assert!(finished.success, "{finished:?}");
@@ -1723,13 +1739,14 @@ async fn run_leftover_pre_rewind_scenario() {
     std::fs::write(&copy, b"{}\n").unwrap();
     let request = || RewindRequest {
         approved_conflicts: None,
+        keep_conflicts: vec![],
         target_prompt_index: 1,
         force: true,
         mode: RewindMode::All,
     };
 
     let refused = actor
-        .handle_rewind(request())
+        .handle_rewind_approving_all(request())
         .await
         .expect("handle_rewind ok");
     assert!(!refused.success, "{refused:?}");
@@ -1748,7 +1765,7 @@ async fn run_leftover_pre_rewind_scenario() {
     // Dealt with: the rewind runs.
     std::fs::remove_file(&copy).unwrap();
     let done = actor
-        .handle_rewind(request())
+        .handle_rewind_approving_all(request())
         .await
         .expect("handle_rewind ok");
     let _ = std::fs::remove_dir_all(&session_dir);
@@ -1834,13 +1851,14 @@ async fn run_abandoned_end_scenario() {
         .await;
     let request = |target| RewindRequest {
         approved_conflicts: None,
+        keep_conflicts: vec![],
         target_prompt_index: target,
         force: true,
         mode: RewindMode::All,
     };
 
     let done = actor
-        .handle_rewind(request(1))
+        .handle_rewind_approving_all(request(1))
         .await
         .expect("handle_rewind ok");
     assert!(done.success, "{done:?}");
@@ -1849,7 +1867,7 @@ async fn run_abandoned_end_scenario() {
         "a rewind that went through leaves no rewind_points.jsonl.pre-rewind behind"
     );
     let next = actor
-        .handle_rewind(request(0))
+        .handle_rewind_approving_all(request(0))
         .await
         .expect("handle_rewind ok");
     let _ = std::fs::remove_dir_all(&session_dir);
@@ -1895,8 +1913,9 @@ async fn a_leftover_copy_refusal_says_when_to_move_it_and_a_link_is_not_followed
             let copy = session_dir.join("rewind_points.jsonl.pre-rewind");
             std::os::unix::fs::symlink(root.join("nowhere"), &copy).unwrap();
             let refused = actor
-                .handle_rewind(RewindRequest {
+                .handle_rewind_approving_all(RewindRequest {
                     approved_conflicts: None,
+                    keep_conflicts: vec![],
                     target_prompt_index: 0,
                     force: true,
                     mode: RewindMode::All,
@@ -1936,8 +1955,9 @@ async fn a_conversation_only_rewind_of_a_long_session_leaves_the_project_files_a
             record_prompt_6_edits(&actor, root).await;
 
             let resp = actor
-                .handle_rewind(RewindRequest {
+                .handle_rewind_approving_all(RewindRequest {
                     approved_conflicts: None,
+                    keep_conflicts: vec![],
                     target_prompt_index: 3,
                     force: true,
                     mode: RewindMode::ConversationOnly,
@@ -2012,4 +2032,111 @@ async fn a_rewinding_cancel_leaves_the_project_files_alone() {
             assert_eq!(created.as_deref(), Some("created by prompt 6"));
         })
         .await;
+}
+
+/// Esc on a turn with no output yet takes its prompt back (a rewind on cancel). The stored chat history must lose the
+/// prompt as well as the live one, or a resume brings it back unanswered.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rewind_on_cancel_stores_the_trimmed_history() {
+    let local = tokio::task::LocalSet::new();
+    local.run_until(run_rewind_on_cancel_scenario()).await;
+}
+
+async fn run_rewind_on_cancel_scenario() {
+    use crate::session::persistence::{PersistenceMsg, test_seam};
+    use crate::session::storage::StorageAdapter as _;
+
+    let project = tempfile::tempdir().unwrap();
+    let (forward_tx, mut forward_rx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+    let (mut actor, _gateway_rx) =
+        actor_on_real_fs(project.path(), forward_tx.clone(), "rewind-on-cancel").await;
+    let info = actor.session_info.clone();
+    let session_dir = crate::session::persistence::session_dir(&info);
+    let storage = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+        session_dir.clone(),
+    );
+    storage
+        .init_session(&info, crate::session::persistence::default_model_id())
+        .await
+        .unwrap();
+    let conversation = vec![
+        ConversationItem::system("SYS"),
+        ConversationItem::user("UI"),
+        ConversationItem::user("PROMPT-ANSWERED"),
+        ConversationItem::assistant("REPLY-ANSWERED"),
+        ConversationItem::user("PROMPT-TAKEN-BACK"),
+    ];
+    let chat_file = session_dir.join("chat_history.jsonl");
+    crate::session::storage::write_bytes_atomic_as(
+        &storage.owner(&info).unwrap(),
+        &chat_file,
+        &crate::session::storage::to_jsonl_bytes(&conversation).unwrap(),
+    )
+    .unwrap();
+    let persistence = test_seam::spawn_actor(info.clone(), std::sync::Arc::new(storage));
+    tokio::task::spawn_local(async move {
+        while let Some(message) = forward_rx.recv().await {
+            let _ = persistence.send(message);
+        }
+    });
+    actor.chat_state_handle = super::support::spawn_test_chat_state(
+        200_000,
+        Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(forward_tx.clone())),
+    );
+    let mut snap = actor
+        .chat_state_handle
+        .snapshot()
+        .await
+        .expect("snapshot available");
+    snap.conversation = conversation;
+    snap.prompt_index = 2;
+    snap.prompt_texts = vec!["PROMPT-ANSWERED".into(), "PROMPT-TAKEN-BACK".into()];
+    actor.chat_state_handle.restore_snapshot(snap);
+
+    // The second prompt's turn is running with no output yet.
+    *actor
+        .current_prompt_id
+        .lock()
+        .expect("current_prompt_id mutex poisoned") = Some("rw".to_string());
+    let (item, _rx) = super::turn_completion_emit_tests::pending_input("rw");
+    {
+        let mut state = actor.state.lock().await;
+        state.rewindable = true;
+        state.running_task = Some(super::support::running_task_stub("rw"));
+        state.pending_inputs.push_back(item);
+    }
+    assert!(
+        std::fs::read_to_string(&chat_file)
+            .unwrap()
+            .contains("PROMPT-TAKEN-BACK")
+    );
+
+    let _ = actor
+        .cancel_running_task(crate::session::CancelOptions {
+            history: crate::session::CancelHistoryDisposition::RewindIfNoOutput { prompt_id: None },
+            user_initiated: true,
+            ..Default::default()
+        })
+        .await;
+    let (respond_to, flushed) = tokio::sync::oneshot::channel();
+    forward_tx
+        .send(PersistenceMsg::FlushAndAck { respond_to })
+        .unwrap();
+    let _ = flushed.await;
+    let saved = std::fs::read_to_string(&chat_file).unwrap();
+    let live = actor.chat_state_handle.get_conversation().await;
+    let _ = std::fs::remove_dir_all(&session_dir);
+
+    assert_eq!(actor.chat_state_handle.get_prompt_index().await, 1);
+    assert!(
+        !live
+            .iter()
+            .any(|item| item.text_content() == "PROMPT-TAKEN-BACK"),
+        "the live history is rewound"
+    );
+    assert!(
+        !saved.contains("PROMPT-TAKEN-BACK"),
+        "the stored history is rewound too: {saved}"
+    );
+    assert!(saved.contains("SYS"), "the rest is kept: {saved}");
 }

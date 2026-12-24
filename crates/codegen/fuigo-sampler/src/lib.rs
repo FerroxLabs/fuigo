@@ -53,6 +53,7 @@ pub use events::{
 pub use handle::{CollectedSamplingResult, DoomLoopRecoveryAttempt, SamplerHandle};
 pub use metrics::{InferenceLatencyStats, compute_percentiles};
 pub use prewarm::{PrewarmOutcome, PrewarmReport, prewarm_transport};
+pub use request_accounting::watch_liability;
 pub use retry::{
     DEFAULT_MAX_RETRIES, EMPTY_RESPONSE_MAX_ATTEMPTS, EMPTY_RESPONSE_RETRY_BACKOFF,
     MAX_RETRY_BACKOFF, RATE_LIMIT_RETRY_DISABLED, RATE_LIMIT_RETRY_THRESHOLD, RetryDecision,

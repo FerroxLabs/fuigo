@@ -40,6 +40,27 @@ pub fn detected() -> Option<&'static str> {
     }
 }
 
+/// The Kitty-graphics terminal named by the self-report, for a session whose environment did not name one (over SSH
+/// only TERM, often downgraded, survives).
+pub fn reported_brand() -> Option<super::TerminalName> {
+    detected().and_then(brand_from_reply)
+}
+
+/// `ghostty 1.2.3`, `kitty(0.35.2)` and `WezTerm 20240203-...` name their terminal first.
+fn brand_from_reply(reply: &str) -> Option<super::TerminalName> {
+    let name: String = reply
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match name.as_str() {
+        "ghostty" => Some(super::TerminalName::Ghostty),
+        "kitty" => Some(super::TerminalName::Kitty),
+        "wezterm" => Some(super::TerminalName::WezTerm),
+        _ => None,
+    }
+}
+
 /// True when the query was sent and no reply has been recorded yet; the event loop arms its response filter on this.
 pub fn reply_pending() -> bool {
     QUERY_SENT.load(Ordering::Relaxed) && XTVERSION.get().is_none()
@@ -198,6 +219,29 @@ mod tests {
             TerminalName::JetBrains,
             MultiplexerKind::Undetected
         )));
+    }
+
+    #[test]
+    fn kitty_graphics_terminals_are_named_by_their_reply() {
+        use crate::terminal::TerminalName;
+        assert_eq!(
+            brand_from_reply("ghostty 1.2.3"),
+            Some(TerminalName::Ghostty)
+        );
+        assert_eq!(brand_from_reply("kitty(0.35.2)"), Some(TerminalName::Kitty));
+        assert_eq!(
+            brand_from_reply("WezTerm 20240203-110809-5046fc22"),
+            Some(TerminalName::WezTerm)
+        );
+        for other in [
+            "XTerm(388)",
+            "foot(1.22.0)",
+            "iTerm2 3.5",
+            "kittyfork 1",
+            "",
+        ] {
+            assert_eq!(brand_from_reply(other), None, "{other}");
+        }
     }
 
     // Sets the process-global OnceLock, which is safe under nextest's process-per-test isolation

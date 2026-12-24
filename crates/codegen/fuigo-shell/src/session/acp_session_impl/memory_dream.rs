@@ -471,7 +471,11 @@ impl SessionActor {
                 let indexed = self
                     .memory
                     .open_index(storage)
-                    .and_then(|mut index| index.reindex_file(&path, "dream").ok())
+                    .and_then(|mut index| {
+                        index
+                            .reindex_file(&path, storage.classify_source(&path))
+                            .ok()
+                    })
                     .is_some();
                 if !indexed {
                     self.memory.record_dream_result(false);
@@ -483,7 +487,9 @@ impl SessionActor {
                     .await;
                     return DreamAttempt::Ran(result.to_owned());
                 }
-                self.memory.reindex_and_embed(&path, "dream").await;
+                self.memory
+                    .reindex_and_embed(&path, storage.classify_source(&path))
+                    .await;
 
                 // Raw sources stay on disk. The success marker records exact source hashes.
 

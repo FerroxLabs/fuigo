@@ -62,7 +62,7 @@ fn set_think_only_nudge(items: &mut Vec<fuigo_sampling_types::ConversationItem>,
 
 /// Provider reports are cumulative within an attempt, additive between attempts.
 #[derive(Default)]
-struct AccountingLedger {
+pub(crate) struct AccountingLedger {
     prior: AttemptAccounting,
     current: AttemptAccounting,
 }
@@ -70,10 +70,8 @@ struct AccountingLedger {
 impl AccountingLedger {
     fn begin_attempt(&mut self) {
         self.prior = self.snapshot();
-        self.current = AttemptAccounting {
-            unknown_liability: true,
-            ..Default::default()
-        };
+        // No liability until the request is sent (`AccountingEvents::set_liability`).
+        self.current = AttemptAccounting::default();
     }
 
     fn observe(&mut self, report: &AttemptAccounting) {
@@ -84,6 +82,7 @@ impl AccountingLedger {
             self.current.cost_usd_ticks = report.cost_usd_ticks;
         }
         // Only a provider terminal with usage can resolve this attempt's liability.
+        self.current.unknown_liability |= report.unknown_liability;
     }
 
     fn terminal(&mut self, response: &ConversationResponse) {
@@ -95,7 +94,7 @@ impl AccountingLedger {
         self.current.unknown_liability = response.usage.is_none();
     }
 
-    fn snapshot(&self) -> AttemptAccounting {
+    pub(crate) fn snapshot(&self) -> AttemptAccounting {
         let mut total = self.prior.clone();
         merge_attempt_usage(&mut total.usage, self.current.usage.clone());
         total.cost_usd_ticks = sum_cost_ticks(total.cost_usd_ticks, self.current.cost_usd_ticks);
@@ -104,21 +103,35 @@ impl AccountingLedger {
     }
 }
 
+#[derive(Clone)]
 struct AccountingEvents {
     tx: mpsc::UnboundedSender<SamplingEvent>,
-    ledger: Mutex<AccountingLedger>,
+    ledger: Arc<Mutex<AccountingLedger>>,
 }
 
 impl AccountingEvents {
     fn new(tx: mpsc::UnboundedSender<SamplingEvent>) -> Self {
         Self {
             tx,
-            ledger: Mutex::new(AccountingLedger::default()),
+            ledger: Arc::default(),
         }
     }
 
     fn snapshot(&self) -> AttemptAccounting {
         self.ledger.lock().expect("accounting ledger").snapshot()
+    }
+
+    /// Whether the attempt in flight may be charged. Sent on at once: a cancel can end the request at any moment.
+    fn set_liability(&self, request_id: &RequestId, unknown_liability: bool) {
+        let accounting = {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            ledger.current.unknown_liability = unknown_liability;
+            ledger.snapshot()
+        };
+        let _ = self.tx.send(SamplingEvent::AttemptAccounting {
+            request_id: request_id.clone(),
+            accounting,
+        });
     }
 
     // Same signature as `mpsc::UnboundedSender::send`, which callers already match on.
@@ -202,6 +215,7 @@ pub(crate) async fn run_request_task(
 ) -> RequestId {
     let event_tx = AccountingEvents::new(event_tx);
     let mut completion = CompletionState::new(completion);
+    completion.accounting = Arc::clone(&event_tx.ledger);
     let idle_timeout = Duration::from_secs(
         config
             .idle_timeout_secs
@@ -265,8 +279,10 @@ pub(crate) async fn run_request_task(
         completion.note_attempt(attempt_number);
         let receipt =
             crate::request_accounting::Attempt::new(&request, request_id.as_str(), attempt_number);
+        let liability = (event_tx.clone(), request_id.clone());
         let mut outcome = receipt
-            .scope(
+            .scope(crate::request_accounting::watch_liability(
+                move |unknown| liability.0.set_liability(&liability.1, unknown),
                 run_one_attempt(
                     &client,
                     request.clone(),
@@ -278,7 +294,7 @@ pub(crate) async fn run_request_task(
                     Arc::clone(&output_observed),
                 )
                 .instrument(sampling_span.clone()),
-            )
+            ))
             .await;
 
         let attempt_accounting = event_tx
@@ -590,6 +606,8 @@ struct RetryCounts {
     /// Resends of a stalled call, on their own cap ([`retry_mod::IDLE_TIMEOUT_MAX_ATTEMPTS`]) so an earlier retry of
     /// another kind never spends the one resend a stall is owed.
     stalled: u32,
+    /// Stated waits of coded refusals this request has taken, for [`SamplerConfig::stated_wait_cap`].
+    stated_waited: Duration,
 }
 
 impl RetryCounts {
@@ -723,7 +741,7 @@ async fn apply_retry_decision(
         .dispatch_gate
         .as_ref()
         .is_some_and(|gate| gate.on_refusal(err));
-    let decision = if prompt_ended
+    let mut decision = if prompt_ended
         || (empty_response || stalled) && retry_counts.total + 1 >= configured_max_retries
     {
         RetryDecision::Fatal(clone_error(err))
@@ -752,6 +770,26 @@ async fn apply_retry_decision(
     } else {
         classify_error(err, retry_counts.total, max_retries, rate_limit_threshold)
     };
+
+    // A capped session ends a refusal whose next stated wait would pass the cap, now and with its own sentence: its client
+    // gives up on a silent turn, so a longer wait never reaches its resend. Only waits Flux states count.
+    if let Some(cap) = config.stated_wait_cap
+        && fuigo_sampling_types::refusal::capped_wait(&err.upstream()).is_some()
+        && let RetryDecision::Retry { backoff }
+        | RetryDecision::RetryWithBackoff { backoff, .. }
+        | RetryDecision::RetryWithClientRebuild { backoff } = &decision
+    {
+        let wait = *backoff;
+        if retry_counts.stated_waited + wait > cap {
+            let over = retry_mod::wait_over_error(err);
+            if let Some(gate) = config.dispatch_gate.as_ref() {
+                gate.on_refusal(&over);
+            }
+            decision = RetryDecision::Fatal(over);
+        } else {
+            retry_counts.stated_waited += wait;
+        }
+    }
 
     // Connection-reset / broken-pipe on body upload often means nginx rejected an oversized payload before responding 413
     // Strip images proactively before any retry of those errors so we don't burn budget re-uploading the same large body
@@ -782,7 +820,7 @@ async fn apply_retry_decision(
 
     // A 429 stops at the lower of the two caps (`classify_error`), so that is the ceiling `Retrying` shows.
     let announced_max_retries = if err.is_rate_limited() {
-        max_retries.min(rate_limit_threshold)
+        retry_mod::rate_limit_attempts(err, max_retries, rate_limit_threshold)
     } else {
         max_retries
     };
@@ -916,7 +954,8 @@ async fn apply_retry_decision(
             let server_said_stop = matches!(err.should_retry_header(), Some(false));
             let budget_exhausted = !server_said_stop
                 && if err.is_rate_limited() {
-                    next_attempt >= max_retries.min(rate_limit_threshold)
+                    next_attempt
+                        >= retry_mod::rate_limit_attempts(err, max_retries, rate_limit_threshold)
                 } else if empty_response {
                     retry_counts.empty_response + 1 >= max_retries
                         || next_attempt >= configured_max_retries
@@ -1263,7 +1302,6 @@ async fn drive_l2(
                     });
                 }
                 Some(other) => {
-                    let opens_attempt = matches!(other, SamplingEvent::StreamStarted { .. });
                     streamed_output |= match &other {
                         SamplingEvent::ChannelToken {
                             channel: SamplingChannel::Text,
@@ -1287,17 +1325,6 @@ async fn drive_l2(
                         await_first_output_span.take();
                     }
                     let _ = event_tx.send(retag(other, &request_id));
-                    // The liability marker describes the attempt `StreamStarted` opens, so it follows that boundary
-                    // Every L2 transform yields `StreamStarted` first; a subscriber must see the attempt begin before its accounting
-                    if opens_attempt {
-                        let _ = event_tx.send(SamplingEvent::AttemptAccounting {
-                            request_id: request_id.clone(),
-                            accounting: AttemptAccounting {
-                                unknown_liability: true,
-                                ..Default::default()
-                            },
-                        });
-                    }
                 }
                 None => {
                     // L2 streams always terminate with Completed or Failed
@@ -1568,58 +1595,6 @@ mod tests {
             fuigo_sampling_types::LengthPolicy::Fail,
         )
         .await
-    }
-
-    /// `StreamStarted` is the attempt boundary: it is the first event a submit emits, and the
-    /// unknown-liability marker for that attempt comes immediately after it, never before.
-    #[tokio::test]
-    async fn stream_started_precedes_the_attempt_liability_marker() {
-        let id = RequestId::from("accounting");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let tx = AccountingEvents::new(tx);
-        let outcome = drive_accounting_attempt(
-            vec![
-                SamplingEvent::StreamStarted {
-                    request_id: id.clone(),
-                    timestamp_ms: 0,
-                },
-                SamplingEvent::FirstToken {
-                    request_id: id.clone(),
-                },
-                SamplingEvent::Completed {
-                    request_id: id,
-                    response: Box::new(completed_response(None, "hello")),
-                    metrics: Default::default(),
-                },
-            ],
-            &tx,
-            &CancellationToken::new(),
-        )
-        .await;
-        assert!(matches!(outcome, AttemptOutcome::Completed { .. }));
-        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        assert!(
-            matches!(events[0], SamplingEvent::StreamStarted { .. }),
-            "first event must be StreamStarted, got {:?}",
-            events[0]
-        );
-        let SamplingEvent::AttemptAccounting { accounting, .. } = &events[1] else {
-            panic!(
-                "the liability marker must follow StreamStarted, got {:?}",
-                events[1]
-            );
-        };
-        assert!(accounting.unknown_liability);
-        assert!(accounting.usage.is_none());
-        assert!(matches!(events[2], SamplingEvent::FirstToken { .. }));
-        // The terminal is the caller's to emit (`emit_failed` / the `Completed` arm of `run_request_task`)
-        assert!(
-            !events.iter().any(|e| matches!(
-                e,
-                SamplingEvent::Completed { .. } | SamplingEvent::Failed { .. }
-            )),
-            "drive_l2 forwards no terminal itself: {events:?}"
-        );
     }
 
     #[tokio::test]

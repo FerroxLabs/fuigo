@@ -6,7 +6,7 @@ Remote control lets a phone signed in to your Murage account follow the sessions
 permission request, send a prompt and start or stop a turn while you are away from the keyboard. It is off by
 default. If you never turn it on, Fuigo makes no connection, writes no file and shows nothing new apart from the
 `/remote` command in the command list. Builds without a configured Murage service have no `/remote` command at all,
-so a skill named `remote` or `rc` keeps that name there.
+so a skill named `remote`, `rc` or `remote-control` keeps that name there.
 
 Everything between the phone and this computer is end-to-end encrypted. The relay in between sees only which devices
 of your account are online; it never sees a prompt, a transcript line or a key.
@@ -34,7 +34,7 @@ The `[remote]` settings (`auto_connect`, `machine_label`, `device_ttl_days`, pus
 
 ## Pair a phone
 
-Run `/remote` (or `/rc`) in the pager. With no phone paired yet it opens the pairing screen:
+Run `/remote` (or `/rc` or `/remote-control`) in the pager. With no phone paired yet it opens the pairing screen:
 
 1. Scan the QR code with the phone, or open the link shown under it on the phone. The phone must be signed in to the
    same Murage account. The offer expires after two minutes; the screen shows the time left.

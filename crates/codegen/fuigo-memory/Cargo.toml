@@ -17,6 +17,7 @@ async-trait = { workspace = true }
 blake3 = { workspace = true }
 chrono = { workspace = true }
 dunce = { workspace = true }
+fuigo-paths = { path = "../fuigo-paths" }
 flate2 = { workspace = true }
 git2 = { version = "0.21", default-features = false, features = [
     "vendored-libgit2",

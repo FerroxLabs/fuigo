@@ -216,7 +216,7 @@ impl SessionActor {
         let skills_config = crate::util::config::load_config().await.skills;
         let plugin_snapshot = self.plugin_registry.borrow().clone();
         let project_trusted =
-            crate::agent::folder_trust::project_scope_allowed(std::path::Path::new(cwd));
+            crate::agent::folder_trust::project_scope_allowed(&self.session_info.cwd_path());
         let new_skills = fuigo_agent::prompt::skills::list_skills_with_plugins(
             Some(cwd),
             &skills_config,
@@ -739,11 +739,17 @@ impl SessionActor {
                 &self.compaction.context_window_selection,
             ) == Some(current)
     }
-    /// Inject the actor's managed Read-deny globs into the current ToolBridge so the Grep tool excludes policy-forbidden paths.
-    /// No-op when empty.
+    /// Inject the actor's managed Read-deny globs into the current ToolBridge so the Grep tool excludes policy-forbidden paths
+    /// (no-op when empty), and the environment policy the search tools start ripgrep under.
     /// Called on session setup and re-called after an agent rebuild (the rebuilt bridge
     #[tracing::instrument(level = "debug", skip_all)]
     pub(super) async fn inject_deny_read_globs(&self) {
+        // Ripgrep runs under the session's `[shell_environment_policy]`, as the shell tool's commands do.
+        if let Some(policy) = crate::util::config::effective_shell_env_policy() {
+            self.tool_bridge_handle()
+                .update_resource(fuigo_tools::types::resources::SearchEnvPolicy(policy))
+                .await;
+        }
         if self.deny_read_globs.is_empty() {
             return;
         }

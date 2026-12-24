@@ -134,7 +134,10 @@ pub fn local_image_paths(images: &[String]) -> Vec<String> {
         .collect()
 }
 
-async fn resolve_to_data_url(value: &str) -> Result<String, fuigo_tool_runtime::ToolError> {
+async fn resolve_to_data_url(
+    value: &str,
+    fs: Option<&dyn crate::computer::types::AsyncFileSystem>,
+) -> Result<String, fuigo_tool_runtime::ToolError> {
     let local = image_reference_local_path(value);
     let value = value.trim();
     let value = value.strip_prefix("file://").unwrap_or(value);
@@ -161,7 +164,7 @@ async fn resolve_to_data_url(value: &str) -> Result<String, fuigo_tool_runtime::
         let path = local.unwrap_or(value);
         // P166/S12: regular files only, capped, so a FIFO or device reference cannot hang or flood the call.
         let cap = crate::implementations::fuigo_build::read_file::MAX_READ_SOURCE_BYTES;
-        crate::util::file_reader::read_regular_file(std::path::Path::new(path), Some(cap))
+        crate::util::file_reader::read_reference(fs, std::path::Path::new(path), cap)
             .await
             .map_err(|e| {
                 fuigo_tool_runtime::ToolError::invalid_arguments(format!(
@@ -176,7 +179,12 @@ async fn resolve_to_data_url(value: &str) -> Result<String, fuigo_tool_runtime::
         ));
     }
 
-    let (compressed, mime) = compress_reference(raw_bytes)?;
+    // Decoding and re-encoding takes long enough to stall everything else on the session's thread.
+    let (compressed, mime) =
+        match tokio::task::spawn_blocking(move || compress_reference(raw_bytes)).await {
+            Ok(result) => result?,
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        };
     let b64 = base64::engine::general_purpose::STANDARD.encode(&compressed);
     Ok(format!("data:{mime};base64,{b64}"))
 }
@@ -364,17 +372,21 @@ impl fuigo_tool_runtime::Tool for ImageEditTool {
 
         // Snapshot the per-turn attachment registry so `[Image #N]` tokens
         // resolve to the real attachment (see `resolve_attachment_reference`).
-        let attached_images = {
+        let (attached_images, fs) = {
             let res = resources.lock().await;
-            res.get::<crate::types::resources::AttachedImages>()
-                .cloned()
+            (
+                res.get::<crate::types::resources::AttachedImages>()
+                    .cloned(),
+                res.get::<crate::types::resources::FileSystem>()
+                    .map(|fs| fs.0.clone()),
+            )
         };
 
         // Resolve all references to compressed data URLs.
         let mut data_urls = Vec::with_capacity(input.image.len());
         for r in &input.image {
             let resolved = resolve_attachment_reference(r, attached_images.as_ref())?;
-            data_urls.push(resolve_to_data_url(&resolved).await?);
+            data_urls.push(resolve_to_data_url(&resolved, fs.as_deref()).await?);
         }
         tracing::info!(count = data_urls.len(), "resolved image references");
 
@@ -644,6 +656,39 @@ mod tests {
         buf
     }
 
+    /// Other tasks on the session's thread keep running while a large reference is re-encoded.
+    #[tokio::test(flavor = "current_thread")]
+    async fn compressing_a_reference_does_not_block_the_async_thread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut seed = 12_345u32;
+        let noise = image::RgbImage::from_fn(700, 700, |_, _| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            image::Rgb([(seed >> 16) as u8, (seed >> 8) as u8, seed as u8])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(noise)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(png.len() > MAX_REF_RAW_BYTES, "must need re-encoding");
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                counter.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+        let out = resolve_to_data_url(&data_url, None).await.unwrap();
+        let ticks = ticks.load(Ordering::Relaxed);
+        ticker.abort();
+        assert!(out.starts_with("data:image/"));
+        assert!(ticks > 0, "nothing else ran during the re-encode");
+    }
+
     #[test]
     fn compress_small_jpeg_passthrough() {
         let jpeg = tiny_jpeg();
@@ -707,7 +752,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.jpg");
         std::fs::write(&path, tiny_jpeg()).unwrap();
-        let url = resolve_to_data_url(path.to_str().unwrap()).await.unwrap();
+        let url = resolve_to_data_url(path.to_str().unwrap(), None)
+            .await
+            .unwrap();
         assert!(url.starts_with("data:image/jpeg;base64,"));
     }
 
@@ -716,18 +763,22 @@ mod tests {
         let jpeg = tiny_jpeg();
         let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
         let input = format!("data:image/jpeg;base64,{b64}");
-        let url = resolve_to_data_url(&input).await.unwrap();
+        let url = resolve_to_data_url(&input, None).await.unwrap();
         assert!(url.starts_with("data:image/jpeg;base64,"));
     }
 
     #[tokio::test]
     async fn resolve_missing_file_errors() {
-        assert!(resolve_to_data_url("/nonexistent/image.jpg").await.is_err());
+        assert!(
+            resolve_to_data_url("/nonexistent/image.jpg", None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn resolve_malformed_data_url_errors() {
-        assert!(resolve_to_data_url("data:image/jpeg").await.is_err());
+        assert!(resolve_to_data_url("data:image/jpeg", None).await.is_err());
     }
 
     #[tokio::test]
@@ -736,7 +787,7 @@ mod tests {
         let path = dir.path().join("test.jpg");
         std::fs::write(&path, tiny_jpeg()).unwrap();
         let uri = format!("file://{}", path.display());
-        let url = resolve_to_data_url(&uri).await.unwrap();
+        let url = resolve_to_data_url(&uri, None).await.unwrap();
         assert!(url.starts_with("data:image/jpeg;base64,"));
     }
 

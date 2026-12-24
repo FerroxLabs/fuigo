@@ -22,6 +22,13 @@ fn live(calls: &[(&str, u32, u32, Option<i64>)]) -> UsageSummary {
 }
 
 #[test]
+fn cut_calls_leave_no_trace_in_the_file() {
+    let mut ledger = UsageLedger::default();
+    ledger.record_cut_call("m", None);
+    assert_eq!(UsageSummary::from_ledger(&ledger), UsageSummary::default());
+}
+
+#[test]
 fn first_turn_writes_session_and_one_turn() {
     let mut file = SessionUsageFile::new("sess-1");
     let first = live(&[("grok-4", 100, 20, Some(50))]);

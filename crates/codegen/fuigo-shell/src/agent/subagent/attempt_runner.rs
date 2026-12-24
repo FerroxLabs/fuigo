@@ -290,8 +290,11 @@ pub(super) async fn record_subagent_usage(
         None => false,
         Some(by_model) if by_model.is_empty() && !incomplete => true,
         Some(by_model) => {
+            // A lost report of cut calls alone must not mark the parent's bill incomplete: clients that do not ask
+            // for cut calls are not told of them
+            let only_cut = !incomplete && by_model.iter().all(|(_, t)| t.is_only_cut());
             let Some(cmd_tx) = parent_cmd_tx else {
-                return false;
+                return only_cut;
             };
             let (respond_to, ack) = oneshot::channel();
             if cmd_tx
@@ -303,11 +306,11 @@ pub(super) async fn record_subagent_usage(
                 })
                 .is_err()
             {
-                return false;
+                return only_cut;
             }
             match tokio::time::timeout(super::handle_request::PARENT_ACK_TIMEOUT, ack).await {
-                Ok(acked) => acked.is_ok(),
-                Err(_) => false,
+                Ok(acked) => acked.is_ok() || only_cut,
+                Err(_) => only_cut,
             }
         }
     }

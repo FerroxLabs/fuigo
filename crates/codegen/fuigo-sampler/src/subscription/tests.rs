@@ -834,3 +834,46 @@ async fn subscription_stream_times_out_when_headers_never_arrive() {
         "expected an idle timeout"
     );
 }
+
+/// A dropped connection is a network failure the retry ladder can resend, not a settings error.
+#[tokio::test]
+async fn subscription_transport_failure_is_a_retryable_network_error() {
+    let endpoint = fuigo_test_support::refused_loopback_url() + "/responses";
+    let resolver = Arc::new(Resolver {
+        endpoint,
+        calls: AtomicUsize::new(0),
+        expired: false,
+    });
+    let charged = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = charged.clone();
+    let client = SamplingClient::new(config(SubscriptionKind::Chatgpt, resolver)).unwrap();
+    let err = crate::watch_liability(
+        move |may_be_charged| seen.lock().unwrap().push(may_be_charged),
+        client.create_response_stream(request("hello".into())),
+    )
+    .await
+    .err()
+    .expect("nothing listens");
+    // Marked when sent, cleared because no connection was made
+    assert_eq!(*charged.lock().unwrap(), [true, false]);
+    assert!(matches!(err, SamplingError::Http(_)), "{err:?}");
+    assert!(err.is_retryable(), "{err:?}");
+}
+
+/// One pooled client per recipient, so later turns reuse the open TCP+TLS connection.
+#[test]
+fn subscription_client_is_built_once_per_recipient() {
+    let first = subscription_client(Recipient::ChatGptInference).unwrap();
+    let again = subscription_client(Recipient::ChatGptInference).unwrap();
+    let other = subscription_client(Recipient::XaiInference).unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert!(!Arc::ptr_eq(&first, &other));
+    // A failed send drops the pooled client, so the resend starts on a fresh pool.
+    forget_subscription_client(Recipient::ChatGptInference);
+    let fresh = subscription_client(Recipient::ChatGptInference).unwrap();
+    assert!(!Arc::ptr_eq(&first, &fresh));
+    assert!(Arc::ptr_eq(
+        &other,
+        &subscription_client(Recipient::XaiInference).unwrap()
+    ));
+}

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ExtResult, parse_params, to_raw_response};
 use crate::agent::MvpAgent;
+use crate::auth::flux_signin::{self, SignOutError, SignedOut};
 use crate::session::ExtMethodResult;
 
 #[tracing::instrument(skip_all, fields(method = %args.method))]
@@ -93,29 +94,29 @@ async fn handle_set_api_key(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
     let params: serde_json::Value = parse_params(args)?;
     let key = params.get("key").and_then(|v| v.as_str());
     let fuigo_home = crate::util::fuigo_home::fuigo_home();
-    if let Some(k) = key {
-        if k.is_empty() {
-            crate::auth::clear_api_key_async(&fuigo_home)
-                .await
-                .map_err(|e| crate::acp_error::internal_error(e.to_string()))?;
-            crate::agent::auth_method::apply_set_api_key(None);
-        } else {
-            crate::auth::store_api_key_async(&fuigo_home, k)
-                .await
-                .map_err(|e| crate::acp_error::internal_error(e.to_string()))?;
-            // P70: held in memory, ahead of the env key exactly as the `set_var` it replaces overwrote it, but never
-            // in the agent's environment, so no child process inherits it.
-            crate::agent::auth_method::apply_set_api_key(Some(k));
-            // A new key is a sign-in: the model list is fetched with it now (a start with no key had only the
-            // bundled models), exactly as `authenticate` with a runtime key does.
-            agent.models_manager.note_successful_sign_in();
-            agent.models_manager.on_auth_changed().await;
-        }
-    } else {
-        crate::auth::clear_api_key_async(&fuigo_home)
+    let mut flux = None;
+    if let Some(k) = key.filter(|k| !k.is_empty()) {
+        crate::auth::store_api_key_async(&fuigo_home, k)
             .await
             .map_err(|e| crate::acp_error::internal_error(e.to_string()))?;
-        crate::agent::auth_method::apply_set_api_key(None);
+        // P70: held in memory, ahead of the env key exactly as the `set_var` it replaces overwrote it, but never
+        // in the agent's environment, so no child process inherits it.
+        crate::agent::auth_method::apply_set_api_key(Some(k));
+        // A new key is a sign-in: the model list is fetched with it now (a start with no key had only the
+        // bundled models), exactly as `authenticate` with a runtime key does.
+        agent.models_manager.note_successful_sign_in();
+        agent.models_manager.on_auth_changed().await;
+    } else {
+        let old = crate::auth::read_api_key(&fuigo_home);
+        flux = flux_signin::remove_saved_key(&fuigo_home)
+            .await
+            .map_err(|e| sign_out_error(e, ""))?;
+        // `None` unless a newer key was saved meanwhile; that one is then the key in use.
+        let kept = crate::auth::read_api_key(&fuigo_home);
+        crate::agent::auth_method::apply_set_api_key(kept.as_deref());
+        if flux.is_some() {
+            forget_signed_out_key(agent, old);
+        }
     }
     // P08: only once the write succeeded (a failed set keeps the working credential), and with no await between the
     // two steps: an explicit set or clear supersedes a runtime key from `authenticate`, which would otherwise shadow
@@ -130,9 +131,40 @@ async fn handle_set_api_key(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
         // mapping; re-derive it from the now-current sources so `getBearerToken` cannot hand the cleared key out.
         agent.sync_process_static_api_key(None);
     }
-    ExtMethodResult::success(serde_json::json!({ "ok": true }))
+    ExtMethodResult::success(with_flux(serde_json::json!({ "ok": true }), flux))
         .to_ext_response()
         .map_err(|e| crate::acp_error::internal_error(e.to_string()))
+}
+
+/// Drops the running agent's copies of a Flux key that was just signed out, so the next sign-in is not shadowed by it.
+fn forget_signed_out_key(agent: &MvpAgent, old: Option<String>) {
+    agent
+        .sampling_config
+        .borrow_mut()
+        .api_key
+        .take_if(|key| Some(&*key) == old.as_ref());
+    agent.sync_process_static_api_key(None);
+}
+
+/// A sign-out Flux did not confirm reads as its own text, without an "Internal error" headline.
+fn sign_out_error(error: SignOutError, storage_prefix: &str) -> acp::Error {
+    let text = error.to_string();
+    if matches!(error, SignOutError::Storage(_)) {
+        return crate::acp_error::internal_error(format!("{storage_prefix}{text}"));
+    }
+    crate::acp_error::typed(
+        acp::Error::new(acp::Error::internal_error().code.into(), text.clone()),
+        crate::acp_error::AcpErrorKind::Internal,
+        text,
+    )
+}
+
+/// `response` plus what the Flux sign-out did, when there was one.
+fn with_flux(mut response: serde_json::Value, flux: Option<SignedOut>) -> serde_json::Value {
+    if let Some(flux) = flux {
+        response[SignedOut::FIELD] = serde_json::json!(flux);
+    }
+    response
 }
 
 /// Handles an auth code submitted from the TUI.
@@ -177,8 +209,12 @@ async fn handle_get_url(agent: &MvpAgent) -> ExtResult {
 
 async fn handle_logout(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct LogoutParams {
         scope: Option<String>,
+        /// An account switch: the saved key stays, as it does for a `scope` that names another entry.
+        #[serde(default)]
+        keep_saved_key: bool,
     }
 
     let params: LogoutParams = serde_json::from_str(args.params.get())
@@ -187,6 +223,27 @@ async fn handle_logout(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     // Stop any in-flight login so it cannot write credentials back after logout.
     agent.interactive_auth.cancel();
 
+    let mut flux = None;
+    let names_the_key = params.scope.as_deref() == Some(crate::auth::API_KEY_SCOPE);
+    if names_the_key || (params.scope.is_none() && !params.keep_saved_key) {
+        // First, so a sign-out Flux did not confirm changes nothing and can simply be asked for again.
+        let fuigo_home = crate::util::fuigo_home::fuigo_home();
+        let old = crate::auth::read_api_key(&fuigo_home);
+        // A named scope is only ever removed while there is an account session.
+        let removes_any_key = names_the_key && agent.auth_manager.current_or_expired().is_some();
+        flux = if removes_any_key {
+            flux_signin::remove_saved_key(&fuigo_home).await
+        } else {
+            flux_signin::sign_out(&fuigo_home).await
+        }
+        .map_err(|e| sign_out_error(e, "failed to logout: "))?;
+        if flux.is_some() {
+            // Unlike clearing a key with `fuigo/setApiKey`, a logout leaves an environment key in use.
+            let kept = crate::auth::read_api_key(&fuigo_home);
+            crate::agent::auth_method::set_stored_api_key(kept, false);
+            forget_signed_out_key(agent, old);
+        }
+    }
     let result = crate::auth::perform_logout_async(&agent.auth_manager, params.scope.as_deref())
         .await
         .map_err(|e| crate::acp_error::internal_error(format!("failed to logout: {e}")))?;
@@ -195,12 +252,15 @@ async fn handle_logout(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
 
     agent.models_manager.on_auth_changed().await;
 
-    to_raw_response(&serde_json::json!({
-        "ok": true,
-        "was_logged_in": result.was_logged_in,
-        "email": result.email,
-        "api_key_still_set": result.api_key_still_set,
-    }))
+    to_raw_response(&with_flux(
+        serde_json::json!({
+            "ok": true,
+            "was_logged_in": result.was_logged_in,
+            "email": result.email,
+            "api_key_still_set": result.api_key_still_set,
+        }),
+        flux,
+    ))
 }
 
 /// Re-checks the subscription once, for the retry button on the paywall screen.

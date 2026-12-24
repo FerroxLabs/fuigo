@@ -2449,6 +2449,127 @@ fn r115_sibling_write_root_repo_is_floored() {
     }
 }
 
+/// A launch from a repository subfolder: the repository's git dir, a profile write root, stays writable but keeps the
+/// hooks and config floor.
+#[test]
+fn subfolder_launch_git_dir_write_root_is_floored() {
+    let f = Fixture::new("subfolder-git-dir");
+    let git = f.ws.parent().unwrap().join(".git");
+    std::fs::create_dir_all(git.join("hooks")).unwrap();
+    std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+    let mut profile = profile(&f.ws, &f.fuigo_home);
+    profile.read_write.push(git.clone());
+    let enforce = build_with_profile(&f, &profile, Some(&f.home)).unwrap();
+    let write = |path: PathBuf| Blocked::FsWrite { path };
+    for policy in [enforce.clone(), enforce.writes_only(&f.fuigo_home)] {
+        assert!(!policy.would_allow(&write(git.join("hooks/pre-commit"))));
+        assert!(!policy.would_allow(&write(git.join("config"))));
+        assert!(policy.would_allow(&write(git.join("index.lock"))));
+    }
+}
+
+/// A launch from `<top>/sub` of a repository laid out as `shape`, its git dir and common dir granted as the workspace
+/// profile grants them: the fixture, the layout and the profile.
+fn launch_below_repo_top(
+    shape: &str,
+) -> (Fixture, crate::git_write_deny::GitLayout, SandboxProfile) {
+    let mut f = Fixture::new(&format!("below-top-{shape}"));
+    let root = f.ws.parent().unwrap().to_path_buf();
+    let git_dir = |dir: &Path| {
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        std::fs::write(dir.join("config"), "[core]\n\tbare = false\n").unwrap();
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    };
+    let pointer = |dot_git: &Path, target: &Path| {
+        std::fs::create_dir_all(dot_git.parent().unwrap()).unwrap();
+        std::fs::write(dot_git, format!("gitdir: {}\n", target.display())).unwrap();
+    };
+    let worktree = |common: &Path| {
+        let wt_git = common.join("worktrees/wt");
+        git_dir(common);
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_git.join("gitdir"),
+            format!("{}\n", root.join("wt/.git").display()),
+        )
+        .unwrap();
+        pointer(&root.join("wt/.git"), &wt_git);
+        root.join("wt")
+    };
+    let top = match shape {
+        "submodule" => {
+            let module = root.join("main/.git/modules/mod");
+            git_dir(&root.join("main/.git"));
+            git_dir(&module);
+            pointer(&root.join("main/mod/.git"), &module);
+            root.join("main/mod")
+        }
+        "bare-worktree" => worktree(&root.join("proj.git")),
+        _ => worktree(&root.join("main/.git")),
+    };
+    f.ws = top.join("sub");
+    let own_session = fuigo_config::sessions_cwd_dir_in(&f.fuigo_home, &f.ws.to_string_lossy());
+    std::fs::create_dir_all(own_session.join("commands")).unwrap();
+    std::fs::create_dir_all(&f.ws).unwrap();
+    let layout = crate::git_write_deny::git_layout(&f.ws, Some(&f.home)).expect("layout");
+    let mut profile = profile(&f.ws, &f.fuigo_home);
+    profile
+        .read_write
+        .extend([layout.git_dir.clone(), layout.common_dir.clone()]);
+    (f, layout, profile)
+}
+
+/// A launch from a submodule's subfolder, or a linked worktree's on a bare or ordinary common dir, keeps the hooks,
+/// config and pointer files of every git dir the profile grants it read-only, those of the submodules and other linked
+/// worktrees beneath it included, in enforce and writes-only alike; the rest of the git dir stays writable.
+#[test]
+fn subfolder_launch_below_submodule_or_worktree_is_floored() {
+    let mut wrong = Vec::new();
+    for shape in ["submodule", "bare-worktree", "worktree"] {
+        let (f, layout, profile) = launch_below_repo_top(shape);
+        let enforce = build_with_profile(&f, &profile, Some(&f.home)).unwrap();
+        let write = |path: &Path| Blocked::FsWrite {
+            path: path.to_path_buf(),
+        };
+        let mut denied = vec![
+            layout.common_dir.join("hooks/pre-commit"),
+            layout.common_dir.join("config"),
+        ];
+        if layout.git_dir != layout.common_dir {
+            denied
+                .extend(["commondir", "gitdir", "config.worktree"].map(|f| layout.git_dir.join(f)));
+        }
+        let mut allowed = vec![
+            layout.git_dir.join("index.lock"),
+            layout.common_dir.join("objects/ab/cd"),
+        ];
+        for dir in [&layout.git_dir, &layout.common_dir] {
+            for module in ["modules/dep", "modules/a/dep/modules/inner"] {
+                denied.extend(["hooks/pre-commit", "config"].map(|f| dir.join(module).join(f)));
+                allowed.push(dir.join(module).join("index.lock"));
+            }
+            let other = dir.join("worktrees/other");
+            denied.extend(["commondir", "gitdir", "config.worktree"].map(|f| other.join(f)));
+            allowed.push(other.join("index.lock"));
+        }
+        for policy in [enforce.clone(), enforce.writes_only(&f.fuigo_home)] {
+            wrong.extend(
+                denied
+                    .iter()
+                    .filter(|path| policy.would_allow(&write(path)))
+                    .chain(
+                        allowed
+                            .iter()
+                            .filter(|path| !policy.would_allow(&write(path))),
+                    )
+                    .map(|path| format!("{shape}: {}", path.display())),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// R-115 (e), R-123 (1): the writes-only policy keeps another workspace's grant and permission files write-protected,
 /// present or not yet created, and its ordinary session data too.
 #[test]

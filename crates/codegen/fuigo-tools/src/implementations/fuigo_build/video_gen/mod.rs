@@ -942,7 +942,10 @@ pub fn local_image_paths<'a>(images: impl IntoIterator<Item = &'a String>) -> Ve
         .collect()
 }
 
-async fn resolve_image_reference(value: &str) -> Result<String, fuigo_tool_runtime::ToolError> {
+async fn resolve_image_reference(
+    ctx: &fuigo_tool_runtime::ToolCallContext,
+    value: &str,
+) -> Result<String, fuigo_tool_runtime::ToolError> {
     let value = value.trim();
     if value.is_empty() {
         return Err(fuigo_tool_runtime::ToolError::invalid_arguments(
@@ -970,8 +973,13 @@ async fn resolve_image_reference(value: &str) -> Result<String, fuigo_tool_runti
 
     // P166/S12: regular files only, capped, so a FIFO or device reference cannot hang or flood the call.
     let cap = crate::implementations::fuigo_build::read_file::MAX_READ_SOURCE_BYTES;
+    let fs = crate::types::tool_metadata::shared_resources(ctx)?
+        .lock()
+        .await
+        .get::<crate::types::resources::FileSystem>()
+        .map(|fs| fs.0.clone());
     let raw_bytes =
-        crate::util::file_reader::read_regular_file(std::path::Path::new(value), Some(cap))
+        crate::util::file_reader::read_reference(fs.as_deref(), std::path::Path::new(value), cap)
             .await
             .map_err(|e| {
                 fuigo_tool_runtime::ToolError::invalid_arguments(format!(
@@ -1235,7 +1243,7 @@ impl fuigo_tool_runtime::Tool for ImageToVideoTool {
             &input.resolution_name,
             VALID_VIDEO_RESOLUTIONS,
         )?;
-        let image = resolve_image_reference(&input.image).await?;
+        let image = resolve_image_reference(&ctx, &input.image).await?;
         let prompt = input.prompt.unwrap_or_default();
 
         let (client, session_folder) = acquire_video_client(&ctx).await?;
@@ -1368,7 +1376,7 @@ impl fuigo_tool_runtime::Tool for ReferenceToVideoTool {
 
         let mut reference_images = Vec::with_capacity(input.images.len());
         for image in &input.images {
-            reference_images.push(resolve_image_reference(image).await?);
+            reference_images.push(resolve_image_reference(&ctx, image).await?);
         }
 
         let (client, session_folder) = acquire_video_client(&ctx).await?;

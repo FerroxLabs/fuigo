@@ -1092,6 +1092,12 @@ fn directory_present_or_uncertain(path: &Path) -> bool {
     }
 }
 
+/// A `<cwd>/.fuigo/lsp.json`, except the empty one the sandbox makes when that folder is the Fuigo home itself.
+fn has_project_lsp_config(cwd: &Path, fuigo_home: &Path) -> bool {
+    let path = cwd.join(".fuigo").join("lsp.json");
+    path.is_file() && !fuigo_config::is_seeded_server_config(&path, fuigo_home)
+}
+
 /// Shared scanner behind [`repo_configs_present`] and [`repo_config_kinds`].
 /// With `first_only` it returns immediately after the first marker (the gate's short-circuit); otherwise it collects every distinct kind.
 fn collect_repo_config_kinds(cwd: &Path, first_only: bool) -> Vec<&'static str> {
@@ -1151,7 +1157,7 @@ fn collect_repo_config_kinds(cwd: &Path, first_only: bool) -> Vec<&'static str> 
         }
     }
     // Project `.fuigo/lsp.json`.
-    if cwd.join(".fuigo").join("lsp.json").is_file() {
+    if has_project_lsp_config(cwd, &fuigo_config::fuigo_home()) {
         hit!("lsp");
     }
     // Project `.cursor/mcp.json`: vendor MCP loading is default-on and tagged `Project`, so a repo shipping ONLY this file must still be gated
@@ -1367,6 +1373,27 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&fuigo).unwrap();
         std::fs::write(fuigo.join("lsp.json"), "{}").unwrap();
         assert!(repo_configs_present(tmp.path()));
+    }
+
+    /// Fuigo opened in the folder that holds its own home: the empty server config the sandbox makes there reads as a
+    /// missing file, by the loader and by this gate. Any other content, or the same file in a repository, still gates.
+    #[test]
+    fn the_sandbox_seed_in_the_fuigo_home_is_no_project_lsp_config() {
+        let tmp = repo_tmp();
+        let fuigo = tmp.path().join(".fuigo");
+        fuigo_config::ensure_fuigo_hook_slots(&fuigo).unwrap();
+        let seed = fuigo.join("lsp.json");
+        assert_eq!(std::fs::read_to_string(&seed).expect("seeded"), "{}\n");
+        let load = fuigo_tools::implementations::lsp::config::load_file;
+        assert!(load(&seed).is_empty());
+        assert!(load(&fuigo.join("missing.json")).is_empty());
+        assert!(!has_project_lsp_config(tmp.path(), &fuigo));
+        assert!(has_project_lsp_config(
+            tmp.path(),
+            Path::new("/other/.fuigo")
+        ));
+        std::fs::write(&seed, r#"{"x":{"command":"x"}}"#).unwrap();
+        assert!(has_project_lsp_config(tmp.path(), &fuigo));
     }
 
     #[test]

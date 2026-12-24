@@ -69,8 +69,14 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// Scrolling therefore never leaves stale hit areas behind.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InlineMediaHitAreas {
-    /// Inline image areas (image overlay): clicking opens the file natively.
-    pub media_areas: Vec<(ratatui::layout::Rect, std::path::PathBuf)>,
+    /// Inline image areas (image overlay), frame included: clicking grows or shrinks that picture in place.
+    /// `(rect, path, entry, frame top as a viewport row)`; only the visible part of a picture is registered.
+    pub media_areas: Vec<(
+        ratatui::layout::Rect,
+        std::path::PathBuf,
+        crate::scrollback::EntryId,
+        i32,
+    )>,
     /// Video poster areas: clicking starts/restarts inline playback.
     pub video_play_areas: Vec<(ratatui::layout::Rect, std::path::PathBuf)>,
     /// `[Play]` button rects: clicking starts/replays inline video.
@@ -184,6 +190,8 @@ mod dock_input_tests;
 mod extensions_row_hint_tests;
 #[cfg(test)]
 mod header_tests;
+#[cfg(test)]
+mod media_expand_tests;
 #[cfg(test)]
 mod model_notice_tests;
 mod rewind;
@@ -1392,9 +1400,11 @@ pub struct AgentView {
     pub(crate) gboom: Option<crate::gboom::GboomState>,
     /// Active `/stoke` easter-egg fire overlay. Pure view state: never touches the session or history.
     pub(crate) stoke: Option<crate::stoke::StokeState>,
-    /// Protocol-prepared image bytes keyed by file path. Used for dimension
-    /// decoding and iTerm2 re-sends. Kitty transmits once and re-places.
-    pub(crate) inline_media_cache: std::collections::HashMap<std::path::PathBuf, Vec<u8>>,
+    /// Protocol-prepared image bytes keyed by file path (and a local preview's
+    /// version). Used for dimension decoding and iTerm2 re-sends. Kitty
+    /// transmits once and re-places.
+    pub(crate) inline_media_cache:
+        std::collections::HashMap<crate::prompt_images::MediaKey, Vec<u8>>,
     /// Paths that failed to decode/extract, keyed by what the file looked like
     /// at failure: skips per-frame decode/ffmpeg retries while the file is
     /// unchanged, and self-heals when it changes (e.g. caught mid-write).
@@ -1406,16 +1416,16 @@ pub struct AgentView {
     /// decided by its stamp alone.
     /// Cleared with the byte cache on eviction.
     pub(crate) inline_media_load_failed:
-        std::collections::HashMap<std::path::PathBuf, media::FailedMediaLoad>,
-    /// Kitty GPU image IDs per media path. Each path gets a unique ID (2+)
+        std::collections::HashMap<crate::prompt_images::MediaKey, media::FailedMediaLoad>,
+    /// Kitty GPU image IDs per media key. Each key gets a unique ID (2+)
     /// so switching between images is a cheap re-place (~80 bytes) instead
     /// of a full re-transmit. ID 1 is reserved for modal overlays.
-    pub(crate) inline_media_ids: std::collections::HashMap<std::path::PathBuf, u32>,
+    pub(crate) inline_media_ids: std::collections::HashMap<crate::prompt_images::MediaKey, u32>,
     /// Paths whose iTerm2 inline data has already been emitted this placement
     /// cycle. Avoids re-sending full base64 image data every TUI frame.
     /// Last iTerm2 placement per path; re-emit when `screen_rect` changes.
     pub(crate) inline_media_iterm_emitted:
-        std::collections::HashMap<std::path::PathBuf, ratatui::layout::Rect>,
+        std::collections::HashMap<crate::prompt_images::MediaKey, ratatui::layout::Rect>,
     /// Counter for allocating the next Kitty image ID.
     pub(crate) next_inline_media_id: u32,
     /// Active inline video playback (user-initiated via click/Enter).

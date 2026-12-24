@@ -678,27 +678,81 @@ pub fn write_text_to_new_file(
     Ok(expanded)
 }
 
+/// Write `text` to a new file `name` in the temp directory, owner-only on unix.
+///
+/// For handing generated content (the `/transcript` view) to the user's pager: `/tmp` is shared on Linux,
+/// and `create_new` keeps a pre-planted file or symlink of the same name from being written through.
+pub fn write_private_temp_file(name: &str, text: &str) -> std::io::Result<std::path::PathBuf> {
+    write_text_to_new_file(text, &std::env::temp_dir().join(name), true)
+}
+
 /// Write `text` to `path`, owner-readable only (`0600`) on unix.
 ///
-/// A pre-existing file (e.g. a `last-copy.txt` created `0644` by an older fuigo) is tightened via `set_permissions`.
-/// The create-time `mode` only applies to newly created files.
-/// Non-unix falls back to a plain write.
+/// The text goes to a new sibling file that is then renamed over `path`, so a reader never sees a half-written
+/// file and two writers never interleave; a pre-existing `0644` file (from an older fuigo) is replaced whole.
+/// A path that is not an ordinary file (a link, a pipe), or one that cannot be renamed over (a mounted file), is
+/// written in place instead.
 fn write_owner_only(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    write_owner_only_via(path, text, |from, to| std::fs::rename(from, to))
+}
+
+/// [`write_owner_only`] with the rename passed in, so a test can have it refused.
+fn write_owner_only_via(
+    path: &std::path::Path,
+    text: &str,
+    rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let in_place = || {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path)?;
+        // `mode` only applies to a new file. A file that cannot be made owner-only (another user's) is not written.
+        // The old text is dropped only after that, so a refusal keeps it. A pipe or device has no length to set.
+        if file.metadata()?.is_file() {
+            #[cfg(unix)]
+            file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            file.set_len(0)?;
+        }
         file.write_all(text.as_bytes())
+    };
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return in_place();
     }
-    #[cfg(not(unix))]
-    std::fs::write(path, text)
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let tmp = std::path::PathBuf::from(tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = match options.open(&tmp) {
+        Ok(file) => file,
+        // The folder takes no new file, but the file in it may still be writable.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            return in_place();
+        }
+        Err(e) => return Err(e),
+    };
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.flush());
+    drop(file);
+    // A failed write (full disk) leaves the old file alone; only a failed rename falls back to writing in place.
+    let result = written.and_then(|()| rename(&tmp, path).or_else(|_| in_place()));
+    // After a successful rename there is nothing left to remove.
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// Write to the default fallback path ([`default_copy_fallback_path`]).
@@ -1502,6 +1556,33 @@ pub use test_support::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_file_is_replaced_whole_not_rewritten_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last-copy.txt");
+        write_owner_only(&path, "first").unwrap();
+        let earlier = dir.path().join("earlier");
+        std::fs::hard_link(&path, &earlier).unwrap();
+        write_owner_only(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        // The earlier file is untouched: the new text went to a new file, never through a truncate of the old one.
+        assert_eq!(std::fs::read_to_string(&earlier).unwrap(), "first");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_temp_file_is_owner_only_and_never_overwrites() {
+        use std::os::unix::fs::PermissionsExt;
+        let name = format!("fuigo-private-temp-test-{}.md", std::process::id());
+        let path = write_private_temp_file(&name, "secret").expect("written");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
+        assert!(write_private_temp_file(&name, "again").is_err());
+        let _ = std::fs::remove_file(&path);
+    }
 
     /// W-TUI-97: the table HTML is bare table tags around escaped text; a cell's markup, image or link is inert text.
     /// R-102: the macOS handle build is bounded: a stuck build gives no handle within the deadline, a quick one is kept.
@@ -2410,6 +2491,52 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_copy_file_is_written_in_place_and_an_ordinary_one_is_renamed_over() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_owner_only(&link, "new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+
+        // An ordinary file is still replaced by rename: a second name keeps the old content.
+        let second = dir.path().join("second.txt");
+        std::fs::hard_link(&target, &second).unwrap();
+        write_owner_only(&target, "newer").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "newer");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_written_in_place_is_made_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, "a longer old text").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_owner_only(&link, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_refused_rename_writes_in_place_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("copy.txt");
+        std::fs::write(&path, "old").unwrap();
+        write_owner_only_via(&path, "new", |_, _| Err(std::io::Error::other("mounted"))).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -1915,3 +1915,47 @@
         assert_eq!(agent.scrollback.len(), before, "no banner");
         assert!(agent.session.in_flight_prompt.is_some(), "the turn is not failed");
     }
+
+    fn notify(app: &mut AppView, session: &str, update: FuigoSessionUpdate) -> bool {
+        let notif = SessionNotification {
+            session_id: acp::SessionId::new(session),
+            update,
+            meta: None,
+        };
+        let raw = serde_json::value::to_raw_value(&notif).unwrap();
+        handle_session_notification(
+            &acp::ExtNotification::new("fuigo/session_notification", std::sync::Arc::from(raw)),
+            app,
+        )
+    }
+
+    /// A startup notice (a config notice, a hook load notice) lands in the home session created behind the welcome
+    /// screen, whose scrollback is off screen: each one also goes on the welcome banner, once, and the newest says how
+    /// many there are. A session on screen shows its notices itself, so the banner is left alone.
+    #[test]
+    fn a_startup_notice_for_the_hidden_home_session_shows_on_the_welcome_screen() {
+        let mut app = make_app_with_agent("sess-1");
+        app.agents.insert(AgentId(5), make_agent(Some("home")));
+        app.home_session_agent = Some(AgentId(5));
+        app.active_view = ActiveView::Welcome;
+        let first = "/w/p/.claude/settings.json is not valid JSON (key must be a string at line 1 column 2), so its permission rules did not load.";
+        assert!(notify(&mut app, "home", FuigoSessionUpdate::ConfigNotice { message: first.into() }), "the welcome screen redraws");
+        assert_eq!(app.startup_warnings.len(), 1);
+        assert_eq!(app.startup_warnings[0].message, first);
+        assert_eq!(app.startup_warnings[0].action.as_deref(), Some("Start typing to see it in the session."));
+        // A working hook's own message is for the session only: it is not a problem to put on the banner.
+        assert!(!notify(&mut app, "home", FuigoSessionUpdate::HookAnnotation { message: "12 memories loaded".into() }));
+        assert_eq!(app.startup_warnings.len(), 1, "a healthy hook's message stays off the banner");
+        let second = "1 hook load error (those hooks won't run): failed to parse hook file /h/hooks.json: bad. /hooks for details.";
+        assert!(notify(&mut app, "home", FuigoSessionUpdate::HookAnnotation { message: second.into() }));
+        assert_eq!(app.startup_warnings.len(), 2, "every notice on the banner");
+        assert_eq!(app.startup_warnings[0].action, None, "one action line, on the newest");
+        assert_eq!(app.startup_warnings[1].message, second);
+        assert_eq!(app.startup_warnings[1].action.as_deref(), Some("Start typing to see all 2 notices in the session."));
+        // The notices are still in the session itself, for when it opens.
+        assert_eq!(app.agents[&AgentId(5)].scrollback.len(), 3);
+        // A session on screen shows its notices itself.
+        switch_active_to(&mut app, AgentId(0));
+        assert!(notify(&mut app, "sess-1", FuigoSessionUpdate::ConfigNotice { message: "later".into() }));
+        assert_eq!(app.startup_warnings.len(), 2);
+    }

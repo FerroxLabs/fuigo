@@ -387,6 +387,30 @@ impl WorkspaceHandle {
                 error: Some(format!("workspace session not found: {session_id}")),
             };
         };
+        // Nothing on this workspace records its file changes yet, so a rewind here would revert nothing: say so
+        // rather than report success
+        let recorded = session
+            .file_state_tracker()
+            .get_rewind_point_metas()
+            .await
+            .iter()
+            .any(|m| {
+                m.prompt_index >= target_prompt_index
+                    && (m.num_file_snapshots > 0 || m.num_shell_windows > 0)
+            });
+        if !recorded {
+            return FileRewindResponse {
+                success: false,
+                target_prompt_index,
+                reverted_files: Vec::new(),
+                clean_files: Vec::new(),
+                conflicts: Vec::new(),
+                error: Some(
+                    "rewind is not supported on this workspace: it recorded no file changes to revert"
+                        .to_owned(),
+                ),
+            };
+        }
         let git_restore = self
             .restore_git_checkpoint(session_id, target_prompt_index)
             .await;
@@ -420,14 +444,15 @@ impl WorkspaceHandle {
                 && git_outcome.restored
             {
                 let restaged = git::restage_git_paths(session.cwd(), git_state, session_id).await;
-                crate::handle::record_rewind_restore(
-                    crate::handle::RewindDomain::Git,
-                    git_outcome.index_reset && restaged,
-                );
-                session
-                    .git_checkpoints()
-                    .truncate_from(target_prompt_index)
-                    .await;
+                let git_done = git_outcome.index_reset && restaged;
+                crate::handle::record_rewind_restore(crate::handle::RewindDomain::Git, git_done);
+                // A partial git restore keeps its checkpoints for a retry
+                if git_done {
+                    session
+                        .git_checkpoints()
+                        .truncate_from(target_prompt_index)
+                        .await;
+                }
             }
             if git::git_rewind_enabled() && git_restore.is_none() {
                 tracing::warn!(
@@ -682,8 +707,8 @@ mod tests {
         let session = handle.session("main").expect("main session exists");
         let cwd = session.cwd().to_path_buf();
         let hunks = session.hunk_tracker();
-        hunks.record_agent_write(cwd.join("a.rs"), "fn a() {}\n".to_owned(), 0, None);
-        hunks.record_agent_write(cwd.join("b.rs"), "fn b() {}\n".to_owned(), 1, None);
+        hunks.record_agent_write(cwd.join("a.rs"), "fn a() {}\n".to_owned(), 0, None, true);
+        hunks.record_agent_write(cwd.join("b.rs"), "fn b() {}\n".to_owned(), 1, None, true);
         session.capture_hunk_delta(0).await;
         session.capture_hunk_delta(1).await;
         assert!(!hunks.get_turn_hunks(0).await.is_empty());
@@ -726,6 +751,7 @@ mod tests {
             "fn a() {}\n".to_owned(),
             0,
             None,
+            true,
         );
         session.capture_hunk_delta(0).await;
         let checkpoint = session.get_checkpoint(0).await.expect("checkpoint exists");
@@ -749,6 +775,7 @@ mod tests {
             "fn a() {}\n".to_owned(),
             0,
             None,
+            true,
         );
         assert!(
             !rewind_hunks_enabled(),
@@ -769,8 +796,14 @@ mod tests {
         let session = handle.session("main").expect("main session exists");
         let cwd = session.cwd().to_path_buf();
         let hunks = session.hunk_tracker();
-        hunks.record_agent_write(cwd.join("early.rs"), "fn e() {}\n".to_owned(), 1, None);
-        hunks.record_agent_write(cwd.join("late.rs"), "fn l() {}\n".to_owned(), 5, None);
+        hunks.record_agent_write(
+            cwd.join("early.rs"),
+            "fn e() {}\n".to_owned(),
+            1,
+            None,
+            true,
+        );
+        hunks.record_agent_write(cwd.join("late.rs"), "fn l() {}\n".to_owned(), 5, None, true);
         session.capture_hunk_delta(5).await;
         session.restore_hunk_checkpoints(3).await;
         let tracked = hunks.get_all_tracked_paths().await;
@@ -790,7 +823,7 @@ mod tests {
         let session = handle.session("main").expect("main session exists");
         let cwd = session.cwd().to_path_buf();
         let hunks = session.hunk_tracker();
-        hunks.record_agent_write(cwd.join("a.rs"), "fn a() {}\n".to_owned(), 0, None);
+        hunks.record_agent_write(cwd.join("a.rs"), "fn a() {}\n".to_owned(), 0, None, true);
         session.capture_hunk_delta(0).await;
         assert!(!hunks.get_all_tracked_paths().await.is_empty());
         session.restore_hunk_checkpoints(0).await;
@@ -801,6 +834,30 @@ mod tests {
         assert!(
             session.hunk_checkpoints.lock().await.is_empty(),
             "rewind to 0 truncates the entire delta store"
+        );
+    }
+    /// Nothing records this workspace's file changes, so a rewind would revert nothing: it says so instead of
+    /// reporting success.
+    #[tokio::test]
+    async fn a_rewind_with_no_recorded_changes_fails_loudly() {
+        let handle = make_handle();
+        handle
+            .on_turn_boundary("main", TurnBoundary::rewind_begin(1))
+            .await;
+        handle
+            .on_turn_boundary("main", TurnBoundary::rewind_finalize(1))
+            .await;
+        let resp = handle.rewind_to("main", 1).await;
+        assert!(
+            !resp.success,
+            "a rewind that reverts nothing must not report success"
+        );
+        assert!(
+            resp.error
+                .as_deref()
+                .is_some_and(|e| e.contains("not supported")),
+            "{:?}",
+            resp.error
         );
     }
     /// `workspace_rewind_git` default (OFF): capture must not touch git.
@@ -846,6 +903,7 @@ mod tests {
             "fn a() {}\n".to_owned(),
             0,
             None,
+            true,
         );
         session.capture_hunk_delta(0).await;
         let original = session.get_checkpoint(0).await.expect("checkpoint exists");
@@ -953,6 +1011,7 @@ mod tests {
             "fn a() {}\n".to_owned(),
             0,
             None,
+            true,
         );
         session.capture_hunk_delta(0).await;
         session.persist_checkpoint(0).await;
@@ -1003,7 +1062,7 @@ mod tests {
         tracker.end_prompt(session.async_fs(), 0).await;
         session
             .hunk_tracker()
-            .record_agent_write(file.clone(), "v1\n".to_owned(), 0, None);
+            .record_agent_write(file.clone(), "v1\n".to_owned(), 0, None, true);
         assert!(
             !session.capture_hunk_delta(0).await,
             "capture_hunk_delta must return false under a disabled hunk tracker"

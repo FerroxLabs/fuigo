@@ -837,6 +837,55 @@ fn a_policy_file_fuigo_did_not_sync_is_moved_aside_not_deleted() {
     }
 }
 
+/// The sandbox makes empty `managed_config.toml` and `requirements.toml` slots on every start. An empty file Fuigo did
+/// not sync holds nothing to keep: the orphan clear and an apply that serves neither file leave it in place and write
+/// no backup, so restarts do not pile up `.user-<time>.bak` copies.
+#[test]
+fn an_empty_unsynced_slot_is_left_alone_and_never_backed_up() {
+    let bak_count = |home: &std::path::Path| {
+        std::fs::read_dir(home)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+            .count()
+    };
+    let slots = |home: &std::path::Path| {
+        for name in ["managed_config.toml", "requirements.toml"] {
+            std::fs::write(home.join(name), "").unwrap();
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for _ in 0..3 {
+        slots(home);
+        remove_managed_config_files(home);
+    }
+    let withdrawn = ManagedConfigResponse {
+        deployment_id: None,
+        team_id: None,
+        ..Default::default()
+    };
+    assert!(!apply_managed_config(home, &withdrawn).unwrap());
+    assert_eq!(bak_count(home), 0, "an empty slot is never backed up");
+    for name in ["managed_config.toml", "requirements.toml"] {
+        assert!(home.join(name).is_file(), "{name}: the empty slot stays");
+    }
+
+    // A served file replaces the empty slot, still without a backup
+    let served = ManagedConfigResponse {
+        deployment_id: None,
+        team_id: None,
+        requirements: Some("[features]\n".into()),
+        ..Default::default()
+    };
+    assert!(apply_managed_config(home, &served).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(home.join("requirements.toml")).unwrap(),
+        "[features]\n"
+    );
+    assert_eq!(bak_count(home), 0);
+}
+
 /// P147: the first sync for a team does not overwrite a user's own file either: it is moved aside, then the served
 /// content is written.
 #[test]
@@ -964,6 +1013,186 @@ fn p167_clear_orphan_keeps_policy_when_the_login_lives_at_a_custom_auth_path() {
             "{name} must survive startup when the login lives at a custom auth path"
         );
     }
+}
+
+/// Names in `home` other than the lock, sorted.
+fn home_files(home: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(home)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "managed_config.lock")
+        .collect();
+    names.sort();
+    names
+}
+
+/// With no organisation and no trace of a sync, the user's own policy files stay in place on every start.
+#[test]
+fn clear_orphan_keeps_hand_made_policy_files_on_every_start() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use fuigo_test_support::EnvGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let _home = EnvGuard::set("FUIGO_HOME", home);
+    let _auth_path = EnvGuard::unset("FUIGO_AUTH_PATH");
+    let _inline = EnvGuard::unset("FUIGO_AUTH");
+    let _deploy = EnvGuard::unset("FUIGO_DEPLOYMENT_KEY");
+    let files = ["managed_config.toml", "requirements.toml"];
+    for name in files {
+        std::fs::write(home.join(name), "[features]\n# mine\n").unwrap();
+    }
+    for start in 1..=2 {
+        clear_orphan();
+        assert_eq!(home_files(home), files, "start {start}");
+        for name in files {
+            assert_eq!(
+                std::fs::read_to_string(home.join(name)).unwrap(),
+                "[features]\n# mine\n",
+                "start {start}: {name}"
+            );
+        }
+    }
+    // Signing in later hands the slot to the organisation: the first sync saves the user's file, then replaces it.
+    let body = ManagedConfigResponse {
+        deployment_id: None,
+        team_id: None,
+        requirements: Some("[features]\n# org\n".into()),
+        ..Default::default()
+    };
+    assert!(apply_managed_config(home, &body).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(home.join("requirements.toml")).unwrap(),
+        "[features]\n# org\n"
+    );
+    let left = home_files(home);
+    assert_eq!(left.len(), 3, "{left:?}");
+    assert!(left[0].starts_with("managed_config.toml.user-"), "{left:?}");
+    assert!(left[2].starts_with("requirements.toml.user-"), "{left:?}");
+}
+
+/// After sign-out the synced files go. Each trace listed here counts as synced: the policy file goes, with a backup
+/// unless the marker records it. A file the user writes afterwards stays. A first sync cut short before it wrote a
+/// signature or the marker leaves no trace and is not covered.
+#[test]
+fn clear_orphan_removes_policy_files_wherever_a_sync_left_a_trace() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use fuigo_test_support::EnvGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let _home = EnvGuard::set("FUIGO_HOME", home);
+    let _auth_path = EnvGuard::unset("FUIGO_AUTH_PATH");
+    let _inline = EnvGuard::unset("FUIGO_AUTH");
+    let _deploy = EnvGuard::unset("FUIGO_DEPLOYMENT_KEY");
+    let req = home.join("requirements.toml");
+    let marker = fuigo_config::MANAGED_CONFIG_CACHE_FILE;
+    let sig = fuigo_config::signed_policy::SIGNATURE_SIDECAR_FILE;
+    let identity = fuigo_config::signed_policy::MANAGED_IDENTITY_SIDECAR_FILE;
+
+    // A complete sync, then sign-out: everything goes, without a backup.
+    for name in MANAGED_ARTIFACT_FILES {
+        std::fs::write(home.join(name), "[features]\n").unwrap();
+    }
+    std::fs::write(
+        home.join(marker),
+        r#"{"had_managed_config":true,"had_requirements":true}"#,
+    )
+    .unwrap();
+    clear_orphan();
+    assert_eq!(home_files(home), Vec::<String>::new());
+
+    let tmp = format!("{sig}.1.2.tmp");
+    for (trace, content) in [
+        (marker, "not json"),
+        (marker, "{}"),
+        (
+            marker,
+            r#"{"had_managed_config":true,"had_requirements":false}"#,
+        ),
+        (sig, "{}"),
+        (identity, "{}"),
+        (tmp.as_str(), "{"),
+        ("staged/managed_config_refresh.json", "{}"),
+    ] {
+        std::fs::create_dir_all(home.join("staged")).unwrap();
+        std::fs::write(home.join(trace), content).unwrap();
+        std::fs::write(&req, "[features]\n# org\n").unwrap();
+        clear_orphan();
+        assert!(!req.exists(), "{trace} {content}: the leftover must go");
+        assert!(!home.join(trace).exists(), "{trace} {content}: trace");
+        let mut left = home_files(home);
+        left.retain(|n| n != "staged");
+        assert_eq!(left.len(), 1, "{trace} {content}: one backup: {left:?}");
+        std::fs::remove_file(home.join(&left[0])).unwrap();
+
+        std::fs::write(&req, "[features]\n# mine\n").unwrap();
+        clear_orphan();
+        assert_eq!(
+            std::fs::read_to_string(&req).ok().as_deref(),
+            Some("[features]\n# mine\n"),
+            "{trace} {content}: a file written after the cleanup is the user's"
+        );
+    }
+
+    // A directory at the marker path is a trace too.
+    std::fs::create_dir(home.join(marker)).unwrap();
+    clear_orphan();
+    assert!(!req.exists() && !home.join(marker).exists());
+
+    // A fail-closed file is kept, with or without a marker, and no backup piles up.
+    for name in home_files(home).iter().filter(|n| n.ends_with(".bak")) {
+        std::fs::remove_file(home.join(name)).unwrap();
+    }
+    std::fs::write(&req, "fail_closed = true\n").unwrap();
+    clear_orphan();
+    std::fs::write(home.join(marker), r#"{"had_requirements":true}"#).unwrap();
+    clear_orphan();
+    assert_eq!(home_files(home), [marker, "requirements.toml", "staged"]);
+}
+
+/// Without a marker the sidecar is the only sign that a leftover came from a sync: it stays until the file is gone.
+#[cfg(unix)]
+#[test]
+fn a_failed_cleanup_without_a_marker_keeps_the_sidecar() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let sig = home.join(fuigo_config::signed_policy::SIGNATURE_SIDECAR_FILE);
+    std::fs::write(&sig, "{}").unwrap();
+    let locked = home.join("requirements.toml").join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("pin"), "x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(locked.join("probe"), "x").is_ok() {
+        eprintln!("skipping: permissions not enforced (running as root?)");
+        return;
+    }
+
+    remove_managed_config_files(home);
+    assert!(sig.exists(), "the leftover must stay recognisable");
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    remove_managed_config_files(home);
+    assert!(!sig.exists() && !home.join("requirements.toml").exists());
+}
+
+/// A leftover trace without a marker sends the cleanup in; an empty slot the sync never wrote still stays.
+#[test]
+fn cleanup_without_a_marker_removes_the_trace_and_keeps_an_empty_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let sig = home.join(fuigo_config::signed_policy::SIGNATURE_SIDECAR_FILE);
+    std::fs::write(&sig, "{}").unwrap();
+    let slot = home.join("requirements.toml");
+    std::fs::write(&slot, "").unwrap();
+
+    remove_managed_config_files(home);
+    assert!(!sig.exists(), "the trace goes");
+    assert!(slot.exists(), "the empty slot stays");
 }
 
 #[cfg(unix)]

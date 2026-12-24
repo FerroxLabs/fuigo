@@ -15,6 +15,25 @@ pub enum HunkActionKind {
     Reject,
 }
 
+/// Which hunks a file or all-files reject undoes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HunkRejectSource {
+    /// Only the agent's.
+    #[default]
+    Agent,
+    /// The user's own too.
+    All,
+}
+
+/// A file a reject left unchanged. `hash` is what a forced reject echoes back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HunkConflictWire {
+    pub path: String,
+    /// sha256 hex of the file's bytes, `""` when it is absent.
+    pub hash: String,
+}
+
 /// Single-hunk action payload, nested inside [`HunkSingleActionReq`] (which owns the `workspace.hunk_action` wire contract).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HunkActionReq {
@@ -26,6 +45,10 @@ pub struct HunkActionReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HunkSingleActionReq {
     pub action: HunkActionReq,
+    /// Answer a refused reject with `conflicts` / `unknown_base` instead of an error.
+    /// Unset by older clients, which would read that response as success.
+    #[serde(default)]
+    pub report_conflicts: bool,
 }
 
 impl WorkspaceRpc for HunkSingleActionReq {
@@ -38,6 +61,16 @@ impl WorkspaceRpc for HunkSingleActionReq {
 pub struct HunkFileActionReq {
     pub path: String,
     pub action: HunkActionKind,
+    #[serde(default)]
+    pub source: HunkRejectSource,
+    /// Reject anyway: replace each `approved` file, if it still hashes the same.
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub approved: Vec<HunkConflictWire>,
+    /// See [`HunkSingleActionReq::report_conflicts`].
+    #[serde(default)]
+    pub report_conflicts: bool,
 }
 
 impl WorkspaceRpc for HunkFileActionReq {
@@ -50,6 +83,14 @@ impl WorkspaceRpc for HunkFileActionReq {
 pub struct HunkTurnActionReq {
     pub prompt_index: usize,
     pub action: HunkActionKind,
+    /// Reject anyway: replace each `approved` file, if it still hashes the same.
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub approved: Vec<HunkConflictWire>,
+    /// See [`HunkSingleActionReq::report_conflicts`].
+    #[serde(default)]
+    pub report_conflicts: bool,
 }
 
 impl WorkspaceRpc for HunkTurnActionReq {
@@ -61,6 +102,16 @@ impl WorkspaceRpc for HunkTurnActionReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HunkAllActionReq {
     pub action: HunkActionKind,
+    #[serde(default)]
+    pub source: HunkRejectSource,
+    /// Reject anyway: replace each `approved` file, if it still hashes the same.
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub approved: Vec<HunkConflictWire>,
+    /// See [`HunkSingleActionReq::report_conflicts`].
+    #[serde(default)]
+    pub report_conflicts: bool,
 }
 
 impl WorkspaceRpc for HunkAllActionReq {
@@ -89,12 +140,27 @@ impl WorkspaceRpc for HunkGetFileSummariesReq {
 
 /// The hub handler returns `null` on success; this struct provides a typed alternative for `WorkspaceOp` dispatch.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct HunkActionResponse {}
+pub struct HunkActionResponse {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<HunkConflictWire>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_base: Vec<String>,
+    /// Why each file that could not be read or written was left unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
+}
 
 /// Response for bulk hunk actions (file-level, turn-level, all-hunks).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BulkHunkActionResponse {
     pub affected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<HunkConflictWire>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_base: Vec<String>,
+    /// Why each file that could not be read or written was left unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
 }
 
 /// Summary of a single file's hunk-tracking state.
@@ -356,6 +422,28 @@ mod tests {
         });
         let wire: FileContentEntryWire = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(serde_json::to_value(&wire).unwrap(), json);
+    }
+
+    #[test]
+    fn requests_and_responses_of_older_peers_still_decode() {
+        use serde_json::{from_value, json, to_value};
+        let file: HunkFileActionReq =
+            from_value(json!({ "path": "/a", "action": "reject" })).unwrap();
+        assert_eq!(file.source, HunkRejectSource::Agent);
+        assert!(!file.force && file.approved.is_empty() && !file.report_conflicts);
+        let _: HunkAllActionReq = from_value(json!({ "action": "reject" })).unwrap();
+        let _: HunkTurnActionReq =
+            from_value(json!({ "prompt_index": 1, "action": "reject" })).unwrap();
+        let _: HunkSingleActionReq =
+            from_value(json!({ "action": { "hunk_id": "h", "action": "reject" } })).unwrap();
+
+        let single: HunkActionResponse = from_value(json!({})).unwrap();
+        assert!(single.conflicts.is_empty() && single.unknown_base.is_empty());
+        let bulk: BulkHunkActionResponse = from_value(json!({ "affected": [] })).unwrap();
+        assert!(bulk.conflicts.is_empty() && bulk.unknown_base.is_empty());
+        // Nothing refused: an older peer sees the shape it always saw.
+        assert_eq!(to_value(&single).unwrap(), json!({}));
+        assert_eq!(to_value(&bulk).unwrap(), json!({ "affected": [] }));
     }
 
     #[test]

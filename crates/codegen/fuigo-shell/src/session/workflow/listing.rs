@@ -7,6 +7,8 @@ use fuigo_tools::util::truncate_str_with_marker;
 /// The script body is loaded on launch, so the listing stays terse.
 const MAX_LISTING_COMBINED_BYTES: usize = 400;
 const MIN_FIELD_BYTES: usize = 20;
+/// Total cap on the catalog body, so hundreds of saved workflows cannot grow the reminder without bound.
+const MAX_LISTING_TOTAL_BYTES: usize = 8 * 1024;
 
 pub(crate) const WORKFLOW_LISTING_HEADER: &str = "The following workflows are available:\n\n";
 
@@ -39,10 +41,15 @@ pub(crate) fn format_workflow_listing(workflows: &[WorkflowListing]) -> Option<S
     }
     let mut body = String::from(WORKFLOW_LISTING_HEADER);
     for (i, workflow) in workflows.iter().enumerate() {
+        let entry = format_entry(workflow);
+        if body.len() + entry.len() + 1 > MAX_LISTING_TOTAL_BYTES {
+            body.push_str(&format!("\n... and {} more workflows", workflows.len() - i));
+            break;
+        }
         if i > 0 {
             body.push('\n');
         }
-        body.push_str(&format_entry(workflow));
+        body.push_str(&entry);
     }
     Some(body)
 }
@@ -127,6 +134,18 @@ mod tests {
             source,
             path: path.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn catalog_total_is_budgeted() {
+        let many: Vec<_> = (0..500)
+            .map(|i| listing(&format!("wf-{i}"), &"d".repeat(300), None, "user", None))
+            .collect();
+        let text = format_workflow_listing(&many).unwrap();
+        assert!(text.len() <= MAX_LISTING_TOTAL_BYTES + 64, "{}", text.len());
+        assert!(text.contains("more workflows"));
+        let few = format_workflow_listing(&many[..3]).unwrap();
+        assert!(!few.contains("more workflows"));
     }
 
     #[test]

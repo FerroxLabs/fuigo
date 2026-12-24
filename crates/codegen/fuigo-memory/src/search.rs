@@ -1130,11 +1130,10 @@ mod tests {
         );
     }
 
-    /// The scaffold-marker branch is scoped to evergreen sources.
-    /// A short non-evergreen chunk that merely quotes a marker phrase must be kept, while the same text on an evergreen source is filtered.
+    /// A short chunk that merely quotes a marker phrase is a note, on any source: only the template's own lines are
+    /// scaffold. On an evergreen source, a note sharing a chunk with the untouched template stays searchable too.
     #[test]
-    fn test_is_content_free_marker_branch_scoped_to_evergreen() {
-        // A short session note that happens to quote a scaffold marker phrase.
+    fn test_is_content_free_marker_branch_keeps_user_notes() {
         let quotes_marker =
             "Reminder: the template says \"Add any cross-project preferences here\".";
         assert!(
@@ -1142,8 +1141,15 @@ mod tests {
             "non-evergreen chunk quoting a marker phrase must NOT be filtered"
         );
         assert!(
-            is_content_free(quotes_marker, "global"),
-            "the same short text on an evergreen source is treated as scaffold"
+            !is_content_free(quotes_marker, "global"),
+            "nor on an evergreen source"
+        );
+        assert!(
+            !is_content_free(
+                &format!("{GLOBAL_STUB}\n## Always run make lint before commit\n"),
+                "global"
+            ),
+            "a note written as a heading under the template is kept"
         );
     }
 

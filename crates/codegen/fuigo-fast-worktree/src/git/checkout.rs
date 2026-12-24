@@ -438,11 +438,21 @@ fn snapshot_worktree_to_ref_inner(
         ("GIT_COMMITTER_NAME", OsStr::new(NAME)),
         ("GIT_COMMITTER_EMAIL", OsStr::new(EMAIL)),
     ];
-    let snap = snapshot_git(
-        worktree_path,
-        &["commit-tree", &tree, "-p", "HEAD", "-m", message],
-        &ident,
-    )?;
+    // The worktree's start record goes with the snapshot. In a file: it can be longer than an argument may be.
+    let record = ScratchIndexGuard {
+        path: scratch_index_path(),
+    };
+    let mut args: Vec<&OsStr> = ["commit-tree", &tree, "-p", "HEAD", "-m", message]
+        .into_iter()
+        .map(OsStr::new)
+        .collect();
+    if let Some(line) = crate::start_record::snapshot_line(worktree_path) {
+        std::fs::File::create_new(&record.path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
+            .context("write the snapshot's start record")?;
+        args.extend([OsStr::new("-F"), record.path.as_os_str()]);
+    }
+    let snap = snapshot_git(worktree_path, &args, &ident)?;
 
     snapshot_git(worktree_path, &["update-ref", ref_name, &snap], &[])?;
 
@@ -706,16 +716,22 @@ fn transfer_snapshot_to_repo_inner(
     // overwrite semantics of `snapshot_worktree_to_ref`; `--no-tags` avoids
     // pulling unrelated tag refs.
     let refspec = format!("+{ref_name}:{ref_name}");
-    snapshot_git(
-        source_repo,
-        &[
-            OsStr::new("fetch"),
-            OsStr::new("--no-tags"),
-            worktree_path.as_os_str(),
-            OsStr::new(&refspec),
-        ],
-        &[],
-    )?;
+    let mut args = vec![
+        OsStr::new("fetch"),
+        OsStr::new("--no-tags"),
+        // A sandbox can keep `.git` itself closed to git
+        OsStr::new("--no-write-fetch-head"),
+        worktree_path.as_os_str(),
+        OsStr::new(&refspec),
+    ];
+    if let Err(error) = snapshot_git(source_repo, &args, &[]) {
+        // Git before 2.29 rejects the option by name; the error also shows the command, which has it once
+        if error.to_string().matches("no-write-fetch-head").count() < 2 {
+            return Err(error);
+        }
+        args.remove(2);
+        snapshot_git(source_repo, &args, &[])?;
+    }
 
     // Belt-and-suspenders: only succeed once the durable ref resolves in source,
     // so a caller never deletes the worktree without a recoverable snapshot.
@@ -765,6 +781,21 @@ pub fn rehydrate_worktree_from_ref(
     )
 }
 
+/// Remove a leftover `dest` before a rehydrate. A refused or failed removal (a live mount, an inconclusive mount
+/// table) is returned, never worked around: deleting a directory the remover just refused could delete a mount's contents.
+/// The raw delete is kept only for a directory the remover reported clean but that is still there, and only when
+/// the mount table says it is not a mount.
+fn clear_stale_dest(dest: &Path, remove: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    if !dest.exists() {
+        return Ok(());
+    }
+    remove(dest).with_context(|| format!("cannot clear stale {}", dest.display()))?;
+    if dest.exists() && crate::nfs::dest_is_known_unmounted(dest) {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    Ok(())
+}
+
 fn rehydrate_worktree_from_ref_inner(
     dest: &Path,
     source_repo: &Path,
@@ -801,16 +832,13 @@ fn rehydrate_worktree_from_ref_inner(
         }
     };
     // A prior rehydrate may have failed after `worktree add` and left a partial dir; remove it so this attempt starts clean (worktree add fails on an existing path).
-    if dest.exists() {
-        let _ = crate::remove_worktree(dest);
-        if dest.exists() {
-            let _ = std::fs::remove_dir_all(dest);
-        }
-    }
+    clear_stale_dest(dest, |p| crate::remove_worktree(p).map(drop))?;
     // `git worktree add` refuses a path another registration still claims,
     // so scrub `dest`'s stale registration (previously-disposed worktree, or
     // the raw `remove_dir_all` fallback above) before adding.
     crate::git::remove_stale_worktree_registration(source_repo, dest);
+    // `dest` was read from a file that commands can write: git gets no right to it
+    let _prepared = fuigo_sandbox::prepare_worktree_add(source_repo, None);
     snapshot_git(
         source_repo,
         &[
@@ -841,6 +869,22 @@ fn rehydrate_worktree_from_ref_inner(
             return Err(e);
         }
     };
+
+    match snapshot_git(
+        source_repo,
+        &["log", "-1", "--format=%B", snapshot_commit],
+        &[],
+    ) {
+        Ok(message) => crate::start_record::record_start_state(
+            dest,
+            crate::start_record::StartState::Restored {
+                snapshot_message: &message,
+            },
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read the snapshot's start record; apply will merge")
+        }
+    }
 
     // Mirror `WorktreeBuilder::create()` registration so the rehydrated worktree
     // is tracked again after its directory was disposed of. `session_id` is only
@@ -883,6 +927,29 @@ mod tests {
     use super::*;
     use fuigo_test_utils::git::{git_commit_all, init_git_repo};
     use tempfile::TempDir;
+
+    #[test]
+    fn clear_stale_dest_does_not_delete_after_a_refused_removal() {
+        let temp = TempDir::new().unwrap();
+        let dest = temp.path().join("wt");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), "x").unwrap();
+        let err = clear_stale_dest(&dest, |_| anyhow::bail!("refusing: live mount")).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing"));
+        assert!(
+            dest.join("keep.txt").exists(),
+            "a refused removal must not fall through to rm -rf"
+        );
+    }
+
+    #[test]
+    fn clear_stale_dest_removes_a_leftover_the_remover_left_behind() {
+        let temp = TempDir::new().unwrap();
+        let dest = temp.path().join("wt");
+        std::fs::create_dir_all(&dest).unwrap();
+        clear_stale_dest(&dest, |_| Ok(())).unwrap();
+        assert!(!dest.exists());
+    }
 
     #[test]
     fn test_git_reset_hard_command() {

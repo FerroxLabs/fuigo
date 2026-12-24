@@ -54,6 +54,7 @@ fn make_sentinel() -> String {
 /// References resolved only at runtime (e.g. the dispatcher's always-set `FUIGO_HOOK_*` vars) survive the load-time pass.
 ///
 /// Parameter-expansion-modifier forms (`${VAR:-x}`, `${VAR%pat}`, etc.) are ALSO preserved verbatim; see the module docs for why.
+#[cfg(test)]
 pub(crate) fn expand_env_vars_with_extra(input: &str, extra: &HashMap<String, String>) -> String {
     expand_env_vars_with_process_skip(input, extra, &[])
 }
@@ -63,11 +64,23 @@ pub(crate) fn expand_env_vars_with_process_skip(
     extra: &HashMap<String, String>,
     skip_process_env: &[&str],
 ) -> String {
+    expand_env_vars_for_url(input, extra, skip_process_env, true)
+}
+
+/// [`expand_env_vars_with_process_skip`] for an HTTP hook's URL, which leaves this machine: without `may_name_credentials`
+/// a provider or Fuigo credential in the process environment is not expanded and its reference is kept as written. The
+/// hook's own `env` map (`extra`) still resolves.
+pub(crate) fn expand_env_vars_for_url(
+    input: &str,
+    extra: &HashMap<String, String>,
+    skip_process_env: &[&str],
+    may_name_credentials: bool,
+) -> String {
     // P70a (Astra f4 #1, f5 #1, f6): a `$`-run before the first-party name (`$${FUIGO_API_KEY}`, any form) is kept as written, so
     // the `$$` escape cannot turn it into a plain reference that the spawn would then hand the saved key to (a shell
     // reads the kept `$$` as its PID, never as the key).
     fuigo_config::credential_env::expand_keeping_escaped_first_party_references(input, |text| {
-        expand_env_vars_masking_modifiers(text, extra, skip_process_env)
+        expand_env_vars_masking_modifiers(text, extra, skip_process_env, may_name_credentials)
     })
 }
 
@@ -75,6 +88,7 @@ fn expand_env_vars_masking_modifiers(
     input: &str,
     extra: &HashMap<String, String>,
     skip_process_env: &[&str],
+    may_name_credentials: bool,
 ) -> String {
     let sentinel = make_sentinel();
 
@@ -96,7 +110,9 @@ fn expand_env_vars_masking_modifiers(
         if let Some(v) = extra.get(name) {
             return Some(v.clone());
         }
-        if skip_process_env.contains(&name) {
+        if skip_process_env.contains(&name)
+            || (!may_name_credentials && fuigo_secrets::child_env::is_provider_credential(name))
+        {
             return None;
         }
         std::env::var(name).ok()

@@ -109,6 +109,10 @@ const EXPECTED: &[(&str, usize)] = &[
         2,
     ),
     ("crates/codegen/fuigo-hooks/src/event.rs", 3), // R-83 (F4/H1): `("subagentId", "agent_id")` snake_case alias plus 2 test asserts; the value is the child session id (updates.rs, stop_gate.rs) delivered only to hook handlers the user configured for this payload (command, http, MCP tool, prompt, agent), never the machine `agent_id()`.
+    (
+        "crates/codegen/fuigo-hunk-tracker/src/actor/git_trust_tests.rs",
+        1,
+    ), // 1.0.54: `user.email` of a git commit in a temporary test repository. Test only, no body site.
     ("crates/codegen/fuigo-hunk-tracker/src/actor/tests.rs", 3),
     ("crates/codegen/fuigo-hunk-tracker/src/loc/mod.rs", 7),
     ("crates/codegen/fuigo-hunk-tracker/src/loc/tests.rs", 2),
@@ -177,7 +181,7 @@ const EXPECTED: &[(&str, usize)] = &[
     // timer results. CreditLimitRecheck routes its response locally and sends an empty request body.
     // T6 Two pager tab fields route the history effect and its result.
     // TUI/T7: +2 agent-view keys on FetchBtwHistory and BtwHistoryLoaded, for in-process dispatch.
-    ("crates/codegen/fuigo-pager/src/app/actions.rs", 155), // R-83 (F4/H4a): +1 `agent_id: AgentId(0)` in the `Effect::SwitchModel` Debug-redaction test fixture (pager tab index, no body site). u47 MC-03: +2 `agent_id: AgentId` fields of `Effect::CheckHeldMcpServers` / `TaskResult::HeldMcpServers` (in-process pager tab key; the held-server preview is a local config read, no request body). Keep. 1.0.46 rustfmt: +1, the one-line `Effect::FolderTrustClose { agent_id: AgentId, .. }` field now sits on its own line (a reflow of the existing field, no new site). 26-6d: +2 `agent_id` fields of `Effect::SetContextWindow` / `TaskResult::ContextWindowSet` (in-process agent-view key; the request is `session/set_model` with `_meta.contextWindow`, no new identity). R-xs-p12: +2 `agent_id: AgentId` fields of `Effect::PeerRpc` / `Action::PeerRpcDone`: the pager's in-process agent-view key that routes the answer back; the request body is `PeerCall::params` (sessionId, heldId, token, action) and carries no identity. Keep. F5 1.0.41: +3 `agent_id: AgentId` fields of `TaskResult::FolderTrustLoaded` / `FolderTrustClosed` / `Effect::FolderTrustLoad` (in-process AgentId field of a task result or effect; pager tab key, never a request body). F1/F: +2 `agent_id: AgentId` fields in `Effect::ControlScheduler` and `TaskResult::SchedulerControlComplete` route an in-process pager tab. The ACP request serializes only `SchedulerControlRequest` (sessionId and control), without either AgentId.
+    ("crates/codegen/fuigo-pager/src/app/actions.rs", 158), // 1.0.54: +3 `agent_id: AgentId` fields of `Effect::RewindUndo`, `TaskResult::RewindUndoComplete` and `RewindUndoFailed` (in-process pager tab key; the `fuigo/rewind/undo` body is sessionId and run only). Keep. R-83 (F4/H4a): +1 `agent_id: AgentId(0)` in the `Effect::SwitchModel` Debug-redaction test fixture (pager tab index, no body site). u47 MC-03: +2 `agent_id: AgentId` fields of `Effect::CheckHeldMcpServers` / `TaskResult::HeldMcpServers` (in-process pager tab key; the held-server preview is a local config read, no request body). Keep. 1.0.46 rustfmt: +1, the one-line `Effect::FolderTrustClose { agent_id: AgentId, .. }` field now sits on its own line (a reflow of the existing field, no new site). 26-6d: +2 `agent_id` fields of `Effect::SetContextWindow` / `TaskResult::ContextWindowSet` (in-process agent-view key; the request is `session/set_model` with `_meta.contextWindow`, no new identity). R-xs-p12: +2 `agent_id: AgentId` fields of `Effect::PeerRpc` / `Action::PeerRpcDone`: the pager's in-process agent-view key that routes the answer back; the request body is `PeerCall::params` (sessionId, heldId, token, action) and carries no identity. Keep. F5 1.0.41: +3 `agent_id: AgentId` fields of `TaskResult::FolderTrustLoaded` / `FolderTrustClosed` / `Effect::FolderTrustLoad` (in-process AgentId field of a task result or effect; pager tab key, never a request body). F1/F: +2 `agent_id: AgentId` fields in `Effect::ControlScheduler` and `TaskResult::SchedulerControlComplete` route an in-process pager tab. The ACP request serializes only `SchedulerControlRequest` (sessionId and control), without either AgentId.
     ("crates/codegen/fuigo-pager/src/app/agent_view/cta.rs", 3),
     (
         "crates/codegen/fuigo-pager/src/app/agent_view/dock_input_tests.rs",
@@ -220,7 +224,7 @@ const EXPECTED: &[(&str, usize)] = &[
     ("crates/codegen/fuigo-pager/src/app/dispatch/peer.rs", 2), // pager-local tab id / in-process `agent_id` field of a TaskResult or action literal (re-pinned by GATE-HYG after U32 pager work); never a request body. Keep.
     ("crates/codegen/fuigo-pager/src/app/dispatch/prompt.rs", 7),
     ("crates/codegen/fuigo-pager/src/app/dispatch/queue.rs", 5), // R-guard54: +1 `agent_id: AgentId` parameter of `send_held_side_question` (d52be8ca, P193): the pager-local tab id, passed in-process to `start_side_question`; not the machine id. Keep.
-    ("crates/codegen/fuigo-pager/src/app/dispatch/rewind.rs", 9), // LEFTOVERS: +1 `agent_id: AgentId` parameter of `start_forced` (the TUI /rewind files restore); pager-local tab id, passed in-process; never a request body. Keep. Earlier: pager-local tab id / in-process `agent_id` field of a TaskResult or action literal (re-pinned by GATE-HYG after U32 pager work); never a request body. Keep.
+    ("crates/codegen/fuigo-pager/src/app/dispatch/rewind.rs", 11), // 1.0.54: +2, the same tab key in the `RewindUndo` effect literal and as a parameter of its result handler. Keep. LEFTOVERS: +1 `agent_id: AgentId` parameter of `start_forced` (the TUI /rewind files restore); pager-local tab id, passed in-process; never a request body. Keep. Earlier: pager-local tab id / in-process `agent_id` field of a TaskResult or action literal (re-pinned by GATE-HYG after U32 pager work); never a request body. Keep.
     ("crates/codegen/fuigo-pager/src/app/dispatch/router.rs", 19), // 26-6d: the `Effect::SetContextWindow` constructor repeats the in-process `agent_id`; no body site
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/session/fork.rs",
@@ -291,8 +295,8 @@ const EXPECTED: &[(&str, usize)] = &[
     ),
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/rewind.rs",
-        22,
-    ), // 1.0.42: +1 `agent_id: id` in a TaskResult test literal (pager-local tab id, in-process, never a request body). Keep. LEFTOVERS: +8 `agent_id:` fields of `TaskResult::RewindExecuteComplete` test literals and `files_response` fixtures (rewind files restore); pager-local tab id, in-process, no body. Keep. Earlier: pager-local tab id / in-process `agent_id` field of a TaskResult or action literal (re-pinned by GATE-HYG after U32 pager work); never a request body. Keep.
+        31,
+    ), // 1.0.54: +9 `agent_id: id` in rewind test literals (pager-local tab id, in-process, never a request body). Keep. 1.0.42: +1 `agent_id: id` in a TaskResult test literal (pager-local tab id, in-process, never a request body). Keep. LEFTOVERS: +8 `agent_id:` fields of `TaskResult::RewindExecuteComplete` test literals and `files_response` fixtures (rewind files restore); pager-local tab id, in-process, no body. Keep. Earlier: pager-local tab id / in-process `agent_id` field of a TaskResult or action literal (re-pinned by GATE-HYG after U32 pager work); never a request body. Keep.
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/router.rs",
         1,
@@ -359,7 +363,8 @@ const EXPECTED: &[(&str, usize)] = &[
     // R-404: +3 in-process tab keys in the SessionLoaded, BtwHistoryLoaded, and reconnect outcome fixtures.
     // REM/R3 s10: +2 in-process tab keys in the restored-plan-review reconnect test's `AgentLoadOutcome` literals.
     // REM/R3 s13: +2 in-process tab keys in the plan-turn reload test's `SessionLoaded` and `AgentLoadOutcome` literals.
-    ("crates/codegen/fuigo-pager/src/app/event_loop.rs", 20), // R-415: +4 `agent_id` fields in the lost-history reconnect test literals (pager-local tab id, in-process, never a request body). P66 (97efd30a) deleted the dead local-workspace feature; pager-local, no body site (re-pinned by P54-K, R080 §11)
+    // +1 in-process tab key in the `AgentLoadOutcome` literal of the reconnect test for an owed folder-trust reload.
+    ("crates/codegen/fuigo-pager/src/app/event_loop.rs", 21), // R-415: +4 `agent_id` fields in the lost-history reconnect test literals (pager-local tab id, in-process, never a request body). P66 (97efd30a) deleted the dead local-workspace feature; pager-local, no body site (re-pinned by P54-K, R080 §11)
     ("crates/codegen/fuigo-pager/src/app/external_editor.rs", 10),
     (
         "crates/codegen/fuigo-pager/src/app/folder_trust_reload.rs",
@@ -524,7 +529,7 @@ const EXPECTED: &[(&str, usize)] = &[
         "crates/codegen/fuigo-shell/src/managed_config/supervisor.rs",
         4,
     ),
-    ("crates/codegen/fuigo-shell/src/managed_config/tests.rs", 27), // u46-w3fix: +3 are the `deployment_id`, `team_id` and marker `principal` of test `apply_under_lock_refuses_to_replace_the_policy_when_the_floor_cannot_be_persisted` (signed payload and marker written to a temp home, parsed, never sent; same class as dfix5-3). 1.0.46 rustfmt: +2, the `deployment_id: None` / `team_id: None` fields of the existing one-line `withdrawn` test `ManagedConfigResponse` now sit on their own lines (a reflow, no new site; parsed, never sent). review R06/R07: +3 test markers and a test `ManagedConfigResponse` (`principal`, `deployment_id: None`, `team_id`), parsed, never sent. P147: +2 are `deployment_id: None` / `team_id: None` in a test `ManagedConfigResponse` (a FluxRouter response being parsed, not a body Fuigo sends). P167: +1 is the `team_id` of a local test login written to a temp `FUIGO_AUTH_PATH` file (read back, never sent). dfix5-3: +3 are the `deployment_id`, `team_id` and marker `principal` of a test payload applied to a temp home (parsed, never sent).
+    ("crates/codegen/fuigo-shell/src/managed_config/tests.rs", 33), // 1.0.54: +6 are the `deployment_id: None` / `team_id: None` fields of three test `ManagedConfigResponse`s (parsed, never sent). u46-w3fix: +3 are the `deployment_id`, `team_id` and marker `principal` of test `apply_under_lock_refuses_to_replace_the_policy_when_the_floor_cannot_be_persisted` (signed payload and marker written to a temp home, parsed, never sent; same class as dfix5-3). 1.0.46 rustfmt: +2, the `deployment_id: None` / `team_id: None` fields of the existing one-line `withdrawn` test `ManagedConfigResponse` now sit on their own lines (a reflow, no new site; parsed, never sent). review R06/R07: +3 test markers and a test `ManagedConfigResponse` (`principal`, `deployment_id: None`, `team_id`), parsed, never sent. P147: +2 are `deployment_id: None` / `team_id: None` in a test `ManagedConfigResponse` (a FluxRouter response being parsed, not a body Fuigo sends). P167: +1 is the `team_id` of a local test login written to a temp `FUIGO_AUTH_PATH` file (read back, never sent). dfix5-3: +3 are the `deployment_id`, `team_id` and marker `principal` of a test payload applied to a temp home (parsed, never sent).
     ("crates/codegen/fuigo-shell/src/relay/sync.rs", 14), // P77: the relay-sync `initialize` `_meta.hostname`, gated by `relay_initialize_meta` (parameter, key, removal), and its tests (`hostname` and "agentId" fixtures); 1 is the pre-P77 session-scoped "agentId"
     // R-388: typed email goes only to the pinned Members OTP and verify operations.
     // The verification type literal and the inbound verified email account for the other two hits.
@@ -761,7 +766,8 @@ const EXPECTED: &[(&str, usize)] = &[
     ("crates/codegen/fuigo-workspace/src/hub_auth/mod.rs", 20), // audit X1-F5: +1 `"user_id": "u1"` in a unit-test auth.json fixture for the hub-session-token credential test; no body site | P70a (R087): +1 is the quoted field name `"user_id"` in `AuthEntry`'s hand-written redacting `Debug`, +1 is `"user_id": "p70-user"` in a unit-test JSON fixture; no body site | P47 (d429c380) deleted a loopback test whose auth.json fixture quoted "user_id"; local file read, no body site (re-pinned by P54-K, R080 §11)
     (
         "crates/codegen/fuigo-workspace/src/hub_auth/proactive_tests.rs",
-        2,
+        // +1 `"user_id": "u1"` in a unit-test auth.json fixture (`write_entry`); a local file, no body site.
+        3,
     ),
     (
         "crates/codegen/fuigo-workspace/src/permission/auto_mode/mod.rs",
@@ -808,6 +814,14 @@ const EXPECTED: &[(&str, usize)] = &[
         "crates/codegen/fuigo-workspace/src/upload/environment.rs",
         12,
     ), // 7 `user_id` tokens (R063). P71v2 (R073): +1, a test's key list asserting "user_id" is null for a third-party proxy. P77: +3 `hostname` (`$HOSTNAME`) of the workspace environment upload (field, parameter, a test key) and, s20 restack, +1 `"hostname"` in that same P71v2 key list. The record is gated since P71v2: `for_method` nulls `hostname`, `server_id`, `user_id`, `principal_id` for a storage proxy that is not FluxRouter-operated (R082 s20 addendum)
+    (
+        "crates/codegen/fuigo-workspace/src/worktree/apply_tests.rs",
+        1,
+    ), // 1.0.54: the `user.email` git setting of a test repository; never sent.
+    (
+        "crates/codegen/fuigo-workspace/tests/sandboxed_git_e2e.rs",
+        1,
+    ), // 1.0.54: the `user.email` git setting of a test repository; never sent.
     ("crates/common/fuigo-computer-hub-core/src/local.rs", 1),
     ("crates/common/fuigo-computer-hub-core/src/registry.rs", 1),
     ("crates/common/fuigo-computer-hub-core/src/remote.rs", 2),

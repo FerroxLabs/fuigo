@@ -344,7 +344,7 @@ async fn tool_output_is_scrubbed_of_sent_credentials_and_clipped() {
 }
 
 /// A hook model that is slow or offline is a failure within the hook's timeout: the call goes ahead, or is refused when
-/// the hook says `onFailure: "block"`, and the next hook run works.
+/// the hook says `onFailure: "block"`, and the next hook run works. A call that was sent is counted as cut.
 #[tokio::test(flavor = "current_thread")]
 async fn a_slow_or_offline_model_fails_within_the_timeout() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -358,7 +358,20 @@ async fn a_slow_or_offline_model_fails_within_the_timeout() {
             let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let slow = format!("http://{}/v1", silent.local_addr().unwrap());
             let offline = fuigo_test_support::refused_loopback_url();
-            for (session, url) in [("h2-slow", slow), ("h2-offline", offline)] {
+            // The connection closes early: fewer bytes than announced.
+            let broken = MockInferenceServer::start().await.expect("mock server");
+            for _ in 0..2 {
+                let event = fuigo_test_support::SseEvent::data("{}");
+                let mut reply = fuigo_test_support::ScriptedResponse::sse(vec![event]);
+                let length = ("content-length".into(), "1000000".into());
+                reply.headers.push(length);
+                broken.enqueue_response("/v1/chat/completions", reply);
+            }
+            for (session, url, sent) in [
+                ("h2-slow", slow, true),
+                ("h2-broken", broken.url(), true),
+                ("h2-offline", offline, false),
+            ] {
                 for on_failure in ["continue", "block"] {
                     let prompt = serde_json::json!({
                         "type": "prompt", "prompt": "ok?", "timeout": 2, "onFailure": on_failure,
@@ -386,6 +399,9 @@ async fn a_slow_or_offline_model_fails_within_the_timeout() {
                         "{session}: {:?}",
                         result.decision
                     );
+                    let usage = actor.chat_state_handle.try_get_session_usage().await;
+                    let totals = usage.expect("session usage").totals;
+                    assert_eq!(totals.is_only_cut(), sent, "{session}: {totals:?}");
                 }
             }
             server.set_response(PROMPT_OK);
@@ -397,6 +413,8 @@ async fn a_slow_or_offline_model_fails_within_the_timeout() {
                 "{:?}",
                 result.results
             );
+            let usage = actor.chat_state_handle.try_get_session_usage().await;
+            assert_eq!(usage.expect("session usage").totals.cut, None);
         })
         .await;
 }

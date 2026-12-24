@@ -109,9 +109,9 @@ fn finish_transcript(app: &mut AppView, id: fuigo_pager::app::agent::AgentId, ou
         }
         return;
     }
-    let path = std::env::temp_dir().join(format!("fuigo-transcript-{}.ansi", uuid::Uuid::new_v4()));
-    match std::fs::write(&path, out) {
-        Ok(()) => {
+    let name = format!("fuigo-transcript-{}.ansi", uuid::Uuid::new_v4());
+    match fuigo_pager::clipboard::write_private_temp_file(&name, &out) {
+        Ok(path) => {
             app.pending_pager_path = Some(path);
             app.pending_pager_ansi = true;
         }

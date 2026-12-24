@@ -72,6 +72,13 @@ pub trait AsyncFileSystem: Send + Sync {
         ))
     }
 
+    /// Asked before a tool reads `path` from the local disk because this file system cannot serve the read. The
+    /// sandbox's wrapper refuses here what it refuses everywhere else.
+    fn check_direct_read(&self, path: &Path) -> Result<(), ComputerError> {
+        let _ = path;
+        Ok(())
+    }
+
     async fn write_file(&self, path: &Path, data: &[u8]) -> Result<(), ComputerError>;
 
     /// [`Self::write_file`], then what the write left at `path` (R-42). The local backend takes it from the write

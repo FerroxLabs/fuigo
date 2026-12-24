@@ -15,9 +15,11 @@ rustc-hash = { workspace = true }
 gix = { workspace = true, features = ["status", "index", "parallel"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 fuigo-gix-status = { workspace = true }
+fuigo-sandbox = { path = "../fuigo-sandbox", default-features = false }
 fuigo-tty-utils = { workspace = true }
 serde_json = { workspace = true }
 similar = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }

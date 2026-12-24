@@ -61,6 +61,10 @@ pub struct ProviderStatus {
     pub env_keys: Vec<EnvKey>,
     /// An OIDC issuer or an external auth command is configured.
     pub sso_configured: bool,
+    /// The API base is Flux Router's own, so a saved key is a Flux account key.
+    pub flux_operated: bool,
+    /// The Flux row opens the browser sign-in (see `flux_signin::available`).
+    pub flux_browser_signin: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,6 +96,8 @@ pub enum PickerChoice {
     Sso,
     /// Remove a signed-in subscription from this machine. Offered in the `/login` modal only.
     SignOut(SubscriptionProvider),
+    /// Remove the saved Flux key from this machine. Offered in the `/login` modal only.
+    SignOutFlux,
     /// "Quit" on first run, "Cancel" in the modal.
     Exit,
 }
@@ -140,13 +146,43 @@ impl ProviderStatus {
             subscriptions: catalog::signed_in(home),
             env_keys,
             sso_configured,
+            flux_operated: false,
+            flux_browser_signin: false,
         }
     }
 
     /// The real home and process environment.
     pub fn current(sso_configured: bool) -> Self {
         let home = fuigo_dirs::resolve_fuigo_home().unwrap_or_default();
-        Self::collect(&home, |name| std::env::var(name).ok(), sso_configured)
+        let status = Self::collect(&home, |name| std::env::var(name).ok(), sso_configured);
+        match crate::config::load_agent_config_disk_only() {
+            Ok(config) => status.with_config(&config),
+            Err(_) => status,
+        }
+    }
+
+    /// [`Self::current`] with a config the caller already holds, so a hot path does not reload it.
+    pub fn current_with(sso_configured: bool, config: &crate::agent::config::Config) -> Self {
+        let home = fuigo_dirs::resolve_fuigo_home().unwrap_or_default();
+        Self::collect(&home, |name| std::env::var(name).ok(), sso_configured).with_config(config)
+    }
+
+    fn with_config(mut self, config: &crate::agent::config::Config) -> Self {
+        self.flux_operated = fuigo_extra_ca::fluxrouter::is_fluxrouter_operated_url(
+            &config.endpoints.fuigo_api_base_url,
+        );
+        self.flux_browser_signin = crate::auth::flux_signin::available(config);
+        self
+    }
+
+    /// A saved key, as every surface names it: "Flux account ••••1234" on Flux Router's own API,
+    /// "key ••••1234" on any other base.
+    fn saved_key_label(&self, masked: &str) -> String {
+        if self.flux_operated {
+            format!("Flux account {masked}")
+        } else {
+            format!("key {masked}")
+        }
     }
 
     pub fn flux_ready(&self) -> bool {
@@ -239,7 +275,9 @@ impl ProviderStatus {
     pub fn connections(&self) -> Vec<Connection> {
         let mut out = Vec::new();
         let (ready, state) = match &self.flux {
-            FluxState::Saved { masked } => (true, format!("ready: key {masked}")),
+            FluxState::Saved { masked } => {
+                (true, format!("ready: {}", self.saved_key_label(masked)))
+            }
             FluxState::Env { env_var, masked } => (
                 true,
                 format!("ready: {env_var} {masked} in your environment"),
@@ -303,9 +341,10 @@ impl ProviderStatus {
             FluxState::Env { env_var, masked } => {
                 format!("Use {env_var} from your environment {masked}")
             }
-            FluxState::Saved { masked } => {
-                format!("Flux Router: one key, every model (recommended)  key {masked}")
-            }
+            FluxState::Saved { masked } => format!(
+                "Flux Router: one key, every model (recommended)  {}",
+                self.saved_key_label(masked)
+            ),
             FluxState::NotSet => "Flux Router: one key, every model (recommended)".to_string(),
         };
         let sub_label =
@@ -349,6 +388,17 @@ impl ProviderStatus {
                     label: format!("Sign out of {}", signed.provider.label()),
                 });
             }
+            if matches!(self.flux, FluxState::Saved { .. }) {
+                rows.push(PickerRow {
+                    choice: PickerChoice::SignOutFlux,
+                    label: if self.flux_operated {
+                        "Sign out of Flux"
+                    } else {
+                        "Remove saved key"
+                    }
+                    .to_string(),
+                });
+            }
         }
         rows.push(PickerRow {
             choice: PickerChoice::Exit,
@@ -369,7 +419,9 @@ impl ProviderStatus {
                 PickerChoice::Xai => "fuigo login --provider xai",
                 PickerChoice::ProviderKey => "fuigo login --provider openai|anthropic|google|...",
                 PickerChoice::Sso => "fuigo login --provider sso",
-                PickerChoice::SignOut(_) | PickerChoice::Exit => continue,
+                PickerChoice::SignOut(_) | PickerChoice::SignOutFlux | PickerChoice::Exit => {
+                    continue;
+                }
             };
             n += 1;
             out.push_str(&format!("  {n}. {}\n     {cmd}\n", row.label));
@@ -860,5 +912,40 @@ mod tests {
         assert!(!text.contains("OAuth2 issuer"));
         // The upstream product name, built from parts so this guard adds no line naming it to the tree.
         assert!(!text.contains(concat!("Grok", " Build")) && !text.contains("grok.com"));
+    }
+
+    /// A saved key is a "Flux account" only on Flux Router's own API; the modal can remove it.
+    #[test]
+    fn a_saved_key_is_a_flux_account_on_flux_and_can_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::auth::store_api_key(dir.path(), "sk\x2dflux-abcdefgh-1234").unwrap();
+        let mut status = ProviderStatus::collect(dir.path(), none, false);
+        assert!(!choices(&status, false).contains(&PickerChoice::SignOutFlux));
+        let modal = status.picker_rows(true);
+        let n = modal.len();
+        assert_eq!(modal[n - 2].choice, PickerChoice::SignOutFlux);
+        assert_eq!(modal[n - 2].label, "Remove saved key");
+        assert!(
+            modal[0]
+                .label
+                .ends_with("key \u{2022}\u{2022}\u{2022}\u{2022}1234")
+        );
+        status.flux_operated = true;
+        let modal = status.picker_rows(true);
+        assert_eq!(modal[n - 2].label, "Sign out of Flux");
+        assert!(
+            modal[0]
+                .label
+                .ends_with("Flux account \u{2022}\u{2022}\u{2022}\u{2022}1234"),
+            "{}",
+            modal[0].label
+        );
+        assert_eq!(
+            status.connections()[0].state,
+            "ready: Flux account \u{2022}\u{2022}\u{2022}\u{2022}1234"
+        );
+        let empty = tempfile::tempdir().unwrap();
+        let unset = ProviderStatus::collect(empty.path(), none, false);
+        assert!(!choices(&unset, true).contains(&PickerChoice::SignOutFlux));
     }
 }

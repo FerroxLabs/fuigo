@@ -6,7 +6,7 @@ Fuigo reads settings from config files, environment variables, and CLI flags. Th
 
 ## Precedence
 
-Settings resolve highest-priority first:
+Settings resolve highest-priority first. One rule comes before the list: a key marked `pin` in the [configuration reference](26-config-reference.md) that is set in `requirements.toml` or MDM also beats flags and environment variables.
 
 1. **CLI flags** (e.g. `--yolo`, `--model`, `--sandbox`)
 2. **Environment variables** (e.g. `FUIGO_API_KEY`, `FUIGO_MEMORY`)

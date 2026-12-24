@@ -208,11 +208,13 @@ impl fuigo_tool_runtime::Tool for GlobTool {
         let resources = shared_resources(&ctx)?;
 
         let cwd = crate::types::tool_metadata::resolve_cwd(&ctx, &resources).await?;
-        let (display_cwd, deny_read_globs) = {
+        let (display_cwd, deny_read_globs, env_policy) = {
             let res = resources.lock().await;
             (
                 res.get::<DisplayCwd>().map(|d| d.0.clone()),
                 crate::types::resources::deny_read_globs_for_call(&ctx, &res),
+                res.get::<crate::types::resources::SearchEnvPolicy>()
+                    .map(|p| p.0.clone()),
             )
         };
 
@@ -251,7 +253,8 @@ impl fuigo_tool_runtime::Tool for GlobTool {
         //   rg --files --glob='!.git/*' --hidden --glob=<pattern> <search_dir>
         let rg_exec = rg_path()?;
         let mut cmd = Command::new(rg_exec);
-        cmd.arg("--files")
+        cmd.arg("--no-config")
+            .arg("--files")
             .arg("--glob=!.git/*")
             .arg("--hidden")
             .arg("--glob")
@@ -275,7 +278,7 @@ impl fuigo_tool_runtime::Tool for GlobTool {
             // Cached descriptor, not `Stdio::null()`: an unlinked `/dev/null`
             // must not fail the spawn.
             .stderr(fuigo_tty_utils::null_stdio());
-        crate::util::detach_search_command(&mut cmd);
+        crate::util::detach_search_command(&mut cmd, env_policy.as_ref());
 
         #[allow(clippy::disallowed_methods)] // search helper, waited on below
         let mut child = match cmd.spawn() {
@@ -438,6 +441,36 @@ mod tests {
         let mut resources = Resources::new();
         resources.insert(Cwd(cwd.to_path_buf()));
         resources
+    }
+
+    /// The user's own ripgrep configuration file does not change what the tool runs.
+    #[tokio::test]
+    async fn the_users_ripgrep_config_is_not_read() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("file.txt"), "text\n").unwrap();
+        let config = tmp.path().join("ripgreprc");
+        std::fs::write(&config, "--no-such-flag\n").unwrap();
+        let policy = crate::util::ShellEnvironmentPolicy {
+            set: [(
+                "RIPGREP_CONFIG_PATH".to_string(),
+                config.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mut resources = test_resources(tmp.path());
+        resources.insert(crate::types::resources::SearchEnvPolicy(policy));
+        let output = fuigo_tool_runtime::Tool::run(
+            &GlobTool,
+            test_ctx(resources.into_shared()),
+            GlobInput {
+                pattern: "*.txt".to_string(),
+                path: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.count, 1);
     }
 
     #[test]

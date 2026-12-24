@@ -264,6 +264,20 @@ impl GitConfigEnv {
     }
 }
 
+/// The user's global git config files that exist (`$GIT_CONFIG_GLOBAL`, else `$XDG_CONFIG_HOME/git/config` or
+/// `~/.config/git/config`, and `~/.gitconfig`): git stops on one it cannot read, so a profile that hides the home grants
+/// these for reading.
+// shortcut: files they `include` are not followed; grant those too if users report git failing on an include.
+pub(crate) fn global_git_configs() -> Vec<PathBuf> {
+    let home = fuigo_dirs::home_dir();
+    GitConfigEnv::from_host()
+        .global_configs(home.as_deref())
+        .0
+        .into_iter()
+        .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_file()))
+        .collect()
+}
+
 /// Where git's system config lives across the usual installs: the distribution's, Homebrew's
 /// (Apple silicon and Intel) and Apple's command-line tools and Xcode.
 const SYSTEM_CONFIG_CANDIDATES: &[&str] = &[
@@ -350,7 +364,7 @@ pub(crate) fn fold_dots(path: &Path) -> PathBuf {
 /// The canonical spelling of `path` as the kernel resolves it: its longest existing prefix
 /// canonicalised (symlinks resolved before a following `..`, as the kernel does), the rest
 /// appended and folded, so a path that does not exist yet is spelled as it will be seen.
-pub(crate) fn canonical_path(path: &Path) -> PathBuf {
+pub fn canonical_path(path: &Path) -> PathBuf {
     canonical_path_within(path, SYMLINK_HOPS)
 }
 
@@ -412,6 +426,83 @@ pub(crate) fn denies(entries: &[GitProtectedPath], path: &Path) -> bool {
     })
 }
 
+/// Where git keeps the metadata of the repository a command run in a folder uses, found only when its layout proves the
+/// metadata belongs to that checkout ([`git_layout`]). The profiles grant these, so a command can commit from a
+/// subfolder, a linked worktree or a submodule, and a strict launch there can read the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitLayout {
+    /// The working tree's top folder.
+    pub top: PathBuf,
+    /// The checkout's own git directory: the index, HEAD and, for a linked worktree, its per-worktree state.
+    pub git_dir: PathBuf,
+    /// The objects, refs and shared config (`git_dir` itself except in a linked worktree).
+    pub common_dir: PathBuf,
+    /// For a submodule: the enclosing repository's `.git` directory, whose index records it.
+    pub superproject_git_dir: Option<PathBuf>,
+}
+
+/// The repository whose working tree holds `workspace` ([`GitLayout`]). A `.git` file is checkout data that anything able
+/// to write the folder could have planted, so its pointer is followed only to a linked worktree's git directory
+/// (`<common>/worktrees/<id>`, whose `gitdir` file points back at this `.git`) or a submodule's (under the `modules`
+/// folder of an enclosing repository's `.git` directory). A repository at the home or the filesystem root, a linked
+/// `.git`, and every other shape give `None`.
+pub(crate) fn git_layout(workspace: &Path, user_home: Option<&Path>) -> Option<GitLayout> {
+    let ws = canonical_path(workspace);
+    let top = ws
+        .ancestors()
+        .find(|dir| dir.join(".git").symlink_metadata().is_ok())?
+        .to_path_buf();
+    if top.parent().is_none()
+        || user_home.is_some_and(|home| canonical_path(home).starts_with(&top))
+    {
+        return None;
+    }
+    let dot_git = top.join(".git");
+    let meta = dot_git.symlink_metadata().ok()?;
+    if meta.is_dir() {
+        return Some(GitLayout {
+            git_dir: dot_git.clone(),
+            common_dir: dot_git,
+            top,
+            superproject_git_dir: None,
+        });
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let mut scan = GitScan::default();
+    let git_dir = scan.pointer_target(&dot_git, &top, Some("gitdir: "))?;
+    if let Some(common) = scan.pointer_target(&git_dir.join("commondir"), &git_dir, None) {
+        let back = read_git_file(&git_dir.join("gitdir")).ok()??;
+        let back = back.split('\n').next()?.trim_end_matches(['\r', '\n']);
+        if canonical_path(&git_dir.join(back)) != dot_git
+            || git_dir.parent() != Some(common.join("worktrees").as_path())
+        {
+            return None;
+        }
+        return Some(GitLayout {
+            top,
+            git_dir,
+            common_dir: common,
+            superproject_git_dir: None,
+        });
+    }
+    let superproject = top
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join(".git"))
+        .find(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))?;
+    if !git_dir.starts_with(superproject.join("modules")) {
+        return None;
+    }
+    Some(GitLayout {
+        top,
+        common_dir: git_dir.clone(),
+        git_dir,
+        superproject_git_dir: Some(superproject),
+    })
+}
+
 /// The git entries of the workspace's repository (module doc).
 pub(crate) fn git_entries_in(
     ws: &Path,
@@ -419,6 +510,16 @@ pub(crate) fn git_entries_in(
     write_roots: &[PathBuf],
     env: &GitConfigEnv,
 ) -> GitEntries {
+    // Launched below a repository's top folder: its metadata is the workspace's, and the workspace profile grants it
+    let top;
+    let ws = if ws.join(".git").symlink_metadata().is_err()
+        && let Some(layout) = git_layout(ws, user_home)
+    {
+        top = layout.top;
+        top.as_path()
+    } else {
+        ws
+    };
     let mut scan = GitScan {
         user_home: user_home.map(Path::to_path_buf),
         ..GitScan::default()

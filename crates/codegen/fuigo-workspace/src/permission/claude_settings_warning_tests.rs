@@ -109,3 +109,158 @@ fn a_settings_file_in_a_directory_that_denies_search_warns() {
     assert!(w.iter().all(|n| n.contains("could not be read")), "{w:?}");
     assert!(w.iter().any(|n| n.contains("settings.json")), "{w:?}");
 }
+
+/// A trusted project whose `.fuigo/config.toml` holds `config` (and no Claude settings).
+fn fuigo_project(config: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::create_dir(dir.path().join(".fuigo")).unwrap();
+    std::fs::write(dir.path().join(".fuigo/config.toml"), config).unwrap();
+    dir
+}
+
+#[test]
+fn a_project_config_that_is_not_valid_toml_warns_that_its_rules_did_not_load() {
+    let dir = fuigo_project("[permission\ndeny = [\"Bash(rm:*)\"]\n");
+    let w = mine(&dir, true);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("config.toml"), "{w:?}");
+    assert!(w[0].contains("could not be loaded"), "{w:?}");
+    assert!(w[0].contains("did not load"), "{w:?}");
+    assert!(
+        !w[0].contains("Bash(rm"),
+        "the parser's quoted source line is not repeated: {w:?}"
+    );
+    // An untrusted project's config is not read, so it cannot warn either.
+    assert!(mine(&dir, false).is_empty());
+}
+
+#[test]
+fn a_project_config_rule_that_does_not_parse_or_never_matches_warns() {
+    let dir = fuigo_project(
+        "[permission]\ndeny = [\"Bogus(x)\", \"Read([bad)\", \"Bash(rm:*)\", \"Read(src/**)\"]\n",
+    );
+    let w = mine(&dir, true);
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(
+        w.iter()
+            .any(|n| n.contains("1 permission rule in") && n.contains("`Bogus(x)`")),
+        "{w:?}"
+    );
+    assert!(
+        w.iter().any(|n| n.contains("deny rule Read([bad)")
+            && n.contains("invalid path pattern")
+            && n.contains("matches nothing")),
+        "{w:?}"
+    );
+    assert!(
+        !w.iter()
+            .any(|n| n.contains("Bash(rm:*)") || n.contains("src/**")),
+        "{w:?}"
+    );
+}
+
+#[test]
+fn a_claude_settings_path_rule_with_an_invalid_pattern_warns_and_others_stay_quiet() {
+    let dir = project(
+        r#"{"permissions":{"deny":["Edit([x)","Grep(**/*.rs)","Bash(echo [)"],"allow":["Read(src/**)"]}}"#,
+    );
+    let w = mine(&dir, true);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("deny rule Edit([x)"), "{w:?}");
+    assert!(w[0].contains("settings.json"), "{w:?}");
+}
+
+#[test]
+fn command_line_rules_that_are_skipped_or_never_match_are_noted() {
+    let deny = [
+        "Bogus(rm)".to_string(),
+        "Read([x)".to_string(),
+        "Bash(rm:*)".to_string(),
+    ];
+    let notes = crate::permission::resolution::cli_rule_notes(&["NotebookEdit".to_string()], &deny);
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(
+        notes[0].starts_with("2 permission rules on the command line did not load"),
+        "{notes:?}"
+    );
+    assert!(notes[0].contains("--deny `Bogus(rm)`"), "{notes:?}");
+    assert!(notes[0].contains("--allow `NotebookEdit`"), "{notes:?}");
+    assert!(
+        notes[1].contains("deny rule Read([x) on the command line"),
+        "{notes:?}"
+    );
+    assert!(
+        crate::permission::resolution::cli_rule_notes(&[], &["Bash(rm:*)".to_string()]).is_empty()
+    );
+}
+
+/// The managed config and requirements layers' `[permission]` rules warn like a config file's: a rule that does not
+/// parse, a path rule that never matches, a section that is not valid, each naming its file; good rules stay quiet.
+#[test]
+fn managed_and_requirements_layers_warn_like_config_files() {
+    let toml = |text: &str| -> toml::Value { toml::from_str(text).unwrap() };
+    let managed = [fuigo_config::ManagedConfigLayer {
+        value: toml("[permission]\ndeny = [\"Bogus(x)\", \"Bash(rm:*)\"]\n"),
+        path: "/etc/fuigo/managed_config.toml".into(),
+        is_system: true,
+    }];
+    let requirements = [
+        fuigo_config::RequirementsLayer {
+            value: toml("[permission]\ndeny = [\"Edit([bad)\", \"Read(src/**)\"]\n"),
+            source: fuigo_config::RequirementsSource::File("/h/.fuigo/requirements.toml".into()),
+            is_system: false,
+        },
+        fuigo_config::RequirementsLayer {
+            value: toml("[permission]\nrules = 3\n"),
+            source: fuigo_config::RequirementsSource::Mdm,
+            is_system: true,
+        },
+    ];
+    let w = crate::permission::resolution::admin_permission_warnings(&managed, &requirements);
+    assert_eq!(w.len(), 3, "{w:?}");
+    assert!(
+        w[0].starts_with(
+            "1 permission rule in /etc/fuigo/managed_config.toml did not load: `Bogus(x)`"
+        ),
+        "{w:?}"
+    );
+    assert!(
+        w[1].contains(
+            "deny rule Edit([bad) in /h/.fuigo/requirements.toml has an invalid path pattern"
+        ),
+        "{w:?}"
+    );
+    assert!(
+        w[2].contains(fuigo_config::MDM_REQUIREMENTS_SOURCE),
+        "{w:?}"
+    );
+    assert!(
+        crate::permission::resolution::admin_permission_warnings(&managed[..0], &requirements[..0])
+            .is_empty()
+    );
+}
+
+/// A user-tier managed config or requirements file that does not load is dropped by the loader: say so, naming it.
+#[test]
+fn a_user_managed_or_requirements_file_that_does_not_load_warns() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(crate::permission::resolution::user_admin_file_warnings(home.path()).is_empty());
+    std::fs::write(home.path().join("managed_config.toml"), "[permission\n").unwrap();
+    std::fs::write(home.path().join("requirements.toml"), "deny = [\n").unwrap();
+    let w = crate::permission::resolution::user_admin_file_warnings(home.path());
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(
+        w[0].contains("managed_config.toml could not be loaded"),
+        "{w:?}"
+    );
+    assert!(
+        w[1].contains("requirements.toml could not be loaded"),
+        "{w:?}"
+    );
+    assert!(
+        w.iter()
+            .all(|n| n.ends_with("so its permission rules did not load.")),
+        "{w:?}"
+    );
+}

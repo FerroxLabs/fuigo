@@ -407,7 +407,7 @@ pub(super) fn dispatch_dashboard_attach(
                     let is_conversation = e.origin.kind == "conversation";
                     (
                         // Conversation rows have no cwd to re-home into.
-                        (!is_conversation).then(|| std::path::PathBuf::from(&e.cwd)),
+                        (!is_conversation).then(|| fuigo_paths::path_from_key(&e.cwd)),
                         is_conversation,
                     )
                 })
@@ -2291,7 +2291,7 @@ fn delete_dashboard_row(
                 app.show_toast("No session history to delete");
                 return vec![];
             };
-            let cwd = agent.session.cwd.display().to_string();
+            let cwd = fuigo_paths::path_key(&agent.session.cwd);
             app.show_toast("Deleting session\u{2026}");
             vec![Effect::DeleteSession {
                 source: "current".into(),

@@ -101,6 +101,12 @@ pub trait StorageConfig {
     fn proxy_http_client(&self) -> Option<reqwest::Client> {
         None
     }
+    /// Retry policy of the proxy-mode `StorageClient`. The default is the full conservative ladder, for callers with no
+    /// retry of their own (feedback, traces); the upload queue worker, which retries the whole item itself, asks for
+    /// `RetryConfig::nested_in_queue`.
+    fn proxy_retry_config(&self) -> crate::storage_client::RetryConfig {
+        crate::storage_client::RetryConfig::conservative()
+    }
 }
 
 /// Uploads bytes to cloud storage at the specified path.
@@ -166,6 +172,7 @@ pub async fn upload_bytes<C: StorageConfig>(
                 config.proxy_credentials(),
                 config.proxy_attribution(),
                 config.proxy_http_client(),
+                config.proxy_retry_config(),
             )
             .await
         }
@@ -304,6 +311,7 @@ pub async fn upload_file<C: StorageConfig>(
                 config.proxy_credentials(),
                 config.proxy_attribution(),
                 config.proxy_http_client(),
+                config.proxy_retry_config(),
             )
             .await
         }
@@ -455,9 +463,20 @@ async fn upload_file_via_proxy(
     credentials: Option<Arc<dyn AuthCredentialProvider>>,
     attribution: Option<Arc<dyn Auth401AttributionCallback>>,
     http_client: Option<reqwest::Client>,
+    retry: crate::storage_client::RetryConfig,
 ) -> anyhow::Result<String> {
-    use crate::storage_client::{MultipartUploadOptions, RetryConfig};
+    use crate::storage_client::MultipartUploadOptions;
 
+    let file_size = tokio::fs::metadata(file_path)
+        .await
+        .with_context(|| format!("Failed to get file metadata: {}", file_path.display()))?
+        .len();
+    // The caller's retry is for a single-request upload (see `RetryConfig::nested_in_queue`).
+    let retry = if file_size > MULTIPART_UPLOAD_THRESHOLD {
+        crate::storage_client::RetryConfig::conservative()
+    } else {
+        retry
+    };
     let storage_client = build_proxy_client_with_fallback(
         proxy_base_url,
         user_token,
@@ -466,12 +485,7 @@ async fn upload_file_via_proxy(
         attribution,
         http_client,
     )
-    .with_retry_config(RetryConfig::conservative());
-
-    let file_size = tokio::fs::metadata(file_path)
-        .await
-        .with_context(|| format!("Failed to get file metadata: {}", file_path.display()))?
-        .len();
+    .with_retry_config(retry);
 
     if file_size > MULTIPART_UPLOAD_THRESHOLD {
         // Large file: upload directly to cloud storage via signed URLs (bypasses proxy body)
@@ -487,6 +501,16 @@ async fn upload_file_via_proxy(
             .upload_multipart(object_path, file_path, content_type, Some(options))
             .await
             .with_context(|| format!("Multipart upload failed for {}", object_path))?;
+        // A 403 on multipart init comes back as an empty response (a deliberate skip for the client's other callers).
+        // The queue must not count that as an upload with a blank URL: surface it as the same 403 a small file gets.
+        if response.gcs_url.is_empty() {
+            return Err(anyhow::Error::new(crate::storage_client::HttpUploadError {
+                status_code: 403,
+                message: format!(
+                    "Multipart upload of '{object_path}' was rejected: HTTP 403 Forbidden"
+                ),
+            }));
+        }
         Ok(response.gcs_url)
     } else {
         // Small file: stream through proxy (no memory copy)
@@ -615,10 +639,8 @@ async fn upload_bytes_via_proxy(
     credentials: Option<Arc<dyn AuthCredentialProvider>>,
     attribution: Option<Arc<dyn Auth401AttributionCallback>>,
     http_client: Option<reqwest::Client>,
+    retry: crate::storage_client::RetryConfig,
 ) -> anyhow::Result<String> {
-    use crate::storage_client::RetryConfig;
-
-    // Conservative retry config handles storage-backend 429 errors during autoscaling.
     let storage_client = build_proxy_client_with_fallback(
         proxy_base_url,
         user_token,
@@ -627,7 +649,7 @@ async fn upload_bytes_via_proxy(
         attribution,
         http_client,
     )
-    .with_retry_config(RetryConfig::conservative());
+    .with_retry_config(retry);
 
     let response = storage_client
         .upload(object_path, content, content_type)
@@ -1036,6 +1058,203 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             "File > 50MB should NOT use the simple storage endpoint"
         );
+    }
+
+    /// A proxy that answers 503 to every storage request; returns its base URL and the request count.
+    async fn spawn_down_proxy() -> (String, Arc<std::sync::atomic::AtomicU32>) {
+        use axum::{Router, body::Body, extract::State, http::StatusCode, routing::post};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        async fn down(State(n): State<Arc<AtomicU32>>, _body: Body) -> StatusCode {
+            n.fetch_add(1, Ordering::SeqCst);
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        let hits = Arc::new(AtomicU32::new(0));
+        let app = Router::new()
+            .route("/v1/storage", post(down))
+            .with_state(hits.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/v1"), hits)
+    }
+
+    /// The queue worker's config: the worker retries the whole item, so its client retries once inside.
+    struct InQueueWorker(StaticKeyProxy);
+    impl StorageConfig for InQueueWorker {
+        fn bucket_url(&self) -> &str {
+            self.0.bucket_url()
+        }
+        fn upload_method(&self) -> &UploadMethod {
+            self.0.upload_method()
+        }
+        fn proxy_credentials(&self) -> Option<Arc<dyn AuthCredentialProvider>> {
+            self.0.proxy_credentials()
+        }
+        fn proxy_retry_config(&self) -> crate::storage_client::RetryConfig {
+            crate::storage_client::RetryConfig::nested_in_queue()
+        }
+    }
+
+    /// A caller with no retry of its own (feedback, traces) keeps the conservative ladder through a short outage: it
+    /// is still retrying after the point where the queue worker's client has given up.
+    #[tokio::test]
+    async fn a_direct_upload_keeps_retrying_through_a_short_outage() {
+        use std::sync::atomic::Ordering;
+        let (url, hits) = spawn_down_proxy().await;
+        let config = StaticKeyProxy(proxy_config_with_url(url));
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            upload_bytes(&config, "s/t/a.bin", b"x", "application/octet-stream"),
+        )
+        .await;
+        assert!(done.is_err(), "still retrying: {done:?}");
+        assert!(
+            hits.load(Ordering::SeqCst) >= 3,
+            "{} requests",
+            hits.load(Ordering::SeqCst)
+        );
+    }
+
+    /// In the queue worker, a proxy that always answers 503 costs one upload only a handful of requests, not the
+    /// whole conservative retry ladder on top of the queue's own retries.
+    #[tokio::test]
+    async fn a_proxy_outage_costs_one_upload_at_most_two_requests() {
+        use std::sync::atomic::Ordering;
+        let (url, hits) = spawn_down_proxy().await;
+        let config = proxy_config_with_url(url);
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            upload_bytes(
+                &InQueueWorker(StaticKeyProxy(config)),
+                "s/t/a.bin",
+                b"x",
+                "application/octet-stream",
+            ),
+        )
+        .await;
+        assert!(
+            done.is_ok(),
+            "the upload must give up inside the nested retry budget"
+        );
+        assert!(done.unwrap().is_err());
+        assert!(
+            hits.load(Ordering::SeqCst) <= 2,
+            "{} requests",
+            hits.load(Ordering::SeqCst)
+        );
+    }
+
+    /// One part of a multipart upload answering 503 three times must not restart the upload in the queue worker: the
+    /// part keeps its own retries, init runs once and the other part is sent once.
+    #[tokio::test]
+    async fn a_short_part_outage_does_not_restart_a_multipart_upload() {
+        use axum::{
+            Json, Router,
+            body::Body,
+            extract::{Path, State},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::post,
+        };
+        use std::sync::atomic::{AtomicU32, Ordering};
+        #[derive(Default)]
+        struct Hits {
+            init: AtomicU32,
+            parts: [AtomicU32; 2],
+            complete: AtomicU32,
+        }
+        async fn init(State(h): State<Arc<Hits>>) -> impl IntoResponse {
+            h.init.fetch_add(1, Ordering::SeqCst);
+            Json(serde_json::json!({
+                "uploadId": "u1", "bucket": "b", "maxPartSizeBytes": MULTIPART_UPLOAD_THRESHOLD
+            }))
+        }
+        async fn op(
+            State(h): State<Arc<Hits>>,
+            Path((_id, op)): Path<(String, String)>,
+            body: Body,
+        ) -> axum::response::Response {
+            // Read the whole part, so the reply is the status and not a reset of a half-sent body.
+            let _ = axum::body::to_bytes(body, usize::MAX).await;
+            if op == "complete" {
+                h.complete.fetch_add(1, Ordering::SeqCst);
+                return Json(serde_json::json!({
+                    "bucket": "b", "path": "p", "gcsUrl": "gs://b/p", "size": 1,
+                    "partsComposed": 2, "generation": 1
+                }))
+                .into_response();
+            }
+            let part: usize = op.parse().unwrap();
+            let seen = h.parts[part - 1].fetch_add(1, Ordering::SeqCst);
+            if part == 2 && seen < 3 {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            Json(serde_json::json!({ "partNumber": part, "path": format!("p/{part}"), "size": 1 }))
+                .into_response()
+        }
+        let hits = Arc::new(Hits::default());
+        let app = Router::new()
+            .route("/v1/storage/multipart/init", post(init))
+            .route("/v1/storage/multipart/{id}/{op}", post(op))
+            .with_state(hits.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let temp = tempfile::TempDir::new().unwrap();
+        let large = temp.path().join("large.bin");
+        std::fs::File::create(&large)
+            .unwrap()
+            .set_len(MULTIPART_UPLOAD_THRESHOLD + 1)
+            .unwrap();
+        // Part 2 is the one-byte tail; its three retries wait about 1 + 2 + 4 seconds.
+        let done = upload_file(
+            &InQueueWorker(StaticKeyProxy(proxy_config_with_url(format!(
+                "http://{addr}/v1"
+            )))),
+            "s/t/large.bin",
+            &large,
+            "application/octet-stream",
+        )
+        .await;
+        let n = |c: &AtomicU32| c.load(Ordering::SeqCst);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(n(&hits.init), 1, "init ran again");
+        assert_eq!(n(&hits.parts[0]), 1, "the healthy part was sent again");
+        assert_eq!(n(&hits.parts[1]), 4);
+        assert_eq!(n(&hits.complete), 1);
+    }
+
+    /// A large file whose multipart init is refused with 403 is an error, as a small file's 403 is, not an upload
+    /// with an empty URL.
+    #[tokio::test]
+    async fn a_refused_multipart_init_is_not_reported_as_an_upload() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let app = Router::new().route(
+            "/v1/storage/multipart/init",
+            post(|| async { (StatusCode::FORBIDDEN, "ZDR team") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = proxy_config_with_url(format!("http://{addr}/v1"));
+        let temp = tempfile::TempDir::new().unwrap();
+        let large = temp.path().join("large.bin");
+        std::fs::File::create(&large)
+            .unwrap()
+            .set_len(MULTIPART_UPLOAD_THRESHOLD + 1)
+            .unwrap();
+        let err = upload_file(
+            &StaticKeyProxy(config),
+            "s/t/large.bin",
+            &large,
+            "application/octet-stream",
+        )
+        .await
+        .expect_err("a refused upload must not look like a success");
+        let http = err
+            .downcast_ref::<crate::storage_client::HttpUploadError>()
+            .expect("HttpUploadError");
+        assert_eq!(http.status_code, 403);
     }
 
     #[tokio::test]

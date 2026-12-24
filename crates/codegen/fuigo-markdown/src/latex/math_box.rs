@@ -46,6 +46,9 @@ impl MathBox {
     }
 
     pub(super) fn push(&mut self, c: char) {
+        if !super::charge_output(c.len_utf8()) {
+            return;
+        }
         if c == '\n' {
             self.vbreak();
         } else {
@@ -54,6 +57,9 @@ impl MathBox {
     }
 
     pub(super) fn push_str(&mut self, s: &str) {
+        if !super::charge_output(s.len()) {
+            return;
+        }
         if s.contains('\n') {
             self.hcat_rows(s.split('\n').map(str::to_string).collect());
         } else {
@@ -125,6 +131,9 @@ impl MathBox {
             let line = &mut self.lines[target];
             let cur_w = unicode_display_width(line);
             if cur_w < attach_col {
+                if !super::charge_output(attach_col - cur_w) {
+                    return;
+                }
                 line.push_str(&" ".repeat(attach_col - cur_w));
             }
             line.push_str(row);
@@ -132,7 +141,7 @@ impl MathBox {
         // Flow resumes past the box's widest row.
         let frontier = attach_col + box_width;
         let cur_w = unicode_display_width(&self.lines[self.anchor]);
-        if cur_w < frontier {
+        if cur_w < frontier && super::charge_output(frontier - cur_w) {
             let pad = frontier - cur_w;
             self.lines[self.anchor].push_str(&" ".repeat(pad));
         }

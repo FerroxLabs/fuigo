@@ -12,7 +12,9 @@ mod tool_schema;
 pub use chat_completions::{
     chat_tool_definition, conversation_item_to_chat_message, conversation_to_chat_messages,
 };
-pub use messages::{build_messages_request, messages_response_to_items};
+pub use messages::{
+    ThinkingGeneration, build_messages_request, messages_response_to_items, thinking_generation,
+};
 pub use responses::{
     custom_tool_call, extra_tool_entries, patch_reasoning_text_types,
     response_to_conversation_items, response_to_conversation_items_with_custom,
@@ -439,7 +441,7 @@ impl BackendToolCallItem {
                     .as_deref()
                     .map(|c| {
                         if c.len() > 100 {
-                            format!("{}...", &c[..100])
+                            format!("{}...", &c[..c.floor_char_boundary(100)])
                         } else {
                             c.to_string()
                         }
@@ -769,6 +771,11 @@ pub enum LengthVerdict {
     Fail,
 }
 
+/// Whether a tool call's JSON arguments arrived whole: empty (the zero-arg convention) or parseable.
+pub fn tool_arguments_complete(arguments: &str) -> bool {
+    arguments.trim().is_empty() || serde_json::from_str::<serde::de::IgnoredAny>(arguments).is_ok()
+}
+
 impl LengthPolicy {
     /// The fail-vs-salvage decision for a completed response, including the `Length` stop-reason check.
     /// Pure; the sampler's `apply_length_policy` wraps it with the error mapping and salvage breadcrumb.
@@ -778,8 +785,8 @@ impl LengthPolicy {
     /// The Ferrox Labs server never emits a completed `tool_calls` entry for a truncated call.
     /// The JSON check guards providers that close a block they cut mid-arguments.
     /// Empty Length fails regardless of policy (the outcome is deterministic under a fixed cap; the Empty resample family would retry endlessly).
-    /// In practice the tool-call arm guards the Messages backend only.
-    /// ChatCompletions and Responses rewrite Length-with-tools to `ToolCalls` at the stream layer, so those never reach it.
+    /// ChatCompletions and Responses rewrite Length-with-tools to `ToolCalls` at the stream layer only when every call's
+    /// arguments are complete, so a cut call reaches this gate on every backend.
     pub fn verdict(self, response: &ConversationResponse) -> LengthVerdict {
         if response.stop_reason != Some(StopReason::Length) {
             return LengthVerdict::Pass;
@@ -789,10 +796,9 @@ impl LengthPolicy {
             // Empty arguments are the zero-arg call convention, not proof of truncation
             // A call cut before its first argument delta also collects as empty
             // Executing it as `{}` just bounces off tool-argument validation, which is cheaper than failing the turn
-            let all_arguments_complete = tool_calls.iter().all(|tc| {
-                tc.arguments.trim().is_empty()
-                    || serde_json::from_str::<serde::de::IgnoredAny>(&tc.arguments).is_ok()
-            });
+            let all_arguments_complete = tool_calls
+                .iter()
+                .all(|tc| tool_arguments_complete(&tc.arguments));
             return match (self, all_arguments_complete) {
                 (LengthPolicy::Fail, _)
                 | (LengthPolicy::CompleteToolCalls | LengthPolicy::CompletePartial, false) => {
@@ -1148,8 +1154,9 @@ impl TokenUsage {
 
 /// Latest provider-reported accounting snapshot for one dispatched attempt.
 ///
-/// `unknown_liability` is conservative: it remains true until the attempt reaches a
-/// provider terminal with a usage report. Cancellation never implies a refund.
+/// `unknown_liability` is conservative: from the moment the request is sent it remains true
+/// until the attempt is refused (an HTTP error status), fails to connect, or reaches a provider terminal with a usage
+/// report. Cancellation never implies a refund.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AttemptAccounting {
     pub usage: Option<TokenUsage>,

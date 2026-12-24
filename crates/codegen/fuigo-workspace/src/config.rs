@@ -849,6 +849,9 @@ pub struct WorkspaceConfig {
     /// The folder's per-command shell sandbox; `None` on hosts that do not sandbox commands (the
     /// CLI, the remote sandbox server). The session factory must carry its launch hook.
     pub sandbox: Option<Arc<crate::sandbox::WorkspaceSandbox>>,
+    /// The session's `[shell_environment_policy]`, which the language servers and the content search start under, as the
+    /// shell tool's commands do. `None` is the default policy (the standalone server has no config to read it from).
+    pub env_policy: Option<fuigo_tools::util::ShellEnvironmentPolicy>,
 }
 /// Metadata a tool server announces so hub consumers can identify and route to it.
 /// Re-export of the protocol crate's single catalog of well-known registration-metadata keys; every field is optional and independently sourced.
@@ -898,6 +901,7 @@ impl WorkspaceConfig {
             confine_fs_to_workspace_root: false,
             bind_mcp: None,
             sandbox: None,
+            env_policy: None,
             status_config,
         }
     }

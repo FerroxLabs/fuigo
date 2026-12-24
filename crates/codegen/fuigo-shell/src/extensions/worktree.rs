@@ -15,7 +15,8 @@ use crate::session::worktree::{
 };
 
 use crate::session::worktree::{
-    CreateWorktreeFromWorktreeResponse, RemoveWorktreeResponse, hook_removal_notice, open_db,
+    CreateWorktreeFromWorktreeResponse, RemoveWorktreeResponse, hook_removal_notice, on_agent_pool,
+    open_db,
 };
 use anyhow::{Context, ensure};
 use fuigo_dirs::contained::{PinnedRoot, is_contained};
@@ -94,7 +95,7 @@ pub(crate) struct WorktreeHooks {
 impl WorktreeHooks {
     fn load(agent: &MvpAgent, cwd: &str, session_id: &str) -> Self {
         use crate::session::SessionActor;
-        let path = Path::new(cwd);
+        let path: &Path = &fuigo_paths::path_from_key(cwd);
         let cfg = agent.cfg.borrow();
         let trusted = SessionActor::session_hook_trust(path, cfg.remote_settings.as_ref());
         let plugins = trusted
@@ -133,7 +134,7 @@ impl WorktreeHooks {
     ) -> Option<Self> {
         Some(Self {
             registry: ctx.hook_registry.clone()?,
-            cwd: cwd.to_string_lossy().into_owned(),
+            cwd: fuigo_paths::path_key(cwd),
             session_id: ctx.parent_session_id.clone(),
             mcp: ctx
                 .parent_cmd_tx
@@ -182,7 +183,7 @@ impl WorktreeHooks {
             return Ok(None);
         }
         validate_request_operands(git_ref, label)?;
-        let cwd = dunce::canonicalize(&self.cwd)?;
+        let cwd = dunce::canonicalize(fuigo_paths::path_from_key(&self.cwd))?;
         let repo = fuigo_workspace::session::git::find_git_root_from_path(&cwd).ok();
         let root = PinnedRoot::pin(repo.as_deref().unwrap_or(&cwd))?;
         let envelope = self.envelope(
@@ -199,7 +200,23 @@ impl WorktreeHooks {
         .await
         .map_err(anyhow::Error::msg)?;
         let path = validate_hook_path(&cwd, &root, &path, command)?;
-        open_db()?.register_hook_path_from(&path, root.path(), &cwd, Some(&self.session_id))?;
+        let (tree, source) = (path.clone(), root.path().to_path_buf());
+        let (made_in, session_id) = (cwd.clone(), self.session_id.clone());
+        on_agent_pool(move || {
+            open_db()?.register_hook_path_from(&tree, &source, &made_in, Some(&session_id))
+        })
+        .await?;
+        // What the hook's worktree holds now is what it was given, as the builder records for the worktrees it makes
+        let (worktree, source) = (path.clone(), cwd.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            use fuigo_fast_worktree::start_record::{StartState, record_start_state};
+            let state = StartState::MadeFrom {
+                source: &source,
+                dirty: true,
+            };
+            record_start_state(&worktree, state)
+        })
+        .await;
         Ok(Some(CreateWorktreeFromWorktreeResponse {
             hook_owned: true,
             status: "created".into(),
@@ -207,7 +224,7 @@ impl WorktreeHooks {
             worktree_path: path.to_string_lossy().into_owned(),
             commit: None,
             copied_changes: None,
-            source_git_root: repo.map(|p| p.to_string_lossy().into_owned()),
+            source_git_root: repo.map(|p| fuigo_paths::path_key(&p)),
         }))
     }
 
@@ -226,50 +243,14 @@ impl WorktreeHooks {
         let _lock = if dry_run {
             None
         } else {
-            // Keep a stable lock even if a hook removes or renames the checkout while running.
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "worktree-hooks.remove.lock is a registry lock under FUIGO_HOME, outside session folders"
-            )]
-            let lock = fuigo_config::owner_only_file_options(
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false),
-            )
-            .open(fuigo_fast_worktree::resolve_fuigo_home()?.join("worktree-hooks.remove.lock"))?;
-            fs2::FileExt::try_lock_exclusive(&lock).context("could not lock WorktreeRemove")?;
-            let db = open_db()?;
-            ensure!(
-                db.hook_path(path)?.as_ref() == Some(owner),
-                "WorktreeCreate owner has changed"
-            );
-            match std::fs::symlink_metadata(path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    db.drop_hook_path(owner)?;
-                    response.removed = true;
-                    return Ok(response);
-                }
-                Err(e) => return Err(e.into()),
-                Ok(_) => {}
+            let owner = owner.clone();
+            let cwd = fuigo_paths::path_from_key(&self.cwd);
+            let lock = on_agent_pool(move || lock_for_removal(&owner, &cwd)).await?;
+            if lock.is_none() {
+                response.removed = true;
+                return Ok(response);
             }
-            ensure!(
-                owner.is_original_folder(),
-                "{worktree_path}: WorktreeCreate path has changed; refusing to remove it"
-            );
-            let cwd = owner
-                .creation_cwd
-                .as_deref()
-                .context("WorktreeCreate creation cwd is unknown")?;
-            ensure!(
-                Path::new(&self.cwd) == cwd
-                    && dunce::canonicalize(cwd).is_ok_and(|now| now == cwd)
-                    && cwd.is_dir()
-                    && !cwd.starts_with(path),
-                "WorktreeCreate source has changed"
-            );
-            Some(lock)
+            lock
         };
         ensure!(
             self.registry.has_enabled_hooks_for_canonical(event),
@@ -289,7 +270,8 @@ impl WorktreeHooks {
         .await;
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                open_db()?.drop_hook_path(owner)?;
+                let owner = owner.clone();
+                on_agent_pool(move || open_db()?.drop_hook_path(&owner)).await?;
                 response.removed = true;
             }
             Err(e) => return Err(e.into()),
@@ -303,6 +285,59 @@ impl WorktreeHooks {
         }
         Ok(response)
     }
+}
+
+/// Lock WorktreeRemove and check that `owner`'s folder may be removed from `source`. `None`: the folder is already gone,
+/// and so is its row.
+fn lock_for_removal(
+    owner: &fuigo_fast_worktree::db::HookWorktree,
+    source: &Path,
+) -> anyhow::Result<Option<std::fs::File>> {
+    let path = &owner.path;
+    // Keep a stable lock even if a hook removes or renames the checkout while running.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "worktree-hooks.remove.lock is a registry lock under FUIGO_HOME, outside session folders"
+    )]
+    let lock = fuigo_config::owner_only_file_options(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+    )
+    .open(fuigo_fast_worktree::resolve_fuigo_home()?.join("worktree-hooks.remove.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock).context("could not lock WorktreeRemove")?;
+    let db = open_db()?;
+    ensure!(
+        db.hook_path(path)?.as_ref() == Some(owner),
+        "WorktreeCreate owner has changed"
+    );
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            db.drop_hook_path(owner)?;
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    ensure!(
+        owner.is_original_folder(),
+        "{}: WorktreeCreate path has changed; refusing to remove it",
+        path.display()
+    );
+    let cwd = owner
+        .creation_cwd
+        .as_deref()
+        .context("WorktreeCreate creation cwd is unknown")?;
+    ensure!(
+        source == cwd
+            && dunce::canonicalize(cwd).is_ok_and(|now| now == cwd)
+            && cwd.is_dir()
+            && !cwd.starts_with(path),
+        "WorktreeCreate source has changed"
+    );
+    Ok(Some(lock))
 }
 
 fn validate_hook_path(
@@ -345,8 +380,11 @@ async fn remove_hook_worktree(
     agent: &MvpAgent,
     req: &RemoveWorktreeRequest,
 ) -> Option<anyhow::Result<RemoveWorktreeResponse>> {
+    let request = req.clone();
     let (_, Some(RemovalOwner::Hook(owner))) =
-        fuigo_workspace::worktree::resolve_remove_worktree(req).ok()?
+        on_agent_pool(move || fuigo_workspace::worktree::resolve_remove_worktree(&request))
+            .await
+            .ok()?
     else {
         return None;
     };
@@ -356,7 +394,7 @@ async fn remove_hook_worktree(
     };
     let live = agent
         .get_session_handle(&acp::SessionId::new(id.clone()))
-        .filter(|handle| dunce::canonicalize(&handle.info.cwd).is_ok_and(|now| now == cwd));
+        .filter(|handle| dunce::canonicalize(handle.info.cwd_path()).is_ok_and(|now| now == cwd));
     let hooks = match live {
         Some(handle) => WorktreeHooks {
             registry: handle.hook_registry.get().unwrap_or_default(),
@@ -535,6 +573,7 @@ pub async fn handle(
                 Ok(Some(created)) => return to_response(Ok(ready_worktree(created))),
                 Err(error) => return to_response::<CreateWorktreeResponse>(Err(error)),
             }
+            force_clean_for_ref(&mut req);
             // Pre-dispatch: apply worktree_type default
             let request_worktree_type = req.worktree_type;
             if req.worktree_type.is_none() {
@@ -655,7 +694,8 @@ pub async fn handle(
             }
 
             // For jj repos, use jj workspace add instead of git worktree
-            let source_path = std::path::Path::new(&req.source_worktree_path);
+            let source_path: &std::path::Path =
+                &fuigo_paths::path_from_key(&req.source_worktree_path);
             let resolved_root = ops
                 .dispatch(
                     &fuigo_workspace::workspace_ops::GitResolveRootReq {
@@ -785,7 +825,8 @@ pub async fn handle(
         "fuigo/session/resolve_local_for_worktree_resume" => {
             let req =
                 super::parse_params_str::<ResolveLocalForWorktreeResumeRequest>(args.params.get())?;
-            let result = resolve_session_repo_wide(&req.session_id, std::path::Path::new(&req.cwd));
+            let result =
+                resolve_session_repo_wide(&req.session_id, &fuigo_paths::path_from_key(&req.cwd));
             match result {
                 Ok(Some(resolved)) => to_response(Ok(ResolveLocalForWorktreeResumeResponse {
                     found: true,
@@ -957,9 +998,31 @@ pub(crate) fn apply_grove_worktree_gate(
     *slot = Some(enabled);
 }
 
+/// A worktree of a named ref gets that ref's files: without this the default `Dirty` copy keeps the source branch's
+/// files and index under a HEAD that points at the ref. Same rule as the `-w --ref` and pager paths.
+fn force_clean_for_ref(req: &mut CreateWorktreeRequest) {
+    if req.git_ref.is_some() {
+        req.copy_mode = crate::session::worktree::WorktreeCopyMode::Clean;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_with_a_ref_forces_a_clean_copy() {
+        use crate::session::worktree::WorktreeCopyMode;
+        let mut with_ref: CreateWorktreeRequest =
+            serde_json::from_str(r#"{"sessionId":"s","sourcePath":"/p","gitRef":"main"}"#).unwrap();
+        assert!(matches!(with_ref.copy_mode, WorktreeCopyMode::Dirty));
+        force_clean_for_ref(&mut with_ref);
+        assert!(matches!(with_ref.copy_mode, WorktreeCopyMode::Clean));
+        let mut no_ref: CreateWorktreeRequest =
+            serde_json::from_str(r#"{"sessionId":"s","sourcePath":"/p"}"#).unwrap();
+        force_clean_for_ref(&mut no_ref);
+        assert!(matches!(no_ref.copy_mode, WorktreeCopyMode::Dirty));
+    }
 
     #[test]
     fn list_request_all_defaults() {

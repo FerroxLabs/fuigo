@@ -584,3 +584,214 @@ fn tool_guidance_description_reaches_anthropic_messages_wire() {
     let wire = serde_json::to_value(build_messages_request(&req)).unwrap();
     assert_eq!(wire["tools"][0]["description"], "stock text\n\nGUIDE-WIRE");
 }
+
+/// Reasoning text kept from a Chat Completions provider has no signature; after a switch to a Messages model it
+/// would replay as `thinking` with `signature: ""`, which the Messages API rejects.
+#[test]
+fn unsigned_reasoning_from_another_model_is_not_replayed_as_thinking() {
+    let history = |owner: &str| {
+        vec![
+            ConversationItem::user("q1"),
+            ConversationItem::Reasoning(crate::synthesized_reasoning_item("thought")),
+            ConversationItem::assistant("a1").with_model_id(owner),
+            ConversationItem::user("q2"),
+        ]
+    };
+    let thinking_blocks = |items| {
+        let req = ConversationRequest::from_items(items).with_model("claude-model");
+        let json = serde_json::to_value(build_messages_request(&req)).unwrap();
+        json["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+            .filter(|b| b["type"] == "thinking")
+            .count()
+    };
+    assert_eq!(thinking_blocks(history("chat-model")), 0);
+    // The same model produced it: a provider that streams unsigned thinking gets it back unchanged.
+    assert_eq!(thinking_blocks(history("claude-model")), 1);
+    // An alias and its wire snapshot name are one model: a provider reporting the dated name keeps its own thinking.
+    assert_eq!(
+        thinking_blocks(history("Anthropic/claude-model-20250929")),
+        1
+    );
+    assert_eq!(thinking_blocks(history("claude-model-2025-09-29")), 1);
+    assert_eq!(thinking_blocks(history("claude-model-latest")), 1);
+    assert_eq!(thinking_blocks(history("claude-other-20250929")), 0);
+}
+
+/// The preview cut must land on a char boundary: a multibyte char at byte 100 used to panic.
+#[test]
+fn code_interpreter_summary_truncates_on_a_char_boundary() {
+    let call: rs::CodeInterpreterToolCall = serde_json::from_value(serde_json::json!({
+        "type": "code_interpreter_call",
+        "id": "ci_1",
+        "container_id": "c",
+        "status": "completed",
+        "code": format!("{}é tail", "a".repeat(99)),
+    }))
+    .unwrap();
+    let item = BackendToolCallItem {
+        kind: BackendToolKind::CodeInterpreter(call),
+    };
+    assert_eq!(
+        item.text_summary(),
+        format!("[backend code_interpreter] {}...", "a".repeat(99))
+    );
+}
+
+fn thinking_json_for(model: &str, max_tokens: u32) -> serde_json::Value {
+    let mut req = messages_test_request(Some(crate::ReasoningEffort::High));
+    req.model = Some(model.to_string());
+    req.max_output_tokens = Some(max_tokens);
+    serde_json::to_value(build_messages_request(&req)).unwrap()
+}
+
+#[test]
+fn effort_on_a_budget_model_sends_enabled_thinking_and_no_effort() {
+    let json = thinking_json_for("claude-sonnet-4-5-20250929", 64_000);
+    assert_eq!(
+        json.pointer("/thinking/type").unwrap(),
+        "enabled",
+        "{json:#}"
+    );
+    assert_eq!(json.pointer("/thinking/budget_tokens").unwrap(), 32_000);
+    assert!(json.pointer("/output_config/effort").is_none(), "{json:#}");
+}
+
+#[test]
+fn budget_is_clamped_below_max_tokens_and_skipped_under_the_api_minimum() {
+    let json = thinking_json_for("claude-3-7-sonnet-latest", 8_000);
+    assert_eq!(json.pointer("/thinking/budget_tokens").unwrap(), 7_999);
+    let json = thinking_json_for("claude-3-7-sonnet-latest", 1_000);
+    assert!(json.pointer("/thinking").is_none(), "{json:#}");
+}
+
+#[test]
+fn effort_on_a_model_that_cannot_think_sends_neither_thinking_nor_effort() {
+    let json = thinking_json_for("claude-3-5-haiku-latest", 8_000);
+    assert!(json.pointer("/thinking").is_none(), "{json:#}");
+    assert!(json.pointer("/output_config/effort").is_none(), "{json:#}");
+}
+
+#[test]
+fn effort_on_current_and_unknown_models_stays_adaptive() {
+    for model in [
+        "claude-opus-4-6",
+        "flux-fast",
+        "anthropic/claude-sonnet-4-6",
+    ] {
+        let json = thinking_json_for(model, 64_000);
+        assert_eq!(
+            json.pointer("/thinking/type").unwrap(),
+            "adaptive",
+            "{model}"
+        );
+        assert_eq!(
+            json.pointer("/output_config/effort").unwrap(),
+            "high",
+            "{model}"
+        );
+    }
+}
+
+fn thinking_json_at(
+    model: &str,
+    effort: crate::ReasoningEffort,
+    max_tokens: u32,
+) -> serde_json::Value {
+    let mut req = messages_test_request(Some(effort));
+    req.model = Some(model.to_string());
+    req.max_output_tokens = Some(max_tokens);
+    serde_json::to_value(build_messages_request(&req)).unwrap()
+}
+
+#[test]
+fn opus_4_5_keeps_the_thinking_budget_and_sends_effort() {
+    for model in [
+        "claude-opus-4-5-20251101",
+        "claude-opus-4-5",
+        "anthropic/claude-opus-4-5-20251101",
+        "anthropic/claude-opus-4.5",
+        "us.anthropic.claude-opus-4-5-20251101-v1:0",
+    ] {
+        let json = thinking_json_at(model, crate::ReasoningEffort::High, 64_000);
+        assert_eq!(
+            json.pointer("/thinking/type").unwrap(),
+            "enabled",
+            "{model}"
+        );
+        assert_eq!(
+            json.pointer("/thinking/budget_tokens").unwrap(),
+            32_000,
+            "{model}"
+        );
+        assert_eq!(
+            json.pointer("/output_config/effort").unwrap(),
+            "high",
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn opus_4_5_sends_levels_above_high_as_high() {
+    for effort in [crate::ReasoningEffort::Xhigh, crate::ReasoningEffort::Max] {
+        let json = thinking_json_at("claude-opus-4-5-20251101", effort, 64_000);
+        assert_eq!(
+            json.pointer("/thinking/type").unwrap(),
+            "enabled",
+            "{effort}"
+        );
+        assert_eq!(
+            json.pointer("/output_config/effort").unwrap(),
+            "high",
+            "{effort}"
+        );
+    }
+}
+
+#[test]
+fn opus_4_5_keeps_effort_when_the_budget_is_skipped() {
+    let json = thinking_json_at(
+        "claude-opus-4-5-20251101",
+        crate::ReasoningEffort::Low,
+        1_000,
+    );
+    assert!(json.pointer("/thinking").is_none(), "{json:#}");
+    assert_eq!(json.pointer("/output_config/effort").unwrap(), "low");
+}
+
+#[test]
+fn sonnet_4_5_still_sends_no_effort() {
+    let json = thinking_json_at(
+        "claude-sonnet-4-5-20250929",
+        crate::ReasoningEffort::Xhigh,
+        64_000,
+    );
+    assert_eq!(
+        json.pointer("/thinking/type").unwrap(),
+        "enabled",
+        "{json:#}"
+    );
+    assert!(json.pointer("/output_config/effort").is_none(), "{json:#}");
+}
+
+/// Claude 4.6 takes "max" but not "xhigh", which came with 4.7.
+#[test]
+fn claude_4_6_sends_xhigh_as_high() {
+    use crate::ReasoningEffort::{Max, Xhigh};
+    for (model, effort, want) in [
+        ("claude-opus-4-6", Xhigh, "high"),
+        ("anthropic/claude-sonnet-4.6", Xhigh, "high"),
+        ("claude-opus-4-6", Max, "max"),
+        ("claude-opus-4-7", Xhigh, "xhigh"),
+        ("claude-opus-5-6", Xhigh, "xhigh"),
+        ("flux-fast", Xhigh, "xhigh"),
+    ] {
+        let json = thinking_json_at(model, effort, 64_000);
+        assert_eq!(json["thinking"]["type"], "adaptive", "{model}");
+        assert_eq!(json["output_config"]["effort"], want, "{model}");
+    }
+}

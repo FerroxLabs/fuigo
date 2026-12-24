@@ -226,12 +226,31 @@ pub fn resolve_hook_write_deny_snapshot() -> Result<Vec<GlobalHookSource>, HookW
     }
     let mut sources = resolved.sources;
     sources.extend(resolve_trust_boundary_sources(fuigo.as_path())?);
+    #[cfg(unix)]
+    for name in fuigo_config::SPAWN_CONFIG_FILENAMES {
+        let path = fuigo.join(name);
+        if std::fs::symlink_metadata(&path).is_ok() && !sources.iter().any(|s| s.path == path) {
+            warn_writable_server_config(&path, "it is a link, which the sandbox cannot protect");
+        }
+    }
     reject_hardlinked_files(&sources)?;
     #[cfg(unix)]
     {
         validated_hook_json_files_for_sources(&sources)?;
     }
     Ok(sources)
+}
+
+/// A server config names programs Fuigo starts, so say when a sandboxed command can write it. Warn, never refuse.
+#[cfg(unix)]
+fn warn_writable_server_config(path: &Path, why: &str) {
+    crate::startup_warnings::warn_once(
+        format!("writable-server-config:{}", path.display()),
+        format!(
+            "warning: sandboxed commands can write {}: {why}",
+            path.display()
+        ),
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -672,8 +691,8 @@ fn ensure_git_target(path: &Path, kind: GitPathKind) -> Result<bool, HookWriteDe
     Ok(true)
 }
 
-/// Inside bwrap: every git write-deny target the plan bound is a read-only mount. A required
-/// target that is missing fails too (a forged `__FUIGO_INSIDE_BWRAP` never ran the plan).
+/// Inside bwrap: every folder the git write-deny plan bound is a read-only mount (a forged `__FUIGO_INSIDE_BWRAP` never
+/// ran the plan). A file that is not, or that is gone, was replaced or deleted outside: a warning.
 #[cfg(target_os = "linux")]
 pub fn verify_git_write_deny_enforced(
     profile: &ProfileName,
@@ -689,17 +708,28 @@ pub fn verify_git_write_deny_enforced(
         .map_err(|e| e.to_string())?;
     let targets = git_bind_targets(&resolved.git_write_deny, &resolved.read_write)
         .map_err(|e| e.to_string())?;
-    let mut paths = Vec::new();
+    let mut files = Vec::new();
     for (path, kind) in targets {
-        if std::fs::symlink_metadata(&path).is_err() {
-            if kind.is_optional() {
-                continue;
-            }
-            return Err(HookWriteDenyError::GitMissing { path }.to_string());
+        let missing = std::fs::symlink_metadata(&path).is_err();
+        if missing && kind.is_optional() {
+            continue;
         }
-        paths.push(path);
+        if matches!(kind, GitPathKind::Dir | GitPathKind::PinnedDir) {
+            if missing {
+                return Err(HookWriteDenyError::GitMissing { path }.to_string());
+            }
+            verify_required_hook_write_denies(std::slice::from_ref(&path))
+                .map_err(|e| e.to_string())?;
+        }
+        // A pinned folder has writable children, so only its mount is watched, never writes beneath it
+        if kind == GitPathKind::PinnedDir {
+            crate::mount_watch::record_mount(path);
+        } else {
+            files.push(path);
+        }
     }
-    verify_required_hook_write_denies(&paths).map_err(|e| e.to_string())
+    crate::mount_watch::record_read_only(files);
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -835,7 +865,12 @@ pub fn verify_hook_write_deny_enforced() -> Result<(), String> {
     ensure_namespace_lockdown()?;
     let sources = resolve_hook_write_deny_snapshot().map_err(|e| e.to_string())?;
     let paths = enforcement_leaf_paths(&sources).map_err(|e| e.to_string())?;
-    verify_required_hook_write_denies(&paths).map_err(|e| e.to_string())
+    // A save replaces a file and drops its mount, so only the folders tell a forged marker
+    let mut folders: Vec<PathBuf> = paths.iter().filter(|path| path.is_dir()).cloned().collect();
+    folders.push(fuigo_home().join("hooks"));
+    verify_required_hook_write_denies(&folders).map_err(|e| e.to_string())?;
+    crate::mount_watch::record_read_only(paths);
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]

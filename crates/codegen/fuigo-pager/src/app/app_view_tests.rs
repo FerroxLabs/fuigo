@@ -193,7 +193,7 @@ pub(crate) fn test_app() -> AppView {
         picker_page: crate::app::pending_menu::PickerPage::Main,
         pick_make_default: false,
         session_only_model: None,
-        subscription_signin: None,
+        subscription_signin: crate::app::app_view::SignInKind::Shell,
         cancelled_sign_in: None,
         sign_in_notice: None,
         login_method_id: None,
@@ -298,6 +298,7 @@ pub(crate) fn test_app() -> AppView {
         startup_warnings: Vec::new(),
         is_api_key_auth: false,
         pending_update_version: None,
+        manual_update: None,
         foreign_resume_launch_generation: 0,
         foreign_resume_launch: None,
         quit_for_update: false,
@@ -5002,7 +5003,7 @@ fn dashboard_stale_clears_drain_undrawn_agent_inline_media() {
         let agent = app.agents.get_mut(&id).unwrap();
         agent
             .inline_media_ids
-            .insert(std::path::PathBuf::from("/tmp/media.png"), 5);
+            .insert(std::path::PathBuf::from("/tmp/media.png").into(), 5);
         agent.inline_media_active = true;
     }
     let clears = AppView::dashboard_stale_image_clears(&mut app.agents, None)
@@ -5030,7 +5031,7 @@ fn dashboard_stale_clears_skip_attached_popup_agent() {
         let agent = app.agents.get_mut(&id).unwrap();
         agent
             .inline_media_ids
-            .insert(std::path::PathBuf::from("/tmp/media.png"), 5);
+            .insert(std::path::PathBuf::from("/tmp/media.png").into(), 5);
         agent.inline_media_active = true;
     }
     crate::terminal::overlay::reset_owner();
@@ -5058,7 +5059,7 @@ fn full_clear_forgets_transmitted_media_for_every_agent() {
         let agent = app.agents.get_mut(&id).unwrap();
         agent
             .inline_media_ids
-            .insert(std::path::PathBuf::from("/tmp/media.png"), 5);
+            .insert(std::path::PathBuf::from("/tmp/media.png").into(), 5);
         agent.last_placed_ids.insert(5);
     }
     app.forget_transmitted_inline_media();
@@ -7576,7 +7577,9 @@ fn picker_q_quits_first_run_and_cancels_the_login_modal() {
 #[test]
 fn esc_during_a_subscription_sign_in_steps_back_instead_of_quitting() {
     let mut app = picker_input_app();
-    app.subscription_signin = Some(fuigo_shell::auth::subscription::SubscriptionProvider::Xai);
+    app.subscription_signin = crate::app::app_view::SignInKind::Subscription(
+        fuigo_shell::auth::subscription::SubscriptionProvider::Xai,
+    );
     app.auth_state = AuthState::Authenticating {
         request_seq: 1,
         handle: None,

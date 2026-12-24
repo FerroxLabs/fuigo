@@ -1015,7 +1015,22 @@ pub(crate) fn parse_remote_model_value(
             _ => None,
         })
         .unwrap_or_default();
+    // Names only: 1-128 of `[A-Za-z0-9._-]`, so a row cannot smuggle a route (`/`, `:`) through them.
+    let upstream = |snake: &str, camel: &str| {
+        get_string(obj, snake)
+            .or_else(|| get_string(obj, camel))
+            .or_else(|| meta.and_then(|m| get_string(m, camel)))
+            .filter(|v| {
+                (1..=128).contains(&v.len())
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+    };
+    let upstream_model = upstream("upstream_model", "upstreamModel");
+    let upstream_provider = upstream("upstream_provider", "upstreamProvider");
     Some(crate::agent::config::ModelEntryConfig {
+        upstream_model,
+        upstream_provider,
         id,
         model,
         model_family,

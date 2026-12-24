@@ -190,7 +190,7 @@ impl SessionActor {
     /// The grant check at a turn start. The caller holds the start reservation and has seen `withheld_pending`, so a trusted
     /// session never reaches this. Everything here is best-effort: nothing fails the turn.
     pub(super) async fn apply_folder_trust_grant(&self) {
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         if self.trust_reply_wait_armed.replace(false) {
             crate::agent::folder_trust::wait_for_trust_reply(
                 cwd,
@@ -293,6 +293,7 @@ impl SessionActor {
             assert!(!panic, "rediscovery panic requested by the test");
         }
         let cwd = &self.session_info.cwd;
+        let cwd_path = self.session_info.cwd_path();
         let bridge = self.agent.borrow().tool_bridge().clone();
         let mut startup = fuigo_agent::prompt::agents_md::read_startup_rules_with_paths(
             cwd,
@@ -309,7 +310,7 @@ impl SessionActor {
                 .project_root
                 .as_deref()
                 .map(|root| (self.rebuild_spec.rule_cutoffs.project, root)),
-            std::path::Path::new(cwd),
+            &cwd_path,
         );
         let dropped =
             fuigo_agent::prompt::agents_md::drop_written_since(&mut startup, cutoffs.clone());
@@ -319,13 +320,13 @@ impl SessionActor {
             startup.held,
             startup.agent_fetched,
             cutoffs,
-            std::path::PathBuf::from(cwd),
+            cwd_path.clone(),
         );
         seed.list_on_touch = true;
         seed.announce = dropped;
         fuigo_agent::builder::seed_instruction_tracker(
             &bridge,
-            std::path::Path::new(cwd),
+            &cwd_path,
             startup
                 .files
                 .iter()

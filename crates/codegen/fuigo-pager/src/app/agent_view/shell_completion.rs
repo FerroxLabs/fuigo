@@ -85,7 +85,7 @@ impl AgentView {
                 agent_id: self.session.id,
                 text: self.prompt.text().to_owned(),
                 cursor: self.prompt.cursor(),
-                cwd: self.session.cwd.to_string_lossy().into_owned(),
+                cwd: fuigo_paths::path_key(&self.session.cwd),
                 generation,
                 limit: crate::views::suggestion_controller::SHELL_SUGGEST_WIRE_LIMIT,
                 include_ai: false,

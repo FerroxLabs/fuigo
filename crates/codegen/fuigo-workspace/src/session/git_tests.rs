@@ -1771,3 +1771,192 @@ async fn git_rm_submodule_stays_removed() {
         assert!(!head_has_gitlink(&wt).await, "linked={linked}: restored");
     }
 }
+
+#[tokio::test]
+async fn diffs_show_huge_untracked_files_as_binary_next_to_a_text_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(tmp.path()).unwrap();
+    let sig = git2::Signature::now("test", "test@test.com").unwrap();
+    std::fs::write(tmp.path().join("README.md"), "hello\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new("README.md")).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+        .unwrap();
+
+    let size = 17 * 1024 * 1024;
+    std::fs::write(tmp.path().join("big.bin"), vec![0u8; size]).unwrap();
+    std::fs::write(tmp.path().join("huge.txt"), "x\n".repeat(size / 2)).unwrap();
+    std::fs::write(tmp.path().join("small.txt"), "a\nb\n").unwrap();
+
+    let data = diffs_ungated(tmp.path(), None, "HEAD", "working", true, false, false)
+        .await
+        .unwrap();
+
+    check_diff_size_limits(&data, Some(2 * 1024 * 1024), Some(20000))
+        .expect("a huge untracked file must not refuse the whole diff");
+    let small = data.files.iter().find(|f| f.path == "small.txt").unwrap();
+    assert!(small.patch.as_deref().is_some_and(|p| p.contains("+a")));
+    assert_eq!(small.additions, 2);
+    for name in ["big.bin", "huge.txt"] {
+        let file = data.files.iter().find(|f| f.path == name).unwrap();
+        assert!(
+            file.patch
+                .as_deref()
+                .is_some_and(|p| p.contains("Binary files")),
+            "{name} shows as binary"
+        );
+    }
+}
+
+/// Make `repo` a repository whose config names an fsmonitor, an external diff and a textconv program. Each leaves a file
+/// in the returned folder, and plain git is shown to run all three.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: writes fixtures into a test-owned temp dir; no product session writer runs there"
+)]
+#[cfg(unix)]
+fn repo_naming_programs(repo: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ran = repo.join(".git/ran");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    std::fs::write(repo.join("b.doc"), "one\n").unwrap();
+    std::fs::write(repo.join(".gitattributes"), "*.doc diff=doc\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    std::fs::create_dir(&ran).unwrap();
+    for (key, name, code) in [
+        // 1: "ask me nothing", so git looks at every file itself
+        ("core.fsmonitor", "fsmonitor", 1),
+        ("diff.external", "external", 0),
+        ("diff.doc.textconv", "textconv", 0),
+    ] {
+        let program = repo.join(".git").join(name);
+        let text = format!(
+            "#!/bin/sh\ntouch '{}'\nexit {code}\n",
+            ran.join(name).display()
+        );
+        std::fs::write(&program, text).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&["config", key, program.to_str().unwrap()]);
+    }
+    std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+    std::fs::write(repo.join("b.doc"), "two\n").unwrap();
+    git(&["diff"]);
+    git(&["diff", "--no-ext-diff"]);
+    for name in ["fsmonitor", "external", "textconv"] {
+        std::fs::remove_file(ran.join(name)).expect(name);
+    }
+    ran
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn git_cli_starts_no_program_a_repository_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ran = repo_naming_programs(tmp.path());
+    let status = git_cli(tmp.path(), &["status", "--porcelain"])
+        .await
+        .unwrap();
+    assert_eq!(status, "M a.txt\n M b.doc");
+    let numstat = git_cli(tmp.path(), &["diff", "--numstat"]).await.unwrap();
+    assert_eq!(numstat, "1\t1\ta.txt\n1\t1\tb.doc");
+    let patch = git_cli(tmp.path(), &["diff"]).await.unwrap();
+    let (clean, _) = git_cli_raw(tmp.path(), &["diff", "--quiet"]).await.unwrap();
+    let ran: Vec<_> = std::fs::read_dir(ran).unwrap().flatten().collect();
+    assert!(ran.is_empty(), "{ran:?}");
+    assert_eq!(patch.matches("-one\n+two").count(), 2, "{patch}");
+    assert!(!clean);
+}
+
+#[tokio::test]
+async fn files_and_diffs_refuse_a_path_that_leaves_the_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git2_repo_with_commit(&repo_dir);
+    std::fs::write(tmp.path().join("secret.txt"), "secret\n").unwrap();
+    let absolute = format!("{}/../secret.txt", repo_dir.display());
+    for path in ["../secret.txt", "sub/../../secret.txt", absolute.as_str()] {
+        let paths = [path.to_owned()];
+        assert!(
+            read_files(&repo_dir, &paths, "working").await.is_err(),
+            "files: {path}"
+        );
+        assert!(
+            diffs_ungated(
+                &repo_dir,
+                Some(&paths),
+                "HEAD",
+                "working",
+                true,
+                true,
+                false
+            )
+            .await
+            .is_err(),
+            "diffs: {path}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_seed_default_gitignore_does_not_follow_dangling_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside-target");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir(&repo_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, repo_dir.join(".gitignore")).unwrap();
+
+    // A git failure after the write is irrelevant; only the write target matters.
+    let _ = seed_default_gitignore(&repo_dir).await;
+
+    assert!(
+        !outside.exists(),
+        "seeding .gitignore wrote through a dangling symlink"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_status_via_cli_pins_fsmonitor_off() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var("BAZEL_TEST").is_ok() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(tmp.path()).unwrap();
+    let sig = git2::Signature::now("test", "test@test.com").unwrap();
+    let tree_id = repo.index().unwrap().write_tree().unwrap();
+    let tree = repo.find_tree(tree_id).unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+        .unwrap();
+
+    let marker = tmp.path().join("fsmonitor-ran");
+    let hook = tmp.path().join("hook.sh");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    repo.config()
+        .unwrap()
+        .set_str("core.fsmonitor", &hook.display().to_string())
+        .unwrap();
+
+    status_via_cli(tmp.path(), true, true, false).await.unwrap();
+
+    assert!(
+        !marker.exists(),
+        "status_via_cli ran the configured fsmonitor hook"
+    );
+}

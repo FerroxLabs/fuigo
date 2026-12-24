@@ -110,6 +110,14 @@ fn note_reported_usage(state: &mut Snapshot, usage: &fuigo_sampling_types::Token
         .max(u64::from(usage.completion_tokens));
 }
 
+/// The tokens a request that reported `usage` is charged: all the input it sent plus its output. A Responses backend that
+/// ran hosted tools inside the request may report only the last step's context as the total, while its input and output
+/// cover every step.
+fn charged_tokens(usage: &fuigo_sampling_types::TokenUsage) -> u64 {
+    u64::from(usage.total_tokens)
+        .max(u64::from(usage.prompt_tokens) + u64::from(usage.completion_tokens))
+}
+
 /// P121 (K8). What an attempt whose usage is unknown is charged under a token budget, in tokens.
 /// A request can cost more than this; a late settlement tops the charge up to the real figure.
 const UNKNOWN_ATTEMPT_TOTAL_TOKENS: u64 = 16_384;
@@ -167,7 +175,7 @@ fn settle_estimated(
         note_reported_usage(state, usage);
         state.total_tokens = state
             .total_tokens
-            .saturating_add(u64::from(usage.total_tokens).saturating_sub(estimated_total));
+            .saturating_add(charged_tokens(usage).saturating_sub(estimated_total));
         state.output_tokens = state
             .output_tokens
             .saturating_add(u64::from(usage.completion_tokens).saturating_sub(estimated_output));
@@ -847,9 +855,7 @@ fn supersede_attempt(
         match usage {
             Some(usage) => {
                 note_reported_usage(state, &usage);
-                state.total_tokens = state
-                    .total_tokens
-                    .saturating_add(u64::from(usage.total_tokens));
+                state.total_tokens = state.total_tokens.saturating_add(charged_tokens(&usage));
                 state.output_tokens = state
                     .output_tokens
                     .saturating_add(u64::from(usage.completion_tokens));
@@ -904,9 +910,7 @@ fn transition(state: &mut Snapshot, change: Change, now_ms: i64) -> io::Result<(
             } else if state.pending.remove(&attempt_id) {
                 if let Some(usage) = usage {
                     note_reported_usage(state, &usage);
-                    state.total_tokens = state
-                        .total_tokens
-                        .saturating_add(u64::from(usage.total_tokens));
+                    state.total_tokens = state.total_tokens.saturating_add(charged_tokens(&usage));
                     state.output_tokens = state
                         .output_tokens
                         .saturating_add(u64::from(usage.completion_tokens));
@@ -1550,6 +1554,17 @@ impl Execution {
         session_id: &str,
         goal_id: &str,
     ) -> Option<String> {
+        let state = Self::read_goal(tx, session_id, goal_id).await?;
+        goal_end_reason(&state, chrono::Utc::now().timestamp_millis())
+    }
+
+    /// `goal_id`'s record as last kept, whether or not a turn is running. `None` when there is no record yet or it cannot
+    /// be read.
+    pub(crate) async fn read_goal(
+        tx: &mpsc::UnboundedSender<PersistenceMsg>,
+        session_id: &str,
+        goal_id: &str,
+    ) -> Option<Snapshot> {
         let key = blake3::hash(format!("{session_id}\0{goal_id}").as_bytes())
             .to_hex()
             .to_string();
@@ -1557,18 +1572,22 @@ impl Execution {
             key,
             change: Change::Read,
         };
-        let state = if crate::session::persistence::is_noop_sender(tx) {
-            apply_in_memory(mutation).ok()?
-        } else {
-            let (respond_to, rx) = oneshot::channel();
-            tx.send(PersistenceMsg::ExecutionState {
-                mutation,
-                respond_to,
-            })
-            .ok()?;
-            rx.await.ok()?.ok()?
-        };
-        goal_end_reason(&state, chrono::Utc::now().timestamp_millis())
+        if crate::session::persistence::is_noop_sender(tx) {
+            return apply_in_memory(mutation).ok();
+        }
+        let (respond_to, rx) = oneshot::channel();
+        tx.send(PersistenceMsg::ExecutionState {
+            mutation,
+            respond_to,
+        })
+        .ok()?;
+        rx.await.ok()?.ok()
+    }
+
+    /// Whether this is goal `goal_id`'s record, so its total is the goal's spend.
+    pub(crate) fn is_goal_record(&self, session_id: &str, goal_id: &str) -> bool {
+        let key = blake3::hash(format!("{session_id}\0{goal_id}").as_bytes());
+        self.key == key.to_hex().as_str()
     }
 
     pub(crate) fn current(session_id: &str) -> Option<Arc<Self>> {
@@ -3825,6 +3844,46 @@ mod tests {
                 if expect_actual { actual } else { estimate }
             );
             assert!(!state.unknown_usage);
+        }
+    }
+
+    /// A request whose reported total is only its last step's context is charged its whole input and output, once, however
+    /// its usage arrives. An ordinary request is charged its reported total.
+    #[test]
+    fn a_request_is_charged_its_full_input_and_output_once() {
+        type Report = fn(String, fuigo_sampling_types::TokenUsage) -> Change;
+        let settle: Report = |attempt_id, usage| Change::Settle {
+            attempt_id,
+            usage: Some(usage),
+        };
+        let supersede: Report = |attempt_id, usage| Change::Supersede {
+            attempt_id,
+            usage: Some(usage),
+        };
+        for (reported_total, expected) in [(20_500, 61_000), (61_000, 61_000), (62_000, 62_000)] {
+            let usage = fuigo_sampling_types::TokenUsage {
+                prompt_tokens: 60_000,
+                completion_tokens: 1_000,
+                total_tokens: reported_total,
+                ..Default::default()
+            };
+            for estimated_first in [false, true] {
+                for report in [settle, supersede] {
+                    let mut state = budgeted_terminal_with_pending_attempt();
+                    let attempt = state.pending.iter().next().cloned().unwrap();
+                    if estimated_first {
+                        transition(&mut state, Change::Reopen { observed_total: 0 }, 0).unwrap();
+                        assert!(state.total_tokens > 0, "charged an estimate");
+                    }
+                    for _ in 0..2 {
+                        transition(&mut state, report(attempt.clone(), usage.clone()), 0).unwrap();
+                        assert_eq!(
+                            state.total_tokens, expected,
+                            "reported {reported_total}, estimated_first={estimated_first}"
+                        );
+                    }
+                }
+            }
         }
     }
 

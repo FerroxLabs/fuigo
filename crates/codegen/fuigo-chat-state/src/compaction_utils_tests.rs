@@ -3017,6 +3017,79 @@ fn fit_truncates_oversized_tail_result_in_place() {
         "truncated unit should fit budget (+ marker slack)"
     );
 }
+/// The tail-unit fallback spends one budget across a user item's text parts, not one budget per part.
+#[test]
+fn truncating_a_multi_part_user_item_shares_one_budget() {
+    let mut user = ConversationItem::user("a".repeat(40_000));
+    if let ConversationItem::User(u) = &mut user {
+        u.content.push(ContentPart::Text {
+            text: "b".repeat(40_000).into(),
+        });
+    }
+    let ConversationItem::User(out) = truncate_item_to_tokens(user, 100) else {
+        panic!("user item stays a user item");
+    };
+    let total: usize = out
+        .content
+        .iter()
+        .map(|p| match p {
+            ContentPart::Text { text } => text.len(),
+            _ => 0,
+        })
+        .sum();
+    // 100 tokens = 400 bytes, plus one truncation marker per part.
+    assert!(total <= 400 + 2 * 80, "parts kept {total} bytes");
+}
+
+/// The owning assistant turn's own text counts against the tail-unit budget.
+#[test]
+fn tail_unit_cuts_the_owner_text_too() {
+    use fuigo_sampling_types::ToolCall;
+    let mut owner = ConversationItem::assistant_tool_calls(vec![ToolCall {
+        id: "c1".into(),
+        name: "read_file".to_string(),
+        arguments: "{}".into(),
+    }]);
+    if let ConversationItem::Assistant(a) = &mut owner {
+        a.content = "o".repeat(40_000).into();
+    }
+    let conv = vec![
+        ConversationItem::system("sys"),
+        owner,
+        ConversationItem::tool_result("c1", "r".repeat(40_000).as_str()),
+    ];
+    let out = fit_conversation_to_budget(conv, 100);
+    let est: u64 = out.iter().map(estimate_item_tokens).sum();
+    assert!(
+        est <= 100 + 128,
+        "unit costs {est} tokens against a budget of 100"
+    );
+}
+
+/// Dropping a dangling tool call must also drop the reasoning item that came right before it.
+#[test]
+fn verbatim_prep_drops_reasoning_left_behind_by_a_dropped_tool_call() {
+    use fuigo_sampling_types::{ToolCall, rs};
+    let conv = vec![
+        ConversationItem::user("q"),
+        ConversationItem::Reasoning(rs::ReasoningItem {
+            id: "r1".to_string(),
+            summary: vec![],
+            content: None,
+            encrypted_content: Some("enc".to_string()),
+            status: None,
+        }),
+        ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".to_string(),
+            arguments: "{}".into(),
+        }]),
+    ];
+    let out = prepare_conversation_for_verbatim_summarization(conv, false);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(matches!(out[0], ConversationItem::User(_)));
+}
+
 /// A single oversized trailing text turn is also truncated in place, not dropped.
 #[test]
 fn fit_truncates_oversized_tail_text_item() {
@@ -3978,4 +4051,56 @@ fn unseen_tail_min_tokens_is_the_fitters_own_minimum() {
         "the minimum is a true lower bound"
     );
     assert!(fit_unseen_tail(tail, min).is_some(), "and it is reached");
+}
+
+/// An oversized tool batch followed by a reminder keeps the user's message and the truncated batch.
+#[test]
+fn fit_keeps_the_question_and_batch_ahead_of_a_trailing_reminder() {
+    use fuigo_sampling_types::ToolCall;
+    let call = |id: &str| ToolCall {
+        id: id.into(),
+        name: "read_file".to_string(),
+        arguments: "{}".into(),
+    };
+    let huge = "z".repeat(40_000);
+    for results in [1, 2] {
+        let mut conv = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("the question"),
+            ConversationItem::assistant_tool_calls(vec![call("c1"), call("c2")]),
+            ConversationItem::tool_result("c1", huge.as_str()),
+        ];
+        if results == 2 {
+            conv.push(ConversationItem::tool_result("c2", "small"));
+        }
+        conv.push(ConversationItem::system_reminder("note"));
+        let out = fit_conversation_to_budget(conv, 200);
+        let texts: Vec<_> = out.iter().map(|i| i.text_content()).collect();
+        assert_eq!(texts.len(), 4 + results, "{texts:?}");
+        assert_eq!(texts[1], "the question");
+        assert!(texts[3].contains("truncated"), "{texts:?}");
+        assert_eq!(texts.last().unwrap(), "note");
+        let est: u64 = out.iter().map(estimate_item_tokens).sum();
+        assert!(est <= 200 + 64, "{est}");
+    }
+}
+
+/// A call whose arguments alone are over budget is not brought back over budget; the question stays.
+#[test]
+fn fit_leaves_out_an_oversized_call_ahead_of_a_trailing_reminder() {
+    use fuigo_sampling_types::ToolCall;
+    let conv = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("the question"),
+        ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "c1".into(),
+            name: "write_file".to_string(),
+            arguments: "z".repeat(40_000).into(),
+        }]),
+        ConversationItem::tool_result("c1", "small"),
+        ConversationItem::system_reminder("note"),
+    ];
+    let out = fit_conversation_to_budget(conv, 200);
+    let texts: Vec<_> = out.iter().map(|i| i.text_content()).collect();
+    assert_eq!(texts, ["sys", "the question", "note"]);
 }

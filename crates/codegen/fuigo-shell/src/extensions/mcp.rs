@@ -164,6 +164,9 @@ impl std::fmt::Debug for McpServerConfig {
     }
 }
 
+/// What the catalog sends in place of an MCP server's environment value.
+const REDACTED_ENV_VALUE: &str = "<redacted>";
+
 #[derive(Clone, Serialize)]
 pub struct McpEnvVar {
     pub name: String,
@@ -589,10 +592,12 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
         let name = crate::session::mcp_servers::mcp_server_name(server).to_string();
         if seen.insert(name.clone()) {
             let source = McpServerSource::Local;
+            // The catalog goes to every client and names a server, never its secrets: a URL's userinfo, query and
+            // fragment values and every environment value are redacted (names stay). No client reads them.
             let config = match server {
                 acp::McpServer::Http(acp::McpServerHttp { url, .. })
                 | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => McpServerConfig::Http {
-                    url: url.clone(),
+                    url: fuigo_auth::bearer_fragment::redact_url(url),
                     scope: None,
                     scope_id: None,
                     scope_name: None,
@@ -606,7 +611,7 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
                         .iter()
                         .map(|e| McpEnvVar {
                             name: e.name.clone(),
-                            value: e.value.clone(),
+                            value: REDACTED_ENV_VALUE.to_owned(),
                         })
                         .collect(),
                 },
@@ -2725,8 +2730,24 @@ fn untrusted_upsert(mut req: McpUpsertRequest) -> Option<McpUpsertRequest> {
     Some(req)
 }
 
+/// The catalog hides secret values, so a definition built from it carries the placeholder; saving that would replace the
+/// user's real value.
+fn placeholder_refusal(config: &crate::util::config::McpServerConfig) -> Option<String> {
+    serde_json::to_string(config)
+        .is_ok_and(|json| json.contains(REDACTED_ENV_VALUE))
+        .then(|| {
+            format!(
+                "the server definition still has {REDACTED_ENV_VALUE} where a hidden value belongs; nothing was saved. \
+                 Send the real value"
+            )
+        })
+}
+
 async fn handle_upsert(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let req = parse_params::<McpUpsertRequest>(args)?;
+    if let Some(message) = placeholder_refusal(&req.config) {
+        return Err(crate::acp_error::invalid_params(message));
+    }
     let acp_id = acp::SessionId::new(req.session_id.clone());
 
     // Resolve the session BEFORE the policy check and persist: a dead session id must fail
@@ -3352,6 +3373,45 @@ mod tests {
         let entry = disabled_server_placeholder_entry("local_slack");
         assert_eq!(entry.source, McpServerSource::Local);
         assert!(matches!(entry.config, McpServerConfig::Stdio { .. }));
+    }
+
+    #[test]
+    fn catalog_names_env_vars_and_url_parts_without_their_values() {
+        let servers = build_mcp_catalog(&[
+            acp::McpServer::Http(acp::McpServerHttp::new(
+                "remote",
+                "https://user:FAKEpw@mcp.example/sse?api_key=FAKEkey",
+            )),
+            acp::McpServer::Stdio(
+                acp::McpServerStdio::new("github", "/usr/bin/github-mcp")
+                    .env(vec![acp::EnvVariable::new("GITHUB_TOKEN", "FAKEtoken")]),
+            ),
+        ]);
+        let wire = serde_json::to_string(&servers).unwrap();
+        assert!(!wire.contains("FAKE"), "{wire}");
+        assert!(
+            wire.contains(r#"{"name":"GITHUB_TOKEN","value":"<redacted>"}"#),
+            "{wire}"
+        );
+        assert!(
+            wire.contains(r#""url":"https://<redacted>@mcp.example/sse?api_key=<redacted>""#),
+            "{wire}"
+        );
+    }
+
+    #[test]
+    fn a_definition_with_a_hidden_value_is_not_saved() {
+        let refused = |config: serde_json::Value| {
+            placeholder_refusal(&serde_json::from_value(config).unwrap()).is_some()
+        };
+        let env = |v: &str| serde_json::json!({"command": "x", "env": {"TOKEN": v}});
+        assert!(refused(env(REDACTED_ENV_VALUE)));
+        assert!(!refused(env("real")));
+        let hidden = fuigo_auth::bearer_fragment::redact_url("https://u:p@mcp.example/sse?key=v");
+        assert!(refused(serde_json::json!({ "url": hidden })));
+        assert!(!refused(
+            serde_json::json!({"url": "https://mcp.example/sse?key=v"})
+        ));
     }
 
     #[test]

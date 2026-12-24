@@ -105,7 +105,7 @@ Use `/hooks` to check which handlers loaded, their source files and timeouts, an
 | `StopFailure` | A turn ends because of an API error. | No |
 | `StopCancelled` | Runs instead of `Stop` when a turn ends without completing: a user interrupt (Ctrl+C / a client stop), a declined permission prompt, the `--max-turns` limit, or a no-progress bail-out. | No |
 | `Notification` | User-attention events (`idle_prompt`, `permission_prompt`, `task_complete`, …). | No |
-| `SubagentStart` | A subagent starts. | No |
+| `SubagentStart` | A subagent starts. | No, but it can add `additionalContext` for the subagent |
 | `SubagentStop` | A subagent's turn ends (fires once, in the subagent, with stop decision control). | Yes: can block the stop |
 | `PreCompact` | Conversation compaction is about to run. | Yes: can block the compaction or add instructions for the summary |
 | `PostCompact` | Conversation compaction completes. | No |
@@ -140,6 +140,10 @@ The first enabled creator receives the worktree label in `name`. Its last nonemp
 Choose a directory that neither equals nor contains the source workspace. Avoid Fuigo’s managed worktree directories and any overlap with a registered worktree or Grove destination. A failed hook or invalid path stops creation. An isolated child never falls back to the shared workspace after a hook failure.
 
 Fuigo keeps these folders after a failed fork, cancellation or subagent completion. Automatic cleanup skips them. An explicit removal sends the verified path in `worktreePath` to the source workspace’s `WorktreeRemove` hooks. Check that your script owns the directory before deleting it. A dry run skips the hooks. Even with `--force`, Fuigo leaves the directory alone if no removal hook is available. You can remove it yourself. If a folder is missing, recreate it with the hook before resuming. Both events default to a 600-second timeout.
+
+### SubagentStart Context
+
+A `SubagentStart` hook can give the subagent context: `{"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": "Use the staging database"}}` on stdout, exit 0. It reaches the subagent as a tagged note ahead of its task, before its first model request; the subagent waits for the hook for at most 5 seconds (whatever the hook's own `timeout`), and a hook that finishes later contributes nothing. Every hook's context is delivered, in the order the hooks ran; text over 10,000 characters is clipped and blank text is ignored. A hook that fails, exits non-zero, times out or prints invalid JSON never blocks the subagent: it starts without that hook's context and the failure is logged. A subagent that is woken again fires the hook again and gets its context again. With no `SubagentStart` hook configured nothing waits. Plain stdout text is not treated as context; use the JSON field.
 
 ### SessionStart Context
 
@@ -250,6 +254,7 @@ What `failClosed` covers is a hook that is loaded and fails when it runs:
 - a non-zero exit without a decision (exit 2 is the hook's own denial);
 - output that starts like a JSON object but cannot be parsed, or output with something after the decision, for example `{"decision":"deny"}oops` (plain text on exit 0 is still not a decision);
 - output that the size cap cut off, for a command or an HTTP hook;
+- output that a background process still held open when Fuigo stopped waiting for it (see [Best Practices](#best-practices));
 - a JSON object that holds a key Fuigo does not recognise for the event, at the top level or inside `hookSpecificOutput`, for example a misspelled field such as `{"decison":"deny"}` (an object of recognised keys only, such as `{}` or `{"systemMessage":"hi"}`, is handled as usual and allows when it decides nothing).
 
 Under the flag a recognised key must also have its documented type (`continue` and `suppressOutput` booleans, `stopReason` and `systemMessage` strings), and an explicit `null` counts as the wrong type.
@@ -627,6 +632,8 @@ These variables are passed through to the hook process, but they cannot override
 
 Both `command` and `url` support `${VAR}` and `$VAR` expansion. On Windows PowerShell, known `$VAR` refs are rewritten to `$env:VAR` so they read the child environment. See the custom-hooks reference for load-time vs runtime expansion, the `env` map lookup order, and parameter-expansion modifiers (e.g. `${VAR:-default}`).
 
+A `url` is sent off your machine, so a hook from a project, a plugin or an agent cannot put a provider key or a Fuigo credential from your environment in it: a reference such as `${OPENAI_API_KEY}` is left as written. Your own hooks and your organization's can, and a value set in the hook's `env` map always resolves.
+
 ---
 
 ## HTTP Hooks
@@ -825,7 +832,7 @@ echo '{"decision": "allow"}'
 
 ## Best Practices
 
-1. **Keep hooks fast**: long-running hooks block the UI. Use background processes (`&`) or async where possible.
+1. **Keep hooks fast**: long-running hooks block the UI. Use background processes (`&`) or async where possible, and redirect their output, for example `npm run dev > dev.log 2>&1 &`. If a background process keeps the hook's stdout or stderr open, Fuigo waits up to 10 seconds after the hook itself exits (less if its `timeout` ends sooner), then uses what was printed by then (except a `PermissionRequest` allow, where the normal prompt shows); a decision printed by a background process after that is ignored, so print the decision from the hook itself. On Linux and macOS the background process keeps running; on Windows it ends when the hook returns.
 2. **Use explicit `deny` to block**: hooks fail-open on any error by default, so a hook that crashes will not block the tool (set [`failClosed`](#fail-closed-hooks) on a `PreToolUse` or `UserPromptSubmit` hook to change that). To enforce policy, your hook must run to completion and emit `{"decision":"deny","reason":"..."}` on stdout. Always handle errors inside your script so it can return an explicit decision.
 3. **Use absolute paths or relative to hook file**: scripts in `bin/` next to the JSON file are portable.
 4. **Test with the modal**: press `Ctrl+L` (non–VS Code family) or run `/hooks` to verify hooks are loaded and matching before relying on them.

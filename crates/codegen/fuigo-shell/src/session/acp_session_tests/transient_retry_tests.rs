@@ -111,6 +111,46 @@ fn retry_vetoes_mirror_sampler_classifier() {
     );
 }
 
+/// A Flux 503 with a few-attempt code already spent its attempts in the sampler; the turn does not resubmit it.
+/// The same 503 with the name only in the old error field, or away from Flux, keeps the transient arm.
+#[test]
+fn bounded_flux_refusals_are_not_resubmitted() {
+    use fuigo_sampler::SamplingErrorKind as K;
+    let with = |flux_routed: bool, field: &str, code: &str| {
+        let mut error = error_of_kind(K::Api, Some(503));
+        let body =
+            serde_json::json!({"error": {"message": "Flux could not do that.", field: code}});
+        error.upstream_details = fuigo_sampling_types::error::UpstreamError {
+            flux_routed,
+            ..Default::default()
+        }
+        .with_body(503, body.to_string().as_bytes());
+        error
+    };
+    for code in [
+        "billing_system_degraded",
+        "cloud_home_gate_unavailable",
+        "cloud_home_state_lost",
+        "cloud_home_billing_gate_off",
+        "cloud_home_gate_disabled",
+    ] {
+        assert!(
+            !transient_retry_eligible(&with(true, "code", code)),
+            "{code}"
+        );
+        assert!(
+            transient_retry_eligible(&with(true, "error", code)),
+            "{code} in the old field"
+        );
+        assert!(
+            transient_retry_eligible(&with(false, "code", code)),
+            "{code} off Flux"
+        );
+    }
+    assert!(transient_retry_eligible(&with(true, "code", "503")));
+    assert!(transient_retry_eligible(&with(true, "code", "media_busy")));
+}
+
 /// The backoff ladder is indexed by attempts already used and clamps at the last rung.
 #[test]
 fn backoff_ladder_clamps_at_last_rung() {

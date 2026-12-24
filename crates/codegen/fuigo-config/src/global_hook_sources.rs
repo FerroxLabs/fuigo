@@ -389,10 +389,54 @@ pub const TRUST_BOUNDARY_FILENAMES: &[&str] = &[
 /// The held MCP definition approvals under `$FUIGO_HOME` (W-SEC-21): a sandboxed command must not approve a definition
 /// it planted, so the store is a trust-boundary file.
 pub const MCP_APPROVALS_FILENAME: &str = "mcp_approved_definitions.json";
+
+/// `$FUIGO_HOME` server configs that name programs Fuigo starts at the next load. Write-denied like the trust-boundary
+/// files; a missing one is created holding [`EMPTY_SERVER_CONFIG`], since an empty `lsp.json` does not parse.
+pub const SPAWN_CONFIG_FILENAMES: &[&str] = &["lsp.json", "mcp.json"];
+const EMPTY_SERVER_CONFIG: &str = "{}\n";
+
+/// Whether a spawn config is write-denied: a real regular file with one link. One that is still missing (it could not be
+/// created) is denied by name where the OS can deny a name that does not exist (macOS); Linux binds only what exists. A
+/// linked file is skipped, never a reason to stop.
+fn spawn_config_is_bindable(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        #[cfg(unix)]
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.file_type().is_file() && meta.nlink() == 1
+        }
+        #[cfg(not(unix))]
+        Ok(meta) => meta.file_type().is_file(),
+        Err(e) => e.kind() == io::ErrorKind::NotFound && !cfg!(target_os = "linux"),
+    }
+}
+
+/// Whether `path` is a server config in `fuigo_home` that still holds only what Fuigo put there: it names no server, so
+/// it reads as a missing file.
+pub fn is_seeded_server_config(path: &Path, fuigo_home: &Path) -> bool {
+    path.parent().is_some_and(|dir| {
+        matches!((dunce::canonicalize(dir), dunce::canonicalize(fuigo_home)), (Ok(a), Ok(b)) if a == b)
+    }) && std::fs::read_to_string(path).is_ok_and(|text| text == EMPTY_SERVER_CONFIG)
+}
+
+/// Creates a missing server config, owner-only. Anything already at the name, a link included, is left as it is. A
+/// failure leaves the file missing and is never a reason to stop.
+fn seed_server_config(path: &Path) {
+    use std::io::Write as _;
+    let written = match open_registry_create_new(path) {
+        Ok(mut file) => file.write_all(EMPTY_SERVER_CONFIG.as_bytes()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(error) = written {
+        tracing::warn!(path = %path.display(), %error, "could not create the empty server config");
+    }
+}
+
 pub const REMOTE_PAIRING_DIR: &str = "remote";
 pub const REMOTE_AUTH_DIR: &str = "auth-remote";
 
-/// Ensure real regular files for [`TRUST_BOUNDARY_FILENAMES`] (create if missing).
+/// Ensure real regular files for [`TRUST_BOUNDARY_FILENAMES`] and seed [`SPAWN_CONFIG_FILENAMES`] (create if missing).
 /// Files are created if absent and never truncated, the same contract as `hooks-paths`.
 pub(crate) fn ensure_fuigo_trust_boundary_slots(
     fuigo_home: &Path,
@@ -404,6 +448,9 @@ pub(crate) fn ensure_fuigo_trust_boundary_slots(
     }
     for name in TRUST_BOUNDARY_FILENAMES {
         ensure_real_file_slot(&fuigo_home.join(name))?;
+    }
+    for name in SPAWN_CONFIG_FILENAMES {
+        seed_server_config(&fuigo_home.join(name));
     }
     Ok(())
 }
@@ -427,6 +474,15 @@ pub fn resolve_trust_boundary_sources(
             path,
             kind: GlobalHookSourceKind::TrustBoundaryFile,
         });
+    }
+    for name in SPAWN_CONFIG_FILENAMES {
+        let path = fuigo_home.join(name);
+        if spawn_config_is_bindable(&path) {
+            out.push(GlobalHookSource {
+                path,
+                kind: GlobalHookSourceKind::TrustBoundaryFile,
+            });
+        }
     }
     // Only a real directory is bound; with Remote off a missing, linked or foreign slot is not a reason to stop.
     let path = fuigo_home.join(REMOTE_PAIRING_DIR);

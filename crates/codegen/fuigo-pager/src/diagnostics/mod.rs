@@ -76,6 +76,29 @@ pub fn apply_voice_probe(report: &mut DiagnosticReport, emit_missing_issue: bool
     }
 }
 
+/// Standalone `fuigo doctor`: a config that fails to load is the commonest breakage, and Fuigo then runs on defaults.
+pub fn apply_config_probe(report: &mut DiagnosticReport) {
+    if let Err(error) = fuigo_shell::config::load_effective_config() {
+        report
+            .findings
+            .push(config_load_finding(&error.to_string()));
+    }
+}
+
+fn config_load_finding(error: &str) -> DiagnosticFinding {
+    DiagnosticFinding {
+        id: DiagnosticId::new("config", "load"),
+        disposition: FindingDisposition::Issue,
+        message: format!("Your config failed to load, so Fuigo is running on defaults: {error}"),
+        remediation: None,
+        automatic_remediation: None,
+        note: Some(
+            "Fix the file named above (usually `~/.fuigo/config.toml` or `.fuigo/config.toml`), then run `fuigo doctor` again."
+                .to_owned(),
+        ),
+    }
+}
+
 fn voice_missing_finding(error: String) -> DiagnosticFinding {
     DiagnosticFinding {
         id: VOICE_NO_INPUT_DEVICE_ID,
@@ -412,7 +435,7 @@ pub fn sandbox_config_startup_warnings(
         .map(|message| {
             crate::startup::ActionableStartupWarning::new(
                 crate::startup::WarningSeverity::Warning,
-                // The banner does not wrap: break at the clause, as the platform warning does
+                // Break at the clause so each line is short; the banner wraps to the screen anyway
                 sandbox_warning_text(&message).replacen("; ", ";\n", 1),
                 [SANDBOX_CONFIG_ID],
             )
@@ -511,8 +534,8 @@ pub fn ssh_wrap_hint(
 
 /// Assemble the welcome-screen startup warning list.
 ///
-/// The welcome screen renders a single entry, the severity-aware pick from `startup::banner_warning` (whose doc owns the selection contract).
-/// Assemble order therefore decides precedence among Warnings.
+/// The welcome screen stacks every `Warning` entry in this order (`banner_rows`); with none it shows the `startup::banner_warning` fallback.
+/// Assemble order therefore decides which Warnings come first, and the earliest rows are cut when the banner overflows.
 /// The WezTerm kitty-keyboard warning (when present) goes first: broken local input outranks the SSH clipboard advisories from [`summarize_warnings`].
 /// The Wayland no-data-control warning also shows locally ([`summarize_warnings`] is SSH-gated) but sits after WezTerm.
 /// Broken input outranks focus-dependent copies.
@@ -1081,6 +1104,14 @@ pub fn color_support_warning(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_that_fails_to_load_is_an_issue() {
+        let finding = config_load_finding("expected a table key at line 1");
+        assert_eq!(finding.disposition, FindingDisposition::Issue);
+        assert!(finding.message.contains("expected a table key at line 1"));
+        assert!(finding.message.contains("config"));
+    }
     use crate::terminal::{
         ByobuBackend, MultiplexerKind, TerminalContext, TerminalName, TmuxClientMeta,
     };

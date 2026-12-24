@@ -1,0 +1,1878 @@
+{
+  "Chat Cancel": {
+    "reply": {
+      "ok": true,
+      "usage": null
+    },
+    "turnCompleted": [
+      null
+    ],
+    "session": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 0,
+      "apiDurationMs": 0,
+      "numTurns": 0
+    },
+    "stored": [
+      null
+    ]
+  },
+  "Chat FinishedCallThenCancel": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Chat CancelBeforeHeaders": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Chat BreakThenSuccess": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 200,
+        "outputTokens": 27,
+        "totalTokens": 227,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2700,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 200,
+            "outputTokens": 27,
+            "totalTokens": 227,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2700
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 200,
+        "outputTokens": 27,
+        "totalTokens": 227,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2700,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 200,
+            "outputTokens": 27,
+            "totalTokens": 227,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2700
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 200,
+      "outputTokens": 27,
+      "totalTokens": 227,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2700,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 200,
+          "outputTokens": 27,
+          "totalTokens": 227,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2700
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 200,
+        "outputTokens": 27,
+        "totalTokens": 227,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2700,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 200,
+            "outputTokens": 27,
+            "totalTokens": 227,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2700
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Chat BreakThenFailure": {
+    "reply": {
+      "ok": false,
+      "usage": null
+    },
+    "turnCompleted": [
+      null
+    ],
+    "session": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 0,
+      "apiDurationMs": 0,
+      "numTurns": 0
+    },
+    "stored": [
+      null
+    ]
+  },
+  "Chat TwoBreaks": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 300,
+        "outputTokens": 34,
+        "totalTokens": 334,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 3400,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 300,
+            "outputTokens": 34,
+            "totalTokens": 334,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 3400
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 300,
+        "outputTokens": 34,
+        "totalTokens": 334,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 3400,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 300,
+            "outputTokens": 34,
+            "totalTokens": 334,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 3400
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 300,
+      "outputTokens": 34,
+      "totalTokens": 334,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 3400,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 300,
+          "outputTokens": 34,
+          "totalTokens": 334,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 3400
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 300,
+        "outputTokens": 34,
+        "totalTokens": 334,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 3400,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 300,
+            "outputTokens": 34,
+            "totalTokens": 334,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 3400
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Chat NoUsageSent": {
+    "reply": {
+      "ok": true,
+      "usage": null
+    },
+    "turnCompleted": [
+      null
+    ],
+    "session": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 0,
+      "apiDurationMs": 0,
+      "numTurns": 0
+    },
+    "stored": [
+      null
+    ]
+  },
+  "Chat OutOfTokens": {
+    "reply": {
+      "ok": false,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Chat NoBreak": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Chat RejectedThenSuccess": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Chat BackgroundSubagent": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 200,
+        "outputTokens": 40,
+        "totalTokens": 240,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 2,
+        "apiDurationMs": 0,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 200,
+            "outputTokens": 40,
+            "totalTokens": 240,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 2,
+            "apiDurationMs": 0
+          }
+        },
+        "numTurns": 2,
+        "usageIsIncomplete": true
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 200,
+        "outputTokens": 40,
+        "totalTokens": 240,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 2,
+        "apiDurationMs": 0,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 200,
+            "outputTokens": 40,
+            "totalTokens": 240,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 2,
+            "apiDurationMs": 0
+          }
+        },
+        "numTurns": 2,
+        "usageIsIncomplete": true
+      }
+    ],
+    "session": {
+      "inputTokens": 200,
+      "outputTokens": 40,
+      "totalTokens": 240,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 2,
+      "apiDurationMs": 0,
+      "costUsdTicks": 4000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 200,
+          "outputTokens": 40,
+          "totalTokens": 240,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 2,
+          "apiDurationMs": 0,
+          "costUsdTicks": 4000
+        }
+      },
+      "numTurns": 2
+    },
+    "stored": [
+      {
+        "inputTokens": 200,
+        "outputTokens": 40,
+        "totalTokens": 240,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 2,
+        "apiDurationMs": 0,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 200,
+            "outputTokens": 40,
+            "totalTokens": 240,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 2,
+            "apiDurationMs": 0
+          }
+        },
+        "numTurns": 2,
+        "usageIsIncomplete": true
+      }
+    ]
+  },
+  "Responses Cancel": {
+    "reply": {
+      "ok": true,
+      "usage": null
+    },
+    "turnCompleted": [
+      null
+    ],
+    "session": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 0,
+      "apiDurationMs": 0,
+      "numTurns": 0
+    },
+    "stored": [
+      null
+    ]
+  },
+  "Responses FinishedCallThenCancel": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Responses CancelBeforeHeaders": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Responses BreakThenSuccess": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Responses BreakThenFailure": {
+    "reply": {
+      "ok": false,
+      "usage": null
+    },
+    "turnCompleted": [
+      null
+    ],
+    "session": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 0,
+      "apiDurationMs": 0,
+      "numTurns": 0
+    },
+    "stored": [
+      null
+    ]
+  },
+  "Responses TwoBreaks": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Responses NoUsageSent": {
+    "reply": {
+      "ok": true,
+      "usage": null
+    },
+    "turnCompleted": [
+      null
+    ],
+    "session": {
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "totalTokens": 0,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 0,
+      "apiDurationMs": 0,
+      "numTurns": 0
+    },
+    "stored": [
+      null
+    ]
+  },
+  "Responses OutOfTokens": {
+    "reply": {
+      "ok": false,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Responses NoBreak": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Responses RejectedThenSuccess": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ],
+    "session": {
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 1,
+      "apiDurationMs": 0,
+      "costUsdTicks": 2000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "totalTokens": 120,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 1,
+          "apiDurationMs": 0,
+          "costUsdTicks": 2000
+        }
+      },
+      "numTurns": 1
+    },
+    "stored": [
+      {
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "totalTokens": 120,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 1,
+        "apiDurationMs": 0,
+        "costUsdTicks": 2000,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 100,
+            "outputTokens": 20,
+            "totalTokens": 120,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 1,
+            "apiDurationMs": 0,
+            "costUsdTicks": 2000
+          }
+        },
+        "numTurns": 1
+      }
+    ]
+  },
+  "Responses BackgroundSubagent": {
+    "reply": {
+      "ok": true,
+      "usage": {
+        "inputTokens": 200,
+        "outputTokens": 40,
+        "totalTokens": 240,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 2,
+        "apiDurationMs": 0,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 200,
+            "outputTokens": 40,
+            "totalTokens": 240,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 2,
+            "apiDurationMs": 0
+          }
+        },
+        "numTurns": 2,
+        "usageIsIncomplete": true
+      }
+    },
+    "turnCompleted": [
+      {
+        "inputTokens": 200,
+        "outputTokens": 40,
+        "totalTokens": 240,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 2,
+        "apiDurationMs": 0,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 200,
+            "outputTokens": 40,
+            "totalTokens": 240,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 2,
+            "apiDurationMs": 0
+          }
+        },
+        "numTurns": 2,
+        "usageIsIncomplete": true
+      }
+    ],
+    "session": {
+      "inputTokens": 200,
+      "outputTokens": 40,
+      "totalTokens": 240,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "modelCalls": 2,
+      "apiDurationMs": 0,
+      "costUsdTicks": 4000,
+      "modelUsage": {
+        "cut-usage-model": {
+          "inputTokens": 200,
+          "outputTokens": 40,
+          "totalTokens": 240,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "modelCalls": 2,
+          "apiDurationMs": 0,
+          "costUsdTicks": 4000
+        }
+      },
+      "numTurns": 2
+    },
+    "stored": [
+      {
+        "inputTokens": 200,
+        "outputTokens": 40,
+        "totalTokens": 240,
+        "cachedReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 2,
+        "apiDurationMs": 0,
+        "modelUsage": {
+          "cut-usage-model": {
+            "inputTokens": 200,
+            "outputTokens": 40,
+            "totalTokens": 240,
+            "cachedReadTokens": 0,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 0,
+            "modelCalls": 2,
+            "apiDurationMs": 0
+          }
+        },
+        "numTurns": 2,
+        "usageIsIncomplete": true
+      }
+    ]
+  }
+}

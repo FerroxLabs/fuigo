@@ -16,8 +16,8 @@ use fuigo_peer::wire::{
     ROSTER_REPO_KEY_LEN, ROSTER_REPO_NAME_BYTES, ROSTER_SUMMARY_BYTES, ROSTER_TITLE_BYTES,
 };
 use fuigo_peer::{
-    Address, BoundedId, DeliveryOutcome, Envelope, HostId, NoticeKind, ROSTER_PAGE_ROWS,
-    RejectReason, RosterRow, SessionRow, is_valid_display_name, roster_text,
+    Address, BoundedId, DeliveryOutcome, Envelope, HostId, NoticeKind, OperatorKind, PeerMode,
+    ROSTER_PAGE_ROWS, RejectReason, RosterRow, SessionRow, is_valid_display_name, roster_text,
 };
 
 use super::conn::InboxHost;
@@ -817,18 +817,97 @@ impl PeerDirectory {
     }
 }
 
+/// Where the messages on one connection come from. Every caller of [`ConnHost::new`] names one, so no path is left
+/// unchecked by default.
+#[derive(Debug, Clone)]
+pub(crate) enum Origin {
+    /// A send inside this process (the tool host's same-host path): no socket is involved, nothing to prove.
+    InProcess,
+    /// A client of this host's inbox socket. `peer_pid` is the connecting process as the kernel reports it (`None`: unknown).
+    Socket {
+        peer_pid: Option<u32>,
+        /// This host's own socket locations: a claimed host's socket is looked up in them, never where a locator row
+        /// says (a row is written by any same-user process).
+        #[cfg(unix)]
+        loc: super::dial::Locations,
+    },
+}
+
 /// The host side of ONE connection. Remembers the host id the peer announced in its hello.
 pub(crate) struct ConnHost {
     dir: Arc<PeerDirectory>,
+    origin: Origin,
     peer: Mutex<Option<HostId>>,
 }
 
 impl ConnHost {
-    pub(crate) fn new(dir: Arc<PeerDirectory>) -> Self {
+    pub(crate) fn new(dir: Arc<PeerDirectory>, origin: Origin) -> Self {
         Self {
             dir,
+            origin,
             peer: Mutex::new(None),
         }
+    }
+
+    /// The envelope as admission may see it: a socket sender that is not proven to be the process running the inbox of
+    /// the host it names keeps no mode and no operator (`unknown`, `none`), so it is held for the human, never refused
+    /// for that alone. This narrows forgery, it does not close it: a process that listens on its own socket is proven
+    /// as that host, and the mode it claims is still only a claim.
+    async fn vet(&self, mut envelope: Envelope) -> Envelope {
+        if !self.sender_proven(&envelope.from).await {
+            envelope.from_mode = PeerMode::Unknown;
+            envelope.from_operator = OperatorKind::None;
+        }
+        envelope
+    }
+
+    /// Proven: in process, or the kernel's pid of the connecting process equals the kernel's pid of the live listener on
+    /// the claimed host's socket. The kernel captures both pids at connect and at listen.
+    async fn sender_proven(&self, from: &Address) -> bool {
+        let Origin::Socket { peer_pid, .. } = &self.origin else {
+            return true;
+        };
+        let claimed = HostId::of(from);
+        // Sends inside this process never use the socket: a socket client naming this host is not it.
+        if claimed == self.dir.host_id {
+            return false;
+        }
+        let Some(peer_pid) = *peer_pid else {
+            return false;
+        };
+        self.listener_is(&claimed, peer_pid).await
+    }
+
+    /// Whether `pid` is the listener on `host`'s socket: at least one of the two directories this host can derive (home,
+    /// then runtime) has a live listener, and EVERY live listener found has this pid. A second listener under the same
+    /// host id in the other directory fails closed (held), so it cannot be proven as the window it shadows.
+    #[cfg(unix)]
+    async fn listener_is(&self, host: &HostId, pid: u32) -> bool {
+        let Origin::Socket { loc, .. } = &self.origin else {
+            return false;
+        };
+        let mut seen = false;
+        for dir in [fuigo_peer::HostDir::Home, fuigo_peer::HostDir::Runtime] {
+            if let Some(path) = loc.socket(host, dir)
+                && let Some(listener) = super::dial::listener_pid(&path).await
+            {
+                if listener != pid {
+                    return false;
+                }
+                seen = true;
+            }
+        }
+        seen
+    }
+
+    #[cfg(windows)]
+    async fn listener_is(&self, host: &HostId, pid: u32) -> bool {
+        super::win_pipe::listener_pid(host).await == Some(pid)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    async fn listener_is(&self, _host: &HostId, _pid: u32) -> bool {
+        false
     }
 
     fn peer(&self) -> Option<HostId> {
@@ -890,6 +969,7 @@ impl InboxHost for ConnHost {
         let Some(handle) = self.dir.handle_for(&to) else {
             return rejected(RejectReason::Unavailable);
         };
+        let envelope = self.vet(envelope).await;
         // The one hand-in point. Delivery is a single unbounded-channel send inside this call; if this future is
         // dropped (deadline, closed connection) before the send it delivers nothing, after the send it has delivered
         // the whole message: there is no partial state.
@@ -945,7 +1025,7 @@ impl InboxHost for ConnHost {
         if envelope.body.is_empty() {
             // Watch-only: the SAME gate as a message (ingress allowance, then the admission decision for this sender). Only an
             // admitted one registers a watch; a would-be hold is refused; nothing is inserted into the conversation.
-            return match handle.probe_peer_watch(envelope).await {
+            return match handle.probe_peer_watch(self.vet(envelope).await).await {
                 PeerSubmit::Outcome(DeliveryOutcome::Delivered {}) => {
                     match book.watch_only(&id, &from, &out, &self.dir.watch_total) {
                         Ok(()) => DeliveryOutcome::Watching {},
@@ -1055,7 +1135,7 @@ fn cached_repo(cwd: &str) -> (Option<String>, Option<String>) {
 /// repository share it) and the main working tree's folder name. `(None, None)` outside a repository.
 pub fn repo_of(cwd: &str) -> (Option<String>, Option<String>) {
     use sha2::Digest as _;
-    let path = std::path::Path::new(cwd);
+    let path: &std::path::Path = &fuigo_paths::path_from_key(cwd);
     let Ok(repo) = git2::Repository::discover(path) else {
         return (None, None);
     };

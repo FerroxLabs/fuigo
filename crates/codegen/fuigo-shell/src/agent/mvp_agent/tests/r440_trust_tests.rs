@@ -213,3 +213,33 @@ fn a_new_session_starts_with_the_servers_its_first_reload_gives() {
         },
     );
 }
+
+/// An untrust in one session stops the user's own hooks in a sibling session of the same folder, not only its servers.
+#[test]
+#[serial_test::serial]
+fn an_untrust_stops_user_hooks_in_a_sibling_session() {
+    run_with_agent(&format!("{MODULE}::an_untrust_stops_user_hooks_in_a_sibling_session"), |agent, fx| async move {
+        let _version = fuigo_test_support::EnvGuard::set(fuigo_version::TEST_VERSION_ENV, "0.0-sim");
+        let _flag = fuigo_test_support::EnvGuard::unset("FUIGO_FOLDER_TRUST");
+        let folder = dunce::canonicalize(&fx.cwd).unwrap();
+        git2::Repository::init(&folder).unwrap();
+        let hooks_dir = fuigo_dirs::fuigo_home().join("hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        std::fs::write(
+            hooks_dir.join("u.json"),
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(grant_folder_trust(&folder).dismisses_gate());
+        let first = session(&agent, &folder).await;
+        let second = session(&agent, &folder).await;
+        let hooks = || second.hook_registry.get().map_or(0, |registry| registry.len());
+        assert_eq!(hooks(), 1, "premise: the user's hook runs in the trusted folder");
+        first.execute_hooks_action(HooksAction::Untrust).await.expect("untrust");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while hooks() != 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(hooks(), 0, "the sibling kept the user's hook after the untrust");
+    });
+}

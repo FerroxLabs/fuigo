@@ -113,6 +113,11 @@ pub fn encode_cwd_dirname(cwd: &str) -> String {
     format!("{slug}-{hash16}")
 }
 
+/// Whether a decoded session-bucket name is a whole cwd path: `/…` (Unix), `X:…` or a UNC `\\server\…` (Windows).
+fn is_absolute_cwd_string(s: &str, windows: bool) -> bool {
+    s.starts_with('/') || (windows && (s.chars().nth(1) == Some(':') || s.starts_with("\\\\")))
+}
+
 /// Recover the original CWD from a sessions CWD directory.
 ///
 /// Tries URL-decoding the directory name first (works for short/legacy dirs).
@@ -123,7 +128,7 @@ pub fn decode_cwd_from_dirname(dir: &std::path::Path) -> Option<String> {
         let s = decoded.into_owned();
         // URL-decoded absolute CWDs always start with `/` (Unix) or a drive letter (Windows)
         // The slug-hash form never does, so this distinguishes the two encodings unambiguously
-        if s.starts_with('/') || (cfg!(windows) && s.chars().nth(1) == Some(':')) {
+        if is_absolute_cwd_string(&s, cfg!(windows)) {
             return Some(s);
         }
     }
@@ -368,6 +373,21 @@ fn slugify(input: &str, max_len: usize) -> String {
 )]
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unc_cwd_dirnames_decode_on_windows() {
+        assert!(super::is_absolute_cwd_string(
+            "\\\\server\\share\\proj",
+            true
+        ));
+        assert!(super::is_absolute_cwd_string("C:\\proj", true));
+        assert!(!super::is_absolute_cwd_string("\\\\server\\share", false));
+        assert!(super::is_absolute_cwd_string("/home/u/proj", false));
+        assert!(!super::is_absolute_cwd_string(
+            "slug-0123456789abcdef",
+            true
+        ));
+    }
+
     use super::*;
     use tempfile::TempDir;
 

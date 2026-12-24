@@ -80,9 +80,10 @@ async fn gh_pr_view_by_branch(cwd: &str, branch: &str) -> Option<PrData> {
         "--json",
         "state,url,isDraft,number,title",
     ])
-    .current_dir(cwd)
+    .current_dir(fuigo_paths::path_from_key(cwd))
     .stdin(std::process::Stdio::null());
     fuigo_tools::util::detach_command(&mut cmd);
+    fuigo_sandbox::child_net::restrict_child_files_std(cmd.as_std_mut());
     cmd.envs(fuigo_tools::util::pager_env());
     // gh colorizes even piped --json output under CLICOLOR_FORCE or GH_FORCE_TTY (inherited from terminal-launched dev environments)
     // Forcing beats NO_COLOR in gh's precedence and gh has no --no-color flag; CLICOLOR_FORCE=0 is gh's documented off-switch
@@ -133,9 +134,10 @@ async fn gh_pr_is_in_merge_queue(cwd: &str, pr_url: &str) -> bool {
         "-f",
         &format!("url={pr_url}"),
     ])
-    .current_dir(cwd)
+    .current_dir(fuigo_paths::path_from_key(cwd))
     .stdin(std::process::Stdio::null());
     fuigo_tools::util::detach_command(&mut cmd);
+    fuigo_sandbox::child_net::restrict_child_files_std(cmd.as_std_mut());
     cmd.envs(fuigo_tools::util::pager_env());
     // Forcing (CLICOLOR_FORCE/GH_FORCE_TTY) beats NO_COLOR in gh's precedence.
     cmd.env("NO_COLOR", "1");

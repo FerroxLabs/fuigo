@@ -341,7 +341,7 @@ fn file_stamp(path: &Path) -> FileStamp {
     reason = "cwd-bucket directory, never a session folder (design F5 5.4.3)"
 )]
 fn session_dir_gap(fuigo_home: &Path, workspace_root: &Path) -> Option<String> {
-    let cwd = workspace_root.to_string_lossy();
+    let cwd = fuigo_paths::path_key(workspace_root);
     let dir = fuigo_config::sessions_cwd_dir_in(fuigo_home, &cwd);
     let shown = dir.display();
     if let Ok(meta) = std::fs::symlink_metadata(&dir)

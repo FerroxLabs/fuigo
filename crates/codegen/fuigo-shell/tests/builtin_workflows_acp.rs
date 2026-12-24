@@ -675,7 +675,8 @@ fn second_opinion_and_best_of_n_run_end_to_end() {
             assert!(
                 seen.iter()
                     .any(|c| c.who == "candidate" && c.model == model),
-                "{model} never ran"
+                "{model} never ran; calls: {:?}; result: {result}",
+                seen.iter().map(|c| (c.who, &c.model)).collect::<Vec<_>>()
             );
         }
         let judge: Vec<_> = seen.iter().filter(|c| c.who == "judge").collect();

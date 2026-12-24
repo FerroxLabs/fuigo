@@ -134,3 +134,32 @@ async fn managed_policy_hook_disable_actions_are_refused() {
     // Both refusals happened before any disable state was written
     guard.assert_unchanged();
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(disabled_hooks_file)]
+async fn disabling_a_hook_that_is_not_loaded_says_no_such_hook() {
+    let guard = DisabledHooksGuard::capture();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) =
+                mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            *actor.hook_registry.borrow_mut() = Some(Arc::new(managed_registry()));
+            let actor = Arc::new(actor);
+
+            let outcome = actor
+                .handle_hooks_action(fuigo_hooks_plugins_types::HooksAction::Disable {
+                    hook_name: "no-such-hook".to_string(),
+                })
+                .await;
+            assert_eq!(
+                outcome.status,
+                fuigo_hooks_plugins_types::OutcomeStatus::NotFound
+            );
+            assert!(outcome.message.contains("No hook"), "{}", outcome.message);
+        })
+        .await;
+    guard.assert_unchanged();
+}

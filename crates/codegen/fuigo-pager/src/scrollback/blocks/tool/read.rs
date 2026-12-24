@@ -46,6 +46,9 @@ pub struct ReadToolCallBlock {
     pub total_lines: Option<usize>,
     /// Inline image reference (for image file reads).
     pub image_ref: Option<ScrollbackImageRef>,
+    /// The read image as a thumbnail under the row, like an MCP screenshot: a workspace or temp-folder file only, set
+    /// only while the inline overlay is active.
+    pub preview: Option<ScrollbackImageRef>,
     /// Non-text media kind (image, PDF).
     pub media_kind: Option<ReadMediaKind>,
 }
@@ -63,6 +66,7 @@ impl ReadToolCallBlock {
             content: None,
             total_lines: None,
             image_ref: None,
+            preview: None,
             media_kind: None,
         }
     }
@@ -460,6 +464,14 @@ impl BlockContent for ReadToolCallBlock {
             Some(r) => std::slice::from_ref(r),
             None => &[],
         }
+    }
+
+    /// `None` without the inline overlay, so a terminal without graphics keeps today's text-only row.
+    fn inline_media(&self) -> Option<crate::prompt_images::InlineMediaInfo> {
+        if !crate::terminal::image::scrollback_inline_overlay_active() {
+            return None;
+        }
+        self.preview.as_ref()?.inline_media_info()
     }
 
     fn preamble(&self, ctx: &BlockContext) -> Option<Text<'static>> {

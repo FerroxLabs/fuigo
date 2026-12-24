@@ -867,7 +867,11 @@ pub(super) fn dispatch_send_prompt_inner(
                 let (question, images, chips) = if agent.prompt.has_images() {
                     let (typed, images, chips) = agent.prompt.stash().into_submission();
                     let typed = typed.trim_start();
-                    let typed = typed.strip_prefix("/btw").unwrap_or(typed).trim_start();
+                    let typed = typed
+                        .strip_prefix("/btw")
+                        .or_else(|| typed.strip_prefix("/side"))
+                        .unwrap_or(typed)
+                        .trim_start();
                     (typed.to_owned(), images, chips)
                 } else {
                     (question, Vec::new(), Vec::new())
@@ -2013,7 +2017,7 @@ pub(super) fn handle_suggestion_debounce_expired(
     }
     let text = agent.prompt.text().to_owned();
     let cursor = agent.prompt.cursor();
-    let cwd = agent.session.cwd.to_string_lossy().into_owned();
+    let cwd = fuigo_paths::path_key(&agent.session.cwd);
     let include_ai = agent.prompt.suggestions.ai_enabled;
     let ai_model = agent.prompt.suggestions.ai_model.clone();
     let session_id = agent.session.session_id.as_ref().map(|s| s.0.to_string());

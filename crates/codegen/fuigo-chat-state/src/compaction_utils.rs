@@ -172,10 +172,22 @@ pub fn prepare_conversation_for_segment(
 pub fn truncate_trailing_incomplete_tool_call(
     mut conversation: Vec<ConversationItem>,
 ) -> Vec<ConversationItem> {
+    let mut popped = false;
     while matches!(
         conversation.last(),
         Some(ConversationItem::Assistant(a)) if !a.tool_calls.is_empty()
     ) {
+        conversation.pop();
+        popped = true;
+    }
+    // The reasoning and backend-call items that came with the dropped turn must go too: sent alone, a Responses
+    // backend rejects them as items without the output they belong to.
+    while popped
+        && matches!(
+            conversation.last(),
+            Some(ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_))
+        )
+    {
         conversation.pop();
     }
     conversation
@@ -225,7 +237,36 @@ pub fn fit_conversation_to_budget(
     while start < body.len() && matches!(body[start], ConversationItem::ToolResult(_)) {
         start += 1;
     }
-    if start < body.len() {
+    // Only reminders or a queued message survived an oversized tool batch: keep the batch (truncated) and its question.
+    let batch_lost = start < body.len()
+        && start > 0
+        && matches!(body[start - 1], ConversationItem::ToolResult(_))
+        && body[start..]
+            .iter()
+            .all(|i| matches!(i, ConversationItem::User(_)));
+    if batch_lost {
+        let trailing = body.split_off(start);
+        let budget = budget.saturating_sub(trailing.iter().map(estimate_item_tokens).sum::<u64>());
+        let query = body
+            .iter()
+            .rev()
+            .find(|i| is_real_user_turn(i))
+            .map(|q| truncate_item_to_tokens(q.clone(), budget / 2));
+        let budget = budget.saturating_sub(query.iter().map(estimate_item_tokens).sum::<u64>());
+        head.extend(query);
+        // Call arguments are never shortened, so a batch whose call alone is over budget stays out.
+        let call_fits = body
+            .iter()
+            .rfind(|i| !matches!(i, ConversationItem::ToolResult(_)))
+            .is_some_and(|i| {
+                matches!(i, ConversationItem::Assistant(a) if !a.tool_calls.is_empty())
+                    && estimate_item_tokens(i) <= budget
+            });
+        if call_fits {
+            head.extend(recover_truncated_tail_unit(body, budget));
+        }
+        head.extend(trailing);
+    } else if start < body.len() {
         head.extend(body.into_iter().skip(start));
     } else {
         head.extend(recover_truncated_tail_unit(body, budget));
@@ -256,6 +297,8 @@ fn recover_truncated_tail_unit(
     } else {
         None
     };
+    // The owner's own text counts against the one budget too (its tool-call arguments stay whole: cutting JSON breaks it).
+    let owner = owner.map(|o| truncate_item_to_tokens(o, budget / 2));
     let owner_cost = owner.as_ref().map(estimate_item_tokens).unwrap_or(0);
     let result_budget = budget.saturating_sub(owner_cost);
     let per = (result_budget / results.len() as u64).max(1);
@@ -283,11 +326,14 @@ fn truncate_item_to_tokens(item: ConversationItem, max_tokens: u64) -> Conversat
             ConversationItem::Assistant(a)
         }
         ConversationItem::User(mut u) => {
+            // One allowance for the whole item, spent part by part, not one allowance per part.
+            let mut left = max_bytes;
             for part in &mut u.content {
-                if let ContentPart::Text { text } = part
-                    && let Some(s) = truncate_text_to_bytes(text, max_bytes)
-                {
-                    *text = s;
+                if let ContentPart::Text { text } = part {
+                    if let Some(s) = truncate_text_to_bytes(text, left) {
+                        *text = s;
+                    }
+                    left = left.saturating_sub(text.len());
                 }
             }
             ConversationItem::User(u)

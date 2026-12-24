@@ -425,9 +425,10 @@ impl MemoryStorage {
                 let mut backup = tempfile::NamedTempFile::new_in(&recovery)?;
                 backup.write_all(&fuigo_secrets::at_rest::transform_whole(old.as_bytes()))?;
                 backup.as_file().sync_all()?;
-                backup.keep().map_err(|e| e.error)?;
+                let (_, kept) = backup.keep().map_err(|e| e.error)?;
                 #[cfg(unix)]
                 std::fs::File::open(&recovery)?.sync_all()?;
+                prune_recovery_backups(&recovery, &kept, MAX_RECOVERY_BACKUPS);
             }
             Ok(content.to_owned())
         })
@@ -1064,7 +1065,7 @@ fn workspace_identity(cwd: &Path) -> WorkspaceIdentity {
     WorkspaceIdentity {
         dir_name: dir_name(
             &slugify(dir, 40),
-            &canonical.to_string_lossy(),
+            &fuigo_paths::path_key(&canonical),
             PATH_HASH_HEX,
         ),
         remote: None,
@@ -1577,6 +1578,26 @@ fn holds_notes(dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Recovery copies kept per workspace after a successful dream.
+const MAX_RECOVERY_BACKUPS: usize = 10;
+
+/// Keep `written` and the newest `keep - 1` other files in `dir`, whatever the clock says about them; best effort,
+/// since a leftover backup is harmless.
+fn prune_recovery_backups(dir: &Path, written: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|e| Some(e.file_name().as_os_str()) != written.file_name())
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort_by(|a, b| b.cmp(a));
+    for (_, path) in files.into_iter().skip(keep.saturating_sub(1)) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// The `MEMORY.md` template [`MemoryStorage::ensure_initialized`] writes (and 1.0.20 wrote), with
@@ -3087,5 +3108,75 @@ mod repair_tests {
         assert!(!storage.allows_path(&storage.global_memory_file()));
         symlink(&sibling, storage.workspace_dir()).unwrap();
         assert!(!storage.allows_path(&storage.workspace_memory_file()));
+    }
+
+    /// A clock that stepped back leaves older backups with later times; the copy just made must still survive.
+    #[test]
+    fn dream_prune_keeps_the_backup_just_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage =
+            MemoryStorage::with_paths(tmp.path().join("memory"), tmp.path().join("memory/ws"));
+        let recovery = storage.workspace_dir().join(".memory-recovery");
+        std::fs::create_dir_all(&recovery).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        for i in 0..MAX_RECOVERY_BACKUPS {
+            let file = std::fs::File::create(recovery.join(format!("planted-{i}"))).unwrap();
+            file.set_modified(later).unwrap();
+        }
+        std::fs::write(storage.workspace_memory_file(), "## Start").unwrap();
+        storage.replace_dream_memory("## Start", "## Next").unwrap();
+        let names: Vec<String> = std::fs::read_dir(&recovery)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), MAX_RECOVERY_BACKUPS);
+        assert!(
+            names.iter().any(|n| !n.starts_with("planted-")),
+            "the new backup was pruned: {names:?}"
+        );
+    }
+
+    #[test]
+    fn dream_recovery_backups_are_pruned_to_newest_ten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage =
+            MemoryStorage::with_paths(tmp.path().join("memory"), tmp.path().join("memory/ws"));
+        let mut prior = "## Start".to_owned();
+        std::fs::create_dir_all(storage.workspace_dir()).unwrap();
+        std::fs::write(storage.workspace_memory_file(), &prior).unwrap();
+        for i in 0..14 {
+            let next = format!("## Gen {i}");
+            storage.replace_dream_memory(&prior, &next).unwrap();
+            prior = next;
+        }
+        let n = std::fs::read_dir(storage.workspace_dir().join(".memory-recovery"))
+            .unwrap()
+            .count();
+        assert_eq!(n, MAX_RECOVERY_BACKUPS);
+    }
+}
+
+#[cfg(test)]
+mod path_key_tests {
+    use super::*;
+
+    /// A valid UTF-8 folder keeps the exact directory name it always had.
+    #[test]
+    fn utf8_folder_name_is_pinned() {
+        let name = compute_workspace_hash(Path::new("/no/such/pinned-dir"));
+        assert_eq!(name, "pinned-dir-1b818c73");
+    }
+
+    /// Two folders whose names differ only in bytes that are not UTF-8 must not share project memory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_twin_folders_get_distinct_names() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let a = tmp.path().join(std::ffi::OsStr::from_bytes(b"a\xffb"));
+        let b = tmp.path().join(std::ffi::OsStr::from_bytes(b"a\xfeb"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        assert_ne!(compute_workspace_hash(&a), compute_workspace_hash(&b));
     }
 }

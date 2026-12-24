@@ -249,6 +249,37 @@ pub(crate) fn render_write_deny_rules(
     Ok(out)
 }
 
+/// [`render_write_deny_rules`] for the hook sources and server configs. One that does not exist yet may be judged by the
+/// spelling the command gives, so on a volume that compares names without case it is denied in any letter case too.
+#[cfg(all(feature = "enforce", unix, any(target_os = "macos", test)))]
+pub(crate) fn render_hook_write_deny_rules(
+    entries: &[(PathBuf, bool)],
+    writable_roots: &[PathBuf],
+) -> anyhow::Result<SeatbeltRules> {
+    use crate::command::canonical::{VolumeRule, case_insensitive_regex_body};
+    let mut out = render_write_deny_rules(entries, writable_roots)?;
+    if VolumeRule::current() != VolumeRule::Apfs {
+        return Ok(out);
+    }
+    for (path, _) in entries {
+        let canonical = canonicalize_existing_prefix(path);
+        if std::fs::symlink_metadata(&canonical).is_ok() {
+            continue;
+        }
+        for form in macos_deny_aliases(path, &canonical) {
+            let filter = form
+                .to_str()
+                .and_then(case_insensitive_regex_body)
+                .and_then(|body| seatbelt_regex_filter(&format!("^{body}(/.*)?$")));
+            let Some(filter) = filter else {
+                anyhow::bail!("cannot express write-deny path {form:?} for Seatbelt");
+            };
+            out.rules.extend(seatbelt_write_deny_rules(&filter));
+        }
+    }
+    Ok(out)
+}
+
 /// Write-only deny for hook sources. Linux is a no-op (bwrap).
 #[cfg(all(feature = "enforce", unix))]
 pub(crate) fn apply_write_deny_paths_to_capability_set(
@@ -261,7 +292,7 @@ pub(crate) fn apply_write_deny_paths_to_capability_set(
     }
     #[cfg(target_os = "macos")]
     {
-        render_write_deny_rules(entries, writable_roots)?.add_to(caps)?;
+        render_hook_write_deny_rules(entries, writable_roots)?.add_to(caps)?;
         tracing::info!(
             count = entries.len(),
             "Applied Seatbelt write-deny for Fuigo-owned direct hook sources"
@@ -440,7 +471,7 @@ pub(crate) fn resolve_deny_paths(workspace: &Path, deny: &[PathBuf]) -> Vec<Path
 /// Canonicalize the longest existing ancestor of `path` and re-append the rest, so a deny path that does not exist
 /// yet under a symlinked parent still gets its resolved form (W-SEC-09). A path with no resolvable ancestor, or a tail
 /// holding `..`, stays as written.
-#[cfg(all(feature = "enforce", unix, any(target_os = "macos", test)))]
+#[cfg(all(feature = "enforce", unix))]
 pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let mut tail = Vec::new();
     let mut cur = path;
@@ -493,10 +524,15 @@ pub(crate) fn effective_deny_paths(workspace: &Path, deny: &[PathBuf]) -> Vec<Pa
 /// It is the exact-path parallel to glob's `expand_deny_globs`, so both deny resolutions live in `deny/`.
 #[cfg(all(feature = "enforce", target_os = "linux"))]
 pub(crate) fn exact_deny_path_strings(workspace: &Path, exact: &[PathBuf]) -> Vec<String> {
-    effective_deny_paths(workspace, exact)
-        .into_iter()
-        .map(|p| p.display().to_string())
-        .collect()
+    // Spelled as the kernel resolves it (`..`, a linked folder, a link to the file itself): bwrap masks the resolved
+    // place, and the startup check looks for the mount there
+    let mut paths: Vec<String> = effective_deny_paths(workspace, exact)
+        .iter()
+        .map(|p| canonicalize_existing_prefix(p).display().to_string())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 /// Whether a deny path should be treated as a directory (Seatbelt `subpath` / bwrap dir-bind) rather than a single file.
@@ -546,6 +582,31 @@ mod tests {
     // All tests here exercise enforce+unix paths; without the gate `super::*` is unused on `--no-default-features`
     #[cfg(all(feature = "enforce", unix))]
     use super::*;
+
+    /// A hook source or server config that does not exist yet is denied in every letter case on a volume that compares
+    /// names without case; an existing one keeps its on-disk spelling alone.
+    #[test]
+    #[cfg(all(feature = "enforce", unix))]
+    fn a_missing_hook_source_is_denied_in_any_letter_case_where_the_volume_folds_case() {
+        use crate::command::canonical::{VolumeRule, with_volume_rule};
+        let tmp = tempfile::tempdir().unwrap();
+        let entries = [(tmp.path().join("lsp.json"), false)];
+        let render = |rule| {
+            let rules = || render_hook_write_deny_rules(&entries, &[]).unwrap().rules;
+            with_volume_rule(rule, rules)
+        };
+        let any_case = |rules: &[String]| {
+            rules.iter().any(|rule| {
+                rule.starts_with("(deny file-write-create (regex")
+                    && rule.contains("/[lL][sS][pP]\\.[jJ][sS][oO][nN]")
+            })
+        };
+        let folded = render(VolumeRule::Apfs);
+        assert!(any_case(&folded), "{folded:?}");
+        assert!(!any_case(&render(VolumeRule::Exact)));
+        std::fs::write(&entries[0].0, "{}").unwrap();
+        assert!(!any_case(&render(VolumeRule::Apfs)));
+    }
 
     #[test]
     #[cfg(all(feature = "enforce", unix))]

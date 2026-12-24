@@ -259,9 +259,9 @@ pub(crate) fn dispatch_open_transcript_pager(app: &mut AppView) {
         return;
     };
 
-    let path = std::env::temp_dir().join(format!("fuigo-transcript-{}.md", uuid::Uuid::new_v4()));
-    match std::fs::write(&path, content) {
-        Ok(()) => {
+    let name = format!("fuigo-transcript-{}.md", uuid::Uuid::new_v4());
+    match crate::clipboard::write_private_temp_file(&name, &content) {
+        Ok(path) => {
             app.pending_pager_path = Some(path);
             app.pending_pager_ansi = false;
         }

@@ -3823,6 +3823,7 @@ dependencies = [
  "fuigo-config",
  "fuigo-dirs",
  "fuigo-hooks",
+ "fuigo-paths",
  "fuigo-sampling-types",
  "fuigo-session-writer",
  "fuigo-token-estimation",
@@ -3877,6 +3878,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "fuigo-extra-ca",
+ "fuigo-secrets",
  "http 1.4.0",
  "mockito",
  "regex",
@@ -4233,10 +4235,12 @@ dependencies = [
  "dunce",
  "fuigo-dirs",
  "fuigo-gix-status",
+ "fuigo-sandbox",
  "fuigo-secrets",
  "fuigo-sqlite-journal",
  "fuigo-test-utils",
  "fuigo-tty-utils",
+ "git2",
  "gix",
  "gix-status",
  "globset",
@@ -4401,6 +4405,7 @@ dependencies = [
  "fuigo-config",
  "fuigo-dirs",
  "fuigo-extra-ca",
+ "fuigo-paths",
  "fuigo-sandbox",
  "fuigo-secrets",
  "fuigo-tools",
@@ -4454,6 +4459,7 @@ dependencies = [
  "chrono",
  "dunce",
  "fuigo-gix-status",
+ "fuigo-sandbox",
  "fuigo-secrets",
  "fuigo-test-utils",
  "fuigo-tty-utils",
@@ -4461,6 +4467,7 @@ dependencies = [
  "rustc-hash 2.1.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "similar",
  "tempfile",
  "thiserror 2.0.18",
@@ -4574,6 +4581,7 @@ dependencies = [
  "fuigo-config-types",
  "fuigo-file-utils",
  "fuigo-http",
+ "fuigo-paths",
  "fuigo-secrets",
  "fuigo-sqlite-journal",
  "fuigo-token-estimation",
@@ -4680,6 +4688,7 @@ dependencies = [
  "fuigo-pager-diff",
  "fuigo-pager-pty-harness",
  "fuigo-pager-render",
+ "fuigo-paths",
  "fuigo-peer",
  "fuigo-plugin-marketplace",
  "fuigo-prompt-queue",
@@ -4790,9 +4799,12 @@ name = "fuigo-pager-diff"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "fuigo-tool-runtime",
  "fuigo-tools",
  "serde_json",
  "similar",
+ "tempfile",
+ "tokio",
  "tracing",
 ]
 
@@ -5065,6 +5077,7 @@ dependencies = [
  "fuigo-config",
  "fuigo-dirs",
  "fuigo-file-lock",
+ "fuigo-paths",
  "fuigo-sandbox",
  "fuigo-secrets",
  "fuigo-session-writer",
@@ -5072,6 +5085,7 @@ dependencies = [
  "fuigo-tty-utils",
  "globset",
  "ignore",
+ "landlock",
  "libc",
  "nono",
  "regex",
@@ -5167,6 +5181,7 @@ dependencies = [
  "fuigo-config-types",
  "fuigo-dirs",
  "fuigo-models",
+ "fuigo-paths",
  "fuigo-status-line",
  "fuigo-test-support",
  "fuigo-tools",
@@ -5686,6 +5701,7 @@ dependencies = [
  "quick-xml 0.41.0",
  "regex",
  "reqwest 0.12.24",
+ "same-file",
  "schemars 1.0.4",
  "scraper",
  "serde",
@@ -5818,7 +5834,7 @@ dependencies = [
 
 [[package]]
 name = "fuigo-version"
-version = "1.0.53"
+version = "1.0.54"
 dependencies = [
  "semver",
 ]
@@ -10904,6 +10920,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "subtle",
  "terminput",
  "tokio",
  "tower-http",
@@ -10925,6 +10942,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -747,7 +747,7 @@ fn collect_plugin_in(
     };
 
     if let Some(repo_root) = repo_root
-        && !canonical.starts_with(repo_root.path())
+        && !fuigo_dirs::contained::is_contained(&canonical, repo_root)
     {
         tracing::warn!(
             path = %plugin_root.display(),

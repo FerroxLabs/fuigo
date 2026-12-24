@@ -86,7 +86,14 @@ impl WebSearchClient {
         let _ = alpha_test_key;
         let key = crate::util::shared_http::cache_key("web_search", &headers);
         let http = crate::util::shared_http::cached_client(key, || {
-            fuigo_extra_ca::build_reqwest_client(|builder| builder.default_headers(headers.clone()))
+            fuigo_extra_ca::build_reqwest_client(|builder| {
+                builder
+                    .default_headers(headers.clone())
+                    // A search that never connects must not hold the turn. The total bound is wide: nothing arrives
+                    // until the model has finished searching and writing, which a reasoning model can take minutes on.
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(300))
+            })
         })
         .map_err(|e| {
             fuigo_tool_runtime::ToolError::execution(
@@ -1201,5 +1208,40 @@ mod tests {
         }));
         let citations = extract_citations(&response);
         assert!(citations.is_empty());
+    }
+    /// A model that searches for two minutes before its first byte still gets to answer. (The clock is paused once the
+    /// request has arrived, so the wait is virtual.)
+    #[tokio::test]
+    async fn a_search_answered_after_two_minutes_is_received() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            assert!(stream.read(&mut buf).await.unwrap() > 0);
+            tokio::time::pause();
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            tokio::time::resume();
+            let _ = stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 11\r\nconnection: close\r\n\r\nslow answer")
+                .await;
+        });
+        let client = WebSearchClient::new(
+            &WebSearchConfig::Enabled {
+                api_key: "test-key".to_string(),
+                base_url,
+                model: "test-model".to_string(),
+                extra_headers: IndexMap::new(),
+                alpha_test_key: None,
+                allowed_domains: None,
+                excluded_domains: None,
+            },
+            None,
+        )
+        .expect("client should build");
+        let error = client.search("q", None).await.unwrap_err().to_string();
+        assert!(error.contains("slow answer"), "{error}");
+        server.await.unwrap();
     }
 }

@@ -1250,6 +1250,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     true,
                     85.into(),
                     Default::default(),
+                    None,
                 )
                 .await
                 .expect("compact failure is log-only; the switch must succeed");
@@ -2630,6 +2631,7 @@ async fn actor_with_prepared_client() -> (
             true,
             85.into(),
             Default::default(),
+            None,
         )
         .await
         .expect("switch");
@@ -3550,6 +3552,7 @@ async fn fluxfit_a_model_switch_there_and_back_forgets_the_density() {
                         true,
                         85.into(),
                         Default::default(),
+                        None,
                     )
                     .await
                     .expect("switch");

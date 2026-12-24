@@ -82,7 +82,10 @@ pub fn estimate_item_tokens(item: &ConversationItem) -> u64 {
                     .sum::<usize>();
             (bytes as u64) / fuigo_token_estimation::BYTES_PER_TOKEN
         }
-        ConversationItem::ToolResult(tr) => fuigo_token_estimation::estimate_tokens(&tr.content),
+        ConversationItem::ToolResult(tr) => {
+            fuigo_token_estimation::estimate_tokens(&tr.content)
+                + fuigo_token_estimation::estimate_image_tokens(tr.images.len() as u64)
+        }
         ConversationItem::BackendToolCall(b) => {
             fuigo_token_estimation::estimate_tokens(&b.text_summary())
         }
@@ -102,19 +105,10 @@ pub fn estimate_conversation_tokens(items: &[ConversationItem]) -> u64 {
     items.iter().map(estimate_item_tokens).sum()
 }
 
-/// Estimate of a whole request before trimming: [`estimate_conversation_tokens`], plus the tool schemas and the images
-/// inside tool results. Apart from that function because compaction budgets with it and counts neither.
+/// Estimate of a whole request before trimming: [`estimate_conversation_tokens`] (tool-result images included) plus the
+/// tool schemas. Apart from that function because compaction budgets with it and counts no tools.
 pub fn estimate_request_tokens(items: &[ConversationItem], tools: &[ToolSpec]) -> u64 {
-    let result_images: usize = items
-        .iter()
-        .map(|item| match item {
-            ConversationItem::ToolResult(result) => result.images.len(),
-            _ => 0,
-        })
-        .sum();
-    estimate_conversation_tokens(items)
-        + estimate_tool_specs_tokens(tools)
-        + fuigo_token_estimation::estimate_image_tokens(result_images as u64)
+    estimate_conversation_tokens(items) + estimate_tool_specs_tokens(tools)
 }
 
 /// fuigo-build's [`ItemTokenCounter`](fuigo_compaction::ItemTokenCounter)
@@ -482,6 +476,22 @@ mod tests {
         // Total = 4000 (4 items * 1000), system = 1000, messages = 3000.
         assert_eq!(estimate_conversation_tokens(&items), 4000);
         assert_eq!(estimate_messages_tokens(&items), 3000);
+    }
+
+    #[test]
+    fn tool_result_images_count_in_the_item_estimate_once() {
+        let mut result = ConversationItem::tool_result("call-1", "w".repeat(4000).as_str());
+        let without = estimate_item_tokens(&result);
+        if let ConversationItem::ToolResult(r) = &mut result {
+            r.images = vec![fuigo_sampling_types::ContentPart::Image {
+                url: "data:image/png;base64,AAAA".into(),
+            }];
+        }
+        let image = fuigo_token_estimation::estimate_image_tokens(1);
+        assert!(image > 0);
+        assert_eq!(estimate_item_tokens(&result), without + image);
+        // The whole-request estimate must not add them a second time.
+        assert_eq!(estimate_request_tokens(&[result], &[]), without + image);
     }
 
     #[test]

@@ -154,7 +154,7 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], PairError> {
 }
 
 fn valid(label: &str) -> bool {
-    super::offer::valid_label(label)
+    super::offer::valid_device_name(label)
 }
 
 /// A key fingerprint to show next to the other machine's label: the first 8 bytes of its key ID in hex.

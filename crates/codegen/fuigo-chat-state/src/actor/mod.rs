@@ -284,6 +284,12 @@ impl ChatStateActor {
             } => {
                 self.record_model_call_usage(model_id, &usage, api_duration_ms, cost_usd_ticks);
             }
+            ChatStateCommand::RecordCutModelCall {
+                model_id,
+                unrecorded,
+            } => {
+                self.record_cut_model_call(model_id, unrecorded.as_ref());
+            }
             ChatStateCommand::RecordSubagentUsage {
                 by_model,
                 attribute_to_prompt,

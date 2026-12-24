@@ -35,6 +35,23 @@ fn judged_read_entries(prepared: &PreparedToolCall) -> Option<Vec<(ReadRequestEn
         .collect()
 }
 
+/// Whether a multi-file read's content carries the `nth` (from 0) entry that spells `path`. Only a batch cut at the
+/// byte cap leaves entries out (and says so in its trailing note); any other result emitted every entry it was asked
+/// for. Entries are emitted in order and one left out writes no header, so the `nth` entry of a path was emitted
+/// exactly when its header appears more than `nth` times.
+fn entry_was_emitted(content: &str, path: &str, nth: usize) -> bool {
+    // An image or PDF in a multi-file read is answered with a note, not its content.
+    if content.contains(&format!(
+        "[{path}: images and PDFs are returned only by a single-file read"
+    )) {
+        return false;
+    }
+    if !content.contains(" KB cap reached: ") || !content.contains(" files not read: ") {
+        return true;
+    }
+    content.matches(&format!("==> {path} <==\n")).count() > nth
+}
+
 impl SessionActor {
     /// Every file a `read_file` call opens (P174), as spelled and as the reader resolves it: the Fuigo reader's own
     /// resolution, or the codex reader's literal path.
@@ -197,6 +214,7 @@ impl SessionActor {
         }
         let mut plans = Vec::with_capacity(approved.len());
         let mut conversation: Option<Vec<ConversationItem>> = None;
+        let mut pruning = true;
         for prepared in approved {
             if !is_read_file_tool(&prepared.tool_name) || self.read_dedupe.borrow().is_empty() {
                 plans.push(Arc::new(None));
@@ -232,12 +250,24 @@ impl SessionActor {
                     continue;
                 }
                 if conversation.is_none() {
-                    conversation = Some(self.chat_state_handle.get_conversation().await);
+                    let items = self.chat_state_handle.get_conversation().await;
+                    let window = self
+                        .chat_state_handle
+                        .get_sampling_config()
+                        .await
+                        .map(|c| c.context_window);
+                    pruning = crate::session::read_dedupe::prune_may_run(
+                        &items,
+                        self.last_sent_tool_specs.borrow().as_deref(),
+                        window,
+                    );
+                    conversation = Some(items);
                 }
-                let intact = self
-                    .read_dedupe
-                    .borrow()
-                    .result_intact(&cached, conversation.as_deref().unwrap_or_default());
+                let intact = self.read_dedupe.borrow().result_intact(
+                    &cached,
+                    conversation.as_deref().unwrap_or_default(),
+                    pruning,
+                );
                 if !intact {
                     plan.remaining.push(entry);
                     continue;
@@ -300,8 +330,17 @@ impl SessionActor {
         let mode = read_mode(&prepared.parsed_args);
         let prompt_index = self.chat_state_handle.get_prompt_index().await;
         let content_chars = result.prompt_text.chars().count();
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for (entry, path) in entries {
             if plan.is_some_and(|p| p.deduped_paths.contains(&path)) {
+                continue;
+            }
+            // A batch that hit the byte cap lists the files it left unread: they were never shown, so a later read
+            // must not be told "unchanged".
+            let nth = seen.entry(entry.path.clone()).or_default();
+            let emitted = entry_was_emitted(&fc.content, &entry.path, *nth);
+            *nth += 1;
+            if !emitted {
                 continue;
             }
             let Ok(bytes) = tokio::fs::read(&path).await else {
@@ -393,6 +432,22 @@ mod p174_tests {
                 PathBuf::from("/opened/w/ok.txt")
             ]
         );
+    }
+
+    #[test]
+    fn files_left_unread_by_the_byte_cap_are_not_recorded() {
+        let capped = "==> /w/a.txt <==\nL1: a\n\n[40 KB cap reached: 1 of 2 files not read: /w/b.txt. Read them in another call.]";
+        assert!(entry_was_emitted(capped, "/w/a.txt", 0));
+        assert!(!entry_was_emitted(capped, "/w/b.txt", 0));
+        let whole = "==> /w/a.txt <==\nL1: a\n\n==> /w/b.txt <==\nL1: b";
+        assert!(entry_was_emitted(whole, "/w/b.txt", 0));
+        assert!(entry_was_emitted("L1: single file", "/w/a.txt", 0));
+        let image = "==> /w/p.png <==\n[/w/p.png: images and PDFs are returned only by a single-file read; call again with just this path]";
+        assert!(!entry_was_emitted(image, "/w/p.png", 0));
+        // Two ranges of one file, the second left for another call: only the first was shown.
+        let two_ranges = "==> /w/a.txt <==\nL1: a\n\n[40 KB cap reached: 1 of 2 files not read: /w/a.txt. Read them in another call.]";
+        assert!(entry_was_emitted(two_ranges, "/w/a.txt", 0));
+        assert!(!entry_was_emitted(two_ranges, "/w/a.txt", 1));
     }
 
     async fn judged(input: serde_json::Value) -> Option<Vec<(String, PathBuf)>> {

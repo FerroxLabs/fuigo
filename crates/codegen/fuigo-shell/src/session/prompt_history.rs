@@ -265,12 +265,6 @@ pub(crate) async fn load_prompts_for_session_async(
         .map_err(io::Error::other)?
 }
 
-pub(crate) async fn load_bash_prompts_async(cwd: String) -> io::Result<Vec<String>> {
-    tokio::task::spawn_blocking(move || load_bash_prompts(&cwd))
-        .await
-        .map_err(io::Error::other)?
-}
-
 /// Async wrapper for truncate_if_needed (background maintenance)
 pub(crate) async fn truncate_if_needed_async(cwd: String) {
     let _ = tokio::task::spawn_blocking(move || {

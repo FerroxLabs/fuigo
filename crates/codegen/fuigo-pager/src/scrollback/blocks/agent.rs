@@ -19,6 +19,9 @@ pub struct AgentMessageBlock {
     image_refs: Vec<crate::prompt_images::ScrollbackImageRef>,
     /// Cached video references extracted from the markdown source.
     video_refs: Vec<crate::prompt_images::ScrollbackVideoRef>,
+    /// Local images the finished answer links (workspace or temp folder), shown as thumbnails under it like an MCP
+    /// screenshot. Set only while the inline overlay is active.
+    pub previews: Vec<crate::prompt_images::ScrollbackImageRef>,
     /// Detected ` ```mermaid ` diagrams and render skeleton, populated at construction/finish (never per streaming chunk) like the media refs.
     mermaid: MermaidContent,
     /// Whether the reply is complete. `[Copy]` rows under code blocks and tables appear only on a finished reply,
@@ -38,6 +41,7 @@ impl AgentMessageBlock {
             content,
             image_refs,
             video_refs,
+            previews: Vec::new(),
             mermaid,
             finished: true,
         }
@@ -49,6 +53,7 @@ impl AgentMessageBlock {
             content: MarkdownContent::streaming(),
             image_refs: Vec::new(),
             video_refs: Vec::new(),
+            previews: Vec::new(),
             mermaid: MermaidContent::default(),
             finished: false,
         }
@@ -249,6 +254,22 @@ impl BlockContent for AgentMessageBlock {
 
     fn video_references(&self) -> &[crate::prompt_images::ScrollbackVideoRef] {
         &self.video_refs
+    }
+
+    /// `None` without the inline overlay, so a terminal without graphics keeps the link text only.
+    fn inline_media(&self) -> Option<crate::prompt_images::InlineMediaInfo> {
+        self.inline_media_all().into_iter().next()
+    }
+
+    /// Every linked image, side by side under the answer.
+    fn inline_media_all(&self) -> Vec<crate::prompt_images::InlineMediaInfo> {
+        if !crate::terminal::image::scrollback_inline_overlay_active() {
+            return Vec::new();
+        }
+        self.previews
+            .iter()
+            .filter_map(crate::prompt_images::ScrollbackImageRef::inline_media_info)
+            .collect()
     }
 }
 

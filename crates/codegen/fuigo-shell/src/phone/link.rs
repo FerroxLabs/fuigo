@@ -1887,6 +1887,17 @@ impl MachineDriver {
         if self.presence.is_empty() || self.waiting.is_none() {
             return;
         }
+        // The paste can outrun the 21 that lists the offering machine. A paste that does not decode goes on, so
+        // that `enter` answers with why.
+        if let Some((Waiting::Enter(paste, _), _)) = &self.waiting
+            && let Ok(offer) = super::peer_pairing::PeerOffer::decode(paste, self.relay, unix_now())
+            && !self
+                .presence
+                .iter()
+                .any(|seen| seen.endpoint == offer.endpoint && seen.machine_id == offer.machine_id)
+        {
+            return;
+        }
         let Some((waiting, _)) = self.waiting.take() else {
             return;
         };
@@ -1953,7 +1964,15 @@ impl MachineDriver {
             let reason = "Machine pairing is not available right now. Try again.".to_owned();
             match self.waiting.take().map(|(waiting, _)| waiting) {
                 Some(Waiting::Offer(answer)) => drop(answer.send(Err(reason))),
-                Some(Waiting::Enter(_, answer)) => drop(answer.send(Err(reason))),
+                Some(Waiting::Enter(_, answer)) => {
+                    // Ready and listed, so it was waiting for the offering machine alone.
+                    let reason = if self.me.is_some() && !self.presence.is_empty() {
+                        super::peer_pairing::PairError::NotPresent.to_string()
+                    } else {
+                        reason
+                    };
+                    drop(answer.send(Err(reason)))
+                }
                 None => {}
             }
             self.set_live(self.pairing.is_some());

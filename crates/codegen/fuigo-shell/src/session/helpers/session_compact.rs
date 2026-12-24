@@ -902,6 +902,9 @@ pub(crate) async fn generate_session_compact(
             let mut truncated = false;
             let mut stop_reason: Option<String> = None;
             let mut content = String::new();
+            // A body that ends before a stop reason, or with a block still open, is a cut stream (the stream's last event may be a lost `message_stop`)
+            let mut saw_event = false;
+            let mut open_blocks = std::collections::HashSet::new();
             let mut last_progress_at = std::time::Instant::now();
             loop {
                 let idle_remaining = idle_timeout.saturating_sub(last_progress_at.elapsed());
@@ -909,7 +912,17 @@ pub(crate) async fn generate_session_compact(
                     .await?
                 {
                     StreamStep::Item(item) => item,
-                    StreamStep::Ended => break,
+                    StreamStep::Ended => {
+                        if saw_event && (stop_reason.is_none() || !open_blocks.is_empty()) {
+                            return Err(CompactFailure::Transient(crate::acp_error::compaction(
+                                format!(
+                                    "{COMPACT_FAILED_PREFIX}stream ended before a stop reason or with an open content block ({} chars received)",
+                                    content.chars().count()
+                                ),
+                            )));
+                        }
+                        break;
+                    }
                     StreamStep::IdleTimeout => {
                         return Err(CompactFailure::Transient(crate::acp_error::compaction(
                             format!(
@@ -942,6 +955,7 @@ pub(crate) async fn generate_session_compact(
                             WireEvent::ContentBlockDelta { delta, .. } => delta.known().is_some(),
                             _ => true,
                         };
+                        saw_event |= !matches!(event, WireEvent::Ping);
                         if is_progress {
                             last_progress_at = std::time::Instant::now();
                         }
@@ -967,6 +981,12 @@ pub(crate) async fn generate_session_compact(
                                 );
                                 stop_reason = Some(sr.wire_str());
                             }
+                        }
+                        fuigo_sampling_types::messages::MessageStreamEvent::ContentBlockStart { index, .. } => {
+                            open_blocks.insert(index);
+                        }
+                        fuigo_sampling_types::messages::MessageStreamEvent::ContentBlockStop { index } => {
+                            open_blocks.remove(&index);
                         }
                         _ => {}
                         }

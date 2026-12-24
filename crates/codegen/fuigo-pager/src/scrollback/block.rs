@@ -4,7 +4,7 @@ use ratatui::style::Style;
 use ratatui::text::{Span, Text};
 
 use crate::appearance::AppearanceConfig;
-use crate::inline_media_ffmpeg::inline_media_grid;
+use crate::inline_media_ffmpeg::{MediaExpanded, MediaSize, inline_media_grid};
 use crate::prompt_images::{InlineMediaInfo, ScrollbackImageRef, ScrollbackVideoRef};
 use fuigo_pager_diff::DiffHunk;
 
@@ -35,10 +35,12 @@ pub struct AnchoredMedia {
     pub row_offset: u16,
     /// Height of the image area in rows (the crop region).
     pub rows: u16,
-    /// Column offset of the image's slot within the content area (several images share a row).
+    /// Column offset of the image within the content area (several images share a row).
     pub col: u16,
-    /// Width of the image's slot; `u16::MAX` when the image has the whole width.
+    /// Width of the image; `u16::MAX` when a video poster has the whole width.
     pub cols: u16,
+    /// Small thumbnail, expanded picture, or an unframed video poster.
+    pub size: MediaSize,
 }
 
 /// Each block type implements this trait. The RenderBlock enum delegates to the inner type via the `delegate_block!` macro below.
@@ -204,7 +206,11 @@ pub trait BlockContent {
     /// The `inline_media()`-is-`None` early return is the fast path.
     /// Every non-media block (all agent messages, all non-media tool calls) returns here without building `output()`.
     /// The `output()` rebuild below runs only for a media block (today only `OtherToolCallBlock`), whose `output()` is a cheap 2 or 3 line build.
-    fn inline_media_placements(&self, ctx: &BlockContext) -> Vec<AnchoredMedia> {
+    fn inline_media_placements(
+        &self,
+        ctx: &BlockContext,
+        expanded: &MediaExpanded,
+    ) -> Vec<AnchoredMedia> {
         let infos = self.inline_media_all();
         if infos.is_empty() {
             return Vec::new();
@@ -213,7 +219,7 @@ pub trait BlockContent {
         // They are fitted to the same cell budget `EntryRenderer::inline_media_rows` reserves (one shared grid)
         // The line count needs the laid-out output; the generic wrapper can't know it otherwise
         let content_lines = self.output(ctx).lines.len() as u16;
-        let (cells, _total_rows) = inline_media_grid(&infos, ctx.width);
+        let (cells, _total_rows) = inline_media_grid(&infos, ctx.width, expanded);
         infos
             .into_iter()
             .zip(cells)
@@ -223,6 +229,7 @@ pub trait BlockContent {
                 rows: cell.rows,
                 col: cell.col,
                 cols: cell.cols,
+                size: cell.size,
             })
             .collect()
     }
@@ -540,8 +547,12 @@ impl BlockContent for RenderBlock {
         delegate_block!(self, inline_media_all())
     }
 
-    fn inline_media_placements(&self, ctx: &BlockContext) -> Vec<AnchoredMedia> {
-        delegate_block!(self, inline_media_placements(ctx))
+    fn inline_media_placements(
+        &self,
+        ctx: &BlockContext,
+        expanded: &MediaExpanded,
+    ) -> Vec<AnchoredMedia> {
+        delegate_block!(self, inline_media_placements(ctx, expanded))
     }
 
     fn diagram_affordances(&self, ctx: &BlockContext) -> Vec<DiagramAffordance> {
@@ -1247,6 +1258,7 @@ mod tests {
                 height: 200,
                 is_video: false,
                 alt_text: String::new(),
+                version: None,
             })
         }
     }
@@ -1257,12 +1269,12 @@ mod tests {
         // The image anchors one row below the text, with the filepath line exposed, preserving the historical tool-media geometry
         let block = TrailingMediaBlock { lines: 2 };
         let c = ctx(DisplayMode::Expanded, false);
-        let placements = block.inline_media_placements(&c);
+        let placements = block.inline_media_placements(&c, &MediaExpanded::new());
         assert_eq!(placements.len(), 1);
         let p = &placements[0];
         assert_eq!(
-            p.row_offset, 3,
-            "image trails the 2 text lines + 1 padding row"
+            p.row_offset, 4,
+            "image trails the 2 text lines + 1 blank row + the frame's top row"
         );
         assert!(p.rows >= 2, "image area reserves the fitted rows");
         assert_eq!(p.info.path, std::path::PathBuf::from("/tmp/img.png"));
@@ -1274,7 +1286,7 @@ mod tests {
         let block = StubBlock::new("hi", ratatui::style::Color::Blue);
         assert!(
             block
-                .inline_media_placements(&ctx(DisplayMode::Expanded, false))
+                .inline_media_placements(&ctx(DisplayMode::Expanded, false), &MediaExpanded::new())
                 .is_empty()
         );
     }

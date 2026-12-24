@@ -1379,8 +1379,9 @@ fn spawn_rewind(
         let actor = Arc::clone(actor);
         async move {
             actor
-                .handle_rewind(crate::session::RewindRequest {
+                .handle_rewind_approving_all(crate::session::RewindRequest {
                     approved_conflicts: None,
+                    keep_conflicts: vec![],
                     target_prompt_index,
                     force: true,
                     mode,
@@ -1576,8 +1577,9 @@ async fn a_rewind_holds_idle_work_off_until_it_ends_however_it_ends() {
 
         // Refused: a target the history does not have.
         let refused = actor
-            .handle_rewind(crate::session::RewindRequest {
+            .handle_rewind_approving_all(crate::session::RewindRequest {
                 approved_conflicts: None,
+                keep_conflicts: vec![],
                 target_prompt_index: 99,
                 force: true,
                 mode: crate::session::RewindMode::All,

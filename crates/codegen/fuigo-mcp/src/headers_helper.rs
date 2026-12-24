@@ -167,8 +167,10 @@ pub(crate) async fn run_with_timeout(
 fn shell_command(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
-        let mut cmd = tokio::process::Command::new("cmd");
-        cmd.arg("/C").arg(command);
+        // The hardened resolver, never a bare `cmd` that a hijacked PATH could redirect.
+        let inv = fuigo_config::shell::shell_command_argv(command);
+        let mut cmd = tokio::process::Command::new(inv.program);
+        cmd.args(inv.args).envs(inv.env);
         cmd
     }
     #[cfg(not(windows))]

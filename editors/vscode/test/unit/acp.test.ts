@@ -165,6 +165,28 @@ describe('AgentController', () => {
     assert.strictEqual(spawns, 2);
   });
 
+  it('reports the start of every turn before session/prompt is sent, and puts its note first', async () => {
+    const c = new AcpConnection(); let t!: FakeTransport; const started: number[] = [];
+    const replies = (m: any) => (m.method === 'session/prompt' ? { stopReason: 'cancelled' } : agentReplies(m));
+    const a = new AgentController(c, async () => (t = new FakeTransport(replies)), () => '/w', '0.1.0');
+    a.onTurnStart = () => { started.push(t.sent.filter((m) => m.method === 'session/prompt').length); return started.length === 1 ? 'note' : undefined; };
+    assert.deepStrictEqual(await a.prompt([{ type: 'text', text: 'hi' }]), { stopReason: 'cancelled' });
+    assert.deepStrictEqual(started, [0], 'called before the prompt went out, and not again at its end');
+    assert.deepStrictEqual(t.sent.find((m) => m.method === 'session/prompt').params.prompt, [{ type: 'text', text: 'note' }, { type: 'text', text: 'hi' }]);
+    await a.prompt([{ type: 'text', text: 'again' }]);
+    assert.deepStrictEqual(started, [0, 1]);
+    assert.deepStrictEqual(t.sent.filter((m) => m.method === 'session/prompt')[1].params.prompt, [{ type: 'text', text: 'again' }]);
+  });
+
+  it('reports Stop to the edit side', async () => {
+    const c = new AcpConnection(); let stops = 0;
+    const a = new AgentController(c, async () => new FakeTransport(agentReplies), () => '/w', '0.1.0');
+    a.onCancel = () => stops++;
+    await a.ensureSession();
+    a.cancel();
+    assert.strictEqual(stops, 1);
+  });
+
   it('session/load: resumes the stored session when the agent advertises loadSession; history updates count as current', async () => {
     const c = new AcpConnection(); let t!: FakeTransport; const ids: (string | undefined)[] = []; const seen: boolean[] = []; let cleared = 0;
     const replies = (m: any) => (m.method === 'initialize' ? { agentCapabilities: { loadSession: true } }
@@ -191,7 +213,7 @@ describe('AgentController', () => {
       const m = JSON.parse(line);
       if (m.method !== 'session/load') return send(line);
       failing.sent.push(m);
-      queueMicrotask(() => failing.deliver({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'session not found' } }));
+      queueMicrotask(() => failing.deliver({ jsonrpc: '2.0', id: m.id, error: { code: -32002, message: 'session not found' } }));
     };
     const a = new AgentController(c, async () => (t = failing), () => '/w', '0.1.0', [], { get: () => 'gone', set: () => {} });
     const s = await a.ensureSession();

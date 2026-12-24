@@ -38,6 +38,8 @@
 //!   `ask_user_question_waits_for_murage_past_the_non_interactive_cap` (P04 consult).
 //! E.7 model state: `meta_model_state_matches_golden`.
 //! E.8 wire path: `murage_wire_path_fields_round_trip`.
+//! Peer socket: `a_driven_agent_opens_no_peer_socket_by_default`, `a_driven_agent_serves_the_registry_when_it_is_turned_on`,
+//!   `opting_in_to_messages_delivers_them_and_does_not_serve_the_registry`.
 // Test, bench or example code: its prints reach a harness or a developer, never a user, so the
 // workspace print deny (R077) is waived here.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -399,6 +401,221 @@ fn lists_project_server(msg: &Value) -> bool {
         && msg["params"]["mcpServers"]
             .as_array()
             .is_some_and(|s| s.iter().any(|e| e["name"] == PROJECT_SERVER))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The peer socket: sessions of one home are not visible to each other unless somebody asked for it
+// ---------------------------------------------------------------------------------------------
+
+/// Nothing is opened, so no other process of the user can list this session or stop its turn.
+#[tokio::test(flavor = "current_thread")]
+async fn a_driven_agent_opens_no_peer_socket_by_default() {
+    let mut m = Murage::spawn(AgentSpawnSpec::default(), |_| {}).await;
+    let session = m.connect(refuse).await;
+    let reply = m.prompt(&session, "hello", refuse).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    // The inbox starts in the background after `session/new`; the positive tests below see it well within this.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let peers = m.sandbox().fuigo_home().join("peers");
+    assert!(!peers.exists(), "{} was created", peers.display());
+}
+
+/// Hello, one operation and its reply on the one peer socket of `home` (4-byte big-endian length, then JSON).
+#[cfg(target_os = "linux")]
+async fn ask_peer_socket(home: &Path, op: &fuigo_peer::Op) -> Value {
+    use fuigo_peer::locator_row::{parse_rows, socket_path};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let peers = home.join("peers");
+    let exchange = async {
+        let host = loop {
+            let rows = std::fs::read(peers.join("hosts.json")).unwrap_or_default();
+            if let Some(row) = parse_rows(&rows).ok().and_then(|r| r.into_iter().next()) {
+                break row.host_id;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let mut socket = tokio::net::UnixStream::connect(socket_path(&peers, &host))
+            .await
+            .expect("connect to the peer socket");
+        let us = fuigo_peer::HostId::new("abababababababababababababababab").expect("host id");
+        let hello = serde_json::to_vec(&fuigo_peer::Hello::new(us)).expect("hello");
+        let mut reply = Vec::new();
+        for frame in [hello, serde_json::to_vec(op).expect("op")] {
+            socket.write_u32(frame.len() as u32).await.expect("write");
+            socket.write_all(&frame).await.expect("write");
+            reply = vec![0; socket.read_u32().await.expect("read") as usize];
+            socket.read_exact(&mut reply).await.expect("read");
+        }
+        serde_json::from_slice(&reply).expect("a JSON reply")
+    };
+    tokio::time::timeout(scaled(RPC), exchange)
+        .await
+        .expect("no peer socket answered")
+}
+
+#[cfg(target_os = "linux")]
+fn stop_op(session: &str) -> fuigo_peer::Op {
+    fuigo_peer::Op::Stop {
+        session_ref: fuigo_peer::BoundedId::new(session).expect("session id"),
+    }
+}
+
+/// The key set to true, by the environment or by the user's own config, still lists the session and stops its turn.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::disallowed_methods, reason = "test-owned config fixture")]
+async fn a_driven_agent_serves_the_registry_when_it_is_turned_on() {
+    for by_env in [true, false] {
+        let spec = AgentSpawnSpec {
+            extra_env: if by_env {
+                &[("FUIGO_DASHBOARD_REGISTRY", "1")]
+            } else {
+                &[]
+            },
+            ..AgentSpawnSpec::default()
+        };
+        let mut m = Murage::spawn(spec, |sandbox| {
+            if !by_env {
+                std::fs::write(
+                    sandbox.fuigo_home().join("config.toml"),
+                    "[features]\ndashboard_registry = true\n",
+                )
+                .expect("write config.toml");
+            }
+        })
+        .await;
+        let session = m.connect(refuse).await;
+        let home = m.sandbox().fuigo_home().to_path_buf();
+        // The socket answers a moment before the session is registered on it, so ask until the row is there.
+        let listed = async {
+            while ask_peer_socket(&home, &fuigo_peer::Op::Roster { page: 0 }).await["rows"][0]["session_ref"]
+                != session
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(scaled(RPC), listed)
+            .await
+            .expect("the session was never listed");
+        let stop = ask_peer_socket(&home, &stop_op(&session)).await;
+        assert_eq!(stop, json!({ "reply": "stop", "stopped": true }));
+    }
+}
+
+/// `_fuigo/peer/configure` with an unattended operator; returns the session's peer address.
+#[cfg(target_os = "linux")]
+async fn opt_in_unattended(m: &mut Murage, session: &str) -> fuigo_peer::Address {
+    let params = json!({ "sessionId": session, "optIn": true, "operator": "unattended" });
+    let configured = m.call("_fuigo/peer/configure", params, refuse).await;
+    assert_eq!(configured["result"]["optIn"], true, "{configured}");
+    let listed = m
+        .call("_fuigo/peer/list", json!({ "sessionId": session }), refuse)
+        .await;
+    listed["result"]["self"]["address"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no address right after the opt-in: {listed}"))
+        .parse()
+        .expect("address")
+}
+
+/// `_fuigo/peer/configure` starts the inbox for messages: the session has its address on the next call and a message from
+/// another agent process reaches its model, while `roster` and `stop` stay refused. A raw socket sender that is not the
+/// process listening for the host it names cannot prove its mode, and an unattended session has nobody to ask.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn opting_in_to_messages_delivers_them_and_does_not_serve_the_registry() {
+    use fuigo_peer::envelope::{Envelope, OperatorKind};
+    use fuigo_peer::mode::{PeerBase, PeerMode};
+    let spec = AgentSpawnSpec {
+        leading_args: GLOBAL_DEFAULT,
+        ..AgentSpawnSpec::default()
+    };
+    let mut m = Murage::spawn(spec, |_| {}).await;
+    let session = m.connect(refuse).await;
+    let to = opt_in_unattended(&mut m, &session).await;
+
+    let home = m.sandbox().fuigo_home().to_path_buf();
+    for op in [fuigo_peer::Op::Roster { page: 0 }, stop_op(&session)] {
+        let reply = ask_peer_socket(&home, &op).await;
+        assert_eq!(reply["reply"], "unavailable", "{op:?}: {reply}");
+    }
+
+    let from = fuigo_peer::Address::new("abababababababababababababababab", "raw-sender", 1)
+        .expect("from");
+    let envelope = Envelope {
+        message_id: "raw-msg-1".into(),
+        seq: 1,
+        from,
+        from_name: String::new(),
+        from_auto_title: None,
+        from_ref: "raw".into(),
+        from_mode: PeerMode::new(false, PeerBase::Default, false),
+        from_operator: OperatorKind::None,
+        conversation_id: "conv-1".into(),
+        hop: 0,
+        denied_recently: vec![],
+        body: "PEER-MARKER-RAW".into(),
+    };
+    let send = fuigo_peer::Op::Send {
+        to: to.clone(),
+        envelope,
+        watch: false,
+    };
+    let sent = ask_peer_socket(&home, &send).await;
+    assert_eq!(sent["outcome"]["reason"], "no_operator", "{sent}");
+
+    // A second driven agent on the same home, so the receiver can check it against the listener of its host.
+    let env = [("FUIGO_HOME", home.to_str().expect("utf-8 home"))];
+    let spec = AgentSpawnSpec {
+        leading_args: GLOBAL_DEFAULT,
+        extra_env: &env,
+        ..AgentSpawnSpec::default()
+    };
+    let mut sender = Murage::spawn(spec, |_| {}).await;
+    let mut allow = |req: &Value| {
+        let options = req["params"]["options"].as_array()?;
+        let allow = options.iter().find(|o| o["kind"] == "allow_once")?;
+        Some(json!({ "outcome": { "outcome": "selected", "optionId": allow["optionId"] } }))
+    };
+    let from = sender.connect(&mut allow).await;
+    opt_in_unattended(&mut sender, &from).await;
+    let scripted = sender.server.expect_response(
+        "call_peer_send",
+        InferenceRequestMatcher::foreground(InferenceEndpoint::ChatCompletions),
+        ScriptedResponse::sse(chat_completions_reasoning_then_tool_call_events(
+            "",
+            "call_peer_send",
+            "send_message",
+            &json!({ "to": to.to_string(), "message": "PEER-MARKER-1" }).to_string(),
+            MODEL_B,
+        )),
+    );
+    let reply = sender.prompt(&from, "send it", &mut allow).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    drop(scripted);
+    let reached = async {
+        while !m
+            .chat_requests()
+            .iter()
+            .any(|r| format!("{r:?}").contains("PEER-MARKER-1"))
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(scaled(RPC), reached)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the message never reached the model; the sender saw {:?}",
+                sender.chat_requests().last()
+            )
+        });
+    assert!(
+        !m.chat_requests()
+            .iter()
+            .any(|r| format!("{r:?}").contains("PEER-MARKER-RAW")),
+        "the refused sender's text reached the model"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

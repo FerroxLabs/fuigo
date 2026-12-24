@@ -264,6 +264,7 @@ fn points_loaded(id: AgentId) -> Action {
     Action::TaskComplete(TaskResult::RewindPointsLoaded {
         agent_id: id,
         points: vec![rewind_point(0)],
+        undo_available: false,
     })
 }
 
@@ -282,6 +283,9 @@ fn rewind_success(target: usize, prompt_text: &str) -> crate::views::rewind::Rew
         not_restored: vec![],
         head_moved: None,
         unchecked: vec![],
+        deleted_files: vec![],
+        undo_available: false,
+        no_undo: vec![],
     }
 }
 
@@ -382,6 +386,7 @@ fn picker_select_nonzero_target_executes_immediately_when_confirm_off() {
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
             points: vec![rewind_point(1), rewind_point(0)],
+            undo_available: false,
         }),
         &mut app,
     );
@@ -422,6 +427,7 @@ fn picker_select_nonzero_target_opens_confirm_when_setting_on() {
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
             points: vec![rewind_point(1), rewind_point(0)],
+            undo_available: false,
         }),
         &mut app,
     );
@@ -452,6 +458,7 @@ fn picker_select_target_zero_opens_confirm() {
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
             points: vec![rewind_point(1), rewind_point(0)],
+            undo_available: false,
         }),
         &mut app,
     );
@@ -482,6 +489,7 @@ fn confirm_yes_executes_rewind() {
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
             points: vec![rewind_point(1), rewind_point(0)],
+            undo_available: false,
         }),
         &mut app,
     );
@@ -526,6 +534,7 @@ fn confirm_never_ask_persists_setting_off_and_executes() {
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
             points: vec![rewind_point(1), rewind_point(0)],
+            undo_available: false,
         }),
         &mut app,
     );
@@ -581,6 +590,7 @@ fn picker_select_target_zero_executes_immediately_when_confirm_off() {
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
             points: vec![rewind_point(1), rewind_point(0)],
+            undo_available: false,
         }),
         &mut app,
     );
@@ -740,6 +750,9 @@ fn rewind_success_truncation_releases_retained_memory() {
         not_restored: vec![],
         head_moved: None,
         unchecked: vec![],
+        deleted_files: vec![],
+        undo_available: false,
+        no_undo: vec![],
     };
 
     let mut app = test_app_with_agent();
@@ -807,6 +820,9 @@ fn rewind_success_toasts_in_full_tui_and_commits_system_block_in_minimal() {
         not_restored: vec![],
         head_moved: None,
         unchecked: vec![],
+        deleted_files: vec![],
+        undo_available: false,
+        no_undo: vec![],
     };
 
     let mut app = test_app_with_agent();
@@ -987,6 +1003,9 @@ fn files_response(
         not_restored: vec![],
         head_moved: None,
         unchecked: vec![],
+        deleted_files: vec![],
+        undo_available: false,
+        no_undo: vec![],
     }
 }
 
@@ -1005,6 +1024,7 @@ fn rewind_all_previews_then_executes_when_clean() {
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
             points: vec![rewind_point(1), rewind_point(0)],
+            undo_available: false,
         }),
         &mut app,
     );
@@ -1058,6 +1078,7 @@ fn rewind_conflicts_are_reported_and_not_overwritten_until_confirmed() {
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
             points: vec![rewind_point(1), rewind_point(0)],
+            undo_available: false,
         }),
         &mut app,
     );
@@ -1102,7 +1123,7 @@ fn rewind_conflicts_are_reported_and_not_overwritten_until_confirmed() {
 fn rewind_conflict_overwrite_forces_the_same_scope_and_cancel_sends_nothing() {
     use crate::views::rewind::{ConflictChoice, RewindScope};
     for (choice, expect_send) in [
-        (ConflictChoice::Overwrite, true),
+        (ConflictChoice::OverwriteAll, true),
         (ConflictChoice::Cancel, false),
     ] {
         let mut app = app_with_two_turns();
@@ -1112,6 +1133,7 @@ fn rewind_conflict_overwrite_forces_the_same_scope_and_cancel_sends_nothing() {
             Action::TaskComplete(TaskResult::RewindPointsLoaded {
                 agent_id: id,
                 points: vec![rewind_point(1), rewind_point(0)],
+                undo_available: false,
             }),
             &mut app,
         );
@@ -1164,6 +1186,7 @@ fn rewind_conversation_only_executes_directly() {
         Action::TaskComplete(TaskResult::RewindPointsLoaded {
             agent_id: id,
             points: vec![rewind_point(1), rewind_point(0)],
+            undo_available: false,
         }),
         &mut app,
     );
@@ -1307,4 +1330,369 @@ fn rewind_cancel_offer_cancels_running_compaction() {
             .any(|e| matches!(e, Effect::CancelTurn { session_id, .. } if session_id.0.as_ref() == "sess-compact")),
         "cancel offer must send session/cancel while compacting: {effects:?}"
     );
+}
+
+/// The conflict prompt's default answer keeps every changed file: Enter on a fresh prompt overwrites none of them.
+#[test]
+fn the_conflict_prompt_defaults_to_keep() {
+    let mut app = app_with_two_turns();
+    let id = AgentId(0);
+    dispatch(Action::RewindShowPicker, &mut app);
+    dispatch(points_loaded_two(id), &mut app);
+    dispatch(Action::RewindPickerSelect(1), &mut app);
+    dispatch(Action::RewindConfirm(1), &mut app);
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindExecuteComplete {
+            agent_id: id,
+            response: files_response("all", false, &[], &[("src/a.rs", "modified_externally")]),
+        }),
+        &mut app,
+    );
+    let crate::views::rewind::RewindInput::Conflict(choice) =
+        crate::views::rewind::confirm_cursor(&phase_of(&app, id))
+    else {
+        panic!("Enter on the conflict prompt answers it");
+    };
+    let effects = dispatch(Action::RewindConflict(choice), &mut app);
+    assert!(
+        matches!(
+            &effects[0],
+            Effect::RewindExecute { force: true, approved, .. } if approved.is_empty()
+        ),
+        "the default overwrites no changed file: {effects:?}"
+    );
+}
+
+/// The result block names the undo key when the rewind saved copies.
+#[test]
+fn the_result_line_names_u() {
+    let response: crate::views::rewind::RewindResponse =
+        serde_json::from_value(serde_json::json!({
+            "success": true,
+            "target_prompt_index": 0,
+            "reverted_files": ["a.txt"],
+            "conflicts": [],
+            "undo_available": true
+        }))
+        .unwrap();
+    let block = crate::app::dispatch::rewind::rewind_result_block("Reverted 1 file", &response);
+    assert!(
+        block.ends_with("Undo with `u` in /rewind. The conversation stays rewound."),
+        "{block}"
+    );
+}
+
+fn points_loaded_two(id: AgentId) -> Action {
+    Action::TaskComplete(TaskResult::RewindPointsLoaded {
+        agent_id: id,
+        points: vec![rewind_point(1), rewind_point(0)],
+        undo_available: false,
+    })
+}
+
+fn press(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+    crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::empty())
+}
+
+/// An app on the conflict prompt for `paths` (scope all, turn 1).
+fn app_on_conflicts(paths: &[&str]) -> AppView {
+    let mut app = app_with_two_turns();
+    let id = AgentId(0);
+    dispatch(Action::RewindShowPicker, &mut app);
+    dispatch(points_loaded_two(id), &mut app);
+    dispatch(Action::RewindPickerSelect(1), &mut app);
+    dispatch(Action::RewindConfirm(1), &mut app);
+    let conflicts: Vec<(&str, &str)> = paths.iter().map(|p| (*p, "modified_externally")).collect();
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindExecuteComplete {
+            agent_id: id,
+            response: files_response("all", false, &[], &conflicts),
+        }),
+        &mut app,
+    );
+    app
+}
+
+/// A file toggled to overwrite is approved; every other file is sent as kept.
+#[test]
+fn the_toggles_build_the_kept_and_approved_lists() {
+    use crate::views::rewind::{ConflictChoice, RewindPhase};
+    let mut app = app_on_conflicts(&["a.txt", "b.txt"]);
+    let id = AgentId(0);
+    {
+        let rw = app
+            .agents
+            .get_mut(&id)
+            .unwrap()
+            .rewind_state
+            .as_mut()
+            .unwrap();
+        let RewindPhase::Conflicts { active_idx, .. } = &mut rw.phase else {
+            panic!("expected the conflict prompt");
+        };
+        assert_eq!(
+            *active_idx, 2,
+            "the cursor starts on the first option, after the files"
+        );
+        *active_idx = 1;
+        assert!(crate::views::rewind::toggle_conflict(&mut rw.phase));
+    }
+    let effects = dispatch(
+        Action::RewindConflict(ConflictChoice::RestoreKeepMarked),
+        &mut app,
+    );
+    assert!(
+        matches!(
+            &effects[0],
+            Effect::RewindExecute { force: true, approved, keep, .. }
+                if approved == &["b.txt".to_owned()] && keep == &["a.txt".to_owned()]
+        ),
+        "{effects:?}"
+    );
+}
+
+/// "Overwrite all N" approves every listed file and keeps none.
+#[test]
+fn overwrite_all_sends_every_file_as_approved() {
+    use crate::views::rewind::ConflictChoice;
+    let mut app = app_on_conflicts(&["a.txt", "b.txt"]);
+    let effects = dispatch(
+        Action::RewindConflict(ConflictChoice::OverwriteAll),
+        &mut app,
+    );
+    assert!(
+        matches!(
+            &effects[0],
+            Effect::RewindExecute { force: true, approved, keep, .. }
+                if approved.len() == 2 && keep.is_empty()
+        ),
+        "{effects:?}"
+    );
+}
+
+/// With an undo record the picker keeps its cursor on the newest turn, and `u` (a footer key, not a row) asks for the
+/// undo preview; without one `u` does nothing.
+#[test]
+fn the_default_cursor_stays_on_the_first_point_and_u_is_a_footer_key() {
+    use crate::views::rewind::{RewindInput, RewindPhase};
+    use crossterm::event::KeyCode;
+    for undo in [true, false] {
+        let mut app = app_with_two_turns();
+        let id = AgentId(0);
+        dispatch(Action::RewindShowPicker, &mut app);
+        dispatch(
+            Action::TaskComplete(TaskResult::RewindPointsLoaded {
+                agent_id: id,
+                points: vec![rewind_point(0), rewind_point(1)],
+                undo_available: undo,
+            }),
+            &mut app,
+        );
+        let state = app.agents[&id].rewind_state.as_ref().unwrap();
+        let RewindPhase::Picker {
+            points, selected, ..
+        } = &state.phase
+        else {
+            panic!("expected the picker");
+        };
+        assert_eq!(*selected, 0);
+        assert_eq!(points[0].prompt_index, 1, "the newest turn is first");
+        let input = crate::views::rewind::handle_rewind_key(state, &press(KeyCode::Char('u')));
+        assert_eq!(matches!(input, RewindInput::UndoPreview), undo);
+        assert!(matches!(
+            crate::views::rewind::handle_rewind_key(state, &press(KeyCode::Enter)),
+            RewindInput::PickerSelect(1)
+        ));
+    }
+}
+
+/// With no turn left to rewind to but an undo record, the picker still opens so `u` can be reached.
+#[test]
+fn an_undo_record_opens_the_picker_with_no_turns() {
+    let mut app = app_with_two_turns();
+    let id = AgentId(0);
+    dispatch(Action::RewindShowPicker, &mut app);
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindPointsLoaded {
+            agent_id: id,
+            points: vec![],
+            undo_available: true,
+        }),
+        &mut app,
+    );
+    assert!(matches!(
+        phase_of(&app, id),
+        crate::views::rewind::RewindPhase::Picker { undo: true, .. }
+    ));
+}
+
+/// `u` shows what the undo writes back and what it leaves (with the saved copy's new name) before anything runs;
+/// Enter runs it, and the result names what it wrote and where the copy went.
+#[test]
+fn undo_shows_its_list_before_it_runs() {
+    use crate::views::rewind::{RewindPhase, RewindUndoResponse, UndoSkip};
+    let mut app = app_with_two_turns();
+    let id = AgentId(0);
+    dispatch(Action::RewindShowPicker, &mut app);
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindPointsLoaded {
+            agent_id: id,
+            points: vec![rewind_point(1), rewind_point(0)],
+            undo_available: true,
+        }),
+        &mut app,
+    );
+    let effects = dispatch(Action::RewindUndoPreview, &mut app);
+    assert!(
+        matches!(&effects[..], [Effect::RewindUndo { run: false, .. }]),
+        "{effects:?}"
+    );
+    assert_eq!(phase_of(&app, id), RewindPhase::UndoPreviewing);
+    let response = RewindUndoResponse {
+        success: true,
+        available: true,
+        write_back: vec!["a.txt".into()],
+        skipped: vec![UndoSkip {
+            path: "notes.md".into(),
+            reason: "changed since the rewind".into(),
+            copy: Some("notes.md.fuigo-undo-1".into()),
+        }],
+        error: None,
+    };
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::RewindUndoComplete {
+            agent_id: id,
+            run: false,
+            response: response.clone(),
+        }),
+        &mut app,
+    );
+    assert!(effects.is_empty(), "a preview runs nothing: {effects:?}");
+    let RewindPhase::UndoConfirm { response: shown } = phase_of(&app, id) else {
+        panic!("expected the undo list");
+    };
+    let text: String = crate::views::rewind::undo_lines(&shown)
+        .into_iter()
+        .map(|(t, _)| t + "\n")
+        .collect();
+    assert!(text.contains("a.txt"), "{text}");
+    assert!(
+        text.contains("notes.md -> saved copy written as notes.md.fuigo-undo-1"),
+        "{text}"
+    );
+    assert!(text.contains("conversation stays rewound"), "{text}");
+    let state = app.agents[&id].rewind_state.as_ref().unwrap();
+    assert!(matches!(
+        crate::views::rewind::handle_rewind_key(state, &press(crossterm::event::KeyCode::Enter)),
+        crate::views::rewind::RewindInput::UndoRun
+    ));
+    let effects = dispatch(Action::RewindUndoRun, &mut app);
+    assert!(
+        matches!(&effects[..], [Effect::RewindUndo { run: true, .. }]),
+        "{effects:?}"
+    );
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindUndoComplete {
+            agent_id: id,
+            run: true,
+            response,
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].rewind_state.is_none());
+    let text = last_system_text(&app, id);
+    assert!(text.contains("wrote back 1 file"), "{text}");
+    assert!(
+        text.contains("notes.md (saved copy written as notes.md.fuigo-undo-1)"),
+        "{text}"
+    );
+}
+
+/// The result block lists deleted paths apart from restored ones.
+#[test]
+fn the_result_block_lists_deleted_and_restored_paths() {
+    let response: crate::views::rewind::RewindResponse =
+        serde_json::from_value(serde_json::json!({
+            "success": true,
+            "target_prompt_index": 0,
+            "reverted_files": ["a.txt", "gen.txt"],
+            "deleted_files": ["gen.txt"],
+            "conflicts": [],
+            "no_undo": [".env"]
+        }))
+        .unwrap();
+    let block = crate::app::dispatch::rewind::rewind_result_block("Reverted 2 files", &response);
+    assert!(
+        block.starts_with("Reverted 2 files\n  a.txt\nDeleted:\n  gen.txt"),
+        "{block}"
+    );
+    assert!(block.contains("without a saved copy"), "{block}");
+    assert!(!block.contains("Undo with"), "{block}");
+}
+
+/// Esc while the points are loading closes /rewind for good: a late reply must not reopen the picker, or an Enter meant
+/// for the prompt would pick a turn.
+#[test]
+fn a_points_reply_after_esc_does_not_reopen_the_picker() {
+    let mut app = app_with_two_turns();
+    let id = AgentId(0);
+    dispatch(Action::RewindShowPicker, &mut app);
+    dispatch(Action::RewindDismiss, &mut app);
+    assert!(app.agents[&id].rewind_state.is_none());
+    let effects = dispatch(points_loaded_two(id), &mut app);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(
+        app.agents[&id].rewind_state.is_none(),
+        "a late points reply reopened /rewind"
+    );
+}
+
+/// A points request that fails gives back the draft /rewind took out of the prompt: its pasted images too.
+#[test]
+fn a_failed_points_request_restores_the_draft() {
+    let mut app = app_with_two_turns();
+    let id = AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        let mut img = crate::app::agent_view::test_fixtures::test_pasted_image();
+        img.display_number = 1;
+        agent.prompt.set_text("look at [Image #1]");
+        agent.prompt.set_images(vec![img]);
+    }
+    dispatch(Action::RewindShowPicker, &mut app);
+    assert!(!app.agents[&id].prompt.has_images(), "the image is stashed");
+    dispatch(
+        Action::TaskComplete(TaskResult::RewindPointsFailed {
+            agent_id: id,
+            error: "agent gone".into(),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&id].rewind_state.is_none());
+    assert!(
+        app.agents[&id].prompt.has_images(),
+        "the pasted image was lost"
+    );
+    assert_eq!(app.agents[&id].prompt.text(), "look at [Image #1]");
+}
+
+/// An undo that could not put a path back names it with the reason, and says the undo is still there.
+#[test]
+fn an_unfinished_undo_names_what_failed_and_why() {
+    let block = crate::app::dispatch::rewind::undo_result_block(
+        &crate::views::rewind::RewindUndoResponse {
+            success: true,
+            available: true,
+            write_back: vec!["a.txt".into()],
+            skipped: vec![crate::views::rewind::UndoSkip {
+                path: "d/b.txt".into(),
+                reason: "permission denied".into(),
+                copy: None,
+            }],
+            error: Some("1 file could not be put back. The undo stays available.".into()),
+        },
+    );
+    assert!(block.contains("d/b.txt (permission denied)"), "{block}");
+    assert!(block.contains("The undo stays available"), "{block}");
+    assert!(!block.contains("changed since the rewind"), "{block}");
 }

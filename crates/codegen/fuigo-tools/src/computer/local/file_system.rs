@@ -71,16 +71,20 @@ async fn replace_file(path: &Path, data: &[u8]) -> io::Result<Option<FileIdentit
         let link = owned
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_symlink());
-        let staged = fuigo_config::write_through::stage_file_atomically_with(
-            &owned,
-            &data,
-            fuigo_config::write_through::NewFileMode::Default,
-        )?;
-        let identity = staged.temp_path().and_then(|tmp| temp_identity(tmp, link));
-        staged.commit()?;
-        // A FIFO or device is written in place (no staged file), so the write cannot tell what it left: unavailable, and a
-        // rewind restores it as 1.0.50 did (R-65 (3)), never from a look at the path after the write.
-        Ok(Some(identity.unwrap_or(FileIdentity::Unavailable)))
+        let target = fuigo_config::write_through::resolve_write_target(&owned)?;
+        crate::computer::guarded_fs::check_resolved(&target, true)?;
+        fuigo_sandbox::write_limited(target, |target| {
+            let staged = fuigo_config::write_through::stage_file_at_target(
+                target,
+                &data,
+                fuigo_config::write_through::NewFileMode::Default,
+            )?;
+            let identity = staged.temp_path().and_then(|tmp| temp_identity(tmp, link));
+            staged.commit()?;
+            // A FIFO or device is written in place (no staged file), so the write cannot tell what it left: unavailable,
+            // and a rewind restores it as 1.0.50 did (R-65 (3)), never from a look at the path after the write.
+            Ok(Some(identity.unwrap_or(FileIdentity::Unavailable)))
+        })
     })
     .await
     .map_err(io::Error::other)?;
@@ -289,7 +293,14 @@ impl AsyncFileSystem for LocalFs {
         reason = "file tool write of a model/user-chosen path (user content); not inside a session folder"
     )]
     async fn delete_file(&self, path: &Path) -> Result<(), ComputerError> {
-        if let Err(e) = fs::remove_file(path).await {
+        let target = path.to_path_buf();
+        let deleted = tokio::task::spawn_blocking(move || {
+            fuigo_sandbox::write_limited(target, std::fs::remove_file)
+        })
+        .await
+        .map_err(io::Error::other)
+        .flatten();
+        if let Err(e) = deleted {
             if is_permission_error(&e) {
                 fuigo_sandbox::log_violation(&path.display().to_string(), "delete");
             }

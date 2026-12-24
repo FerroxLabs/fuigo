@@ -7,7 +7,6 @@
 
 use super::*;
 
-use super::side_call::AuxCall;
 use crate::session::helpers::{session_recap, session_summary};
 
 /// Upper bound on the title-refresh model call so a hung backend cannot hold the one-at-a-time refresh slot indefinitely.
@@ -128,7 +127,7 @@ impl SessionActor {
         }
     }
 
-    /// One tool-free model call producing a cleaned whole-conversation title, or `None` on any setup/model failure or empty output.
+    /// One model call, which never runs tools, producing a cleaned whole-conversation title, or `None` on any setup/model failure or empty output.
     async fn generate_refreshed_title(
         &self,
         conversation: Vec<ConversationItem>,
@@ -147,20 +146,15 @@ impl SessionActor {
             setup.strip_reasoning,
             setup.context_window,
         );
-        // Deliberately tool-free: unlike the turn summary, the request carries no tools
-        // The model then can't spend the call on a tool invocation that would leave empty text and burn the checkpoint
-        // (The conversation prefix still shares the parent prompt-cache key.)
+        // Same tools as the main turn so the call shares its prompt cache; `conversation_collect` never runs them.
         let request = self
-            .parent_cached_request(AuxCall {
+            .side_call_request(
+                &setup,
                 items,
-                tools: Vec::new(),
-                hosted_tools: Vec::new(),
-                model: setup.model.clone(),
-                reasoning_effort: setup.reasoning_effort,
-                backend: setup.client.api_backend(),
-                conv_id: format!("title-refresh-{}", uuid::Uuid::new_v4()),
-                req_id: format!("fuigo-title-refresh-{}", uuid::Uuid::new_v4()),
-            })
+                format!("title-refresh-{}", uuid::Uuid::new_v4()),
+                format!("fuigo-title-refresh-{}", uuid::Uuid::new_v4()),
+            )
+            .await
             .with_purpose(fuigo_sampling_types::RequestPurpose::TitleRefresh);
 
         let response = match tokio::time::timeout(

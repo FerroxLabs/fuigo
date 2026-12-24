@@ -441,7 +441,21 @@ fn case_variant_filters(
         }
         _ => return Ok(Vec::new()),
     };
-    if std::fs::symlink_metadata(path).is_ok() || !creatable_in_a_write_root(path, policy) {
+    missing_path_case_filters(path, policy, "(/.*)?")
+}
+
+/// For a `path` that does not exist yet and a command could create in a write root, on a volume
+/// that compares names without case: one anchored regex per spelling, matching `path` in any
+/// letter case and then `tail`. Empty otherwise.
+fn missing_path_case_filters(
+    path: &Path,
+    policy: &SandboxPolicy,
+    tail: &str,
+) -> Result<Vec<PathFilter>, SandboxCommandError> {
+    if VolumeRule::current() != VolumeRule::Apfs
+        || std::fs::symlink_metadata(path).is_ok()
+        || !creatable_in_a_write_root(path, policy)
+    {
         return Ok(Vec::new());
     }
     let mut filters = Vec::new();
@@ -450,7 +464,7 @@ fn case_variant_filters(
             .to_str()
             .and_then(case_insensitive_regex_body)
             .ok_or_else(|| unrenderable(format!("cannot express path: {}", form.display())))?;
-        let filter = deny::seatbelt_regex_filter(&format!("^{body}(/.*)?$"))
+        let filter = deny::seatbelt_regex_filter(&format!("^{body}{tail}$"))
             .ok_or_else(|| unrenderable(format!("cannot express path: {}", form.display())))?;
         filters.push(PathFilter::Leaf(filter));
     }
@@ -489,7 +503,9 @@ fn deny_writes_links_and_sockets(out: &mut ProfileBuilder, filters: &[PathFilter
 /// rename is refused and every operation inside works: the write roots' `.git` nodes, the floor's
 /// glob prefixes and missing ancestors as the policy derives them, and the read denies' own
 /// ([`deny_nodes`]). One rule body; the families keep their names so a profile reads why a node
-/// is there, and a node two families derive is rendered once, under the first.
+/// is there, and a node two families derive is rendered once, under the first. A node that does
+/// not exist yet is judged by the spelling the command supplies, so on a volume that compares
+/// names without case it is also denied in any letter case (`mv stage .GIT`).
 fn render_nodes(
     out: &mut ProfileBuilder,
     policy: &SandboxPolicy,
@@ -512,6 +528,16 @@ fn render_nodes(
             out.rule(&format!("deny file-write* file-link (literal {param})"));
         }
         rendered.extend(fresh);
+    }
+    let mut variants = Vec::new();
+    for node in &rendered {
+        variants.extend(missing_path_case_filters(node, policy, "")?);
+    }
+    if !variants.is_empty() {
+        out.rule(&format!(
+            "deny file-write* file-link {}",
+            file_filters(&variants)
+        ));
     }
     Ok(())
 }
@@ -729,5 +755,52 @@ impl ProfileBuilder {
             profile,
             params: self.params,
         }
+    }
+}
+
+#[cfg(test)]
+mod node_case_tests {
+    use super::*;
+    use crate::command::backend::CallId;
+    use crate::command::canonical::with_volume_rule;
+    use crate::command::policy::EnvPolicy;
+
+    /// On a volume that compares names without case, a `.git` node that does not exist yet is
+    /// denied in every letter case, so a staged tree cannot be moved in as `.GIT`. An existing one
+    /// keeps its on-disk spelling alone, and a byte-exact volume needs no regex.
+    #[test]
+    fn a_missing_git_node_is_denied_in_any_letter_case_where_the_volume_folds_case() {
+        let ws =
+            std::env::temp_dir().join(format!("fuigo-seatbelt-node-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = dunce::canonicalize(&ws).unwrap();
+        let policy = SandboxPolicy {
+            read: ReadPolicy::AllExcept { deny: Vec::new() },
+            write_roots: vec![ws.clone()],
+            network: NetworkPolicy::Off,
+            env: EnvPolicy::default(),
+            protected: Vec::new(),
+            build_cache_trees: Vec::new(),
+            unread_git_metadata: Vec::new(),
+        };
+        let tag = CommandTag::for_call(&CallId::tool("t"));
+        let render = |rule: VolumeRule| {
+            with_volume_rule(rule, || render_enforce(&policy, &tag))
+                .expect("render")
+                .profile
+        };
+        let any_case_node = |profile: &str| {
+            profile.lines().any(|line| {
+                line.starts_with("(deny file-write* file-link")
+                    && line.contains("/\\.[gG][iI][tT]$\"")
+            })
+        };
+        let folded = render(VolumeRule::Apfs);
+        assert!(any_case_node(&folded), "{folded}");
+        assert!(!any_case_node(&render(VolumeRule::Exact)));
+        std::fs::create_dir(ws.join(".git")).unwrap();
+        assert!(!any_case_node(&render(VolumeRule::Apfs)));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

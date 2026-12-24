@@ -56,7 +56,12 @@ pub trait LspBackend: Send + Sync + 'static {
 
     fn is_ready(&self) -> bool;
 
-    async fn dispatch(&self, input: &LspToolInput) -> LspToolResult;
+    /// `deny` drops cross-file results (locations, workspace symbols) in files a Read rule hides.
+    async fn dispatch(
+        &self,
+        input: &LspToolInput,
+        deny: Option<&crate::util::read_deny::ReadDenyFilter>,
+    ) -> LspToolResult;
 
     async fn drain_diagnostics(&self, timeout: std::time::Duration) -> Option<DiagnosticsSummary>;
 

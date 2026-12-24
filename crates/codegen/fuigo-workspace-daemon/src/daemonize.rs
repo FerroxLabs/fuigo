@@ -145,8 +145,8 @@ pub fn apply_workspace_oom_protect() -> bool {
 /// Call this before any runtime/tracing/TLS threads start (see module docs).
 #[cfg(unix)]
 pub fn daemonize(log_path: &Path) -> io::Result<()> {
-    // First fork: the launcher-tracked parent exits, orphaning the child.
-    fork_and_exit_parent()?;
+    // First fork: the launcher-tracked parent reaps the intermediate child, then exits, orphaning the daemon.
+    fork_and_exit_parent(true)?;
 
     // Start a new session and process group, detaching the controlling terminal
     // This must follow a fork: a process-group leader cannot call setsid()
@@ -155,8 +155,8 @@ pub fn daemonize(log_path: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
 
-    // Second fork: a non-session-leader can never reacquire a controlling tty.
-    fork_and_exit_parent()?;
+    // Second fork: a non-session-leader can never reacquire a controlling tty. Never wait here: the child is the daemon.
+    fork_and_exit_parent(false)?;
 
     // Detach from the launch directory (callers capture cwd beforehand).
     // SAFETY: `c"/"` is a 'static, NUL-terminated string valid for the call.
@@ -207,14 +207,26 @@ pub fn daemonize(_log_path: &Path) -> io::Result<()> {
 }
 
 /// `fork()`; the parent exits 0, the child returns `Ok(())` to continue.
+/// `reap_child`: the parent waits for the child to exit before exiting itself, so the child never lingers as a zombie
+/// under a parent that does not reap. Only for a child that exits on its own soon (the first fork's).
 #[cfg(unix)]
-fn fork_and_exit_parent() -> io::Result<()> {
+fn fork_and_exit_parent(reap_child: bool) -> io::Result<()> {
     // SAFETY: only called pre-runtime while single-threaded, so the fork
     // cannot strand another thread's lock in the child.
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error()),
         0 => Ok(()),
-        _ => process::exit(0),
+        child => {
+            if reap_child {
+                let mut status = 0;
+                // SAFETY: `child` is our own child's pid and `status` a live out-parameter for the call.
+                while unsafe { libc::waitpid(child, &mut status, 0) } == -1
+                    && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                {
+                }
+            }
+            process::exit(0)
+        }
     }
 }
 

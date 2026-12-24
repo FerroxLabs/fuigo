@@ -15,7 +15,7 @@ use crate::git::{KeepReason, RECLAIMED_LIFETIME, Reclaim, collect_reclaimed_name
 mod process_scan;
 
 pub(crate) use process_scan::{LiveCwdScan, live_process_cwds, usable_cwds};
-use process_scan::{cwd_within, is_pid_alive};
+use process_scan::{cwd_prefixed, cwd_within, is_pid_alive, resolve_cwds};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GcOptions {
@@ -282,6 +282,15 @@ fn dest_must_not_stat(path: &Path) -> bool {
 }
 
 fn rec_cwd_within(rec: &crate::db::WorktreeRecord, live_cwds: &[PathBuf]) -> bool {
+    rec_held_by(rec, live_cwds, |path| cwd_within(path, live_cwds))
+}
+
+/// `within` answers for dests that may be resolved on disk; mounts only ever compare `live_cwds`.
+fn rec_held_by(
+    rec: &crate::db::WorktreeRecord,
+    live_cwds: &[PathBuf],
+    within: impl FnOnce(&Path) -> bool,
+) -> bool {
     let path = Path::new(&rec.path);
     if crate::worktree::is_grove_strategy(&rec.creation_mode) || dest_must_not_stat(path) {
         // Never canonicalize an NFS dest (wedged mount hang), including
@@ -290,7 +299,7 @@ fn rec_cwd_within(rec: &crate::db::WorktreeRecord, live_cwds: &[PathBuf]) -> boo
             .iter()
             .any(|cwd| crate::nfs::dest_path_contains(path, cwd));
     }
-    cwd_within(path, live_cwds)
+    within(path)
 }
 
 /// What holds a worktree open at this moment.
@@ -308,8 +317,24 @@ pub enum InUse {
 /// The same guards `gc` applies: a live creator pid or a live process working directory inside it
 /// (`rec` is the worktree's record when it has one; a scan that fails answers `Unknown`, fail closed).
 pub fn worktree_in_use(path: &Path, rec: Option<&crate::db::WorktreeRecord>) -> Option<InUse> {
-    let scan = live_process_cwds();
-    let Some(cwds) = usable_cwds(&scan, false) else {
+    in_use_for_scan(&live_process_cwds(), path, rec)
+}
+
+fn in_use_for_scan(
+    scan: &LiveCwdScan,
+    path: &Path,
+    rec: Option<&crate::db::WorktreeRecord>,
+) -> Option<InUse> {
+    // An OS with no cwd scan (Windows) cannot say whether a process is inside the worktree. Only a creator that is
+    // known to be gone makes it free; otherwise it is treated as busy, as a failed scan is.
+    if matches!(scan, LiveCwdScan::Unsupported) {
+        return match rec.and_then(|rec| rec.creator_pid) {
+            Some(pid) if is_pid_alive(pid) => Some(InUse::Creator(pid)),
+            Some(_) => None,
+            None => Some(InUse::Unknown),
+        };
+    }
+    let Some(cwds) = usable_cwds(scan, false) else {
         return Some(InUse::Unknown);
     };
     match rec {
@@ -323,8 +348,18 @@ pub fn worktree_in_use(path: &Path, rec: Option<&crate::db::WorktreeRecord>) -> 
     }
 }
 
-fn is_guarded(rec: &crate::db::WorktreeRecord, live_cwds: &[PathBuf]) -> bool {
-    rec.creator_pid.is_some_and(is_pid_alive) || rec_cwd_within(rec, live_cwds)
+/// An OS with no cwd scan cannot say whether a process is inside a worktree, and a record with no creator pid has
+/// nothing else to go on: age expiry leaves it alone, as `worktree_in_use` does (`force` skips the scan entirely).
+fn unscannable_without_creator(scan: &LiveCwdScan, rec: &crate::db::WorktreeRecord) -> bool {
+    matches!(scan, LiveCwdScan::Unsupported) && rec.creator_pid.is_none()
+}
+
+fn is_guarded(
+    rec: &crate::db::WorktreeRecord,
+    live_cwds: &[PathBuf],
+    within: impl FnOnce(&Path) -> bool,
+) -> bool {
+    rec.creator_pid.is_some_and(is_pid_alive) || rec_held_by(rec, live_cwds, within)
 }
 
 /// True when one of `in_use` lies at or inside the worktree dest
@@ -354,6 +389,18 @@ fn classify(
     live_cwds: &[PathBuf],
     opts: &GcOptions,
 ) -> Eligibility {
+    classify_with(rec, now, live_cwds, opts, |path| {
+        cwd_within(path, live_cwds)
+    })
+}
+
+fn classify_with(
+    rec: &crate::db::WorktreeRecord,
+    now: i64,
+    live_cwds: &[PathBuf],
+    opts: &GcOptions,
+    within: impl FnOnce(&Path) -> bool,
+) -> Eligibility {
     let Some(max_age) = effective_max_age(opts, rec.kind) else {
         return Eligibility::NeverExpires;
     };
@@ -362,7 +409,7 @@ fn classify(
     }
     // `force` is the operator override: it ignores liveness and in-use guards.
     if !opts.force
-        && (is_guarded(rec, live_cwds)
+        && (is_guarded(rec, live_cwds, within)
             || worktree_holds_in_use_path(rec, &opts.keep_worktrees_containing))
     {
         return Eligibility::Guarded;
@@ -551,8 +598,12 @@ fn reclaim_expired_worktrees(
     alive.rotate_left(start);
     let deadline = Instant::now() + pass.budget;
     let mut stopped_at = None;
+    // For the first verdict only: the rechecks before a removal resolve afresh.
+    let resolved = std::cell::LazyCell::new(|| resolve_cwds(live_cwds));
     for rec in alive {
-        match classify(&rec, now, live_cwds, opts) {
+        match classify_with(&rec, now, live_cwds, opts, |path| {
+            cwd_prefixed(path, &resolved)
+        }) {
             Eligibility::NeverExpires => {
                 count_never_expiring(&rec, now, opts, report);
                 continue;
@@ -563,6 +614,10 @@ fn reclaim_expired_worktrees(
                 continue;
             }
             Eligibility::Reclaimable => {}
+        }
+        if unscannable_without_creator(&cwd_scan, &rec) {
+            report.skipped_alive += 1;
+            continue;
         }
         let path = Path::new(&rec.path);
         if dest_must_not_stat(path) {

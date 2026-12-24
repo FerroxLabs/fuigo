@@ -61,15 +61,7 @@ where
 {
     let path = resolve_log_path()?;
 
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    let file = match open_log_file(&path) {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("[hooks-log] Failed to open {:?}: {}", path, e);
@@ -100,6 +92,14 @@ where
     Some(fmt_layer)
 }
 
+/// The log for append, owner-only (0600), in a folder created owner-only (0700): it records hook commands and output.
+fn open_log_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        let _ = crate::appender::create_private_dir_all(parent);
+    }
+    crate::appender::open_private_append(path)
+}
+
 fn resolve_log_path() -> Option<PathBuf> {
     let default_path = || fuigo_config::logs_dir().join("hooks.log");
     let raw = match std::env::var(ENV_HOOKS_LOG) {
@@ -111,5 +111,20 @@ fn resolve_log_path() -> Option<PathBuf> {
         "" | "0" | "false" | "off" | "no" => None,
         "1" | "true" | "on" | "yes" => Some(default_path()),
         other => Some(PathBuf::from(other)),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn the_log_and_its_new_folder_are_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("logs").join("hooks.log");
+        drop(super::open_log_file(&path).unwrap());
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
     }
 }

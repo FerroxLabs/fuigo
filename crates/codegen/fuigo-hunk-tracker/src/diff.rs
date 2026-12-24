@@ -19,6 +19,12 @@ const DIFF_TIMEOUT: Duration = Duration::from_secs(10);
 /// Files larger than this will be skipped to avoid pathological diff behavior.
 const MAX_DIFF_FILE_SIZE: usize = 1024 * 1024; // 1 MB
 
+/// The lines of a text, each with its terminator: the one split for diffing and
+/// patching. Only `\n` ends a line, as in git; a lone `\r` does not.
+pub(crate) fn split_lines(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n').collect()
+}
+
 /// Generate a unified diff patch string from baseline and current content.
 /// This produces a patch that can be parsed by Pierre's `getSingularPatch`.
 ///
@@ -46,9 +52,11 @@ pub fn generate_unified_patch(path: &Path, baseline: &str, current: &str) -> Opt
 
     let start_time = Instant::now();
 
+    let (old, new) = (split_lines(baseline), split_lines(current));
     let diff = TextDiff::configure()
         .timeout(DIFF_TIMEOUT)
-        .diff_lines(baseline, current);
+        .newline_terminated(true)
+        .diff_slices(&old, &new);
 
     let elapsed = start_time.elapsed();
     if elapsed >= DIFF_TIMEOUT {
@@ -112,7 +120,8 @@ pub fn generate_hunk_patch(baseline: &str, current: &str, hunk: &Hunk) -> String
 
     // Hunk header (1-indexed)
     let header_old_start = context_before_start + 1;
-    let header_new_start = context_before_start + 1; // Context is same in both
+    // The context before the change is the same lines in both files.
+    let header_new_start = new_start_idx.saturating_sub(old_start_idx - context_before_start) + 1;
 
     let _ = writeln!(
         output,
@@ -185,9 +194,10 @@ pub fn compute_hunks(path: &Path, baseline: &str, current: &str, source: HunkSou
         "Starting diff computation"
     );
 
+    let (old, new) = (split_lines(baseline), split_lines(current));
     let diff = TextDiff::configure()
         .timeout(DIFF_TIMEOUT)
-        .diff_lines(baseline, current);
+        .diff_slices(&old, &new);
 
     let elapsed = start_time.elapsed();
 
@@ -300,6 +310,7 @@ impl HunkBuilder {
             patch: None, // Patch is generated later when requested
             created_at: chrono::Utc::now(),
             selected: false,
+            user_touched: false,
         }
     }
 }
@@ -345,30 +356,38 @@ pub fn patch_lines(
     remove_count: usize,
     insert_text: &str,
 ) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let start_idx = start_line.saturating_sub(1); // Convert to 0-indexed
+    // Each line keeps its own terminator, so CRLF and a missing last newline survive.
+    let lines = split_lines(content);
+    let start_idx = start_line.saturating_sub(1).min(lines.len()); // 0-indexed
+    let end_idx = start_idx.saturating_add(remove_count).min(lines.len());
+    let file_eol = if lines.first().is_some_and(|l| l.ends_with("\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    };
 
-    let mut result = Vec::new();
-
-    // Lines before the patch point
-    result.extend(lines[..start_idx.min(lines.len())].iter().copied());
-
-    // Insert new lines (if any)
+    let mut output = String::with_capacity(content.len() + insert_text.len());
+    output.extend(lines[..start_idx].iter().copied());
     if !insert_text.is_empty() {
-        for line in insert_text.lines() {
-            result.push(line);
+        // An unterminated last line no longer ends the file.
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push_str(file_eol);
+        }
+        output.push_str(insert_text);
+        // Inserted text without a terminator takes that of the line it replaces
+        // (or the file's) when lines follow it.
+        if !insert_text.ends_with('\n') && end_idx < lines.len() {
+            let replaced = lines[start_idx..end_idx].last().copied().unwrap_or("");
+            output.push_str(if replaced.ends_with("\r\n") {
+                "\r\n"
+            } else if replaced.ends_with('\n') {
+                "\n"
+            } else {
+                file_eol
+            });
         }
     }
-
-    // Lines after the removed section
-    let end_idx = (start_idx + remove_count).min(lines.len());
-    result.extend(lines[end_idx..].iter().copied());
-
-    // Reconstruct with proper trailing newline handling
-    let mut output = result.join("\n");
-    if content.ends_with('\n') && !output.is_empty() {
-        output.push('\n');
-    }
+    output.extend(lines[end_idx..].iter().copied());
     output
 }
 
@@ -552,6 +571,7 @@ mod tests {
             patch: None,
             created_at: chrono::Utc::now(),
             selected: false,
+            user_touched: false,
         };
 
         let diff = format_unified_diff(&hunk);
@@ -580,6 +600,7 @@ mod tests {
             patch: None,
             created_at: chrono::Utc::now(),
             selected: false,
+            user_touched: false,
         });
 
         let old_hunk_at_100 = Arc::new(Hunk {
@@ -597,6 +618,7 @@ mod tests {
             patch: None,
             created_at: chrono::Utc::now(),
             selected: false,
+            user_touched: false,
         });
 
         let old_hunks = vec![old_hunk_at_10.clone(), old_hunk_at_100.clone()];
@@ -617,6 +639,7 @@ mod tests {
             patch: None,
             created_at: chrono::Utc::now(),
             selected: false,
+            user_touched: false,
         };
 
         let matched = find_matching_old_hunk(&new_hunk_near_10, &old_hunks);
@@ -639,6 +662,7 @@ mod tests {
             patch: None,
             created_at: chrono::Utc::now(),
             selected: false,
+            user_touched: false,
         };
 
         let matched = find_matching_old_hunk(&new_hunk_near_100, &old_hunks);
@@ -673,6 +697,7 @@ mod tests {
             patch: None,
             created_at: chrono::Utc::now(),
             selected: false,
+            user_touched: false,
         });
 
         let old_hunk_large = Arc::new(Hunk {
@@ -690,6 +715,7 @@ mod tests {
             patch: None,
             created_at: chrono::Utc::now(),
             selected: false,
+            user_touched: false,
         });
 
         let old_hunks = vec![old_hunk_small.clone(), old_hunk_large.clone()]; // small first!
@@ -714,6 +740,7 @@ mod tests {
             patch: None,
             created_at: chrono::Utc::now(),
             selected: false,
+            user_touched: false,
         };
 
         let matched = find_matching_old_hunk(&new_hunk, &old_hunks);
@@ -774,6 +801,31 @@ mod tests {
     }
 
     #[test]
+    fn hunk_patch_header_counts_new_lines_from_the_new_file() {
+        let baseline = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+        let current = "0\n1\n2\n3\n4\n5\n6\n7\nEIGHT\n9\n10\n";
+        let hunk = Hunk {
+            id: HunkId::new(),
+            path: "test.rs".into(),
+            line_info: HunkLineInfo {
+                old_start: 8,
+                old_count: 1,
+                new_start: 9,
+                new_count: 1,
+            },
+            source: agent_source(),
+            old_text: Some("8\n".to_string()),
+            new_text: "EIGHT\n".to_string(),
+            patch: None,
+            created_at: chrono::Utc::now(),
+            selected: false,
+            user_touched: false,
+        };
+        let patch = generate_hunk_patch(baseline, current, &hunk);
+        assert!(patch.starts_with("@@ -5,6 +6,6 @@"), "{patch}");
+    }
+
+    #[test]
     fn test_generate_hunk_patch_includes_context_and_headers() {
         let baseline = "line 1\nline 2\nline 3\nline 4\nline 5\n";
         let current = "line 1\nline 2\nchanged line 3\nline 4\nline 5\n";
@@ -793,6 +845,7 @@ mod tests {
             patch: None,
             created_at: chrono::Utc::now(),
             selected: false,
+            user_touched: false,
         };
 
         let patch = generate_hunk_patch(baseline, current, &hunk);

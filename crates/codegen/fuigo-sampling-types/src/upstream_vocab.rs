@@ -61,6 +61,7 @@ pub fn vocab(value: &str) -> &str {
         .any(|(code, _)| *code == value)
         || crate::refusal::TRANSIENT.contains(&value)
         || value == "concurrency"
+        || crate::refusal::KNOWN.contains(&value)
         || PROVIDER_TYPES.contains(&value)
         || LITELLM_EXCEPTIONS.contains(&value)
         || [

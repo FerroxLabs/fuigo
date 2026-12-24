@@ -846,7 +846,7 @@ fn r114_a_pinned_model_missing_at_load_session_keeps_the_pin() {
                 .agent_type
                 .clone()
         };
-        // A row with its own routing slug: the saved session records the slug, which the next process's catalog lacks.
+        // A row with its own routing slug: the saved session records the row's key, which the next process's catalog lacks.
         let mut cfg = agent.cfg.borrow().clone();
         cfg.config_models.insert(
             "r114-gone".to_owned(),
@@ -875,11 +875,11 @@ fn r114_a_pinned_model_missing_at_load_session_keeps_the_pin() {
         agent.models_manager.mark_real_catalog();
         let call = agent.load_session(acp::LoadSessionRequest::new(sid.clone(), fx.cwd.clone()));
         tokio::time::timeout(WAIT, call).await.expect("load timed out").expect("cold load");
-        assert_eq!(agent.resident_handle(&sid).expect("resident").model_id.0.as_ref(), "r114-gone-model", "no silent fallback");
+        assert_eq!(agent.resident_handle(&sid).expect("resident").model_id.0.as_ref(), "r114-gone", "no silent fallback");
         assert!(agent.session_model_pinned(&sid), "the pin survives the load");
         assert_eq!(
             agent.session_registry.unavailable_model(&sid).map(|m| m.0.to_string()),
-            Some("r114-gone-model".to_string()),
+            Some("r114-gone".to_string()),
             "the session is blocked"
         );
     });

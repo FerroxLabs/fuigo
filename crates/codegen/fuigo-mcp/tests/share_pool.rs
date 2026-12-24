@@ -1116,3 +1116,17 @@ async fn wire_logging_keeps_a_launch_private() {
     assert_eq!(f.count("event", "start"), 0, "nothing was started");
     host.close().await.ok();
 }
+
+#[tokio::test]
+async fn a_session_folder_other_than_the_process_folder_stays_private() {
+    let host = ShareHost::new(tokio::runtime::Handle::current());
+    let pool = host.pool();
+    let fixture = Fixture::new();
+    let mut launch = fixture.launch(Arc::new(|_| None));
+    launch.trusted_cwd = fixture.dir.path().to_path_buf();
+    let refused = pool.prepare_with(launch, synthetic_key).await;
+    assert!(matches!(
+        refused,
+        Err(fuigo_mcp::share_types::PrivateReason::Folder)
+    ));
+}

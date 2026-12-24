@@ -956,6 +956,8 @@ fn timeout_test_options(total_timeout: Option<std::time::Duration>) -> super::He
         peer: false,
         memory_enabled_override: None,
         no_session_persistence: false,
+        no_subagents: false,
+        no_plan: false,
     }
 }
 
@@ -4977,4 +4979,23 @@ fn w_tui_69_json_error_keeps_the_partial_text() {
         assert_eq!(doc["message"], "stream failed");
         assert_eq!(doc.get("text").and_then(|t| t.as_str()), want);
     }
+}
+
+/// The terminal UI and `-p` share this list, so both flags hold there with every agent too, beside the user's own denies.
+#[test]
+fn the_opt_out_flags_join_the_users_own_denied_tools() {
+    assert_eq!(super::cli_denied_tools(Some(""), false, false), None);
+    assert_eq!(
+        super::cli_denied_tools(Some("grep"), true, true).unwrap(),
+        [
+            "grep",
+            "FuigoBuild:task",
+            "FuigoBuild:enter_plan_mode",
+            "FuigoBuild:exit_plan_mode"
+        ]
+    );
+    assert_eq!(
+        super::cli_denied_tools(Some(""), true, false).unwrap(),
+        ["FuigoBuild:task"]
+    );
 }

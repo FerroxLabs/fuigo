@@ -379,7 +379,7 @@ async fn read_startup_rules_with_roots(
     project_trusted: bool,
     hold_scoped: bool,
 ) -> StartupRules {
-    let cwd = PathBuf::from(working_directory);
+    let cwd = fuigo_paths::path_from_key(working_directory);
     let project_sources = crate::repo::StartupProjectSources::with_workspace_user(
         &cwd,
         workspace_user_dir.map(Path::to_path_buf),
@@ -1635,6 +1635,35 @@ mod tests {
         )
         .await;
         assert!(r.files.is_empty());
+    }
+
+    /// A session records its folder as key text. For a folder whose name is not UTF-8 the project's instructions are
+    /// read from the real folder that text names.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn project_instructions_load_from_a_non_utf8_folder() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp
+            .path()
+            .join(std::ffi::OsString::from_vec(b"bad\xffdir".to_vec()));
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("AGENTS.md"), "real folder rules").unwrap();
+        let r = read_startup_rules_with_roots(
+            &fuigo_paths::path_key(&repo),
+            None,
+            CompatConfig::default(),
+            tmp.path().join("fuigo-home"),
+            None,
+            true,
+            true,
+        )
+        .await;
+        assert!(
+            r.files
+                .iter()
+                .any(|f| f.content.contains("real folder rules"))
+        );
     }
 
     #[tokio::test]

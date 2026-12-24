@@ -901,15 +901,21 @@ impl ViolationSink for NetworkViolationSink {
             // The lists as they stand now, read off every lock: the answer is judged against
             // them and the rows once more before it is applied
             let domains = sandbox.web_fetch_domains().await;
-            match decider.settle_hold(&hold_id, answer, &domains) {
+            // The model's note is recorded before the connection hears its refusal: a command that exits on the 403
+            // must still find it in its result
+            let note_overruled = |applied: HoldAnswer| {
+                if applied != answer
+                    && let Some(call) = &call
+                {
+                    sandbox
+                        .calls
+                        .lock()
+                        .push_denial(call, DENIED_SINCE_ANSWERED_TEXT.to_owned());
+                }
+            };
+            match decider.settle_hold_then(&hold_id, answer, &domains, note_overruled) {
                 Some(applied) if applied != answer => {
                     tracing::info!(hold_id, "the hold was allowed on its card, but a deny rule added meanwhile refuses it");
-                    if let Some(call) = &call {
-                        sandbox
-                            .calls
-                            .lock()
-                            .push_denial(call, DENIED_SINCE_ANSWERED_TEXT.to_owned());
-                    }
                 }
                 Some(_) => {}
                 None => tracing::info!(

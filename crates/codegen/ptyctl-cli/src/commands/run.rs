@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 
 use ptyctl::pty::PtyConfig;
 use ptyctl::server;
-use ptyctl::session::{PtySession, SessionConfig};
+use ptyctl::session::{Phase, PtySession, SessionConfig};
 
 use crate::registry;
 
@@ -32,7 +32,7 @@ pub async fn run(
     if let Some(ref session_name) = name
         && !force
         && let Ok(existing) = registry::lookup_session(session_name)
-        && registry::server_alive(existing.port).await
+        && registry::server_alive(existing.port, &existing.token).await
     {
         bail!(
             "session '{session_name}' is already running on port {} (use --force to replace it)",
@@ -68,9 +68,16 @@ pub async fn run(
     // Start the session.
     let session = PtySession::start(config).await?;
     let pid = session.status_basic().1;
+    // The server ends with the session: on `ptyctl stop`, the timeout, or the child's exit unless --linger.
+    let mut phase = session.phase();
+
+    // Every request needs this token. `PTYCTL_TOKEN` lets a script choose it (so `--quiet` can keep printing only the port).
+    let provided = std::env::var("PTYCTL_TOKEN").ok().filter(|t| !t.is_empty());
+    let generated = provided.is_none();
+    let token = provided.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
 
     // Build the HTTP server.
-    let router = server::build_router(session);
+    let router = server::build_router(session, token.clone());
 
     // Bind to the requested port.
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -88,6 +95,7 @@ pub async fn run(
             command: command.clone(),
             cwd: cwd_str,
             started_at: chrono::Utc::now().to_rfc3339(),
+            token: token.clone(),
         };
         registry::register_session(session_name, &info)?;
     }
@@ -98,12 +106,20 @@ pub async fn run(
             eprintln!("PID: {p}");
         }
         eprintln!("Server listening on port: {actual_port}");
+        eprintln!("Token: {token} (set PTYCTL_TOKEN to use it with --port or --host)");
     } else {
         println!("{actual_port}");
+        // stdout stays the port alone; a generated token has to reach the caller somehow
+        if generated {
+            eprintln!("Token: {token}");
+        }
     }
 
     // Serve until shutdown.
     let shutdown_result = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            let _ = phase.wait_for(|p| *p == Phase::Done).await;
+        })
         .await
         .context("HTTP server error");
 

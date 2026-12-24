@@ -1,5 +1,6 @@
 //! Runs a user's `command` row: payload in on stdin, the first [`MAX_STATUS_LINE_LINES`] lines back, in its own process group.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -252,9 +253,36 @@ async fn run_command(
         }
     }
 
+    // Only a trusted folder is the script's working directory. Anywhere else it runs from the user's home with `GIT_DIR`
+    // naming no repository, so a `git status` inside it cannot run that folder's own `core.fsmonitor`
+    let run_dir = match &local_cwd {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => std::env::current_dir().ok(),
+    };
+    let untrusted =
+        (!run_dir.is_some_and(|dir| fuigo_tty_utils::repo_exec_allowed(&dir))).then(|| {
+            let home = fuigo_dirs::home_dir()
+                .filter(|dir| dir.is_dir())
+                .unwrap_or_else(std::env::temp_dir);
+            // Never relative (`git -C` would resolve it inside the folder it names) and never in a shared folder:
+            // with no Fuigo home, a name under the null device, where nothing can be created
+            let null = if cfg!(windows) {
+                r"\\.\NUL"
+            } else {
+                "/dev/null"
+            };
+            let git_dir = fuigo_dirs::user_fuigo_home()
+                .unwrap_or_else(|| PathBuf::from(null))
+                .join("status-line-no-repo");
+            (home, git_dir)
+        });
+
     let configure = |cmd: &mut Command| {
         cmd.env_remove("BASH_ENV")
             .env_remove("ENV")
+            // The nonce belongs to the program `fuigo wrap` runs, not to a script the row starts
+            .env_remove(crate::wrap_clipboard_image::NONCE_ENV)
+            .env_remove(crate::wrap_clipboard_image::NONCE_ENV_LC)
             .envs(fuigo_tty_utils::pager_env())
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("COLUMNS", cols.to_string())
@@ -265,7 +293,13 @@ async fn run_command(
             // Logged rather than painted, so `--debug` is where an author sees it
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(cwd) = local_cwd.as_deref() {
+        if let Some((home, git_dir)) = &untrusted {
+            cmd.current_dir(home)
+                .env("GIT_DIR", git_dir)
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE");
+        } else if let Some(cwd) = local_cwd.as_deref() {
             cmd.current_dir(cwd);
         }
         fuigo_tty_utils::detach_command(cmd);

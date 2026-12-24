@@ -63,9 +63,14 @@ pub(crate) fn direct_pager() -> bool {
     DRIVER.get() == Some(&Driver::Pager)
 }
 
+/// The pager or the leader armed this process.
+pub(crate) fn terminal_armed() -> bool {
+    DRIVER.get().is_some()
+}
+
 fn arm_as(driver: Driver) {
-    // Either flag runs the host (F1 lane A); `default_admission` still opts sessions in only with peer messaging on.
-    if super::host::host_runs() {
+    // Either flag runs the host; `default_admission` still opts sessions in only with peer messaging on.
+    if super::host::host_runs_for_terminal() {
         let _ = DRIVER.set(driver);
         super::host::global().arm(crate::util::fuigo_home::fuigo_home());
     }
@@ -157,7 +162,7 @@ pub(crate) fn remote_attached() -> bool {
 mod tests {
     use super::*;
     use crate::peer_inbox::conn::InboxHost;
-    use crate::peer_inbox::directory::{ConnHost, PeerDirectory};
+    use crate::peer_inbox::directory::{ConnHost, Origin, PeerDirectory};
     use crate::session::message_delivery::peer_test_session;
     use fuigo_peer::{DeliveryOutcome, HostId, RejectReason};
 
@@ -235,7 +240,7 @@ mod tests {
                 .map(|r| r.address.session_id().to_owned())
                 .collect::<Vec<_>>()
         };
-        let conn = ConnHost::new(dir.clone());
+        let conn = ConnHost::new(dir.clone(), Origin::InProcess);
         let env = crate::session::peer_message::test_envelope("m1", "x", "hi");
         conn.peer_hello(&HostId::of(&env.from));
         assert_eq!(ids(&dir), vec!["t-1".to_owned()]);

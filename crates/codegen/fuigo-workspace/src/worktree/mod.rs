@@ -10,7 +10,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
+use fuigo_dirs::contained::PinnedRoot;
 use fuigo_fast_worktree::db::RemovalOwner;
+use fuigo_fast_worktree::start_record::{
+    Entry, SOURCE_MARKER, START_RECORD, Sig, StartRecord, blob_sig, delta_path, dirty_diff,
+    read_entry, sig_at,
+};
 use fuigo_fast_worktree::{BtrfsDelegate, IgnoredFilesMode, WorkingTreeMode, WorktreeBuilder};
 use git2::{DiffOptions, Oid, Repository};
 use serde::{Deserialize, Serialize};
@@ -29,10 +34,10 @@ pub use identity::{WorktreeIdentity, worktree_identity_for_cwd, worktree_identit
 
 // Canonical in fuigo-workspace-types; re-exported for existing paths.
 pub use fuigo_workspace_types::rpc::worktree::{
-    ApplyMode, ApplyWorktreeRequest, ApplyWorktreeResponse, CopiedChangesSummary,
+    ApplyFailure, ApplyMode, ApplyWorktreeRequest, ApplyWorktreeResponse, CopiedChangesSummary,
     CreateWorktreeFromWorktreeRequestWire, CreateWorktreeFromWorktreeResponse,
     CreateWorktreeRequest, CreateWorktreeResponse, DirtyStateSummary, FileConflict,
-    RemoveWorktreeRequest, RemoveWorktreeResponse, WorktreeCopyMode, WorktreeType,
+    RemoveWorktreeRequest, RemoveWorktreeResponse, SavedFile, WorktreeCopyMode, WorktreeType,
 };
 
 const WORKTREE_LOG: &str = "fuigo_worktree";
@@ -494,7 +499,7 @@ pub async fn run_background_ignored_copy<N: WorktreeNotificationSender>(
         .await;
 
     let token_for_copy = cancellation_token.clone();
-    let source = source_path.clone();
+    let source = fuigo_paths::path_from_key(&source_path);
     let dest = worktree_path.clone();
     let patterns = skip_patterns.clone();
 
@@ -895,6 +900,32 @@ pub fn worktree_base_dir(git_root: &Path) -> std::path::PathBuf {
     fuigo_home().join("worktrees").join(slug)
 }
 
+const SUBAGENT_TEMP_WORKTREES: &str = "fuigo-subagent-worktrees";
+
+/// Where a subagent's worktree goes when its repository has no base directory.
+pub fn subagent_temp_worktrees() -> std::path::PathBuf {
+    std::env::temp_dir().join(SUBAGENT_TEMP_WORKTREES)
+}
+
+/// Whether `path` lies where Fuigo makes worktrees for subagents, with every link on the way followed. A stored path
+/// must pass this before anything is deleted or written there: commands can write the file it comes from. The last name
+/// may be a link, as for a btrfs snapshot: removing a worktree then removes the link.
+pub fn is_subagent_worktree_place(path: &Path) -> bool {
+    use fuigo_sandbox::real_path;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let real = real_path(parent).join(name);
+    let below = |root: &Path| {
+        real.strip_prefix(root)
+            .map_or(0, |rest| rest.components().count())
+    };
+    // `<repo>/<name>`: never a whole folder of worktrees
+    below(&real_path(&fuigo_home().join("worktrees"))) > 1
+        // Commands can write the temp folder, so a link in place of the folder in it does not count
+        || below(&real_path(&std::env::temp_dir()).join(SUBAGENT_TEMP_WORKTREES)) > 0
+}
+
 /// Resolves the worktree base directory (`~/.fuigo/worktrees/<repo_name>`)
 /// for a given source path, correctly handling fuigo-managed worktrees.
 ///
@@ -952,7 +983,7 @@ pub fn label_from_path(worktree_path: &str) -> String {
 /// Returns `None` for non-worktree paths (without opening the DB) or when the DB is unavailable.
 fn worktree_record_for_cwd(cwd: &str) -> Option<(WorktreeDb, WorktreeRecord)> {
     let worktrees_dir = fuigo_home().join("worktrees");
-    let mut path = Path::new(cwd);
+    let mut path: &Path = &fuigo_paths::path_from_key(cwd);
     if !path.starts_with(&worktrees_dir) {
         return None;
     }
@@ -1044,7 +1075,7 @@ pub async fn prepare_worktree_creation(req: &CreateWorktreeRequest) -> PrepareWo
             spawn_task: false,
         };
     }
-    let source_path = Path::new(&req.source_path);
+    let source_path: &Path = &fuigo_paths::path_from_key(&req.source_path);
     let git_root = match find_main_repo_root_from_path(source_path) {
         Ok(root) => root,
         Err(e) => {
@@ -1066,7 +1097,7 @@ pub async fn prepare_worktree_creation(req: &CreateWorktreeRequest) -> PrepareWo
     };
     let source_git_root = find_git_root_from_path(source_path)
         .ok()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|p| fuigo_paths::path_key(&p));
 
     if is_worktree_in_progress(&req.session_id).await {
         return PrepareWorktreeResult {
@@ -1169,7 +1200,7 @@ pub async fn create_worktree_streaming<N: WorktreeNotificationSender>(
     notifier: &N,
 ) -> WorktreeStatus {
     let start = std::time::Instant::now();
-    let source_path = Path::new(&req.source_path);
+    let source_path: &Path = &fuigo_paths::path_from_key(&req.source_path);
     let session_id = req.session_id.clone();
     if let Err(e) = validate_request_operands(req.git_ref.as_deref(), req.label.as_deref()) {
         return WorktreeStatus::Error {
@@ -1228,7 +1259,7 @@ pub async fn create_worktree_streaming<N: WorktreeNotificationSender>(
     };
 
     // WorktreeBuilder::create() is blocking, so run it on spawn_blocking.
-    let source_path = req.source_path.clone();
+    let source_path = fuigo_paths::path_from_key(&req.source_path);
     let dest_path = worktree_path_str.clone();
     let git_ref = req.git_ref.clone();
     // Determine worktree type; Standalone mode requires the source's .git to be a directory
@@ -1236,13 +1267,15 @@ pub async fn create_worktree_streaming<N: WorktreeNotificationSender>(
     let grove_enabled = req.grove_worktree.unwrap_or(false);
     let requested_type = req.worktree_type.unwrap_or(WorktreeType::Linked);
     let requested_type = resolve_grove_fuse_creation_type(
-        Path::new(&req.source_path),
+        &fuigo_paths::path_from_key(&req.source_path),
         requested_type,
         grove_enabled,
         &working_tree_mode,
         session_id.as_str(),
     );
-    let git_dir_is_directory = std::path::Path::new(&req.source_path).join(".git").is_dir();
+    let git_dir_is_directory = fuigo_paths::path_from_key(&req.source_path)
+        .join(".git")
+        .is_dir();
     let creation_mode = if requested_type == WorktreeType::Standalone {
         if git_dir_is_directory {
             WorktreeType::Standalone
@@ -1398,10 +1431,10 @@ pub async fn create_worktree_streaming<N: WorktreeNotificationSender>(
         "CREATE_OK: worktree created successfully"
     );
 
-    // source_path was shadowed as a String for the spawn_blocking closure above.
-    let source_git_root = find_git_root_from_path(Path::new(&req.source_path))
+    // source_path was moved into the spawn_blocking closure above.
+    let source_git_root = find_git_root_from_path(&fuigo_paths::path_from_key(&req.source_path))
         .ok()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|p| fuigo_paths::path_key(&p));
 
     WorktreeStatus::Created {
         session_id: req.session_id.clone(),
@@ -1574,7 +1607,10 @@ pub async fn remove_worktree(
     req: &RemoveWorktreeRequest,
     copy_context: &BackgroundCopyContext,
 ) -> Result<RemoveWorktreeResponse> {
-    let (resolved, owner) = resolve_remove_worktree(req)?;
+    let request = req.clone();
+    let (resolved, owner) = tokio::task::spawn_blocking(move || resolve_remove_worktree(&request))
+        .await
+        .map_err(|e| anyhow::anyhow!("worktree lookup failed: {e}"))??;
     let worktree_path = Path::new(&resolved);
     let record = match owner {
         Some(RemovalOwner::Hook(owner)) => anyhow::bail!("{}", hook_removal_notice(&owner.path)),
@@ -1906,7 +1942,7 @@ pub async fn prepare_worktree_from_worktree(
             spawn_task: false,
         };
     }
-    let source_path = Path::new(&req.source_worktree_path);
+    let source_path: &Path = &fuigo_paths::path_from_key(&req.source_worktree_path);
 
     if git_cli(source_path, &["rev-parse", "--git-dir"])
         .await
@@ -1934,7 +1970,7 @@ pub async fn prepare_worktree_from_worktree(
 
     let git_root_str = find_git_root_from_path(source_path)
         .ok()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|p| fuigo_paths::path_key(&p));
 
     if is_worktree_in_progress(&req.new_session_id).await {
         return PrepareWorktreeResult {
@@ -2028,7 +2064,7 @@ pub async fn create_worktree_from_worktree_streaming<N: WorktreeNotificationSend
     pinned_dest_path: Option<String>,
 ) -> WorktreeStatus {
     let start = std::time::Instant::now();
-    let source_path = Path::new(&req.source_worktree_path);
+    let source_path: &Path = &fuigo_paths::path_from_key(&req.source_worktree_path);
     let session_id = req.new_session_id.clone();
     if let Err(e) = validate_request_operands(req.git_ref.as_deref(), req.label.as_deref()) {
         return WorktreeStatus::Error {
@@ -2083,13 +2119,13 @@ pub async fn create_worktree_from_worktree_streaming<N: WorktreeNotificationSend
         WorktreeCopyMode::Clean => WorkingTreeMode::CleanAll,
     };
 
-    let source_worktree_path = req.source_worktree_path.clone();
+    let source_worktree_path = fuigo_paths::path_from_key(&req.source_worktree_path);
     let dest_path = worktree_path_str.clone();
     let git_ref = req.git_ref.clone();
     let cancel_token = req.cancellation_token.clone();
     // Determine worktree type; Standalone mode requires the source's .git to be a directory
     let requested_type = req.worktree_type.unwrap_or(WorktreeType::Linked);
-    let git_dir_is_directory = std::path::Path::new(&req.source_worktree_path)
+    let git_dir_is_directory = fuigo_paths::path_from_key(&req.source_worktree_path)
         .join(".git")
         .is_dir();
     let creation_mode = if requested_type == WorktreeType::Standalone {
@@ -2287,7 +2323,7 @@ pub async fn create_worktree_from_worktree_streaming<N: WorktreeNotificationSend
         session_id: req.new_session_id.clone(),
         worktree_path: absolute_path,
         commit: report.commit,
-        source_git_root: git_root.map(|p| p.to_string_lossy().to_string()),
+        source_git_root: git_root.map(|p| fuigo_paths::path_key(&p)),
         copied_changes: Some(copied_changes),
     }
 }
@@ -2298,10 +2334,10 @@ pub async fn create_worktree_from_worktree_sync(
     req: &CreateWorktreeFromWorktreeRequest,
 ) -> Result<CreateWorktreeFromWorktreeResponse> {
     validate_request_operands(req.git_ref.as_deref(), req.label.as_deref())?;
-    let source_path = Path::new(&req.source_worktree_path);
+    let source_path: &Path = &fuigo_paths::path_from_key(&req.source_worktree_path);
     let source_git_root = find_git_root_from_path(source_path)
         .ok()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|p| fuigo_paths::path_key(&p));
 
     let worktree_path_str =
         resolve_fork_worktree_path(source_path, &req.new_session_id, req.label.as_deref())?;
@@ -2326,11 +2362,11 @@ pub async fn create_worktree_from_worktree_sync(
         WorktreeCopyMode::Clean => WorkingTreeMode::CleanAll,
     };
 
-    let source_worktree_path = req.source_worktree_path.clone();
+    let source_worktree_path = fuigo_paths::path_from_key(&req.source_worktree_path);
     let dest_path = worktree_path_str.clone();
     let git_ref = req.git_ref.clone();
     let requested_type = req.worktree_type.unwrap_or(WorktreeType::Linked);
-    let git_dir_is_directory = std::path::Path::new(&req.source_worktree_path)
+    let git_dir_is_directory = fuigo_paths::path_from_key(&req.source_worktree_path)
         .join(".git")
         .is_dir();
     let creation_mode = if requested_type == WorktreeType::Standalone {
@@ -2443,48 +2479,270 @@ pub async fn create_worktree_from_worktree_sync(
 // Apply Worktree
 // ============================================================================
 
+/// A changed path, what the worktree started from there (`None`: absent), that content when known, and what main's
+/// HEAD has there.
+type ChangedFile = (GitFileChange, Option<Sig>, Option<Vec<u8>>, Option<Sig>);
+
 #[derive(Debug)]
 struct ApplyContext {
-    base_commit: String,
-    changed_files: Vec<GitFileChange>,
+    /// The main checkout the worktree applies to.
+    main_root: std::path::PathBuf,
+    /// The worktree has a [`StartRecord`], so it is known which of main's files it was given.
+    recorded: bool,
+    changed_files: Vec<ChangedFile>,
+    /// Changed paths that cannot be applied because their name is not UTF-8.
+    unnamed: Vec<String>,
 }
 
-/// Get all files that differ between the main repo and the worktree.
+/// The entry at `rel` in `root` and its blob id as git would store it. What sits below a linked folder, or below a
+/// file, is not in the checkout, so it is absent. On a blocking thread: hashing reads the whole file.
+async fn read_signed(
+    root: &PinnedRoot,
+    rel: &str,
+) -> std::io::Result<(Option<Entry>, Option<Sig>)> {
+    let (root, rel) = (root.clone(), rel.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let entry = match confined_path(&root, &rel, false) {
+            Ok(path) => read_entry(&path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => None,
+            Err(e) => return Err(e),
+        };
+        let sig = entry
+            .as_ref()
+            .map(|e| blob_sig(root.path(), &rel, e))
+            .transpose()
+            .map_err(std::io::Error::other)?;
+        Ok((entry, sig))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// The signature alone of what [`read_signed`] reads, so a large file is not held in memory.
+async fn signature(root: &PinnedRoot, rel: &str) -> std::io::Result<Option<Sig>> {
+    let (root, rel) = (root.clone(), rel.to_owned());
+    tokio::task::spawn_blocking(move || match confined_path(&root, &rel, false) {
+        Ok(_) => sig_at(root.path(), &rel).map_err(std::io::Error::other),
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
+        Err(e) => Err(e),
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Keep what is at `rel` in the main checkout before apply replaces it, unless main's HEAD has it: the exact bytes,
+/// in the commit at `reference`, which holds every file this apply saved. libgit2 runs no hook or filter program,
+/// signs nothing and needs no configured identity here.
+fn save_content(
+    root: &PinnedRoot,
+    rel: &str,
+    sig: Sig,
+    reference: &str,
+) -> Result<Option<SavedFile>> {
+    let repo = Repository::open(root.path())?;
+    if tree_sig(&repo.head()?.peel_to_tree()?, rel)? == Some(sig) {
+        return Ok(None);
+    }
+    let path = confined_path(root, rel, false)?;
+    let (blob, mode) = if sig.1 {
+        let link = read_entry(&path)?.ok_or_else(|| anyhow::anyhow!("the link is gone"))?;
+        (repo.blob(&link.bytes)?, git2::FileMode::Link)
+    } else {
+        let mut file = std::fs::File::open(&path)?;
+        let odb = repo.odb()?;
+        let len = usize::try_from(file.metadata()?.len())?;
+        let mut blob = odb.writer(len, git2::ObjectType::Blob)?;
+        std::io::copy(&mut file, &mut blob)?;
+        (blob.finalize()?, git2::FileMode::Blob)
+    };
+    let before = match repo.find_reference(reference) {
+        Ok(earlier) => earlier.peel_to_tree()?,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => {
+            repo.find_tree(repo.treebuilder(None)?.write()?)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let tree = git2::build::TreeUpdateBuilder::new()
+        .upsert(rel, blob, mode)
+        .create_updated(&repo, &before)?;
+    let by = git2::Signature::now("Fuigo", "fuigo@localhost")?;
+    let message = "Uncommitted files replaced by a worktree apply";
+    let commit = repo.commit(None, &by, &by, message, &repo.find_tree(tree)?, &[])?;
+    repo.reference(reference, commit, true, message)?;
+    // By id, so no file name reaches a shell; the ref keeps the blob
+    Ok(Some(SavedFile {
+        path: rel.to_owned(),
+        restore: format!("git cat-file blob {blob}"),
+    }))
+}
+
+/// The main checkout a worktree applies to: the repository a standalone clone came from, else the main working tree
+/// of the linked worktree's repository.
+fn apply_target_root(worktree_path: &Path) -> Result<std::path::PathBuf> {
+    // A standalone clone is its own common directory, so only its marker names the repository it came from
+    let marker = std::fs::read_to_string(worktree_path.join(".git").join(SOURCE_MARKER)).ok();
+    let Some(marker) = marker.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return linked_target_root(worktree_path);
+    };
+    // A command in the clone can rewrite the marker, so the registry decides. The registry is in the Fuigo home: a
+    // sandbox that leaves that home writable does not protect it.
+    let registered = registered_clone_source(worktree_path)?;
+    anyhow::ensure!(
+        dunce::canonicalize(marker).is_ok_and(|m| m == registered),
+        "{} names {marker} as the checkout it came from, but Fuigo made it from {}; refusing to apply",
+        worktree_path.display(),
+        registered.display()
+    );
+    Ok(std::path::PathBuf::from(marker))
+}
+
+/// The main working tree of the repository that lists `worktree_path` as its worktree. The worktree's `.git` file only
+/// says where to look: a command in the worktree can point it at another repository, but cannot register it there.
+fn linked_target_root(worktree_path: &Path) -> Result<std::path::PathBuf> {
+    let root = find_main_repo_root_from_path(worktree_path)?;
+    let repo = Repository::open(worktree_path)?;
+    anyhow::ensure!(
+        dunce::canonicalize(&root)? != dunce::canonicalize(worktree_path)?,
+        "{} is not a worktree of another checkout, and nothing says which one it came from; refusing to apply it to itself",
+        worktree_path.display()
+    );
+    anyhow::ensure!(
+        fuigo_fast_worktree::is_registered_worktree(repo.path(), repo.commondir(), worktree_path),
+        "{} is not a registered worktree of {}; refusing to apply (after moving a worktree, run `git worktree repair` in it)",
+        worktree_path.display(),
+        root.display()
+    );
+    Ok(root)
+}
+
+/// The checkout the registry says the standalone clone `clone` was made from, followed through a clone it was made
+/// from in turn (a clone of a clone carries the first clone's marker).
+fn registered_clone_source(clone: &Path) -> Result<std::path::PathBuf> {
+    let db = open_db()?;
+    let mut at = dunce::canonicalize(clone)?;
+    for _ in 0..16 {
+        let record = db
+            .get(&at.to_string_lossy())?
+            .ok_or_else(|| anyhow::anyhow!("{} is not a worktree Fuigo made", at.display()))?;
+        let source = dunce::canonicalize(&record.source_repo)?;
+        if !source.join(".git").join(SOURCE_MARKER).is_file() {
+            return Ok(source);
+        }
+        anyhow::ensure!(
+            source != at,
+            "the worktree registry no longer says which checkout {} was made from (it was rebuilt); commit the work there and fetch it into the main checkout",
+            at.display()
+        );
+        at = source;
+    }
+    anyhow::bail!("{}: too many clones of clones", clone.display())
+}
+
+/// Blob id and kind of `path` in `tree`, `None` when the tree has no such entry.
+fn tree_sig(tree: &git2::Tree<'_>, path: &str) -> Result<Option<Sig>> {
+    match tree.get_path(Path::new(path)) {
+        Ok(entry) => Ok(Some((
+            entry.id(),
+            entry.filemode() == i32::from(git2::FileMode::Link),
+        ))),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// For a delta whose name is not UTF-8, which its path as a string only approximates: whether main lacks what the
+/// worktree has there. `None` for a UTF-8 name.
+fn differs_under_raw_name(
+    delta: &git2::DiffDelta<'_>,
+    worktree: &str,
+    main_root: &Path,
+) -> Option<bool> {
+    let raw = delta
+        .new_file()
+        .path()
+        .or_else(|| delta.old_file().path())?;
+    if raw.to_str().is_some() {
+        return None;
+    }
+    let theirs = read_entry(&Path::new(worktree).join(raw));
+    let same = matches!((theirs, read_entry(&main_root.join(raw))), (Ok(a), Ok(b)) if a == b);
+    Some(!same)
+}
+
+/// Get every file the worktree changed since it forked from the main checkout, with what it started from there.
 async fn get_apply_context(worktree_path: &str) -> Result<ApplyContext> {
     let wt_path = worktree_path.to_string();
 
     tokio::task::spawn_blocking(move || {
         let wt_repo = Repository::open(&wt_path)?;
         let wt_head = get_head_commit(&wt_repo)?;
+        // An unreadable record is treated as none: apply then merges, which is the careful side
+        let record: Option<StartRecord> = std::fs::read(wt_repo.path().join(START_RECORD))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .filter(|r: &StartRecord| {
+                Oid::from_str(&r.head).is_ok_and(|id| wt_repo.find_commit(id).is_ok())
+            });
 
-        let main_git_dir = wt_repo.commondir().to_path_buf();
-        let main_repo_path = main_git_dir
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("Invalid git repository structure"))?;
-        let main_repo = Repository::open(main_repo_path)?;
+        let main_root = apply_target_root(Path::new(&wt_path))?;
+        let main_repo = Repository::open(&main_root)?;
+        anyhow::ensure!(
+            !main_repo.is_bare(),
+            "the main repository at {} is bare: it has no checkout to apply to",
+            main_root.display()
+        );
         let main_head = get_head_commit(&main_repo)?;
+        if main_repo.commondir() != wt_repo.commondir() {
+            // A clone has main's history only up to when it was made: borrow main's objects to find the fork point
+            let objects = main_repo.commondir().join("objects");
+            wt_repo
+                .odb()?
+                .add_disk_alternate(&objects.to_string_lossy())?;
+        }
 
         let mut changed_files = Vec::new();
         let mut seen_paths = HashSet::new();
+        let mut unnamed = Vec::new();
+        let head_tree = main_repo.find_commit(Oid::from_str(&main_head)?)?.tree()?;
 
-        // 1. Get committed changes: diff from main repo HEAD to worktree HEAD
+        // 1. Committed changes: diff from the fork point (not main's current HEAD) to the worktree HEAD, so commits
+        // main made since the fork are not undone
         let main_oid = Oid::from_str(&main_head)?;
         let wt_oid = Oid::from_str(&wt_head)?;
-        let main_tree = wt_repo.find_commit(main_oid)?.tree()?;
+        let merge_base = wt_repo.merge_base(main_oid, wt_oid)?;
+        // After an amend or rebase in main the merge base is older than the commit the worktree was made at
+        let is_ancestor =
+            |a: Oid, b: Oid| a == b || wt_repo.graph_descendant_of(b, a).unwrap_or(false);
+        let base_oid = match record.as_ref().and_then(|r| Oid::from_str(&r.head).ok()) {
+            Some(start) if is_ancestor(merge_base, start) && is_ancestor(start, wt_oid) => start,
+            _ => merge_base,
+        };
+        let base_tree = wt_repo.find_commit(base_oid)?.tree()?;
         let wt_tree = wt_repo.find_commit(wt_oid)?.tree()?;
+        let start_of = |path: &str| -> Result<(Option<Sig>, Option<Vec<u8>>)> {
+            let start = match record.as_ref().and_then(|r| r.files.get(path)) {
+                Some(Some((id, link))) => Some((Oid::from_str(id)?, *link)),
+                Some(None) => None,
+                None => tree_sig(&base_tree, path)?,
+            };
+            let content = start
+                .and_then(|(id, _)| wt_repo.find_blob(id).ok())
+                .map(|blob| blob.content().to_vec());
+            Ok((start, content))
+        };
 
         let mut opts = DiffOptions::new();
-        let diff = wt_repo.diff_tree_to_tree(Some(&main_tree), Some(&wt_tree), Some(&mut opts))?;
+        let diff = wt_repo.diff_tree_to_tree(Some(&base_tree), Some(&wt_tree), Some(&mut opts))?;
 
         for (idx, delta) in diff.deltas().enumerate() {
-            let path = delta
-                .new_file()
-                .path()
-                .or_else(|| delta.old_file().path())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let Some(path) = delta_path(&delta) else {
+                continue;
+            };
 
-            if path.is_empty() {
+            if let Some(differs) = differs_under_raw_name(&delta, &wt_path, &main_root) {
+                if differs && seen_paths.insert(path.clone()) {
+                    unnamed.push(path);
+                }
                 continue;
             }
 
@@ -2498,44 +2756,51 @@ async fn get_apply_context(worktree_path: &str) -> Result<ApplyContext> {
                 .unwrap_or((0, 0));
 
             seen_paths.insert(path.clone());
-            changed_files.push(GitFileChange {
-                path,
-                old_path: None,
-                change_type,
-                staged: None,
-                additions,
-                deletions,
-                patch: None,
-                patch_bytes: None,
-                patch_lines: None,
-                old_text: None,
-                new_text: None,
-            });
+            let (start, content) = start_of(&path)?;
+            let in_head = tree_sig(&head_tree, &path)?;
+            changed_files.push((
+                GitFileChange {
+                    path,
+                    old_path: None,
+                    change_type,
+                    staged: None,
+                    additions,
+                    deletions,
+                    patch: None,
+                    patch_bytes: None,
+                    patch_lines: None,
+                    old_text: None,
+                    new_text: None,
+                },
+                start,
+                content,
+                in_head,
+            ));
         }
 
-        // 2. Get dirty (uncommitted) changes in worktree
-        let mut dirty_opts = DiffOptions::new();
-        dirty_opts.include_untracked(true);
-
-        if let Ok(dirty_diff) =
-            wt_repo.diff_tree_to_workdir_with_index(Some(&wt_tree), Some(&mut dirty_opts))
-        {
-            for delta in dirty_diff.deltas() {
-                let path = delta
-                    .new_file()
-                    .path()
-                    .or_else(|| delta.old_file().path())
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-
-                if path.is_empty() || seen_paths.contains(&path) {
-                    continue;
+        // 2. Dirty (uncommitted) changes in the worktree. A failure here must fail the apply: those changes would
+        // otherwise be left out of a reported success.
+        for delta in dirty_diff(&wt_repo, &wt_tree)?.deltas() {
+            let Some(path) = delta_path(&delta) else {
+                continue;
+            };
+            if seen_paths.contains(&path) {
+                continue;
+            }
+            if let Some(differs) = differs_under_raw_name(&delta, &wt_path, &main_root) {
+                if differs && seen_paths.insert(path.clone()) {
+                    unnamed.push(path);
                 }
+                continue;
+            }
 
-                let change_type = change_type_from_git2_delta(delta.status());
+            let change_type = change_type_from_git2_delta(delta.status());
 
-                seen_paths.insert(path.clone());
-                changed_files.push(GitFileChange {
+            seen_paths.insert(path.clone());
+            let (start, content) = start_of(&path)?;
+            let in_head = tree_sig(&head_tree, &path)?;
+            changed_files.push((
+                GitFileChange {
                     path,
                     old_path: None,
                     change_type,
@@ -2547,112 +2812,328 @@ async fn get_apply_context(worktree_path: &str) -> Result<ApplyContext> {
                     patch_lines: None,
                     old_text: None,
                     new_text: None,
-                });
-            }
+                },
+                start,
+                content,
+                in_head,
+            ));
         }
 
         Ok(ApplyContext {
-            base_commit: main_head,
+            main_root,
+            recorded: record.is_some(),
             changed_files,
+            unnamed,
         })
     })
     .await?
 }
 
-async fn get_file_at_commit(worktree_path: &str, commit: &str, path: &str) -> Option<String> {
-    git_cli(
-        Path::new(worktree_path),
-        &["show", &format!("{}:{}", commit, path)],
-    )
-    .await
-    .ok()
-}
-
-async fn apply_file_content(dest: &Path, content: Option<&String>) -> bool {
+/// The one way apply changes the main checkout: put `content` at `rel` in `root` (`None`: delete it). Nothing is
+/// written or deleted through a linked folder ([`confined_path`]); a link at `rel` itself is replaced, never written
+/// through; a link from the worktree is made as a link, and only when it leads to a place inside `root`.
+fn write_confined(root: &PinnedRoot, rel: &str, content: Option<&Entry>) -> std::io::Result<()> {
+    if let Some(entry) = content.filter(|e| e.link)
+        && !link_stays_inside(root, &root.path().join(rel), &entry.bytes)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the link leads outside the checkout",
+        ));
+    }
+    let dest = confined_path(root, rel, content.is_some())?;
     match content {
-        Some(data) => {
-            if let Some(parent) = dest.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
+        Some(entry) if entry.link => write_link(&dest, &entry.bytes),
+        Some(entry) => {
+            let link = if dest.is_symlink() {
+                read_entry(&dest)?
+            } else {
+                None
+            };
+            if link.is_some() {
+                std::fs::remove_file(&dest)?;
             }
             // Replaced, not rewritten in place: a reader in the main checkout
             // (an editor, a build, a watcher) sees the whole old file or the
             // whole new one, never a truncated one. `write_through` keeps what
             // the in-place write kept: the mode (executable bit included),
-            // owner, ACLs, write-through symlinks (dangling ones too), and the
-            // refusal of a read-only file. A new file gets `0o666 & !umask`,
-            // as `write` gave it.
-            let (dest, data) = (dest.to_path_buf(), data.clone());
-            tokio::task::spawn_blocking(move || {
-                fuigo_config::write_through::replace_file_contents(
-                    &dest,
-                    data.as_bytes(),
-                    fuigo_config::write_through::NewFileMode::Default,
-                )
+            // owner, ACLs, and the refusal of a read-only file. A new file
+            // gets `0o666 & !umask`, as `write` gave it.
+            fuigo_config::write_through::replace_file_contents(
+                &dest,
+                &entry.bytes,
+                fuigo_config::write_through::NewFileMode::Default,
+            )
+            .inspect_err(|_| {
+                if let Some(link) = &link {
+                    let _ = write_link(&dest, &link.bytes);
+                }
             })
-            .await
-            .is_ok_and(|r| r.is_ok())
         }
-        None => {
-            let _ = tokio::fs::remove_file(dest).await;
-            true
+        None => match std::fs::remove_file(&dest) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Make `dest` a symlink to `target`, replacing what is there in one rename.
+#[cfg(unix)]
+fn write_link(dest: &Path, target: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = dest
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("no file name"))?;
+    let tmp = dest.with_file_name(format!(".{}.fuigo-link", name.to_string_lossy()));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), &tmp)?;
+    std::fs::rename(&tmp, dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+#[cfg(not(unix))]
+fn write_link(_dest: &Path, _target: &[u8]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "a symlink is applied only on Unix",
+    ))
+}
+
+/// The path of `rel` in `root`, when it stays in the checkout: every folder on the way must be a real folder, never a
+/// symlink, and none may be a `.git` (git's own rules for a checkout). Missing folders are made when `create`.
+/// shortcut: checked, then used by path, so a folder swapped for a link between the two is followed; open each folder
+/// with `openat(O_NOFOLLOW)` if apply must hold against a process racing it inside the main checkout.
+fn confined_path(
+    root: &PinnedRoot,
+    rel: &str,
+    create: bool,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+    let rel = Path::new(rel);
+    let plain = |c: Component<'_>| matches!(c, Component::Normal(name) if !name.eq_ignore_ascii_case(".git"));
+    if !rel.components().all(plain) {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "not a path in the checkout",
+        ));
+    }
+    let mut at = root.path().to_path_buf();
+    for part in rel.parent().into_iter().flat_map(Path::components) {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorKind::NotADirectory,
+                    format!("{} is a symlink or a file, not a folder", at.display()),
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound && create => std::fs::create_dir(&at)?,
+            // Nothing is below a missing folder: a read finds nothing, a delete has nothing to do
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
         }
     }
+    Ok(root.path().join(rel))
+}
+
+/// Whether a link at `dest`, a path in `root`, pointing at `target` leads to a place inside `root`. Each existing step
+/// is resolved as the system would, so a `..` after a linked folder climbs from where that link leads.
+fn link_stays_inside(root: &PinnedRoot, dest: &Path, target: &[u8]) -> bool {
+    use std::path::Component;
+    #[cfg(unix)]
+    let target = Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(target));
+    #[cfg(not(unix))]
+    let target = std::path::PathBuf::from(String::from_utf8_lossy(target).into_owned());
+    let mut at = dest.parent().map(Path::to_path_buf).unwrap_or_default();
+    for part in target.components() {
+        match part {
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                at.push(name);
+                if let Ok(real) = dunce::canonicalize(&at) {
+                    at = real;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                at = std::path::PathBuf::from(part.as_os_str())
+            }
+        }
+    }
+    at.starts_with(root.path())
+}
+
+/// A new file arrives executable when the worktree's is: `x` is added wherever the new file is readable.
+#[cfg(unix)]
+fn keep_executable(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::metadata(from)?.permissions().mode() & 0o111 == 0 {
+        return Ok(());
+    }
+    let mode = std::fs::metadata(to)?.permissions().mode();
+    let executable = std::fs::Permissions::from_mode(mode | ((mode & 0o444) >> 2));
+    std::fs::set_permissions(to, executable)
 }
 
 pub async fn apply_worktree(req: &ApplyWorktreeRequest) -> Result<ApplyWorktreeResponse> {
     let worktree_path = &req.worktree_path;
-    let git_root = find_main_repo_root_from_path(Path::new(worktree_path))?;
-    let git_root_str = git_root.to_string_lossy().to_string();
     let ctx = get_apply_context(worktree_path).await?;
-
-    if ctx.changed_files.is_empty() {
-        return Ok(ApplyWorktreeResponse::Success {
-            files: vec![],
-            git_root: git_root_str,
-        });
-    }
+    let git_root = ctx.main_root;
+    let git_root_str = git_root.to_string_lossy().to_string();
+    // Without a start record it is unknown which of main's edits the worktree was given, so overwrite merges instead
+    let overwrite = req.mode == ApplyMode::Overwrite && ctx.recorded;
+    let main = PinnedRoot::pin(&git_root)?;
+    let worktree = PinnedRoot::pin(Path::new(worktree_path))?;
 
     let mut files = Vec::new();
     let mut conflicts = Vec::new();
+    let mut failed: Vec<_> = ctx
+        .unnamed
+        .into_iter()
+        .map(|path| ApplyFailure {
+            path,
+            error: "its name is not UTF-8".to_owned(),
+        })
+        .collect();
+    let mut saved = Vec::new();
+    let saved_ref = format!(
+        "refs/fuigo/apply-saved/{}-{}",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let fail = |path: &str, e: std::io::Error| ApplyFailure {
+        path: path.to_owned(),
+        error: e.to_string(),
+    };
 
-    for file_change in ctx.changed_files {
-        let worktree_file = Path::new(worktree_path).join(&file_change.path);
-        let main_file = git_root.join(&file_change.path);
-        let theirs = tokio::fs::read_to_string(&worktree_file).await.ok();
-
-        if req.mode == ApplyMode::Overwrite {
-            if apply_file_content(&main_file, theirs.as_ref()).await {
-                files.push(file_change);
+    for (file_change, start, base, in_head) in ctx.changed_files {
+        let (theirs, theirs_sig) = match read_signed(&worktree, &file_change.path).await {
+            Ok(theirs) => theirs,
+            Err(e) => {
+                failed.push(fail(&file_change.path, e));
+                continue;
             }
+        };
+        // Still what the worktree started with: it has no change here, so main's version stays
+        if theirs_sig == start {
             continue;
         }
 
-        // Merge mode
-        let base = get_file_at_commit(worktree_path, &ctx.base_commit, &file_change.path).await;
-        let ours = tokio::fs::read_to_string(&main_file).await.ok();
-
-        if base == ours {
-            if apply_file_content(&main_file, theirs.as_ref()).await {
-                files.push(file_change);
-            }
-        } else if base != theirs {
+        let ours_sig = signature(&main, &file_change.path).await;
+        // Overwrite replaces main's version whatever it is; Merge only where main has not touched it since the fork
+        // and has nothing uncommitted there
+        let untouched = matches!(&ours_sig, Ok(ours) if *ours == start && *ours == in_head);
+        if !overwrite && !untouched {
+            let ours = match ours_sig {
+                // Both made the same change
+                Ok(ours_sig) if ours_sig == theirs_sig => continue,
+                Ok(_) => read_signed(&main, &file_change.path).await,
+                Err(e) => Err(e),
+            };
+            let ours = match ours {
+                Ok((ours, _)) => ours.map(|e| e.bytes),
+                Err(e) => {
+                    failed.push(fail(&file_change.path, e));
+                    continue;
+                }
+            };
+            let theirs = theirs.map(|e| e.bytes);
+            let text = |side: &Option<Vec<u8>>| {
+                side.as_ref()
+                    .and_then(|bytes| String::from_utf8(bytes.clone()).ok())
+            };
+            let binary = [&base, &ours, &theirs].iter().any(|side| {
+                side.as_ref()
+                    .is_some_and(|b| std::str::from_utf8(b).is_err())
+            });
             conflicts.push(FileConflict {
                 path: file_change.path,
                 change_type: file_change.change_type,
-                base,
-                ours,
-                theirs,
+                base: text(&base),
+                ours: text(&ours),
+                theirs: text(&theirs),
+                binary,
             });
+            continue;
+        }
+        let (from, root, rel) = (worktree.clone(), main.clone(), file_change.path.clone());
+        let reference = saved_ref.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            // The file is gone because the worktree has a file or link where main has its folder. Apply never replaces
+            // that folder, so deleting what is in it would only lose it.
+            if theirs.is_none()
+                && matches!(ours_sig, Ok(Some(_)))
+                && let Err(e) = confined_path(&from, &rel, false)
+            {
+                return (None, Err(e));
+            }
+            #[cfg(unix)]
+            let new = matches!(ours_sig, Ok(None));
+            // Saved before anything is written or deleted, so nothing that fails later can lose it
+            let kept = match ours_sig {
+                Ok(Some(sig)) if Some(sig) != theirs_sig => {
+                    save_content(&root, &rel, sig, &reference)
+                }
+                Ok(_) => Ok(None),
+                // Unreadable in main: neither saved nor replaced
+                Err(e) => return (None, Err(e)),
+            };
+            let kept = match kept {
+                Ok(kept) => kept,
+                Err(e) => {
+                    let error =
+                        format!("not changed, because its content could not be saved: {e:#}");
+                    return (None, Err(std::io::Error::other(error)));
+                }
+            };
+            let written = write_confined(&root, &rel, theirs.as_ref());
+            #[cfg(unix)]
+            let written = written.and_then(|()| match &theirs {
+                Some(entry) if new && !entry.link => {
+                    keep_executable(&from.path().join(&rel), &root.path().join(&rel))
+                }
+                _ => Ok(()),
+            });
+            (kept, written)
+        })
+        .await;
+        let (kept, written) = done.unwrap_or_else(|e| (None, Err(std::io::Error::other(e))));
+        match (written, kept) {
+            (Ok(()), kept) => {
+                saved.extend(kept);
+                files.push(file_change);
+            }
+            (Err(e), kept) => {
+                saved.extend(kept);
+                failed.push(fail(&file_change.path, e));
+            }
         }
     }
 
-    if conflicts.is_empty() {
+    if !failed.is_empty() {
+        Ok(ApplyWorktreeResponse::Failed {
+            files,
+            conflicts,
+            failed,
+            saved,
+        })
+    } else if conflicts.is_empty() {
         Ok(ApplyWorktreeResponse::Success {
             files,
             git_root: git_root_str,
+            saved,
         })
     } else {
-        Ok(ApplyWorktreeResponse::Conflicts { files, conflicts })
+        Ok(ApplyWorktreeResponse::Conflicts {
+            files,
+            conflicts,
+            saved,
+        })
     }
 }
 
@@ -2684,10 +3165,10 @@ pub async fn create_jj_workspace(
     req: &CreateWorktreeFromWorktreeRequest,
 ) -> Result<CreateWorktreeFromWorktreeResponse> {
     validate_request_operands(req.git_ref.as_deref(), req.label.as_deref())?;
-    let source_path = Path::new(&req.source_worktree_path);
+    let source_path: &Path = &fuigo_paths::path_from_key(&req.source_worktree_path);
     let source_git_root = find_git_root_from_path(source_path)
         .ok()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|p| fuigo_paths::path_key(&p));
     let dest = resolve_fork_worktree_path(source_path, &req.new_session_id, req.label.as_deref())?;
 
     if tokio::fs::metadata(&dest).await.is_ok() {
@@ -3129,16 +3610,16 @@ pub fn candidate_worktree_cwds_for_same_repo(current_cwd: &std::path::Path) -> R
         .filter(|path| worktree_belongs_to_repo(Path::new(path), &main_root))
         .collect();
     let mut candidates = build_candidate_list(
-        &current_cwd.to_string_lossy(),
-        &main_root.to_string_lossy(),
+        &fuigo_paths::path_key(current_cwd),
+        &fuigo_paths::path_key(&main_root),
         &db_records,
         &fs_paths,
     );
     // From a folder inside the repository, the same folder in each worktree is where sessions started there live
     let roots: Vec<String> = candidates.iter().skip(1).cloned().collect();
     let same_folder = same_subfolder_candidates(
-        &current_cwd.to_string_lossy(),
-        &main_root.to_string_lossy(),
+        &fuigo_paths::path_key(current_cwd),
+        &fuigo_paths::path_key(&main_root),
         &roots,
     );
     for (offset, path) in same_folder.into_iter().enumerate() {
@@ -3154,11 +3635,9 @@ pub fn candidate_worktree_cwds_for_same_repo(current_cwd: &std::path::Path) -> R
             .unwrap_or(Path::new(""));
         if let Ok(super_candidates) = candidate_worktree_cwds_for_same_repo(&super_root) {
             for root in super_candidates {
-                let path = Path::new(&root)
-                    .join(&within)
-                    .join(inside)
-                    .to_string_lossy()
-                    .into_owned();
+                let path = fuigo_paths::path_key(
+                    &fuigo_paths::path_from_key(&root).join(&within).join(inside),
+                );
                 if !candidates.contains(&path) {
                     candidates.push(path);
                 }
@@ -3190,11 +3669,15 @@ pub fn same_subfolder_candidates(
     let all: Vec<&str> = std::iter::once(main_root)
         .chain(worktree_roots.iter().map(String::as_str))
         .collect();
-    let cwd = Path::new(current_cwd);
+    let cwd: &Path = &fuigo_paths::path_from_key(current_cwd);
     // The deepest root that contains the cwd is the checkout it is in
     let Some((home_root, relative)) = all
         .iter()
-        .filter_map(|root| cwd.strip_prefix(root).ok().map(|rel| (*root, rel)))
+        .filter_map(|root| {
+            cwd.strip_prefix(fuigo_paths::path_from_key(root))
+                .ok()
+                .map(|rel| (*root, rel))
+        })
         .min_by_key(|(_, rel)| rel.components().count())
     else {
         return Vec::new();
@@ -3204,12 +3687,7 @@ pub fn same_subfolder_candidates(
     }
     all.iter()
         .filter(|root| **root != home_root)
-        .map(|root| {
-            Path::new(root)
-                .join(relative)
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|root| fuigo_paths::path_key(&fuigo_paths::path_from_key(root).join(relative)))
         .collect()
 }
 
@@ -3298,7 +3776,37 @@ pub fn build_candidate_list(
 
 #[cfg(test)]
 mod tests {
-    // ---- P49: apply_file_content replaces atomically ----
+    // ---- P49: write_confined replaces atomically ----
+
+    /// [`write_confined`] at `dest`, with its nearest existing folder as the checkout.
+    async fn apply_file_content(dest: &Path, content: Option<&Entry>) -> std::io::Result<()> {
+        let root = dest.ancestors().skip(1).find(|p| p.is_dir()).unwrap();
+        let rel = dest.strip_prefix(root).unwrap().to_str().unwrap();
+        write_confined(&PinnedRoot::pin(root)?, rel, content)
+    }
+
+    #[test]
+    fn a_path_through_a_git_folder_or_out_of_the_checkout_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PinnedRoot::pin(dir.path()).unwrap();
+        for rel in [
+            ".git/hooks/post-checkout",
+            "sub/.GIT/config",
+            "../out.txt",
+            "/out.txt",
+        ] {
+            let err = write_confined(&root, rel, Some(&file(b"x"))).expect_err(rel);
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{rel}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    fn file(bytes: &[u8]) -> Entry {
+        Entry {
+            bytes: bytes.to_vec(),
+            link: false,
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -3309,7 +3817,11 @@ mod tests {
         std::fs::write(&dest, "old\n").unwrap();
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o751)).unwrap();
         let ino = std::fs::metadata(&dest).unwrap().ino();
-        assert!(apply_file_content(&dest, Some(&"new\n".to_string())).await);
+        assert!(
+            apply_file_content(&dest, Some(&file(b"new\n")))
+                .await
+                .is_ok()
+        );
         let md = std::fs::metadata(&dest).unwrap();
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new\n");
         assert_eq!(md.permissions().mode() & 0o7777, 0o751, "mode kept");
@@ -3321,45 +3833,32 @@ mod tests {
         assert_eq!(names, ["run.sh"], "no temp left behind");
     }
 
+    /// A symlink in main is replaced by the file, never written through: its target may be anywhere.
     #[cfg(unix)]
     #[tokio::test]
-    async fn applied_content_writes_through_a_symlink() {
+    async fn applied_content_replaces_a_symlink_instead_of_writing_through_it() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real.txt");
         let link = dir.path().join("link.txt");
         std::fs::write(&real, "old").unwrap();
         std::os::unix::fs::symlink("real.txt", &link).unwrap();
-        assert!(apply_file_content(&link, Some(&"new".to_string())).await);
-        assert!(
-            std::fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        assert!(apply_file_content(&link, Some(&file(b"new"))).await.is_ok());
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "old");
     }
 
-    /// A dangling symlink is written through atomically too: its target is
-    /// created (through a temp) where it points, and the link kept.
+    /// A dangling symlink in main is replaced by the file; nothing is created where it pointed.
     #[cfg(unix)]
     #[tokio::test]
-    async fn applied_content_creates_the_target_of_a_dangling_symlink() {
+    async fn applied_content_replaces_a_dangling_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let link = dir.path().join("link.txt");
         std::os::unix::fs::symlink("missing.txt", &link).unwrap();
-        assert!(apply_file_content(&link, Some(&"new".to_string())).await);
-        assert!(
-            std::fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("missing.txt")).unwrap(),
-            "new"
-        );
-        let temps = fuigo_config::write_through::fault::temps_under(dir.path());
-        assert_eq!(temps.len(), 1, "went through a temp: {temps:?}");
+        assert!(apply_file_content(&link, Some(&file(b"new"))).await.is_ok());
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "new");
+        assert!(!dir.path().join("missing.txt").exists());
     }
 
     /// Replacing an existing file stages it owner-only (`0600`) while it fills,
@@ -3373,7 +3872,7 @@ mod tests {
         let dest = dir.path().join("secret.txt");
         std::fs::write(&dest, "old").unwrap();
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(apply_file_content(&dest, Some(&"new".to_string())).await);
+        assert!(apply_file_content(&dest, Some(&file(b"new"))).await.is_ok());
         let temps = fuigo_config::write_through::fault::temps_under(dir.path());
         assert_eq!(temps.len(), 1, "{temps:?}");
         assert_eq!(
@@ -3389,7 +3888,7 @@ mod tests {
         let control = dir.path().join("control.txt");
         std::fs::write(&control, "x").unwrap();
         let fresh = dir.path().join("fresh.txt");
-        assert!(apply_file_content(&fresh, Some(&"x".to_string())).await);
+        assert!(apply_file_content(&fresh, Some(&file(b"x"))).await.is_ok());
         assert_eq!(
             std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o7777,
             std::fs::metadata(&control).unwrap().permissions().mode() & 0o7777,
@@ -3432,7 +3931,7 @@ mod tests {
         let name = format!("{}.txt", "a".repeat(246));
         let dest = dir.path().join(&name);
         std::fs::write(&dest, "old").unwrap();
-        assert!(apply_file_content(&dest, Some(&"new".to_string())).await);
+        assert!(apply_file_content(&dest, Some(&file(b"new"))).await.is_ok());
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
     }
 
@@ -3440,9 +3939,9 @@ mod tests {
     async fn applied_content_creates_a_new_file_and_none_deletes() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("a/b/new.txt");
-        assert!(apply_file_content(&dest, Some(&"x".to_string())).await);
+        assert!(apply_file_content(&dest, Some(&file(b"x"))).await.is_ok());
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "x");
-        assert!(apply_file_content(&dest, None).await);
+        assert!(apply_file_content(&dest, None).await.is_ok());
         assert!(!dest.exists());
     }
 
@@ -3470,7 +3969,11 @@ mod tests {
         };
         for i in 0..60 {
             let next = if i % 2 == 0 { &b } else { &a };
-            assert!(apply_file_content(&dest, Some(next)).await);
+            assert!(
+                apply_file_content(&dest, Some(&file(next.as_bytes())))
+                    .await
+                    .is_ok()
+            );
         }
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(reader.join().unwrap() >= 50);
@@ -4303,12 +4806,16 @@ mod removal_refusal_tests {
         (root, home, repo, wt)
     }
 
+    // Windows cannot say whether a process is inside a folder that has no record: see the Windows test below.
+    #[cfg(not(windows))]
     #[test]
     fn a_clean_worktree_fuigo_created_may_be_removed() {
         let (_root, home, _repo, wt) = fixture();
         assert_eq!(removal_refusal(&wt, false, None, &home), None);
     }
 
+    // Windows cannot say whether a process is inside a folder that has no record: see the Windows test below.
+    #[cfg(not(windows))]
     #[test]
     fn uncommitted_changes_need_force() {
         let (_root, home, _repo, wt) = fixture();
@@ -4321,6 +4828,45 @@ mod removal_refusal_tests {
             None,
             "-f overrides dirty"
         );
+    }
+
+    /// Windows has no scan of working directories: only a creator known to have ended frees a worktree.
+    #[cfg(windows)]
+    #[test]
+    fn a_worktree_is_removable_once_its_creator_has_ended() {
+        let (_root, home, repo, wt) = fixture();
+        #[allow(clippy::disallowed_methods)] // test-owned child, reaped on the next line
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit"])
+            .spawn()
+            .expect("spawn cmd");
+        child.wait().unwrap();
+        let mut record = fuigo_fast_worktree::WorktreeRecord {
+            id: "wt".to_owned(),
+            path: dunce::canonicalize(&wt).unwrap(),
+            source_repo: repo,
+            repo_name: "demo".to_owned(),
+            kind: fuigo_fast_worktree::WorktreeKind::Session,
+            creation_mode: "linked".to_owned(),
+            git_ref: None,
+            head_commit: None,
+            session_id: None,
+            creator_pid: Some(child.id()),
+            created_at: 100,
+            last_accessed_at: None,
+            status: fuigo_fast_worktree::WorktreeStatus::Alive,
+            metadata: None,
+        };
+        assert_eq!(removal_refusal(&wt, false, Some(&record), &home), None);
+        std::fs::write(wt.join("new.txt"), "unsaved").unwrap();
+        let dirty = removal_refusal(&wt, false, Some(&record), &home).expect("dirty");
+        assert!(dirty.contains("uncommitted changes"), "{dirty}");
+        record.creator_pid = Some(std::process::id());
+        let busy = removal_refusal(&wt, false, Some(&record), &home).expect("creator runs");
+        assert!(busy.contains("still running"), "{busy}");
+        let unknown = removal_refusal(&wt, false, None, &home).expect("no record");
+        assert!(unknown.contains("--force"), "{unknown}");
+        assert_eq!(removal_refusal(&wt, true, None, &home), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -4374,3 +4920,7 @@ mod removal_refusal_tests {
         assert!(reason.contains("not a worktree Fuigo created"), "{reason}");
     }
 }
+
+#[cfg(test)]
+#[path = "apply_tests.rs"]
+mod apply_tests;

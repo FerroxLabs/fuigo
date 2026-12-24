@@ -117,7 +117,7 @@ async fn reload_skills(
 ) -> Vec<SkillInfo> {
     let config = cli_config::load_config().await.skills;
     let project_trusted =
-        crate::agent::folder_trust::project_scope_allowed(std::path::Path::new(cwd));
+        crate::agent::folder_trust::project_scope_allowed(&fuigo_paths::path_from_key(cwd));
     // An explicit reload is authoritative: drop the session-start cache so later `session/new`
     // calls in this process see what this scan is about to read.
     fuigo_agent::prompt::skills::invalidate_skill_discovery_cache();
@@ -164,7 +164,7 @@ fn resolve_skill_path(raw: &str, cwd: &str) -> String {
     let absolute = if expanded.is_absolute() {
         expanded
     } else {
-        PathBuf::from(cwd).join(&expanded)
+        fuigo_paths::path_from_key(cwd).join(&expanded)
     };
 
     // canonicalize resolves symlinks and `..`; fall back to the joined path if it fails (e.g. the path doesn't exist yet)
@@ -176,7 +176,7 @@ fn resolve_skill_path(raw: &str, cwd: &str) -> String {
 
 /// Collect auto-discovered skill source directories and their counts.
 fn discover_auto_sources(cwd: &str, skills: &[SkillInfo]) -> Vec<(String, usize)> {
-    let cwd_path = std::path::PathBuf::from(cwd);
+    let cwd_path = fuigo_paths::path_from_key(cwd);
     let fuigo_home = fuigo_tools::util::fuigo_home::fuigo_home();
     let git_root = git2::Repository::discover(&cwd_path)
         .ok()

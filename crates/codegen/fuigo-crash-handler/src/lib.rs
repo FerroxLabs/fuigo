@@ -377,6 +377,7 @@ pub fn check_previous_crashes(crash_dir: &Path, current_version: &str) -> Vec<Cr
 
     reports.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     if let Some(newest) = reports.first()
+        && !history_has_newer_report(crash_dir, newest.timestamp)
         && let Ok(text) = std::fs::read(&newest.report_path)
     {
         let _ = write_owner_only_atomic(&crash_dir.join("last-crash-report.txt"), &text);
@@ -385,6 +386,27 @@ pub fn check_previous_crashes(crash_dir: &Path, current_version: &str) -> Vec<Cr
     let keep: Vec<&Path> = reports.iter().map(|r| r.report_path.as_path()).collect();
     prune_history(crash_dir, &keep);
     reports
+}
+
+/// The crash time in a history report name `crash-<ts>-<pid>.txt`; `None` for any other file.
+fn report_name_timestamp(name: &str) -> Option<u64> {
+    let (ts, pid) = name
+        .strip_prefix("crash-")?
+        .strip_suffix(".txt")?
+        .split_once('-')?;
+    pid.parse::<u64>().ok()?;
+    ts.parse().ok()
+}
+
+/// Whether the history holds a report newer than `timestamp`, e.g. one a concurrent reader archived and already
+/// pointed `last-crash-report.txt` at; this scan must not overwrite it with an older one.
+fn history_has_newer_report(crash_dir: &Path, timestamp: u64) -> bool {
+    std::fs::read_dir(crash_dir.join("history")).is_ok_and(|entries| {
+        entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| report_name_timestamp(&e.file_name().to_string_lossy()))
+            .any(|ts| ts > timestamp)
+    })
 }
 
 /// Check for a crash from the previous session; the newest report, if any.
@@ -534,7 +556,10 @@ fn prune_history(crash_dir: &Path, keep: &[&Path]) {
         let mut files: Vec<PathBuf> = entries
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "txt"))
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| report_name_timestamp(&n.to_string_lossy()).is_some())
+            })
             .collect();
         files.sort();
         if files.len() > MAX_HISTORY {
@@ -977,6 +1002,61 @@ mod tests {
         set_old(&theirs);
         check_previous_crashes(&dir, "");
         assert!(!theirs.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_only_touches_report_named_files() {
+        let dir = unique_tmp_dir("prune-names");
+        let history = dir.join("history");
+        std::fs::create_dir_all(&history).expect("mkdir");
+        let t = libc::timeval {
+            tv_sec: 1_000_000_000,
+            tv_usec: 0,
+        };
+        let theirs = history.join("aaa-notes.txt");
+        std::fs::write(&theirs, b"mine").expect("seed");
+        for i in 0..=MAX_HISTORY {
+            std::fs::write(history.join(format!("crash-18000000{i:02}-1.txt")), b"r")
+                .expect("seed");
+        }
+        let all: Vec<_> = std::fs::read_dir(&history)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        for p in &all {
+            let cp = std::ffi::CString::new(p.to_str().expect("utf8")).expect("cstr");
+            assert_eq!(unsafe { libc::utimes(cp.as_ptr(), [t, t].as_ptr()) }, 0);
+        }
+        check_previous_crashes(&dir, "");
+        assert!(theirs.exists(), "a user file in history must not be pruned");
+        assert!(
+            !history.join("crash-1800000000-1.txt").exists(),
+            "oldest report pruned"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn older_report_does_not_replace_a_newer_last_report() {
+        let dir = unique_tmp_dir("last-newer");
+        let history = dir.join("history");
+        std::fs::create_dir_all(&history).expect("mkdir");
+        std::fs::write(history.join("crash-4000000000-7.txt"), b"newer").expect("seed");
+        std::fs::write(dir.join("last-crash-report.txt"), b"newer").expect("seed");
+        let pid = dead_pid();
+        std::fs::write(
+            dir.join(slot_file_name(pid, 1)),
+            blob_v2(pid, CrashKind::Signal, PanicClass::None, b""),
+        )
+        .expect("seed");
+        assert_eq!(check_previous_crashes(&dir, "").len(), 1);
+        assert_eq!(
+            std::fs::read(dir.join("last-crash-report.txt")).unwrap(),
+            b"newer"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

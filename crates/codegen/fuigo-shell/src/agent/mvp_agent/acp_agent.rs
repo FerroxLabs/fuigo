@@ -1518,6 +1518,8 @@ impl acp::Agent for MvpAgent {
         let model = model_rx
             .await
             .unwrap_or_else(|_| self.sampling_config.borrow().model.clone());
+        let turn_cwd = std::path::PathBuf::from(&handle.info.cwd);
+        let project_trusted = crate::agent::folder_trust::project_scope_allowed(&turn_cwd);
         let mut parsed_prompt_tx: Option<oneshot::Sender<ParsedPromptInfo>> = None;
         let verbatim = arguments
             .meta
@@ -1831,6 +1833,7 @@ impl acp::Agent for MvpAgent {
                                 cancel_trigger: None,
                                 structured_output: None,
                                 tool_overrides: applied_tool_overrides.clone(),
+                                project_trusted: None,
                             })
                             .as_object()
                             .cloned(),
@@ -2125,7 +2128,7 @@ impl acp::Agent for MvpAgent {
                         async move {
                             let git_out = |args: &[&str]| -> Option<String> {
                                 // Untrusted folder: no git runs, the metadata is absent.
-                                fuigo_tty_utils::git_command_in(std::path::Path::new(&cwd_str))
+                                fuigo_tty_utils::git_command_in(&fuigo_paths::path_from_key(&cwd_str))
                                     .ok()?
                                     .args(args)
                                     .output()
@@ -2219,7 +2222,7 @@ impl acp::Agent for MvpAgent {
                         cwd: String,
                     ) {
                         // Untrusted folder: no git runs, the head is absent.
-                        let repo_head_at_end = fuigo_tty_utils::git_command_in(std::path::Path::new(&cwd))
+                        let repo_head_at_end = fuigo_tty_utils::git_command_in(&fuigo_paths::path_from_key(&cwd))
                             .ok()
                             .and_then(|mut cmd| cmd.args(["rev-parse", "HEAD"]).output().ok())
                             .filter(|o| o.status.success())
@@ -2273,11 +2276,11 @@ impl acp::Agent for MvpAgent {
                         let cmd_tx = handle.cmd_tx.clone();
                         tokio::spawn(async move {
                             let head = fuigo_workspace::session::git::get_current_commit(
-                                    std::path::Path::new(&cwd),
+                                    &fuigo_paths::path_from_key(&cwd),
                                 )
                                 .await;
                             let branch = fuigo_workspace::session::git::get_branch(
-                                    std::path::Path::new(&cwd),
+                                    &fuigo_paths::path_from_key(&cwd),
                                 )
                                 .await;
                             let _ = cmd_tx
@@ -2384,6 +2387,10 @@ impl acp::Agent for MvpAgent {
                                     cancel_trigger,
                                     structured_output,
                                     tool_overrides: applied_tool_overrides,
+                                    project_trusted: Some(project_trusted_at_reply(
+                                        project_trusted,
+                                        &turn_cwd,
+                                    )),
                                 })
                                 .as_object()
                                 .cloned(),
@@ -3239,6 +3246,31 @@ impl acp::Agent for MvpAgent {
             {
                 if let Some(handle) = self.resident_handle(&acp::SessionId::new(sid)) {
                     handle.set_inline_image_previews_wanted(false);
+                }
+            }
+        }
+        // A client that learned only after `initialize` that it draws MCP thumbnails. Without a leader there is one client:
+        // its running sessions and later ones save previews. Under a leader the leader consumes the notice and names the sessions.
+        if args.method.as_ref() == crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD
+            && !self.leader_mode
+        {
+            self.late_inline_previews
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.session_registry
+                .for_each_resident_mut(|_, handle| handle.set_inline_image_previews_wanted(true));
+        }
+        if args.method.as_ref() == InternalMethod::PreviewsOn.name()
+            && let Ok(params) = serde_json::from_str::<serde_json::Value>(args.params.get())
+        {
+            for sid in params
+                .get("sessions")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+            {
+                if let Some(handle) = self.resident_handle(&acp::SessionId::new(sid)) {
+                    handle.set_inline_image_previews_wanted(true);
                 }
             }
         }

@@ -189,7 +189,7 @@ pub struct GitEntries {
 /// and the pointer files and `config.worktree` of every linked worktree it holds
 /// (`.git/worktrees/*`); a `.git` *file* (linked worktree) is protected itself, and the git
 /// directory it names — with its pointer files — plus that directory's `commondir` contribute
-/// their entries. `core.hooksPath` in a protected `config` or `config.worktree`, in every
+/// the same entries, submodules and linked worktrees included. `core.hooksPath` in a protected `config` or `config.worktree`, in every
 /// submodule's, or in the user's global git config protects the tree it names too, read and
 /// resolved as git does ([`GitScan::hooks_path_in`]); every include read on the way is protected
 /// like the config, in every spelling ([`GitScan::protect`]). A path so named at or above the
@@ -221,47 +221,13 @@ pub fn git_entries_in(
                 let common = scan.pointer_target(&git_dir.join("commondir"), &git_dir, None);
                 // Git ignores a `core.worktree` for a linked worktree: the workspace anchors
                 for dir in common.iter().chain([&git_dir]) {
-                    scan.git_dir_entries(dir);
-                    scan.hooks_path_entries(dir, &workspace, user_home);
+                    out.extend(scan.git_dir_tree(dir, &workspace, user_home));
                 }
             }
         }
         _ => {
             // A directory, or nothing yet: the top-level layout is protected before `git init` too
-            let dot_git = canonical_path(&dot_git);
-            let modules = dot_git.join("modules");
-            let worktrees = dot_git.join("worktrees");
-            let globs: Option<Vec<Protected>> = GIT_DIR_PROTECTED_ENTRIES
-                .iter()
-                .map(|entry| glob_under(&modules, &format!("**/{entry}")))
-                .chain(
-                    WORKTREE_POINTER_FILES
-                        .iter()
-                        .chain([&WORKTREE_CONFIG])
-                        .map(|file| glob_under(&worktrees, &format!("*/{file}"))),
-                )
-                .collect();
-            let by_pattern = globs.is_some();
-            out.extend(globs.into_iter().flatten());
-            for git_dir in scan.submodule_git_dirs(&modules) {
-                if !by_pattern {
-                    scan.git_dir_entries(&git_dir);
-                }
-                scan.hooks_path_entries(&git_dir, &workspace, user_home);
-            }
-            // Every linked worktree anchors the shared config's relative `core.hooksPath` too
-            let mut anchors = workspace.to_vec();
-            for (dir, root) in scan.linked_worktrees(&worktrees) {
-                if !by_pattern {
-                    for file in WORKTREE_POINTER_FILES.iter().chain([&WORKTREE_CONFIG]) {
-                        scan.protect(&dir.join(file), "");
-                    }
-                }
-                scan.hooks_path_in(&dir.join(WORKTREE_CONFIG), root.as_slice(), user_home);
-                anchors.extend(root);
-            }
-            scan.git_dir_entries(&dot_git);
-            scan.hooks_path_entries(&dot_git, &anchors, user_home);
+            out.extend(scan.git_dir_tree(&canonical_path(&dot_git), &workspace, user_home));
         }
     }
     // Git also honours a `core.hooksPath` set in the user's global config, wherever the
@@ -345,10 +311,31 @@ impl GitScan {
     }
 
     /// `path` as a floor entry with `beneath`, as named and in the spellings a link adds
-    /// ([`GitScan::protect_links`]).
+    /// ([`GitScan::protect_links`]). A hooks tree also protects where each hook in it that is a
+    /// symlink leads: editing that target changes what git runs.
     fn protect(&mut self, path: &Path, beneath: &'static str) {
         self.push(fold_dots(path), beneath);
         self.protect_links(path, beneath);
+        if beneath == GIT_HOOK_NAMES {
+            self.protect_hook_links(path);
+        }
+    }
+
+    /// Where each hook in `hooks` that is a symlink leads, a dangling one included (a command
+    /// could create what it names).
+    fn protect_hook_links(&mut self, hooks: &Path) {
+        for name in GIT_HOOK_NAMES.split_whitespace() {
+            let hook = hooks.join(name);
+            if std::fs::symlink_metadata(&hook).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                self.protect_links(&hook, "");
+                // A dangling link does not resolve: protect the name its text gives
+                if std::fs::metadata(&hook).is_err()
+                    && let Ok(target) = std::fs::read_link(&hook)
+                {
+                    self.push(canonical_path(&hooks.join(target)), "");
+                }
+            }
+        }
     }
 
     /// The spellings a symlink adds to `path`: its canonical path when a link leads elsewhere —
@@ -429,6 +416,53 @@ impl GitScan {
         for entry in GIT_DIR_PROTECTED_ENTRIES {
             self.protect(&git_dir.join(entry), read_beneath(entry));
         }
+    }
+
+    /// Everything git reads or runs beneath the git directory `dir`: its own entries, those of
+    /// every submodule and linked worktree it holds — returned as patterns, or, where its path
+    /// cannot be spelled in one, protected as they stand now — and the trees each
+    /// `core.hooksPath` names.
+    fn git_dir_tree(
+        &mut self,
+        dir: &Path,
+        workspace: &[PathBuf],
+        user_home: Option<&Path>,
+    ) -> Vec<Protected> {
+        let modules = dir.join("modules");
+        let worktrees = dir.join("worktrees");
+        let globs: Option<Vec<Protected>> = GIT_DIR_PROTECTED_ENTRIES
+            .iter()
+            .map(|entry| glob_under(&modules, &format!("**/{entry}")))
+            .chain(
+                WORKTREE_POINTER_FILES
+                    .iter()
+                    .chain([&WORKTREE_CONFIG])
+                    .map(|file| glob_under(&worktrees, &format!("*/{file}"))),
+            )
+            .collect();
+        for git_dir in self.submodule_git_dirs(&modules) {
+            if globs.is_none() {
+                self.git_dir_entries(&git_dir);
+            } else {
+                // The pattern covers the submodule's hooks tree, not where a linked hook leads
+                self.protect_hook_links(&git_dir.join("hooks"));
+            }
+            self.hooks_path_entries(&git_dir, workspace, user_home);
+        }
+        // Every linked worktree anchors the shared config's relative `core.hooksPath` too
+        let mut anchors = workspace.to_vec();
+        for (worktree, root) in self.linked_worktrees(&worktrees) {
+            if globs.is_none() {
+                for file in WORKTREE_POINTER_FILES.iter().chain([&WORKTREE_CONFIG]) {
+                    self.protect(&worktree.join(file), "");
+                }
+            }
+            self.hooks_path_in(&worktree.join(WORKTREE_CONFIG), root.as_slice(), user_home);
+            anchors.extend(root);
+        }
+        self.git_dir_entries(dir);
+        self.hooks_path_entries(dir, &anchors, user_home);
+        globs.unwrap_or_default()
     }
 
     /// The trees a `core.hooksPath` in a git directory's `config`, then its `config.worktree`,

@@ -447,6 +447,30 @@ fn last_good_user_layers()
 pub(crate) fn load_requirements_layer(path: &Path) -> Option<toml::Value> {
     let v = match load_toml_file(path) {
         Ok(v) if v.as_table().is_some_and(|t| !t.is_empty()) => v,
+        // A synced copy emptied or broken in place keeps its restrictions: the sync only replaces it whole or removes
+        // it, so an existing file it served that is now blank or does not parse is no withdrawal
+        _ if std::fs::symlink_metadata(path).is_ok()
+            && path.parent().is_some_and(|home| {
+                crate::managed_marker_records_file(home, crate::loader::REQUIREMENTS_FILENAME)
+            }) =>
+        {
+            // One read decides both: text that parses to no keys (comments only) was served that way and is no policy
+            if std::fs::read_to_string(path).is_ok_and(|text| {
+                !text.trim().is_empty() && text.parse::<toml::Table>().is_ok_and(|t| t.is_empty())
+            }) {
+                return None;
+            }
+            let kept = last_good_user_layers()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(path).cloned());
+            tracing::error!(
+                path = %path.display(),
+                kept_last_valid_copy = kept.is_some(),
+                "the synced requirements file is empty or does not parse; keeping its restrictions"
+            );
+            return Some(kept.unwrap_or_else(admin_lockdown_requirements));
+        }
         _ => return None,
     };
     let value = normalize_requirements_value(v, &path.display().to_string())?;
@@ -3602,6 +3626,63 @@ minimum_version = "not-a-version"
             load_requirements_layer(&p2),
             Some(admin_lockdown_requirements())
         );
+    }
+
+    /// A requirements file the sync served, emptied or broken mid-session, keeps its last valid copy (with none, the
+    /// lock-down). An empty slot the sync never served, and a file the sync removed, are no policy.
+    #[test]
+    fn synced_requirements_emptied_in_place_keep_their_restrictions() {
+        let marker = r#"{"had_requirements":true}"#;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("requirements.toml");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(load_requirements_layer(&path), None, "unsynced empty slot");
+        std::fs::write(home.path().join(crate::MANAGED_CONFIG_CACHE_FILE), marker).unwrap();
+        std::fs::write(&path, "[permission]\ndeny = [\"Bash\"]\n").unwrap();
+        assert!(load_requirements_layer(&path).is_some());
+        for broken in ["", "  \n", "[permission\n"] {
+            std::fs::write(&path, broken).unwrap();
+            let kept = load_requirements_layer(&path).expect("kept");
+            assert_eq!(
+                kept["permission"]["deny"][0].as_str(),
+                Some("Bash"),
+                "{broken:?}"
+            );
+        }
+        // Comments only is what the sync served: no policy, not a file emptied in place
+        std::fs::write(&path, "# rules are off for now\n").unwrap();
+        assert_eq!(load_requirements_layer(&path), None, "comments only");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            load_requirements_layer(&path),
+            None,
+            "withdrawn by the sync"
+        );
+
+        let fresh = tempfile::tempdir().unwrap();
+        let p2 = fresh.path().join("requirements.toml");
+        std::fs::write(fresh.path().join(crate::MANAGED_CONFIG_CACHE_FILE), marker).unwrap();
+        std::fs::write(&p2, "").unwrap();
+        assert_eq!(
+            load_requirements_layer(&p2),
+            Some(admin_lockdown_requirements())
+        );
+        std::fs::write(&p2, "# rules are off for now\n\n  # none yet").unwrap();
+        assert_eq!(load_requirements_layer(&p2), None, "comments only, fresh");
+    }
+
+    /// Comments only at a first load, with no valid copy to keep, is no policy: never the lock-down.
+    #[test]
+    fn synced_requirements_of_comments_only_are_no_policy_on_a_fresh_start() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("requirements.toml");
+        std::fs::write(
+            home.path().join(crate::MANAGED_CONFIG_CACHE_FILE),
+            r#"{"had_requirements":true}"#,
+        )
+        .unwrap();
+        std::fs::write(&path, "# nothing\n").unwrap();
+        assert_eq!(load_requirements_layer(&path), None);
     }
 
     /// P183 round 9 (Grok r5 M4): a forced MDM payload that does not decode is the lock-down, not an omitted layer.

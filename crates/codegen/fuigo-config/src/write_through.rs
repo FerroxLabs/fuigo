@@ -129,7 +129,20 @@ fn stage_with(
     contents: &[u8],
     new_file: NewFileMode,
 ) -> std::io::Result<crate::fs_atomic::StagedReplacement> {
-    let target = resolve_write_target(path)?;
+    stage_file_at_target(resolve_write_target(path)?, contents, new_file)
+}
+
+/// [`stage_file_atomically_with`] at exactly `target`, as [`resolve_write_target`] gave it: a link put there since is
+/// replaced, never followed.
+///
+/// # Errors
+///
+/// As [`stage_file_atomically`].
+pub fn stage_file_at_target(
+    target: PathBuf,
+    contents: &[u8],
+    new_file: NewFileMode,
+) -> std::io::Result<crate::fs_atomic::StagedReplacement> {
     let dir = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -444,7 +457,11 @@ mod staging {
 
 /// Follow `path` through any chain of symlinks to the file a write-through
 /// would modify. Relative link targets resolve against the link's directory.
-fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
+///
+/// # Errors
+///
+/// Any I/O error from reading an entry, or too many links.
+pub fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
     let mut current = path.to_path_buf();
     // `MAX_SYMLINK_HOPS` links may be followed; the entry after the last one
     // must then be a non-link (or missing).
@@ -1059,6 +1076,33 @@ pub mod fault {
 mod tests {
     #[cfg(unix)]
     use super::*;
+
+    /// A link that appears at the resolved target is replaced, and a special file's name that became one is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_swapped_in_at_the_resolved_target_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, other) = (dir.path().join("own"), dir.path().join("other"));
+        std::fs::write(&own, "own").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let target = resolve_write_target(&own).unwrap();
+        std::fs::remove_file(&own).unwrap();
+        std::os::unix::fs::symlink(&other, &own).unwrap();
+        let staged = stage_file_at_target(target, b"new", NewFileMode::Default).unwrap();
+        staged.commit().unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"other");
+        assert_eq!(std::fs::read(&own).unwrap(), b"new");
+        assert!(!own.is_symlink());
+
+        std::os::unix::fs::symlink(&other, dir.path().join("link")).unwrap();
+        crate::fs_atomic::StagedReplacement::written_in_place_at_commit(
+            dir.path().join("link"),
+            b"new".to_vec(),
+        )
+        .commit()
+        .unwrap_err();
+        assert_eq!(std::fs::read(&other).unwrap(), b"other");
+    }
 
     /// Until its commit (which runs under the writer's lock), a staged temp is
     /// owner-only and carries none of the original's metadata, so it exposes

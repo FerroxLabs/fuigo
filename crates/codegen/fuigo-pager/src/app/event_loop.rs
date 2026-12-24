@@ -319,6 +319,8 @@ struct AgentLoadOutcome {
     reported_permission_mode: Option<super::actions::PermissionModeKind>,
     /// `fuigo/planReviewRestoring` from the reload response (see `TaskResult::SessionLoaded::plan_review_restoring`).
     plan_review_restoring: bool,
+    /// `fuigo/folderTrustReload` owed on the reload response: a trust grant made while the connection was down.
+    reload_owed: bool,
 }
 
 /// Fields of the reconnect `session/load`, derived from the agent being reloaded.
@@ -422,6 +424,12 @@ fn finish_reconnect(
         .filter(|l| l.success && l.plan_review_restoring)
         .map(|l| l.agent_id)
         .collect();
+    let owed_reloads: Vec<_> = outcome
+        .loads
+        .iter()
+        .filter(|l| l.success && l.reload_owed)
+        .map(|l| l.agent_id)
+        .collect();
     let mut loads: std::collections::HashMap<_, _> = outcome
         .loads
         .into_iter()
@@ -477,6 +485,19 @@ fn finish_reconnect(
             dispatch::apply_reported_permission_mode(app, *id, reported_mode);
         }
     }
+
+    // A folder-trust grant made while the connection was down: its reload is owed, as after a first load.
+    for id in owed_reloads {
+        if let Some(session_id) = app
+            .agents
+            .get(&id)
+            .and_then(|a| a.session.session_id.clone())
+        {
+            super::folder_trust_reload::mark_owed(app, id, &session_id);
+        }
+    }
+    let owed = super::folder_trust_reload::poll(app);
+    app.pending_effects.extend(owed);
 
     if agent_ids.is_empty() {
         // Nothing was reloaded (no open sessions at reconnect).
@@ -1571,6 +1592,7 @@ pub(crate) async fn run(
     // The dashboard itself is NOT gated on this flag (it renders local sessions regardless)
     // `leader_mode` only controls whether we additionally poll the leader roster (see the roster-poll arm below)
     app.leader_mode = connection.leader_status_rx.is_some();
+    let leader_flag_notes = connection.leader_flag_notes;
     app.screen_mode = term_state.screen_mode;
     // `AppView::new` precedes the terminal's resolved screen mode
     // Rebuild the registry at this I/O boundary; the later config-aware rebuild preserves this mode while adding the optional mouse-reporting action
@@ -2135,6 +2157,19 @@ pub(crate) async fn run(
             &mut app.startup_warnings,
             fuigo_shell::config::block_outside_without_sandbox_now(&app.cwd).await,
         );
+        // Leader mode: the stderr lines about flags the leader ignores are gone once the TUI takes the screen. Show
+        // them on the welcome screen, and in the first session on screen (or after quitting) as a leader notice.
+        for note in leader_flag_notes {
+            app.startup_warnings.push(crate::startup::StartupWarning {
+                severity: crate::startup::WarningSeverity::Warning,
+                message: note.clone(),
+                action: None,
+            });
+            app.note_leader_notice(note);
+        }
+        // `--deny` kept this process out of the leader: the stderr line is painted over, so say it here too.
+        app.startup_warnings
+            .extend(crate::app::leader_skipped_by_deny_warning());
         // An explicit default that needs Flux Router while only a subscription is connected: say why.
         if let Some(explicit) = fuigo_shell::config::load_agent_config_disk_only()
             .ok()
@@ -2505,7 +2540,7 @@ pub(crate) async fn run(
             _ => None,
         };
         app.pinned_local_resume =
-            session_id.map(|id| (id.clone(), std::path::PathBuf::from(project)));
+            session_id.map(|id| (id.clone(), fuigo_paths::path_from_key(project)));
     }
     let startup_action = match &materialized {
         MaterializedStartup::Resume {
@@ -3337,12 +3372,21 @@ pub(crate) async fn run(
                         "Background update check: newer version available"
                     );
                     let latest = update.latest_version;
-                    app.pending_update_version = Some(latest.clone());
-                    // The full TUI shows this on the welcome screen, which minimal has none of
-                    // Commit a one-line update notice into native scrollback instead
-                    // `app`, not `term_state`: the mode can switch at runtime
-                    if app.screen_mode.is_minimal() {
-                        dispatch::commit_minimal_update_notice(&mut app, &latest);
+                    // A manager-owned install is only told the command: ctrl+u must not restart for it.
+                    // The full TUI shows this on the welcome screen, which minimal has none of: commit a
+                    // one-line notice into native scrollback instead (`app`, not `term_state`: the mode can
+                    // switch at runtime).
+                    let minimal = app.screen_mode.is_minimal();
+                    if let Some(command) = update.manual_command {
+                        if minimal {
+                            dispatch::commit_minimal_manual_update_notice(&mut app, &latest, &command);
+                        }
+                        app.manual_update = Some((latest.clone(), command));
+                    } else {
+                        app.pending_update_version = Some(latest.clone());
+                        if minimal {
+                            dispatch::commit_minimal_update_notice(&mut app, &latest);
+                        }
                     }
                     presenter.request(false);
                 }
@@ -3732,6 +3776,7 @@ pub(crate) async fn run(
                                                 plan_review_restoring: effects::plan_review_restoring(
                                                     resp.meta.as_ref(),
                                                 ),
+                                                reload_owed: super::folder_trust_reload::owed_in_meta(resp.meta.as_ref()),
                                             });
                                         }
                                         Err(e) => {
@@ -3744,6 +3789,7 @@ pub(crate) async fn run(
                                                 scheduler_background_loops: None,
                                                 reported_permission_mode: None,
                                                 plan_review_restoring: false,
+                                                reload_owed: false,
                                             });
                                         }
                                     }
@@ -4127,12 +4173,17 @@ pub(super) async fn finish_loop_run(
 ) -> RunResult {
     flush_pending_stall(stall_rollup);
     if let Some(left) = app.cancelled_sign_in.take()
-        && let Some(provider) = left.provider
+        && let crate::app::app_view::SignInKind::Subscription(provider) = left.provider
         && let Ok(store) = fuigo_shell::auth::subscription::default_store()
     {
         // Aborting the task is not enough: an approved code may already be in its exchange (R-197)
         store.supersede_sign_ins(provider);
     }
+    // A Flux key already minted in a running exchange is saved before the runtime goes away.
+    fuigo_shell::auth::flux_signin::wait_for_exchanges(
+        fuigo_shell::auth::flux_signin::EXCHANGE_QUIT_WAIT,
+    )
+    .await;
     settle_started_mode_saves(tasks, app).await;
     finish_run(app)
 }
@@ -4301,6 +4352,17 @@ async fn drain_and_process(
             live_events =
                 super::xt_filter::filter_with_fragment_wait(xt_filter, live_events, input_rx).await;
         }
+    }
+
+    // Over SSH the connect could not know the terminal draws images; once its XTVERSION reply says so, tell the agent
+    if xt_filter.previews_turned_on()
+        && let Ok(params) = serde_json::value::RawValue::from_string("{}".to_owned())
+    {
+        let notice = agent_client_protocol::ExtNotification::new(
+            fuigo_shell::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD,
+            params.into(),
+        );
+        let _ = fuigo_acp_lib::acp_send(notice, &app.acp_tx).await;
     }
 
     // The /gboom game tracks keys by press/release, so it needs the release events that `coalesce_rapid_keys` strips (and it never pastes)
@@ -6302,6 +6364,7 @@ mod tests {
                     scheduler_background_loops: None,
                     reported_permission_mode: None,
                     plan_review_restoring: false,
+                    reload_owed: false,
                 }],
             },
         );
@@ -6403,6 +6466,7 @@ mod tests {
                         scheduler_background_loops: None,
                         reported_permission_mode: None,
                         plan_review_restoring: restoring,
+                        reload_owed: false,
                     }],
                 },
             );
@@ -6516,6 +6580,7 @@ mod tests {
                             scheduler_background_loops: None,
                             reported_permission_mode: None,
                             plan_review_restoring: false,
+                            reload_owed: false,
                         }],
                     },
                 )
@@ -6666,6 +6731,7 @@ mod tests {
                     scheduler_background_loops: None,
                     reported_permission_mode: None,
                     plan_review_restoring: false,
+                    reload_owed: false,
                 }],
             },
         );
@@ -6684,6 +6750,52 @@ mod tests {
         );
         assert_eq!(sends(&released), 1);
         assert!(app.agents[&id].session.pending_prompts.is_empty());
+    }
+
+    /// A folder-trust grant made while the connection was down is owed to the reloaded session: the reconnect load's
+    /// answer says so, and the reload is taken up as after a first load.
+    #[test]
+    fn a_reconnect_load_that_owes_a_folder_trust_reload_takes_it_up() {
+        let mut app = crate::app::app_view::tests::test_app();
+        dispatch::dispatch(Action::LoadSession("sess-1".into(), None, false), &mut app);
+        let ActiveView::Agent(id) = app.active_view else {
+            panic!("tab")
+        };
+        assert!(
+            app.agents[&id].session.session_id.is_some(),
+            "premise: the tab shows its session"
+        );
+        app.agents.get_mut(&id).unwrap().begin_session_reload(7);
+        app.reconnect_pending = true;
+        let _ = finish_reconnect(
+            &mut app,
+            7,
+            &[id],
+            ReinitOutcome {
+                init_ok: true,
+                loads: vec![AgentLoadOutcome {
+                    agent_id: id,
+                    success: true,
+                    running_prompt_id: None,
+                    scheduler_background_loops: None,
+                    reported_permission_mode: None,
+                    plan_review_restoring: false,
+                    reload_owed: true,
+                }],
+            },
+        );
+        assert!(
+            app.agents[&id].folder_trust_reload.is_some(),
+            "the reload the grant owes is taken up"
+        );
+        // The session is idle, so the reload starts now: its close request is sent.
+        assert!(
+            app.pending_effects.iter().any(|e| matches!(
+                e,
+                crate::app::actions::Effect::FolderTrustClose { agent_id, .. } if *agent_id == id
+            )),
+            "the owed reload sends its close request"
+        );
     }
 
     // ── reconnect_restore_outcome ────────────────────────────────────────
@@ -7036,7 +7148,7 @@ mod tests {
             if let Some(agent) = app.agents.get_mut(&id) {
                 agent
                     .inline_media_ids
-                    .insert(std::path::PathBuf::from("/tmp/media.png"), 5);
+                    .insert(std::path::PathBuf::from("/tmp/media.png").into(), 5);
                 agent.last_placed_ids.insert(5);
             }
         };

@@ -687,3 +687,38 @@ fn retyped_same_text_is_still_glob() {
         "dirty editor is a glob even when text matches pre-fill"
     );
 }
+
+/// A session reload replaces the connection a card was asked on, so its answer has nowhere to go; the agent asks again
+/// for the ones still pending once the session is loaded. The reload drops the dead card.
+#[test]
+fn a_session_reload_drops_the_cards_of_the_connection_it_replaces() {
+    let mut app = test_app_with_agent();
+    let _rx = enqueue_permission_with_enable_always_approve(&mut app);
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    assert_eq!(agent.permission_queue.len(), 1, "premise: a card is up");
+    agent.begin_session_reload(1);
+    assert!(agent.permission_queue.is_empty(), "the dead card is gone");
+}
+
+/// The draft a permission card displaced comes back when a session reload drops the card, and is still there once the
+/// reload has finished.
+#[test]
+fn a_session_reload_gives_back_the_draft_a_dropped_card_displaced() {
+    let mut app = test_app_with_agent();
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    agent.prompt.set_text("half-typed draft");
+    // What a permission enqueue does: take the composer's text and blank it.
+    agent.permission_stashed_prompt = Some(agent.prompt.stash());
+    agent.prompt.set_text("");
+    let _rx = enqueue_permission_with_enable_always_approve(&mut app);
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    agent.begin_session_reload(1);
+    assert_eq!(agent.prompt.text(), "half-typed draft", "the draft is back");
+    assert!(agent.permission_stashed_prompt.is_none());
+    let _ = agent.finish_session_reload(1, true);
+    assert_eq!(
+        agent.prompt.text(),
+        "half-typed draft",
+        "the finished reload keeps it"
+    );
+}

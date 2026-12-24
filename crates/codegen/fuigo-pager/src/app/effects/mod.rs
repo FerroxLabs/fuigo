@@ -2,6 +2,7 @@
 //! This module takes [`Effect`] values produced by [`super::dispatch`] and spawns them as async tasks on a [`JoinSet`].
 //! When tasks complete, the event loop converts their output into [`TaskResult`] and feeds it back through dispatch.
 mod helpers;
+pub(super) mod flux_signin;
 pub(super) mod subscription_signin;
 use fuigo_shell::sampling::error::acp_error_text;
 use super::actions;
@@ -162,8 +163,11 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
-                    match send_logout(&tx).await {
-                        Ok(()) => TaskResult::LogoutComplete,
+                    match send_logout(&tx, false).await {
+                        Ok(None) => TaskResult::LogoutComplete,
+                        Ok(Some(outcome)) => {
+                            TaskResult::FluxRevoked { outcome, logged_out: true }
+                        }
                         Err(error) => TaskResult::LogoutFailed { error },
                     }
                 });
@@ -201,7 +205,7 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             let abort_handle = tasks
                 .spawn(async move {
-                    if let Err(error) = send_logout(&tx).await {
+                    if let Err(error) = send_logout(&tx, true).await {
                         return TaskResult::AuthFailed { request_seq, error };
                     }
                     send_authenticate(&tx, request_seq, method_id, use_oauth, false)
@@ -238,7 +242,7 @@ pub(crate) fn execute(
             tasks
                 .spawn(async move {
                     if let Some(ref sid) = preferred_for_preflight {
-                        let session_cwd_str = session_cwd.to_string_lossy();
+                        let session_cwd_str = fuigo_paths::path_key(&session_cwd);
                         if let Err(e) = crate::app::session_startup::ensure_session_id_available(
                             sid,
                             &session_cwd_str,
@@ -397,7 +401,7 @@ pub(crate) fn execute(
                     let session_cwd = created.session_cwd;
                     let copy_notice = created.copy_notice;
                     if let Some(ref sid) = preferred_session_id {
-                        let session_cwd_str = session_cwd.to_string_lossy();
+                        let session_cwd_str = fuigo_paths::path_key(&session_cwd);
                         if let Err(e) = crate::app::session_startup::ensure_session_id_available(
                             sid,
                             &session_cwd_str,
@@ -695,7 +699,7 @@ pub(crate) fn execute(
             tasks
                 .spawn(async move {
                     let mut params = serde_json::json!({
-                    "cwd": cwd.to_string_lossy(),
+                    "cwd": fuigo_paths::path_key(&cwd),
                     "limit": 30,
                     "headless": headless_policy.as_wire_str(),
                 });
@@ -825,7 +829,7 @@ pub(crate) fn execute(
             tasks
                 .spawn(async move {
                     let params = serde_json::json!({
-                    "cwd": cwd.to_string_lossy(),
+                    "cwd": fuigo_paths::path_key(&cwd),
                     "limit": 30,
                     "headless": fuigo_shell::session::unified_list::HeadlessPolicy::Exclude
                         .as_wire_str(),
@@ -1121,7 +1125,7 @@ pub(crate) fn execute(
                             }),
                         )
                     };
-                    let cwd_str = target_cwd.to_string_lossy().to_string();
+                    let cwd_str = fuigo_paths::path_key(&target_cwd);
                     match restore_session_with_storage(
                             &registry_client,
                             &storage_client,
@@ -1721,7 +1725,7 @@ pub(crate) fn execute(
             tasks
                 .spawn(async move {
                     let params = serde_json::json!({
-                    "cwd": cwd.to_string_lossy(),
+                    "cwd": fuigo_paths::path_key(&cwd),
                     "filter_session_id": session_id,
                 });
                     let req = acp::ExtRequest::new(
@@ -2464,6 +2468,16 @@ pub(crate) fn execute(
             });
             meta.auth_abort_handle = Some((request_seq, abort_handle));
         }
+        Effect::FluxSignIn { request_seq } => {
+            let tx = acp_tx.clone();
+            let abort_handle =
+                tasks.spawn(async move { flux_signin::run(&tx, request_seq).await });
+            meta.auth_abort_handle = Some((request_seq, abort_handle));
+        }
+        Effect::FluxSignOut => {
+            let tx = acp_tx.clone();
+            tasks.spawn(async move { flux_signin::sign_out(&tx).await });
+        }
         Effect::SubscriptionSignOut { provider } => {
             let tx = acp_tx.clone();
             tasks.spawn(async move { subscription_signin::sign_out(&tx, provider).await });
@@ -2472,7 +2486,8 @@ pub(crate) fn execute(
             let abort_handle = tasks.spawn(async move {
                 let mut auth_url = None;
                 for _ in 0..200 {
-                    auth_url = subscription_signin::published_url(request_seq);
+                    auth_url = flux_signin::published_url(request_seq)
+                        .or_else(|| subscription_signin::published_url(request_seq));
                     if auth_url.is_some() {
                         break;
                     }
@@ -3726,6 +3741,7 @@ pub(crate) fn execute(
                                 &info,
                                 title.as_deref(),
                                 show_resolved_model,
+                                format_auth_method(is_api_key_auth, api_key_env_set),
                             );
                             TaskResult::SessionInfoComplete {
                                 agent_id,
@@ -3756,7 +3772,7 @@ pub(crate) fn execute(
                             actions::RenameSessionRequest::for_rename(
                                 session_id.0.to_string(),
                                 title.clone(),
-                                cwd.to_string_lossy().to_string(),
+                                fuigo_paths::path_key(&cwd),
                                 kind,
                             ),
                         )
@@ -3792,7 +3808,7 @@ pub(crate) fn execute(
                             &tx,
                             actions::RenameSessionRequest::for_reset(
                                 session_id.0.to_string(),
-                                cwd.to_string_lossy().to_string(),
+                                fuigo_paths::path_key(&cwd),
                                 kind,
                             ),
                         )
@@ -4463,7 +4479,7 @@ pub(crate) fn execute(
                             .expect("serialize rewind/points params")
                             .into(),
                     );
-                    match acp_send(request, &tx).await {
+                    match acp_send_bounded(request, &tx, "Loading rewind points").await {
                         Ok(resp) => {
                             let wrapper: serde_json::Value = serde_json::from_str(
                                     resp.0.get(),
@@ -4489,6 +4505,7 @@ pub(crate) fn execute(
                                     TaskResult::RewindPointsLoaded {
                                         agent_id,
                                         points: r.rewind_points,
+                                        undo_available: r.undo_available,
                                     }
                                 }
                                 Err(e) => {
@@ -4515,6 +4532,7 @@ pub(crate) fn execute(
             mode,
             force,
             approved,
+            keep,
         } => {
             let tx = acp_tx.clone();
             tasks
@@ -4528,12 +4546,19 @@ pub(crate) fn execute(
                                     mode,
                                     force,
                                     &approved,
+                                    &keep,
                                 ),
                             )
                             .expect("serialize rewind/execute params")
                             .into(),
                     );
-                    match acp_send(request, &tx).await {
+                    // The dry run has a deadline; a real rewind is never abandoned while it changes files.
+                    let sent = if force {
+                        acp_send(request, &tx).await
+                    } else {
+                        acp_send_bounded(request, &tx, "Checking files for rewind").await
+                    };
+                    match sent {
                         Ok(resp) => {
                             let wrapper: serde_json::Value = serde_json::from_str(
                                     resp.0.get(),
@@ -4566,6 +4591,59 @@ pub(crate) fn execute(
                                 error: sanitize_user_error(&acp_error_text(&e)),
                             }
                         }
+                    }
+                });
+        }
+        Effect::RewindUndo {
+            agent_id,
+            session_id,
+            run,
+        } => {
+            let tx = acp_tx.clone();
+            tasks
+                .spawn(async move {
+                    let params = serde_json::json!({
+                        "sessionId": session_id.0.as_ref(),
+                        "run": run,
+                    });
+                    let raw = match serde_json::value::to_raw_value(&params) {
+                        Ok(raw) => raw,
+                        Err(e) => {
+                            return TaskResult::RewindUndoFailed {
+                                agent_id,
+                                error: e.to_string(),
+                            };
+                        }
+                    };
+                    let request = acp::ExtRequest::new("fuigo/rewind/undo", raw.into());
+                    match acp_send(request, &tx).await {
+                        Ok(resp) => {
+                            let wrapper: serde_json::Value = serde_json::from_str(
+                                    resp.0.get(),
+                                )
+                                .unwrap_or_default();
+                            let result_val = wrapper
+                                .get("result")
+                                .cloned()
+                                .unwrap_or(wrapper.clone());
+                            match serde_json::from_value::<
+                                crate::views::rewind::RewindUndoResponse,
+                            >(result_val) {
+                                Ok(response) => TaskResult::RewindUndoComplete {
+                                    agent_id,
+                                    run,
+                                    response,
+                                },
+                                Err(e) => TaskResult::RewindUndoFailed {
+                                    agent_id,
+                                    error: format!("invalid response: {e}"),
+                                },
+                            }
+                        }
+                        Err(e) => TaskResult::RewindUndoFailed {
+                            agent_id,
+                            error: sanitize_user_error(&acp_error_text(&e)),
+                        },
                     }
                 });
         }
@@ -4656,7 +4734,7 @@ pub(crate) fn execute(
             tasks
                 .spawn(async move {
                     let sid_str = parent_session_id.0.to_string();
-                    let parent_cwd_str = parent_cwd.to_string_lossy().into_owned();
+                    let parent_cwd_str = fuigo_paths::path_key(&parent_cwd);
                     if let Some(ref nid) = new_session_id
                         && let Err(e) = crate::app::session_startup::ensure_session_id_available(
                             nid,
@@ -4731,7 +4809,7 @@ pub(crate) fn execute(
                 .spawn(async move {
                     let info = fuigo_shell::session::info::Info {
                         id: session_id,
-                        cwd: cwd.to_string_lossy().to_string(),
+                        cwd: fuigo_paths::path_key(&cwd),
                     };
                     #[allow(clippy::disallowed_methods, reason = "read-only: reads summary.json for the session title")]
                     let path = fuigo_shell::session::persistence::session_dir(&info)
@@ -5187,11 +5265,14 @@ fn session_info_fields(
     info: &SessionInfoResponse,
     title: Option<&str>,
     show_resolved_model: bool,
+    auth_method: &str,
 ) -> Vec<SessionInfoField> {
     session_info_fields_with_sandbox_warning(
         info,
         title,
         show_resolved_model,
+        auth_method,
+        fuigo_sandbox::command_network_restricted(),
         fuigo_sandbox::unavailable_warning().as_deref(),
     )
 }
@@ -5201,6 +5282,8 @@ fn session_info_fields_with_sandbox_warning(
     info: &SessionInfoResponse,
     title: Option<&str>,
     show_resolved_model: bool,
+    auth_method: &str,
+    network_restricted: bool,
     sandbox_warning: Option<&str>,
 ) -> Vec<SessionInfoField> {
     let mut fields = Vec::new();
@@ -5220,11 +5303,16 @@ fn session_info_fields_with_sandbox_warning(
         fuigo_version::display_version(fuigo_update::channel_label()),
         false,
     );
+    push("Auth method", auth_method.to_string(), false);
     push("Session ID", info.session_id.to_string(), false);
     if let Some(id) = info.data.conversation_id.as_deref().filter(|id| !id.is_empty()) {
         push("Conversation ID", id.to_string(), false);
     }
-    push("Working directory", info.cwd.to_string(), false);
+    push(
+        "Working directory",
+        fuigo_paths::path_from_key(&info.cwd).display().to_string(),
+        false,
+    );
     let model = info.data.model.as_deref().unwrap_or("unknown");
     let model_display = fuigo_shell::session::model_display_name(
         info.data.model_display_name.as_deref(),
@@ -5247,6 +5335,11 @@ fn session_info_fields_with_sandbox_warning(
     if let Some(warning) = sandbox_warning {
         push("Sandbox warning", warning.to_string(), false);
     }
+    push(
+        "Command network",
+        if network_restricted { "restricted by sandbox" } else { "not restricted" }.to_string(),
+        true,
+    );
     push("Turn", info.data.turn_index.to_string(), true);
     let ctx = &info.data.context;
     push(
@@ -5266,17 +5359,14 @@ fn format_session_info(
     is_api_key_auth: bool,
     api_key_env_set: bool,
 ) -> String {
-    let auth_lines = format_auth_lines(is_api_key_auth, api_key_env_set);
+    let auth_method = format_auth_method(is_api_key_auth, api_key_env_set);
     let mut out = String::new();
-    for field in session_info_fields(info, title, show_resolved_model) {
+    for field in session_info_fields(info, title, show_resolved_model, auth_method) {
         out.push_str("  ");
         out.push_str(field.label);
         out.push_str(": ");
         out.push_str(&field.value);
         out.push('\n');
-        if field.label == "Shell version" {
-            out.push_str(&auth_lines);
-        }
     }
     out.truncate(out.trim_end_matches('\n').len());
     out
@@ -5284,18 +5374,12 @@ fn format_session_info(
 /// Auth section for `/session-info`: active login method.
 ///
 /// This reflects the process login / ACP auth method, not per-model sampling credentials (a model `api_key`/`env_key` can still own the turn).
-fn format_auth_lines(is_api_key_auth: bool, api_key_env_set: bool) -> String {
-    if is_api_key_auth {
-        let method = if api_key_env_set {
-            "  Auth method: API key (FUIGO_API_KEY)\n"
-        } else {
-            "  Auth method: API key\n"
-        };
-        return format!(
-            "{method}"
-        );
+fn format_auth_method(is_api_key_auth: bool, api_key_env_set: bool) -> &'static str {
+    match (is_api_key_auth, api_key_env_set) {
+        (true, true) => "API key (FUIGO_API_KEY)",
+        (true, false) => "API key",
+        (false, _) => "OAuth",
     }
-    String::from("  Auth method: OAuth\n")
 }
 /// Build the single text content block for a plain `Effect::SendPrompt`.
 ///
@@ -5347,6 +5431,7 @@ pub(crate) fn rewind_execute_params(
     mode: crate::views::rewind::RewindScope,
     force: bool,
     approved: &[String],
+    keep: &[String],
 ) -> serde_json::Value {
     let mut params = serde_json::json!({
         "sessionId": session_id,
@@ -5356,6 +5441,7 @@ pub(crate) fn rewind_execute_params(
     });
     if force {
         params["approvedConflicts"] = serde_json::json!(approved);
+        params["keepConflicts"] = serde_json::json!(keep);
     }
     params
 }

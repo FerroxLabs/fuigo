@@ -2473,3 +2473,168 @@ async fn t2_hub_project_discovery_follows_folder_trust() {
         "trusted: the project AGENTS.md is read, got {files}"
     );
 }
+/// A session-bound caller may only act on its own session through the per-session RPCs.
+#[tokio::test]
+async fn dispatch_session_rpcs_reject_a_target_other_than_the_bound_session() {
+    let handle = make_handle();
+    let handler = WorkspaceRpcHandler::new(handle.clone());
+    let cases = [
+        ("workspace.list_background_tasks", serde_json::json!({})),
+        ("workspace.tasks_snapshot", serde_json::json!({})),
+        ("workspace.kill_task", serde_json::json!({"task_id": "t"})),
+        (
+            "workspace.delete_scheduled_task",
+            serde_json::json!({"task_id": "t"}),
+        ),
+        ("workspace.list_todos", serde_json::json!({})),
+        (
+            "workspace.begin_prompt",
+            serde_json::json!({"prompt_index": 0}),
+        ),
+        (
+            "workspace.end_prompt",
+            serde_json::json!({"prompt_index": 0}),
+        ),
+        ("workspace.get_rewind_points", serde_json::json!({})),
+        ("workspace.tool_definitions", serde_json::json!({})),
+        (
+            "workspace.rewind_to",
+            serde_json::json!({"target_prompt_index": 0}),
+        ),
+    ];
+    for (method, mut params) in cases {
+        params["session_id"] = serde_json::json!("main");
+        let result = handler.dispatch(method, params, Some("other")).await;
+        assert!(
+            matches!(result, Err(WorkspaceError::Unauthorized { .. })),
+            "{method}: got {result:?}"
+        );
+    }
+}
+/// A replaced file is swapped in whole, never truncated in place first.
+#[cfg(unix)]
+#[tokio::test]
+async fn dispatch_put_files_replaces_an_existing_file_instead_of_truncating_it() {
+    use std::os::unix::fs::MetadataExt;
+    let handle = make_handle();
+    let root = handle.root_cwd().unwrap();
+    let path = root.join("existing.txt");
+    std::fs::write(&path, "old contents").unwrap();
+    let before = std::fs::metadata(&path).unwrap().ino();
+    let handler = WorkspaceRpcHandler::new(handle);
+    let params =
+        serde_json::json!({"files": [{"path": "existing.txt", "content": "new contents"}]});
+    let result = handler
+        .dispatch("workspace.put_files", params, None)
+        .await
+        .expect("dispatch should succeed");
+    let res: PutFilesRes = serde_json::from_value(result).unwrap();
+    assert!(res.results[0].ok, "{:?}", res.results[0].error);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new contents");
+    assert_ne!(
+        std::fs::metadata(&path).unwrap().ino(),
+        before,
+        "the old file was rewritten in place"
+    );
+}
+/// A read past the server read cap is refused with the size, never cut short (or cut inside a character).
+#[tokio::test]
+async fn dispatch_get_files_refuses_a_read_past_the_read_cap() {
+    let handle = make_handle();
+    let root = handle.root_cwd().unwrap();
+    let cap = crate::file_system::MAX_READ_BYTES as usize;
+    // A two-byte character straddles the cap
+    let mut body = "a".repeat(cap - 1);
+    body.push('é');
+    body.push_str("tail");
+    std::fs::write(root.join("big.txt"), &body).unwrap();
+    let handler = WorkspaceRpcHandler::new(handle);
+    for params in [
+        serde_json::json!({"files": [{"path": "big.txt"}]}),
+        serde_json::json!({"files": [{"path": "big.txt", "offset": 0, "length": cap + 5}]}),
+    ] {
+        let result = handler
+            .dispatch("workspace.get_files", params, None)
+            .await
+            .expect("dispatch should succeed");
+        let res: GetFilesRes = serde_json::from_value(result).unwrap();
+        let got = &res.results[0];
+        assert_eq!(got.size, Some(body.len() as u64));
+        assert!(got.content.is_none(), "a capped read returned content");
+        assert!(
+            got.error
+                .as_deref()
+                .is_some_and(|e| e.contains("request a range")),
+            "{:?}",
+            got.error
+        );
+    }
+    // A plain ASCII file past the cap is refused too, never returned cut short
+    std::fs::write(root.join("ascii.txt"), "a".repeat(cap + 10)).unwrap();
+    let result = handler
+        .dispatch(
+            "workspace.get_files",
+            serde_json::json!({"files": [{"path": "ascii.txt"}]}),
+            None,
+        )
+        .await
+        .expect("dispatch should succeed");
+    let res: GetFilesRes = serde_json::from_value(result).unwrap();
+    assert!(
+        res.results[0].content.is_none(),
+        "a cut-short file was returned"
+    );
+    let ranged =
+        serde_json::json!({"files": [{"path": "big.txt", "offset": cap - 1, "length": 6}]});
+    let result = handler
+        .dispatch("workspace.get_files", ranged, None)
+        .await
+        .expect("dispatch should succeed");
+    let res: GetFilesRes = serde_json::from_value(result).unwrap();
+    assert_eq!(res.results[0].content.as_deref(), Some("étail"));
+}
+
+#[tokio::test]
+async fn dispatch_fs_read_file_refuses_a_whole_read_past_the_cap() {
+    let handle = make_handle();
+    let root = handle.root_cwd().unwrap();
+    let size = crate::file_system::MAX_READ_BYTES + 1;
+    std::fs::write(root.join("huge.txt"), "a".repeat(size as usize)).unwrap();
+    let handler = WorkspaceRpcHandler::new(handle);
+    let err = handler
+        .dispatch(
+            "workspace.fs_read_file",
+            serde_json::json!({"path": root.join("huge.txt")}),
+            None,
+        )
+        .await
+        .expect_err("a cut file must not look whole")
+        .to_string();
+    assert!(
+        err.contains(&size.to_string()) && err.contains("request a range"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_get_files_past_the_cap_still_answers_if_none_match() {
+    let handle = make_handle();
+    let root = handle.root_cwd().unwrap();
+    let body = "a".repeat(crate::file_system::MAX_READ_BYTES as usize + 1);
+    std::fs::write(root.join("huge.txt"), &body).unwrap();
+    let hash = test_sha256(body.as_bytes());
+    let handler = WorkspaceRpcHandler::new(handle);
+    for (etag, unchanged) in [(hash.clone(), true), ("0".repeat(64), false)] {
+        let params = serde_json::json!({"files": [{"path": "huge.txt", "if_none_match": etag}]});
+        let result = handler
+            .dispatch("workspace.get_files", params, None)
+            .await
+            .expect("dispatch should succeed");
+        let res: GetFilesRes = serde_json::from_value(result).unwrap();
+        let got = &res.results[0];
+        assert_eq!(got.matched, unchanged, "{:?}", got.error);
+        assert_eq!(got.hash.as_deref(), Some(hash.as_str()));
+        assert!(got.content.is_none());
+        assert_eq!(got.error.is_none(), unchanged);
+    }
+}

@@ -595,6 +595,14 @@ fn build_server_provider(client: OtelClientInfo, config: OtelLayerConfig) -> Sdk
     }
     provider.build()
 }
+/// Longest an exit waits for the last spans to go out, as for the external stream: an endpoint that accepts and never
+/// answers must not hold the exit for the SDK's own five seconds.
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn shutdown_provider(provider: &SdkTracerProvider) -> opentelemetry_sdk::error::OTelSdkResult {
+    provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
+}
+
 /// Flush and shut down the global tracer provider and the external OTEL stream.
 ///
 /// Prefer [`OtelGuard`] for normal code paths.
@@ -603,7 +611,7 @@ fn build_server_provider(client: OtelClientInfo, config: OtelLayerConfig) -> Sdk
 pub fn shutdown_otel() {
     crate::external::shutdown();
     if let Some(provider) = TRACER_PROVIDER.get()
-        && let Err(e) = provider.shutdown()
+        && let Err(e) = shutdown_provider(provider)
     {
         tracing::debug!("[otel] Failed to shutdown tracer provider: {}", e);
     }
@@ -670,6 +678,35 @@ mod tests {
         assert_eq!(
             bearer_refused_for(&checked, "http://127.0.0.1:4318/v1/traces", ""),
             None
+        );
+    }
+    #[derive(Debug)]
+    struct NeverAnswers;
+    impl opentelemetry_sdk::trace::SpanExporter for NeverAnswers {
+        async fn export(
+            &self,
+            _: Vec<opentelemetry_sdk::trace::SpanData>,
+        ) -> opentelemetry_sdk::error::OTelSdkResult {
+            // Holds the export thread, as the blocking HTTP client does while it waits for an answer.
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            Ok(())
+        }
+    }
+    /// An export that gets no answer holds the exit for the short bound only.
+    #[test]
+    fn an_endpoint_that_never_answers_does_not_hold_the_exit() {
+        use opentelemetry::trace::Tracer as _;
+        let provider = SdkTracerProvider::builder()
+            .with_batch_exporter(NeverAnswers)
+            .build();
+        provider.tracer("test").in_span("span", |_| {});
+        let started = std::time::Instant::now();
+        let result = shutdown_provider(&provider);
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "the export cannot have finished");
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "exit held for {elapsed:?}"
         );
     }
     struct NoAuth;

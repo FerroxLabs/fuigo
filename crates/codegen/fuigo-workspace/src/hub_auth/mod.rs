@@ -105,7 +105,7 @@ fn read_auth_entry(path: &Path) -> anyhow::Result<(String, AuthEntry)> {
         );
     }
 
-    let content = std::fs::read_to_string(path)
+    let content = fuigo_secrets::in_place::read(path)
         .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path.display()))?;
     let entries: BTreeMap<String, AuthEntry> = serde_json::from_str(&content)
         .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))?;
@@ -138,6 +138,73 @@ enum OidcProviderKind {
 struct StoredLogin {
     scope_key: String,
     generation: Option<String>,
+    /// Every refresh token this process has held for the login, oldest first. `Some` only for the proactive provider,
+    /// which uses it to tell its own earlier writes (disk lags this process) from a sibling's rotation (disk is ahead).
+    chain: Option<RefreshChain>,
+}
+
+type RefreshChain = Arc<parking_lot::Mutex<Vec<String>>>;
+
+/// What a sibling process wrote to `auth.json` for this login.
+pub(crate) struct DiskTokens {
+    pub(crate) access_token: String,
+    pub(crate) refresh_token: String,
+    pub(crate) expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The stored login the proactive provider reads before an exchange, and after one is rejected.
+#[derive(Clone)]
+pub struct AuthDisk {
+    path: PathBuf,
+    login: StoredLogin,
+}
+
+impl AuthDisk {
+    /// Record a refresh token this process now holds (seed, or the IdP's rotation).
+    pub(crate) fn note(&self, refresh_token: &str) {
+        if let Some(chain) = &self.login.chain {
+            let mut chain = chain.lock();
+            if !chain.iter().any(|t| t == refresh_token) {
+                chain.push(refresh_token.to_owned());
+            }
+        }
+    }
+
+    /// The login's tokens on disk when a refresh token this process never held is stored there: a sibling rotated it.
+    /// Reads without the lock, as the writer reads: a store being rewritten in place still yields a whole record
+    /// (an unparseable one is "nothing new").
+    pub(crate) fn read_foreign(&self) -> Option<DiskTokens> {
+        let raw: serde_json::Value =
+            serde_json::from_str(&fuigo_secrets::in_place::read(&self.path).ok()?).ok()?;
+        let entry = raw.get(&self.login.scope_key)?.as_object()?;
+        if entry
+            .get("login_generation")
+            .and_then(serde_json::Value::as_str)
+            != self.login.generation.as_deref()
+        {
+            return None;
+        }
+        let refresh_token = entry.get("refresh_token")?.as_str()?;
+        if self
+            .login
+            .chain
+            .as_ref()?
+            .lock()
+            .iter()
+            .any(|t| t == refresh_token)
+        {
+            return None;
+        }
+        Some(DiskTokens {
+            access_token: entry.get("key")?.as_str()?.to_owned(),
+            refresh_token: refresh_token.to_owned(),
+            expires_at: entry
+                .get("expires_at")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&chrono::Utc)),
+        })
+    }
 }
 
 /// Refreshed tokens that could not be written to `auth.json` (lock timeout or I/O error): the newest unsaved event, if any.
@@ -257,12 +324,20 @@ fn build_oidc_provider(
         anyhow::anyhow!("auth entry has no oidc_client_id — cannot refresh expired tokens")
     })?;
 
-    let login = StoredLogin {
+    let mut login = StoredLogin {
         scope_key,
         generation: entry.login_generation.clone(),
+        chain: None,
     };
 
     if refresh_cfg.enabled {
+        login.chain = Some(Arc::new(parking_lot::Mutex::new(vec![
+            refresh_token.clone(),
+        ])));
+        let disk = AuthDisk {
+            path: auth_path.clone(),
+            login: login.clone(),
+        };
         return Ok((
             Arc::new(ProactiveOidcAuthProvider::new(ProactiveOidcParams {
                 access_token: entry.key.clone(),
@@ -273,6 +348,7 @@ fn build_oidc_provider(
                 expires_at: entry.expires_at,
                 refresh: refresh_cfg.clone(),
                 on_refresh: Some(persist_on_refresh(auth_path, login)),
+                disk: Some(disk),
             })),
             OidcProviderKind::Proactive,
         ));
@@ -377,6 +453,7 @@ pub(crate) fn write_refreshed_token(
         &StoredLogin {
             scope_key: scope_key.to_owned(),
             generation: None,
+            chain: None,
         },
         event,
         AUTH_LOCK_TIMEOUT,
@@ -401,7 +478,7 @@ fn write_refreshed_token_within(
         );
     };
 
-    let content = match std::fs::read_to_string(path) {
+    let content = match fuigo_secrets::in_place::read(path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             tracing::debug!("auth.json removed; keeping refreshed token in memory only");
@@ -430,7 +507,30 @@ fn write_refreshed_token_within(
     // Never roll disk back to an older token
     // Each refresh persists on its own thread and a sibling shell writes the same file, so writes can arrive out of order
     // The loser would replace a live refresh token with a spent one and guarantee a future `invalid_grant`
-    if let Some(new_expiry) = event.expires_at
+    if let Some(chain) = &login.chain {
+        // A refresh token this process never held is a sibling's rotation; one it held later than the event's (a retried
+        // save landing after a newer write) is newer. The chain is oldest first.
+        if let Some(disk_refresh) = obj.get("refresh_token").and_then(serde_json::Value::as_str) {
+            let chain = chain.lock();
+            let Some(disk_at) = chain.iter().position(|t| t == disk_refresh) else {
+                tracing::debug!(
+                    "auth.json holds a token another process rotated; skipping persist"
+                );
+                return Ok(());
+            };
+            if let Some(event_at) = event
+                .new_refresh_token
+                .as_ref()
+                .and_then(|rt| chain.iter().position(|t| t == rt))
+                && event_at < disk_at
+            {
+                tracing::debug!(
+                    "auth.json already holds a newer token of this process; skipping persist"
+                );
+                return Ok(());
+            }
+        }
+    } else if let Some(new_expiry) = event.expires_at
         && let Some(disk_expiry) = obj
             .get("expires_at")
             .and_then(serde_json::Value::as_str)
@@ -458,18 +558,72 @@ fn write_refreshed_token_within(
         );
     }
 
-    write_json_atomic(path, &raw)?;
+    write_json(path, &raw)?;
     tracing::info!(path = %path.display(), "persisted refreshed token to auth.json");
     Ok(())
 }
 
+/// Write `auth.json` the way fuigo-shell's store writer does (this crate sits below fuigo-shell, so it cannot call it;
+/// the lock is the same flock on the same `auth.json.lock`, taken by the caller): atomically, so every reader finds a
+/// whole JSON store at all times. A regular store is rewritten in place only while a sandboxed session pins it
+/// (`fuigo_secrets::in_place::pin`), or when the atomic write is refused (a sandbox that grants no file beside it).
+fn write_json(path: &Path, value: &serde_json::Value) -> anyhow::Result<()> {
+    write_json_with(path, value, write_json_atomic)
+}
+
+/// [`write_json`] with `atomic` injectable, so the refused case is testable.
+fn write_json_with(
+    path: &Path,
+    value: &serde_json::Value,
+    atomic: fn(&Path, &serde_json::Value) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // lstat: a symlinked store is never granted by a sandbox, and is not written through
+    let regular = path.symlink_metadata().is_ok_and(|meta| meta.is_file());
+    // Held across the rename: a session starting meanwhile waits for the new store
+    let unpinned = fuigo_secrets::in_place::unpinned(path);
+    if regular && unpinned.is_none() && write_json_in_place(path, value).is_ok() {
+        return Ok(());
+    }
+    match atomic(path, value) {
+        Err(e)
+            if regular
+                && e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+        {
+            write_json_in_place(path, value)?;
+            // Saved after all: the copy a refused rename kept would only be a stray credential file
+            let _ = std::fs::remove_file(atomic_tmp_path(path));
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// `fuigo_secrets::in_place::rewrite`; the prior content is restored if it fails.
+fn write_json_in_place(path: &Path, value: &serde_json::Value) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(value)?;
+    let prior = fuigo_secrets::in_place::read(path).ok();
+    fuigo_secrets::in_place::rewrite(path, json.as_bytes()).map_err(|e| {
+        if let Some(prior) = prior {
+            let _ = fuigo_secrets::in_place::rewrite(path, prior.as_bytes());
+        }
+        anyhow::anyhow!("failed to rewrite {}: {e}", path.display())
+    })
+}
+
+/// The temp file [`write_json_atomic`] writes beside `path`.
+fn atomic_tmp_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("json.{}.tmp", std::process::id()))
+}
+
 /// Atomically replace `path`: temp file (0600 on Unix), fsync, then rename.
 /// Avoids the window where a truncate-in-place rewrite would leave auth.json partially written.
+/// The I/O error stays the cause, for [`write_json`] to tell a refusal.
 fn write_json_atomic(path: &Path, value: &serde_json::Value) -> anyhow::Result<()> {
     use std::io::Write;
 
     let json = serde_json::to_string_pretty(value)?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let tmp = atomic_tmp_path(path);
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -479,21 +633,23 @@ fn write_json_atomic(path: &Path, value: &serde_json::Value) -> anyhow::Result<(
         opts.mode(0o600);
     }
 
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| anyhow::anyhow!("failed to open {}: {e}", tmp.display()))?;
+    let mut file = opts.open(&tmp).map_err(|e| {
+        let message = format!("failed to open {}: {e}", tmp.display());
+        anyhow::Error::new(e).context(message)
+    })?;
     file.write_all(json.as_bytes())?;
     file.sync_all()?;
     drop(file);
 
-    #[cfg(windows)]
-    let _ = std::fs::remove_file(path);
-
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(anyhow::anyhow!("failed to replace {}: {e}", path.display()));
-    }
-    Ok(())
+    // `rename` replaces an existing file on every platform. On failure the temp copy is kept: it may hold the only copy of a rotated token
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let message = format!(
+            "failed to replace {} (new contents kept in {}): {e}",
+            path.display(),
+            tmp.display()
+        );
+        anyhow::Error::new(e).context(message)
+    })
 }
 
 /// Build a hub auth provider for `hub_url`. `auth_config` overrides
@@ -735,6 +891,7 @@ mod tests {
                 StoredLogin {
                     scope_key: scope,
                     generation: entry.login_generation,
+                    chain: None,
                 },
             );
             if let Some(generation) = replacement {
@@ -743,7 +900,7 @@ mod tests {
                 raw["oidc"]["login_generation"] = generation.into();
                 raw["oidc"]["key"] = "new-login-access".into();
                 raw["oidc"]["refresh_token"] = "new-login-refresh".into();
-                write_json_atomic(&path, &raw).unwrap();
+                write_json(&path, &raw).unwrap();
             }
             let before = std::fs::read(&path).unwrap();
             persist(&locked_event());
@@ -780,7 +937,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         raw["oidc"]["login_generation"] = "relogin-during-retry".into();
         raw["oidc"]["key"] = "new-login-access".into();
-        write_json_atomic(&path, &raw).unwrap();
+        write_json(&path, &raw).unwrap();
         let before = std::fs::read(&path).unwrap();
         drop(held);
         retry.join().unwrap();
@@ -832,6 +989,105 @@ mod tests {
         assert_eq!(updated["oidc"]["key"], "eyJ.new");
         assert_eq!(updated["oidc"]["refresh_token"], "rt-new");
         assert_eq!(updated["legacy"]["key"], "fuigo-old");
+    }
+
+    /// A refreshed token is saved by a rename: the old file is never written to, so a plain-JSON reader (an older version)
+    /// never meets anything but a whole store.
+    #[test]
+    fn write_refreshed_token_renames_and_never_touches_the_old_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_auth_json(dir.path(), LOCKED_FIXTURE);
+        let old = std::fs::File::open(&path).unwrap();
+        let event = RefreshEvent {
+            access_token: "eyJ.a-much-longer-access".into(),
+            new_refresh_token: Some("rt-long".into()),
+            expires_at: None,
+        };
+        write_refreshed_token(&path, "oidc", &event).unwrap();
+        assert_eq!(std::io::read_to_string(old).unwrap(), LOCKED_FIXTURE);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["oidc"]["refresh_token"], "rt-long");
+    }
+
+    /// While a sandboxed session pins the store, a refreshed token is written into the same file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_refreshed_token_keeps_a_pinned_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_auth_json(dir.path(), LOCKED_FIXTURE);
+        // What `fuigo_secrets::in_place::pin` holds
+        let pin = std::fs::File::open(&path).unwrap();
+        pin.lock_shared().unwrap();
+        let event = RefreshEvent {
+            access_token: "eyJ.n".into(),
+            new_refresh_token: Some("rt-pinned".into()),
+            expires_at: None,
+        };
+        write_refreshed_token(&path, "oidc", &event).unwrap();
+        let raw: serde_json::Value = serde_json::from_reader(&pin).unwrap();
+        assert_eq!(raw["oidc"]["refresh_token"], "rt-pinned");
+    }
+
+    /// The real atomic writer's refusal keeps its error kind, and a refused one rewrites a regular store in place; any
+    /// other failure, and a symlinked store, is left alone.
+    #[test]
+    fn only_a_refused_atomic_write_rewrites_the_store_in_place() {
+        fn fail_with(kind: std::io::ErrorKind) -> anyhow::Result<()> {
+            Err(anyhow::Error::new(std::io::Error::from(kind)).context("failed to open"))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-dir/auth.json");
+        let error = write_json_atomic(&missing, &serde_json::json!({})).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        let path = write_auth_json(dir.path(), LOCKED_FIXTURE);
+        let new = serde_json::json!({"a": 1});
+        write_json_with(&path, &new, |_, _| {
+            fail_with(std::io::ErrorKind::StorageFull)
+        })
+        .unwrap_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), LOCKED_FIXTURE);
+        let refused =
+            |_: &Path, _: &serde_json::Value| fail_with(std::io::ErrorKind::PermissionDenied);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            write_json_with(&link, &new, refused).unwrap_err();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), LOCKED_FIXTURE);
+        }
+        let open = std::fs::File::open(&path).unwrap();
+        // What a refused rename leaves behind
+        std::fs::write(atomic_tmp_path(&path), "{}").unwrap();
+        write_json_with(&path, &new, refused).unwrap();
+        assert!(
+            !atomic_tmp_path(&path).exists(),
+            "the kept temp copy outlived the save"
+        );
+        let seen: serde_json::Value = serde_json::from_reader(open).unwrap();
+        assert_eq!(seen, new, "the same file, rewritten");
+    }
+
+    /// A store left by a killed rewrite (its trailing record complete, the front torn) is read as the new login, and the
+    /// next persist updates that login.
+    #[test]
+    fn a_store_left_by_a_killed_rewrite_is_read_and_refreshed() {
+        let dir = tempfile::tempdir().unwrap();
+        let torn = format!("{{\"oidc\": {{\"ke\u{2}{LOCKED_FIXTURE}\u{3}");
+        let path = write_auth_json(dir.path(), &torn);
+        assert_eq!(read_auth_entry(&path).unwrap().0, "oidc");
+        let event = RefreshEvent {
+            access_token: "eyJ.n".into(),
+            new_refresh_token: Some("rt-after-kill".into()),
+            expires_at: None,
+        };
+        write_refreshed_token(&path, "oidc", &event).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["oidc"]["refresh_token"], "rt-after-kill");
     }
 
     /// With several OIDC entries (personal and enterprise login), the latest `expires_at` wins; the user's fuigo sessions refresh that entry.
@@ -918,6 +1174,103 @@ mod tests {
         assert_eq!(updated["oidc"]["key"], "eyJ.newer");
     }
 
+    /// A failed replace must leave the freshly written temp copy behind: it may be the only copy of the new token.
+    #[test]
+    fn write_json_atomic_keeps_the_temp_file_when_the_replace_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        // A non-empty directory in the way makes the final rename fail on every platform.
+        std::fs::create_dir_all(path.join("occupied")).unwrap();
+        let err = write_json_atomic(&path, &serde_json::json!({"k": "v"})).unwrap_err();
+        assert!(err.to_string().contains("failed to replace"), "{err}");
+        let temps = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(
+            temps, 1,
+            "the temp copy was deleted with the failed replace"
+        );
+    }
+
+    /// With the provider's chain: a disk token this process once held may be advanced even when an intermediate rotation was
+    /// never saved, and a token it never held (a sibling's) is left alone, whatever the access-token expiry.
+    #[test]
+    fn chain_guard_advances_own_tokens_and_leaves_a_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_auth_json(
+            dir.path(),
+            r#"{
+            "oidc": { "key": "eyJ.a", "refresh_token": "rt-1", "oidc_issuer": "https://auth.x.ai", "expires_at": "2099-01-01T00:00:00Z" }
+        }"#,
+        );
+        let chain: RefreshChain = Arc::new(parking_lot::Mutex::new(vec![
+            "rt-1".to_owned(),
+            "rt-2".to_owned(),
+            "rt-3".to_owned(),
+        ]));
+        let login = StoredLogin {
+            scope_key: "oidc".into(),
+            generation: None,
+            chain: Some(chain),
+        };
+        let event = |access: &str, rt: &str| RefreshEvent {
+            access_token: access.into(),
+            new_refresh_token: Some(rt.into()),
+            expires_at: Some("2026-01-01T00:00:00Z".parse().unwrap()),
+        };
+        let wait = std::time::Duration::from_secs(5);
+
+        // rt-2 was never saved (dropped or still retrying); rt-3 may still be written over rt-1
+        write_refreshed_token_within(&path, &login, &event("eyJ.c", "rt-3"), wait).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["oidc"]["refresh_token"], "rt-3");
+
+        // a sibling rotated to rt-x: this process's write is skipped
+        let mut raw = raw;
+        raw["oidc"]["refresh_token"] = "rt-x".into();
+        write_json_atomic(&path, &raw).unwrap();
+        write_refreshed_token_within(&path, &login, &event("eyJ.d", "rt-4"), wait).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["oidc"]["refresh_token"], "rt-x");
+    }
+
+    /// A late write of this process's own older rotation (a retried save) never replaces a newer one already on disk.
+    #[test]
+    fn chain_guard_never_writes_an_older_own_token_over_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_auth_json(
+            dir.path(),
+            r#"{
+            "oidc": { "key": "eyJ.c", "refresh_token": "rt-3", "oidc_issuer": "https://auth.x.ai", "expires_at": "2099-01-01T00:00:00Z" }
+        }"#,
+        );
+        let chain: RefreshChain = Arc::new(parking_lot::Mutex::new(vec![
+            "rt-1".to_owned(),
+            "rt-2".to_owned(),
+            "rt-3".to_owned(),
+        ]));
+        let login = StoredLogin {
+            scope_key: "oidc".into(),
+            generation: None,
+            chain: Some(chain),
+        };
+        let stale = RefreshEvent {
+            access_token: "eyJ.b".into(),
+            new_refresh_token: Some("rt-2".into()),
+            expires_at: Some("2026-01-01T00:00:00Z".parse().unwrap()),
+        };
+        write_refreshed_token_within(&path, &login, &stale, std::time::Duration::from_secs(5))
+            .unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["oidc"]["refresh_token"], "rt-3");
+        assert_eq!(after["oidc"]["key"], "eyJ.c");
+    }
+
     #[test]
     fn write_refreshed_token_preserves_existing_rt_when_not_rotated() {
         let dir = tempfile::tempdir().unwrap();
@@ -949,6 +1302,7 @@ mod tests {
         StoredLogin {
             scope_key: "oidc".into(),
             generation: None,
+            chain: None,
         }
     }
 

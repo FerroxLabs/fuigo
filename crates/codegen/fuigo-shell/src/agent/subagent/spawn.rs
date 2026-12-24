@@ -184,8 +184,10 @@ impl<'a> coordinator::ChildRunner for ShellChildRunner<'a> {
                     };
                 }
             };
+            let child = crate::agent::subagent::run_shell_child(run, ctx, gateway);
+            let agent = tokio::runtime::Handle::current();
             join_worker_task(
-                handle.spawn(crate::agent::subagent::run_shell_child(run, ctx, gateway)),
+                handle.spawn(crate::session::worktree::AGENT_RUNTIME.scope(agent, child)),
             )
             .await
         })

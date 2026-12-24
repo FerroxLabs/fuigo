@@ -18,6 +18,8 @@ const REMOVABLE_REGISTRATION_ENTRIES: &[&str] = &[
     "MERGE_RR",
     "fsmonitor--daemon",
     "fsmonitor--daemon.ipc",
+    // Only says what the worktree was given; a snapshot carries it
+    crate::start_record::START_RECORD,
 ];
 
 const REMOVABLE_REGISTRATION_PREFIX: &str = "sharedindex.";
