@@ -147,7 +147,10 @@ fn all_ok<T: std::fmt::Debug>(results: &[(String, Result<T>)]) {
 #[test]
 fn default_excludes_copy_matches_git_rs() {
     assert!(
-        include_str!("git.rs").contains(DEFAULT_EXCLUDES_BLOCK),
+        // A Windows checkout may have CRLF line ends.
+        include_str!("git.rs")
+            .replace("\r\n", "\n")
+            .contains(DEFAULT_EXCLUDES_BLOCK),
         "shell_snapshot.rs DEFAULT_EXCLUDES_BLOCK drifted from git.rs"
     );
 }
@@ -526,6 +529,8 @@ fn t9_eol_and_ident_bytes_restore_exactly_and_eol_only_edits_count() {
     });
 }
 
+// Windows does not allow these characters in file names.
+#[cfg(not(windows))]
 #[test]
 fn quoted_names_hash_and_restore() {
     rt().block_on(async {
