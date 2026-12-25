@@ -117,7 +117,14 @@ pub(super) fn transient_retry_eligible(error: &fuigo_sampler::SamplingErrorInfo)
 pub(super) const OUTPUT_TOKEN_LIMIT_REMINDER: &str = "Your response was cut off because it exceeded the output token limit. \
      Please break your work into smaller pieces. Continue from where you left off.";
 
-/// Consecutive Length-salvaged tool-call samples within one prompt.
+/// The answer to the last call of an answer the provider cut. Its input may be half of what the model meant to send, so it never runs.
+pub(super) const CUT_CALL_RESULT: &str = "The answer was cut off by the output length limit, so this step may be incomplete. \
+     It was not run and nothing was changed. Do it again in smaller parts, for example write a long file in several steps.";
+/// As [`CUT_CALL_RESULT`], for an answer the provider's content filter cut.
+pub(super) const CUT_BY_FILTER_CALL_RESULT: &str = "The provider's content filter cut the answer off, so this step may be incomplete. \
+     It was not run and nothing was changed.";
+
+/// Consecutive cut tool-call samples within one prompt.
 /// Each salvage grows the context, so under a hard window cap an unbounded streak could loop forever once compaction stops freeing room.
 /// Past the cap the turn fails like it did before salvage existed.
 #[derive(Default)]
@@ -130,7 +137,7 @@ pub(super) struct LengthSalvageStreak {
 pub(super) enum LengthSalvageAction {
     /// Not a Length-salvaged tool-call sample; the streak resets.
     NotSalvage,
-    /// Execute the salvaged calls.
+    /// Execute the salvaged calls but the last, which is answered instead.
     /// `inject_reminder` is set on the first salvage of a streak (the reminder stays in context afterwards).
     Proceed { inject_reminder: bool },
     /// The streak exceeded [`MAX_OUTPUT_TOKEN_LIMIT_RETRIES`]; fail the turn.
@@ -1437,9 +1444,9 @@ impl SessionActor {
             },
         ))
         .await;
-        acp::Error::internal_error().data(crate::sampling::error::terminal_error_data(
-            message, None, kind,
-        ))
+        let mut data = crate::sampling::error::terminal_error_data(message, None, kind);
+        data[super::tool_calls::NOT_RUN_KEY] = super::tool_calls::ANSWER_CUT.into();
+        acp::Error::internal_error().data(data)
     }
 
     pub(crate) async fn fail_turn_auth_budget_exhausted(&self, message: String) -> acp::Error {
@@ -1682,7 +1689,7 @@ impl SessionActor {
         let refreshable = classification
             .refresh_eligible(error.upstream().http_status.unwrap_or(0), true)
             && self.auth_gate(&failed_model_id, &failed_base_url).active();
-        let terminal = {
+        let (terminal, wake_exempt) = {
             let mut prompt = self.refusal_prompt.lock().unwrap();
             prompt.refreshable = refreshable;
             prompt.respond(
@@ -1694,10 +1701,13 @@ impl SessionActor {
             if prompt.refreshes > 0 {
                 prompt.state = fuigo_sampling_types::refusal::PromptState::Terminal;
             }
-            prompt.state == fuigo_sampling_types::refusal::PromptState::Terminal
+            (
+                prompt.state == fuigo_sampling_types::refusal::PromptState::Terminal,
+                prompt.wake_exempt,
+            )
         };
 
-        if terminal {
+        if terminal && !wake_exempt {
             self.persist_terminal_prompt();
         }
 
@@ -1965,8 +1975,11 @@ impl SessionActor {
                 return Ok(self.park_uncharged_401(error.credential, false));
             }
             if error.upstream().flux_routed {
-                self.refusal_prompt.lock().unwrap().state =
-                    fuigo_sampling_types::refusal::PromptState::Terminal;
+                {
+                    let mut prompt = self.refusal_prompt.lock().unwrap();
+                    prompt.state = fuigo_sampling_types::refusal::PromptState::Terminal;
+                    prompt.wake_exempt = false;
+                }
                 self.persist_terminal_prompt();
             }
         }
@@ -3025,11 +3038,14 @@ impl fuigo_sampling_types::DispatchGate for ParkGate {
                 );
             if !eligible && (result.is_terminal() || prompt.refreshes > 0) {
                 prompt.state = fuigo_sampling_types::refusal::PromptState::Terminal;
+                prompt.wake_exempt = !result.holds_wakes();
                 TERMINAL_REFUSALS.lock().unwrap().insert(
                     self.session_id.clone(),
                     fuigo_sampler::SamplingErrorInfo::from(error),
                 );
-                if let Some((queue, writer)) = &self.durable {
+                if !prompt.wake_exempt
+                    && let Some((queue, writer)) = &self.durable
+                {
                     let mut queue = queue.lock().unwrap();
                     queue.terminal = true;
                     if let Err(error) = queue.save(writer) {

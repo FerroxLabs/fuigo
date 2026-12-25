@@ -36,6 +36,11 @@ impl Classification {
     pub fn is_terminal(&self) -> bool {
         matches!(self.action, Action::Stop | Action::Pause)
     }
+    /// Whether the prompt it ends also holds later non-user wakes. A reply that broke off ends that request for good,
+    /// but the session carries on with whatever wakes it next.
+    pub fn holds_wakes(&self) -> bool {
+        self.is_terminal() && self.reason != "replyEnded"
+    }
     pub fn refresh_eligible(&self, status: u16, refreshable: bool) -> bool {
         refreshable
             && status == 401
@@ -63,6 +68,7 @@ pub const FINAL_ORDER: &[(&str, &str)] = &[
     ("monthly_cap", "spendCap"),
     ("daily_cap", "spendCap"),
     ("hourly_burn_limit", "hourly"),
+    ("provider_broke_off", "replyEnded"),
 ];
 pub const TRANSIENT: &[&str] = &[
     "batch_concurrency",
@@ -500,6 +506,8 @@ pub struct PromptSM {
     pub side: usize,
     pub refreshes: usize,
     pub resubmits: usize,
+    /// The terminal state came from a refusal that does not hold later wakes ([`Classification::holds_wakes`]).
+    pub wake_exempt: bool,
     pub violations: Vec<String>,
 }
 impl PromptSM {
@@ -513,6 +521,7 @@ impl PromptSM {
             side: 0,
             refreshes: 0,
             resubmits: 0,
+            wake_exempt: false,
             violations: vec![],
         }
     }
@@ -590,6 +599,7 @@ impl PromptSM {
         };
         if kind == "refresh_resubmit" {
             self.state = PromptState::Terminal;
+            self.wake_exempt = false;
             return;
         }
         if result.is_terminal() {
@@ -601,6 +611,7 @@ impl PromptSM {
             } else {
                 PromptState::Terminal
             };
+            self.wake_exempt = self.state == PromptState::Terminal && !result.holds_wakes();
         }
     }
     pub fn verdict(&self) -> (&str, usize, &str) {

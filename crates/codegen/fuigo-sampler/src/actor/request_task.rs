@@ -1973,40 +1973,24 @@ mod tests {
         event
     }
 
-    /// Argument-truncated tool calls never execute; both salvaging policies still fail them.
+    /// Default policy: Length with tool calls is delivered with the Length stop reason, which tells the turn loop not to run the last call.
     #[tokio::test]
-    async fn length_policy_truncated_tool_call_arguments_still_fail() {
-        for policy in [
-            fuigo_sampling_types::LengthPolicy::CompleteToolCalls,
-            fuigo_sampling_types::LengthPolicy::CompletePartial,
-        ] {
-            let event = with_tool_call(length_completed_event("partial"), "{\"x\": \"trunc");
-            let outcome = drive_length_event(event, policy).await;
+    async fn length_policy_default_completes_with_tool_calls() {
+        for arguments in ["{\"x\": 1}", "{\"x\": \"trunc"] {
+            let event = with_tool_call(length_completed_event("partial"), arguments);
+            let outcome =
+                drive_length_event(event, fuigo_sampling_types::LengthPolicy::default()).await;
             match outcome {
-                AttemptOutcome::Failed { error, .. } => {
-                    assert!(matches!(error, SamplingError::MaxTokensTruncation));
+                AttemptOutcome::Completed { response, .. } => {
+                    assert_eq!(response.tool_calls().len(), 1);
+                    assert_eq!(response.tool_calls()[0].arguments.as_ref(), arguments);
+                    assert_eq!(
+                        response.stop_reason,
+                        Some(fuigo_sampling_types::StopReason::Length)
+                    );
                 }
-                other => panic!("expected Failed(MaxTokensTruncation), got {other:?}"),
+                other => panic!("expected Completed, got {other:?}"),
             }
-        }
-    }
-
-    /// Default policy: Length with completed tool calls is delivered for execution, with the Length stop reason kept visible for telemetry.
-    #[tokio::test]
-    async fn length_policy_default_completes_with_completed_tool_calls() {
-        let event = with_tool_call(length_completed_event("partial"), "{\"x\": 1}");
-        let outcome =
-            drive_length_event(event, fuigo_sampling_types::LengthPolicy::default()).await;
-        match outcome {
-            AttemptOutcome::Completed { response, .. } => {
-                assert_eq!(response.tool_calls().len(), 1);
-                assert_eq!(response.tool_calls()[0].arguments.as_ref(), "{\"x\": 1}");
-                assert_eq!(
-                    response.stop_reason,
-                    Some(fuigo_sampling_types::StopReason::Length)
-                );
-            }
-            other => panic!("expected Completed, got {other:?}"),
         }
     }
 

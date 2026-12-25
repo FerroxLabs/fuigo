@@ -34,6 +34,33 @@ struct ValidatedRewrite {
     hook_name: String,
 }
 /// Whether a tool name is an MCP `create_pull_request` (qualified `server__create_pull_request` or bare).
+/// Marks a call Fuigo did not run, and an error that ended a turn of such calls. In `_meta` of the failed
+/// `tool_call_update` and in the `data` of the prompt error; documented in the agent mode guide.
+pub(super) const NOT_RUN_KEY: &str = "fuigo/notRun";
+/// The provider cut the answer that held the call.
+pub(super) const ANSWER_CUT: &str = "answer_cut";
+
+/// The file a cut call names, if its path arrived whole; the arguments themselves may end anywhere.
+fn cut_call_path(arguments: &str) -> Option<String> {
+    ["file_path", "filePath", "target_file", "path"]
+        .into_iter()
+        .find_map(|key| {
+            let rest = arguments.trim_start().strip_prefix('{')?.trim_start();
+            let rest = rest.strip_prefix(&format!("\"{key}\""))?;
+            let value = rest.trim_start().strip_prefix(':')?;
+            serde_json::Deserializer::from_str(value)
+                .into_iter::<String>()
+                .next()?
+                .ok()
+        })
+        .or_else(|| {
+            let whole: serde_json::Value = serde_json::from_str(arguments).ok()?;
+            ["file_path", "filePath", "target_file", "path"]
+                .into_iter()
+                .find_map(|key| whole.get(key)?.as_str().map(str::to_owned))
+        })
+}
+
 fn is_mcp_create_pull_request(tool_name: &str) -> bool {
     match crate::session::mcp_servers::parse_mcp_tool_name(tool_name) {
         Some((_, tool)) => tool == "create_pull_request",
@@ -821,6 +848,52 @@ impl SessionActor {
             &self.rebuild_spec.media_gen_batch_limits,
         )
     }
+    /// Shows a call to the client as failed and answers it with `reason`; the call never runs.
+    pub(super) async fn answer_without_running(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        arguments: &str,
+        reason: String,
+        answer_cut: bool,
+    ) -> Result<(), acp::Error> {
+        let tool_call_id = acp::ToolCallId::new(std::sync::Arc::from(call_id));
+        let meta = self.stamp_tool_meta(None, tool_name, None);
+        self.send_update(
+            acp::SessionUpdate::ToolCall(
+                acp::ToolCall::new(tool_call_id.clone(), tool_name)
+                    .kind(acp::ToolKind::Other)
+                    .status(acp::ToolCallStatus::Pending)
+                    .raw_input(serde_json::from_str::<serde_json::Value>(arguments).ok())
+                    .meta(meta),
+            ),
+            None,
+        )
+        .await;
+        if !answer_cut {
+            return self
+                .handle_tool_not_executed(call_id, &tool_call_id, reason)
+                .await;
+        }
+        let path = cut_call_path(arguments).map(|p| self.tool_context.cwd.as_path().join(p));
+        let mut update = acp::ToolCallUpdate::new(
+            tool_call_id,
+            acp::ToolCallUpdateFields::new()
+                .status(Some(acp::ToolCallStatus::Failed))
+                .locations(path.map(|p| vec![acp::ToolCallLocation::new(p)]))
+                .content(Some(vec![acp::ToolCallContent::from(
+                    acp::ContentBlock::Text(acp::TextContent::new(reason.clone())),
+                )])),
+        );
+        update.meta = Some(acp::Meta::from_iter([(
+            NOT_RUN_KEY.to_owned(),
+            ANSWER_CUT.into(),
+        )]));
+        self.send_tool_call_update(update).await;
+        let result = ConversationItem::tool_result(call_id.to_owned(), reason);
+        self.record_tool_result(call_id, result, false);
+        Ok(())
+    }
     /// Every rejected tool_use id still gets a tool_result so the provider batch stays paired.
     /// Registers Pending `ToolCall` then Failed `ToolCallUpdate` (via `handle_tool_not_executed`) so clients do not orphan the update.
     async fn reject_excess_media_gen_calls(
@@ -843,23 +916,14 @@ impl SessionActor {
         for (call, reason) in rejected {
             let tool_name = call.function.name.clone();
             *rejected_by_name.entry(tool_name.clone()).or_default() += 1;
-            let tool_call_id = acp::ToolCallId::new(std::sync::Arc::from(call.id.clone()));
-            let early_raw_input =
-                serde_json::from_str::<serde_json::Value>(&call.function.arguments).ok();
-            let meta = self.stamp_tool_meta(None, &tool_name, None);
-            self.send_update(
-                acp::SessionUpdate::ToolCall(
-                    acp::ToolCall::new(tool_call_id.clone(), tool_name.clone())
-                        .kind(acp::ToolKind::Other)
-                        .status(acp::ToolCallStatus::Pending)
-                        .raw_input(early_raw_input)
-                        .meta(meta),
-                ),
-                None,
+            self.answer_without_running(
+                &call.id,
+                &tool_name,
+                &call.function.arguments,
+                reason,
+                false,
             )
-            .await;
-            self.handle_tool_not_executed(&call.id, &tool_call_id, reason)
-                .await?;
+            .await?;
         }
         let limits = &self.rebuild_spec.media_gen_batch_limits;
         for (name, rejected_n) in &rejected_by_name {
@@ -910,23 +974,14 @@ impl SessionActor {
             )
         });
         for call in &rejected {
-            let tool_call_id = acp::ToolCallId::new(std::sync::Arc::from(call.id.clone()));
-            let early_raw_input =
-                serde_json::from_str::<serde_json::Value>(&call.function.arguments).ok();
-            let meta = self.stamp_tool_meta(None, &call.function.name, None);
-            self.send_update(
-                acp::SessionUpdate::ToolCall(
-                    acp::ToolCall::new(tool_call_id.clone(), call.function.name.clone())
-                        .kind(acp::ToolKind::Other)
-                        .status(acp::ToolCallStatus::Pending)
-                        .raw_input(early_raw_input)
-                        .meta(meta),
-                ),
-                None,
+            self.answer_without_running(
+                &call.id,
+                &call.function.name,
+                &call.function.arguments,
+                REASON.to_string(),
+                false,
             )
-            .await;
-            self.handle_tool_not_executed(&call.id, &tool_call_id, REASON.to_string())
-                .await?;
+            .await?;
         }
         if !rejected.is_empty() {
             tracing::warn!(

@@ -3636,3 +3636,130 @@ async fn limit_stop_and_pager_share_one_typed_reset() {
         })
         .await;
 }
+
+/// A flux-routed refusal as the sampler hands it to the shell: `body` is Flux's own error object.
+fn flux_refusal(
+    kind: fuigo_sampler::SamplingErrorKind,
+    status: u16,
+    code: &str,
+    text: &str,
+) -> fuigo_sampler::SamplingErrorInfo {
+    let body = serde_json::json!({"error": {
+        "message": text, "type": "api_error", "code": code
+    }});
+    fuigo_sampler::SamplingErrorInfo {
+        kind,
+        message: text.to_string(),
+        status_code: Some(status),
+        upstream_details: {
+            fuigo_sampling_types::error::UpstreamError {
+                flux_routed: true,
+                ..Default::default()
+            }
+            .with_body(status, body.to_string().as_bytes())
+        },
+        ..auth_error()
+    }
+}
+
+/// A reply that broke off is final for that request, but must not freeze the session's later wakes.
+/// A stop for the account (`credit_exhausted`) still does.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reply_that_broke_off_does_not_hold_later_wakes() {
+    use fuigo_sampler::SamplingErrorKind::Api;
+    for (code, status, text, held) in [
+        ("provider_broke_off", 200, "The reply broke off.", false),
+        ("credit_exhausted", 402, "Your credit is used up.", true),
+    ] {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut rx) = make_actor_with_auth_and_credentials(
+                    None,
+                    fuigo_chat_state::AuthType::ApiKey,
+                    "static-test-key".into(),
+                )
+                .await;
+                let server = fuigo_test_support::MockInferenceServer::start()
+                    .await
+                    .unwrap();
+                let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                config.base_url = server.url();
+                actor.chat_state_handle.update_sampling_config(config);
+                actor.sampler_handle.update_config(
+                    actor
+                        .reconstruct_full_config(crate::session::acp_session::CallRole::Main)
+                        .await,
+                );
+                let dir = tempfile::tempdir().unwrap();
+                let writer =
+                    fuigo_session_writer::SessionWriter::try_claim("wake-r1", dir.path()).unwrap();
+                tokio::task::spawn_local(async move {
+                    while let Some(message) = rx.recv().await {
+                        match message {
+                            PersistenceMsg::HeldWakes { queue, respond_to } => {
+                                let _ = respond_to.send(queue.save(&writer));
+                            }
+                            PersistenceMsg::FlushAndAck { respond_to } => {
+                                let _ = respond_to.send(Ok(()));
+                            }
+                            _ => (),
+                        }
+                    }
+                });
+                let error = flux_refusal(Api, status, code, text);
+                assert!(
+                    error.upstream().classification().is_terminal(),
+                    "{code}: final"
+                );
+                assert!(
+                    actor
+                        .handle_sampling_failure(
+                            error,
+                            0,
+                            transient_state(0, true),
+                            false,
+                            TurnParkState::Fresh,
+                        )
+                        .await
+                        .is_err(),
+                    "{code}: the request ends"
+                );
+                assert_eq!(
+                    actor.held_wakes.lock().unwrap().terminal,
+                    held,
+                    "{code}: the durable hold"
+                );
+                let request = super::turn_task::TurnInputRequest {
+                    prompt_id: "wake".into(),
+                    input_origin: InputOrigin::new(crate::session::PromptOrigin::SchedulerFired),
+                    prompt_blocks: vec![acp::ContentBlock::Text(acp::TextContent::new("tick"))],
+                    prompt_mode: PromptMode::Agent,
+                    trace_gcs_config: None,
+                    artifact_tracker: None,
+                    client_identifier: None,
+                    screen_mode: None,
+                    verbatim: false,
+                    send_now: false,
+                    json_schema: None,
+                    persist_ack: None,
+                    parsed_prompt_tx: None,
+                    traceparent: None,
+                };
+                let _ = actor.handle_turn_input(request).await;
+                assert_eq!(
+                    actor.held_wakes.lock().unwrap().wakes.len(),
+                    usize::from(held),
+                    "{code}: the wake is held only after a stop that holds"
+                );
+                let history =
+                    serde_json::to_string(&actor.chat_state_handle.get_conversation().await)
+                        .unwrap();
+                assert_eq!(
+                    history.contains("tick"),
+                    !held,
+                    "{code}: the wake reaches the conversation only when it is not held"
+                );
+            })
+            .await;
+    }
+}

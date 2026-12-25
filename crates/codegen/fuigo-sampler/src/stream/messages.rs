@@ -644,13 +644,15 @@ pub fn stream_messages<'a>(
             None
         };
 
-        let stop_reason = if final_stop_reason == Some(StopReason::Length) {
-            // Length wins even over completed tool_use blocks
+        let stop_reason = if matches!(
+            final_stop_reason,
+            Some(StopReason::Length | StopReason::ContentFilter)
+        ) {
+            // A cut wins even over completed tool_use blocks
             // The provider closes a block it cut mid-stream, so the trailing call's arguments may be silently truncated
-            // Fail-vs-salvage belongs to the `LengthPolicy` gate
+            // The turn loop does not run that call
             final_stop_reason
         } else if !assistant_tool_calls.is_empty() {
-            // Completed tool_use blocks win even over Refusal: the calls are real model output the agent loop must resolve
             Some(StopReason::ToolCalls)
         } else {
             final_stop_reason

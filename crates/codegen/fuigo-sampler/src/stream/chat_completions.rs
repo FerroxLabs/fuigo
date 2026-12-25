@@ -251,17 +251,14 @@ pub fn stream_chat_completions<'a>(
             })
             .collect();
 
-        // Tool calls override the stop reason, even an explicit `length`.
-        // NOTE: the Messages backend has the opposite precedence: Length wins there
-        // That lets the `LengthPolicy` gate refuse a trailing call whose arguments may be truncated
-        // Load-bearing; don't "fix" here
-        if !tool_calls.is_empty() {
-            if finish_reason == Some(StopReason::Length) {
-                tracing::warn!(
-                    request_id = %request_id,
-                    "tool calls mask a length-truncated response; arguments may be truncated"
-                );
-            }
+        // Tool calls override the stop reason unless the provider says it cut the answer: the last call may then hold half of its
+        // input, even when that input parses, so the turn loop must know
+        if !tool_calls.is_empty()
+            && !matches!(
+                finish_reason,
+                Some(StopReason::Length | StopReason::ContentFilter)
+            )
+        {
             finish_reason = Some(StopReason::ToolCalls);
         }
 
@@ -527,10 +524,26 @@ mod tests {
         }
     }
 
-    /// Pins the load-bearing precedence: tool calls override an explicit `length` finish (opposite of the Messages backend).
-    /// See the NOTE at the override site.
+    /// A finish the provider names as a cut stays visible next to tool calls, whether or not their arguments parse.
     #[tokio::test]
-    async fn tool_calls_override_length_finish() {
+    async fn a_cut_finish_is_kept_next_to_tool_calls() {
+        for arguments in ["{\"x\": 1}", "", "{\"x\": \"trunc"] {
+            assert_eq!(
+                stop_with_tool_args(arguments, FinishReason::Length).await,
+                StopReason::Length
+            );
+            assert_eq!(
+                stop_with_tool_args(arguments, FinishReason::ContentFilter).await,
+                StopReason::ContentFilter
+            );
+        }
+        assert_eq!(
+            stop_with_tool_args("{\"x\": 1}", FinishReason::Stop).await,
+            StopReason::ToolCalls
+        );
+    }
+
+    async fn stop_with_tool_args(arguments: &str, finish: FinishReason) -> StopReason {
         let tool_chunk = make_chunk(vec![ChatChunkDelta {
             role: None,
             content: None,
@@ -542,14 +555,14 @@ mod tests {
                 kind: Some("function".into()),
                 function: Some(ToolCallFunctionDelta {
                     name: Some("do_thing".into()),
-                    arguments: Some("{\"x\": \"trunc".into()),
+                    arguments: Some(arguments.into()),
                 }),
             }],
             tool_call_id: None,
         }]);
         let raw = stream::iter::<Vec<Result<ChatCompletionChunk, SamplingError>>>(vec![
             Ok(tool_chunk),
-            Ok(final_chunk(FinishReason::Length)),
+            Ok(final_chunk(finish)),
         ])
         .boxed();
         let events = collect(stream_chat_completions(
@@ -562,10 +575,10 @@ mod tests {
 
         match events.last().unwrap() {
             SamplingEvent::Completed { response, .. } => {
-                assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
                 assert_eq!(response.tool_calls().len(), 1);
+                response.stop_reason.unwrap()
             }
-            other => panic!("expected Completed(ToolCalls), got {other:?}"),
+            other => panic!("expected Completed, got {other:?}"),
         }
     }
 

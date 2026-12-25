@@ -18,6 +18,8 @@ ignore = [
     { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 (Marvin attack; no stable fixed release, 0.10 is pre-release): reached through jsonwebtoken (RS256/PS256 id-token verification uses the public key only) and gcloud-auth (signs a service-account JWT locally with the user own key; no remote caller can time or retry a private-key operation)." },
     { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.39.4 (fixed 0.41.0): reached only by the wayland-scanner proc-macro, which parses the vendored Wayland protocol XML at build time. Not linked into any shipped binary and never sees untrusted input. (The runtime copies, pptx text extraction and syntect/plist, are upgraded.)" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.39.4 (fixed 0.41.0): same as RUSTSEC-2026-0194, build-time wayland-scanner only." },
+    # --- unsound: the only fixed release is a major bump, and the affected call is never made ---
+    { id = "RUSTSEC-2026-0706", reason = "git2 0.21.0 (fixed 0.22.0, which moves to libgit2 2.0): only DiffBinaryFile::data() is unsound. No code here names DiffBinary or DiffBinaryFile or passes a binary diff callback, and no third-party crate in the graph depends on git2. Do not use that API before the upgrade." },
     # --- unmaintained: no fixed version exists; each needs its parent to switch crates ---
     { id = "RUSTSEC-2025-0052", reason = "async-std 1.13.2: discontinued; pulled in only by dark-light 2.0 (terminal theme probing)." },
     { id = "RUSTSEC-2025-0012", reason = "backoff 0.4.0: unmaintained; used only by the async-openai fork (retry loop)." },

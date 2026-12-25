@@ -3218,7 +3218,7 @@ pub(crate) fn apply_length_policy(
                 tool_calls = response.tool_calls().len(),
                 content_len = response.assistant().map_or(0, |a| a.content.len()),
                 completion_tokens = response.usage.as_ref().map(|u| u.completion_tokens),
-                "completing Length-truncated response with completed tool calls"
+                "completing Length-truncated response with its tool calls"
             );
             Ok(response)
         }

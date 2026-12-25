@@ -585,8 +585,8 @@ async fn refusal_after_tool_use_blocks_keeps_tool_calls_stop_reason() {
             assert_eq!(response.tool_calls().len(), 1);
             assert_eq!(
                 response.stop_reason,
-                Some(StopReason::ToolCalls),
-                "tool_use blocks must win over the refusal stop_reason"
+                Some(StopReason::ContentFilter),
+                "a refusal may cut the last tool_use block, so it stays visible"
             );
         }
         other => panic!("expected Completed, got {other:?}"),

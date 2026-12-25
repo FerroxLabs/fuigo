@@ -688,8 +688,14 @@ impl SessionActor {
         self: &Arc<Self>,
         request: TurnInputRequest,
     ) -> PromptTurnResult {
-        let terminal = self.refusal_prompt.lock().unwrap().state
-            == fuigo_sampling_types::refusal::PromptState::Terminal;
+        let (was_terminal, wake_exempt) = {
+            let prompt = self.refusal_prompt.lock().unwrap();
+            (
+                prompt.state == fuigo_sampling_types::refusal::PromptState::Terminal,
+                prompt.wake_exempt,
+            )
+        };
+        let terminal = was_terminal && !wake_exempt;
         let starts_prompt = matches!(
             request.input_origin.as_prompt_origin(),
             super::super::PromptOrigin::User
@@ -714,7 +720,7 @@ impl SessionActor {
             &self.session_info.id.to_string(),
             &self.refusal_prompt,
         );
-        if terminal
+        if was_terminal
             && matches!(
                 request.input_origin.as_prompt_origin(),
                 super::super::PromptOrigin::User
@@ -4445,10 +4451,13 @@ impl SessionActor {
             }
             let refusal_explanation = response.stop_message.clone();
             let final_answer_text = json_schema.is_some().then(|| response.assistant_text());
-            match length_salvage_streak.on_sample(
-                stop_reason == Some(fuigo_sampling_types::StopReason::Length)
-                    && !tool_calls.is_empty(),
-            ) {
+            let cut_call =
+                if turn_refused || stop_reason == Some(fuigo_sampling_types::StopReason::Length) {
+                    tool_calls.pop()
+                } else {
+                    None
+                };
+            match length_salvage_streak.on_sample(cut_call.is_some()) {
                 LengthSalvageAction::Exhausted => {
                     tracing::error!(
                         session_id = %self.session_info.id,
@@ -4459,7 +4468,7 @@ impl SessionActor {
                     return Err(self.fail_turn_length_salvage_exhausted().await);
                 }
                 LengthSalvageAction::Proceed { inject_reminder } => {
-                    if inject_reminder {
+                    if inject_reminder && !turn_refused {
                         self.push_system_reminder(OUTPUT_TOKEN_LIMIT_REMINDER);
                     }
                 }
@@ -4507,6 +4516,7 @@ impl SessionActor {
             let schema_complete_at_cap = if stop_reason
                 == Some(fuigo_sampling_types::StopReason::Length)
                 && tool_calls.is_empty()
+                && cut_call.is_none()
                 && salvage.enabled()
                 && let Some(validator) = structured_output_validator.as_ref()
             {
@@ -4528,6 +4538,7 @@ impl SessionActor {
             }
             if stop_reason == Some(fuigo_sampling_types::StopReason::Length)
                 && tool_calls.is_empty()
+                && cut_call.is_none()
                 && schema_complete_at_cap.is_none()
             {
                 match salvage.on_length_stop() {
@@ -4575,7 +4586,7 @@ impl SessionActor {
                     super::length_salvage::SalvageStep::None => {}
                 }
             }
-            if tool_calls.is_empty() {
+            if tool_calls.is_empty() && cut_call.is_none() {
                 if !finalize_response
                     && !schema_ok
                     && !turn_refused
@@ -4695,6 +4706,24 @@ impl SessionActor {
                 });
             }
             salvage.step_boundary();
+            if let Some(call) = cut_call {
+                self.answer_without_running(
+                    &call.id,
+                    &call.name,
+                    &call.arguments,
+                    if turn_refused {
+                        CUT_BY_FILTER_CALL_RESULT
+                    } else {
+                        CUT_CALL_RESULT
+                    }
+                    .to_string(),
+                    true,
+                )
+                .await?;
+                if finalize_response && tool_calls.is_empty() {
+                    continue;
+                }
+            }
             if structured_output_tool && let Some(validator) = structured_output_validator.as_ref()
             {
                 match self

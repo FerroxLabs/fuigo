@@ -452,6 +452,19 @@ matching `[features]` keys and a requirements pin still decide on their own, on 
 session with `startupHints.nonInteractive` never makes these calls. When several clients share a session, one that
 declares it is enough.
 
+## A call that was not run: `fuigo/notRun`
+
+When a provider cuts an answer off, for example at its output limit, the last tool call in it may be incomplete. Fuigo
+does not run that call. The model is told and can try again in smaller parts. The client gets the usual `tool_call`,
+then a `tool_call_update` with status `failed` and a text that explains it, marked for programs:
+
+```json
+{ "_meta": { "fuigo/notRun": "answer_cut" }, "locations": [{ "path": "/work/notes.md" }] }
+```
+
+`locations` names the file if the call did so before the cut; otherwise it is missing. When too many answers in a row
+are cut, the turn ends with a prompt error whose `data` holds the same `"fuigo/notRun": "answer_cut"`.
+
 ## Initialize `_meta`: `fuigo/permissionPrompts`
 
 Fuigo sends `session/request_permission` to clients it recognises (its own TUI, web, desktop and IDE extensions). Any

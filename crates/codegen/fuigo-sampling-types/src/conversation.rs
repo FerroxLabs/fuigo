@@ -746,9 +746,9 @@ impl From<ToolDefinition> for ToolSpec {
 pub enum LengthPolicy {
     /// Fail the attempt with `MaxTokensTruncation` (legacy behavior).
     Fail,
-    /// Complete a response whose tool calls all carry complete arguments; text-only and empty `Length` still fail.
+    /// Complete a response with tool calls, the last of which is answered instead of run; text-only and empty `Length` still fail.
     /// `Length` is usually context exhaustion (the output budget is the window minus the prompt), so retrying cannot succeed.
-    /// Executing the calls advances the turn toward compaction.
+    /// Going on with the calls advances the turn toward compaction.
     /// The default: a caller that does not choose gets its tool calls run and its text-only truncation failed.
     #[default]
     CompleteToolCalls,
@@ -763,7 +763,7 @@ pub enum LengthVerdict {
     Pass,
     /// A `Length` stop delivered with its partial text content.
     Salvage,
-    /// A `Length` stop delivered with its completed tool calls.
+    /// A `Length` stop delivered with its tool calls; the last one may be cut.
     SalvageToolCalls,
     /// A `Length` stop the policy rejects (`MaxTokensTruncation`).
     Fail,
@@ -774,31 +774,18 @@ impl LengthPolicy {
     /// Pure; the sampler's `apply_length_policy` wraps it with the error mapping and salvage breadcrumb.
     /// That keeps the actor path (`drive_l2`) and the direct-collect path from diverging.
     ///
-    /// Tool calls salvage under every policy except `Fail`, but only with complete arguments.
-    /// The Ferrox Labs server never emits a completed `tool_calls` entry for a truncated call.
-    /// The JSON check guards providers that close a block they cut mid-arguments.
+    /// Tool calls salvage under every policy except `Fail`, whatever their arguments look like.
+    /// The provider may close a call it cut mid-arguments, so arguments that parse prove nothing.
+    /// The turn loop never runs the last call of a cut answer and tells the model so.
     /// Empty Length fails regardless of policy (the outcome is deterministic under a fixed cap; the Empty resample family would retry endlessly).
-    /// In practice the tool-call arm guards the Messages backend only.
-    /// ChatCompletions and Responses rewrite Length-with-tools to `ToolCalls` at the stream layer, so those never reach it.
     pub fn verdict(self, response: &ConversationResponse) -> LengthVerdict {
         if response.stop_reason != Some(StopReason::Length) {
             return LengthVerdict::Pass;
         }
-        let tool_calls = response.tool_calls();
-        if !tool_calls.is_empty() {
-            // Empty arguments are the zero-arg call convention, not proof of truncation
-            // A call cut before its first argument delta also collects as empty
-            // Executing it as `{}` just bounces off tool-argument validation, which is cheaper than failing the turn
-            let all_arguments_complete = tool_calls.iter().all(|tc| {
-                tc.arguments.trim().is_empty()
-                    || serde_json::from_str::<serde::de::IgnoredAny>(&tc.arguments).is_ok()
-            });
-            return match (self, all_arguments_complete) {
-                (LengthPolicy::Fail, _)
-                | (LengthPolicy::CompleteToolCalls | LengthPolicy::CompletePartial, false) => {
-                    LengthVerdict::Fail
-                }
-                (LengthPolicy::CompleteToolCalls | LengthPolicy::CompletePartial, true) => {
+        if !response.tool_calls().is_empty() {
+            return match self {
+                LengthPolicy::Fail => LengthVerdict::Fail,
+                LengthPolicy::CompleteToolCalls | LengthPolicy::CompletePartial => {
                     LengthVerdict::SalvageToolCalls
                 }
             };
@@ -5455,7 +5442,6 @@ mod tests {
         let truncated_tools = length(ConversationItem::assistant_tool_calls(vec![call(
             "{\"x\": \"trunc",
         )]));
-        // One truncated call poisons the batch even when siblings are complete.
         let mixed_tools = length(ConversationItem::assistant_tool_calls(vec![
             call("{\"x\": 1}"),
             call("{\"x\": \"trunc"),
@@ -5481,11 +5467,11 @@ mod tests {
         );
         assert_eq!(
             LengthPolicy::CompleteToolCalls.verdict(&truncated_tools),
-            LengthVerdict::Fail
+            LengthVerdict::SalvageToolCalls
         );
         assert_eq!(
             LengthPolicy::CompleteToolCalls.verdict(&mixed_tools),
-            LengthVerdict::Fail
+            LengthVerdict::SalvageToolCalls
         );
         assert_eq!(
             LengthPolicy::CompleteToolCalls.verdict(&text),
@@ -5514,7 +5500,7 @@ mod tests {
         );
         assert_eq!(
             LengthPolicy::CompletePartial.verdict(&truncated_tools),
-            LengthVerdict::Fail
+            LengthVerdict::SalvageToolCalls
         );
         assert_eq!(
             LengthPolicy::CompletePartial.verdict(&stop),
