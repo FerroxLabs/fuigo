@@ -1444,9 +1444,13 @@ impl SessionActor {
             },
         ))
         .await;
-        let mut data = crate::sampling::error::terminal_error_data(message, None, kind);
-        data[super::tool_calls::NOT_RUN_KEY] = super::tool_calls::ANSWER_CUT.into();
-        acp::Error::internal_error().data(data)
+        let mut error = acp::Error::internal_error().data(
+            crate::sampling::error::terminal_error_data(message, None, kind),
+        );
+        if let Some(data) = error.data.as_mut() {
+            data[super::tool_calls::NOT_RUN_KEY] = super::tool_calls::ANSWER_CUT.into();
+        }
+        error
     }
 
     pub(crate) async fn fail_turn_auth_budget_exhausted(&self, message: String) -> acp::Error {
