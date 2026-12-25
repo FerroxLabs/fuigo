@@ -4973,7 +4973,7 @@ fn dashboard_toggle_auto_approve_flips_yolo_on_selected_agent() {
         d.focus_row(crate::views::dashboard::DashboardRowId::TopLevel(id));
     }
     let effects = dispatch_dashboard_toggle_auto_approve(&mut app);
-    // R-140: turning YOLO on waits for the leader's confirmation.
+    // Turning YOLO on waits for the leader's confirmation.
     assert!(!app.agents.get(&id).unwrap().session.yolo_mode, "pending");
     confirm_mode_changes(&mut app, &effects);
     assert!(

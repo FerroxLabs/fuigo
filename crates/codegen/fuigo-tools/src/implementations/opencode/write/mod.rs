@@ -119,10 +119,10 @@ impl fuigo_tool_runtime::Tool for WriteTool {
 
         // Resolve the model-provided path.
         let path = resolve_model_path(&cwd, display_cwd.as_deref(), &input.file_path);
-        // Serialised with `apply_patch` on the same file (audit S4-F9).
+        // Serialised with `apply_patch` on the same file.
         let _edit_lock = crate::util::lock_path::lock_edit_paths(&[&path], &cwd).await;
 
-        // P166 Grok r5 MEDIUM 3 sweep: like the edit tools, refuse a gitignored path (logical or physical) before reading
+        // Like the edit tools, refuse a gitignored path (logical or physical) before reading
         // the old content or writing.
         if crate::implementations::fuigo_build::read_file::tool_path_refused_by_gitignore(
             &resources, &path, true,
@@ -137,7 +137,7 @@ impl fuigo_tool_runtime::Tool for WriteTool {
 
         // ── Check if file exists and read old content ────────────
         // Only NotFound means "did not exist"; non-UTF-8 or unreadable content is reported without a snapshot so a
-        // rewind never deletes the file or writes lossy text back (audit S4-F3).
+        // rewind never deletes the file or writes lossy text back.
         let read =
             crate::implementations::fuigo_build::read_file::read_tool_source(fs.as_ref(), &path)
                 .await;
@@ -270,7 +270,7 @@ mod tests {
         resources
     }
 
-    /// R-45 (c): a command that swaps the file right after the write lands cannot make the recorded identity match:
+    /// A command that swaps the file right after the write lands cannot make the recorded identity match:
     /// it is the written file's own, not what a later look at the path finds.
     #[cfg(unix)]
     #[tokio::test]
@@ -599,7 +599,7 @@ mod tests {
         // Covered at integration layer.
     }
 
-    /// P166 Grok r5 MEDIUM 3 sweep: the OpenCode write reads the old content (for the diff) and overwrites it; like the
+    /// The OpenCode write reads the old content (for the diff) and overwrites it; like the
     /// other edit tools it refuses a gitignored path, logical or physical.
     #[cfg(unix)]
     #[tokio::test]

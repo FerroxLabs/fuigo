@@ -38,7 +38,7 @@ impl Fence {
         let project_tmp = tempfile::tempdir().unwrap();
         let project = dunce::canonicalize(project_tmp.path()).unwrap();
         std::fs::write(project.join("notes.txt"), "x").unwrap();
-        // R-145(3): a project folder named `sessions` is an ordinary folder.
+        // A project folder named `sessions` is an ordinary folder.
         std::fs::create_dir_all(project.join("app/sessions")).unwrap();
         std::fs::write(project.join("a.rb"), "x").unwrap();
         let own = sessions.join(fuigo_config::encode_cwd_dirname(&project.to_string_lossy()));
@@ -158,7 +158,7 @@ fn sessfence_own_session_and_project_commands_unchanged() {
             "rm -rf target",
             "mv notes.txt n2.txt",
             "cp notes.txt /tmp/sessfence-copy.txt",
-            // R-145(3): a real project `app/sessions/` folder, judged as the path it is.
+            // A real project `app/sessions/` folder, judged as the path it is.
             "mv \"$f\" app/sessions/",
             "cp *.rb app/sessions/",
             "mv \"$f\" '{own}/s-own/'",
@@ -232,7 +232,7 @@ fn sessfence_yolo_and_auto_ask_or_refuse() {
     });
 }
 
-/// R-141(1): relative paths resolve from every directory the command runs in: the tool's `workdir` and the persistent
+/// Relative paths resolve from every directory the command runs in: the tool's `workdir` and the persistent
 /// shell's tracked directory (`cd` in one call, `rm` in the next), not only the session folder.
 #[cfg(unix)]
 #[test]
@@ -274,7 +274,7 @@ fn sessfence_r141_workdir_and_persistent_shell_cwd_ask() {
     });
 }
 
-/// R-141(2): a glob in a folder name at or above the sessions root asks for every write kind, not only removes.
+/// A glob in a folder name at or above the sessions root asks for every write kind, not only removes.
 #[cfg(unix)]
 #[test]
 fn sessfence_r141_glob_above_the_sessions_root_asks() {
@@ -304,7 +304,7 @@ fn sessfence_r141_glob_above_the_sessions_root_asks() {
     );
 }
 
-/// R-141(3): a symlinked sessions root is resolved; an undetermined path that names the fuigo home asks, any other
+/// A symlinked sessions root is resolved; an undetermined path that names the fuigo home asks, any other
 /// keeps today's behaviour; a missing home falls back to the default home, never to no fence.
 #[cfg(unix)]
 #[test]
@@ -333,7 +333,7 @@ fn sessfence_r141_resolved_root_undetermined_and_missing_home() {
     check(
         &fence,
         &[
-            // R-145(3): the bare word `sessions` is no marker.
+            // The bare word `sessions` is no marker.
             "cp notes.txt \"$UNSET_DIR/sessions/a\"",
             "rm -rf \"$UNSET_DIR/build\"",
             "echo x > \"$OUT\"",
@@ -351,7 +351,7 @@ fn sessfence_r141_resolved_root_undetermined_and_missing_home() {
     );
 }
 
-/// R-141(4): `ln`, hard or soft, whose source is in another session asks (it would make an alias of it).
+/// `ln`, hard or soft, whose source is in another session asks (it would make an alias of it).
 #[cfg(unix)]
 #[test]
 fn sessfence_r141_link_from_another_session_asks() {
@@ -372,7 +372,7 @@ fn sessfence_r141_link_from_another_session_asks() {
     );
 }
 
-/// R-141(5): on a case-folding filesystem (APFS, NTFS) the sessions root and its components compare without case,
+/// On a case-folding filesystem (APFS, NTFS) the sessions root and its components compare without case,
 /// the root itself spelled as an entry (`rm -rf ~/.fuigo/SESSIONS`, no trailing slash) included.
 #[cfg(unix)]
 #[test]
@@ -430,7 +430,7 @@ fn sessfence_r141_case_folded_root_asks() {
     );
 }
 
-/// R-145(3): an undetermined destination asks only when its text names the fuigo home; a destination directory that is
+/// An undetermined destination asks only when its text names the fuigo home; a destination directory that is
 /// pinned is judged as the path it is, so a real project `app/sessions/` folder gives no ask and another session does.
 #[cfg(unix)]
 #[test]
@@ -458,7 +458,7 @@ fn sessfence_r145_pinned_destination_judged_as_a_path() {
     );
 }
 
-/// R-147(2): a loop variable whose list names the fuigo home is those paths; an ordinary loop is not.
+/// A loop variable whose list names the fuigo home is those paths; an ordinary loop is not.
 #[cfg(unix)]
 #[test]
 fn sessfence_r147_for_loop_over_the_fuigo_home_asks() {
@@ -481,7 +481,7 @@ fn sessfence_r147_for_loop_over_the_fuigo_home_asks() {
     );
 }
 
-/// R-148: a computed target while the shell is in a directory under the sessions root outside the own folder asks, from
+/// A computed target while the shell is in a directory under the sessions root outside the own folder asks, from
 /// a literal `cd` in the same command; a project folder named `sessions` and the own folder do not.
 #[cfg(unix)]
 #[test]
@@ -508,7 +508,7 @@ fn sessfence_r148_computed_target_in_another_sessions_dir_asks() {
     );
 }
 
-/// R-145(1), Fable H1: a hub call whose `workdir` is another project resolves a relative path from there, but its own
+/// A hub call whose `workdir` is another project resolves a relative path from there, but its own
 /// folder stays the SESSION cwd's: the `workdir` project's session folder is another session's.
 #[cfg(unix)]
 #[test]

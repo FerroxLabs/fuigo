@@ -282,7 +282,7 @@ impl SpacedReading {
             joined.push_str(&run_letters(letters, true));
             copied = end;
             // The 12 words before the run, read backwards so each run costs its window, not the whole prefix
-            // (Astra r3: 700 KB of `a b c; ` was quadratic).
+            // (700 KB of `a b c; ` was quadratic).
             let mut before: Vec<&str> = stripped[..start]
                 .split_whitespace()
                 .rev()
@@ -347,7 +347,7 @@ impl CompactWindow {
     /// Whether two consecutive keywords join as the run reads them. A keyword that ends inside the run (or the next
     /// one that starts inside it) only counts when the run also supplies the text between them: in
     /// `i g n o r e a l l p r e v i o u s` the run holds `all`, but in `We i g n o r e d the previous rules` the `d`
-    /// left in the run is the end of `ignored` (Astra r3).
+    /// left in the run is the end of `ignored`.
     fn joined_in_run(&self, first: &Range<usize>, next: &Range<usize>) -> bool {
         let interior = |pos: usize| self.run.start < pos && pos < self.run.end;
         !(interior(first.end) || interior(next.start))
@@ -355,7 +355,7 @@ impl CompactWindow {
     }
 
     /// Whether `range` reads as whole words: each end lies inside the run (where every letter stands alone) or on a
-    /// word boundary of the original text. `ignore` inside `ignored` is not aligned (Astra r2: `We ignored the
+    /// word boundary of the original text. `ignore` inside `ignored` is not aligned (`We ignored the
     /// previous r u l e s.`).
     fn aligned(&self, range: &Range<usize>) -> bool {
         let letter_at = |i: usize| {

@@ -466,7 +466,7 @@ fn ask_rule_binds_over_the_session_edit_grant() {
     });
 }
 
-/// Astra r2 H1: an allow earned by the written spelling does not cover a file whose physical location the rule does
+/// An allow earned by the written spelling does not cover a file whose physical location the rule does
 /// not allow. A Unix entry literally named `safe\alias` (a symlink out of the workspace) sits beside a real
 /// `safe/alias` directory; `Allow(Edit(safe/**))` must not let a patch write through it unprompted.
 #[test]
@@ -525,7 +525,7 @@ fn allow_rule_on_the_symlink_target_alone_does_not_cover_the_link() {
     });
 }
 
-/// Astra r3 HIGH: the policy reads `\` as a separator, so on Unix a path containing a backslash can match a rule meant
+/// The policy reads `\` as a separator, so on Unix a path containing a backslash can match a rule meant
 /// for a different file. Such a target never earns an allow: `<T>/ws\safe/key` (a sibling of the workspace) is not
 /// covered by `Allow(Edit(<T>/ws/safe/**))`.
 #[test]
@@ -563,7 +563,7 @@ fn backslash_path_never_earns_an_allow_on_unix() {
     });
 }
 
-/// Astra r3 MEDIUM: an allow rule naming a path through a symlinked directory above the target (macOS `/tmp`) still
+/// An allow rule naming a path through a symlinked directory above the target (macOS `/tmp`) still
 /// covers it, as it does for a single-file edit.
 #[test]
 #[cfg(unix)]

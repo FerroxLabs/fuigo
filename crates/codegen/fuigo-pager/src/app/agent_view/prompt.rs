@@ -967,7 +967,7 @@ impl AgentView {
         }
     }
 
-    /// A dictated draft never runs as a shell command or a note: it stays in the box as a prompt (R-412).
+    /// A dictated draft never runs as a shell command or a note: it stays in the box as a prompt.
     fn hold_dictated_draft(&mut self, mode: PromptInputMode) -> bool {
         let notice = match mode {
             _ if !self.prompt.dictated() => return false,

@@ -451,7 +451,7 @@ fn the_approval_notice_is_cleaned_and_capped() {
     );
 }
 
-/// R-115 (c): the macOS Seatbelt denial (EPERM) counts as a sandbox denial, like the Linux bwrap errors.
+/// The macOS Seatbelt denial (EPERM) counts as a sandbox denial, like the Linux bwrap errors.
 #[test]
 fn r115_sandbox_denial_matcher_takes_seatbelt_eperm() {
     for text in [
@@ -465,7 +465,7 @@ fn r115_sandbox_denial_matcher_takes_seatbelt_eperm() {
     assert!(!denial_text("No space left on device (os error 28)"));
 }
 
-/// R-130 (4), Fable R3 M5: the denial is judged on the io error's kind where the chain carries one, whatever its text;
+/// The denial is judged on the io error's kind where the chain carries one, whatever its text;
 /// the text match is only the fallback for a chain with no io error.
 #[test]
 fn r130_sandbox_denial_is_matched_on_the_io_error_kind() {
@@ -503,7 +503,7 @@ fn r115_sandboxed_enable_child() {
     let cwd = tempfile::tempdir().unwrap();
     let (approval, _) = campaign_approval_shown("fresh", cwd.path());
     assert!(disabled_mcp_server_names(cwd.path()).contains("fresh"));
-    // R-123 (3): the session's enable path sends its notices to the session; the CLI's prints them on stderr
+    // The session's enable path sends its notices to the session; the CLI's prints them on stderr
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let saved = if mode == "cli" {
         block_on(save_mcp_server_enabled_cli(
@@ -533,7 +533,7 @@ fn r115_sandboxed_enable_child() {
     }
 }
 
-/// R-115 (2): in a sandboxed Linux session a write denial on config.toml keeps the enable and the campaign fingerprint for
+/// In a sandboxed Linux session a write denial on config.toml keeps the enable and the campaign fingerprint for
 /// this process, shows the session-only notice, and never raises the error; the file stays as it was.
 #[cfg(target_os = "linux")]
 #[test]
@@ -590,7 +590,7 @@ fn sandboxed_enable_in_a_bwrap_child(mode: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
     assert!(stdout.contains("ENABLED-FOR-SESSION"), "{stdout}\n{stderr}");
-    // R-123 (3): the notice reaches the session's notice UI (a `NotifyConfigNotice` the client is sent), and a CLI
+    // The notice reaches the session's notice UI (a `NotifyConfigNotice` the client is sent), and a CLI
     // enable with no session keeps its stderr line
     let line = "MCP server `fresh`: approved for this session; not saved (sandbox)";
     if mode == "cli" {

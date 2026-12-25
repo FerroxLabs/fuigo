@@ -164,7 +164,7 @@ fn parse_toml_permission_section_noting(
         }
     }
 
-    // P183 round 7 (sweep): a layer that writes both forms keeps both; before, `[[permission.rules]]` was ignored next to
+    // A layer that writes both forms keeps both; before, `[[permission.rules]]` was ignored next to
     // `deny = [...]`
     if found_compact {
         if let Some(verbose) = permission_value.get("rules") {
@@ -655,7 +655,7 @@ pub async fn resolve_permission_config_with_fallback_launch(
     .map(|r| r.config)
 }
 
-/// R-115(1): the block-outside switch's extra writable roots for the folder `cwd`, as the strict check seals them:
+/// The block-outside switch's extra writable roots for the folder `cwd`, as the strict check seals them:
 /// `additionalDirectories` from the user and managed tiers only (the resolution without the project tier), with the
 /// broad ones dropped ([`switch_roots_from`]).
 pub fn block_outside_extra_roots(cwd: &Path) -> Vec<PathBuf> {
@@ -1353,14 +1353,14 @@ pub struct ManagedSettings {
     pub non_managed_status_line: PolicyPin,
 }
 
-/// The managed settings as the policy files are NOW. P183 round 9 (Grok r5 H2): read for every call (a session start), not
+/// The managed settings as the policy files are NOW. read for every call (a session start), not
 /// once per process: a file that breaks after a good first read locks down without a restart, and a repair is picked up.
 /// The result is cached by the sources it was built from; a changed source builds (and leaks, once per change) a new value.
 pub fn managed_settings() -> &'static ManagedSettings {
     static CACHE: std::sync::Mutex<Option<(String, &'static ManagedSettings)>> =
         std::sync::Mutex::new(None);
     let sources = fuigo_config::policy_sources::policy_sources();
-    // P183 round 10 (Grok r6 H): the value also depends on whether a validated copy of each admin file exists (it decides
+    // The value also depends on whether a validated copy of each admin file exists (it decides
     // "enforce the copy" against "deny every tool"), which the sources' text alone does not show. A copy that appears or is
     // forgotten changes the key, so a stale "a copy exists" answer is never served.
     let env_hooks_only = fuigo_config::policy_sources::managed_hooks_only_env_now();
@@ -1388,18 +1388,18 @@ pub fn managed_settings() -> &'static ManagedSettings {
 }
 
 /// The cache key of [`managed_settings`]: the sources (which carry their content or error) AND whether a validated copy of
-/// each exists. P183 round 10 (Grok r6 H): the second part decides "enforce the copy" against "deny every tool", and the
+/// each exists. the second part decides "enforce the copy" against "deny every tool", and the
 /// first alone left a stale answer after the copy was dropped or first appeared.
 pub(super) fn managed_settings_cache_key(
     sources: &[fuigo_config::policy_sources::PolicySource],
     copy_id: impl Fn(&Path) -> Option<u64>,
 ) -> String {
-    // P183 round 11 (Grok r7 H1): the identity (a hash of the text) of each validated copy, not just whether one exists
+    // The identity (a hash of the text) of each validated copy, not just whether one exists
     let copies: Vec<Option<u64>> = sources.iter().map(|s| copy_id(&s.path)).collect();
     format!("{sources:?}{copies:?}")
 }
 
-/// P183 round 9 (Grok r5 H2): the Claude file is present but cannot be trusted and this process never validated a copy:
+/// The Claude file is present but cannot be trusted and this process never validated a copy:
 /// every tool call is denied (the rule the P183 engine used before the P169 merge), always-approve and telemetry are off.
 /// MCP, marketplaces, hooks and project MCP are locked by the policy engine's handling of the same `Err` source.
 fn locked_down_base(path: &Path) -> ManagedSettings {

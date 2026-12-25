@@ -10,7 +10,7 @@ pub use fuigo_tty_utils::{
 };
 
 /// Prepare a search child (`rg` and friends): the policy base environment, then
-/// [`fuigo_tty_utils::detach_search_command`]. P113 (Astra r2 #4): the search tools spawned their child with the
+/// [`fuigo_tty_utils::detach_search_command`]. P113: the search tools spawned their child with the
 /// agent's whole environment, so a credential the denylist keeps from every other child (a provider key, Fuigo's own
 /// secrets, a configured `env_key` or MCP token) reached `rg`, or a wrapper named by `RG_BIN_PATH`. Clears the
 /// command's environment: call it before setting any variable on `cmd`. `policy` is the session's

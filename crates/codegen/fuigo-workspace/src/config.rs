@@ -943,7 +943,7 @@ impl AgentSessionConfig {
     }
 }
 /// WARNING: `tool_config` is redacted from `Debug` output because `ToolServerConfig.tools[*].params` may contain credentials.
-/// `extra_env` prints by name only (P70a, Astra r4): users put API keys there.
+/// `extra_env` prints by name only: users put API keys there.
 impl std::fmt::Debug for AgentSessionConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentSessionConfig")
@@ -1264,7 +1264,7 @@ mod tests {
 
 #[cfg(test)]
 mod p70a_redacted_debug {
-    /// P70a (Astra r4): a child session's `extra_env` values never reach a `{:?}`; the names still print.
+    /// P70a: a child session's `extra_env` values never reach a `{:?}`; the names still print.
     #[test]
     fn agent_session_config_debug_prints_extra_env_names_only() {
         let mut config = super::AgentSessionConfig::new("p70a-child");

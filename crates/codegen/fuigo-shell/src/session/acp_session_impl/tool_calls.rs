@@ -365,7 +365,7 @@ pub(super) enum ResumeAction {
     /// Abandoned: leave plan mode and wait for the user (no turn).
     LeaveOnly,
     /// A cancel the user did not choose (a client's turn end or dismissal, an unreadable answer): no turn, and the review
-    /// stays owed (R-451).
+    /// stays owed.
     KeepPending,
 }
 /// Only a cancel the user chose starts a paid revise: it carries feedback or the `revise` mark. A client's automatic
@@ -1036,7 +1036,7 @@ impl SessionActor {
                 );
                 continue;
             }
-            // R-443: in a turn started by a remote message delivered without asking, only the approved tools run.
+            // In a turn started by a remote message delivered without asking, only the approved tools run.
             let gate = self.peer_admission.gate();
             if gate.turn_tools_sealed()
                 && !self
@@ -1726,7 +1726,7 @@ impl SessionActor {
                     let (mut delivery, deferred_hook_scrollback) = self
                         .dispatch_post_tool_use_hook(&prepared, drained.output(), Some(duration_ms))
                         .await;
-                    // R-23: the tool ran, so a command PostToolUse hook that matches it has just run.
+                    // The tool ran, so a command PostToolUse hook that matches it has just run.
                     if self.command_hook_matches(
                         fuigo_hooks::event::HookEventName::PostToolUse,
                         prepared.hook_tool_name(),
@@ -2565,7 +2565,7 @@ impl SessionActor {
             };
             // A `PermissionRequest` hook may answer the prompt (only built when one is configured). An allow that rewrites
             // the input is checked against the tool's schema, then the new input is judged once more without the hook.
-            // An `agent` hook's child has no one to ask: what would ask is refused at once (R-232).
+            // An `agent` hook's child has no one to ask: what would ask is refused at once.
             let hook_agent = self.is_hook_agent();
             let refused = hook_agent && self.hook_agent_would_ask(&access_kind, &tool_input).await;
             let mut permission_hook = if hook_agent {
@@ -2616,7 +2616,7 @@ impl SessionActor {
                             } else {
                                 None
                             },
-                            // u35 g11 (Astra r10 High): the directory the bash tool really runs the command in.
+                            // u35 g11: the directory the bash tool really runs the command in.
                             exec_cwd: fuigo_workspace::permission::bash_exec_cwd_for(
                                 &tool_input,
                                 &self.session_info.cwd_path(),
@@ -4783,7 +4783,7 @@ mod plan_approval_helper_tests {
             ResumeAction::StayAndRevise(text) => assert!(text.contains("tweak it")),
             other => panic!("expected StayAndRevise, got {other:?}"),
         }
-        // R-451: an empty revise the user chose still revises; a cancel with neither feedback nor the mark is automatic.
+        // An empty revise the user chose still revises; a cancel with neither feedback nor the mark is automatic.
         assert!(matches!(
             resume_action_for(PlanApprovalOutcome::Cancelled, None, true),
             ResumeAction::StayAndRevise(_)

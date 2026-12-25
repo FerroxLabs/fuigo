@@ -959,7 +959,7 @@ test('only the final GitHub Release read-back exports the checked sums digest', 
     assert.match(step, /sha256sum -c -[\s\S]*sums_digest=.*GITHUB_OUTPUT/);
 });
 
-// audit S8-F6: every action is pinned to a full commit SHA.
+// Every action is pinned to a full commit SHA.
 test('every uses: in release.yml is pinned to a 40-hex commit SHA', () => {
     const uses = [...wf.matchAll(/^\s*(?:- )?uses: (\S+)/gm)].map(m => m[1]);
     assert(uses.length > 10, `found only ${uses.length} uses: lines`);
@@ -1248,7 +1248,7 @@ test('trial promotion requires a confirmed E404 for all seven versions', () => {
     ]) check(1, `fuigo@${version}`, env);
 }, {skip: !posixOnly});
 
-// audit S8-F7: the job graph above checks the real-release condition because the event clause
+// The job graph above checks the real-release condition because the event clause
 // alone inherits skipped ancestors. Check the audit command and its platform here.
 test('verify-meta runs npm audit signatures on the installed packages', () => {
     const job = jobs['verify-meta'];
@@ -1264,7 +1264,7 @@ test('verify-meta runs npm audit signatures on the installed packages', () => {
     }
 });
 
-// audit S8-F5: the runbook must describe the pipeline that exists.
+// The runbook must describe the pipeline that exists.
 test('RELEASE.md does not contradict the code on SHA256SUMS, signing or the update CDN', () => {
     const doc = fs.readFileSync(path.join(REPO_ROOT, 'RELEASE.md'), 'utf8');
     const updater = fs.readFileSync(path.join(REPO_ROOT, 'crates/codegen/fuigo-update/src/auto_update.rs'), 'utf8');

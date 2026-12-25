@@ -372,7 +372,7 @@ mod tests {
         }
     }
 
-    /// R-46(8): the SEC/PERM keys have rows; fuigo-workspace reads them from every layer, requirements included.
+    /// The SEC/PERM keys have rows; fuigo-workspace reads them from every layer, requirements included.
     #[test]
     fn sec_perm_keys_have_rows() {
         let (config, _, _) = page();

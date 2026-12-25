@@ -1,4 +1,4 @@
-//! Recovery of a compaction whose `chat_history.jsonl` rewrite did not land (P111, DI-03 and Astra r4-r6).
+//! Recovery of a compaction whose `chat_history.jsonl` rewrite did not land.
 //!
 //! A compaction commits in the persistence actor: the checkpoint file is written, then the `CompactionCheckpoint`
 //! marker is appended to `updates.jsonl` (the commit point), and the acknowledgement lets the chat-state actor apply
@@ -50,7 +50,7 @@ struct CompactionWitness {
     entries: Vec<WitnessEntry>,
     /// Checkpoint ids whose entries overflow eviction dropped (newest last, bounded): the only evidence that a
     /// compaction's entry is missing because it was evicted, rather than because a landed rewrite made the file
-    /// authoritative and removed the witness (P111, Astra r8 #2).
+    /// authoritative and removed the witness.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     evicted: Vec<String>,
 }
@@ -174,7 +174,7 @@ pub(crate) fn write_compaction_witness_sync(
 
 /// Drop the oldest entries until [`KEPT_ENTRIES`] remain, never the one the latest committed marker names: its
 /// rewrite may still be outstanding. Which entry that is comes from the transcript itself, not from the pruning after
-/// the activation, which is best effort and may have failed and left older entries ahead of it (P111, Astra r7 #1).
+/// the activation, which is best effort and may have failed and left older entries ahead of it.
 /// When the transcript cannot be read, nothing is dropped this time.
 /// The ids dropped are recorded in `evicted`.
 fn evict_excess_entries(session_dir: &Path, witness: &mut CompactionWitness) {
@@ -319,7 +319,7 @@ fn appended_in<'a>(
 }
 
 /// The chat history a recovery judges: the file as it is now, or the bytes a caller already read from it (`None`:
-/// there was no file), so the judgement is about exactly the history that caller uses (P111, Astra r8 #1).
+/// there was no file), so the judgement is about exactly the history that caller uses.
 #[derive(Clone, Copy)]
 enum ChatBytes<'a> {
     File(&'a Path),
@@ -380,7 +380,7 @@ pub(crate) fn recover_unapplied_compaction(session_dir: &Path) -> Option<Recover
 
 /// [`recover_unapplied_compaction`] judged against `chat`, the bytes of `chat_history.jsonl` the caller read (`None`:
 /// no file) rather than the file as it is by now. A copy uses it: a compaction rewrite that lands after the copy read
-/// the history must not make the history it read look current (P111, Astra r8 #1).
+/// the history must not make the history it read look current.
 pub(crate) fn recover_unapplied_compaction_in(
     session_dir: &Path,
     chat: Option<&[u8]>,
@@ -442,7 +442,7 @@ fn recover_unapplied_compaction_from(
     else {
         // No candidate names the latest marker. Only an entry that eviction dropped leaves the history unaccounted
         // for; otherwise its entry says its rewrite landed (or the file was replaced), or the witness was removed by a
-        // landed whole rewrite and written afresh since (Astra r8 #2): the file is authoritative.
+        // landed whole rewrite and written afresh since: the file is authoritative.
         if !witness.evicted.contains(&latest.checkpoint_id) {
             return None;
         }
@@ -491,7 +491,7 @@ fn recover_unapplied_compaction_from(
 }
 
 /// The latest committed compaction's entry was evicted, while the chat file is unchanged since a later witnessed
-/// commit started (P111, Astra r7 #1). Eviction never drops the entry the latest marker names when it runs, so this
+/// commit started. Eviction never drops the entry the latest marker names when it runs, so this
 /// is a safety net. When the chat file starts with that
 /// compaction's projection its rewrite landed and the file is authoritative. Otherwise nothing tells where the history
 /// before the compaction ends, and the history is that checkpoint rebuilt from the transcript: what 1.0.20 resumed
@@ -669,7 +669,7 @@ mod tests {
             serde_json::to_value(&projection).unwrap()
         );
 
-        // Items appended after the commit (the rewrite still not landed) follow the projection (P111, Astra r4 #3).
+        // Items appended after the commit (the rewrite still not landed) follow the projection.
         let mut appended = old.clone();
         appended.push(ConversationItem::assistant("R0"));
         std::fs::write(dir.join("chat_history.jsonl"), raw(&appended)).unwrap();
@@ -702,7 +702,7 @@ mod tests {
         assert!(unapplied_compaction_projection(dir).is_none());
     }
 
-    /// P111 (Astra r5 #4): compaction c1 committed but its rewrite never landed; compaction c2 then wrote its witness
+    /// P111: compaction c1 committed but its rewrite never landed; compaction c2 then wrote its witness
     /// entry and never activated (its marker not committed). The latest marker is still c1, and c1's entry must still
     /// be there to recover from.
     #[test]
@@ -751,7 +751,7 @@ mod tests {
         assert_eq!(texts(&got), ["SYS", "SUMMARY2", "P2"]);
     }
 
-    /// P111 (Astra r6 #1): a compaction that kept the whole history it started from (here the system head of a session
+    /// P111: a compaction that kept the whole history it started from (here the system head of a session
     /// compacted before its first prompt) writes a rewrite that BEGINS with the recorded bytes. Once that rewrite
     /// landed, the file must stay authoritative even if the witness is still there, instead of the projection being
     /// taken again with the rewrite's own items appended to it.
@@ -817,7 +817,7 @@ mod tests {
         );
     }
 
-    /// P111 (Astra r6 #4): many later compactions write their entries and never activate; the committed one whose
+    /// P111: many later compactions write their entries and never activate; the committed one whose
     /// rewrite is outstanding is never evicted.
     #[test]
     fn unactivated_attempts_never_evict_the_committed_entry() {
@@ -853,7 +853,7 @@ mod tests {
         assert_eq!(texts(&got), ["SYS", "SUMMARY1"]);
     }
 
-    /// P111 (Astra r7 #1): c0 activated and its rewrite landed. c1 then committed, but the pruning after its activation
+    /// P111: c0 activated and its rewrite landed. c1 then committed, but the pruning after its activation
     /// failed (simulated: never run) and its rewrite never landed either, so the witness still lists c0 first. More
     /// attempts than the witness keeps then never activate. The entry the latest marker (c1) names must survive them:
     /// the load resumes c1's projection and what came after it, not the history from before c1.
@@ -917,10 +917,10 @@ mod tests {
         assert_eq!(texts(&got), ["SYS", "SUMMARY1", "P2"]);
     }
 
-    /// P111 (Astra r7 #1), the load side: the witness holds no entry for the latest committed marker, while the chat
+    /// P111, the load side: the witness holds no entry for the latest committed marker, while the chat
     /// file is unchanged since a later witnessed attempt and does not start with that compaction's projection.
     ///
-    /// Without evidence that the entry was evicted, that is an ordinary state (Astra r8 #2): the witness is removed by
+    /// Without evidence that the entry was evicted, that is an ordinary state: the witness is removed by
     /// every other whole rewrite that lands (a new system head, a strip), and an attempt that never activates writes a
     /// fresh one; the file is authoritative. With that evidence (the witness lists the entry as evicted), its rewrite
     /// never landed and nothing tells where the history before it ends, so the load rebuilds the latest checkpoint from
@@ -977,7 +977,7 @@ mod tests {
         assert!(unapplied_compaction_projection(dir).is_none());
     }
 
-    /// P111 (Astra r8 #2): an entry eviction drops is recorded, and is the evidence the load-side fallback needs. Here
+    /// P111: an entry eviction drops is recorded, and is the evidence the load-side fallback needs. Here
     /// c1's entry is evicted while its marker is not yet in the transcript (the only way eviction can drop the entry of
     /// a compaction that becomes the latest), and the marker is then found: the checkpoint is rebuilt.
     #[test]
@@ -1021,7 +1021,7 @@ mod tests {
         );
     }
 
-    /// P111 (Astra r6 #2): a line written after the recorded history that does not parse is counted, so the load-time
+    /// P111: a line written after the recorded history that does not parse is counted, so the load-time
     /// repair treats it like a torn line in the file.
     #[test]
     fn unreadable_appended_lines_are_counted() {

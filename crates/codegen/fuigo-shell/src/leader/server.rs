@@ -41,7 +41,7 @@ const ID_NAMESPACE_SEP: char = '|';
 /// Correctness of the transcript is preserved by the client's eventId dedup; only the ordering nicety is lost in this degenerate case.
 const MAX_BUFFERED_LIVE_PER_LOAD: usize = 4096;
 /// Events from client handlers waiting for the server loop. A handler that is ahead of the loop waits here, so the
-/// socket stops being read (back-pressure on that peer) instead of the queue growing without limit (audit S10-F5).
+/// socket stops being read (back-pressure on that peer) instead of the queue growing without limit.
 const CLIENT_EVENT_QUEUE_DEPTH: usize = 64;
 enum ServerEvent {
     Disconnected(ClientId),
@@ -60,7 +60,7 @@ enum ServerEvent {
         Box<fuigo_peer::Op>,
         tokio::sync::oneshot::Sender<fuigo_peer::Reply>,
     ),
-    /// The grant the serving pager returned for a route it published (R-459 (2)).
+    /// The grant the serving pager returned for a route it published.
     MachineRoute(
         ClientId,
         u64,
@@ -1139,7 +1139,7 @@ fn inject_session_request_context(
     }
     mutated
 }
-/// R-449: the capabilities a session request is stamped with. MCP image previews are saved per session while any
+/// The capabilities a session request is stamped with. MCP image previews are saved per session while any
 /// client on it draws them, so an IDE attaching after a Ghostty pager does not turn the pager's thumbnails off. Only
 /// the save is shared: the preview's path is never sent to any client (the drawing pager derives it from the call id).
 fn session_request_caps(
@@ -1155,7 +1155,7 @@ fn session_request_caps(
         std::borrow::Cow::Borrowed(own)
     }
 }
-/// R-449: whether a subscriber of a session other than `me` draws MCP image thumbnails (`draws`). The select loop
+/// Whether a subscriber of a session other than `me` draws MCP image thumbnails (`draws`). The select loop
 /// stamps a session request with it, and on a disconnect a session no remaining client draws for stops saving.
 fn others_draw_previews(
     subscribers: Option<&HashSet<ClientId>>,
@@ -1519,7 +1519,7 @@ pub(crate) fn stamp_relay_connection_identity(line: &str) -> String {
     stamp_relay_connection_identity_with(line, &super::drivers::OwnerBoard::default())
 }
 /// A forced model refresh may run a credential helper on this machine, which is the local user's to ask for: a relay
-/// client gets the ordinary refresh instead, and names no provider (R-221 (3)).
+/// client gets the ordinary refresh instead, and names no provider.
 fn unforce_model_refresh(json: &mut serde_json::Value) -> bool {
     let is_list = json
         .get("method")
@@ -3305,7 +3305,7 @@ pub async fn run_leader_server(
                     load_live_buffer.retain(|(c, _), _| *c != id);
                     load_replay_max_seq.retain(|(c, _), _| *c != id);
                     let mut detached_sessions: Vec<String> = Vec::new();
-                    // R-449: sessions this client drew thumbnails for where no client left on them does.
+                    // Sessions this client drew thumbnails for where no client left on them does.
                     let mut previews_off: Vec<String> = Vec::new();
                     let viewed: Vec<String> = session_subscribers
                         .iter()
@@ -3633,7 +3633,7 @@ pub async fn run_leader_server(
                             payload_mutated = true;
                         }
                     }
-                    // R-449: a session keeps saving MCP previews while any other client on it draws them.
+                    // A session keeps saving MCP previews while any other client on it draws them.
                     let others_draw_previews = others_draw_previews(
                         json.as_ref()
                             .and_then(extract_session_id)
@@ -3933,7 +3933,7 @@ pub async fn run_leader_server(
                         ClientXpeer::Route { generation, origin }
                             if machine_handoff.serving(id, generation) =>
                         {
-                            // The grant comes from the serving pager before the route exists (R-459 (2)).
+                            // The grant comes from the serving pager before the route exists.
                             let events = event_tx.clone();
                             tokio::spawn(async move {
                                 let (answer, response) = tokio::sync::oneshot::channel();

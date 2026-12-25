@@ -181,7 +181,7 @@ impl MvpAgent {
         targets
     }
 
-    /// Tell every resident session, of whatever folder, that a folder's trust changed (R-440); `told` follow it already.
+    /// Tell every resident session, of whatever folder, that a folder's trust changed; `told` follow it already.
     fn tell_trust_change(&self, told: &[acp::SessionId]) {
         self.session_registry.for_each_resident(|sid, h| {
             if !told.contains(sid) {
@@ -435,7 +435,7 @@ struct ReloadTarget {
 /// What the GUI prompt does with a grant result. Returns true when the grant takes effect in this process (reload and
 /// resolve go ahead), false when nothing was recorded and the workspace stays gated.
 ///
-/// A grant that was not saved is told to the user in every session it covers, not only logged (Astra r1 #4). An
+/// A grant that was not saved is told to the user in every session it covers, not only logged. An
 /// unrecorded grant also releases the dedup key so a later session can ask again once the cause is fixed.
 fn settle_gui_grant(
     outcome: &fuigo_workspace::folder_trust::GrantOutcome,
@@ -594,7 +594,7 @@ async fn reload_project_servers_after_grant(ctx: ReloadAfterGrant<'_>) {
     crate::extensions::mcp::notify_servers_updated(ctx.gateway, &local).await;
 }
 
-/// The grant's MCP reload for one session (P148, Astra r3 MEDIUM). A session still announcing its startup notes gets
+/// The grant's MCP reload for one session. A session still announcing its startup notes gets
 /// the merge's refusals recorded into its open setup scope, so its own announcement tells it each once (a queued
 /// re-parse could run after that scope closed, and the note would only be logged). A session that already announced is
 /// sent the refusals it was not told yet.
@@ -670,7 +670,7 @@ mod tests {
         (notices, updates)
     }
 
-    /// P148 Astra r3 MEDIUM: a grant for a sibling that is still announcing records the refusal it finds into that
+    /// A grant for a sibling that is still announcing records the refusal it finds into that
     /// sibling's open setup scope (its announcement then tells it once), and sends the sibling no note of its own. The
     /// refusal must not be left to the sibling's queued re-parse, which can run after the scope closed.
     #[test]

@@ -209,7 +209,7 @@ impl fuigo_tool_runtime::Tool for EditTool {
 
         // Resolve the model-provided path.
         let path = resolve_model_path(&cwd, display_cwd.as_deref(), &input.file_path);
-        // Serialised with `apply_patch` on the same file (audit S4-F9).
+        // Serialised with `apply_patch` on the same file.
         let _edit_lock = crate::util::lock_path::lock_edit_paths(&[&path], &cwd).await;
 
         // ── Validate input ──────────────────────────────────────────
@@ -218,7 +218,7 @@ impl fuigo_tool_runtime::Tool for EditTool {
                 "File path is a directory".to_owned(),
             ));
         }
-        // P166 Grok r5 MEDIUM 3: refuse a gitignored path (logical or physical) before reading it, like `search_replace`.
+        // Refuse a gitignored path (logical or physical) before reading it, like `search_replace`.
         if crate::implementations::fuigo_build::read_file::tool_path_refused_by_gitignore(
             &resources, &path, true,
         )
@@ -420,7 +420,7 @@ async fn handle_replacement(
             }
         };
     // Refuse non-UTF-8 content: a lossy decode plus a whole-file rewrite would replace every invalid byte in the
-    // file, not only the edited region (audit S4-F5).
+    // file, not only the edited region.
     let old_text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => {
@@ -1214,7 +1214,7 @@ mod tests {
     // Notification verification requires a capturing handle not available
     // in unit tests. Covered at integration layer.
 
-    /// P166 Grok r5 MEDIUM 3: the OpenCode edit refuses a gitignored path (logical or physical) before reading it, so a
+    /// The OpenCode edit refuses a gitignored path (logical or physical) before reading it, so a
     /// no-match result cannot hand back the file's bytes (`file_snapshot_at_edit`).
     #[cfg(unix)]
     #[tokio::test]

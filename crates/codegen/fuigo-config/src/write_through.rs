@@ -1209,7 +1209,7 @@ mod tests {
     }
 
     /// A FIFO with no reader must fail at once: opening it for writing blocks until a reader appears, which hung
-    /// the file tools (audit S4-F6). One with a reader still gets the data; a device is still written.
+    /// the file tools. One with a reader still gets the data; a device is still written.
     #[cfg(unix)]
     #[test]
     fn writing_a_fifo_with_no_reader_fails_instead_of_blocking() {

@@ -186,7 +186,7 @@ fn campaign_saved_key_refusal_note_is_campaign_specific() {
     );
 }
 
-/// Grok C4: a project `.fuigo/config.toml` cannot carry the campaign marker either (it would skip env expansion).
+/// A project `.fuigo/config.toml` cannot carry the campaign marker either (it would skip env expansion).
 #[test]
 fn campaign_marker_in_a_project_file_is_dropped() {
     let dir = tempfile::tempdir().unwrap();

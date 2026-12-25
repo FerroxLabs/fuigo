@@ -158,7 +158,7 @@ fn the_refusal_names_the_limit_and_the_remedy() {
     );
 }
 
-/// K26 (Grok r1): the subscription commands are dispatched before the agent path, so they must refuse the same way:
+/// K26: the subscription commands are dispatched before the agent path, so they must refuse the same way:
 /// exit 4 and the line, not a generic error or EMFILE.
 #[test]
 fn subscription_commands_under_the_floor_exit_four_with_the_line() {

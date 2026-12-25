@@ -58,7 +58,7 @@ pub struct RequirementsLayer {
     pub is_system: bool,
 }
 
-/// A broken admin policy file this process holds no validated copy of (P183 round 8).
+/// A broken admin policy file this process holds no validated copy of.
 #[derive(Debug, Clone)]
 pub struct BrokenAdminFile {
     pub path: PathBuf,
@@ -92,7 +92,7 @@ impl std::fmt::Display for RequirementsBroken {
     }
 }
 
-/// P183 round 9 (Grok r5 H3): the ONE lock-down, for an admin policy source that exists but cannot be trusted and has no
+/// The ONE lock-down, for an admin policy source that exists but cannot be trusted and has no
 /// validated copy. The requirements path ([`requirements_layers_checked`]), the `managed_config.toml` path and the hook
 /// loader all take it from here. A deny-every-tool rule (`[[permission.rules]] action = "deny"`, tool `any`, no pattern) means
 /// the keys below cannot matter for what the agent can DO; every key with a stricter value is set anyway. MCP servers,
@@ -357,7 +357,7 @@ pub fn requirements_layers_checked() -> Result<Vec<RequirementsLayer>, Requireme
     // macOS MDM: OS-protected admin layer (forced values only)
     // It is pushed last so it wins the deep-merge over the system file and cloud cache
     // It is marked `is_system` so security decisions trust it like the root-owned layer
-    // P183 round 9 (Grok r5 M4): a forced payload that does not decode is a broken admin source (lock-down), not no layer
+    // A forced payload that does not decode is a broken admin source (lock-down), not no layer
     match mdm_layer_checked(crate::macos_managed::forced_requirements()) {
         Ok(Some(value)) => out.push(RequirementsLayer {
             value,
@@ -402,7 +402,7 @@ pub fn load_merged_requirements() -> Option<toml::Value> {
     let mut iter = requirements_layers().into_iter();
     let mut merged = iter.next()?.value;
     for layer in iter {
-        // P183 round 4: a wrong-type higher value cannot erase a lower layer's typed pin
+        // A wrong-type higher value cannot erase a lower layer's typed pin
         crate::loader::merge_requirements_toml(&mut merged, &layer.value);
     }
     Some(merged)
@@ -422,7 +422,7 @@ pub(crate) fn load_system_requirements() -> Option<toml::Value> {
     load_admin_requirements_layer(&dir.join("requirements.toml"))
 }
 
-/// The refusal text for malformed security keys; one wording for startup and every runtime load (P183 round 9, Grok r5 M3).
+/// The refusal text for malformed security keys; one wording for startup and every runtime load.
 fn wrong_key_detail(wrong: &[String]) -> String {
     format!(
         "security key(s) of the wrong type: {}. Fix: open the file, set each key to the type the docs list \
@@ -440,7 +440,7 @@ fn last_good_user_layers()
 }
 
 /// Soft-fails on a file that does not parse; fail-closed enforcement of that lives in [`validate_requirements`].
-/// P183 round 9 (Grok r5 M3): a parsing USER file with a malformed security key is refused at startup, and now at every
+/// A parsing USER file with a malformed security key is refused at startup, and now at every
 /// later load too (reload, per-session load, subagent, headless, workspace daemon) with the same message (file, key, fix).
 /// The rule at runtime: keep the LAST VALID copy of that file, so its other restrictions stay; if this process never saw a
 /// valid copy, fail closed with [`admin_lockdown_requirements`] (startup would have refused the file).
@@ -522,19 +522,19 @@ pub(crate) fn normalize_requirements_value(
 }
 
 /// The MDM layer from the cached forced read: normalized, `None` when nothing is forced, `Err` when a forced payload does
-/// not decode (P183 round 9, Grok r5 M4). The seam the tests drive.
+/// not decode. The seam the tests drive.
 pub(crate) fn mdm_layer_checked(
     forced: &Result<Option<toml::Value>, String>,
 ) -> Result<Option<toml::Value>, String> {
     match forced {
-        // P183 round 10 (Grok r6 M): invalid `[[version_overrides]]` in a forced payload are as broken as an undecodable one
+        // Invalid `[[version_overrides]]` in a forced payload are as broken as an undecodable one
         Ok(Some(v)) => mdm_verdict(v.clone()).map(Some),
         Ok(None) => Ok(None),
         Err(e) => Err(e.clone()),
     }
 }
 
-/// P183 round 12 (Grok r8): the ONE judgement of an MDM payload, shared by the requirements and policy-sources readers:
+/// The ONE judgement of an MDM payload, shared by the requirements and policy-sources readers:
 /// normalized, then the same wrong-type security-key check the admin files get. `Err` is broken (lock-down).
 pub(crate) fn mdm_verdict(v: toml::Value) -> Result<toml::Value, String> {
     let v = normalize_admin_requirements_value(v)?;
@@ -549,7 +549,7 @@ pub(crate) fn mdm_verdict(v: toml::Value) -> Result<toml::Value, String> {
 }
 
 /// Strict [`normalize_requirements_value`] for ADMIN sources (system file, MDM): invalid `[[version_overrides]]` is an
-/// error, not "keep the base pins" (P183 round 9, Grok r5 H1).
+/// error, not "keep the base pins".
 pub(crate) fn normalize_admin_requirements_value(
     mut v: toml::Value,
 ) -> Result<toml::Value, String> {
@@ -562,7 +562,7 @@ pub(crate) fn normalize_admin_requirements_value(
 }
 
 /// The MDM requirements layer (read and normalized), or `None`. A forced payload that is broken (undecodable, or invalid
-/// `[[version_overrides]]`) is the lock-down document, never `None` (P183 round 10, Grok r6 M).
+/// `[[version_overrides]]`) is the lock-down document, never `None`.
 /// Shared so the enforced view and the effective-config view agree.
 pub(crate) fn mdm_requirements_value() -> Option<toml::Value> {
     mdm_value_from(crate::macos_managed::forced_requirements())
@@ -578,7 +578,7 @@ pub(crate) fn mdm_value_from(forced: &Result<Option<toml::Value>, String>) -> Op
 /// Errors from validating requirements layers at startup.
 #[derive(Debug, thiserror::Error)]
 pub enum RequirementsError {
-    // P183 round 4: the redacted form (index and field only); the Display of the source echoes the raw bound
+    // The redacted form (index and field only); the Display of the source echoes the raw bound
     #[error(
         "requirements at {} has invalid version_overrides: {}",
         display_scrub(&path.display().to_string()),
@@ -600,7 +600,7 @@ pub enum RequirementsError {
     Unloadable { path: PathBuf, detail: String },
 }
 
-/// P183 round 10: who owns a policy source, for messages. A user must be able to tell "the administrator's file is broken"
+/// Who owns a policy source, for messages. A user must be able to tell "the administrator's file is broken"
 /// (not theirs to fix; ask the administrator) from "my own file has a typo".
 pub(crate) fn source_kind(path: &Path) -> &'static str {
     let admin = path == Path::new(crate::macos_managed::MDM_REQUIREMENTS_SOURCE)
@@ -659,7 +659,7 @@ fn validate_requirements_value(
             source: e,
         });
     }
-    // P183 round 4: an admin-owned security key of the wrong type would be ignored by its reader, lifting the pin.
+    // An admin-owned security key of the wrong type would be ignored by its reader, lifting the pin.
     // Round 8 (Sean, 2026-10-08): a user file that parses but has a malformed key refuses too, whether or not it sets
     // fail_closed; the message names the file and each key and says how to fix it
     let wrong = wrong_type_security_keys(&v);
@@ -706,7 +706,7 @@ pub const REQUIREMENTS_BOOL_FEATURES: &[&str] = &[
     "idle_compaction",
 ];
 
-/// P183 round 6: the `[features]` bools read from requirements outside the feature registry, by fuigo-shell `resolve/*`
+/// The `[features]` bools read from requirements outside the feature registry, by fuigo-shell `resolve/*`
 /// (`remote_fetch` in `features.rs` defaults ON when its pin is dropped, so it matters most).
 pub const REQUIREMENTS_RESOLVE_BOOL_FEATURES: &[&str] = &[
     "remote_fetch",
@@ -851,7 +851,7 @@ pub(crate) const TYPED_PINS: &[(&str, PinType)] = &[
     ("mcp.tool_cache", PinType::Bool),
     ("mcp.lazy_start", PinType::Bool),
     ("network.use_system_proxy", PinType::Bool),
-    // Round 7 (Grok r4 H1): `[permission]` as fuigo-workspace reads it
+    // Round 7: `[permission]` as fuigo-workspace reads it
     ("permission.deny", PinType::StrArray),
     ("permission.allow", PinType::StrArray),
     ("permission.ask", PinType::StrArray),
@@ -862,11 +862,11 @@ pub(crate) const TYPED_PINS: &[(&str, PinType)] = &[
         PinType::Bool,
     ),
     ("auto_mode.ask_tools", PinType::StrArray),
-    // Round 7 (Grok r4 H2, M4): `[hooks]` events as fuigo-hooks decodes them
-    // `[hooks] prompt_model` is a setting, not an event; first match wins, so it stays above the wildcard (R-215)
+    // Round 7: `[hooks]` events as fuigo-hooks decodes them
+    // `[hooks] prompt_model` is a setting, not an event; first match wins, so it stays above the wildcard
     ("hooks.prompt_model", PinType::Str),
     ("hooks.*", PinType::HookEvent),
-    // Round 7 (Grok r4 M5): Sentry is initialized from this flag
+    // Round 7: Sentry is initialized from this flag
     ("diagnostics.error_reporting", PinType::Bool),
     // Round 7 sweep: `apply_requirements` (`req_bool` / `req_str`) and the external OTEL pins
     ("features.title_refresh", PinType::Bool),
@@ -931,7 +931,7 @@ pub(crate) fn security_key_type_ok(path: &[String], value: &toml::Value) -> Opti
     pin_type(path).map(|ty| ty.accepts(value))
 }
 
-/// P183 round 7: the `[permission]` rule fields fuigo-workspace decodes (`RuleAction`, `ToolFilter`, `PatternMode`, all
+/// The `[permission]` rule fields fuigo-workspace decodes (`RuleAction`, `ToolFilter`, `PatternMode`, all
 /// `rename_all = "lowercase"`); a test there decodes every name here, so the lists cannot drift.
 pub const PERMISSION_RULE_ACTIONS: &[&str] = &["allow", "deny", "ask"];
 pub const PERMISSION_RULE_TOOLS: &[&str] = &[
@@ -964,7 +964,7 @@ pub fn permission_rule_shape_ok(rule: &toml::Value) -> bool {
     })
 }
 
-/// P183 round 7 (Grok r4 M4): the shape fuigo-hooks decodes one `[hooks]` event into (`Vec<MatcherGroup>`): an array of
+/// The shape fuigo-hooks decodes one `[hooks]` event into (`Vec<MatcherGroup>`): an array of
 /// tables, each with an optional string `matcher` and a `hooks` array of handler tables (`type` a string; `command` and `url`
 /// strings, `args` an array of strings, `timeout` a non-negative integer, `env` a table of strings, all optional). fuigo-config cannot depend on
 /// fuigo-hooks; the test `config_hook_shape_matches_strict_parse_p183r7` there keeps the two in step.
@@ -1011,7 +1011,7 @@ fn wrong_type_security_keys(v: &toml::Value) -> Vec<String> {
             path.push(key.clone());
             match security_key_type_ok(path, value) {
                 Some(false) => wrong.push(path.join(".")),
-                // P183 round 6: every table is descended into at any depth (`toolset.bash.*` is three deep, under an
+                // Every table is descended into at any depth (`toolset.bash.*` is three deep, under an
                 // unchecked `toolset.bash` table); checked keys exist only under the checked sections
                 Some(true) | None if value.is_table() => walk(value, path, wrong),
                 _ => {}
@@ -1024,7 +1024,7 @@ fn wrong_type_security_keys(v: &toml::Value) -> Vec<String> {
     wrong
 }
 
-/// P183 round 7 (Grok r4 H3): the policy keys of Claude's `managed-settings.json` that Fuigo reads, checked by type. Before,
+/// The policy keys of Claude's `managed-settings.json` that Fuigo reads, checked by type. Before,
 /// a present key of the wrong type was read as absent: an object `deniedMcpServers` or `strictKnownMarketplaces` lifted the
 /// restriction, and a `permissions` object that failed its decode dropped every rule. Returns the dotted names of the wrong
 /// keys (values are never echoed).
@@ -1125,7 +1125,7 @@ pub enum ManagedSettingsJson {
     Broken(String),
 }
 
-/// P183 round 11 (Grok r7 H1): the strict check of the Claude file's text, shared by every reader. `Ok` text is remembered by
+/// The strict check of the Claude file's text, shared by every reader. `Ok` text is remembered by
 /// the caller through [`remember_admin_source`].
 fn strict_managed_settings(src: &str) -> Result<serde_json::Value, StrictFail> {
     // serde_json's error names the line and column only, never the text
@@ -1422,15 +1422,15 @@ fn test_notices() -> &'static std::sync::Mutex<Vec<(PathBuf, String)>> {
     N.get_or_init(Default::default)
 }
 
-/// P183 round 11 (Grok r7 H1): the policy-sources reader's successful read of the Claude file (`content` is the text of its
+/// The policy-sources reader's successful read of the Claude file (`content` is the text of its
 /// one trusted read): the same check, and the text becomes the validated copy.
-/// P183 round 12 (Grok r8): it also RETURNS the verdict, which the policy-sources reader must use: `Err` is a broken source
+/// It also RETURNS the verdict, which the policy-sources reader must use: `Err` is a broken source
 /// (copy plus lock-down), never a partly enforced document. `Ok(None)`: blank file (absent, as `managed_settings_json`).
 pub(crate) fn accept_managed_settings_text(
     path: &Path,
     content: &str,
 ) -> Result<Option<serde_json::Value>, String> {
-    // P183 round 13 (Grok r9 M1): `content` is blank only after the caller's stability re-check
+    // `content` is blank only after the caller's stability re-check
     // ([`confirm_admin_blank`]): a stable trusted blank is the owner clearing the policy, so the copy goes.
     if content.trim().is_empty() {
         forget_admin_source(path);
@@ -1441,7 +1441,7 @@ pub(crate) fn accept_managed_settings_text(
     Ok(Some(json))
 }
 
-/// P183 round 13 (Grok r9 M1, M2): the policy-sources reader's handling of an admin file that read BLANK: the same stable-blank
+/// The policy-sources reader's handling of an admin file that read BLANK: the same stable-blank
 /// re-check as [`read_requirements_source`] (re-reads go through the ownership check again). `Ok(Some(text))`: the text to
 /// judge (the blank, now stable, or content a writer finished); `Ok(None)`: the file vanished during the wait; `Err`: it
 /// keeps changing or cannot be trusted, so the caller reports a broken source and the copy stays.
@@ -1471,7 +1471,7 @@ fn absent_unless_dangling(path: &Path) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// P183 round 13 (Grok r9 M2): the validated copy of an admin file that is now ABSENT, if this process holds one. One rule for
+/// The validated copy of an admin file that is now ABSENT, if this process holds one. One rule for
 /// every admin source and both readers: the copy stays in force (a process that never saw the file has none).
 pub(crate) fn kept_copy_of_absent_admin_file(path: &Path) -> Option<String> {
     let kept = last_good_admin_sources()
@@ -1509,7 +1509,7 @@ fn read_managed_settings(path: &Path) -> Result<ClaudeFile, String> {
     }
 }
 
-/// P183 round 7 (Grok r4 H3): Claude's `managed-settings.json` for a load (Fuigo's MCP, marketplace and permission policy
+/// Claude's `managed-settings.json` for a load (Fuigo's MCP, marketplace and permission policy
 /// from it), read the way startup validated it. A file that breaks after it validated keeps its last validated copy (like
 /// the system requirements file); a deleted file keeps it too, and only a stable blank clears it (round 13).
 pub fn managed_settings_json(path: &Path) -> ManagedSettingsJson {
@@ -1518,7 +1518,7 @@ pub fn managed_settings_json(path: &Path) -> ManagedSettingsJson {
             forget_admin_source(path);
             ManagedSettingsJson::Absent
         }
-        // P183 round 13 (Grok r9 M2): a deleted file keeps the copy this process validated (as the TOML requirements reader)
+        // A deleted file keeps the copy this process validated (as the TOML requirements reader)
         Ok(ClaudeFile::Absent) => match kept_copy_of_absent_admin_file(path)
             .and_then(|src| serde_json::from_str(&src).ok())
         {
@@ -1594,7 +1594,7 @@ pub fn validate_requirements_with_warnings() -> Result<Vec<String>, Requirements
         crate::macos_managed::forced_requirements().clone(),
         env_bool(FAIL_CLOSED_ENV),
     )?;
-    // P183 round 7: the probe path, not `claude_managed_settings_path` (its `exists()` reads a dangling symlink as absent)
+    // The probe path, not `claude_managed_settings_path` (its `exists()` reads a dangling symlink as absent)
     validate_managed_settings_file(crate::paths::claude_managed_settings_probe_path().as_deref())?;
     Ok(warnings)
 }
@@ -1625,7 +1625,7 @@ fn validate_requirements_from(
             true,
             env_fail_closed,
         )?);
-        // P183 round 7 (sweep): the root-owned `managed_config.toml` is admin policy too (its `[permission]` denies and
+        // The root-owned `managed_config.toml` is admin policy too (its `[permission]` denies and
         // `[hooks]` cannot be removed by the user, and some of its keys win over user config), so it is checked the same way
         warnings.extend(validate_requirements_file(
             &dir.join(crate::loader::MANAGED_CONFIG_FILENAME),
@@ -1718,7 +1718,7 @@ fn validate_requirements_file(
     };
     match parsed {
         Ok(mut v) => {
-            // P183 round 11 (Grok r7 H2): an ADMIN file is never `$VAR`-expanded, here or at runtime; a user file keeps
+            // An ADMIN file is never `$VAR`-expanded, here or at runtime; a user file keeps
             // the same expansion as the loader's `load_toml_file`
             if !admin_owned {
                 crate::loader::expand_env_vars_in_toml(&mut v);
@@ -1758,8 +1758,8 @@ fn admin_uid_for(process_euid: u32, override_is_set: bool) -> u32 {
 
 /// The file's text; `Ok(None)` only when it is genuinely absent.
 /// A dangling symlink, at the file or at its directory (`/etc/fuigo` pointing at a removed directory), is a broken policy,
-/// not a missing one (Astra r1, r2).
-/// P183 round 4: with `stable_blank` (admin-owned files), a blank read is re-checked like the user `config.toml`: a file caught
+/// not a missing one (r2).
+/// With `stable_blank` (admin-owned files), a blank read is re-checked like the user `config.toml`: a file caught
 /// between an in-place writer's truncate and its write is not "no policy" (the re-read content is used, or the read fails).
 fn read_requirements_source(
     path: &Path,
@@ -1780,12 +1780,12 @@ fn read_requirements_source(
     read_requirements_source_as(path, stable_blank, admin_uid)
 }
 
-/// P183 round 8: contents and ownership of an admin file come from ONE opened file, judged by P169's
+/// Contents and ownership of an admin file come from ONE opened file, judged by P169's
 /// [`crate::policy_sources::admin_owned`] (the single rule: owned by `admin_uid`, not group/other-writable). A file that
 /// fails it is treated exactly like a corrupt one by every caller (refuse at startup, keep the last validated copy later).
 pub(crate) fn read_admin_bytes(path: &Path, admin_uid: u32) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    // P183 round 10 (Grok r6 H): non-blocking open, then judge the opened object BEFORE reading. A device, fifo, socket or
+    // Non-blocking open, then judge the opened object BEFORE reading. A device, fifo, socket or
     // directory, a file or directory the admin does not own, or one a group/other can write is broken, never blank or absent
     let mut file = crate::policy_sources::open_admin_file(path)?;
     let meta = file.metadata()?;
@@ -1836,7 +1836,7 @@ fn read_requirements_source_as(
             }
         }
         Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|e| {
-            // Astra r3: the whole lines before the first bad byte are still readable, so a fail_closed there still counts
+            // The whole lines before the first bad byte are still readable, so a fail_closed there still counts
             let bytes = e.as_bytes();
             let valid = &bytes[..e.utf8_error().valid_up_to()];
             let whole_lines = valid.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -1872,7 +1872,7 @@ impl ReadFailure {
     }
 }
 
-/// P183 (Astra r3, round 4): the admin-owned requirements files' last good TEXT (parsed, non-empty), by path.
+/// P183 (round 4): the admin-owned requirements files' last good TEXT (parsed, non-empty), by path.
 /// Startup validation and the later loads (config, hooks, reload) each read the file; if it breaks in between, the pins and
 /// hooks come from this copy instead of the layer vanishing. Only genuine absence (or a stable blank) clears it.
 fn last_good_admin_sources() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, String>>
@@ -1891,7 +1891,7 @@ pub fn admin_requirements_copy_exists(path: &Path) -> bool {
         .is_some_and(|m| m.contains_key(path))
 }
 
-/// P183 round 11 (Grok r7 H1): the identity of the validated copy itself (a hash of its text), `None` when there is none.
+/// The identity of the validated copy itself (a hash of its text), `None` when there is none.
 /// The managed-settings cache key carries it, so a replaced copy is never served from a cache built on the old one.
 pub fn admin_requirements_copy_id(path: &Path) -> Option<u64> {
     use std::hash::{Hash as _, Hasher as _};
@@ -1921,7 +1921,7 @@ fn forget_admin_source(path: &Path) {
     }
 }
 
-/// P183 round 4: the text of an admin-owned requirements file for a load, from ONE read classified like startup's.
+/// The text of an admin-owned requirements file for a load, from ONE read classified like startup's.
 /// - Genuinely absent, a stable blank, or comments only: `None`, and the last good copy is forgotten (the admin removed it).
 /// - Parses with content: that text, remembered as the last good copy.
 /// - Present but broken (dangling symlink at the file or its directory, permission, not UTF-8, a directory, a blank that keeps
@@ -1931,7 +1931,7 @@ pub(crate) fn admin_requirements_source(path: &Path) -> Option<String> {
 }
 
 /// [`admin_requirements_source`] that tells a broken file this process never validated (`Err`: no copy to keep) from an
-/// absent one (`Ok(None)`). P183 round 8: a broken admin file (corrupt, unreadable, not root-owned, group/other-writable) is a
+/// absent one (`Ok(None)`). a broken admin file (corrupt, unreadable, not root-owned, group/other-writable) is a
 /// lock-down whenever it is read, whether or not a last good copy exists; callers that can refuse take the `Err`.
 pub(crate) fn admin_requirements_source_checked(path: &Path) -> Result<Option<String>, String> {
     admin_source_state(path, &admin_lockdown_requirements).into_result()
@@ -2011,7 +2011,7 @@ fn admin_source_state_inner(
     };
     let src = match read_requirements_source(path, true) {
         Ok(Some(src)) => src,
-        // P183 round 9 (Grok r5 M1): the file is GONE. A process that already validated it keeps enforcing that copy for
+        // The file is GONE. A process that already validated it keeps enforcing that copy for
         // its life (a local user who can unlink in a writable /etc/fuigo must not lift the policy); a process that never
         // saw the file has no policy to keep, which is unavoidable. Only a root-owned stable blank file clears the copy
         // (below): writing that needs the owner.
@@ -2049,7 +2049,7 @@ fn admin_source_state_inner(
     }
 }
 
-/// P183 round 11 (Grok r7 H1, H2): the ONE strict judgement of an admin TOML policy text (`requirements.toml`,
+/// The ONE strict judgement of an admin TOML policy text (`requirements.toml`,
 /// `managed_config.toml`). No `$VAR` expansion (the user's environment must not shape it). `Ok(None)`: no content (blank or
 /// comments only). `Ok(Some(layer))`: the layer exactly as it is enforced (overrides applied, `fail_closed` stripped).
 /// `Err`: broken (parse error, a security key of the wrong type, `[[version_overrides]]` that do not apply).
@@ -2059,7 +2059,7 @@ fn strict_admin_toml(src: &str) -> Result<Option<toml::Value>, StrictFail> {
     if v.as_table().is_none_or(|t| t.is_empty()) {
         return Ok(None);
     }
-    // P183 round 5: a document startup would refuse (a security key of the wrong type, checked on the layer as the version
+    // A document startup would refuse (a security key of the wrong type, checked on the layer as the version
     // applies it) is broken too. Round 6/9: `[[version_overrides]]` that do not apply are broken (the base alone could be
     // weaker than the patch), never the base pins.
     let mut applied = v;
@@ -2078,7 +2078,7 @@ fn strict_admin_toml(src: &str) -> Result<Option<toml::Value>, StrictFail> {
     Ok(Some(applied))
 }
 
-/// P183 round 11 (Grok r7 H1, H2): read, trust-check and parse have happened (`src` is the text of one trusted read); judge it
+/// Read, trust-check and parse have happened (`src` is the text of one trusted read); judge it
 /// with [`strict_admin_toml`] and, on success, REMEMBER it (or forget it, when the file has no content). Startup validation
 /// and every runtime reader call this, so the remembered text is always the text last enforced, and only text that passes
 /// the check the runtime uses. Warns once per file and key about `$NAME` in a string value (it is used literally).
@@ -2086,7 +2086,7 @@ fn accept_admin_text(path: &Path, src: &str) -> Result<Option<String>, String> {
     Ok(accept_admin_toml(path, src)?.map(|_| src.to_owned()))
 }
 
-/// P183 round 12 (Grok r8): [`accept_admin_text`] returning the layer as enforced (overrides applied). The policy-sources
+/// [`accept_admin_text`] returning the layer as enforced (overrides applied). The policy-sources
 /// reader of `requirements.toml` / `managed_config.toml` calls this and takes its verdict, so there is one decision per read.
 pub(crate) fn accept_admin_toml(path: &Path, src: &str) -> Result<Option<toml::Value>, String> {
     accept_admin_toml_classified(path, src).map_err(|f| f.detail)
@@ -2203,7 +2203,7 @@ pub(crate) fn load_admin_requirements_layer(path: &Path) -> Option<toml::Value> 
 }
 
 fn admin_layer_from_source(_path: &Path, src: &str) -> Option<toml::Value> {
-    // P183 round 11 (Grok r7 H2): the strict normaliser; a text that fails it is the lock-down document
+    // The strict normaliser; a text that fails it is the lock-down document
     match toml::from_str::<toml::Value>(src)
         .map_err(|e| e.to_string())
         .and_then(normalize_admin_requirements_value)
@@ -2213,7 +2213,7 @@ fn admin_layer_from_source(_path: &Path, src: &str) -> Option<toml::Value> {
     }
 }
 
-/// P183 round 4: why a requirements file that exists (possibly as a dangling symlink) cannot be loaded, read the way startup
+/// Why a requirements file that exists (possibly as a dangling symlink) cannot be loaded, read the way startup
 /// reads it; `None` when it is absent or loads. For `fuigo inspect`.
 pub fn requirements_file_load_error(path: &Path) -> Option<String> {
     match read_requirements_source(path, false) {
@@ -2231,12 +2231,12 @@ const DECLARES_FAIL_CLOSED_MAX_LINES: usize = 2048;
 
 /// Whether a requirements file that does not parse still declares top-level `fail_closed = true`.
 /// Its admin asked for fail-closed; a syntax error further down must not silently undo that.
-/// No line heuristics (Astra r1, r2): the longest prefix of whole lines that the real TOML parser accepts is parsed, and its
+/// No line heuristics (r2): the longest prefix of whole lines that the real TOML parser accepts is parsed, and its
 /// root table is read. A prefix that parses has every string, array and table it opened closed, so its root keys mean in
 /// it exactly what they mean in the whole file (comments, quoted and escaped keys, multi-line strings all handled by the
-/// parser). Round 4 (Grok H2): parseability is not monotone in the prefix length (a prefix inside a closed multi-line string
+/// parser). Round 4: parseability is not monotone in the prefix length (a prefix inside a closed multi-line string
 /// fails while a longer one parses), so the prefixes are tried from the longest down, one line at a time, not bisected.
-/// Bounded (Astra r3): only the head is read, at most 64 KiB and 2048 lines; a flag beyond it is not honoured.
+/// Bounded: only the head is read, at most 64 KiB and 2048 lines; a flag beyond it is not honoured.
 fn declares_fail_closed(src: &str) -> bool {
     let mut ends: Vec<usize> = Vec::new();
     for (i, b) in src.bytes().enumerate() {
@@ -2296,7 +2296,7 @@ mod tests {
         assert!(validate_requirements_from(Some(empty.path()), None, Ok(None), None).is_ok());
     }
 
-    /// P183 (Astra r1): a dangling symlink at an admin path is a broken policy, not an absent one.
+    /// P183: a dangling symlink at an admin path is a broken policy, not an absent one.
     #[cfg(unix)]
     #[test]
     fn dangling_admin_symlink_refuses_start_p183() {
@@ -2310,7 +2310,7 @@ mod tests {
         assert!(err.to_string().contains("symlink"), "{err}");
     }
 
-    /// P183 (Astra r3 HIGH): invalid UTF-8 further down must not hide a readable top-level `fail_closed = true`.
+    /// P183: invalid UTF-8 further down must not hide a readable top-level `fail_closed = true`.
     #[test]
     fn invalid_utf8_keeps_readable_fail_closed_p183() {
         let home = tempfile::tempdir().unwrap();
@@ -2328,7 +2328,7 @@ mod tests {
         );
     }
 
-    /// P183 (Astra r3 MEDIUM): deciding fail_closed on a huge broken file is bounded work, not one parse per line.
+    /// P183: deciding fail_closed on a huge broken file is bounded work, not one parse per line.
     #[test]
     fn declares_fail_closed_is_bounded_on_huge_input_p183() {
         let body = "x".repeat(79) + "\n";
@@ -2347,7 +2347,7 @@ mod tests {
         );
     }
 
-    /// P183 (Astra r3 HIGH): an admin file that validated at startup and then breaks keeps its last validated pins in later
+    /// P183: an admin file that validated at startup and then breaks keeps its last validated pins in later
     /// loads (config load, reload), instead of the layer silently vanishing.
     #[test]
     fn broken_admin_layer_keeps_last_validated_pins_p183() {
@@ -2365,7 +2365,7 @@ mod tests {
         assert_eq!(v["ui"]["yolo"].as_bool(), Some(false));
     }
 
-    /// P183 round 4 (Grok H1): a system file that validated, then became a dangling symlink, keeps its pins; only real
+    /// A system file that validated, then became a dangling symlink, keeps its pins; only real
     /// removal clears them.
     #[cfg(unix)]
     #[test]
@@ -2392,14 +2392,14 @@ mod tests {
         );
         // and the cleared entry is not resurrected by a later broken read
         std::fs::write(&path, "[ui\n").unwrap();
-        // P183 round 8: broken with no validated copy is the lock-down, never "no policy"
+        // Broken with no validated copy is the lock-down, never "no policy"
         assert_eq!(
             load_admin_requirements_layer(&path),
             Some(admin_lockdown_requirements())
         );
     }
 
-    /// P183 round 4 (Grok M3): a blank system file that is being rewritten keeps the pins; a stable blank clears them.
+    /// A blank system file that is being rewritten keeps the pins; a stable blank clears them.
     #[test]
     fn admin_blank_mid_rewrite_keeps_pins_p183r4() {
         let sys = tempfile::tempdir().unwrap();
@@ -2425,7 +2425,7 @@ mod tests {
         assert!(load_admin_requirements_layer(&path).is_none());
     }
 
-    /// P183 round 4 (Grok H2): a real top-level flag after a long CLOSED multi-line string, before a broken tail, refuses;
+    /// A real top-level flag after a long CLOSED multi-line string, before a broken tail, refuses;
     /// the same bytes with the flag only inside the unclosed tail warn.
     #[test]
     fn declares_fail_closed_after_closed_multiline_string_p183r4() {
@@ -2449,7 +2449,7 @@ mod tests {
         );
     }
 
-    /// P183 round 4: bounded even for many short lines in an unterminated string (the walk-back is capped).
+    /// Bounded even for many short lines in an unterminated string (the walk-back is capped).
     #[test]
     fn declares_fail_closed_bounded_on_short_lines_p183r4() {
         let started = std::time::Instant::now();
@@ -2462,7 +2462,7 @@ mod tests {
         );
     }
 
-    /// P183 round 4 (Grok M6): a security key of the wrong type in an admin-owned layer refuses to start (it would
+    /// A security key of the wrong type in an admin-owned layer refuses to start (it would
     /// otherwise be ignored, lifting the pin); in a user layer it does not.
     #[test]
     fn admin_security_key_wrong_type_refuses_p183r4() {
@@ -2472,7 +2472,7 @@ mod tests {
             "ui = \"locked\"\n",
             "[features]\nweb_fetch = \"false\"\n",
             "fail_closed = \"true\"\n",
-            // P183 round 6 (Grok r3 M1, M2): the CLI version bounds are strings; remote_fetch is a bool
+            // The CLI version bounds are strings; remote_fetch is a bool
             "[cli]\nrequired_minimum_version = 2.0\n",
             "[cli]\nminimum_version = 2\n",
             "[cli]\nmaximum_version = false\n",
@@ -2503,7 +2503,7 @@ mod tests {
         assert!(validate_requirements_from(Some(sys.path()), None, Ok(None), None).is_ok());
     }
 
-    /// P183 round 5 (Grok r2 H2): documented non-bool `[features]` shapes in an admin layer are valid: codebase_indexing as
+    /// Documented non-bool `[features]` shapes in an admin layer are valid: codebase_indexing as
     /// globs, telemetry as a mode string or (after a version_overrides patch) a table.
     #[test]
     fn admin_valid_feature_shapes_start_p183r5() {
@@ -2531,7 +2531,7 @@ mod tests {
         }
     }
 
-    /// P183 round 5 (Grok r2 H3): a wrong-type rewrite after startup is broken, not the new last good copy.
+    /// A wrong-type rewrite after startup is broken, not the new last good copy.
     #[test]
     fn admin_wrong_type_rewrite_keeps_last_good_p183r5() {
         let sys = tempfile::tempdir().unwrap();
@@ -2548,7 +2548,7 @@ mod tests {
         );
     }
 
-    /// P183 round 6 (Grok r3 HIGH): a rewrite after startup whose `[[version_overrides]]` no longer applies (a bound that is
+    /// A rewrite after startup whose `[[version_overrides]]` no longer applies (a bound that is
     /// not semver) is broken, like a parse error: the last validated pins stay, even after a hooks scan reads the file first.
     #[test]
     fn admin_broken_version_overrides_rewrite_keeps_last_good_p183r6() {
@@ -2582,7 +2582,7 @@ mod tests {
                 "the broken text was not remembered",
             );
         }
-        // P183 round 9 (H1): with no last good copy (never validated in this process) the file is the LOCK-DOWN, not its base pins
+        // With no last good copy (never validated in this process) the file is the LOCK-DOWN, not its base pins
         // (absent at start, then a file whose tightening is all inside a version override with a bad bound)
         let sys = tempfile::tempdir().unwrap();
         let path = sys.path().join("requirements.toml");
@@ -2597,14 +2597,14 @@ mod tests {
         );
         assert!(admin_requirements_source_checked(&path).is_err());
         std::fs::write(&path, "[ui\n").unwrap();
-        // P183 round 8: broken with no validated copy is the lock-down, never "no policy"
+        // Broken with no validated copy is the lock-down, never "no policy"
         assert_eq!(
             load_admin_requirements_layer(&path),
             Some(admin_lockdown_requirements())
         );
     }
 
-    /// P183 round 6 (sweep): every key a `fuigo-shell` `resolve/*` reader takes from requirements with `as_bool`,
+    /// Every key a `fuigo-shell` `resolve/*` reader takes from requirements with `as_bool`,
     /// `as_integer` or `as_str` is a typed pin, nested ones included (`toolset.bash.*` is three deep); legal shapes start.
     #[test]
     fn admin_resolve_reader_keys_are_typed_pins_p183r6() {
@@ -2658,7 +2658,7 @@ mod tests {
         assert!(r.is_ok(), "{r:?}");
     }
 
-    /// P183 round 7 (Grok r4 H1, H2, M4, M5 and the sweep): Grok's documents, and one per newly typed reader, refuse in an
+    /// P183 round 7 (M5 and the sweep): Grok's documents, and one per newly typed reader, refuse in an
     /// admin layer (system file and MDM) and in a user layer that declares fail_closed; a plain user layer still starts.
     #[test]
     fn admin_policy_shapes_refuse_p183r7() {
@@ -2732,7 +2732,7 @@ mod tests {
         assert!(r.is_ok(), "{r:?}");
     }
 
-    /// P183 round 7 (sweep): the root-owned `/etc/fuigo/managed_config.toml` is admin-owned too: present but broken, or with a
+    /// The root-owned `/etc/fuigo/managed_config.toml` is admin-owned too: present but broken, or with a
     /// policy key of the wrong type (its `[permission]` denies and `[hooks]` are policy), it refuses to start.
     #[test]
     fn system_managed_config_broken_refuses_p183r7() {
@@ -2758,7 +2758,7 @@ mod tests {
         assert!(validate_requirements_from(Some(sys.path()), None, Ok(None), None).is_ok());
     }
 
-    /// R-215: `[hooks] prompt_model` in an admin or user policy file starts, beside an event; a wrong type names the key.
+    /// `[hooks] prompt_model` in an admin or user policy file starts, beside an event; a wrong type names the key.
     #[test]
     fn hooks_prompt_model_is_a_string_not_an_event() {
         let event =
@@ -2950,7 +2950,7 @@ mod tests {
         }
     }
 
-    /// P183 round 7 (Grok r4 H3): `managed-settings.json` with any policy key of the wrong type, not JSON, or a dangling
+    /// `managed-settings.json` with any policy key of the wrong type, not JSON, or a dangling
     /// symlink refuses to start; a legal file starts and becomes the last good copy, which a later broken rewrite keeps;
     /// a stable blank (not removal) clears it; a broken file never validated is `Broken` (callers lock down), never "absent".
     #[test]
@@ -3014,7 +3014,7 @@ mod tests {
             managed_settings_json(&path),
             ManagedSettingsJson::Broken(_)
         ));
-        // P183 round 13 (Grok r9 M2): removal does NOT clear it (round 7 asserted `Absent` here): a process that validated the
+        // Removal does NOT clear it (round 7 asserted `Absent` here): a process that validated the
         // file keeps enforcing that copy after an unlink; only the owner's STABLE blank file clears it, and a cleared copy is
         // not resurrected
         std::fs::remove_file(&path).unwrap();
@@ -3047,7 +3047,7 @@ mod tests {
         }
     }
 
-    /// P183 round 7 (sweep): the system `managed_config.toml` keeps its last validated copy when it breaks after startup.
+    /// The system `managed_config.toml` keeps its last validated copy when it breaks after startup.
     #[test]
     fn system_managed_config_keeps_last_good_p183r7() {
         let sys = tempfile::tempdir().unwrap();
@@ -3082,7 +3082,7 @@ mod tests {
         );
     }
 
-    /// P183 round 4 (Grok L7): the startup error does not echo the raw bad bound (it can carry a secret).
+    /// The startup error does not echo the raw bad bound (it can carry a secret).
     #[test]
     fn invalid_version_overrides_error_is_redacted_p183r4() {
         let sys = tempfile::tempdir().unwrap();
@@ -3098,7 +3098,7 @@ mod tests {
         assert!(!msg.contains("s3cr3t"), "{msg}");
     }
 
-    /// P183 round 4: the requirements-file reader used by `fuigo inspect` reports a dangling symlink as not loaded.
+    /// The requirements-file reader used by `fuigo inspect` reports a dangling symlink as not loaded.
     #[cfg(unix)]
     #[test]
     fn requirements_file_load_error_reports_dangling_symlink_p183r4() {
@@ -3113,7 +3113,7 @@ mod tests {
         );
     }
 
-    /// P183 (Astra r2): a dangling symlink at the policy DIRECTORY is broken too, not absent.
+    /// P183: a dangling symlink at the policy DIRECTORY is broken too, not absent.
     #[cfg(unix)]
     #[test]
     fn dangling_admin_dir_symlink_refuses_start_p183() {
@@ -3127,7 +3127,7 @@ mod tests {
         assert!(validate_requirements_from(Some(&none), None, Ok(None), None).is_ok());
     }
 
-    /// P183 (Astra r1): the per-layer override check re-reads the file; an admin file that fails that read refuses too.
+    /// P183: the per-layer override check re-reads the file; an admin file that fails that read refuses too.
     #[test]
     fn admin_layer_second_read_failure_refuses_p183() {
         let dir = tempfile::tempdir().unwrap();
@@ -3167,9 +3167,9 @@ mod tests {
             "  fail_closed=true # admin\n",
             "\"fail_closed\" = true\n",
             "'fail_closed' = true\n",
-            // a multi-line string whose body looks like a header does not end the top level (Astra r1)
+            // a multi-line string whose body looks like a header does not end the top level
             "note = \"\"\"\n[example]\n\"\"\"\nfail_closed = true\n",
-            // quotes in a comment do not hide the flag; an escaped key is the same key (Astra r2)
+            // quotes in a comment do not hide the flag; an escaped key is the same key
             "fail_closed = true # \"\"\"\n",
             "\"fail_\\u0063losed\" = true\n",
         ] {
@@ -3184,9 +3184,9 @@ mod tests {
             "[x]\nfail_closed = true\n[ui\n",
             "fail_closed = false\n[ui\n",
             "# fail_closed = true\n[ui\n",
-            // text inside a multi-line string is not an opt-in (Astra r1)
+            // text inside a multi-line string is not an opt-in
             "fail_closed = false\nnote = \'\'\'\nfail_closed = true\n\'\'\'\n[ui\n",
-            // a different quoted key, and an escaped quote that does not end the string, are not opt-ins (Astra r2)
+            // a different quoted key, and an escaped quote that does not end the string, are not opt-ins
             "\"fail _closed\" = true\n[ui\n",
             "note = \"\"\"\n\\\"\"\"\nfail_closed = true\n\"\"\"\n[ui\n",
             // a flag only after the first unparseable line is not readable
@@ -3478,7 +3478,7 @@ minimum_version = "not-a-version"
         // P162: MDM is admin-owned, so enforcement refuses it without fail_closed too
         assert!(validate_requirements_value(soft, &RequirementsSource::Mdm, true).is_err());
     }
-    /// P183 round 8: a user requirements file that parses but has a malformed key refuses to load, and the message names the
+    /// A user requirements file that parses but has a malformed key refuses to load, and the message names the
     /// file path and the key and says how to fix it (before, the key was ignored unless fail_closed was set).
     #[test]
     fn user_file_malformed_key_fails_closed_naming_path_and_key_p183r8() {
@@ -3493,7 +3493,7 @@ minimum_version = "not-a-version"
         assert!(msg.contains("Fix:"), "{msg}");
     }
 
-    /// P183 round 8: a broken system file with no validated copy is carried as an error by the checked reader and enforces the
+    /// A broken system file with no validated copy is carried as an error by the checked reader and enforces the
     /// lock-down in the infallible one; it is never "no policy".
     #[test]
     fn broken_admin_layer_is_lockdown_not_absent_p183r8() {
@@ -3509,7 +3509,7 @@ minimum_version = "not-a-version"
         );
     }
 
-    /// P183 round 9 (Grok r5 H3): the lock-down has a value for every typed pin, or says why none is stricter.
+    /// The lock-down has a value for every typed pin, or says why none is stricter.
     #[test]
     fn lockdown_covers_every_typed_pin_p183r9() {
         let entries = lockdown_entries();
@@ -3571,7 +3571,7 @@ minimum_version = "not-a-version"
         assert_eq!(mc["sandbox"]["profile"].as_str(), Some("strict"));
     }
 
-    /// P183 round 9 (Grok r5 M1): a validated admin file that disappears is still enforced; a new process never saw it.
+    /// A validated admin file that disappears is still enforced; a new process never saw it.
     #[test]
     fn deleted_admin_file_keeps_validated_copy_p183r9() {
         let sys = tempfile::tempdir().unwrap();
@@ -3587,7 +3587,7 @@ minimum_version = "not-a-version"
         assert_eq!(admin_requirements_source_checked(&other), Ok(None));
     }
 
-    /// P183 round 9 (Grok r5 M2): an absent system managed_config.toml is an empty table, opened once.
+    /// An absent system managed_config.toml is an empty table, opened once.
     #[test]
     fn absent_managed_config_is_empty_without_second_read_p183r9() {
         let sys = tempfile::tempdir().unwrap();
@@ -3600,7 +3600,7 @@ minimum_version = "not-a-version"
         assert!(crate::loader::load_admin_config_file(&bad).is_err());
     }
 
-    /// P183 round 9 (Grok r5 M3): a user file that gains a bad key mid-session keeps its last valid copy; with none it fails closed.
+    /// A user file that gains a bad key mid-session keeps its last valid copy; with none it fails closed.
     #[test]
     fn user_file_gaining_bad_key_keeps_last_valid_copy_p183r9() {
         let home = tempfile::tempdir().unwrap();
@@ -3685,7 +3685,7 @@ minimum_version = "not-a-version"
         assert_eq!(load_requirements_layer(&path), None);
     }
 
-    /// P183 round 9 (Grok r5 M4): a forced MDM payload that does not decode is the lock-down, not an omitted layer.
+    /// A forced MDM payload that does not decode is the lock-down, not an omitted layer.
     #[test]
     fn undecodable_mdm_payload_is_lockdown_p183r9() {
         assert!(mdm_layer_checked(&Err("bad base64".into())).is_err());
@@ -3698,7 +3698,7 @@ minimum_version = "not-a-version"
         assert!(normalize_admin_requirements_value(bad).is_err());
     }
 
-    // ---- P183 round 10 (Grok r6): the trust rule for an admin path, the broken-source notion, MDM --------------------------
+    // ---- P183 round 10: the trust rule for an admin path, the broken-source notion, MDM --------------------------
 
     const GOOD: &str = "[sandbox]\nprofile = \"strict\"\n";
 
@@ -3967,7 +3967,7 @@ minimum_version = "not-a-version"
         assert!(e.to_string().contains("administrator"));
     }
 
-    // ---- P183 round 11 (Grok r7) ----
+    // ---- P183 round 11 ----
 
     /// H1 (TOML sources): v1 is remembered, a stricter valid v2 is then read (it is in force), the file breaks: the copy served
     /// is v2, never v1. Both admin TOML files take the same reader.
@@ -4005,7 +4005,7 @@ minimum_version = "not-a-version"
         }
     }
 
-    /// P183 round 12 (Grok r8) ANTI-DRIFT: documents (per admin source kind) are fed to BOTH the requirements path and the
+    /// P183 round 12 ANTI-DRIFT: documents (per admin source kind) are fed to BOTH the requirements path and the
     /// policy-sources path; the verdicts must be equal, and equal to the stated rule. Unknown keys are ignored (accepted) on
     /// both; a wrong-typed known key, bad JSON/TOML, a non-object Claude root are broken on both. No copy exists (fresh dirs).
     #[test]
@@ -4105,7 +4105,7 @@ minimum_version = "not-a-version"
         }
     }
 
-    /// P183 round 13 (Grok r9) ANTI-DRIFT, blank and absent: for each admin source (requirements.toml, managed_config.toml, the
+    /// P183 round 13 ANTI-DRIFT, blank and absent: for each admin source (requirements.toml, managed_config.toml, the
     /// Claude file) both readers, after a valid file was remembered, must (A) keep the copy on a blank that keeps changing,
     /// (B) keep enforcing the copy when the file is gone, (C) clear it only on a STABLE blank. Verdicts compared per step.
     #[test]
@@ -4345,7 +4345,7 @@ minimum_version = "not-a-version"
         }
     }
 
-    /// P183 round 13 (Grok r9 M2): `requirements.toml` is deleted after it was remembered: the requirements pins and the
+    /// `requirements.toml` is deleted after it was remembered: the requirements pins and the
     /// policy-engine keys (hooks pin) both still apply.
     #[test]
     fn deleted_requirements_toml_keeps_pins_and_policy_keys_p183r13() {

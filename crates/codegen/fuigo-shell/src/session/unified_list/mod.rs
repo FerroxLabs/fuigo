@@ -292,7 +292,7 @@ pub async fn build_unified_list(
                 headless,
             )
             .await;
-            // F3-SNAP-12 (R-87): no relax gate on this path, so screen-only sessions drop before `merge` sizes the page.
+            // F3-SNAP-12: no relax gate on this path, so screen-only sessions drop before `merge` sizes the page.
             lanes.local.retain(|s| !s.is_unused_optimistic_husk());
             let merged = crate::session::merge::merge(
                 lanes.remote,
@@ -360,7 +360,7 @@ pub async fn build_unified_list(
         conv_lane,
     ) = tokio::join!(local_fut, conv_fut);
     let (mut local_rows, scope) = maybe_relax(local_rows, relax, over, reg, headless).await;
-    // F3-SNAP-12 (P-30, R-87): the relax gate has counted them; the picker never offers a screen-only session.
+    // F3-SNAP-12 (P-30): the relax gate has counted them; the picker never offers a screen-only session.
     drop_screen_only_rows(&mut local_rows, &husks);
     {
         let (conv_lane_status, conv_rows) = match &conv_lane {
@@ -413,7 +413,7 @@ struct LocalLane {
     /// Screen-only sessions in `rows`, dropped after the relax gate.
     husks: HashSet<String>,
 }
-/// F3-SNAP-12 (R-93): drop a screen-only session's row only while the MERGED row is still one (no messages or remote
+/// F3-SNAP-12: drop a screen-only session's row only while the MERGED row is still one (no messages or remote
 /// turns, no title), so a remote record of the same id with turns or a title keeps it.
 fn drop_screen_only_rows(rows: &mut Vec<UnifiedRow>, husks: &HashSet<String>) {
     rows.retain(|r| {
@@ -515,7 +515,7 @@ fn relax_rows(
         ..
     } = relax;
     crate::session::visibility::retain_session_lanes(&mut all_local, &mut remote, headless);
-    // F3-SNAP-12 (R-87): husks have no messages, so dropping them here cannot change whether the widen happens.
+    // F3-SNAP-12: husks have no messages, so dropping them here cannot change whether the widen happens.
     all_local.retain(|s| !s.is_unused_optimistic_husk());
     let scoped = crate::session::merge::filter_summaries_by_repo(all_local, &repo_urls);
     let rows = to_rows(
@@ -1319,7 +1319,7 @@ mod tests {
         assert!(!policy_emptied_cwd_lane(true, &husk));
         assert!(!policy_emptied_cwd_lane(false, &husk));
     }
-    /// F3-SNAP-12 (R-93): a local screen-only summary merged with a remote record of the same id that has turns survives
+    /// F3-SNAP-12: a local screen-only summary merged with a remote record of the same id that has turns survives
     /// the picker's husk filter; the husk with no remote half is still dropped.
     #[test]
     fn merged_remote_row_with_messages_survives_husk_filter() {

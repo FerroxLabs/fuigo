@@ -225,7 +225,7 @@ impl fuigo_tool_runtime::Tool for GlobTool {
             &input.path.clone().unwrap_or_default(),
         );
 
-        // P198 round 3: ripgrep prints an explicit file it is given, so a denied explicit path is refused before it runs.
+        // Ripgrep prints an explicit file it is given, so a denied explicit path is refused before it runs.
         if input.path.as_deref().is_some_and(|p| !p.is_empty())
             && crate::util::read_deny::explicit_search_path_denied(
                 &cwd,
@@ -259,7 +259,7 @@ impl fuigo_tool_runtime::Tool for GlobTool {
             .arg("--hidden")
             .arg("--glob")
             .arg(&input.pattern);
-        // P198 round 3: no excludes. With rules, `--null` records are judged below and a denied file is dropped.
+        // No excludes. With rules, `--null` records are judged below and a denied file is dropped.
         let mut result_filter = crate::util::read_deny::RgNullStream::new_files(
             crate::util::read_deny::ResultFilter::new(&cwd, &search_dir, &deny_read_globs),
         );
@@ -1066,7 +1066,7 @@ mod tests {
         (out.tool_output_for_prompt, out.total_count)
     }
 
-    /// P198 round 4: odd names, a failing walk and "nothing denied" for the glob listing.
+    /// Odd names, a failing walk and "nothing denied" for the glob listing.
     #[cfg(unix)]
     #[tokio::test]
     async fn round4_contract() {
@@ -1076,7 +1076,7 @@ mod tests {
         .await;
     }
 
-    /// P198 round 4: the byte cap counts what the filter KEPT: a flood of denied names must not push allowed names out.
+    /// The byte cap counts what the filter KEPT: a flood of denied names must not push allowed names out.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_byte_cap_runs_after_the_filter() {
@@ -1105,7 +1105,7 @@ mod tests {
         assert_eq!(total, 3, "the total counts only allowed names: {out}");
     }
 
-    /// P198 round 3: results are post-filtered by the policy matcher, and the totals exclude denied files.
+    /// Results are post-filtered by the policy matcher, and the totals exclude denied files.
     #[cfg(unix)]
     #[tokio::test]
     async fn results_are_post_filtered_by_the_policy_matcher() {
@@ -1142,7 +1142,7 @@ mod tests {
         assert!(out.contains("public.txt"), "{out}");
     }
 
-    /// R-46(5): a glob rooted inside `/proc` drops a process's private files (the filter is built for the search
+    /// A glob rooted inside `/proc` drops a process's private files (the filter is built for the search
     /// root, not the cwd).
     #[cfg(target_os = "linux")]
     #[tokio::test]

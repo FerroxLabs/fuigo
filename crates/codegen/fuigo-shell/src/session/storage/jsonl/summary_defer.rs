@@ -15,9 +15,9 @@ pub(super) struct Pending {
     messages: usize,
     chat_messages: usize,
     activity: bool,
-    /// R-116 (2): a model pin whose write failed, flushed by the next summary write.
+    /// A model pin whose write failed, flushed by the next summary write.
     model_pinned: Option<bool>,
-    /// R-132: the switch origin, held like the pin.
+    /// The switch origin, held like the pin.
     auto_window: Option<bool>,
 }
 
@@ -27,7 +27,7 @@ impl Pending {
     }
 }
 
-/// R-119 (2): a model pin (R-132: or switch origin) written before the session has a summary (so before a writer could
+/// A model pin (or switch origin) written before the session has a summary (so before a writer could
 /// stamp it), by session folder. Its own map: an entry in [`PENDING`] would make the session's first update look already
 /// seen.
 #[derive(Debug, Default, Clone, Copy)]
@@ -99,7 +99,7 @@ pub(super) fn take_into(dir: &Path, patch: &mut SummaryPatch) -> Pending {
     if patch.auto_window.is_none() {
         patch.auto_window = held.auto_window.or(taken.auto_window);
     }
-    // R-116 (2): the pin (R-132: and origin) this write carries is put back by [`restore`] if the write fails.
+    // The pin (and origin) this write carries is put back by [`restore`] if the write fails.
     Pending {
         model_pinned: patch.model_pinned,
         auto_window: patch.auto_window,

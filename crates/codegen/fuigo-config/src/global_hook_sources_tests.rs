@@ -157,7 +157,7 @@ fn trust_boundary_sources_are_not_discovery() {
     ensure_fuigo_trust_boundary_slots(&dir).unwrap();
     // `lsp.json` and `mcp.json` are made too, so the set does not grow during a session
     let files = TRUST_BOUNDARY_FILENAMES.len() + 2;
-    // R-396(1): a missing or linked Remote slot is no source and no error.
+    // A missing or linked Remote slot is no source and no error.
     let sources = resolve_trust_boundary_sources(&dir).unwrap();
     assert_eq!(sources.len(), files);
     #[cfg(unix)]

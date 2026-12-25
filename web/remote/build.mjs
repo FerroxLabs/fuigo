@@ -6,7 +6,7 @@ import {join, resolve} from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
-// R-388: verified Auth settings and the released relay are added after their witnesses.
+// Verified Auth settings and the released relay are added after their witnesses.
 // W-XPEER: the machine recovery control stays off until X3 turns machine peers on.
 const production = {authOrigin: "", issuer: "", audience: "", publicClientKey: "", relayURL: "", machinePeers: false};
 const scripts = ["index.html", "remote.css", "manifest.webmanifest"];

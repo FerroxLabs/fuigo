@@ -56,7 +56,7 @@ fn a_plugin_mcp_server_cannot_name_the_saved_key() {
     );
 }
 
-/// Astra r1 #6: a plugin's MCP file is refused wherever the plugin sits, even under `$FUIGO_HOME` (`--plugin-dir`).
+/// A plugin's MCP file is refused wherever the plugin sits, even under `$FUIGO_HOME` (`--plugin-dir`).
 #[test]
 fn a_plugin_mcp_file_under_the_user_home_is_still_refused() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -84,7 +84,7 @@ fn a_plugin_mcp_file_under_the_user_home_is_still_refused() {
     assert_eq!(s.env.iter().find(|e| e.name == "TOKEN").unwrap().value, "");
 }
 
-/// Astra r3 R2-7: the refusal note for an inline plugin manifest names the manifest FILE.
+/// The refusal note for an inline plugin manifest names the manifest FILE.
 #[test]
 fn an_inline_plugin_refusal_names_the_manifest_path() {
     let dir = tempfile::tempdir().unwrap();

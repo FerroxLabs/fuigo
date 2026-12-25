@@ -156,7 +156,7 @@ pub async fn fetch_subagent_bundle(
     );
     Ok(bundle)
 }
-/// Largest compressed bundle body accepted (audit S7-F10). Extraction already caps the decompressed size at
+/// Largest compressed bundle body accepted. Extraction already caps the decompressed size at
 /// 50 MB, so 64 MB compressed is generous; a larger response is refused while it streams, never buffered whole.
 const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -762,7 +762,7 @@ impl BackendClient {
         Ok(())
     }
 }
-/// The session as the share backend may receive it (audit S11-F1): serialised and run through the same JSON scrub as
+/// The session as the share backend may receive it: serialised and run through the same JSON scrub as
 /// every storage upload (credentials this process sent or holds, credential shapes, private-key blocks), then read
 /// back. A scrub result that no longer parses is an error, so nothing is posted unscrubbed.
 fn scrub_session_for_share(session: &ExportedSession) -> Result<ExportedSession, BackendError> {
@@ -993,7 +993,7 @@ pub(crate) fn parse_remote_model_value(
         (w, i) => w.or(i),
     };
     // No reported size: size the working window at 200K rather than a guessed 256K. The snapshot fills it
-    // later, in `apply_known_window_limits`, and only where it is known to describe the endpoint (R-51).
+    // later, in `apply_known_window_limits`, and only where it is known to describe the endpoint.
     let window_unknown = reported.is_none();
     if window_unknown {
         tracing::warn!(%model, "model row reports no context window; using a 200000 working window");

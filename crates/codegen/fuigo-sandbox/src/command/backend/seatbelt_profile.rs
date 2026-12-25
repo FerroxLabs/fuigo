@@ -420,7 +420,7 @@ fn render_mandatory(
 /// the byte-exact `literal` and `subpath` filters miss `.FUIGO` for `.fuigo`; an existing entry
 /// resolves to its on-disk spelling and needs no more. Only when the nearest existing ancestor
 /// lies in a write root, where a command can create the entry: a floor entry elsewhere is not
-/// writable at all. R-130 (1): a floor glob whose anchor lies in a write root gets its regex in any letter case too,
+/// writable at all. a floor glob whose anchor lies in a write root gets its regex in any letter case too,
 /// since a match that does not exist yet (`permission_<client>.toml`) is judged by the spelling supplied.
 fn case_variant_filters(
     entry: &Pinned<'_>,

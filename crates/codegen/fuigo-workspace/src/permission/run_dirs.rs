@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-/// [`crate::folder_trust::command_trust`] over `run_dirs`, each judged as itself. u35 t4b (Astra r3): a directory that
+/// [`crate::folder_trust::command_trust`] over `run_dirs`, each judged as itself. u35 t4b: a directory that
 /// does not exist or does not resolve is not trusted (no ancestor stands in for it), so the command asks; a command
 /// cannot start there anyway.
 pub(crate) fn run_dirs_trust(run_dirs: &[PathBuf]) -> crate::folder_trust::CommandTrust {
@@ -22,7 +22,7 @@ mod tests {
     use super::*;
     use crate::folder_trust::TestFolderTrust;
 
-    /// u35 t4b (Astra r3 Medium): a run directory is judged as itself. One that does not exist or does not resolve
+    /// u35 t4b: a run directory is judged as itself. One that does not exist or does not resolve
     /// (missing, a dangling link) is not trusted, even under a trusted folder, so the command asks; an existing
     /// directory of a trusted folder stays trusted.
     #[test]

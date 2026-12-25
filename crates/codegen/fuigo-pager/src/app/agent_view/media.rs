@@ -40,7 +40,7 @@ const MEDIA_DIGEST_MAX_BYTES: u64 = INLINE_MEDIA_CACHE_MAX_BYTES as u64;
 
 /// Read an inline image into memory only when it is a regular file smaller than the byte cache, and never past that
 /// size. A file at or above it could not be cached anyway and would be read again on every frame; a device or a huge
-/// file named like an image would stall the draw thread (audit S9-F2). `None` is negative-cached like any failed load.
+/// file named like an image would stall the draw thread. `None` is negative-cached like any failed load.
 fn read_inline_image_capped(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<Vec<u8>> {
     use std::io::Read;
     if !meta.is_file() || meta.len() >= MEDIA_DIGEST_MAX_BYTES {
@@ -1605,7 +1605,7 @@ mod tests {
         );
     }
 
-    /// R-449: the MCP thumbnail goes through the same inline-media path as generated images: Kitty
+    /// The MCP thumbnail goes through the same inline-media path as generated images: Kitty
     /// transmit + place escapes on a Kitty-protocol terminal, nothing on a terminal without graphics.
     #[test]
     fn mcp_image_thumbnail_emits_kitty_escapes_and_nothing_without_graphics() {

@@ -3838,7 +3838,7 @@ struct SpawnSandbox<'a> {
 /// wraps it later, at the sandbox hook) when the call was approved without a grant, else `None` (a
 /// grant, an answer or an override approved it, and the environment is not judged).
 ///
-/// u35 g11 (Fable r10 Low): the command itself, never `display_command`, which is a label for some
+/// u35 g11: the command itself, never `display_command`, which is a label for some
 /// callers (the monitor tool's `[monitor] DESCRIPTION`).
 fn env_check_for(request: &TerminalRunRequest) -> Option<EnvCheck<'_>> {
     request.approved_without_grant.then_some(EnvCheck {
@@ -4297,7 +4297,7 @@ mod tests {
         assert_eq!(untag_dump_generation(dump), None);
     }
 
-    /// P86 (Astra r1 #1): a name registered AFTER a persistent shell took its snapshot (a config
+    /// P86: a name registered AFTER a persistent shell took its snapshot (a config
     /// reload adding an `env_key`) is dropped from the next command, even though the snapshot
     /// re-exports it and restores a dump function carrying the old denylist.
     #[cfg(unix)]
@@ -6178,7 +6178,7 @@ mod tests {
         assert!(!after.contains(warning), "warned twice: {after}");
     }
 
-    /// u35 g9 (Astra/Grok r8 High 1, Fable r8 High): the permission check judges Fuigo's
+    /// u35 g9: the permission check judges Fuigo's
     /// environment, but the persistent shell runs the next command under its snapshot's exports.
     /// Every call approved without a grant is judged on the environment its shell gives it and
     /// refused while that steers, each time (a batch sibling as well as the first call); a call
@@ -7485,7 +7485,7 @@ mod tests {
         backend.kill_task(&handle_b.task_id).await;
     }
 
-    /// R-427: the owner kill after a batch end settles this owner's foreground command only; a command the user put
+    /// The owner kill after a batch end settles this owner's foreground command only; a command the user put
     /// in the background and another session's foreground command keep running.
     #[tokio::test]
     async fn owner_kill_after_a_batch_spares_backgrounded_and_other_sessions_commands() {
@@ -7619,7 +7619,7 @@ mod tests {
         }
     }
 
-    /// Opus R2 NOTE 1: outside a Code Mode batch, a Ctrl+C or Send Now kill only queues the kill, as on main.
+    /// Outside a Code Mode batch, a Ctrl+C or Send Now kill only queues the kill, as on main.
     #[tokio::test]
     async fn cancel_kills_do_not_wait_for_the_terminal() {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);

@@ -403,9 +403,9 @@ fn lists_project_server(msg: &Value) -> bool {
             .is_some_and(|s| s.iter().any(|e| e["name"] == PROJECT_SERVER))
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // The peer socket: sessions of one home are not visible to each other unless somebody asked for it
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// Nothing is opened, so no other process of the user can list this session or stop its turn.
 #[tokio::test(flavor = "current_thread")]
@@ -618,9 +618,9 @@ async fn opting_in_to_messages_delivers_them_and_does_not_serve_the_registry() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.1 — process spawn surface
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// E.1: the verbatim Murage argv is accepted and a full turn runs, for both permission modes and with
 /// `--trust`. Driven through the typed `FuigoStdioClient`, which authenticates with `fuigo.api_key`.
@@ -1212,9 +1212,9 @@ fn walk_names(root: &Path) -> Vec<String> {
     names
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.2 / E.3 / E.4 — credentials, auth negotiation, protocol version
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// E.2: a `FUIGO_API_KEY` present only in the CHILD's environment authenticates the session, and it is
 /// that key — not some other credential — that the agent bills inference to.
@@ -1630,9 +1630,9 @@ async fn protocol_version_one_is_accepted() {
     assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.5 / E.5a — folder trust; E.6 — MCP ready
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// E.5 / E.5a: without `--trust`, a workspace with project config produces the agent-to-client request
 /// whose WIRE name is exactly `_fuigo/folder_trust/request`, with params `{sessionId, cwd, workspace,
@@ -2383,9 +2383,9 @@ async fn no_memory_flag_withholds_memory_tools() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.7 — model state golden; E.8 — wire path
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// E.7: `initialize`'s `_meta.modelState` (wire key `_meta`, never `meta`) equals the golden captured
 /// from the live wire, as a `serde_json::Value`. This pins `currentModelId` and every
@@ -2555,9 +2555,9 @@ async fn murage_wire_path_fields_round_trip() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.2 / P08 — the runtime API-key channel (`authenticate` `_meta["fuigo/apiKey"]`)
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// The key a P08 client supplies over the wire. Obviously fake, and distinct from `INJECTED_KEY`, the
 /// sandbox's `test-key-for-ci` and `DISK_KEY`, so every bearer and every scan names its source.
@@ -3169,7 +3169,7 @@ async fn runtime_api_key_survives_debug_logging_on_the_success_path() {
     assert_key_nowhere(&m, RUNTIME_KEY);
 }
 
-/// Astra r2 F3/F5: `fuigo/setApiKey {"key": ""}` after a runtime-key authenticate drops the runtime key AND
+/// `fuigo/setApiKey {"key": ""}` after a runtime-key authenticate drops the runtime key AND
 /// the agent's copy of it, so a later plain `authenticate` with no other credential fails `-32000` instead
 /// of reporting success on a key that was cleared.
 #[tokio::test(flavor = "current_thread")]
@@ -3225,7 +3225,7 @@ async fn set_api_key_clear_drops_the_runtime_key() {
     assert_key_nowhere(&m, RUNTIME_KEY);
 }
 
-/// Astra r3: a client message the ACP SDK cannot dispatch is logged by the SDK itself, verbatim, at ERROR
+/// A client message the ACP SDK cannot dispatch is logged by the SDK itself, verbatim, at ERROR
 /// (a malformed line; a notification it rejects). Neither may carry the key into any log, even at trace.
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_wire_lines_carrying_the_key_reach_no_log() {
@@ -3270,7 +3270,7 @@ async fn malformed_wire_lines_carrying_the_key_reach_no_log() {
     assert_key_nowhere(&m, RUNTIME_KEY);
 }
 
-/// Astra r4: with a model whose `env_key` names `FUIGO_API_KEY`, a runtime key also reaches the AuthManager's
+/// With a model whose `env_key` names `FUIGO_API_KEY`, a runtime key also reaches the AuthManager's
 /// process static key (via `sync_process_static_api_key`). Clearing through `fuigo/setApiKey` must re-derive that
 /// copy too, or `getBearerToken` hands the cleared key out (the transcript scan in `assert_key_nowhere` sees it).
 #[allow(
@@ -3323,9 +3323,9 @@ async fn set_api_key_clear_with_a_mapped_model_hands_out_nothing() {
     assert_key_nowhere(&m, RUNTIME_KEY);
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.2 / P70 — a key saved in `auth.json` authenticates without entering the agent's environment
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// A key saved in `auth.json` (and nowhere else). Obviously fake and distinct from every other key here.
 const P70_DISK_KEY: &str = "p70-disk-key-FAKE-4e9a1c7d2b";
@@ -3358,7 +3358,7 @@ fn seed_auth_json(sandbox: &TestSandbox, key: &str) {
 /// it, inference bills it, `fuigo/getApiKey` still returns it, and a model-tool child under a permissive user
 /// `[shell_environment_policy]` holds the key's value under no name. It does NOT tell whether the agent's own
 /// environment holds the key: the shell tool strips `FUIGO_API_KEY` by name whatever the policy says, so this test
-/// passes with the old `set_var` too (Astra r1). `client_terminal_child_does_not_inherit_the_saved_key` below and
+/// passes with the old `set_var` too. `client_terminal_child_does_not_inherit_the_saved_key` below and
 /// `auth_method`'s unit tests are the ones that fail when the key is put back into the environment.
 /// Controls: the dump holds the child's `HOME` and the canary the agent was given.
 #[allow(
@@ -3689,7 +3689,7 @@ async fn client_terminal_child_does_not_inherit_the_saved_key() {
     }
 }
 
-/// P70 (Astra r1/r2): `session/new` used to log the whole ACP request with `{:?}`, and the SDK's derived `Debug` prints
+/// P70: `session/new` used to log the whole ACP request with `{:?}`, and the SDK's derived `Debug` prints
 /// every MCP server's header and env VALUES. With trace logging written in full to a file (`FUIGO_LOG_FILE`: the
 /// stderr capture keeps only a 64 KiB tail, so it cannot prove absence), a `session/new` carrying an HTTP MCP server
 /// with an `Authorization` header and a stdio server with a secret env value leaves neither secret, nor an
@@ -3767,9 +3767,9 @@ async fn session_new_mcp_header_and_env_secrets_reach_no_log() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // P70a follow-up (Sean, 2026-10-03): explicit `${FUIGO_API_KEY}` references in config keep working.
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// A minimal stdio MCP server (POSIX sh) that first writes the environment it was started with to `dump` and its
 /// arguments, one per line, to `args`, then answers `initialize`, `tools/list` (one tool) and `ping`.
@@ -4225,7 +4225,7 @@ async fn initialize_advertises_interject_and_queue_flags() {
     ];
     want.sort_unstable();
     assert_eq!(methods, want, "init: {init}");
-    // The capabilities that were there before keep their exact shape (Astra r2 LOW).
+    // The capabilities that were there before keep their exact shape.
     assert_eq!(
         caps["retryDiscard"],
         json!({ "version": 1 }),
@@ -4257,9 +4257,9 @@ async fn initialize_advertises_interject_and_queue_flags() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // 1.0.36 item a (design test 11): with no launch policy the wire is the v1.0.35 wire
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// The keys of a JSON object, sorted (`[]` for anything else).
 fn sorted_keys(value: &Value) -> Vec<String> {

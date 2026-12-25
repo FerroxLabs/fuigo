@@ -252,7 +252,7 @@ pub(crate) fn switch_to_agent(app: &mut AppView, target: AgentId, cause: SwitchC
         previous.prompt.disarm_unknown_slash();
     }
     app.active_view = ActiveView::Agent(target);
-    // R-124 (1): a switch never moves the window default (`default_yolo`, `ui.permission_mode`); each tab keeps its own mode.
+    // A switch never moves the window default (`default_yolo`, `ui.permission_mode`); each tab keeps its own mode.
     // Seed the auto feature gate on the (possibly new) active agent's slash registry
     app.sync_permission_mode_slash_gate();
     surface_yolo_launch_block_notice(app, target);

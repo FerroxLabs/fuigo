@@ -211,7 +211,7 @@ pub(crate) mod hydrate {
                         .unwrap_or(crate::session::tool_policy::ToolPolicy::Pending)
                 })
                 .unwrap_or_default(),
-            // Hydrated locally: record the profile this process saves for its sessions (R-90)
+            // Hydrated locally: record the profile this process saves for its sessions
             sandbox_profile: fuigo_sandbox::session_profile_stamp().0.map(String::from),
             sandbox_profile_explicit: fuigo_sandbox::session_profile_stamp().1,
             permission_mode: None,
@@ -221,7 +221,7 @@ pub(crate) mod hydrate {
             last_turn_summary_prompt_id: None,
             last_recap: None,
             permission_policy: None,
-            // R-98: a session made here by a pull is trusted from the pull, not from the remote's creation time.
+            // A session made here by a pull is trusted from the pull, not from the remote's creation time.
             rules_cutoff: Some(pulled_at),
             project_rules_cutoff: Some(pulled_at),
             project_rules_root: None,

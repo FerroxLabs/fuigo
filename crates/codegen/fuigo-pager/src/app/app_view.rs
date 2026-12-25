@@ -1107,21 +1107,21 @@ pub struct AppView {
     pub permission_mode_from_soft_default: bool,
     /// A permission flag was given on the command line, so it wins over a resumed session's stored mode (F3-SNAP-14).
     pub permission_mode_from_cli: bool,
-    /// F3-SNAP-14 (R-93): tabs running the approval mode the shell restored for their session. The window default (the
+    /// Tabs running the approval mode the shell restored for their session. The window default (the
     /// mirror `/new` seeds from) never re-anchors to such a tab, until the user changes the mode there.
     pub mode_from_session: std::collections::HashSet<AgentId>,
     pub(crate) setting_saves: std::collections::HashMap<crate::settings::SettingKey, SettingSaves>,
-    /// R-117: the last confirmed mode state while changes are in flight (what a refused change goes back to).
+    /// The last confirmed mode state while changes are in flight (what a refused change goes back to).
     pub confirmed_modes: crate::app::actions::ConfirmedModes,
-    /// R-146 (1): per tab, the end of its latest permission mode change task; the next one waits for it.
+    /// Per tab, the end of its latest permission mode change task; the next one waits for it.
     pub mode_change_chain:
         std::collections::HashMap<crate::app::agent::AgentId, tokio::sync::oneshot::Receiver<()>>,
-    /// R-152 (Fable R7 M3): per tab, the request id of the newest permission mode change sent to the effect runner.
+    /// Per tab, the request id of the newest permission mode change sent to the effect runner.
     pub mode_change_latest: std::collections::HashMap<
         crate::app::agent::AgentId,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
     >,
-    /// R-154: per tab, the session its in-flight changes were sent to, and the request id through which they no longer
+    /// Per tab, the session its in-flight changes were sent to, and the request id through which they no longer
     /// apply (set once the tab closes or runs another session); a save task checks it right before it writes.
     pub mode_change_bound: std::collections::HashMap<
         crate::app::agent::AgentId,
@@ -3393,7 +3393,7 @@ impl AppView {
             self.apply_effective_compact();
         }
         // The pairing screen of `/remote` takes every event while it is up; only real presses reach it (no release or
-        // repeat), a terminal paste reaches only the hidden Enter-offer input (R-456 (3)), and nothing reaches anything else.
+        // repeat), a terminal paste reaches only the hidden Enter-offer input, and nothing reaches anything else.
         if self.phone.pairing_open() {
             match ev {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -4202,7 +4202,7 @@ impl AppView {
             .map(|agent| agent.workflow_runs.iter().filter(|r| r.is_active()).count())
             .sum()
     }
-    /// R-321: without release reports, unmarked presses use the normal double-press window.
+    /// Without release reports, unmarked presses use the normal double-press window.
     fn note_ctrl_c(&mut self, ev: &Event, arrived_at: Instant) {
         let Event::Key(key) = ev else {
             return;
@@ -4218,7 +4218,7 @@ impl AppView {
         {
             let last = self.last_ctrl_c.replace(arrived_at);
             let released = std::mem::take(&mut self.ctrl_c_released);
-            // R-325: a gap of a second or more is a release the terminal never reported
+            // A gap of a second or more is a release the terminal never reported
             let still_down = last.is_some_and(|l| {
                 arrived_at.saturating_duration_since(l) < std::time::Duration::from_secs(1)
             }) && self.key_releases_reported

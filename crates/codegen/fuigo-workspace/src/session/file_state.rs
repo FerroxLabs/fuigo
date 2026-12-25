@@ -202,7 +202,7 @@ pub struct FileSnapshot {
     /// None if the file didn't exist
     pub content: Option<String>,
     pub captured_at: DateTime<Utc>,
-    /// What the prompt's newest file-tool write left at the path (R-42); `None` = a legacy record, restored as 1.0.50.
+    /// What the prompt's newest file-tool write left at the path; `None` = a legacy record, restored as 1.0.50.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<FileIdentity>,
     /// The path could not be read, or did not hold UTF-8 text: what it held is unknown, never taken for absent.
@@ -275,7 +275,7 @@ pub struct RewindPoint {
     /// A shell, MCP or subagent tool ran in this prompt (set even when snapshots are off): the P-29 floor.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shell_ran: bool,
-    /// The prompt's shell changes are only partly known (R-42 (6), (7)): a window skipped a path, or a command hook ran
+    /// The prompt's shell changes are only partly known ((7)): a window skipped a path, or a command hook ran
     /// outside the tools. The picker shows the unknown note.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shell_partial: bool,
@@ -343,7 +343,7 @@ pub struct ShellWindow {
 pub struct SkippedPath {
     pub path: String,
     pub reason: SkipReason,
-    /// Only the end pass could not vouch for it: the start pass read it, so its state before the turn is known (R-23).
+    /// Only the end pass could not vouch for it: the start pass read it, so its state before the turn is known.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub end_only: bool,
 }
@@ -425,7 +425,7 @@ impl RewindPoint {
     }
 }
 
-/// What a rewind left at a file-tool target it wrote or deleted (R-55 (a), R-65 (1)): the record key and the new
+/// What a rewind left at a file-tool target it wrote or deleted: the record key and the new
 /// identity. Carried from the in-memory records to the saved ones, and named in the rewind's journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewoundIdentity {
@@ -450,7 +450,7 @@ fn note_rewound(point: &mut RewindPoint, rewound: &[RewoundIdentity]) -> bool {
     changed
 }
 
-/// The bytes of a saved `rewind_points.jsonl` (a put-back of a rewind that did not go through, R-65 (1)) with
+/// The bytes of a saved `rewind_points.jsonl` (a put-back of a rewind that did not go through) with
 /// `rewound` applied: a row that changes is written again, every other row (damaged ones included) is kept byte for
 /// byte.
 pub fn note_rewound_in_bytes(bytes: &[u8], rewound: &[RewoundIdentity]) -> Vec<u8> {
@@ -954,7 +954,7 @@ pub fn truncate_rewind_points_lines(
 }
 
 /// [`truncate_rewind_points_lines`], then what the rewind left at the paths it wrote (`rewound`) on the rows that stay
-/// (R-65 (1)), so a later rewind, also after a resume, finds those files. `from_index == usize::MAX` keeps every row:
+/// so a later rewind, also after a resume, finds those files. `from_index == usize::MAX` keeps every row:
 /// a rewind that stopped part way.
 pub fn truncate_rewind_points_lines_with(
     lines: Vec<RewindPointsLine>,
@@ -1500,7 +1500,7 @@ impl FileStateTracker {
             .await
     }
 
-    /// A file tool's write (R-42): `content` is what the path held before it (the prompt's first write keeps it), and
+    /// A file tool's write: `content` is what the path held before it (the prompt's first write keeps it), and
     /// `identity` what the write left there (the newest write's replaces it).
     pub async fn add_written_snapshot_for_prompt(
         &self,
@@ -1553,10 +1553,10 @@ impl FileStateTracker {
             });
     }
 
-    /// R-55 (a): a rewind wrote or deleted `now` (absolute paths): every record of them with a known identity now holds
-    /// what the rewind left there, so a later rewind (or a retry) still finds the file. R-71 (2): each identity comes
+    /// A rewind wrote or deleted `now` (absolute paths): every record of them with a known identity now holds
+    /// what the rewind left there, so a later rewind (or a retry) still finds the file. each identity comes
     /// from the rewind's own write (its temp file before the rename) or delete (`Absent`), never a later look at the
-    /// path. Returns what it applied, for the saved rows (R-65 (1)).
+    /// path. Returns what it applied, for the saved rows.
     pub async fn note_rewind_writes(
         &self,
         cwd: &Path,
@@ -2066,7 +2066,7 @@ pub async fn rewind_files(
             }
             None => {
                 // A file the agent created is deleted. An existence check that fails proves nothing about the file, so
-                // it is a failure of that file, never "already deleted" (P111, Astra r4: DI-02 on this path).
+                // it is a failure of that file, never "already deleted" (DI-02 on this path).
                 let failure = match fs.exists(rel_path).await {
                     Ok(false) => None,
                     Ok(true) => fs
@@ -2223,7 +2223,7 @@ mod tests {
         assert_eq!(snapshot.content, Some("content".into()));
     }
 
-    /// R-42: the saved point (the row a resumed session loads) keeps each target's identity; a row without one loads
+    /// The saved point (the row a resumed session loads) keeps each target's identity; a row without one loads
     /// as a legacy record.
     #[test]
     fn a_saved_point_keeps_the_file_identity() {
@@ -3149,7 +3149,7 @@ mod tests {
         }
     }
 
-    /// P111 (Astra r4 #5): the workspace rewind (`rewind_to` -> `rewind_files`) treated an existence-check error on a
+    /// P111: the workspace rewind (`rewind_to` -> `rewind_files`) treated an existence-check error on a
     /// file the agent created as "already deleted": it listed the file as reverted, reported success and dropped the
     /// saved snapshots. The file must be reported as not reverted, the rewind must fail, and the snapshots must stay.
     #[tokio::test]
@@ -3400,7 +3400,7 @@ mod tests {
         );
     }
 
-    /// P114 (Astra r1 #1): the damaged row's prompt comes from the row itself, never from its neighbours. Two processes
+    /// P114: the damaged row's prompt comes from the row itself, never from its neighbours. Two processes
     /// on one session can append `P0, P1, damaged P2, P1, P2`: the neighbours would bound the damaged row by prompt 1
     /// and let a rewind to 2 restore only the second process's files. A line an older version concatenated, or one cut
     /// before its index is complete, identifies its prompt only when every record start in it is whole.
@@ -3414,7 +3414,7 @@ mod tests {
             None,
             "a record appended inside a torn one's string: the line is not one value"
         );
-        // Astra r2 #1: a second record cut inside its own start, appended where a value or a string continues.
+        // A second record cut inside its own start, appended where a value or a string continues.
         let p2 = serde_json::to_vec(&point_with_files(2, &[("x.rs", "x")])).unwrap();
         let at = |needle: &str| {
             p2.windows(needle.len())
@@ -3434,7 +3434,7 @@ mod tests {
                 );
             }
         }
-        // Astra r3 #1: a second record cut right after its first key; a header cut inside its digits (M6).
+        // A second record cut right after its first key; a header cut inside its digits (M6).
         assert_eq!(
             damaged_row_prompt(&[after_colon, &b"{\"prompt_index\""[..]].concat()),
             None
@@ -3591,7 +3591,7 @@ mod tests {
         assert_eq!(mode, 0o600, "reader-created lock file mode {mode:o}");
     }
 
-    /// P114 (Astra r1 #2): a load that overlaps an append in progress (another process writing a large row) must not
+    /// P114: a load that overlaps an append in progress (another process writing a large row) must not
     /// record the unfinished row as damage for good. The load waits for the append lock, then reads the whole row.
     #[test]
     fn a_load_waits_for_an_append_in_progress() {
@@ -3672,7 +3672,7 @@ mod tests {
         );
     }
 
-    /// P114 (Astra r2 #2): a load never blocks the session's event loop on another process's append, and gives up after
+    /// P114: a load never blocks the session's event loop on another process's append, and gives up after
     /// a bounded wait with a retryable error, keeping the deferred source.
     #[test]
     fn a_load_does_not_block_the_event_loop_on_a_held_append_lock() {
@@ -3725,7 +3725,7 @@ mod tests {
         let _ = std::fs::remove_file(path.with_extension("jsonl.lock"));
     }
 
-    /// P114 (Astra r2 #3): when the append lock cannot be taken, an unfinished last row may be an append in progress, so
+    /// P114: when the append lock cannot be taken, an unfinished last row may be an append in progress, so
     /// it is a retryable read error, never damage recorded for good.
     #[tokio::test]
     async fn an_unfinished_last_row_read_without_the_lock_is_retried_not_damage() {

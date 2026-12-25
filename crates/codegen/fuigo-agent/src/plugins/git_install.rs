@@ -121,7 +121,7 @@ pub fn is_full_commit_sha(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Transports a plugin or marketplace git invocation may use (`GIT_ALLOW_PROTOCOL`, audit S7-F6): the plain
+/// Transports a plugin or marketplace git invocation may use (`GIT_ALLOW_PROTOCOL`): the plain
 /// network transports plus `file` for local repositories. Remote helpers (`ext::`, `fd::`, `foo::`) and every
 /// other scheme are refused by git itself even if a URL slips past [`validate_git_url`].
 pub const PLUGIN_GIT_ALLOW_PROTOCOL: &str = "https:http:ssh:git:file";
@@ -286,7 +286,7 @@ pub fn install_from_source_with_label(
     let source_id = repo_source_id(source);
     let repo_key = InstallRegistry::repo_key(&source_id);
 
-    // An install made under the pre-1.0.45 key scheme counts too (audit S7-F5).
+    // An install made under the pre-1.0.45 key scheme counts too.
     if let Some(existing) = registry.find_installed_key(&source_id) {
         return Err(InstallError::AlreadyInstalled { key: existing });
     }
@@ -745,7 +745,7 @@ fn ref_exists(repo_path: &Path, namespace: &str, name: &str) -> Option<bool> {
     }
 }
 
-/// Ask git what `name` is in the clone instead of guessing from its spelling (audit S7-F7): a tag with no
+/// Ask git what `name` is in the clone instead of guessing from its spelling: a tag with no
 /// branch of that name is a fixed pin; a branch (whatever it is called) follows its head. When the clone
 /// cannot be queried, fall back to the old spelling guess (`v` plus a dot).
 fn ref_is_tag(repo_path: &Path, name: &str) -> bool {
@@ -1704,7 +1704,7 @@ mod tests {
     }
 
     /// A helper-transport source (`ext::`) is refused at run time by git, not only by the URL parser: the
-    /// helper program is never started (audit S7-F6).
+    /// helper program is never started.
     #[test]
     fn ext_transport_source_is_refused_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
@@ -1753,7 +1753,7 @@ mod tests {
         }
     }
 
-    /// audit S7-F7: a tag spelled without `v` or a dot is still a pin.
+    /// A tag spelled without `v` or a dot is still a pin.
     #[test]
     fn update_repo_treats_a_plain_tag_as_pinned() {
         if !git_available() {
@@ -1784,7 +1784,7 @@ mod tests {
         }
     }
 
-    /// audit S7-F7: a branch named like a version still follows its head.
+    /// A branch named like a version still follows its head.
     #[test]
     fn update_repo_follows_a_branch_named_like_a_version() {
         if !git_available() {

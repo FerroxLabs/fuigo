@@ -1261,7 +1261,7 @@ async fn summary_provenance_survives_write_read_roundtrip() {
             Some("subagent_fork")
         );
 }
-/// R-116 (2): a model pin whose write fails stays pending, and the next summary write (not only a pick) lands it.
+/// A model pin whose write fails stays pending, and the next summary write (not only a pick) lands it.
 #[tokio::test]
 async fn a_failed_model_pin_write_lands_with_the_next_summary_write() {
     use crate::session::storage::summary_write::SummaryPatch;
@@ -2177,7 +2177,7 @@ fn user_text(items: &[ConversationItem]) -> Vec<String> {
         })
         .collect()
 }
-/// S2 (Fable r2 #6, Astra r2 A#9): a record the at-rest layer withheld (its marker, or `{}` when the marker itself
+/// S2: a record the at-rest layer withheld (its marker, or `{}` when the marker itself
 /// matched) is a known placeholder: dropped on load with no skipped-line report and no quarantine copy, and the records
 /// around it load.
 #[test]
@@ -3183,7 +3183,7 @@ async fn p120_existing_loose_session_files_are_tightened_on_write() {
     adapter.update_current_model(&info, &default_model_id()).await.unwrap();
     assert_eq!(mode(crate::session::storage::SUMMARY_FILE), 0o600, "summary");
 }
-/// P120 (Astra r1 #6): a fork copies the source's sidecars and transcripts, and the copies are owner-only even when
+/// P120: a fork copies the source's sidecars and transcripts, and the copies are owner-only even when
 /// the source files are loose (an older version wrote them 0644).
 #[cfg(unix)]
 #[tokio::test]
@@ -3210,7 +3210,7 @@ async fn p120_forked_session_files_are_owner_only() {
     let loose: Vec<_> = modes.iter().filter(|(_, mode)| *mode != 0o600).collect();
     assert!(loose.is_empty(), "forked files with a mode other than 0600: {loose:?}");
 }
-/// P120 (Astra r2 #6): the pre-strip backup of a loose chat file is owner-only.
+/// P120: the pre-strip backup of a loose chat file is owner-only.
 #[cfg(unix)]
 #[tokio::test]
 async fn p120_pre_strip_backup_is_owner_only() {
@@ -3339,7 +3339,7 @@ async fn a_rewind_points_rewrite_does_not_lose_an_append_made_during_it() {
     }
 }
 
-/// P123 (Astra r1 HIGH): the rewrite runs on the persistence actor's queue, so an append lock held for good by another
+/// P123: the rewrite runs on the persistence actor's queue, so an append lock held for good by another
 /// process (suspended inside its append) must not hold every later write and flush hostage. The rewrite waits a bounded
 /// time and then fails with `WouldBlock`, leaving the file as it was.
 #[tokio::test]
@@ -3368,7 +3368,7 @@ async fn a_rewind_points_rewrite_gives_up_when_the_append_lock_stays_held() {
     adapter.truncate_rewind_points_from(&info, 1).await.expect("the rewrite works once the lock is free");
 }
 
-/// P123 (Astra r1 MEDIUM): a lock file that cannot be opened at all (here a directory sits where it belongs) must not make
+/// P123: a lock file that cannot be opened at all (here a directory sits where it belongs) must not make
 /// a rewrite that worked before fail: it goes ahead without the lock, as the readers do.
 #[tokio::test]
 async fn a_rewind_points_rewrite_does_not_need_a_usable_lock_file() {
@@ -3391,7 +3391,7 @@ async fn a_rewind_points_rewrite_does_not_need_a_usable_lock_file() {
     assert_eq!(rows.lines().count(), 1, "the rewrite was made: {rows}");
 }
 
-/// P123 (Astra r2 MEDIUM): a process that only READS the rewind points holds the append lock shared. The rewrite holds it
+/// P123: a process that only READS the rewind points holds the append lock shared. The rewrite holds it
 /// shared too (which still keeps every append, an exclusive taker, out), so a reader that is suspended does not make it
 /// fail.
 #[tokio::test]
@@ -3570,7 +3570,7 @@ async fn a_rewind_holds_the_rewrite_lock_from_before_it_starts_until_it_is_done(
     super::REWRITE_LOCK_WAIT_OVERRIDE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// P146 (Astra r3 #3): a put-back after a failed rewind keeps a row appended since on its own line, even when the
+/// P146: a put-back after a failed rewind keeps a row appended since on its own line, even when the
 /// file's last row had no newline (the reader accepts such a row): the two rows must not run into one damaged line.
 #[tokio::test]
 async fn a_put_back_does_not_join_an_unterminated_last_row_and_an_appended_row() {

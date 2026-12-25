@@ -269,7 +269,7 @@ fn voice_keybinding_on_paid_tier_not_gated() {
     );
 }
 
-/// R-128 (1): a free tier with `local_stt_url` set keeps `/voice` in the slash list (not hidden by the tier gate).
+/// A free tier with `local_stt_url` set keeps `/voice` in the slash list (not hidden by the tier gate).
 #[test]
 fn free_tier_with_local_stt_shows_voice_slash_command() {
     let mut app = test_app_with_agent();
@@ -283,7 +283,7 @@ fn free_tier_with_local_stt_shows_voice_slash_command() {
     );
 }
 
-/// R-133 (4): a signed-out start (no `auth_meta`, no local server) keeps `/usage`, `/imagine` and `/voice`
+/// A signed-out start (no `auth_meta`, no local server) keeps `/usage`, `/imagine` and `/voice`
 /// visible: the startup re-apply must be a no-op without `local_stt_url`.
 #[test]
 fn signed_out_start_without_local_stt_keeps_restricted_commands_visible() {
@@ -2032,7 +2032,7 @@ fn r383_manual_dictation_keeps_command_prefixes_literal_on_enter() {
     use crate::app::agent_view::PromptInputMode;
     use crate::app::app_view::InputOutcome;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    // R-426: a blank draft takes the words without the slash, and a bare exit word with a full stop
+    // A blank draft takes the words without the slash, and a bare exit word with a full stop
     for (mode, spoken, sent) in [
         (
             PromptInputMode::Normal,
@@ -2544,7 +2544,7 @@ fn r412_cold_start_without_an_edit_sends_the_transcript() {
     );
 }
 
-// R-426: what the dictation of each of these puts into a blank box and so sends; none of them is a form Fuigo runs.
+// What the dictation of each of these puts into a blank box and so sends; none of them is a form Fuigo runs.
 const R426_SPOKEN: [(&str, &str); 4] = [
     ("/always-approve", "always-approve"),
     ("! rm -rf build", "rm -rf build"),

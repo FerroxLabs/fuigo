@@ -212,7 +212,7 @@ fn binds_remote_slot(plan: &HookWriteDenyBwrapPlan, home: &Path) -> bool {
     plan.leaves.iter().any(|leaf| leaf.path == remote)
 }
 
-/// R-396(1): with Remote off, a setgid FUIGO_HOME gives the new slot 02700; the start must not fail.
+/// With Remote off, a setgid FUIGO_HOME gives the new slot 02700; the start must not fail.
 #[cfg(target_os = "linux")]
 #[test]
 fn remote_slot_in_a_setgid_home_is_created_owner_only() {
@@ -228,7 +228,7 @@ fn remote_slot_in_a_setgid_home_is_created_owner_only() {
     assert!(binds_remote_slot(&plan, &home));
 }
 
-/// R-396(1): a pre-existing 0755 `remote/` owned by this user is accepted and still bound read-only.
+/// A pre-existing 0755 `remote/` owned by this user is accepted and still bound read-only.
 #[cfg(target_os = "linux")]
 #[test]
 fn remote_slot_preexisting_0755_is_accepted_and_bound() {
@@ -249,7 +249,7 @@ fn remote_slot_preexisting_0755_is_accepted_and_bound() {
     assert!(binds_remote_slot(&plan, &home));
 }
 
-/// R-396(1): on a mount that cannot show 0700 the created slot is accepted and still bound read-only.
+/// On a mount that cannot show 0700 the created slot is accepted and still bound read-only.
 #[cfg(target_os = "linux")]
 #[test]
 fn remote_slot_on_a_mount_without_modes_is_accepted_and_bound() {
@@ -266,7 +266,7 @@ fn remote_slot_on_a_mount_without_modes_is_accepted_and_bound() {
     assert!(binds_remote_slot(&plan, &home));
 }
 
-/// R-396(1): with Remote off a symlinked or non-directory slot is only a warning; with Remote on it stops the plan.
+/// With Remote off a symlinked or non-directory slot is only a warning; with Remote on it stops the plan.
 #[cfg(target_os = "linux")]
 #[test]
 fn remote_slot_problems_warn_while_remote_is_off_and_stop_when_on() {

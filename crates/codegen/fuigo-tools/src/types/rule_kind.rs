@@ -98,7 +98,7 @@ pub fn parse_rule(scope_dir: PathBuf, full_path: PathBuf, content: &str) -> Pars
             } else if !globs.is_empty() {
                 RuleKind::FileGlobbed(globs)
             } else if description.is_some() {
-                // R-61: description-only is agent-fetched only for `.mdc`, the source format's own meaning. A `.md`
+                // Description-only is agent-fetched only for `.mdc`, the source format's own meaning. A `.md`
                 // rule keeps loading always, as in 1.0.50.
                 if is_md {
                     RuleKind::Global
@@ -106,7 +106,7 @@ pub fn parse_rule(scope_dir: PathBuf, full_path: PathBuf, content: &str) -> Pars
                     RuleKind::AgentFetched
                 }
             } else if is_md {
-                // R-81(6): a `.md` rule is never Manual (`alwaysApply: false` alone, or an empty `globs:`), as in 1.0.50.
+                // A `.md` rule is never Manual (`alwaysApply: false` alone, or an empty `globs:`), as in 1.0.50.
                 RuleKind::Global
             } else {
                 RuleKind::Manual
@@ -280,7 +280,7 @@ mod tests {
         );
     }
 
-    /// R-81(6): a `.md` rule is never Manual; `alwaysApply: false` alone or an empty `globs:` keeps it Global (1.0.50).
+    /// A `.md` rule is never Manual; `alwaysApply: false` alone or an empty `globs:` keeps it Global (1.0.50).
     #[test]
     fn md_with_always_apply_false_or_empty_globs_stays_global() {
         for fm in [

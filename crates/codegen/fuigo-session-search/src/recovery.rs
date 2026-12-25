@@ -251,7 +251,7 @@ mod tests {
         assert!(quarantined_after(|_| Ok(false)), "corrupt: quarantine");
     }
 
-    /// P150 (D6/S14, Astra r3): a heal lock an older version left 0644 is tightened when it is reused.
+    /// P150 (D6/S14): a heal lock an older version left 0644 is tightened when it is reused.
     #[cfg(unix)]
     #[test]
     fn p150_existing_heal_lock_is_tightened() {

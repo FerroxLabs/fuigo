@@ -555,7 +555,7 @@ pub(crate) fn highest_release_version(tags: &str, exclude_pre: bool) -> Option<S
         .map(|version| version.to_string())
 }
 
-/// What a copy with no update source is told (audit S8-F10). The internal installer has no base URL in
+/// What a copy with no update source is told. The internal installer has no base URL in
 /// public builds, so a hand-downloaded binary lands here: say how to move forward instead of naming a
 /// missing base URL.
 pub(crate) const NO_UPDATE_SOURCE_GUIDANCE: &str = "this copy of Fuigo has no update source configured. \
@@ -705,7 +705,7 @@ pub async fn write_version_cache(version: &str, stable_version: Option<&str>) {
         tracing::warn!("failed to create version cache directory: {}", e);
         return;
     }
-    // A unique name (audit S8-F12): two updaters at once must not share a temp file, and a planted
+    // A unique name: two updaters at once must not share a temp file, and a planted
     // `version.json.tmp` (or a symlink there) must not be written through.
     let tmp = crate::auto_update::unique_temp_sibling(&version_path, "tmp");
     let data = match serde_json::to_vec_pretty(&json) {

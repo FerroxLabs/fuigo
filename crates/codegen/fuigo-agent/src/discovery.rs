@@ -2166,7 +2166,7 @@ mod tests {
         .unwrap();
     }
 
-    /// RED before the fix (Astra r1 High): an enabled but untrusted plugin's agent resolved by qualified and bare name,
+    /// RED before the fix: an enabled but untrusted plugin's agent resolved by qualified and bare name,
     /// carrying `promptMode: full` and its custom `userMessageTemplate` into the harness rebuild.
     #[test]
     fn u35_untrusted_plugin_agents_are_not_callable() {

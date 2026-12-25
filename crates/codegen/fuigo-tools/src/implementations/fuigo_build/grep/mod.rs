@@ -757,7 +757,7 @@ async fn prepare_grep(
     let display_base = display_cwd_or_cwd(&cwd, display_cwd.as_deref());
     let cwd_display = display_base.display().to_string();
 
-    // P166 Grok r5 MEDIUM 3 sweep: ripgrep searches a path it is given even when that path is gitignored, so an
+    // Ripgrep searches a path it is given even when that path is gitignored, so an
     // ignored search path (logical or physical) is refused like `read_file` refuses it.
     if let Some(path) = input.path.as_deref()
         && crate::implementations::fuigo_build::read_file::tool_path_refused_by_gitignore(
@@ -866,7 +866,7 @@ async fn prepare_grep(
         cmd.arg("--glob").arg(glob);
     }
 
-    // P198 round 3: Read-deny rules are NOT translated into ripgrep globs (a second matcher that disagreed with the
+    // Read-deny rules are NOT translated into ripgrep globs (a second matcher that disagreed with the
     // policy both ways). Ripgrep prints `--json` records for a directory search and `RgJsonStream` drops every record
     // of a file the policy matcher denies, before any line or head-limit accounting. (An explicit FILE search prints no
     // path and was judged above.) Cost: ripgrep still reads denied files; their results are discarded.
@@ -1041,7 +1041,7 @@ impl tokio::io::AsyncRead for RgStdout {
     }
 }
 
-/// Forward ripgrep's `--null` output through `stream` (P198 round 3). The returned reader ends when ripgrep's output ends;
+/// Forward ripgrep's `--null` output through `stream`. The returned reader ends when ripgrep's output ends;
 /// if the reader is dropped (the head limit was reached) the forwarder stops and drops ripgrep's pipe.
 fn filtered_stdout(
     mut pipe: ChildStdout,
@@ -1379,7 +1379,7 @@ fn finalize_grep_filtered(
 ) -> GrepSearchOutput {
     let stdout = String::from_utf8_lossy(&stdout_buf);
     let no_files_searched = String::from_utf8_lossy(&stderr_buf).contains("No files were searched");
-    // P198 round 4: with read rules ripgrep's stderr names files and is NEVER shown; some allowed results may exist.
+    // With read rules ripgrep's stderr names files and is NEVER shown; some allowed results may exist.
     let partial_failure = config.filtered && exit_code == 2 && !stdout.is_empty();
     // Part G: ripgrep's OWN pattern error names no file and is shown as without rules; any other stderr may name one.
     let own_error = config.filtered
@@ -3160,7 +3160,7 @@ mod tests {
         drop(stdout_pipe);
     }
 
-    /// P166 Grok r5 MEDIUM 3 sweep: ripgrep searches an explicitly named path even when it is gitignored, so with
+    /// Ripgrep searches an explicitly named path even when it is gitignored, so with
     /// `RespectGitignore` on, an ignored search path (logical or physical) is refused like `read_file` refuses it.
     #[cfg(unix)]
     #[tokio::test]
@@ -3262,7 +3262,7 @@ mod tests {
         all
     }
 
-    /// P198 round 4: binary notices, odd names, a failing ripgrep and "nothing denied" through the `--json` records.
+    /// Binary notices, odd names, a failing ripgrep and "nothing denied" through the `--json` records.
     #[cfg(unix)]
     #[tokio::test]
     async fn json_records_hide_denied_files_in_every_mode() {
@@ -3281,7 +3281,7 @@ mod tests {
         .await;
     }
 
-    /// P198 round 4: with context lines and a rule that denies nothing, the re-rendered content is the text form.
+    /// With context lines and a rule that denies nothing, the re-rendered content is the text form.
     #[cfg(unix)]
     #[tokio::test]
     async fn json_rendering_equals_text_rendering_with_context() {
@@ -3333,7 +3333,7 @@ mod tests {
     }
 
     /// W-SEC-20: a search rooted at `/proc`, at a symlink to it, or over a workspace linking into it returns no process
-    /// private file, with no rules (Astra R2 scenario: cwd a repo, root `/proc`).
+    /// private file, with no rules.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_proc_root_returns_no_process_private_file() {
@@ -3373,7 +3373,7 @@ mod tests {
         }
     }
 
-    /// P198 round 3: results are post-filtered by the policy matcher (symlinked cwd, case, outside rule, braces,
+    /// Results are post-filtered by the policy matcher (symlinked cwd, case, outside rule, braces,
     /// false-denial guards, odd names, missing cwd), in every output mode.
     #[cfg(unix)]
     #[tokio::test]
@@ -3384,7 +3384,7 @@ mod tests {
         .await;
     }
 
-    /// P198 round 3: a denied file is not counted in the count lines, and a file name with a colon stays attributed.
+    /// A denied file is not counted in the count lines, and a file name with a colon stays attributed.
     #[cfg(unix)]
     #[tokio::test]
     async fn counts_exclude_denied_files() {

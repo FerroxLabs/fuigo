@@ -1866,7 +1866,7 @@ mod tests {
             assert!(contained(MemoryScope::Project, name), "{name}");
         }
     }
-    /// Astra r4 High: project and local agent memory (`<project>/.fuigo/agent-memory{,-local}/<name>/MEMORY.md`) is
+    /// Project and local agent memory (`<project>/.fuigo/agent-memory{,-local}/<name>/MEMORY.md`) is
     /// read only from inside the project: a linked `MEMORY.md` or memory folder pointing elsewhere is not injected;
     /// an in-project link still is.
     #[cfg(unix)]

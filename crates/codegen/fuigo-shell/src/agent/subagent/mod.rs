@@ -1957,7 +1957,7 @@ fn resolve_subagent_permission_mode(
     requested
 }
 /// The notice shown when a subagent definition runs with always-approve while the parent session still asks
-/// (audit S7-F8). The definition's `permissionMode: bypassPermissions` is honoured, as agent files of this format
+/// . The definition's `permissionMode: bypassPermissions` is honoured, as agent files of this format
 /// expect, so this only tells the user; `None` when the parent already approves everything or the child does not
 /// bypass.
 fn subagent_bypass_notice(
@@ -2544,7 +2544,7 @@ impl SubagentSessionMetadata {
     }
 }
 /// Where a subagent's records in its parent's folder (`<parent>/subagents/<id>/`: `meta.json`, `output.json`) are
-/// written (design F5 §5.5, Fable M3). Never by path:
+/// written (design F5 §5.5). Never by path:
 ///
 /// - through the parent session's own writer, carried on the spawn envelope, when its id is the request's parent session
 ///   id (the clone drops with the last record write of the run);
@@ -3212,7 +3212,7 @@ fn c3_parent(
     writer.append_sync("updates.jsonl", b"").unwrap();
     (tmp, dir, id, writer)
 }
-/// F5-C3 (design F5 §5.5, Fable M3): a record goes through the parent's writer, never by path. A writer that has let
+/// F5-C3 (design F5 §5.5): a record goes through the parent's writer, never by path. A writer that has let
 /// go of the folder for a delete writes nothing, where 1.0.40's by-path write recreated the deleted folder.
 #[test]
 fn c3_records_write_through_the_parent_writer_never_by_path() {

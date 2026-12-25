@@ -150,7 +150,7 @@ const CHAT: &str = "/v1/chat/completions";
 
 /// A hook's agent told to write, run a command and go online does none of it: each call is an unknown tool. It sees
 /// read, search and list tools only, on its parent's model; it runs no hooks; its parent is told nothing; and its own
-/// turns are the only model requests it makes (R-217).
+/// turns are the only model requests it makes.
 #[allow(
     clippy::disallowed_methods,
     reason = "h.json and seen.txt in a temporary workspace outside session storage"
@@ -238,7 +238,7 @@ async fn a_hook_agent_is_read_only_runs_no_hooks_and_is_not_announced() {
         );
         assert!(!text("user").contains("data to judge"), "{body}");
         assert!(text("user").contains("Are there tests?"), "{body}");
-        // R-232: every request is capped, with room for a reasoning model (512 tokens can all go to its reasoning).
+        // Every request is capped, with room for a reasoning model (512 tokens can all go to its reasoning).
         let cap = body.get("max_tokens").or(body.get("max_completion_tokens"));
         assert_eq!(cap, Some(&serde_json::json!(4096)), "{body}");
     }
@@ -328,7 +328,7 @@ async fn an_ordinary_child_is_announced() {
     }
 }
 
-/// R-232: a hook's agent that has read too much fails. It does not compact, which would be a model call of its own.
+/// A hook's agent that has read too much fails. It does not compact, which would be a model call of its own.
 #[allow(
     clippy::disallowed_methods,
     reason = "numbered .txt files in a temporary workspace outside session storage"
@@ -386,7 +386,7 @@ async fn a_hook_agent_with_a_full_context_fails_without_compacting() {
     }
 }
 
-/// R-232: the calls a hook's agent made before its hook timed out are on its parent's bill.
+/// The calls a hook's agent made before its hook timed out are on its parent's bill.
 #[allow(
     clippy::disallowed_methods,
     reason = "seen.txt in a temporary workspace outside session storage"
@@ -449,7 +449,7 @@ async fn a_cancelled_hook_agent_is_billed_for_what_it_used() {
     );
 }
 
-/// R-232: the child reads what any agent may read without asking, outside the folder too, and what a rule asks about is
+/// The child reads what any agent may read without asking, outside the folder too, and what a rule asks about is
 /// refused at once: nothing is asked, even where the parent's always-approve mode would have said yes.
 #[allow(
     clippy::disallowed_methods,

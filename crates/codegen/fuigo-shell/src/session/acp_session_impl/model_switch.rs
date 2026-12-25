@@ -64,7 +64,7 @@ impl SessionActor {
             }
             crate::session::SwitchContextWindow::Set(selection) => {
                 let selection = selection.filter(supported);
-                // R-114 (1): an automatic switch uses the value for this switch only; the user's stored selection stays.
+                // An automatic switch uses the value for this switch only; the user's stored selection stays.
                 if !auto {
                     self.compaction.context_window_selection.store(
                         selection.map_or(0, std::num::NonZeroU64::get),
@@ -88,7 +88,7 @@ impl SessionActor {
                 std::num::NonZeroU64::new(DEFAULT_CONTEXT_WINDOW)
                     .expect("DEFAULT_CONTEXT_WINDOW is non-zero")
             });
-        // R-116: the same function as the turn-start reapply. R-127: the origin is kept for the reapply. R-132: a
+        // The same function as the turn-start reapply. the origin is kept for the reapply. a
         // restore loads or keeps it, so a resumed automatic switch stays capped.
         if let Some(origin_auto) = origin_auto {
             self.last_switch_auto.set(origin_auto);
@@ -101,7 +101,7 @@ impl SessionActor {
             selection,
             self.last_switch_auto.get(),
         );
-        // R-109: the debug override caps only an automatic switch; a user switch keeps it verbatim (R-64).
+        // The debug override caps only an automatic switch; a user switch keeps it verbatim.
         let new_context_window = match self.compaction.context_window_override {
             Some(window) if auto => window.min(resolved_window),
             Some(window) => window,
@@ -299,7 +299,7 @@ impl SessionActor {
             catalog_key.clone()
         };
         if let Some(routed) = self.models_manager.model_for_effort(&lookup, effort) {
-            // P169 (Astra r1 #6): the fleet `allowed_models` pin binds the per-effort model id.
+            // P169: the fleet `allowed_models` pin binds the per-effort model id.
             if !self.models_manager.effort_route_allowed(&routed) {
                 return Err(crate::acp_error::invalid_params(
                     "This reasoning effort uses a model your organization's policy (requirements.toml allowed_models) does not allow.",

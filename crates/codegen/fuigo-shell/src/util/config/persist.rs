@@ -668,7 +668,7 @@ where
     Ok(())
 }
 
-/// R-146 (4): put `[ui].permission_mode` back to `restore` after a change the user made was not applied, but only while
+/// Put `[ui].permission_mode` back to `restore` after a change the user made was not applied, but only while
 /// the file still holds that change's `written` value, so a later save always wins. A user
 /// write like [`update_config_as_user`]: the bytes written go into the self-write ledger.
 pub async fn restore_ui_permission_mode(written: &str, restore: &str) -> Result<()> {

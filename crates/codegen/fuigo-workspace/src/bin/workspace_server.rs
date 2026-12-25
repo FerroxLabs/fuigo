@@ -352,7 +352,7 @@ fn main() -> anyhow::Result<()> {
     fuigo_workspace::folder_trust::install_process_judges();
     // P149 (S14/K16): every storage upload this server makes sends its text through the upload scrub.
     fuigo_file_utils::payload_filter::install(fuigo_workspace::workspace_upload_scrub);
-    // R-309: the config overlay's deny rules, as they are now
+    // The config overlay's deny rules, as they are now
     fuigo_config::overlay_denies();
     let mut args = match parse_args_from(std::env::args_os()) {
         Ok(args) => args,
@@ -918,7 +918,7 @@ mod tests {
             );
         }
     }
-    /// Round S7 (Grok r6, M1): a bare ESC, an unterminated CSI, OSC, DCS or a lone trailing ESC next to a line break
+    /// Round S7 (M1): a bare ESC, an unterminated CSI, OSC, DCS or a lone trailing ESC next to a line break
     /// renders like the hand-flattened twin (the form clap itself shows), with no forged line and no ESC.
     #[test]
     fn a_bare_escape_before_a_line_break_stays_one_error() {
@@ -964,7 +964,7 @@ mod tests {
             }
         }
     }
-    /// Round S7 (Grok r6, M1): the three boolean env vars holding `ESC LF fuigo: granted` yield one error.
+    /// Round S7 (M1): the three boolean env vars holding `ESC LF fuigo: granted` yield one error.
     #[test]
     fn a_bool_env_with_a_bare_escape_and_a_line_break_stays_one_error() {
         if fuigo_test_support::env::rerun_in_own_process() {

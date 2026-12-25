@@ -7,7 +7,7 @@ pub const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_JOURNAL_ENTRIES: usize = crate::MAX_HOST_CALLS as usize;
 
 pub(crate) const HOST_ERROR_KEY: &str = "__fuigo_workflow_host_error";
-/// Marks a host error that came before the dispatch (R-12(f)): the effect never went out.
+/// Marks a host error that came before the dispatch: the effect never went out.
 pub(crate) const NOT_DISPATCHED_KEY: &str = "__fuigo_workflow_not_dispatched";
 pub(crate) const HOST_TERMINAL_KEY: &str = "__fuigo_workflow_parallel_terminal";
 pub(crate) const PENDING_AGENT: &str = "limited";
@@ -108,7 +108,7 @@ pub struct Journal {
     /// seq -> the acked child id when its session is on disk (`None` when it is not). `None` for the
     /// whole map: a legacy run with no acked evidence.
     spawn_evidence: Option<std::collections::BTreeMap<u64, Option<String>>>,
-    /// Seqs of the `NotDispatched` entries [`Journal::recover_escaped`] selected (R-24, R-40): they replay as "not
+    /// Seqs of the `NotDispatched` entries [`Journal::recover_escaped`] selected: they replay as "not
     /// recorded" so the job is spawned fresh, while the completed results around them stay.
     redispatch: std::collections::BTreeSet<u64>,
 }
@@ -478,13 +478,13 @@ impl Journal {
         self.prune_trailing_entry(Some(failure_detail))
     }
 
-    /// R-40: resume of a failure whose record names `escaped`, the seqs of the host call that ended the run (a
+    /// Resume of a failure whose record names `escaped`, the seqs of the host call that ended the run (a
     /// `parallel()` batch: all of its jobs). Run on every load, so a restart before the replacement recovers again.
     /// The marked `NotDispatched` entries in that range are spawned fresh (and stop counting as reservations), and a
     /// trailing host error in it is pruned. Once the run has journaled or dispatched an effect (an agent or a scratch
-    /// write) past the range, that failure is history and nothing is recovered (R-43); an agent the host proved it
-    /// never dispatched, and its intent, is not such an effect (R-44), unless its seq has an acked child in
-    /// `acked`, which proves an attempt went out (R-53). Read-only calls past it (a
+    /// write) past the range, that failure is history and nothing is recovered; an agent the host proved it
+    /// never dispatched, and its intent, is not such an effect, unless its seq has an acked child in
+    /// `acked`, which proves an attempt went out. Read-only calls past it (a
     /// catch handler's `budget()`) are dropped, entries and intents, so the resumed run re-issues whatever it calls
     /// there.
     pub fn recover_escaped(
@@ -626,7 +626,7 @@ impl Journal {
     fn prunable(&self, last: &JournalEntry) -> bool {
         // A host failure may follow a partial effect. Never remove its durable
         // completion and silently redispatch an effect-bearing operation, unless the
-        // host proved it failed before the dispatch (R-12(f)).
+        // host proved it failed before the dispatch.
         !(effect_bearing(&last.kind)
             && self.dispatched.iter().any(|intent| intent.seq == last.seq)
             && last.result.get(NOT_DISPATCHED_KEY) != Some(&serde_json::Value::Bool(true)))
@@ -669,7 +669,7 @@ impl Journal {
     }
 }
 
-/// An agent the host proved it never dispatched (R-12(f)).
+/// An agent the host proved it never dispatched.
 fn is_not_dispatched(entry: &JournalEntry) -> bool {
     entry.kind == "spawn_agent"
         && entry.result.get(NOT_DISPATCHED_KEY) == Some(&serde_json::Value::Bool(true))
@@ -1050,7 +1050,7 @@ mod tests {
         );
     }
 
-    /// P150 (D6/S14, Astra r3): the workflow journal and its dispatch sidecar hold tool results from the session, so
+    /// P150 (D6/S14): the workflow journal and its dispatch sidecar hold tool results from the session, so
     /// they are owner-only on Unix, and a journal an older version left 0644 is tightened on the next append.
     #[cfg(unix)]
     #[test]
@@ -1545,7 +1545,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
-    /// R-53 (Fable R7 H1, second guard): a marked entry past the range whose seq has an acked child did go out (an
+    /// R-53 (second guard): a marked entry past the range whose seq has an acked child did go out (an
     /// earlier attempt of that call dispatched), so it blocks recovery like any other effect.
     #[test]
     fn recover_escaped_is_blocked_by_a_marked_entry_with_an_acked_child() {
@@ -1572,7 +1572,7 @@ mod tests {
         );
     }
 
-    /// R-40: only marked entries inside the escaped range are selected, and once the run journaled past the range
+    /// Only marked entries inside the escaped range are selected, and once the run journaled past the range
     /// the failure is history: nothing is selected and the reservation count is whole again.
     #[test]
     fn recover_escaped_selects_only_marked_entries_in_range_until_the_run_moves_past_it() {
@@ -1604,7 +1604,7 @@ mod tests {
         assert_eq!(journal.agent_reservation_count(), 4);
     }
 
-    /// R-43 (Fable R5 M2): the guard's intent arm. An agent intent past the range means the run dispatched past the
+    /// The guard's intent arm. An agent intent past the range means the run dispatched past the
     /// failure, so nothing is recovered.
     #[test]
     fn recover_escaped_is_blocked_by_an_agent_intent_past_the_range() {
@@ -1624,7 +1624,7 @@ mod tests {
         assert!(journal.covers(0));
     }
 
-    /// R-43: read-only calls past the range (a catch handler's `budget()`, one still in flight) do not block recovery.
+    /// Read-only calls past the range (a catch handler's `budget()`, one still in flight) do not block recovery.
     /// They are dropped, entries and intents, durably, so the resumed run's next call at that seq does not diverge.
     #[test]
     fn recover_escaped_drops_read_only_calls_past_the_range() {

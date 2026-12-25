@@ -332,7 +332,7 @@ pub(crate) fn reveal_home_session_for_peer_delivery(app: &mut AppView, id: Agent
         app.optimistic_home_husk = None;
     }
 }
-/// A phone acted on session `id` (a prompt, an answer, or `new` from it; R-441 (1)): it is no longer an unused husk,
+/// A phone acted on session `id` (a prompt, an answer, or `new` from it): it is no longer an unused husk,
 /// whatever view is open, so no Ctrl+N, resume or load deletes it; on Welcome it comes on screen as for a peer message.
 pub(crate) fn keep_session_a_phone_used(app: &mut AppView, id: AgentId) {
     if app.home_session_agent == Some(id) {
@@ -1618,7 +1618,7 @@ pub(in crate::app::dispatch) fn handle_session_failed(
         .agents
         .get(&agent_id)
         .is_some_and(|a| a.session.session_id.is_none() && a.session.forked_from.is_none());
-    // W-TUI-115 (R-193): a tab opened to implement an approved plan stays, with the plan in its own prompt box.
+    // W-TUI-115: a tab opened to implement an approved plan stays, with the plan in its own prompt box.
     let keeps_plan = is_orphan
         && app
             .agents

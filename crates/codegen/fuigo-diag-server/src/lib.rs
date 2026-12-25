@@ -323,7 +323,7 @@ pub enum DiagListener {
 struct DiagContext {
     handle: DiagHandle,
     log_file: Option<Arc<PathBuf>>,
-    /// Set on the TCP listener: `/logs` then requires a loopback `Host` header (audit S10-F3).
+    /// Set on the TCP listener: `/logs` then requires a loopback `Host` header.
     require_loopback_host: bool,
 }
 
@@ -381,7 +381,7 @@ fn tail_file(path: &Path, max: u64) -> io::Result<Vec<u8>> {
 }
 
 /// Whether a `Host` header names this machine's loopback (`localhost`, `127.0.0.1`, `[::1]`, with an optional port).
-/// A web page that reaches the loopback port by DNS rebinding sends its own host name here (audit S10-F3).
+/// A web page that reaches the loopback port by DNS rebinding sends its own host name here.
 fn host_is_loopback(host: &str) -> bool {
     let name = if let Some(rest) = host.strip_prefix('[') {
         match rest.split_once(']') {

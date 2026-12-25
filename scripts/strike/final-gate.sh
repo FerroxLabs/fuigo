@@ -40,7 +40,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # FIRST: the re-launched instance then performs the hook refusal below on the caller's untouched environment.
 . "$HERE/abort-lib.sh"
 abort_guard "${BASH_SOURCE[0]}" "$@"
-# Self-test hooks are NEVER honoured by the production gate (Fable audit, MEDIUM): GATE_CG_MOUNT / GATE_PROC_ROOT
+# Self-test hooks are NEVER honoured by the production gate: GATE_CG_MOUNT / GATE_PROC_ROOT
 # would point the survivor scans at a fake tree, GATE_ALLOW_NO_EXPECT would waive the mandatory expected-N file.
 # gate-selftest.sh drives gate-lib.sh / gate-verify.sh directly and never runs this script with a hook set, so
 # there is no "self-test mode" here at all: any hook in the environment (even set to empty) is refused, and the

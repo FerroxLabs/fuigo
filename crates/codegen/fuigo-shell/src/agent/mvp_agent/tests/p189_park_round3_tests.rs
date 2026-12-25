@@ -40,7 +40,7 @@ pub(super) fn insert_session(
     (cmd_rx, sched_rx)
 }
 
-/// Astra r2 #10: `timeoutMs: 1` with a scheduler that never acknowledges the pause or the resume replies within
+/// `timeoutMs: 1` with a scheduler that never acknowledges the pause or the resume replies within
 /// about 5 s (`start + timeoutMs + 5 s`), not 10 s.
 #[test]
 fn park_replies_within_one_overall_deadline_when_the_scheduler_never_answers() {
@@ -74,7 +74,7 @@ fn park_replies_within_the_overall_deadline_when_load_never_finishes() {
     });
 }
 
-/// Astra r2 #7: when the `QuiesceRelease` cannot be queued the scheduler fold is NOT committed.
+/// When the `QuiesceRelease` cannot be queued the scheduler fold is NOT committed.
 #[test]
 fn implicit_unpark_does_not_commit_the_fold_when_the_release_was_not_queued() {
     run_local_for_bridge_test(|| async {
@@ -114,7 +114,7 @@ fn implicit_unpark_does_not_commit_the_fold_when_the_release_was_not_queued() {
     });
 }
 
-/// Astra r2 #8: the cancel generation does not move while the scheduler fold is still being awaited, and moves
+/// The cancel generation does not move while the scheduler fold is still being awaited, and moves
 /// once the park has become `Unparking`.
 #[test]
 fn implicit_unpark_bumps_the_generation_only_after_the_fold() {
@@ -143,7 +143,7 @@ fn implicit_unpark_bumps_the_generation_only_after_the_fold() {
     });
 }
 
-/// Astra r2 #4: an idempotent park whose park was withdrawn while its probe was in flight must not reply
+/// An idempotent park whose park was withdrawn while its probe was in flight must not reply
 /// `parked: true`.
 #[test]
 fn idempotent_park_rechecks_its_entry_after_the_probe() {

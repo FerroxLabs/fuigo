@@ -681,7 +681,7 @@ pub(super) fn shell_redirect_targets_with(
     out
 }
 
-/// Where a redirect takes effect (P166 Grok r4 LOW 6): bash opens a statement's redirects before its body runs, so
+/// Where a redirect takes effect: bash opens a statement's redirects before its body runs, so
 /// `{ cd /etc; } > log` and `if cd /etc; then :; fi > log` write `log` in the old cwd. tree-sitter-bash also hangs a
 /// trailing redirect on a whole `list`/`pipeline` (`cd /etc && echo > log`), where bash gives it to the LAST element
 /// only, so the body is followed down to that element.
@@ -1128,7 +1128,7 @@ pub(super) fn shell_access(mode: ShellFileMode, path: String) -> AccessKind {
 /// Operands that may name a file.
 /// After a bare `--`, tokens are positional even if `-`-prefixed (`rm -- -/../.env`).
 /// `=`-names are kept (a real `VAR=value` is already dropped by the AST).
-/// u35 g3 (Astra r3): a bare `-` is an operand (stdin for most readers, a file named `-` for others) and is kept, so
+/// u35 g3: a bare `-` is an operand (stdin for most readers, a file named `-` for others) and is kept, so
 /// it still holds its position: dropping it moved `uniq - README.md`'s output into the input slot.
 pub(super) fn shell_file_candidates(words: &[String]) -> Vec<&str> {
     let mut out = Vec::new();
@@ -1145,7 +1145,7 @@ pub(super) fn shell_file_candidates(words: &[String]) -> Vec<&str> {
     out
 }
 
-/// u35 g3 (Astra r3): the operands of `uniq [OPTION]... [INPUT [OUTPUT]]` (GNU and BSD). The values of `-f N`, `-s N`,
+/// u35 g3: the operands of `uniq [OPTION]... [INPUT [OUTPUT]]` (GNU and BSD). The values of `-f N`, `-s N`,
 /// `-w N` (attached, clustered, or as `--skip-fields N`, `--skip-chars N`, `--check-chars N` and their unique
 /// prefixes) are not operands; `-` is. An obsolete `+N` is kept: it may be a skip option or a file.
 pub(super) fn uniq_operands(words: &[String]) -> Vec<&str> {

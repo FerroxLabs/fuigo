@@ -34,7 +34,7 @@ pub fn is_withheld(bytes: &[u8]) -> bool {
     bytes.trim_ascii() == WITHHELD_MARKER.as_bytes()
 }
 
-/// The terminal fallback when a recorded value is itself inside [`WITHHELD_MARKER`] (Astra r2 A#9): it holds no string,
+/// The terminal fallback when a recorded value is itself inside [`WITHHELD_MARKER`]: it holds no string,
 /// so it can hold no recorded value.
 const EMPTY_RECORD: &str = "{}";
 
@@ -44,7 +44,7 @@ const EMPTY_RECORD: &str = "{}";
 pub const ONE_CLASS_FLOOR_CHARS: usize = 16;
 
 /// A stream holds back a suffix only once it is the beginning of a recorded spelling at least this many key characters
-/// long (Fable r2 #5), so between pushes at most three characters of a value split by a write boundary are on disk
+/// long, so between pushes at most three characters of a value split by a write boundary are on disk
 /// before [`PLACEHOLDER`]. [`AtRestStream::finish`] replaces a held beginning only from
 /// [`MIN_TRUNCATED_PREFIX_CHARS`] (eight) key characters, so a finish on a held beginning of four to seven writes those
 /// characters raw: too short to tell a value from ordinary text.
@@ -457,7 +457,7 @@ pub fn transform_whole(bytes: &[u8]) -> Cow<'_, [u8]> {
     if ranges.is_empty() {
         return Cow::Borrowed(bytes);
     }
-    // The kind is decided only now, on the match path, by the lexer's own pass (Fable r2 #4).
+    // The kind is decided only now, on the match path, by the lexer's own pass.
     if let Some(lexed) = lex(bytes)
         && lexed.records_parse(bytes, &ranges)
     {
@@ -547,7 +547,7 @@ struct Str {
     id: bool,
     /// An object key.
     key: bool,
-    /// A label position of Fuigo's own record schema (Sean's S2 decision, Astra round-3 High 1): a key of the record's
+    /// A label position of Fuigo's own record schema: a key of the record's
     /// top-level object (never edited: a match there withholds the record), or the value of a serde tag key
     /// ([`crate::at_rest_schema::TAG_KEYS`]) at the top level or at a [`NESTED_LABELS`] path. Every other key and tag
     /// value, inside nested user JSON (tool arguments and results, MCP payloads, pasted JSON), is edited like any string.
@@ -574,7 +574,7 @@ struct Lexed {
 
 /// A label token ([`Str::label`]) that is exactly a word Fuigo's persisted schema writes (such as `backend_tool_call`):
 /// it is never edited, so a recorded value equal to (or inside) it cannot turn a valid record into one that does not
-/// load (Astra r2 A#10, code review High 2). Any other string, user text and nested user JSON included, is edited even
+/// load (code review High 2). Any other string, user text and nested user JSON included, is edited even
 /// when it equals a schema word (Astra code review rounds 2 and 3, High 1).
 fn is_schema_word(content: &[u8]) -> bool {
     crate::at_rest_schema::WORDS
@@ -743,8 +743,8 @@ fn atom_len(b: &[u8], i: usize) -> usize {
 }
 
 /// An id placeholder: 48 bits of a domain-separated BLAKE3 digest of the matched id, so the same id gives the same
-/// placeholder in every process (one id written by two processes still pairs, Grok round-1 Medium 1) and two ids give
-/// different ones (Astra r2 A#10). The digest is not a spelling of the value; for a credential drawn from a space far
+/// placeholder in every process and two ids give
+/// different ones. The digest is not a spelling of the value; for a credential drawn from a space far
 /// larger than 2^48 the tag fits countless candidates, so it does not confirm a guess.
 fn id_placeholder(matched: &[u8]) -> String {
     let digest = blake3::derive_key("fuigo at-rest id placeholder v1", matched);
@@ -909,7 +909,7 @@ fn escape_end(b: &[u8], j: usize) -> Option<usize> {
     }
 }
 
-/// `start..end` widened so it neither begins nor ends inside an escape, never below `floor` (Astra r2 N2).
+/// `start..end` widened so it neither begins nor ends inside an escape, never below `floor`.
 fn widen_text(b: &[u8], start: usize, end: usize, floor: usize) -> (usize, usize) {
     let mut from = start;
     for j in start.saturating_sub(12).max(floor)..start {
@@ -1064,7 +1064,7 @@ fn incomplete_utf8_len(b: &[u8]) -> usize {
 }
 
 /// An append that arrives in pieces (terminal logs, MCP stderr): no recorded value, nor more than three of its key
-/// characters, is ever written raw, however the writes split it (design §2.5, Fable r2 #4/#5).
+/// characters, is ever written raw, however the writes split it.
 ///
 /// Each [`push`](Self::push) searches only the bytes held back, the new chunk and [`CONTEXT`] bytes already written, so
 /// the cost does not grow with the longest recorded value; output that is not printing a value holds nothing back.

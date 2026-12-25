@@ -2641,7 +2641,7 @@ async fn actor_with_prepared_client() -> (
         .expect("client");
     (actor, server, client)
 }
-/// Astra r2 #5 (a): a compaction request prepared before the park but sent after it must wait for the unpark.
+/// A compaction request prepared before the park but sent after it must wait for the unpark.
 #[tokio::test(flavor = "current_thread")]
 async fn compaction_request_prepared_before_a_park_is_not_sent_while_parked() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -2693,7 +2693,7 @@ async fn compaction_request_prepared_before_a_park_is_not_sent_while_parked() {
         })
         .await;
 }
-/// Astra r2 #5 (c): a subagent's compaction retry (the sampler's next attempt) waits while its PARENT is parked.
+/// A subagent's compaction retry (the sampler's next attempt) waits while its PARENT is parked.
 #[tokio::test(flavor = "current_thread")]
 async fn subagent_compaction_retry_is_not_sent_while_the_parent_is_parked() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -2755,7 +2755,7 @@ async fn subagent_compaction_retry_is_not_sent_while_the_parent_is_parked() {
         })
         .await;
 }
-/// Astra r2 #5 (b): a prefire pass-1 dispatched before the park but running after it makes no model call.
+/// A prefire pass-1 dispatched before the park but running after it makes no model call.
 #[tokio::test(flavor = "current_thread")]
 async fn prefire_pass1_dispatched_before_a_park_makes_no_model_call_while_parked() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -3154,7 +3154,7 @@ async fn fluxfit_no_summary_request_is_over_80_percent_of_the_window() {
     assert!(told);
 }
 
-/// Dense text and a trimmed turn (Astra H3): the last request was 30K by our estimate and 60K by the provider's count,
+/// Dense text and a trimmed turn: the last request was 30K by our estimate and 60K by the provider's count,
 /// the untrimmed history is 90K by our estimate. The limit is 80K of the provider's tokens, so 40K of ours.
 #[tokio::test(flavor = "current_thread")]
 async fn fluxfit_the_limit_follows_the_provider_count_of_the_request_that_was_sent() {
@@ -3269,7 +3269,7 @@ async fn fluxfit_the_limit_counts_the_images_inside_tool_results() {
     assert!((50_000..=80_000).contains(&size), "{size}");
 }
 
-/// The reserve of 32,768 tokens is larger than a 16K window (Astra H2). Most of the history has to survive the fit.
+/// The reserve of 32,768 tokens is larger than a 16K window. Most of the history has to survive the fit.
 #[tokio::test(flavor = "current_thread")]
 async fn fluxfit_a_16k_window_keeps_a_useful_part_of_its_history() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -3309,7 +3309,7 @@ async fn fluxfit_the_last_rung_is_sent_even_when_nothing_fits() {
     assert!(told);
 }
 
-/// Both passes of the two-pass path go through the same check (Astra H1): a tail of 90K is not sent, a small one is.
+/// Both passes of the two-pass path go through the same check: a tail of 90K is not sent, a small one is.
 #[tokio::test(flavor = "current_thread")]
 async fn fluxfit_a_two_pass_request_over_the_limit_is_not_sent() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -3408,7 +3408,7 @@ async fn fluxfit_the_trigger_is_75_where_flux_cuts_unless_the_user_set_a_number(
         .await;
 }
 
-/// R-311: we hold Flux's own tiers at 129,024 and Flux allows them far more, so nothing is cut there. Above the floor,
+/// We hold Flux's own tiers at 129,024 and Flux allows them far more, so nothing is cut there. Above the floor,
 /// where only the user's own window can put them, the rule applies.
 #[tokio::test(flavor = "current_thread")]
 async fn fluxfit_a_router_tier_counts_only_above_its_floor() {
@@ -3525,7 +3525,7 @@ async fn fluxfit_back_on_flux_auto_the_resolved_threshold_is_in_force_again() {
         .await;
 }
 
-/// What the provider counted for a model is forgotten when the session leaves it, also when it comes back (Astra R3).
+/// What the provider counted for a model is forgotten when the session leaves it, also when it comes back.
 #[tokio::test(flavor = "current_thread")]
 async fn fluxfit_a_model_switch_there_and_back_forgets_the_density() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -3848,7 +3848,7 @@ async fn r381_growth_rearms_ineffective_compaction() {
     .await;
 }
 
-/// R-414: everything after the last sampled assistant turn that the model has not read, as `unseen` builds it.
+/// Everything after the last sampled assistant turn that the model has not read, as `unseen` builds it.
 async fn r414_compact(
     window: u64,
     unseen: impl FnOnce(&fuigo_chat_state::ChatStateHandle),
@@ -4123,7 +4123,7 @@ async fn r414_trimming_route_shortens_results_below_the_trim_limit() {
     .await;
 }
 
-/// R-436 (6): the size refusal holds only until the history or the window changes. More unread text keeps it (it
+/// The size refusal holds only until the history or the window changes. More unread text keeps it (it
 /// still cannot fit); a rewind that removes the oversized message lifts it, and automatic compaction works again.
 #[tokio::test(flavor = "current_thread")]
 async fn r436_size_refusal_lifts_after_a_rewind_removes_the_oversized_message() {

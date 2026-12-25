@@ -125,7 +125,7 @@ pub(crate) struct VimState {
     last_find: Option<(FindKind, char)>,
     reg_text: String,
     reg_linewise: bool,
-    /// The text area's mark on the text the register came from; a put brings it back (R-419).
+    /// The text area's mark on the text the register came from; a put brings it back.
     reg_mark: u8,
     /// Column kept across consecutive `j`/`k`.
     want_col: Option<usize>,

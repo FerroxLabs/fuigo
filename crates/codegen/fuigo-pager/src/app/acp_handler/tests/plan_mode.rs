@@ -350,7 +350,7 @@
         }
     }
 
-    /// R-198 (5): the mode from before a plan is dropped when the plan ends without this window asking, and kept when it
+    /// The mode from before a plan is dropped when the plan ends without this window asking, and kept when it
     /// asked or when the plan starts.
     #[test]
     fn a_plan_ended_elsewhere_drops_the_mode_from_before_it() {

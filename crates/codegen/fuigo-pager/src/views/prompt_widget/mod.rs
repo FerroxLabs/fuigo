@@ -416,14 +416,14 @@ pub struct PromptRenderResult {
     pub post_flush_escapes: Option<crate::terminal::overlay::Escapes>,
 }
 
-// Kept as the text area's mark, so undo, redo, kill and yank carry it with the text (R-419).
+// Kept as the text area's mark, so undo, redo, kill and yank carry it with the text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Dictation {
     #[default]
     None,
     Literal,
-    // A typed unknown command still needs confirmation for the combined draft (R-364).
+    // A typed unknown command still needs confirmation for the combined draft.
     AfterTypedSlash,
 }
 
@@ -1819,7 +1819,7 @@ impl PromptWidget {
         consumed
     }
 
-    /// A draft is literal only while it still holds dictated text (R-412); undo and yank bring the mark back with the text (R-419).
+    /// A draft is literal only while it still holds dictated text; undo and yank bring the mark back with the text.
     fn drop_mark_if_emptied(&mut self) {
         if self.dictated() && self.text().trim().is_empty() {
             self.set_dictation(Dictation::None);

@@ -417,7 +417,7 @@ fn render_mcps(
                                         theme,
                                     ));
                                 }
-                                // P152 (Astra r2 #5): an unavailable server says why, as the full TUI does.
+                                // P152: an unavailable server says why, as the full TUI does.
                                 rl[i] = if let Some(reason) = srv.status_reason.as_deref() {
                                     if minimal_api::mcp_status_needs_auth(&srv.status) {
                                         // K7: the automatic token refresh was refused
@@ -866,7 +866,7 @@ mod tests {
         );
     }
 
-    /// P152 (Astra r2 #5): the minimal `/mcps` list shows why a server is unavailable, on its collapsed row.
+    /// P152: the minimal `/mcps` list shows why a server is unavailable, on its collapsed row.
     #[test]
     fn mcps_panel_shows_the_unavailable_reason() {
         let _theme = fuigo_pager::theme::cache::pin_theme();

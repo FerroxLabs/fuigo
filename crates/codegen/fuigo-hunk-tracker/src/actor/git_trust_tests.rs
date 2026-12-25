@@ -46,7 +46,11 @@ fn filter_repo(prefix: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
         dir.file_name().unwrap().to_string_lossy()
     ));
     let _ = std::fs::remove_file(&marker);
-    let clean = format!("touch {}; cat", marker.display());
+    // git runs a filter through `sh`, which reads a backslash as an escape
+    let clean = format!(
+        "touch {}; cat",
+        marker.display().to_string().replace('\\', "/")
+    );
     git(&dir, &["config", "filter.probe.clean", &clean]);
     std::fs::write(&file, "two\n").unwrap(); // same size: only a content compare (the filter) can tell
     (temp, marker, file)

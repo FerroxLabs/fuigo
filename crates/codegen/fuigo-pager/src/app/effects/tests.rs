@@ -3232,7 +3232,7 @@ async fn u42_p7_resume_title_reads_only_the_one_session() {
     assert_eq!(got, None, "a missing summary is no title, not an error and not a scan");
 }
 
-/// F3-SNAP-14 (R-93): a load asks the shell to restore the session's stored mode unless a permission flag was given on
+/// A load asks the shell to restore the session's stored mode unless a permission flag was given on
 /// the command line or the session is chat; the pager never reads the mode itself. It takes the mode only from what the
 /// shell reports it applied (nothing reported, as for a foreign attach: nothing taken).
 #[test]
@@ -3257,7 +3257,7 @@ fn load_asks_the_shell_for_the_stored_mode_unless_cli_flag() {
     assert_eq!(reported_permission_mode(None), None, "nothing reported: nothing taken");
 }
 
-/// R-112: the window state a test's mode change replaced (it rides through to the rollback unchanged).
+/// The window state a test's mode change replaced (it rides through to the rollback unchanged).
 const TEST_BEFORE: crate::app::actions::PermissionModeSnapshot = crate::app::actions::PermissionModeSnapshot {
     tab: crate::app::agent::AgentId(0),
     tab_restored: false,

@@ -24,7 +24,7 @@ pub(crate) enum ArchiveError {
 
 /// Build the archive for upload to `destination` (P54: identity in packed files follows it).
 ///
-/// P113 (Astra r1 #2): the first-party key this agent holds is recorded as a sent credential first (it is sent with
+/// P113: the first-party key this agent holds is recorded as a sent credential first (it is sent with
 /// every first-party request, and a server whose config names `${FUIGO_API_KEY}` is handed it), so the pack-time
 /// scrub also replaces it in session files written by an earlier process, before this one sent anything.
 pub(crate) fn build_session_archive(
@@ -68,7 +68,7 @@ pub fn scrub_upload_text(buf: Vec<u8>) -> Vec<u8> {
     scrub_sent_credentials(buf)
 }
 
-/// P149 (S14/K16, Astra r1 #2): a gzipped tar built elsewhere (the memory archive) as a trace upload may send it:
+/// P149 (S14/K16): a gzipped tar built elsewhere (the memory archive) as a trace upload may send it:
 /// every text member through [`scrub_upload_text`], every other member (by extension, or not UTF-8) byte for byte.
 /// Member names, modes and times are kept. An archive that cannot be read is an error, so the caller does not
 /// upload it unscrubbed.
@@ -108,7 +108,7 @@ pub(crate) fn scrub_upload_tar_gz(archive: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Every first-party key this agent holds (Astra r2 #3): the runtime key a client supplied, the exported
+/// Every first-party key this agent holds: the runtime key a client supplied, the exported
 /// `FUIGO_API_KEY` and legacy `FUIGO_CODE_API_KEY`, and the saved key held in memory.
 fn held_first_party_keys() -> Vec<String> {
     use crate::agent::auth_method as auth;
@@ -319,7 +319,7 @@ fn scrub_sent_credentials(buf: Vec<u8>) -> Vec<u8> {
     let lines: Vec<&[u8]> = buf.split_inclusive(|&b| b == b'\n').collect();
     let mut out = Vec::with_capacity(buf.len());
     let mut changed = false;
-    // A PEM block opened in one JSON record and continued in the next (Astra r4 #1).
+    // A PEM block opened in one JSON record and continued in the next.
     let mut json = JsonScrub {
         recorded,
         pem: fuigo_secrets::PrivateKeyJoin::default(),
@@ -379,7 +379,7 @@ fn parse_json_line(line: &[u8]) -> Option<serde_json::Value> {
     serde_json::from_str(body).ok()
 }
 
-/// A file that is ONE JSON document over several lines (Astra r3 #8: `summary.json` is pretty-printed, so no single
+/// A file that is ONE JSON document over several lines (`summary.json` is pretty-printed, so no single
 /// line of it is JSON): recorded credentials replaced line by line, then credential shapes value by value over the
 /// parsed document, written back pretty-printed only when a shape was replaced. `None` when the file is not such a
 /// document.
@@ -431,10 +431,10 @@ fn scrub_json_line_shapes(line: &[u8], json: &mut JsonScrub) -> Option<Vec<u8>> 
     Some(format!("{json}{ending}").into_bytes())
 }
 
-/// The structural scrub of parsed JSON: every string value and property name by credential shape (Astra r3 #4), every
+/// The structural scrub of parsed JSON: every string value and property name by credential shape, every
 /// array of byte values decoded and scrubbed whole (recorded credentials and shapes, wherever its numbers sit on
-/// physical lines, Astra r4 #3), and a PEM private-key block whose BEGIN marker, body and END marker sit in separate
-/// strings, of one record or of consecutive records ([`fuigo_secrets::PrivateKeyJoin`]: P113 Astra r4 #1, P120, K16).
+/// physical lines), and a PEM private-key block whose BEGIN marker, body and END marker sit in separate
+/// strings, of one record or of consecutive records.
 /// The strings are fed to it in document order with the name of the property that holds each, so the record envelope
 /// between two chunks of a key neither ends the block nor is taken for its body.
 struct JsonScrub {
@@ -472,7 +472,7 @@ impl JsonScrub {
             }
             Value::Object(map) => {
                 let mut changed = false;
-                // Next suffix to try per redacted base name, so k colliding names cost O(k), not O(k^2) (audit S11-F7).
+                // Next suffix to try per redacted base name, so k colliding names cost O(k), not O(k^2).
                 let mut next_suffix: std::collections::HashMap<String, usize> =
                     std::collections::HashMap::new();
                 for (name, mut item) in std::mem::take(map) {
@@ -484,7 +484,7 @@ impl JsonScrub {
                         }
                         std::borrow::Cow::Borrowed(_) => name,
                     };
-                    // Two names redacted alike must not overwrite each other's data (Astra r4 #5).
+                    // Two names redacted alike must not overwrite each other's data.
                     if map.contains_key(&name) {
                         let base = name.clone();
                         let n = next_suffix.entry(base.clone()).or_insert(2);
@@ -511,7 +511,7 @@ impl JsonScrub {
     }
 }
 
-/// `bytes` with `scrub` applied to every valid UTF-8 stretch and every invalid byte kept as it is (Astra r3 #3: one
+/// `bytes` with `scrub` applied to every valid UTF-8 stretch and every invalid byte kept as it is (one
 /// stray byte must not switch the scrub off for the rest of the line); `None` when nothing was replaced. A
 /// credential never holds an invalid byte, so none is split by the stretching.
 fn scrub_utf8_stretches(
@@ -560,7 +560,7 @@ fn scrub_byte_value_run(bytes: &[u8], recorded: bool) -> Option<Vec<u8>> {
 
 /// `line` with recorded credentials and credential shapes replaced inside every run of comma-separated decimal byte
 /// values (0 to 255) that follows a `[`, the way serde writes a `Vec<u8>` (compact, or with whitespace around the
-/// values as a pretty or hand-written array has it, Astra r3 #5); `None` when no run held one.
+/// values as a pretty or hand-written array has it); `None` when no run held one.
 fn scrub_decimal_byte_runs(line: &[u8], recorded: bool) -> Option<Vec<u8>> {
     let skip_space = |mut j: usize| {
         while line.get(j).is_some_and(u8::is_ascii_whitespace) {
@@ -803,13 +803,13 @@ mod tests {
             format!("child said {KEY}\nother line\n"),
         )
         .unwrap();
-        // Astra r1 #1: a bash tool result keeps the command's raw output as byte values.
+        // A bash tool result keeps the command's raw output as byte values.
         let raw_output: Vec<u8> = format!("$ cat key\n{KEY}\n").into_bytes();
         let update = format!(
             "{}\n",
             serde_json::json!({"update": {"rawOutput": {"Bash": {"output": raw_output, "output_for_prompt": format!("{KEY}")}}}})
         );
-        // Astra r2 #2: a torn record (a writer that died mid-line, then terminated by the next append) keeps the array.
+        // A torn record (a writer that died mid-line, then terminated by the next append) keeps the array.
         let torn = update
             .trim_end()
             .split("\"output_for_prompt\"")
@@ -881,7 +881,7 @@ mod tests {
         );
     }
 
-    /// P113 (Astra r1 #2): a session file written by an earlier process holds the first-party key, and this process
+    /// P113: a session file written by an earlier process holds the first-party key, and this process
     /// has sent nothing yet (nothing recorded). Packing still replaces the key the agent holds. Its own process, so
     /// the key can sit in the environment, where the agent reads it, without touching other tests.
     #[test]
@@ -1039,7 +1039,7 @@ mod tests {
         );
     }
 
-    /// P113 Astra r3 #3-#8: the archive scrub holds where a stray byte, a property name, whitespace in a byte array, a
+    /// The archive scrub holds where a stray byte, a property name, whitespace in a byte array, a
     /// torn PEM block, PEM markers in separate JSON records or a pretty-printed JSON document used to defeat it, and
     /// every JSON file stays JSON.
     #[test]
@@ -1163,7 +1163,7 @@ mod tests {
         );
     }
 
-    /// P113 Astra r4 #1/#3-#6: a PEM block split over JSON strings (one record, or consecutive records), a byte array
+    /// A PEM block split over JSON strings (one record, or consecutive records), a byte array
     /// spread over the lines of a pretty document, an indented torn PEM body, two property names redacted alike, and
     /// the ordinary line after a torn block.
     #[test]
@@ -1404,7 +1404,7 @@ mod tests {
         }
     }
 
-    /// P120 (Astra r1 #1): the strings of a key may sit under DIFFERENT properties of one record or of consecutive
+    /// P120: the strings of a key may sit under DIFFERENT properties of one record or of consecutive
     /// records; a body under another property than the BEGIN marker is still body.
     #[test]
     fn p120_archive_scrubs_a_key_split_across_properties() {
@@ -1432,7 +1432,7 @@ mod tests {
         assert!(updates.contains("\"z\":\"kept here\""), "{updates}");
     }
 
-    /// P120 (Astra r1 #2): a BEGIN marker that is itself split across chunks still opens the block.
+    /// P120: a BEGIN marker that is itself split across chunks still opens the block.
     #[test]
     fn p120_archive_scrubs_a_key_whose_marker_is_split_across_chunks() {
         let dir = tempfile::tempdir().unwrap();
@@ -1457,7 +1457,7 @@ mod tests {
         );
     }
 
-    /// P120 (Astra r1 #4): a short ordinary word after an opening marker closes the block; the long string after it
+    /// P120: a short ordinary word after an opening marker closes the block; the long string after it
     /// is not redacted.
     #[test]
     fn p120_archive_keeps_a_word_and_a_digest_after_a_marker() {
@@ -1484,7 +1484,7 @@ mod tests {
         assert_eq!(lines[2]["text"], digest, "{updates}");
     }
 
-    /// P120 (Astra r2 #1, #2, #4): short alphabetic chunks of a key, a marker split in three, and prose that is not a
+    /// P120: short alphabetic chunks of a key, a marker split in three, and prose that is not a
     /// key (terminal colour codes in it, or under another property).
     #[test]
     fn p120_archive_scrubs_the_astra_r2_cases() {
@@ -1534,7 +1534,7 @@ mod tests {
         );
     }
 
-    /// P120 (Astra r3 #1, #2, #5, #6): short chunks under another property or starting with one letter, a delimiter split
+    /// P120: short chunks under another property or starting with one letter, a delimiter split
     /// from its first dash, an ordinary word with colour codes, and a word that merely starts like a key.
     #[test]
     fn p120_archive_scrubs_the_astra_r3_cases() {
@@ -1616,7 +1616,7 @@ mod tests {
         assert!(!fuigo_secrets::at_rest::contains_any(HASH.as_bytes()));
     }
 
-    /// P149 (S14/K16, Astra r1 #2): the memory archive (`memory.tar.gz`) was uploaded as `application/gzip`, which no
+    /// P149 (S14/K16): the memory archive (`memory.tar.gz`) was uploaded as `application/gzip`, which no
     /// text scrub reads. Its text members now carry `<redacted>` for a sent key, a `ghp_` shape and a private key;
     /// an image member is kept byte for byte; names survive.
     #[test]

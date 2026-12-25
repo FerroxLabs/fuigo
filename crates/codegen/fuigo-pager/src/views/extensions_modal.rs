@@ -554,9 +554,9 @@ fn build_hook_groups<'a>(
     ordered
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Tab enum
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Which tab is active in the hooks/plugins modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -628,9 +628,9 @@ impl ExtensionsTab {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Status filter
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Group toggle direction for a collapsed hooks group.
 /// Pinned (managed-policy) hooks always report enabled, so only unpinned hooks drive the direction.
@@ -685,9 +685,9 @@ impl StatusFilter {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Button actions
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// What a button does when activated (clicked or keyboard shortcut).
 #[derive(Debug, Clone)]
@@ -1800,9 +1800,9 @@ fn parse_mcp_add_fields(name: &str, url_or_cmd: &str) -> Option<ButtonAction> {
     })
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // State
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Per-tab data fetch state.
 #[derive(Debug)]
@@ -2597,9 +2597,9 @@ fn classify_hook_source(source_dir: &str) -> HookSourceMeta {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Entry builders: convert tab data into Vec<PickerEntry> for render_picker
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// One skill row after the filter and the group-then-A–Z sort.
 #[derive(Debug, Clone)]
@@ -2805,9 +2805,9 @@ pub(crate) fn marketplace_components_summary(
         .and_then(|components| components.summary_line())
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Rendering
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Render the hooks/plugins modal popup as a centered overlay.
 ///
@@ -3469,7 +3469,7 @@ pub fn render_extensions_modal(
                             entry_right_labels.push(format!("({})", server.source));
                             // Summary line: tools count and enabled count
                             // P152: say why the server is unavailable instead of guessing, on the collapsed row too
-                            // (collapsed rows render only their summary line, Astra r1 #6).
+                            // (collapsed rows render only their summary line).
                             let reason_line = server.status_reason.as_deref().map(|reason| {
                                 if server.status
                                     == crate::views::mcps_modal::McpServerDisplayStatus::NeedsAuth
@@ -6606,7 +6606,7 @@ mod tests {
         );
         assert!(!label.contains("check-command.js"), "{label}");
 
-        // R-17 (d): the row reads the real handler type, not the legacy field.
+        // The row reads the real handler type, not the legacy field.
         hook.handler_kind = Some(fuigo_hooks_plugins_types::HookHandlerType::Agent);
         assert!(hook_row_label(&hook).contains(" · agent: \"Block any Bash…\""));
         hook.prompt_preview = None;
@@ -7358,7 +7358,7 @@ mod tests {
         );
     }
 
-    /// P181 (Astra round 1): two plugins whose names differ only by a hidden character show one label, and each row must
+    /// P181: two plugins whose names differ only by a hidden character show one label, and each row must
     /// still act on its own plugin.
     #[test]
     fn marketplace_rows_with_the_same_cleaned_label_resolve_to_their_own_plugin() {
@@ -7394,7 +7394,7 @@ mod tests {
         );
     }
 
-    /// P181 (Astra round 2): the query can change between a render and the next key; the row still names the plugin it drew.
+    /// P181: the query can change between a render and the next key; the row still names the plugin it drew.
     #[test]
     fn marketplace_row_keeps_its_plugin_when_the_query_changes_after_the_render() {
         let mut source = superpowers_source();
@@ -7433,7 +7433,7 @@ mod tests {
         );
     }
 
-    /// P181 (Astra round 3): the catalog can be replaced between a render and the next key; a row keeps naming the plugin
+    /// P181: the catalog can be replaced between a render and the next key; a row keeps naming the plugin
     /// it drew, by its raw name, and names nothing when that plugin is gone.
     #[test]
     fn marketplace_row_keeps_its_plugin_when_the_catalog_is_replaced_after_the_render() {
@@ -7474,7 +7474,7 @@ mod tests {
         assert_eq!(state.resolve_marketplace_selection(&[gone]), None);
     }
 
-    /// P181 (Grok round): Install sends the live `relative_path`, so a refresh that keeps a name at an index but swaps its
+    /// P181: Install sends the live `relative_path`, so a refresh that keeps a name at an index but swaps its
     /// path must not pass the row's check; with duplicate names only the exact (name, path) pair counts.
     #[test]
     fn marketplace_row_requires_the_same_relative_path_not_just_the_name() {
@@ -7534,7 +7534,7 @@ mod tests {
         assert_eq!(state.resolve_marketplace_selection(&[twice]), None);
     }
 
-    /// P181 (Astra round 2): a state no frame has drawn cannot tell two plugins with one cleaned label apart, so it refuses.
+    /// P181: a state no frame has drawn cannot tell two plugins with one cleaned label apart, so it refuses.
     #[test]
     fn marketplace_ambiguous_label_without_a_drawn_row_resolves_to_nothing() {
         let mut source = superpowers_source();

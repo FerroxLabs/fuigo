@@ -2,7 +2,7 @@
 #[allow(unused_imports)]
 use super::common::*;
 
-/// **A sign-in (valid or expired) or a deployment key beside a saved Flux key starts on the chosen model.** (R-254)
+/// **A sign-in (valid or expired) or a deployment key beside a saved Flux key starts on the chosen model.**
 ///
 /// The window begins the list fetch with the other credential, before the agent loads the saved key at `initialize`. The
 /// key is part of the cache's identity, so a list filed before that moment and looked up after it would be missed, and the

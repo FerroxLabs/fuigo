@@ -494,7 +494,7 @@ async fn a_hold_whose_turn_is_gone_without_an_end_is_released_after_its_limit() 
     );
 }
 
-/// P135 (Astra r2 H2): a turn that is still running keeps its hold however long it takes, so a long image transcription
+/// P135: a turn that is still running keeps its hold however long it takes, so a long image transcription
 /// never leaves a prompt's echoes on disk with no chat item for a fork. Its end releases the lock.
 #[tokio::test(flavor = "current_thread")]
 async fn a_live_turn_keeps_the_snapshot_lock_past_the_time_limit() {
@@ -551,7 +551,7 @@ fn the_snapshot_lock_file_is_owner_only() {
     );
 }
 
-/// P135 (Astra r3 H): the hold's deadline passes while the turn's chat item and end are still queued (the actor had not run).
+/// P135: the hold's deadline passes while the turn's chat item and end are still queued (the actor had not run).
 /// The actor must process the queue first, so a waiting fork gets the lock only after the chat item is written: the
 /// per-message expiry check released it before.
 #[tokio::test(flavor = "current_thread")]

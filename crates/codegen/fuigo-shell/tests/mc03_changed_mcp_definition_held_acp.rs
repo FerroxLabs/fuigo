@@ -219,7 +219,7 @@ fn write_http_config(fuigo_home: &Path, port: u16, tag: &str, oauth: bool) {
     .expect("config.toml");
 }
 
-/// Review Fable M5/M6 (design test 5 at the connect layer): a changed HTTP header and a changed OAuth setting each hold
+/// A changed HTTP header and a changed OAuth setting each hold
 /// the server, and a held server makes zero connections.
 #[allow(
     clippy::disallowed_methods,
@@ -525,7 +525,7 @@ async fn toggle_on_shown(client: &mut RawStdioClient, id: &str, sid: &str, diges
         .await
 }
 
-/// Review Astra confirm H1 (Sean: approve exactly what is shown): v2 is shown as held, the file changes to v3 and the
+/// Approve exactly what is shown): v2 is shown as held, the file changes to v3 and the
 /// hot reload holds v3; approving with v2's digest is refused, approves nothing, and v3 stays held and never starts.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_mcp_toggle_with_a_shown_digest_never_approves_a_later_definition() {
@@ -579,7 +579,7 @@ async fn acp_mcp_toggle_with_a_shown_digest_never_approves_a_later_definition() 
         .await;
 }
 
-/// Review Astra confirm H1: approving with the digest that is shown and still held starts it.
+/// Approving with the digest that is shown and still held starts it.
 #[tokio::test(flavor = "current_thread")]
 async fn acp_mcp_toggle_with_the_shown_digest_starts_the_shown_definition() {
     let local = tokio::task::LocalSet::new();

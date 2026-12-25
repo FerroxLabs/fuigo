@@ -243,7 +243,7 @@ fn replace_unsafe_display_swaps_each_hidden_character_for_the_placeholder() {
     ));
 }
 
-/// P181 (Grok round): text for the CLI output macros keeps newlines, tabs and colour-and-weight SGR, and drops everything
+/// P181: text for the CLI output macros keeps newlines, tabs and colour-and-weight SGR, and drops everything
 /// else the shared set calls unsafe (the erase-line included, S3), so an OSC title in a plugin or server name never lands.
 #[test]
 fn scrub_terminal_text_keeps_layout_only() {
@@ -273,7 +273,7 @@ fn scrub_terminal_text_keeps_layout_only() {
     }
 }
 
-/// P181 (Grok round S3): the line filter must not keep the sequences an untrusted field could use against the trusted
+/// P181: the line filter must not keep the sequences an untrusted field could use against the trusted
 /// text around it: the erase-line, a lone CR, conceal, reverse and blink.
 #[test]
 fn scrub_terminal_text_refuses_erase_conceal_reverse_and_blink() {
@@ -417,7 +417,7 @@ fn display_width_counts_emoji_and_symbols_as_two() {
     );
 }
 
-/// P181 (Grok round S3): an untrusted field is scrubbed strictly by itself before it joins a trusted line, so the attack
+/// P181: an untrusted field is scrubbed strictly by itself before it joins a trusted line, so the attack
 /// bytes from the audit arrive as inert visible characters and the trusted text around them is untouched.
 #[test]
 fn untrusted_fields_cannot_erase_conceal_restyle_or_forge_a_line() {
@@ -453,7 +453,7 @@ fn untrusted_fields_cannot_erase_conceal_restyle_or_forge_a_line() {
     );
 }
 
-/// P181 (Grok r3): model text on a terminal in plain mode cannot emit any escape sequence, only newline and tab survive.
+/// P181: model text on a terminal in plain mode cannot emit any escape sequence, only newline and tab survive.
 #[test]
 fn scrub_model_text_removes_every_escape_and_control_but_keeps_prose_layout() {
     let attack =
@@ -488,7 +488,7 @@ fn scrub_model_text_removes_every_escape_and_control_but_keeps_prose_layout() {
     assert!(matches!(scrub_model_text("plain"), Cow::Borrowed(_)));
 }
 
-/// P181 (Grok r3): the isolates `Untrusted` writes around right-to-left text survive the line filter; an unisolated
+/// P181: the isolates `Untrusted` writes around right-to-left text survive the line filter; an unisolated
 /// field and a left-to-right field are byte-identical to the scrubbed text.
 #[test]
 fn untrusted_isolates_right_to_left_text_only_and_the_line_filter_keeps_the_isolates() {
@@ -500,7 +500,7 @@ fn untrusted_isolates_right_to_left_text_only_and_the_line_filter_keeps_the_isol
     assert_eq!(format!("{}", untrusted("a\u{2068}b")), "ab");
 }
 
-/// P181 (Grok r3): a flood of combining marks after one base character is capped at `MAX_COMBINING_RUN`.
+/// P181: a flood of combining marks after one base character is capped at `MAX_COMBINING_RUN`.
 #[test]
 fn untrusted_caps_combining_mark_runs_per_base_character() {
     let flood = format!("e{}x", "\u{0301}".repeat(50));
@@ -514,7 +514,7 @@ fn untrusted_caps_combining_mark_runs_per_base_character() {
     assert_eq!(two, "e\u{0301}a\u{0301}");
 }
 
-/// P181 (Grok r3, L2 and MEDIUM 1): width is measured in columns and a long value is shortened in the middle.
+/// P181 (L2 and MEDIUM 1): width is measured in columns and a long value is shortened in the middle.
 #[test]
 fn display_width_counts_columns_and_the_middle_cap_keeps_head_and_tail() {
     assert_eq!(display_width("abc"), 3);
@@ -545,7 +545,7 @@ fn scrub_log_record_drops_every_escape_and_keeps_the_final_newline() {
     );
 }
 
-// ---- Round S6 (Grok r5): the delimiter property, on the exact output string ----
+// ---- Round S6: the delimiter property, on the exact output string ----
 
 #[derive(Clone, Copy, Debug)]
 enum K {

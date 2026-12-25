@@ -1,4 +1,4 @@
-//! P166 round 7: table-driven writer sweep. One row per program of the receipt's writer table (the 98 programs of the
+//! Table-driven writer sweep. One row per program of the receipt's writer table (the 98 programs of the
 //! round 5/6 sweep plus the programs added in round 7). Every writer row carries at least two argv templates: the
 //! protected path in the position the specific classifier expects, and in a position it does not (an option value,
 //! after `--`, not last, a script body). `{P}` is replaced with each of two protected paths, so each template runs twice.

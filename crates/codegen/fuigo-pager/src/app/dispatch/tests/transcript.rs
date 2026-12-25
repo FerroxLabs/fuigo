@@ -495,7 +495,7 @@ fn a_held_mcp_server_at_session_start_is_asked_about_and_approve_sends_the_mcp_t
     crate::mcp_cmd::held_notes_fixture(home.path());
     let held = fuigo_shell::util::config::held_mcp_definitions(cwd.path());
     assert_eq!(held.len(), 1);
-    // Review Astra confirm H1: the digest shown travels with the answer to the toggle.
+    // The digest shown travels with the answer to the toggle.
     let shown = held[0].digest().to_owned();
     assert!(shown.starts_with("mcpdef.v1:"), "{shown}");
     dispatch(

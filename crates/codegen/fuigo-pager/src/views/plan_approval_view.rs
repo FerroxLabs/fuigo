@@ -195,7 +195,7 @@ impl PlanApprovalViewState {
         send_ext_response(&mut self.response_tx, "cancelled", feedback, true)
     }
 
-    /// Automatic dismissal (turn end, replaced or resolved elsewhere): never a revise (R-451).
+    /// Automatic dismissal (turn end, replaced or resolved elsewhere): never a revise.
     pub fn send_stale_cancel(&mut self) -> bool {
         send_ext_response(&mut self.response_tx, "cancelled", None, false)
     }

@@ -131,7 +131,7 @@ def selftest():
     assert scan("x.rs", test + bad) == ([10], [])
     assert scan("x.rs", own) == ([], [2])
     assert scan("x.rs", own.replace("b.proxy", "b.no_proxy().proxy")) == ([], [])
-    # R-194: every spelling of a constructor, and its gated twin.
+    # Every spelling of a constructor, and its gated twin.
     for uses, call in [
         ("use reqwest::Client;", "Client::new()"),
         ("use reqwest::{Client, Url};", "Client::default()"),

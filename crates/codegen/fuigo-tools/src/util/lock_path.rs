@@ -87,7 +87,7 @@ fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
 }
 
 /// One mutex per edit target, shared by every edit tool in the process. A multi-file `apply_patch` has no single path
-/// for the dispatcher's per-batch key (audit S4-F9), so the tools themselves hold these for the read-modify-write.
+/// for the dispatcher's per-batch key, so the tools themselves hold these for the read-modify-write.
 static EDIT_LOCKS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 > = std::sync::LazyLock::new(Default::default);

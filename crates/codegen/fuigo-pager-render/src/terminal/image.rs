@@ -22,9 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{TerminalName, terminal_context};
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Graphics protocol detection
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum GraphicsProtocol {
@@ -252,9 +252,9 @@ pub fn prompt_preview_protocol_for_brand(
     protocol_for_brand(brand, is_windows)
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Kitty graphics protocol
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Shared placement ID; every renderer must coordinate through [`super::overlay`].
 pub(super) const KITTY_PLACEMENT_ID: u32 = 1;
@@ -364,7 +364,7 @@ fn convert_via_sips(image_data: &[u8]) -> Option<Vec<u8>> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     fuigo_tty_utils::detach_std_command(&mut sips_cmd);
-    // Bounded: this runs on the draw path (audit S9-F2)
+    // Bounded: this runs on the draw path
     let status =
         crate::bounded_command::run_bounded(sips_cmd, std::time::Duration::from_secs(15), 0).ok();
 
@@ -492,9 +492,9 @@ pub fn clear_kitty_image(image_id: u32) -> String {
     format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\")
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // iTerm2 inline images protocol
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Build an iTerm2 inline image escape sequence filling exactly `cols × rows` cells.
 ///
@@ -510,9 +510,9 @@ pub fn render_iterm2_image(image_data: &[u8], cols: u16, rows: u16) -> String {
     )
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Shared overlay helpers
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Kitty always deletes id 1 and frees its data (`d=I`) then transmits and displays (`a=T`).
 /// Warp ignores placement-id replace, so a later `a=p` would stack a duplicate image.

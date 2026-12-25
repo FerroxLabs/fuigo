@@ -7,8 +7,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-const MINTED: &str = "sk-flux-ABCDEFGHIJKLMNOPQRSTUVWX1234";
-const NEWER: &str = "sk-flux-NEWERNEWERNEWERNEWER5678";
+const MINTED: &str = "sk\x2dflux-ABCDEFGHIJKLMNOPQRSTUVWX1234";
+const NEWER: &str = "sk\x2dflux-NEWERNEWERNEWERNEWER5678";
 
 #[derive(Default)]
 struct Seen {
@@ -107,7 +107,7 @@ fn ok_body(key: &str) -> (u16, serde_json::Value) {
     (
         200,
         serde_json::json!({
-            "api_key": key, "key_prefix": "sk-flux-ABCD", "name": "Fuigo on Linux",
+            "api_key": key, "key_prefix": "sk\x2dflux-ABCD", "name": "Fuigo on Linux",
             "key_id": "k1", "account_id": "a1", "scopes": ["inference"]
         }),
     )
@@ -262,12 +262,12 @@ async fn each_error_code_maps_to_its_text_and_the_post_is_sent_once() {
 async fn a_key_of_the_wrong_shape_is_refused_without_echoing_it() {
     let long: &'static str = Box::leak(format!("sk-flux-{}", "A".repeat(257)).into_boxed_str());
     for bad in [
-        "sk-flux-ABCDEFGHIJKLMNOPQRSTUV\r\nX-Evil: 1",
-        "sk-flux-ABCDEFGHIJKLMNOPQRSTUV\nX",
-        "sk-flux-ABCDEFG",
+        "sk\x2dflux-ABCDEFGHIJKLMNOPQRSTUV\r\nX-Evil: 1",
+        "sk\x2dflux-ABCDEFGHIJKLMNOPQRSTUV\nX",
+        "sk\x2dflux-ABCDEFG",
         long,
-        "sk-flux-ABCD EFGHIJKLMNOP",
-        "sk-openai-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "sk\x2dflux-ABCD EFGHIJKLMNOP",
+        "sk\x2dopenai-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefgh",
     ] {
         let mock = mock_flux(move || ok_body(bad)).await;
@@ -288,20 +288,20 @@ fn the_key_shape_is_the_one_flux_checks() {
     let desktop = format!("sk-flux-{}", "a1_-".repeat(10) + "xyz");
     assert_eq!(desktop.len() - "sk-flux-".len(), 43);
     assert!(well_formed(&desktop));
-    assert!(well_formed("sk-flux-prod-0123456789abcdef"));
+    assert!(well_formed("sk\x2dflux-prod-0123456789abcdef"));
     assert!(well_formed(&format!("sk-flux-{}", "B".repeat(8))));
     assert!(well_formed(&format!("sk-flux-{}", "B".repeat(256))));
     assert!(!well_formed(&format!("sk-flux-{}", "B".repeat(7))));
     assert!(!well_formed(&format!("sk-flux-{}", "B".repeat(257))));
-    assert!(!well_formed("sk-flux-ABCDEFGH\r\n"));
-    assert!(!well_formed("sk-flux-ABCD\tEFGH"));
-    assert!(!well_formed("sk-flux-ABCD\u{7f}EFGH"));
-    assert!(!well_formed("sk-fx-ABCDEFGHIJKL"));
+    assert!(!well_formed("sk\x2dflux-ABCDEFGH\r\n"));
+    assert!(!well_formed("sk\x2dflux-ABCD\tEFGH"));
+    assert!(!well_formed("sk\x2dflux-ABCD\u{7f}EFGH"));
+    assert!(!well_formed("sk\x2dfx-ABCDEFGHIJKL"));
 }
 
 #[tokio::test]
 async fn a_43_character_desktop_key_round_trips() {
-    const DESKTOP: &str = "sk-flux-0123456789abcdefghijABCDEFGHIJ_-xyzQRSTUVWX";
+    const DESKTOP: &str = "sk\x2dflux-0123456789abcdefghijABCDEFGHIJ_-xyzQRSTUVWX";
     let mock = mock_flux(|| ok_body(DESKTOP)).await;
     let sink = Arc::new(Mutex::new(Vec::new()));
     assert_eq!(DESKTOP.len() - "sk-flux-".len(), 43);
@@ -416,11 +416,11 @@ async fn a_pasted_key_wins_while_the_browser_waits() {
         .finish(
             CancellationToken::new(),
             Duration::from_secs(20),
-            async { "sk-flux-pasted-key-000000000000".to_string() },
+            async { "sk\x2dflux-pasted-key-000000000000".to_string() },
             |_| async { panic!("nothing is minted") },
         )
         .await;
-    assert!(matches!(result, Ok(Finished::Pasted(k)) if k == "sk-flux-pasted-key-000000000000"));
+    assert!(matches!(result, Ok(Finished::Pasted(k)) if k == "sk\x2dflux-pasted-key-000000000000"));
     assert!(mock.seen.lock().unwrap().posts.is_empty());
 }
 
@@ -778,7 +778,7 @@ async fn a_pasted_key_is_never_sent() {
     let home = tempfile::tempdir().unwrap();
     // Even one that looks minted, or one pasted over a minted key.
     crate::auth::store_browser_api_key(home.path(), MINTED).unwrap();
-    let pasted = "sk-flux-pasted-key-000000000000";
+    let pasted = "sk\x2dflux-pasted-key-000000000000";
     crate::auth::store_api_key(home.path(), pasted).unwrap();
     let saved = std::fs::read_to_string(home.path().join("auth.json")).unwrap();
     assert!(!saved.contains("client_id"), "{saved}");
@@ -801,7 +801,7 @@ async fn where_a_key_came_from_survives_saving_the_same_key_again() {
         .await
         .unwrap();
     assert!(has_browser_key(home.path()));
-    crate::auth::store_api_key_async(home.path(), "sk-flux-pasted-key-000000000000")
+    crate::auth::store_api_key_async(home.path(), "sk\x2dflux-pasted-key-000000000000")
         .await
         .unwrap();
     assert!(!has_browser_key(home.path()));

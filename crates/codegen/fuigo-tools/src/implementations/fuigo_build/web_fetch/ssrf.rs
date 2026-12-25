@@ -74,7 +74,7 @@ pub(crate) fn is_blocked_for_host(ip: IpAddr, host: &str, allow_local: bool) -> 
 }
 
 /// The check the HTTP client's own resolver applies to every answer it is about to dial
-/// (audit S5-F8): the address that is connected to is the address that was judged, not a second
+/// the address that is connected to is the address that was judged, not a second
 /// lookup's. Installed through `fuigo_extra_ca::build_reqwest_client_checked`.
 pub(crate) fn address_check(allow_local: bool) -> fuigo_extra_ca::egress::AddressCheck {
     std::sync::Arc::new(move |host, addrs| {
@@ -167,7 +167,7 @@ fn literal_refused_under(allowance: &fuigo_extra_ca::egress::UpstreamAllowance) 
 mod tests {
     use super::*;
 
-    // ── IPv6 transition and special ranges (audit S5-F9) ───────────────
+    // ── IPv6 transition and special ranges ───────────────
 
     /// Every prefix that can carry a private IPv4 address, or is itself special-purpose, is
     /// refused; the same list the egress proxy applies.

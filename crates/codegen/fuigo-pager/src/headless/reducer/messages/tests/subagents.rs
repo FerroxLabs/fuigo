@@ -1,4 +1,4 @@
-//! The state kept per subagent (R-274): bounded, with the counters and the denied call carried over.
+//! The state kept per subagent: bounded, with the counters and the denied call carried over.
 
 use super::*;
 

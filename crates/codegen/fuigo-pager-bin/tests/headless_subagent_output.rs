@@ -1,4 +1,4 @@
-//! HEADLESS/PARENT (R-188, R-191), at the PROCESS boundary: a subagent's reply is not part of the main answer in any
+//! HEADLESS/PARENT, at the PROCESS boundary: a subagent's reply is not part of the main answer in any
 //! output format, and what the Messages stream prints of it names the tool call that started it.
 
 use fuigo_test_support::{

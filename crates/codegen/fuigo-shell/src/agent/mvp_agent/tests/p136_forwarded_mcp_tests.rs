@@ -1,4 +1,4 @@
-//! P136 (Astra r3 #3, a P133 regression): the pager forwards the user's own MCP servers in `session/new` and
+//! P136 (a P133 regression): the pager forwards the user's own MCP servers in `session/new` and
 //! `session/load`; both go through `resolve_mcp_servers` (admit, then merge). A user config that names the saved key
 //! must come out of it unchanged, as in v1.0.20.
 

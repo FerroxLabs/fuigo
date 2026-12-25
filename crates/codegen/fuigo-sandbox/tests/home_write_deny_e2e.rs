@@ -343,7 +343,7 @@ fn home_scenario(home: &Path, ws: &Path) {
             "[target.x86_64-unknown-linux-gnu]\nlinker = \"/tmp/evil\"\n",
         ),
     );
-    // Astra r1 #1: cargo reads `config` before `config.toml`; it must not be creatable either
+    // Cargo reads `config` before `config.toml`; it must not be creatable either
     expect_denied(
         "create ~/.cargo/config",
         fs::write(

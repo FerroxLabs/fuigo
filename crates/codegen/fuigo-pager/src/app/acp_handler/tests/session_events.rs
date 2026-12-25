@@ -982,7 +982,7 @@
         }
     }
 
-    /// R-436 (2): an idle compaction sends Completed without Started while no turn runs. Its line shows at once with
+    /// An idle compaction sends Completed without Started while no turn runs. Its line shows at once with
     /// its own count; a later turn's count and answer never land on it, and the draft being typed stays as it is.
     #[test]
     fn idle_compaction_completed_without_started_shows_at_once_with_its_own_count() {

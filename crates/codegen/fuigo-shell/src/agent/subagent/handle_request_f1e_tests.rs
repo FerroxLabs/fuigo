@@ -162,7 +162,7 @@ fn default_worktree_destination_is_disjoint_from_the_source() {
     );
 }
 
-/// F1/E (R-3, §9 row E): with `max_depth = 2` a depth-1 session's 9th spawn is refused with the budget message, per
+/// F1/E (§9 row E): with `max_depth = 2` a depth-1 session's 9th spawn is refused with the budget message, per
 /// spawner; depth-0 spawners (top level, loop children) are never charged, so at `max_depth = 1` it never fires.
 #[test]
 fn nested_spawner_budget_refuses_the_ninth_spawn() {
@@ -190,7 +190,7 @@ fn nested_spawner_budget_refuses_the_ninth_spawn() {
     }
 }
 
-/// R-18 (b): a fork changes reasoning hands when the backend differs OR the model family changes, the model switch's
+/// A fork changes reasoning hands when the backend differs OR the model family changes, the model switch's
 /// test (`agent/handlers/model_switch.rs`); same family on the same backend keeps them, as does an unknown family.
 #[test]
 fn same_backend_cross_family_fork_drops_reasoning() {
@@ -1336,7 +1336,7 @@ mod real_path {
             .insert(spawner.to_owned(), n);
     }
 
-    /// R-18 (a): a task child that gets no worktree (here: no repository) runs in the shared folder, and its result says so.
+    /// A task child that gets no worktree (here: no repository) runs in the shared folder, and its result says so.
     #[tokio::test(flavor = "current_thread")]
     async fn a_task_child_without_the_worktree_it_asked_for_says_so() {
         fuigo_extra_ca::ensure_default_crypto_provider();
@@ -1357,7 +1357,7 @@ mod real_path {
         }
     }
 
-    /// R-18 (a): a workflow resume that asks for isolation, whose source had no worktree, never dispatches.
+    /// A workflow resume that asks for isolation, whose source had no worktree, never dispatches.
     #[tokio::test(flavor = "current_thread")]
     async fn workflow_resume_asking_isolation_without_a_source_worktree_never_dispatches() {
         let parent = Parent::new();
@@ -1373,7 +1373,7 @@ mod real_path {
         );
     }
 
-    /// R-18 (a): a workflow resume that does NOT ask for isolation is not refused when its old worktree is gone.
+    /// A workflow resume that does NOT ask for isolation is not refused when its old worktree is gone.
     #[tokio::test(flavor = "current_thread")]
     async fn workflow_resume_without_isolation_is_not_refused_for_a_missing_worktree() {
         let parent = Parent::new();
@@ -1538,7 +1538,7 @@ mod real_path {
         assert!(!parent.subagent_meta("ninth-e").exists());
     }
 
-    /// R-18 (c): a message wake to a finished child (`resume_from == id`) after its spawner made 8 spawns is not
+    /// A message wake to a finished child (`resume_from == id`) after its spawner made 8 spawns is not
     /// charged; it reaches the in-place transcript load (empty in this fixture) instead of the budget refusal.
     #[tokio::test(flavor = "current_thread")]
     async fn wake_after_eight_spawns_is_not_charged() {
@@ -1556,7 +1556,7 @@ mod real_path {
         );
     }
 
-    /// R-18 (c): a charge is refunded when the worktree step then fails, so 8 failed spawns leave the budget whole.
+    /// A charge is refunded when the worktree step then fails, so 8 failed spawns leave the budget whole.
     #[tokio::test(flavor = "current_thread")]
     async fn failed_worktree_step_refunds_the_spawn_charge() {
         let parent = Parent::new();

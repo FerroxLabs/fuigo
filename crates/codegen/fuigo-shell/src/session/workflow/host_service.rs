@@ -646,7 +646,7 @@ impl HostService {
                 },
             };
             if let Err(error) = acked {
-                // R-53: `NotDispatched` only when no attempt of this call ever dispatched. A contract retry or a
+                // `NotDispatched` only when no attempt of this call ever dispatched. A contract retry or a
                 // resumed child has an earlier acked child at this seq, so the call is an effect-bearing failure.
                 let error = match error {
                     HostError::NotDispatched(message) if matches!(recorded, Some((_, Some(_)))) => {
@@ -654,7 +654,7 @@ impl HostService {
                     }
                     error => error,
                 };
-                // This attempt dispatched nothing: put the seq's record back as it was (R-12(a)).
+                // This attempt dispatched nothing: put the seq's record back as it was.
                 if let Some((_, previous)) = recorded {
                     self.params.tracker.lock().restore_dispatched(
                         &self.params.run_id,
@@ -1795,7 +1795,7 @@ mod tests {
         cancel.cancel();
     }
 
-    /// R-12(a): a stop during the dispatch-record write puts the seq back as it was (vacant here), with a newer
+    /// A stop during the dispatch-record write puts the seq back as it was (vacant here), with a newer
     /// revision than the in-flight write, so a pause never persists a child that never started.
     #[tokio::test]
     async fn stop_during_a_dispatch_ack_restores_the_seq_record() {
@@ -1822,7 +1822,7 @@ mod tests {
         assert!(state.revision > manifest.state.revision);
     }
 
-    /// R-12(a): a failed ack for a contract retry puts the seq back on the first child, which did run.
+    /// A failed ack for a contract retry puts the seq back on the first child, which did run.
     #[tokio::test]
     async fn failed_retry_ack_restores_the_first_child_record() {
         let (host_tx, mut subagent_rx, mut persist_rx, tracker, cancel) =
@@ -1858,7 +1858,7 @@ mod tests {
         assert_ne!(second.state.dispatched.as_ref().unwrap()[&3], first_child);
         ack.send(Err(std::io::Error::other("disk full"))).unwrap();
         let error = reply.await.unwrap().unwrap_err();
-        // R-53: the first attempt dispatched, so the call is an effect-bearing failure, never `NotDispatched`.
+        // The first attempt dispatched, so the call is an effect-bearing failure, never `NotDispatched`.
         assert!(
             matches!(&error, HostError::Failed(message) if message.contains("disk full")),
             "{error:?}"

@@ -20,7 +20,7 @@ pub(crate) enum AuthRemedy {
     ProviderLogin { label: Option<String> },
     /// Only a user-driven login can.
     ManualLogin,
-    /// P149 (S7/B11, Astra r1 #3): local policy refused the identity provider's token endpoint. The stored sign-in is
+    /// P149 (S7/B11): local policy refused the identity provider's token endpoint. The stored sign-in is
     /// kept, but neither waiting nor signing in again helps until the provider's configuration changes, so the
     /// advice is the refusal itself.
     TokenEndpointRefused,

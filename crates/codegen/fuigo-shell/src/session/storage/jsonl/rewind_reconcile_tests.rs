@@ -887,7 +887,7 @@ fn the_conversation_saved_without_the_swap_is_ambiguous() {
         ),
         Decision::Keep { .. }
     ));
-    // Astra r1 #1: a history that only starts like the saved conversation (a compaction by another actor) is no
+    // A history that only starts like the saved conversation (a compaction by another actor) is no
     // evidence; without the rewind's marker it is ambiguous.
     assert!(matches!(
         decide(
@@ -912,7 +912,7 @@ fn the_conversation_saved_without_the_swap_is_ambiguous() {
             record_marker: false
         }
     );
-    // Astra r1 #2: the marker wins over a history that happens to start as before.
+    // The marker wins over a history that happens to start as before.
     assert_eq!(
         decide(
             Some(&journal),
@@ -925,7 +925,7 @@ fn the_conversation_saved_without_the_swap_is_ambiguous() {
             record_marker: false
         }
     );
-    // Astra r1 #3, #7: later turns without the marker, or a transcript that cannot be checked: keep both.
+    // Later turns without the marker, or a transcript that cannot be checked: keep both.
     let later = Some(Transcript {
         marker: false,
         later_history: true,
@@ -940,7 +940,7 @@ fn the_conversation_saved_without_the_swap_is_ambiguous() {
     ));
 }
 
-/// Astra r1 #1: killed after the swap; another actor then compacts the history into one that starts like the
+/// Killed after the swap; another actor then compacts the history into one that starts like the
 /// conversation the rewind was saving. That is no evidence the rewind went through: both versions stay.
 #[tokio::test]
 async fn a_history_that_only_starts_like_the_saved_conversation_is_not_taken_as_the_commit() {
@@ -970,7 +970,7 @@ async fn a_history_that_only_starts_like_the_saved_conversation_is_not_taken_as_
     assert!(notice.contains("cannot tell"), "{notice}");
 }
 
-/// Astra r1 #2: the rewind went through (its marker is in the transcript), its cleanup failed, and the conversation
+/// The rewind went through (its marker is in the transcript), its cleanup failed, and the conversation
 /// then happened to be written again as it was before the rewind. The marker decides: finished, nothing put back,
 /// rows appended since kept once.
 #[tokio::test]
@@ -1006,7 +1006,7 @@ async fn the_rewinds_own_marker_decides_over_a_history_that_starts_as_before() {
 }
 
 /// Another rewind's marker to the same prompt is not this rewind's evidence; it is later activity, so nothing is put
-/// back on top of it (Astra r2 #1).
+/// back on top of it.
 #[tokio::test]
 async fn another_rewinds_marker_is_not_evidence() {
     let rig = rig("p164-r1-other-marker").await;
@@ -1036,7 +1036,7 @@ async fn another_rewinds_marker_is_not_evidence() {
     assert_eq!(leftovers(&rig), (true, true));
 }
 
-/// Astra r1 #3: the conversation was saved but its marker is missing, and the transcript has a later prompt: a marker
+/// The conversation was saved but its marker is missing, and the transcript has a later prompt: a marker
 /// appended at the end would hide that prompt. Nothing is appended; both versions stay.
 #[tokio::test]
 async fn no_marker_is_appended_after_a_later_prompt() {
@@ -1071,7 +1071,7 @@ async fn no_marker_is_appended_after_a_later_prompt() {
     );
 }
 
-/// Astra r1 #4: the transcript's append lock is held by another process: the load does not hang on it while it holds
+/// The transcript's append lock is held by another process: the load does not hang on it while it holds
 /// the session; it keeps both versions and says so.
 #[tokio::test]
 async fn a_held_transcript_lock_does_not_hang_the_load() {
@@ -1109,7 +1109,7 @@ async fn a_held_transcript_lock_does_not_hang_the_load() {
     );
 }
 
-/// Astra r1 #5: a rewrite lock that cannot be taken at all is not "no lock needed": nothing changes.
+/// A rewrite lock that cannot be taken at all is not "no lock needed": nothing changes.
 #[tokio::test]
 async fn an_unusable_rewrite_lock_changes_nothing() {
     let rig = rig("p164-r1-unusable-lock").await;
@@ -1135,7 +1135,7 @@ async fn an_unusable_rewrite_lock_changes_nothing() {
     assert!(notice.contains("rewrite.lock"), "{notice}");
 }
 
-/// Astra r1 #6: evidence that is a link or a FIFO is refused, never followed or waited on.
+/// Evidence that is a link or a FIFO is refused, never followed or waited on.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_linked_or_fifo_journal_is_refused() {
@@ -1186,7 +1186,7 @@ async fn a_linked_or_fifo_journal_is_refused() {
     assert!(notice.contains("cannot be used"), "{notice}");
 }
 
-/// Astra r1 #7: a transcript shorter than when the rewind started cannot be checked: nothing is removed.
+/// A transcript shorter than when the rewind started cannot be checked: nothing is removed.
 #[tokio::test]
 async fn a_transcript_that_cannot_be_checked_keeps_both() {
     let rig = rig("p164-r1-short-updates").await;
@@ -1211,7 +1211,7 @@ async fn a_transcript_that_cannot_be_checked_keeps_both() {
     );
 }
 
-/// Astra r2 #1: a rewind that went through (its marker is in the transcript), whose cleanup failed, and whose removed
+/// A rewind that went through (its marker is in the transcript), whose cleanup failed, and whose removed
 /// turns were then written again byte for byte. When the transcript cannot be checked, the history looking as before
 /// is no proof that the rewind did not happen: nothing is put back.
 #[tokio::test]
@@ -1255,7 +1255,7 @@ async fn nothing_is_put_back_when_the_transcript_cannot_be_checked() {
     assert!(notice.contains("cannot tell"), "{notice}");
 }
 
-/// Astra r2 #1: the conversation looks as before, but a prompt was recorded after the rewind started: nothing is put
+/// The conversation looks as before, but a prompt was recorded after the rewind started: nothing is put
 /// back on top of it.
 #[tokio::test]
 async fn nothing_is_put_back_over_a_later_prompt() {
@@ -1285,7 +1285,7 @@ async fn nothing_is_put_back_over_a_later_prompt() {
     );
 }
 
-/// Astra r2 #2: a compaction recorded after the rewind started: a marker appended at the end would abandon it, so
+/// A compaction recorded after the rewind started: a marker appended at the end would abandon it, so
 /// nothing is appended and both versions stay.
 #[tokio::test]
 async fn no_marker_is_appended_after_a_later_compaction() {
@@ -1336,7 +1336,7 @@ async fn no_marker_is_appended_after_a_later_compaction() {
     );
 }
 
-/// Astra r2 #3: the rewind reads chat_history.jsonl for its journal without following a link: one planted there
+/// The rewind reads chat_history.jsonl for its journal without following a link: one planted there
 /// refuses the rewrite, with nothing changed.
 #[cfg(unix)]
 #[tokio::test]
@@ -1474,7 +1474,7 @@ async fn c8_the_rewind_journal_goes_through_the_writer() {
     assert_eq!(std::fs::read(&rig.points).unwrap(), points_before);
 }
 
-/// R-65 (1): a journal written before the rewind's identities were recorded (no `rewound` key) reads as it did, and
+/// A journal written before the rewind's identities were recorded (no `rewound` key) reads as it did, and
 /// one with them keeps them; the version is unchanged, so both kinds are read.
 #[test]
 fn a_journal_without_the_rewound_identities_reads_as_before() {
@@ -1508,7 +1508,7 @@ fn a_journal_without_the_rewound_identities_reads_as_before() {
     );
 }
 
-/// R-65 (1): a rewind whose conversation could not be saved puts `rewind_points.jsonl` back with what it wrote recorded
+/// A rewind whose conversation could not be saved puts `rewind_points.jsonl` back with what it wrote recorded
 /// on the rows, and Fuigo stops before removing the copy and the journal. The load sees that put-back as done: no row
 /// comes back twice, the recorded identities stay, and the leftovers go.
 #[tokio::test]

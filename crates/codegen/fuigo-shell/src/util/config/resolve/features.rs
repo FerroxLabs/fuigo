@@ -95,7 +95,7 @@ fn compose_repo_status_in_system_prompt(
 /// Remote settings are exactly what is unreachable when this knob is needed (firewalled / air-gapped deployments).
 /// An env var would be one more way to re-enable the fetches.
 pub fn resolve_remote_fetch_enabled() -> bool {
-    // P183 round 8: an admin policy file that is broken with no validated copy could have disabled the fetches; they are off
+    // An admin policy file that is broken with no validated copy could have disabled the fetches; they are off
     // (the old `.ok()` read the broken file as "no policy" and left the default on)
     if !fuigo_config::broken_admin_files().is_empty() {
         return false;

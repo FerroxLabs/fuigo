@@ -780,7 +780,7 @@ impl Drop for StagedReplacement {
 const WRITE_STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Write `contents` into a target that is not a regular file (a device, a FIFO), as `std::fs::write` would, except
-/// that the open never blocks: opening a FIFO for writing waits for a reader, which hung the file tools (audit S4-F6).
+/// that the open never blocks: opening a FIFO for writing waits for a reader, which hung the file tools.
 /// With no reader within a second the open fails (ENXIO) and the caller sees an error; with one, the descriptor stays
 /// non-blocking and a full pipe is polled, giving up after [`WRITE_STALL`] without progress.
 fn write_in_place(target: &Path, contents: &[u8]) -> std::io::Result<()> {

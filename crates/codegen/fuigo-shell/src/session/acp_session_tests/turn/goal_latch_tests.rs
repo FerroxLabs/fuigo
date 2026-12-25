@@ -637,7 +637,7 @@ fn a_headless_goal_whose_answer_spends_the_token_budget_ends_as_the_token_denial
             .is_some_and(|used| used >= 10),
         "{wire}"
     );
-    // K25 (Grok r1): the headless run can tell the answer completed and keep it in its one result document
+    // K25: the headless run can tell the answer completed and keep it in its one result document
     assert_eq!(wire["data"]["answer_completed"], true, "{wire}");
     assert_eq!(
         status,

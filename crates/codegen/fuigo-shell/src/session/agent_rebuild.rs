@@ -73,7 +73,7 @@ pub(crate) struct AgentRebuildSpec {
     /// The session's writer (design F5 §5.4.2), passed to every agent build so the toolset writes the session folder
     /// only through it. Every spawned session sets it (the spawn takes a claimed writer, F5-T); `None` is test fixtures only.
     pub session_writer: Option<fuigo_session_writer::SessionWriter>,
-    /// R-449: the session's "attached client draws MCP thumbnails" flag, seeded into every build's tool resources.
+    /// The session's "attached client draws MCP thumbnails" flag, seeded into every build's tool resources.
     pub inline_image_previews: fuigo_tools::types::resources::InlineImagePreviews,
     pub session_env: Arc<HashMap<String, String>>,
     pub models_manager: crate::agent::models::ModelsManager,
@@ -149,13 +149,13 @@ pub(crate) struct AgentRebuildSpec {
     pub owner_session_id: Option<String>,
     pub parent_scheduler_handle:
         Option<fuigo_tools::implementations::fuigo_build::scheduler::types::SchedulerHandle>,
-    /// The session's recorded instruction cutoffs (R-92(A)), so every build from this spec, a rebuild included, judges
+    /// The session's recorded instruction cutoffs, so every build from this spec, a rebuild included, judges
     /// instruction files against them, never the build time.
     pub rule_cutoffs: SessionCutoffs,
 }
-/// A session's two recorded instruction cutoffs (R-92(A)): `rules` for home, global and inherited text, `project` for
+/// A session's two recorded instruction cutoffs: `rules` for home, global and inherited text, `project` for
 /// the project's files. They differ only where a worktree was copied for the session; `project_root` is that tree's
-/// project (R-103(3)), and any other tree is judged by `rules`.
+/// project, and any other tree is judged by `rules`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionCutoffs {
     pub(crate) rules: std::time::SystemTime,
@@ -202,7 +202,7 @@ impl SessionCutoffs {
         })
     }
 }
-/// Each live session's recorded cutoffs, so a child created in this process takes its parent's (R-81(4), R-92(A)).
+/// Each live session's recorded cutoffs, so a child created in this process takes its parent's.
 static SESSION_CUTOFFS: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<String, SessionCutoffs>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -215,10 +215,10 @@ pub(crate) fn live_session_cutoffs(id: &str) -> SessionCutoffs {
         .cloned()
         .unwrap_or(SessionCutoffs::at(std::time::SystemTime::UNIX_EPOCH))
 }
-/// The session's recorded instruction cutoffs (R-92(A)), never inferred from what the summary looks like: the ones its
+/// The session's recorded instruction cutoffs, never inferred from what the summary looks like: the ones its
 /// creator passed in `hints`, else the ones its summary recorded, else, with nothing stored, its live parent's or, for
-/// a new session, now. A summary written before the fields existed is backfilled once (R-98): both become its
-/// `created_at`, the pre-upgrade behaviour, written through the session's `writer` under `summary.json.lock` (R-103(2)).
+/// a new session, now. A summary written before the fields existed is backfilled once: both become its
+/// `created_at`, the pre-upgrade behaviour, written through the session's `writer` under `summary.json.lock`.
 pub(crate) fn session_cutoffs(
     info: &crate::session::info::Info,
     hints: &crate::session::acp_types::StartupHints,
@@ -501,7 +501,7 @@ impl AgentRebuildSpec {
                                             ),
                                         )
                                         // The child records in this session's folder are written as this session's
-                                        // writer (design F5 §5.5, Fable M3).
+                                        // writer (design F5 §5.5).
                                         .with_parent_writer(session_writer.clone()),
                                 ),
                             ),
@@ -864,7 +864,7 @@ mod tests {
             })
             .await;
     }
-    /// R-62(1): a build from the spec seeds the touch tracker with the session's start, not the build time, so a rule
+    /// A build from the spec seeds the touch tracker with the session's start, not the build time, so a rule
     /// file written during the session is announced by path after a rebuild and never injected.
     #[tokio::test(flavor = "current_thread")]
     async fn a_rule_written_mid_session_is_announced_not_injected_after_a_rebuild() {
@@ -958,7 +958,7 @@ mod tests {
         let items = tracker.instructions_for(&root.join(touched), None).await;
         (texts, items)
     }
-    /// R-449: every build seeds the session's MCP preview flag into the tool resources, shared, so an attach that
+    /// Every build seeds the session's MCP preview flag into the tool resources, shared, so an attach that
     /// changes it reaches the tools without a rebuild.
     #[tokio::test(flavor = "current_thread")]
     async fn every_build_shares_the_mcp_preview_flag_with_the_tools() {
@@ -992,7 +992,7 @@ mod tests {
             })
             .await;
     }
-    /// R-81(1): the user edits a home rule mid-session; a rebuild leaves its text out and the next touch announces it
+    /// The user edits a home rule mid-session; a rebuild leaves its text out and the next touch announces it
     /// by path, so it is never silently lost.
     #[tokio::test(flavor = "current_thread")]
     async fn a_home_rule_edited_mid_session_is_announced_after_a_rebuild() {
@@ -1024,7 +1024,7 @@ mod tests {
             })
             .await;
     }
-    /// R-81(7): a user-level `paths:` rule resolves its relative patterns against the workspace, not the home folder.
+    /// A user-level `paths:` rule resolves its relative patterns against the workspace, not the home folder.
     #[tokio::test(flavor = "current_thread")]
     async fn a_user_level_scoped_rule_matches_workspace_files() {
         use fuigo_tools::types::agents_md_tracker::Instruction;
@@ -1094,7 +1094,7 @@ mod tests {
             cwd: dir.to_string_lossy().into_owned(),
         }
     }
-    /// R-92(A): the cutoffs are read as recorded, never inferred from the summary's shape. A summary written before the
+    /// The cutoffs are read as recorded, never inferred from the summary's shape. A summary written before the
     /// fields existed gets the earliest cutoff; with nothing stored, a new session starts now; a creator's hints win.
     #[test]
     fn recorded_cutoffs_are_read_never_inferred() {
@@ -1130,7 +1130,7 @@ mod tests {
             s.rules_cutoff = None;
             s.project_rules_cutoff = None;
         });
-        // R-98: a summary without the fields is backfilled once, to its `created_at`, and the file records it.
+        // A summary without the fields is backfilled once, to its `created_at`, and the file records it.
         assert_eq!(
             session_cutoffs(&old, &no_hints),
             SessionCutoffs::at(created.into())
@@ -1148,7 +1148,7 @@ mod tests {
         };
         assert_eq!(session_cutoffs(&old, &hinted), decided);
     }
-    /// R-81(4), R-88(5): a child with nothing stored takes its live parent's rules cutoff from memory; a parent unknown
+    /// A child with nothing stored takes its live parent's rules cutoff from memory; a parent unknown
     /// in this process gives the earliest cutoff, so nothing is trusted.
     #[test]
     fn an_unstored_child_takes_its_live_parents_rules_cutoff() {
@@ -1181,9 +1181,9 @@ mod tests {
             SessionCutoffs::at(std::time::SystemTime::UNIX_EPOCH)
         );
     }
-    /// R-92(A): a child's cutoffs are its parent's rules cutoff, and for project files the copy time of a worktree made
+    /// A child's cutoffs are its parent's rules cutoff, and for project files the copy time of a worktree made
     /// for it, else the parent's project cutoff in the parent's folder (a child of a worktree session keeps the
-    /// project rules its parent trusts, R-81(4)), else the parent's rules cutoff.
+    /// project rules its parent trusts), else the parent's rules cutoff.
     #[test]
     fn a_childs_cutoffs_come_from_its_parent() {
         let hour = std::time::Duration::from_secs(3600);
@@ -1205,7 +1205,7 @@ mod tests {
         assert_eq!(child(None, true), parent);
         assert_eq!(child(None, false), SessionCutoffs::at(parent.rules));
     }
-    /// R-98: a session stored before the cutoff fields existed, resumed after the upgrade, behaves as 1.0.50 did: its
+    /// A session stored before the cutoff fields existed, resumed after the upgrade, behaves as 1.0.50 did: its
     /// unchanged AGENTS.md and home rule are injected; a file written after its `created_at` is announced, not injected.
     #[tokio::test(flavor = "current_thread")]
     async fn r98_a_pre_upgrade_session_resumes_with_its_instructions_injected() {
@@ -1283,7 +1283,7 @@ mod tests {
             })
             .await;
     }
-    /// R-88(5), R-92(A), R-103(1): a fork records its source's cutoffs through the real copy; a source without them gives
+    /// A fork records its source's cutoffs through the real copy; a source without them gives
     /// the source's `created_at`; only a fork that copied a worktree takes the copy time, for project files only.
     #[test]
     fn a_fork_records_its_sources_cutoffs() {
@@ -1332,7 +1332,7 @@ mod tests {
                 project_root: None
             }
         );
-        // R-103(1): a source without the fields gives a fork that records, at the fork, the source's `created_at` (what
+        // A source without the fields gives a fork that records, at the fork, the source's `created_at` (what
         // the source's own backfill would give), never the fork's time; a worktree fork takes the copy time for project
         // files only.
         let of_old = fork(&old_source, "r103-of-old", None);
@@ -1362,7 +1362,7 @@ mod tests {
             }
         );
     }
-    /// R-103(2): the backfill is a read-modify-write under `summary.json.lock`, like every summary patch: while another
+    /// The backfill is a read-modify-write under `summary.json.lock`, like every summary patch: while another
     /// writer holds the lock nothing lands, and that writer's change survives the backfill.
     #[test]
     fn r103_the_backfill_waits_for_the_summary_lock() {
@@ -1466,7 +1466,7 @@ mod tests {
             .unwrap()
             .block_on(copy_fork(source, target, project_rules_cutoff));
     }
-    /// R-92(A), Fable H1: a plain fork made inside a Fuigo worktree is stamped kind `worktree` like a worktree fork, but
+    /// A plain fork made inside a Fuigo worktree is stamped kind `worktree` like a worktree fork, but
     /// no tree was copied, so it keeps its source's recorded cutoff.
     #[test]
     fn r92_a_plain_fork_inside_a_worktree_keeps_its_sources_cutoff() {
@@ -1501,7 +1501,7 @@ mod tests {
             SessionCutoffs::at(start.into())
         );
     }
-    /// R-92(A), Grok H2: a plain subagent records its parent's cutoff when it is created, so after a restart (nothing in
+    /// A plain subagent records its parent's cutoff when it is created, so after a restart (nothing in
     /// memory) it still judges by the parent's start, not its own spawn time.
     #[tokio::test(flavor = "current_thread")]
     async fn r92_a_restarted_subagent_keeps_its_parents_cutoff() {
@@ -1560,7 +1560,7 @@ mod tests {
             SessionCutoffs::at(start)
         );
     }
-    /// R-92(A), Astra H1: a child in a harness-made worktree judges its copied project files from the copy time, but home
+    /// A child in a harness-made worktree judges its copied project files from the copy time, but home
     /// rules (never copied) from its parent's cutoff: a home rule written during the parent session is announced.
     #[tokio::test(flavor = "current_thread")]
     async fn r92_a_worktree_child_judges_home_rules_by_its_parents_cutoff() {
@@ -1626,7 +1626,7 @@ mod tests {
             })
             .await;
     }
-    /// R-103(3): a project cutoff is recorded with its root. A fork of a worktree session into another folder keeps it
+    /// A project cutoff is recorded with its root. A fork of a worktree session into another folder keeps it
     /// for the copied tree only; the other folder's files, never copied, are judged by the rules cutoff.
     #[tokio::test(flavor = "current_thread")]
     async fn r103_a_project_cutoff_judges_only_its_own_tree() {

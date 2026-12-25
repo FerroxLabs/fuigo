@@ -872,7 +872,7 @@ impl AgentView {
                                             && now.duration_since(t).as_millis()
                                                 < MULTI_CLICK_TIMEOUT_MS
                                     });
-                                // P152 (Astra r2 #4): a click is deliberate selection; it ends a typing burst.
+                                // P152: a click is deliberate selection; it ends a typing burst.
                                 self.permission_typed_at = None;
                                 self.typed_at = None;
                                 if let Some(perm) = self.permission_queue.front_mut() {
@@ -1365,7 +1365,7 @@ impl AgentView {
                         .replace(Instant::now())
                         .is_some_and(|t| t.elapsed() < Self::CTRL_C_QUIT_WINDOW);
                     if again {
-                        // A held key is not a second press (R-319 (4)): only the app can tell
+                        // A held key is not a second press: only the app can tell
                         return if self.ctrl_c_held {
                             InputOutcome::Changed
                         } else {

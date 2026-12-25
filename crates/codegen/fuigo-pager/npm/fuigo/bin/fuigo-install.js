@@ -223,7 +223,7 @@ function writeInstallerConfig(fuigoHome) {
         try {
             // cwd is the user's home, never the launch directory: a project .npmrc there must not
             // decide the registry recorded in the user's global config.
-            // No shell on Unix (audit S8-F11): the name is looked up on PATH by exec, never interpreted by sh.
+            // No shell on Unix: the name is looked up on PATH by exec, never interpreted by sh.
             // Windows needs one, because npm there is npm.cmd.
             // With a shell, Node 24+ deprecates passing an args array (DEP0190): hand it one fixed command string.
             const spawnOpts = { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], cwd: os.homedir() };

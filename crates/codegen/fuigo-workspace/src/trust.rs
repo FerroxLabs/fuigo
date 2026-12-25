@@ -283,7 +283,7 @@ impl TrustStore {
             if is_unsafe_trust_root(&physical) {
                 continue;
             }
-            // u35 t2 (Fable H1, Astra 2): the record OF the key covers every folder with that key, wherever it is
+            // u35 t2: the record OF the key covers every folder with that key, wherever it is
             // (a validated linked worktree or a `fuigo -w` managed worktree outside the main checkout). Any other
             // record applies only inside its own folder, and only when that folder has the same key.
             let contains = path.starts_with(&physical);
@@ -517,7 +517,7 @@ impl TrustStore {
             }
             Ok(c) => c,
             // Gone between the probe and the read: Missing only if a fresh no-follow probe still finds nothing there, so a
-            // regular file swapped for a dangling link in that window is an error, not an empty document (Astra r1).
+            // regular file swapped for a dangling link in that window is an error, not an empty document.
             Err(e)
                 if !is_symlink
                     && matches!(
@@ -1809,7 +1809,7 @@ mod tests {
         );
     }
 
-    /// Astra r2 #3: the failure at the very last step (publication), after the lock and a clean re-read of a store that
+    /// The failure at the very last step (publication), after the lock and a clean re-read of a store that
     /// already holds a grant: memory and disk keep exactly the prior state.
     #[test]
     fn p167_publication_failure_leaves_memory_and_disk_unchanged() {
@@ -2374,7 +2374,7 @@ mod tests {
         (dir, main, wt)
     }
 
-    /// u35 t2 (Fable H1, Astra 2): the main checkout's grant covers its validated linked worktree outside it (the
+    /// u35 t2: the main checkout's grant covers its validated linked worktree outside it (the
     /// worktree's trust key IS the main checkout), and a more specific "no" inside the worktree still wins.
     #[test]
     fn t2_main_checkout_grant_covers_a_linked_worktree_outside_it() {
@@ -2410,7 +2410,7 @@ mod tests {
         assert!(!store.is_trusted(&forged));
     }
 
-    /// u35 t2 (Fable H1): a `fuigo -w` managed worktree outside the source repository is covered by the source's grant.
+    /// u35 t2: a `fuigo -w` managed worktree outside the source repository is covered by the source's grant.
     #[test]
     fn t2_source_grant_covers_a_managed_worktree_outside_it() {
         if fuigo_test_support::env::rerun_in_own_process() {

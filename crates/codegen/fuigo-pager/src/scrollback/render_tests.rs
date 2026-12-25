@@ -3707,7 +3707,7 @@ fn w_tui_34_plain_count_header_and_turn_summary_are_not_selectable() {
             tokens: None,
         },
     )));
-    // R-102: the cancelled, hook-blocked and halted turn rows are chrome too
+    // The cancelled, hook-blocked and halted turn rows are chrome too
     let elapsed = std::time::Duration::from_secs(2);
     for event in [
         crate::scrollback::blocks::SessionEvent::TurnCancelled {
@@ -3771,7 +3771,7 @@ fn w_tui_34_plain_count_header_and_turn_summary_are_not_selectable() {
     }
 }
 
-/// R-449: an MCP screenshot thumbnail is placed under its tool call on a Kitty-protocol terminal, with a
+/// An MCP screenshot thumbnail is placed under its tool call on a Kitty-protocol terminal, with a
 /// `+N more` line for the rest; without graphics there is no placement and no extra line (text fallback unchanged).
 #[test]
 fn mcp_image_thumbnail_is_placed_on_kitty_and_absent_without_graphics() {

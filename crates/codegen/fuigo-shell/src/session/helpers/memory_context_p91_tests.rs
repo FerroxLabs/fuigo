@@ -335,7 +335,7 @@ fn old_policy_version_block_is_invalidated_and_current_one_is_reused() {
     assert_eq!(text_of(&conversation[0]), text);
 }
 
-/// Fable r2 L3: a v1 (1.0.45) block whose snippet text carries a v2 marker over a current source digest is still
+/// A v1 (1.0.45) block whose snippet text carries a v2 marker over a current source digest is still
 /// stale. The marker is read only directly after the open tag.
 #[test]
 fn old_policy_block_with_an_embedded_current_marker_is_invalidated() {
@@ -439,7 +439,7 @@ fn unclosed_own_tag_before_a_real_block_keeps_the_text_between() {
 /// tag never extends the removed range.
 #[test]
 fn legacy_tail_with_tag_literals_inside_is_still_recognised() {
-    // Astra r3 #2: a recalled snippet may even copy the old opening tag AND header.
+    // A recalled snippet may even copy the old opening tag AND header.
     let block = legacy_block(None).replace(
         "LEGACY_FACT",
         "Decision: deploy = retired-cluster\nemits a <memory-context> element\n\

@@ -143,7 +143,7 @@ pub struct ConnectFlags {
     pub storage_mode: Option<String>,
     /// Whether this client will draw a status row, advertised as `fuigo/statusLine` so the agent can skip an unpainted payload.
     pub status_line: bool,
-    /// R-449: this client draws MCP image thumbnails (a full-screen or inline TUI on a Kitty-protocol terminal),
+    /// This client draws MCP image thumbnails (a full-screen or inline TUI on a Kitty-protocol terminal),
     /// advertised as `fuigo/inlineImagePreviews` so the agent saves a preview only for a client that shows it.
     pub inline_image_previews: bool,
     /// Client identifier for ACP Initialize metadata.
@@ -319,7 +319,7 @@ pub(crate) fn tui_leader_capabilities(
 /// This function bridges that transport into the same typed `(AcpAgentTx, AcpClientRx)` pair that `connect()` produces.
 /// It then runs the standard initialize and authenticate sequence.
 /// The leader bridge's machine handoff runs only for the pager with `features.machine_peers` and the machine switch
-/// (R-459 (2)); otherwise the bridge never probes the leader.
+/// otherwise the bridge never probes the leader.
 fn machine_bridge_wanted(client_type: &str, feature_on: bool) -> bool {
     client_type == PAGER_CLIENT_TYPE && feature_on && fuigo_shell::phone::machines_enabled()
 }
@@ -1388,7 +1388,7 @@ mod tests {
         assert_eq!(meta["fuigo/folderTrust"]["reload"], serde_json::json!(true));
     }
 
-    /// R-449: only a client that draws MCP thumbnails asks for them, on a direct connect and through a leader.
+    /// Only a client that draws MCP thumbnails asks for them, on a direct connect and through a leader.
     #[test]
     fn client_capabilities_meta_advertises_inline_image_previews_only_when_drawn() {
         let key = fuigo_shell::session::notifications::INLINE_IMAGE_PREVIEWS_CAPABILITY;

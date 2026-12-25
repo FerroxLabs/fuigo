@@ -675,7 +675,7 @@ impl TerminalBackend for AcpTerminalAdapter {
     }
 
     async fn get_task(&self, task_id: &str) -> Option<TaskSnapshot> {
-        // Astra r2 NEW-5: a client that does not answer `terminal/output` (the connection of a parked session
+        // A client that does not answer `terminal/output` (the connection of a parked session
         // holds it until the unpark) must not stall the caller, which is the session actor for a task list:
         // after the bound the snapshot comes from the task's log file, like any failed live poll.
         let live = tokio::time::timeout(
@@ -759,7 +759,7 @@ impl TerminalBackend for AcpTerminalAdapter {
                 output_file,
                 limit,
             } => {
-                // Astra r3 F9: the log read answers under the same bound as the live poll (a log on a stalled
+                // The log read answers under the same bound as the live poll (a log on a stalled
                 // mount must not stall the session actor that lists tasks); past it the snapshot keeps what it has.
                 let tail =
                     tokio::time::timeout(LIVE_OUTPUT_BOUND, read_log_tail(&output_file, limit))

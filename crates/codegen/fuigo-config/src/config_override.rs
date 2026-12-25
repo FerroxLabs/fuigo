@@ -694,7 +694,7 @@ pub fn apply_patches(
             // credential, so remote configuration neither routes a model there nor changes any
             // field of one that is (its credential and routing fields included): the whole
             // patch entry for such a model is dropped.
-            // The same holds for a model routed through a subscription provider (Grok r2 HIGH):
+            // The same holds for a model routed through a subscription provider:
             // the merged config's subscription providers are the user file's alone (every other
             // layer is stripped by `strip_subscription_authority`), and no patch model may
             // reference one.
@@ -739,7 +739,7 @@ pub fn apply_patches(
 /// - on a key whose user entry is a subscription model (vendor host, or a reference to a user
 ///   subscription provider), the routing fields `model`, `base_url`, `api_base_url`,
 ///   `auth_provider` and `model_provider`, plus the wire protocol `api_backend` and the request
-///   `query_params` (Grok r3 LOW), so the merged (wire id, endpoint) pair stays exactly the user's;
+///   `query_params`, so the merged (wire id, endpoint) pair stays exactly the user's;
 /// - a model's `auth_provider` or `model_provider` reference to a provider the user file makes a
 ///   subscription (synthetic `model_provider:<id>` auth names included);
 /// - `subscription` on every `[auth_provider.<name>]`, and the whole table for a name the user
@@ -751,7 +751,7 @@ pub fn apply_patches(
 pub fn strip_subscription_authority(layer: &mut toml::Value, user: &toml::Value) {
     let user_sub = UserSubscriptionRoutes::of(user);
     let user_models = user.get("model").and_then(toml::Value::as_table);
-    // `[model_providers.<id>]` (Grok r2 HIGH): a model inherits its provider's URL and inline
+    // `[model_providers.<id>]`: a model inherits its provider's URL and inline
     // `auth`, so a provider is held to the same rule as a model.
     let mut vendor_provider_ids = std::collections::HashSet::new();
     if let Some(providers) = layer
@@ -1084,7 +1084,7 @@ mod tests {
         }
     }
 
-    /// P192 (Grok r2 HIGH, patch side): a campaign / version-override patch cannot point a model
+    /// P192 (patch side): a campaign / version-override patch cannot point a model
     /// at the user's subscription provider (`auth_provider`, `model_provider`, or the synthetic
     /// `model_provider:<id>` name), nor patch a model the user routes through one.
     #[test]

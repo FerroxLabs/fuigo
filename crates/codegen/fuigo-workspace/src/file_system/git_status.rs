@@ -413,7 +413,7 @@ mod tests {
         );
     }
 
-    /// Astra r1 #12: a populated submodule's own content filter runs on the parent's status too,
+    /// A populated submodule's own content filter runs on the parent's status too,
     /// so its driver is pinned on the parent command (reaching the submodule through
     /// `GIT_CONFIG_PARAMETERS`) and counts as exec risk.
     #[cfg(unix)]
@@ -464,7 +464,7 @@ mod tests {
         );
     }
 
-    /// Astra r2 N4: deleting `.gitmodules` does not hide an indexed, populated submodule's filter.
+    /// Deleting `.gitmodules` does not hide an indexed, populated submodule's filter.
     #[cfg(unix)]
     #[tokio::test]
     async fn git_status_short_pins_submodule_filters_without_gitmodules() {

@@ -96,7 +96,7 @@ pub fn neutralize_reminder_tags(content: &str) -> String {
 }
 
 /// HTML-escape the `<` of every open or close tag named in `tags`, in any case and with any inner spacing, so rule text
-/// cannot close or forge the frame it is sent in (R-81(5)). Callers run [`neutralize_reminder_tags`] as well.
+/// cannot close or forge the frame it is sent in. Callers run [`neutralize_reminder_tags`] as well.
 pub fn escape_frame_tags(content: &str, tags: &[&str]) -> String {
     let names: Vec<String> = tags.iter().map(|tag| regex::escape(tag)).collect();
     // Literal names only, each `regex::escape`d; were the pattern ever refused, every `<` is escaped instead.
@@ -107,7 +107,7 @@ pub fn escape_frame_tags(content: &str, tags: &[&str]) -> String {
 }
 
 /// Every frame rule text is sent in: the first message's `<rules>` and its sections, and the touch path's
-/// `<instruction_update>`. Each renderer escapes all of them (R-81(5), R-92), so no rule text can close or forge another.
+/// `<instruction_update>`. Each renderer escapes all of them, so no rule text can close or forge another.
 pub const RULE_FRAME_TAGS: &[&str] = &[
     "rules",
     "always_applied_workspace_rules",
@@ -119,7 +119,7 @@ pub const RULE_FRAME_TAGS: &[&str] = &[
 ];
 
 /// An attribute value of a harness frame (`key="…"`, `name="…"`): `&`, `"`, `<` and `>` are HTML-escaped and line breaks
-/// become spaces, so a path can neither end its attribute nor open or close a tag, reminder tags included (R-92(C)).
+/// become spaces, so a path can neither end its attribute nor open or close a tag, reminder tags included.
 pub fn frame_attr(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -146,7 +146,7 @@ fn written_after(mtime: Option<SystemTime>, ctime: Option<SystemTime>, since: Sy
     mtime.is_none_or(|t| t > since) || ctime.is_some_and(|t| t > since)
 }
 
-/// Where a worktree's freshly copied project tree is judged from (R-92(A)): every file the copy wrote carries a fresh
+/// Where a worktree's freshly copied project tree is judged from: every file the copy wrote carries a fresh
 /// change time, so files under `root` (canonical) take `at`, the recorded copy time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectCutoff {
@@ -154,7 +154,7 @@ pub struct ProjectCutoff {
     pub root: PathBuf,
 }
 
-/// A session's recorded instruction cutoffs (R-92(A)): `rules` for home, global and inherited text, and, in a worktree
+/// A session's recorded instruction cutoffs: `rules` for home, global and inherited text, and, in a worktree
 /// whose tree was copied for it, a later one for that tree. Each place a path resolves through is judged by the cutoff
 /// of where it really lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,7 +181,7 @@ impl RuleCutoffs {
         }
     }
 
-    /// Whether the file at `path` was written after its cutoff (R-68): every link on its raw chain first (see
+    /// Whether the file at `path` was written after its cutoff: every link on its raw chain first (see
     /// [`resolve_chain`]), then the file it resolves to, by `mtime` and, on Unix, `ctime`. A file that cannot be stat-ed
     /// counts as late.
     pub fn written_since(&self, path: &Path) -> bool {
@@ -199,7 +199,7 @@ pub fn file_written_since(path: &Path, cutoffs: impl Into<RuleCutoffs>) -> bool 
 /// More links than this on one chain counts as a loop.
 const MAX_LINK_HOPS: usize = 40;
 
-/// Resolve `path` one component at a time from its root, as the kernel does, before any canonicalization (R-92(B)).
+/// Resolve `path` one component at a time from its root, as the kernel does, before any canonicalization.
 /// Every link met, the entry itself included, is judged by its own times against the cutoff of where it lives, then its
 /// target is walked the same way, so a link reached through another link is judged too. Returns the resolved path, or
 /// `None` when a link is late or unreadable or the chain is too long (a loop).
@@ -281,13 +281,13 @@ pub struct InstructionSeed {
     /// Session start. A file whose `mtime` or `ctime` is later is announced by path only, never injected. `None`
     /// announces every late file (no content is ever injected).
     pub since: Option<SystemTime>,
-    /// A worktree's copied tree, judged from its copy time instead of `since` (R-92(A)).
+    /// A worktree's copied tree, judged from its copy time instead of `since`.
     pub project: Option<ProjectCutoff>,
     pub cwd: Option<PathBuf>,
     /// The first message did not list `agent_fetched` (a late folder-trust grant): the next touch lists each once.
     pub list_on_touch: bool,
     /// Start-up files (instruction files, rules, agent-fetched descriptions; home ones included) left out because they
-    /// were written after `since` (R-81(1)). The next touch anywhere announces each by path, once per compaction cycle.
+    /// were written after `since`. The next touch anywhere announces each by path, once per compaction cycle.
     pub announce: Vec<PathBuf>,
 }
 
@@ -373,7 +373,7 @@ pub struct AgentsMdTracker {
     /// Start-up files the session-start gate left out; see [`InstructionSeed::announce`].
     dropped: Vec<PathBuf>,
 
-    /// Found files reached through a link made after the cutoff (R-81(3), R-92(B)), by canonical path. Cleared with
+    /// Found files reached through a link made after the cutoff, by canonical path. Cleared with
     /// `reminded`, so a later walk judges them again.
     late_links: HashSet<PathBuf>,
 }
@@ -490,7 +490,7 @@ impl AgentsMdTracker {
             }
         };
 
-        // R-92(B): the raw touched path is judged before it is canonicalized; a late link on it makes every file this walk
+        // The raw touched path is judged before it is canonicalized; a late link on it makes every file this walk
         // finds announced, not injected.
         let touched_late = self.late_chain(&raw_start_dir).await;
 
@@ -737,7 +737,7 @@ impl AgentsMdTracker {
         &self.agent_fetched
     }
 
-    /// The start-up files the session-start check left out, as seeded (R-81(1)).
+    /// The start-up files the session-start check left out, as seeded.
     pub fn dropped_paths(&self) -> &[PathBuf] {
         &self.dropped
     }
@@ -805,13 +805,13 @@ impl AgentsMdTracker {
         deny: Option<&ReadDenyFilter>,
     ) -> Vec<Instruction> {
         let mut out = Vec::new();
-        // R-81(1): start-up files the gate left out, home ones included, are announced before (and without) any walk.
+        // Start-up files the gate left out, home ones included, are announced before (and without) any walk.
         for path in self.dropped.clone() {
             if !Self::denied(deny, &path) && self.reminded.insert(path.clone()) {
                 out.push(Instruction::Announce { path });
             }
         }
-        // Only the walk needs a git root (R-81(7)): held, listed and changed items apply outside one too.
+        // Only the walk needs a git root: held, listed and changed items apply outside one too.
         let root = self
             .git_root
             .as_deref()
@@ -1602,7 +1602,7 @@ mod tests {
         );
     }
 
-    /// R-62(2): an injected file carries the shared blake3 source digest of the text it sends.
+    /// An injected file carries the shared blake3 source digest of the text it sends.
     #[tokio::test]
     async fn inject_digest_is_the_shared_source_digest() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1621,7 +1621,7 @@ mod tests {
         );
     }
 
-    /// R-62(3): a pending session re-seeds at every turn start; a nested rule the walk held in an earlier turn still
+    /// A pending session re-seeds at every turn start; a nested rule the walk held in an earlier turn still
     /// activates afterwards.
     #[tokio::test]
     async fn a_reseed_keeps_rules_the_walk_held() {
@@ -1879,7 +1879,7 @@ mod tests {
         assert!(injected(&got).is_empty(), "{got:?}");
     }
 
-    /// R-98: a held rule whose file cannot be stat-ed when it activates is announced by path, never injected and never
+    /// A held rule whose file cannot be stat-ed when it activates is announced by path, never injected and never
     /// dropped.
     #[tokio::test]
     async fn a_held_rule_that_cannot_be_stat_ed_is_announced() {
@@ -1959,7 +1959,7 @@ mod tests {
         assert_eq!(names, vec!["a.mdc"]);
     }
 
-    /// R-81(3): a link made this session is late whatever its target: an old in-repo file reached through a new
+    /// A link made this session is late whatever its target: an old in-repo file reached through a new
     /// `AGENTS.md` link, or a new link into a rules folder, is announced by path, never injected.
     #[cfg(unix)]
     #[tokio::test]
@@ -1997,7 +1997,7 @@ mod tests {
         assert!(!file_written_since(&root.join("old.md"), since));
     }
 
-    /// R-88(2): a linked folder made this session (`.fuigo/rules` or `.claude` pointing at an old folder) makes every
+    /// A linked folder made this session (`.fuigo/rules` or `.claude` pointing at an old folder) makes every
     /// file under it late, though each file and its own entry are old. A new file beside an old rule in a plain folder
     /// leaves the old rule on time.
     #[cfg(unix)]
@@ -2056,7 +2056,7 @@ mod tests {
         assert_eq!(injected(&got), vec!["OLD-PLAIN-BODY"], "{got:?}");
     }
 
-    /// R-81(7): a held rule activates in a trusted folder that is not a git repository (no walk root).
+    /// A held rule activates in a trusted folder that is not a git repository (no walk root).
     #[tokio::test]
     async fn held_rule_activates_without_a_git_root() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2092,7 +2092,7 @@ mod tests {
         tracker
     }
 
-    /// R-92(B), Grok H1: the touched path is walked raw, before any canonicalization. `src` linked this session to an
+    /// The touched path is walked raw, before any canonicalization. `src` linked this session to an
     /// old folder makes the old `AGENTS.md` found through it announced, not injected.
     #[cfg(unix)]
     #[tokio::test]
@@ -2117,7 +2117,7 @@ mod tests {
         );
     }
 
-    /// R-92(B), Astra H2: a link reached through another link is judged too. `sub/.fuigo` is an old link to
+    /// A link reached through another link is judged too. `sub/.fuigo` is an old link to
     /// `../via/inner`, and `via` is linked this session to an old folder: the old rule found there is late.
     #[cfg(unix)]
     #[tokio::test]

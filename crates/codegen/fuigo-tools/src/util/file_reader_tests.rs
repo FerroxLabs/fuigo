@@ -96,7 +96,7 @@ async fn bounded_read_caps_bytes_not_just_the_stat() {
     assert!(read_regular_file(status, None).await.unwrap().len() > 16);
 }
 
-/// The acquisition itself is capped: an endless source stops at `max + 1` bytes (Astra r1: the stat check alone hid this).
+/// The acquisition itself is capped: an endless source stops at `max + 1` bytes (the stat check alone hid this).
 #[tokio::test]
 async fn capped_read_stops_on_an_endless_source() {
     let read = tokio::time::timeout(

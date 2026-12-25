@@ -519,17 +519,17 @@ const DEFAULT_SELECTION_HIGHLIGHT_DURATION_MS: u64 = 150;
 /// Duration of the transient mode-switch banner (shown above prompt on Shift+Tab).
 /// 2 s fully visible plus 0.3 s of fade, at 30 fps.
 const MODE_BANNER_TOTAL_TICKS: u8 = 69;
-/// R-140: a change to more approval waiting for its result.
+/// A change to more approval waiting for its result.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingLoosening {
     /// The mode asked for.
     pub(crate) mode: &'static str,
     /// The session the request was sent to: a confirm for a tab now running another session applies nothing. `None`:
-    /// asked before the tab had a session, so held (nothing saved, R-152) and sent once the session exists.
+    /// asked before the tab had a session, so held (nothing saved) and sent once the session exists.
     pub(crate) session: Option<agent_client_protocol::SessionId>,
-    /// The change as asked: its request id (R-146 (1)), and the window default it would replace (the confirm writes the
+    /// The change as asked: its request id, and the window default it would replace (the confirm writes the
     /// default only if it was not tightened since); with the tab's mode then, it is sent again to a session created after
-    /// it was asked (R-146 (3)).
+    /// it was asked.
     pub(crate) before: crate::app::actions::PermissionModeSnapshot,
     pub(crate) tab_mode: &'static str,
 }
@@ -1514,7 +1514,7 @@ pub struct AgentView {
     /// Shift+Tab. (message, remaining_ticks). Full brightness for 2 s, then
     /// fades out over the final 0.3 s.
     pub(crate) mode_switch_banner: Option<(String, u8)>,
-    /// R-140: changes to more approval waiting for their results, oldest first; the banner reads "Switching to mode: X…"
+    /// Changes to more approval waiting for their results, oldest first; the banner reads "Switching to mode: X…"
     /// (the latest) until they settle. A change on the tab that applies at once clears them.
     pub(crate) pending_permission_modes: Vec<PendingLoosening>,
     /// W-TUI-80: the mode the plan nudge's jump took this tab out of, to go back to when the plan is left.
@@ -1627,7 +1627,7 @@ pub struct AgentView {
     pub(crate) ctrl_c_held: bool,
     /// When `e` opened the always-allow pattern editor: text that follows at once is a message that begins with `e`.
     pub(crate) pattern_opened_at: Option<Instant>,
-    /// The rows of the front permission card in the last frame, and since when they last changed (R-325 (b)): an input
+    /// The rows of the front permission card in the last frame, and since when they last changed: an input
     /// read before that was aimed at rows that are no longer there.
     pub(crate) card_geometry: Option<(usize, Vec<(usize, u16)>)>,
     pub(crate) geometry_at: Option<Instant>,
@@ -1792,13 +1792,13 @@ pub struct AgentView {
     pub(crate) pending_fork_banner: Option<PendingForkBanner>,
     /// Set when `session/load` failed, so this tab has no session and a plain prompt is refused with a notice.
     pub(crate) load_failed: bool,
-    /// W-TUI-115 (R-193): this tab was opened to implement an approved plan, so it stays, with the plan in its prompt box,
+    /// W-TUI-115: this tab was opened to implement an approved plan, so it stays, with the plan in its prompt box,
     /// when its session cannot start.
     pub(crate) holds_approved_plan: bool,
-    /// R-203: this client's rows in the shell's queue it was asked to take out for "approve, clear context", as they were
+    /// This client's rows in the shell's queue it was asked to take out for "approve, clear context", as they were
     /// then. Each leaves here on the shell's next queue update.
     pub(crate) queue_take_backs: Vec<crate::app::prompt_queue::QueueEntryWire>,
-    /// R-210: the connection was lost since [`Self::queue_take_backs`] were asked for, so the shell may never have heard it.
+    /// The connection was lost since [`Self::queue_take_backs`] were asked for, so the shell may never have heard it.
     /// The rows can be asked for again, and the shell answers every such request with its queue.
     pub(crate) queue_take_backs_reconnected: bool,
     /// The tab that was showing when this tab was opened to load a session (`/resume`): where the window goes back to when
@@ -1806,7 +1806,7 @@ pub struct AgentView {
     pub(crate) load_return_to: Option<crate::app::agent::AgentId>,
     /// Latest load attempt number issued for this agent ([`AgentView::begin_load_attempt`]).
     pub(crate) load_attempt: u64,
-    /// F3-SNAP-14 (R-112 (4)): a load asked the shell for the session's approval mode and no load result has applied the
+    /// A load asked the shell for the session's approval mode and no load result has applied the
     /// answer yet; a reconnect that makes that result stale asks again.
     pub(crate) mode_report_owed: bool,
     /// Entry ID of the "Loading session ..." placeholder block pushed
@@ -1918,7 +1918,7 @@ pub struct AgentView {
     /// adoption captures). Cleared on session reload.
     pub(crate) send_now_painted_blocks:
         std::collections::HashMap<String, (crate::scrollback::EntryId, bool)>,
-    /// Queue-row version a painted send-now was sent against, keyed by prompt id (R-6).
+    /// Queue-row version a painted send-now was sent against, keyed by prompt id.
     /// A broadcast showing the row still queued at a higher version means the send-now no-opped shell-side.
     pub(crate) send_now_sent_versions: std::collections::HashMap<String, u64>,
     /// Text of a send-now-painted prompt, keyed by prompt id, kept until the

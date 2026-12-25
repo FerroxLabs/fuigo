@@ -256,7 +256,7 @@ pub(crate) fn budget_finalization_denial(state: &Snapshot) -> Option<ExecutionBu
     budget_finalization_denial_at(state, chrono::Utc::now().timestamp_millis())
 }
 
-/// [`budget_finalization_denial`] judged at `now_ms`, the moment the turn returned (Astra r3): a clock
+/// [`budget_finalization_denial`] judged at `now_ms`, the moment the turn returned: a clock
 /// read later, after an await, could find the deadline passed and relabel a call-limit answer.
 pub(crate) fn budget_finalization_denial_at(
     state: &Snapshot,
@@ -3357,7 +3357,7 @@ mod tests {
     }
 
     /// P121 (K8). A resend that takes over an in-flight attempt of a token-budgeted terminal record
-    /// without usage does not leave the goal unable to resume (P89 kept the refusal, Astra r3): the
+    /// without usage does not leave the goal unable to resume (P89 kept the refusal): the
     /// attempt is charged a conservative estimate, the usage is not marked unknown, and the record
     /// reopens. With usage the real figure is charged.
     #[test]
@@ -3434,7 +3434,7 @@ mod tests {
         );
     }
 
-    /// P144 (Astra r3). The finalization's budget is judged at the moment given, not when the
+    /// P144. The finalization's budget is judged at the moment given, not when the
     /// function happens to run: a call-limit answer that returned before the deadline keeps the
     /// call-limit rule even if the deadline has passed by the time it is reported.
     #[test]
@@ -3888,7 +3888,7 @@ mod tests {
     }
 
     /// The reopen transition refuses by itself, typed, when a limit ran out after the caller's
-    /// check (Astra r1 finding 3): the client still reads the limit, not a storage failure.
+    /// check: the client still reads the limit, not a storage failure.
     #[test]
     fn a_reopen_the_record_refuses_is_refused_as_the_limit() {
         let mut state = latch_fixture(LATCH_PENDING_TOOLS);
@@ -4244,7 +4244,7 @@ mod tests {
             third.release("p89-third");
             assert!(!reserved_both());
 
-            // Two instances of one key (Astra r1 finding 2): a displaced instance something still
+            // Two instances of one key: a displaced instance something still
             // references must not give back the slot its successor now holds.
             let displaced = open(&tx, "p89-overlap", "goal").await.unwrap();
             let prompt = open(&tx, "p89-overlap", "prompt").await.unwrap();
@@ -5726,7 +5726,7 @@ mod tests {
         );
     }
 
-    /// R-85(1): an unpersisted record leaves the registry like a persisted one. The registry prunes an
+    /// An unpersisted record leaves the registry like a persisted one. The registry prunes an
     /// execution whose session's persistence channel has closed; a no-op session's channel must still
     /// close when the session drops, or an unreleased record (and its completion reservation) would
     /// stay registered for the life of the process.
@@ -5763,7 +5763,7 @@ mod tests {
         execution.release(&live);
     }
 
-    /// R-85(1): the in-memory record is the turn's, not the process's. N turns of an unpersisted session
+    /// The in-memory record is the turn's, not the process's. N turns of an unpersisted session
     /// leave no record behind once they end.
     #[tokio::test]
     async fn unpersisted_turns_leave_no_in_memory_record_behind() {
@@ -5839,7 +5839,7 @@ mod tests {
         assert!(!in_memory_records().records.contains_key(&key));
     }
 
-    /// R-85(1): a goal's record outlives its last turn for the goal's next one, but not its session.
+    /// A goal's record outlives its last turn for the goal's next one, but not its session.
     /// When the session lets go of its no-op persistence, its kept records go too.
     #[tokio::test]
     async fn an_unpersisted_goal_record_leaves_with_its_session() {

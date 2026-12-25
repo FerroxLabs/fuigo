@@ -17,9 +17,9 @@ pub use fuigo_agent::plugins::discovery::DiscoveryConfig as PluginDiscoveryConfi
 pub use fuigo_agent::plugins::trust::TrustStore as PluginTrustStore;
 pub use fuigo_agent::prompt::skills::SkillsConfig;
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Skill discovery
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Discover skills visible from the workspace root.
 ///
@@ -58,9 +58,9 @@ pub async fn discover_skills(
         .collect()
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // AGENTS.md discovery
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Discover project-instruction files (AGENTS.md, Claude.md, rules) from the workspace root up to the git root.
 /// `project_trusted` is the folder-trust verdict for `root_cwd`; when false, project-scope instructions are omitted.
@@ -89,9 +89,9 @@ pub async fn discover_agents_md(root_cwd: &Path, project_trusted: bool) -> Vec<V
         .collect()
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Plugin discovery
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Discover plugins visible from the workspace root.
 ///
@@ -140,9 +140,9 @@ pub fn discover_plugins(
         .collect()
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Project config
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Load the project config from `<root_cwd>/.fuigo/config.toml`.
 ///
@@ -187,9 +187,9 @@ fn toml_to_json(v: &toml::Value) -> Value {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Permissions
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Load the effective permission configuration for the workspace.
 ///
@@ -352,7 +352,7 @@ mod tests {
     }
 
     // Discovery also scans the real `~/.fuigo`, so fixtures use test-unique names.
-    // R-61(2): a `globs:`/`paths:` rule is held for touch activation, so the start-up list carries an always-on rule.
+    // A `globs:`/`paths:` rule is held for touch activation, so the start-up list carries an always-on rule.
     #[tokio::test]
     async fn discover_agents_md_receives_normalized_rule_content() {
         let tmp = tempfile::tempdir().unwrap();

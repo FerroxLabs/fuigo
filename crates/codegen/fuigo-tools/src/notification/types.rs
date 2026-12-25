@@ -208,12 +208,12 @@ pub struct FileWritten {
     /// Whether this was a new file creation (old_string was empty)
     pub is_new_file: bool,
 
-    /// What the write left at the path, taken right after it (R-42); `None` = not known.
+    /// What the write left at the path, taken right after it; `None` = not known.
     #[cfg_attr(feature = "serde", serde(default))]
     pub identity: Option<FileIdentity>,
 }
 
-/// What a file tool's write left at a path (R-42): the object the path resolved to (device and inode, and whether the
+/// What a file tool's write left at a path: the object the path resolved to (device and inode, and whether the
 /// path itself is a link), or nothing. A rewind writes or deletes a file-tool target only while it still holds that.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, schemars::JsonSchema, serde::Serialize, serde::Deserialize,
@@ -227,13 +227,13 @@ pub enum FileIdentity {
     },
     Absent,
     /// The write went through a backend that cannot report it (an ACP client's file system, Windows): a rewind
-    /// restores it as 1.0.50 did, and says the identity was not checked (R-55).
+    /// restores it as 1.0.50 did, and says the identity was not checked.
     Unavailable,
 }
 
 impl FileIdentity {
     /// What `path` holds now; `None` = it cannot be told (an error other than not-found).
-    /// Off unix it is always `Unavailable`: Windows stays at 1.0.50 behaviour (Sean 2026-12-09, R-55).
+    /// Off unix it is always `Unavailable`: Windows stays at 1.0.50 behaviour (Sean 2026-12-09).
     pub fn of(path: &std::path::Path) -> Option<Self> {
         #[cfg(unix)]
         {
@@ -263,7 +263,7 @@ impl FileIdentity {
         }
     }
 
-    /// What a delete left at the path: nothing, where identities are known (R-55).
+    /// What a delete left at the path: nothing, where identities are known.
     pub fn deleted() -> Self {
         if cfg!(unix) {
             Self::Absent

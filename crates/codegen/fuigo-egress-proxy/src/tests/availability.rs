@@ -1,5 +1,5 @@
 //! Availability of the proxy under slow transfers, silent peers, idle tunnels and accept errors
-//! (audit S5-F14), and the `::1` listener (audit S5-F16).
+//! and the `::1` listener.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

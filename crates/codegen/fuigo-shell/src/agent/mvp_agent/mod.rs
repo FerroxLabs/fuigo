@@ -922,9 +922,9 @@ pub struct MvpAgent {
     helper_watcher_started: std::cell::Cell<bool>,
     /// W-CLI-07: whether the catalog-drop watcher (`ensure_catalog_drop_watcher`) is running.
     catalog_drop_watcher_started: std::cell::Cell<bool>,
-    /// R-101 (1): sessions whose model the user picked; a catalog drop blocks them instead of switching them.
+    /// Sessions whose model the user picked; a catalog drop blocks them instead of switching them.
     pinned_model_sessions: RefCell<std::collections::HashSet<acp::SessionId>>,
-    /// R-234: sessions started on a model that stands in for the saved one, until a switch lands.
+    /// Sessions started on a model that stands in for the saved one, until a switch lands.
     stand_in_sessions: RefCell<std::collections::HashSet<acp::SessionId>>,
     /// The model pick under way for each session ([`MvpAgent::register_model_pick`]); its prompts wait for it.
     model_picks: RefCell<HashMap<acp::SessionId, std::rc::Rc<ModelPick>>>,

@@ -99,7 +99,7 @@ pub(crate) struct DeviceCode {
     expires_in: i64,
 }
 
-/// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them. `device_code` is the secret polled at the token endpoint; `user_code` is shown to the user anyway. The two verification URIs come from the issuer and may carry anything in their userinfo or query, so they print through `redact_url` (P70a, Astra r2).
+/// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them. `device_code` is the secret polled at the token endpoint; `user_code` is shown to the user anyway. The two verification URIs come from the issuer and may carry anything in their userinfo or query, so they print through `redact_url`.
 /// The destructure is exhaustive, so a new field fails to compile here until its Debug output is decided.
 impl std::fmt::Debug for DeviceCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1219,7 +1219,7 @@ pub(crate) mod tests {
 mod p70a_redacted_debug {
     use super::*;
 
-    /// P70a (Astra r2): the device code and anything in the issuer's verification URIs' userinfo or query never
+    /// P70a: the device code and anything in the issuer's verification URIs' userinfo or query never
     /// reach a `{:?}`; the host and the user code (shown to the user anyway) still print.
     #[test]
     fn device_code_debug_redacts_the_code_and_uri_credentials() {

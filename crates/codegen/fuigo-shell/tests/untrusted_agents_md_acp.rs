@@ -265,7 +265,7 @@ async fn stdio_untrusted_file_read_never_surfaces_nested_agents_md() {
     );
 }
 
-/// Pins the user guide (CLI/C2 touch-activated instructions, R-61): in a trusted git folder a file read loads the
+/// Pins the user guide (CLI/C2 touch-activated instructions): in a trusted git folder a file read loads the
 /// nested AGENTS.md of the folder it touches, which existed before the session started.
 #[tokio::test(flavor = "current_thread")]
 async fn stdio_trusted_file_read_surfaces_nested_agents_md() {

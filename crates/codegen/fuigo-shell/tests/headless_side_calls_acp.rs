@@ -221,7 +221,7 @@ fn dashboard_side_calls_need_an_interactive_client_that_displays_them() {
             (true, true),
             "a client that displays them gets both"
         );
-        // R-160: the mock is this agent's Flux host, so every call says what it is for.
+        // The mock is this agent's Flux host, so every call says what it is for.
         for request in inference_for(&requests, &declared) {
             let purpose = match req_id(request) {
                 id if id.starts_with("fuigo-turn-summary-") => "turn_summary",

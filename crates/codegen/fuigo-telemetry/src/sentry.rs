@@ -7,7 +7,7 @@ use sentry::ClientInitGuard;
 use sentry::ClientOptions;
 use sentry::protocol::{Event, Value};
 
-/// Transactions are not wired, so none is sampled until they are deliberately added (audit S11-F8).
+/// Transactions are not wired, so none is sampled until they are deliberately added.
 const TRACES_SAMPLE_RATE: f32 = 0.0;
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 

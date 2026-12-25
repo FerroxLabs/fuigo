@@ -1192,7 +1192,7 @@ impl AgentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// R-449: every update gives the tracker this session's MCP preview folder (`<session>/images`), and only on a
+    /// Every update gives the tracker this session's MCP preview folder (`<session>/images`), and only on a
     /// terminal that draws thumbnails.
     #[test]
     fn updates_give_the_tracker_the_session_preview_folder() {

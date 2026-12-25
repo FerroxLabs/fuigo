@@ -8,7 +8,7 @@ use fuigo_acp_lib::AcpAgentGatewaySender as GatewaySender;
 use crate::session::SessionCommand;
 use crate::session::persistence::PersistenceMsg;
 
-/// R-449: advertised in `initialize`'s `clientCapabilities._meta` by a client that draws MCP image thumbnails (a Fuigo
+/// Advertised in `initialize`'s `clientCapabilities._meta` by a client that draws MCP image thumbnails (a Fuigo
 /// pager on a Kitty-protocol terminal). Absent or false: MCP image previews are not saved.
 pub const INLINE_IMAGE_PREVIEWS_CAPABILITY: &str = "fuigo/inlineImagePreviews";
 /// Per-session spelling a leader injects into session `_meta` (a leader multiplexes clients).
@@ -43,7 +43,7 @@ impl SessionClientCaps {
         }
     }
 
-    /// A subagent's caps. It shares the parent's MCP preview flag (R-449), so a subagent's screenshots are saved while
+    /// A subagent's caps. It shares the parent's MCP preview flag, so a subagent's screenshots are saved while
     /// the client on the parent session draws thumbnails, and stop when it no longer does.
     pub(crate) fn for_child(&self) -> Self {
         Self {
@@ -141,7 +141,7 @@ pub(crate) fn idle_disk_full_rx() -> watch::Receiver<bool> {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    /// R-449 review (Grok note 3): a subagent follows the parent session's MCP preview flag, both ways.
+    /// R-449 review: a subagent follows the parent session's MCP preview flag, both ways.
     #[test]
     fn a_subagent_shares_the_parents_preview_flag() {
         let parent = super::SessionClientCaps::new(false, true).with_inline_image_previews(true);

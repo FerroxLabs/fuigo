@@ -121,7 +121,7 @@ pub(crate) async fn run_with_timeout(
         })
         .ok();
     let mut tree = TreeGuard(group);
-    // One budget for the read and the wait together (R-126 (2)).
+    // One budget for the read and the wait together.
     let deadline = tokio::time::Instant::now() + timeout;
     let Some(mut stdout) = child.stdout.take() else {
         kill_tree_and_reap(&mut child, &mut tree).await;
@@ -200,7 +200,7 @@ const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The helper's whole tree (its process group on Unix: `detach_command` runs `setsid`; its job object on Windows),
 /// killed when this guard drops while armed, so a run dropped mid-way (its connect cancelled) takes the helper's
-/// descendants with it, not only the shell `kill_on_drop` ends (R-126 (3)). Disarmed once the helper is reaped, so a
+/// descendants with it, not only the shell `kill_on_drop` ends. Disarmed once the helper is reaped, so a
 /// reused pid is never signalled. `None` when the group could not be attached: then only the shell is killed.
 struct TreeGuard(Option<fuigo_tools::util::ProcessGroup>);
 

@@ -342,7 +342,7 @@ async fn a_session_create_whose_merge_did_not_run_is_an_error() {
     assert!(format!("{:?}", result.expect_err("no merge, no session")).contains("did not run the MCP merge"));
 }
 
-/// R-435: an untrust that lands while a session create waits for the approvals store leaves the new session without the
+/// An untrust that lands while a session create waits for the approvals store leaves the new session without the
 /// folder plugin's server. No untrust notice reaches a session that is not there yet, so the install judges it.
 #[cfg(unix)]
 #[test]

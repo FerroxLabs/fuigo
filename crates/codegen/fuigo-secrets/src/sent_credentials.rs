@@ -337,7 +337,7 @@ fn encodings(value: &str) -> Vec<Encoded> {
         for text in [form, url_safe] {
             if text != value
                 && text.chars().count() >= MIN_CREDENTIAL_CHARS
-                // Alignments can share a text but not their edges (Astra r3 #1): keep each pair.
+                // Alignments can share a text but not their edges: keep each pair.
                 && !out.iter().any(|e| *e.text == *text && e.edges == edges)
             {
                 out.push(Encoded {
@@ -916,7 +916,7 @@ pub(crate) fn truncated_prefix_len(before: &[u8], cred: &str, floor_chars: usize
             .find(|&len| before.ends_with(&cred.as_bytes()[..len]));
     }
     // Only a prefix no longer than `before` can end it, and only one whose last byte is the one just before the mark:
-    // those are found by a SIMD scan, not by walking every char of a long value (S2 test 11, Fable r2 #4's long values).
+    // those are found by a SIMD scan, not by walking every char of a long value.
     let bytes = cred.as_bytes();
     let top = before.len().min(bytes.len() - 1);
     let low = floor.max(1);
@@ -1487,7 +1487,7 @@ impl<T: AsRef<str>> Index<T> {
                 end_offset = mid_map.first().copied().unwrap_or(pos);
             }
             // The last MAX_TOKEN decoded bytes wait for the next piece, which holds a right neighbour written as an
-            // escape whole (Astra r3 #4), unless the input ended.
+            // escape whole, unless the input ended.
             let held = if last { 0 } else { buf.len().min(MAX_TOKEN) };
             let limit = base + buf.len() - held;
             let at = |k: usize| map.get(k).copied().unwrap_or(end_offset);
@@ -2296,7 +2296,7 @@ mod tests {
             let nested = serde_json::json!({ "data": format!("x {form} y") }).to_string();
             assert_eq!(scrub(&nested), r#"{"data":"x <redacted> y"}"#, "{form}");
         }
-        // Astra r1 #2: a plain key with only its first character escaped.
+        // A plain key with only its first character escaped.
         clear_for_tests();
         record("p163-AbCd-key-123");
         assert_eq!(scrub(r"err \u0070163-AbCd-key-123"), "err <redacted>");
@@ -2501,7 +2501,7 @@ mod tests {
         }
     }
 
-    /// Astra r1 #4: the base64 of a different value that shares all of the key but the bits of its last (or first)
+    /// The base64 of a different value that shares all of the key but the bits of its last (or first)
     /// character is not taken for the key: the key's bits in the neighbouring characters are checked.
     #[test]
     fn p163_an_in_blob_form_checks_the_key_bits_its_neighbours_carry() {
@@ -2530,7 +2530,7 @@ mod tests {
         assert_eq!(scrub(&other), other);
     }
 
-    /// Astra r1 #5: a cut-off base64 form is replaced from as many characters as the key's first 8 chars take in
+    /// A cut-off base64 form is replaced from as many characters as the key's first 8 chars take in
     /// base64, multibyte chars included, not from 11 characters.
     #[test]
     fn p163_a_cut_off_base64_form_needs_eight_chars_of_the_key() {
@@ -2590,7 +2590,7 @@ mod tests {
         }
     }
 
-    /// `safe_cut` keeps an encoded key whole, and never stores one span per occurrence (Astra r1 #3).
+    /// `safe_cut` keeps an encoded key whole, and never stores one span per occurrence.
     #[test]
     fn p163_safe_cut_keeps_an_encoded_key_whole() {
         let _g = fresh();
@@ -2612,7 +2612,7 @@ mod tests {
         assert_eq!(safe_cut(&run, 200), run.len());
     }
 
-    /// Astra r2 #1/#2: decoding state carries from one piece to the next. A key right after an escaped backslash
+    /// Decoding state carries from one piece to the next. A key right after an escaped backslash
     /// that straddles a piece boundary, and a key escaped character by character twice over (every character, then
     /// every character of that), are found at every offset around the boundary.
     #[test]
@@ -2651,7 +2651,7 @@ mod tests {
         }
     }
 
-    /// Astra r2 #3/#4: an in-blob form whose neighbour is escaped is checked against what the escape decodes to: the
+    /// An in-blob form whose neighbour is escaped is checked against what the escape decodes to: the
     /// key's own neighbour is accepted (whichever of the text and its decoded views sees it), another value's is not.
     #[test]
     fn p163_an_escaped_neighbour_is_read_as_what_it_decodes_to() {
@@ -2687,7 +2687,7 @@ mod tests {
         );
     }
 
-    /// Astra r3: alignments that share a text keep their own edges (#1); escape-like text just before a raw blob may
+    /// Alignments that share a text keep their own edges (#1); escape-like text just before a raw blob may
     /// be read either way (#2); a backslash written as a `\u` escape is left to the view that decodes twice (#3); a
     /// piece that ends inside an escaped right neighbour waits for the whole escape (#4).
     #[test]

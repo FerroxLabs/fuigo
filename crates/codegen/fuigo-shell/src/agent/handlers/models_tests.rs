@@ -139,7 +139,7 @@ async fn models_list_refresh_revalidate_fetches_in_the_background() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// R-221 (3): a forced refresh that names a provider runs that provider's credential helper, once, and no other's, and
+/// A forced refresh that names a provider runs that provider's credential helper, once, and no other's, and
 /// leaves the Flux catalog alone.
 #[tokio::test]
 async fn a_forced_refresh_runs_only_the_named_providers_helper() {

@@ -111,14 +111,14 @@ pub(crate) struct SummaryPatch {
     pub session_kind_if_absent: Option<String>,
     /// 1.0.36 item a: stamp the launch policy marker (set, never cleared).
     pub permission_policy: Option<fuigo_workspace::permission::launch_policy::PolicyBinding>,
-    /// R-98, R-103(2): record each missing instruction cutoff as the summary's `created_at` (the pre-upgrade behaviour).
+    /// Record each missing instruction cutoff as the summary's `created_at` (the pre-upgrade behaviour).
     pub rule_cutoffs_if_absent: bool,
-    /// R-103(3): a tree recreated for the session: its project cutoff becomes this copy time, for this root.
+    /// A tree recreated for the session: its project cutoff becomes this copy time, for this root.
     pub project_rules_copied: Option<(DateTime<Utc>, String)>,
     pub model_pinned: Option<bool>,
-    /// R-132: whether the last model switch was automatic (`last_switch_auto`).
+    /// Whether the last model switch was automatic (`last_switch_auto`).
     pub auto_window: Option<bool>,
-    /// F3-SNAP-14 (R-87): the session's approval mode (last-writer-wins).
+    /// The session's approval mode (last-writer-wins).
     pub permission_mode: Option<String>,
 }
 

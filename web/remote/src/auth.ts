@@ -16,7 +16,7 @@ const errorText: Record<string, string> = {
   over_request_rate_limit: "Wait before trying again."
 };
 
-// R-408 and R-409: only these names, as a string in `code` or `error_code`, mean "signed out"; every other answer is "retry".
+// Only these names, as a string in `code` or `error_code`, mean "signed out"; every other answer is "retry".
 const endedNames = ["session_not_found", "session_expired", "user_not_found", "bad_jwt", "user_banned"];
 const renewalNames = [...endedNames, "refresh_token_not_found", "refresh_token_already_used"];
 export const signedOut = (error: unknown, renewal = false) => error instanceof Refusal &&
@@ -215,7 +215,7 @@ export const watch = (callback: () => void) => changes.addEventListener("message
   if (event.data?.type === "clear" || event.data?.type === "login") callback();
 });
 
-// R-409: the saved token stays until a verified new one is saved. Only a named refusal ends the login (undefined);
+// The saved token stays until a verified new one is saved. Only a named refusal ends the login (undefined);
 // anything else throws and is tried again with the same token, because sign-in answers the previous token with the current one.
 async function rotate(saved: Login, force = false): Promise<Access | undefined> {
   if (!saved.refresh || !saved.sub || !saved.session) return;

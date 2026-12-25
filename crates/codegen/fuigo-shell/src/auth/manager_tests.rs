@@ -5247,7 +5247,7 @@ async fn r6_1_refresh_cannot_overwrite_a_relogin_or_restore_a_removed_scope() {
         let before = std::fs::read(&manager.path).unwrap();
         let result = manager.update(refreshed).await;
         if removed {
-            // R-96 (5): a removed scope in a parsed store is a sign-out elsewhere, also for a login without a generation.
+            // A removed scope in a parsed store is a sign-out elsewhere, also for a login without a generation.
             assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
             assert!(manager.current_or_expired().is_none());
         } else {
@@ -6263,7 +6263,7 @@ async fn w_sec_16_login_replaced_on_disk_still_rotates_in_memory() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
-/// R-91 (1): signing out the LAST login elsewhere leaves a readable, empty `auth.json`.
+/// Signing out the LAST login elsewhere leaves a readable, empty `auth.json`.
 /// The next refresh must then drop the held login, as it does when other scopes remain.
 #[tokio::test]
 async fn r91_refresh_after_sign_out_of_the_last_login_elsewhere_drops_the_held_login() {
@@ -6299,7 +6299,7 @@ async fn r91_refresh_after_sign_out_of_the_last_login_elsewhere_drops_the_held_l
     );
 }
 
-/// R-96 (3): a 0-byte `auth.json` (a crash or disk-full artifact) is a read failure, not a sign-out: the held login
+/// A 0-byte `auth.json` (a crash or disk-full artifact) is a read failure, not a sign-out: the held login
 /// and its rotated token are kept in memory.
 #[tokio::test]
 async fn r96_blank_auth_json_keeps_the_held_login() {
@@ -6361,7 +6361,7 @@ fn r96_clearing_the_api_key_of_a_blank_auth_json_writes_nothing() {
     );
 }
 
-/// R-105 (1): removing a scope over a blank `auth.json` never rewrites it as `{}`.
+/// Removing a scope over a blank `auth.json` never rewrites it as `{}`.
 #[test]
 fn r105_scope_removal_over_a_blank_auth_json_never_writes_empty_store() {
     let dir = tempfile::tempdir().unwrap();
@@ -6375,7 +6375,7 @@ fn r105_scope_removal_over_a_blank_auth_json_never_writes_empty_store() {
     );
 }
 
-/// R-105 (4): a store reload over a blank `auth.json` errors and keeps the held login.
+/// A store reload over a blank `auth.json` errors and keeps the held login.
 #[tokio::test]
 async fn r105_store_reload_over_a_blank_auth_json_keeps_the_login() {
     let dir = tempfile::tempdir().unwrap();
@@ -6395,7 +6395,7 @@ async fn r105_store_reload_over_a_blank_auth_json_keeps_the_login() {
     );
 }
 
-/// W-SEC-16 guard (R-105 (3)): a never-persisted login (snapshot outer `None`) whose scope vanishes from the
+/// W-SEC-16 guard: a never-persisted login (snapshot outer `None`) whose scope vanishes from the
 /// parsed `auth.json` between the two reads is kept in memory, and the disk is left byte-identical.
 /// Fails with the `snapshot.generation.is_some()` guard in `update_holding_lock` removed.
 #[tokio::test]
@@ -6443,7 +6443,7 @@ async fn w_sec_16_never_persisted_login_still_rotates_in_memory() {
     );
 }
 
-/// R-96 (4): OAuth sign-out while an API key remains, then clearing the key, still leaves a readable `{}`, so
+/// OAuth sign-out while an API key remains, then clearing the key, still leaves a readable `{}`, so
 /// another process's refresh drops the signed-out OAuth login.
 #[tokio::test]
 #[serial_test::serial]
@@ -6477,7 +6477,7 @@ async fn r96_clearing_the_last_api_key_keeps_the_sign_out_visible() {
     assert!(read_auth_json(&path).unwrap().is_empty());
 }
 
-/// R-96 (5): a login saved before 1.0.44 (no generation marker) and loaded from disk is dropped by a refresh after
+/// A login saved before 1.0.44 (no generation marker) and loaded from disk is dropped by a refresh after
 /// it was signed out elsewhere, like a login with a generation.
 #[tokio::test]
 async fn r96_legacy_login_signed_out_elsewhere_is_dropped_on_refresh() {

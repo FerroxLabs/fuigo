@@ -453,7 +453,7 @@ fn recent_summaries_are_newest_first_ties_by_id_and_agree_with_most_recent() {
     assert_eq!(first.info.id.0.as_ref(), ids[0]);
 }
 
-/// SEC/SANDBOX-RS (R-90): mark a written session's saved profile as chosen or not, as startup stamps it.
+/// SEC/SANDBOX-RS: mark a written session's saved profile as chosen or not, as startup stamps it.
 fn stamp_explicit(root: &std::path::Path, cwd: &str, session_id: &str, explicit: bool) {
     let path = root
         .join(crate::util::fuigo_home::encode_cwd_dirname(cwd))
@@ -464,7 +464,7 @@ fn stamp_explicit(root: &std::path::Path, cwd: &str, session_id: &str, explicit:
     fs::write(&path, summary.to_string()).unwrap();
 }
 
-/// R-90: resume a session the way startup does (pin the saved profile, resolve it, run the switch) and return what runs.
+/// Resume a session the way startup does (pin the saved profile, resolve it, run the switch) and return what runs.
 fn resume_under(
     root: &std::path::Path,
     session_id: &str,
@@ -489,7 +489,7 @@ fn resume_under(
     (switch, profile)
 }
 
-/// R-90: a session saved with the default `off` (an old session: no explicit marker) takes the switch on resume when the
+/// A session saved with the default `off` (an old session: no explicit marker) takes the switch on resume when the
 /// flag is on, and keeps its pinned `off` when the flag is off.
 #[test]
 fn rs_default_off_session_resumed_with_flag_on_takes_the_switch() {
@@ -516,7 +516,7 @@ fn rs_default_off_session_resumed_with_flag_on_takes_the_switch() {
     );
 }
 
-/// R-90: a session started with a chosen `off` saves it as chosen, and its resume keeps `off` with the warning.
+/// A session started with a chosen `off` saves it as chosen, and its resume keeps `off` with the warning.
 #[test]
 fn rs_explicit_off_is_kept_and_warned_on_resume() {
     use crate::config::BlockOutsideSwitch;
@@ -544,7 +544,7 @@ fn rs_explicit_off_is_kept_and_warned_on_resume() {
     assert!(crate::config::BLOCK_OUTSIDE_EXPLICIT_OFF.starts_with("warning:"));
 }
 
-/// R-90: a session started under the switch saves the pre-switch `off` as not chosen (never `workspace`), so its resume
+/// A session started under the switch saves the pre-switch `off` as not chosen (never `workspace`), so its resume
 /// runs the switch again: `Engage` is what adds the git root to the writable roots and takes the warn-not-quit path.
 #[test]
 fn rs_session_started_under_the_switch_resumes_into_the_switch() {
@@ -577,7 +577,7 @@ fn rs_session_started_under_the_switch_resumes_into_the_switch() {
     );
 }
 
-/// SEC/SANDBOX-RS (R-90): an explicit `--sandbox off` at start is a choice even when it comes with a resume of a
+/// SEC/SANDBOX-RS: an explicit `--sandbox off` at start is a choice even when it comes with a resume of a
 /// default-off session, so every session this process saves is marked explicit.
 #[test]
 fn rs_explicit_flag_with_a_resume_is_not_default() {

@@ -320,7 +320,7 @@ struct ModeStamp {
     workspace_file: FileStamp,
     user_file: FileStamp,
     managed_file: FileStamp,
-    /// The CLI `config.toml`, for `permission.block_writes_outside_working_directories` (R-82).
+    /// The CLI `config.toml`, for `permission.block_writes_outside_working_directories`.
     cli_config_file: FileStamp,
 }
 
@@ -1171,7 +1171,7 @@ impl WorkspaceSandbox {
 
     /// [`WorkspaceSandbox::pin_mode`] for a dispatch whose approval was decided under `mode`: the
     /// call must hold exactly that mode afterwards. A duplicate call id that was pinned earlier
-    /// under another mode is refused (audit S5-F15) rather than left to run under the earlier
+    /// under another mode is refused rather than left to run under the earlier
     /// pin with prompts settled for this one.
     ///
     /// # Errors

@@ -132,7 +132,7 @@ mod tests {
         )
     }
 
-    /// g4 (Fable r3 M2): a read-only command asked about only because it is not plain text is named as unparseable
+    /// g4: a read-only command asked about only because it is not plain text is named as unparseable
     /// shell; the same form of a program outside the safe list, or a form with a finding of its own, keeps its cause.
     #[test]
     fn gate_only_asks_are_named_unparseable_shell() {

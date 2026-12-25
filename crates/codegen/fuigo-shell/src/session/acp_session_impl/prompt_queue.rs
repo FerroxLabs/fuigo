@@ -348,7 +348,7 @@ impl SessionActor {
                 && Some(queued.prompt_id.as_str()) != running_front_id.as_deref()
         });
         let auto_send_now = turn_running && blocked_in_wait && !held_user_queue;
-        // A running plan turn (the user's approve or revise of a restored review) is never jumped: the row waits (R-451).
+        // A running plan turn (the user's approve or revise of a restored review) is never jumped: the row waits.
         let send_now = item.is_queue_editable()
             && (send_now || auto_send_now)
             && !Self::plan_resume_running(&state);
@@ -875,7 +875,7 @@ impl SessionActor {
         self.demote_unqualified_peer_rows(&mut state, false);
         // P189 A2: while the session (or its root) is parking or parked, a peer row is NOT promoted into the turn
         // the park waits for: a peer could otherwise keep that turn alive for ever. It stays queued for unpark.
-        // R-460 (1): nor into a plan-resume turn, a turn whose plan approval is parked, or during a restore (R-451: nothing
+        // Nor into a plan-resume turn, a turn whose plan approval is parked, or during a restore (nothing
         // steers a plan turn). The row waits and `maybe_start_running_task` runs it after, as R-450 does for every queued turn.
         let plan_review_parked = crate::session::pending_interaction::has_parked_plan_approval(
             &self.pending_interactions,
@@ -963,7 +963,7 @@ impl SessionActor {
         let Some(running_id) = running_front_id.as_deref() else {
             return;
         };
-        // The plan turn of a restored review's decision takes no queued row as a steer: they wait behind it (R-451).
+        // The plan turn of a restored review's decision takes no queued row as a steer: they wait behind it.
         if Self::plan_resume_running(&state) {
             return;
         }
@@ -1133,7 +1133,7 @@ impl SessionActor {
             if let Some(new_text) = new_text.filter(|t| !t.text.trim().is_empty()) {
                 Self::apply_queued_prompt_edit(&mut item, new_text, owner);
             }
-            // A running plan turn is never steered by a queue row either (R-451): it waits behind it.
+            // A running plan turn is never steered by a queue row either: it waits behind it.
             let merge_into_goal = turn_running
                 && goal_active
                 && !Self::plan_resume_running(&state)

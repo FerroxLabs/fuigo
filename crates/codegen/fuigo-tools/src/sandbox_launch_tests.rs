@@ -450,7 +450,7 @@ fn u35_env(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         .collect()
 }
 
-/// u35 g9 (Astra r8 High 2): a child `PATH` that is empty or missing makes the shell search its
+/// u35 g9: a child `PATH` that is empty or missing makes the shell search its
 /// built-in default (bash's includes the current directory), so it steers like a dirty one.
 #[test]
 fn u35_g9_empty_or_missing_child_path_is_judged() {
@@ -472,7 +472,7 @@ fn u35_g9_empty_or_missing_child_path_is_judged() {
     );
 }
 
-/// u35 g9 (Astra/Grok r8 High 1): nothing is remembered between calls. Every call approved without
+/// u35 g9: nothing is remembered between calls. Every call approved without
 /// a grant is judged on its own environment, so a batch sibling under the same steering value is
 /// refused like the first call, however many times it comes.
 #[test]
@@ -532,7 +532,7 @@ fn u35_fuigo_own_pager_env_is_not_the_users() {
     );
 }
 
-/// u35 g10 (Fable r9 Low): the refusal names only remedies that exist when it happens. Nothing
+/// u35 g10: the refusal names only remedies that exist when it happens. Nothing
 /// prompts here, and a remembered "always allow" is written only by a prompt answer.
 #[test]
 fn u35_g10_refusal_names_only_reachable_remedies() {
@@ -549,7 +549,7 @@ fn u35_g10_refusal_names_only_reachable_remedies() {
     assert!(!text.contains("\"always allow\" for the command"), "{text}");
 }
 
-/// u35 g11 (owner decision; Astra r10 High 2): the shell runner refuses a call approved without a
+/// u35 g11 (owner decision): the shell runner refuses a call approved without a
 /// grant when its shell is PowerShell or cmd.exe, which read commands differently from the bash
 /// syntax the permission check judged; Git Bash and Unix shells are judged as before.
 #[test]
@@ -572,7 +572,7 @@ fn u35_g11_runner_refuses_no_grant_calls_under_powershell_and_cmd() {
     assert!(super::check_runner_shell(None).is_ok());
 }
 
-/// u35 g11 (Fable/Grok r10 Low): with no environment rule installed, a call approved without a
+/// u35 g11: with no environment rule installed, a call approved without a
 /// grant is refused outside this crate's tests.
 #[test]
 fn u35_g11_no_installed_judge_refuses_a_no_grant_call() {
@@ -583,7 +583,7 @@ fn u35_g11_no_installed_judge_refuses_a_no_grant_call() {
     assert!(super::missing_env_judge(false).is_ok());
 }
 
-/// u35 g12 (Fable r11 Low): the runner half of the Windows shell decision, through the real hop:
+/// u35 g12: the runner half of the Windows shell decision, through the real hop:
 /// `check_child_env` asks the runner's shell family (set per thread here, so every host runs it)
 /// and refuses a call approved without a grant under PowerShell or cmd.exe; a call a grant, an
 /// answer or an override approved runs; Git Bash and Unix shells reach the environment check.
@@ -605,7 +605,7 @@ fn u35_g12_check_child_env_refuses_no_grant_calls_under_powershell_and_cmd() {
             "{shell:?}: a grant runs"
         );
     }
-    // u35 g13 (Fable r12 Low): with this crate's judge installed, Git Bash and Unix shells reach the
+    // u35 g13: with this crate's judge installed, Git Bash and Unix shells reach the
     // environment check and the call runs.
     super::install_env_judge(super::u35_test_child_judge);
     for shell in [Some(F::GitBash), None] {

@@ -43,7 +43,7 @@ fn validate_structured_output(
         Err(e) => Err(format!("output does not match the required schema: {e}")),
     }
 }
-/// Closes a prompt's hook mark on every way out of it (R-55 (c)).
+/// Closes a prompt's hook mark on every way out of it.
 struct HookTurn<'a>(&'a SessionActor);
 
 impl Drop for HookTurn<'_> {
@@ -232,7 +232,7 @@ fn deadline_passed(
 /// before transport or during subscription authentication, status-less `api`). A provider answer can
 /// arrive with or without a status (a server-sent stream error, an encrypted-content 400, a workflow
 /// child's error), so a status is not required. The runtime limit did not end that request, so it
-/// keeps its cause even when the deadline passed while it was being reported (Astra r2/r3).
+/// keeps its cause even when the deadline passed while it was being reported.
 fn provider_answered(err: &acp::Error) -> bool {
     use fuigo_sampler::SamplingErrorKind as K;
     let data = err.data.as_ref();
@@ -325,7 +325,7 @@ mod runtime_limit_end_tests {
         );
     }
 
-    /// P144 (Astra r2). A failure the provider answered with its own cause (a status it sent, an
+    /// P144. A failure the provider answered with its own cause (a status it sent, an
     /// authentication refusal, a rate limit) keeps that cause even when the deadline has passed by the
     /// time the turn returns: reporting it can take seconds (the failed-event drain), and the limit did
     /// not end that request. A transport failure with no answer (the request's timeout ends at the
@@ -360,7 +360,7 @@ mod runtime_limit_end_tests {
             !ends_at_runtime_limit(true, &unauthorized),
             "a 401 is an authentication refusal"
         );
-        // Astra r3: a provider answer can arrive status-less (a server-sent stream error, an
+        // A provider answer can arrive status-less (a server-sent stream error, an
         // encrypted-content 400, a workflow child's error); it is still the provider's own cause.
         assert!(
             !ends_at_runtime_limit(true, &err(None, K::Api)),
@@ -398,7 +398,7 @@ mod runtime_limit_end_tests {
         }
     }
 
-    /// P144 (Astra r2/r3). The deadline has passed when the process deadline has, or the execution has
+    /// P144. The deadline has passed when the process deadline has, or the execution has
     /// no time left (`remaining_time`: the earlier of its durable deadline and an inherited parent's,
     /// the same bound the transport clamps to).
     #[test]
@@ -663,7 +663,7 @@ impl SessionActor {
                 &serde_json::json!({ "traceparent": tp }),
             );
         }
-        // R-55 (c): a command hook's mark is bound to this prompt, and dropped on every exit that does not reach the
+        // A command hook's mark is bound to this prompt, and dropped on every exit that does not reach the
         // prompt's end (a cancel drops this future, so the guard does it).
         {
             let mut s = self.file_state_tracker.shell_snapshots().lock().await;
@@ -1790,7 +1790,7 @@ impl SessionActor {
         {
             Ok(stop)
         } else if let Some((hook_name, reason)) = prompt_block {
-            // R-55 (c): a blocked prompt never begins (its index is the next prompt's), so its hook marks no prompt.
+            // A blocked prompt never begins (its index is the next prompt's), so its hook marks no prompt.
             self.file_state_tracker
                 .shell_snapshots()
                 .lock()
@@ -1936,9 +1936,9 @@ impl SessionActor {
         // cleanup, so a failure that happened before the deadline keeps its own cause, and every
         // consumer below sees the same result. A typed denial, an execution receipt and a failure the
         // provider answered with its own cause are kept. Either deadline counts: the transport clamps
-        // to the earlier of the process deadline and the execution's durable one (Astra r2).
+        // to the earlier of the process deadline and the execution's durable one.
         // The clocks are read the moment the turn returns, before any await below (the snapshot is a
-        // persistence round trip that can itself cross the deadline, Astra r3).
+        // persistence round trip that can itself cross the deadline).
         let ended_at_ms = chrono::Utc::now().timestamp_millis();
         let limit_passed = deadline_passed(
             runtime_limit_passed(),

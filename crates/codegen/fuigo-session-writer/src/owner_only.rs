@@ -33,7 +33,7 @@ pub fn owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         // O_NOFOLLOW: a link planted at a session file's name is refused (ELOOP), never followed to its target
-        // (audit S12-F7). Only the final component; the session folder itself may live behind a link.
+        // . Only the final component; the session folder itself may live behind a link.
         // O_NONBLOCK: opening a FIFO planted at the name fails (ENXIO) instead of waiting for a reader; on a regular
         // file it changes nothing (review L18).
         options

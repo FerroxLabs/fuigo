@@ -232,7 +232,7 @@ pub(super) fn decline_toast(shown: &str, saved: &Result<(), std::io::Error>) -> 
             "Stopped trusting {shown}. Its hooks no longer run. Sessions already open there keep their other settings until reopened."
         ),
         // The "no" holds only in this pager process; the agent and new sessions decide from the store, so the folder
-        // is still trusted there (Fable r1 M2).
+        // is still trusted there.
         Err(error) => format!(
             "Couldn't save that you stopped trusting {shown} ({error}); the folder is still trusted. Check that your \
              Fuigo home is writable.{}",

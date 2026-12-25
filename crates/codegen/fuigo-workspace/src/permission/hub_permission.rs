@@ -455,7 +455,7 @@ pub(crate) fn hub_input_accesses(input: &fuigo_tools::types::ToolInput) -> Vec<A
                 .flatten()
                 .map(|f| AccessKind::Read(Some(f.path.clone()))),
         ),
-        // A patch is judged by its real targets alone (Astra r3 L), as P184 judges a local one; one that does not
+        // A patch is judged by its real targets alone, as P184 judges a local one; one that does not
         // parse has none and is refused before any access is judged ([`hub_patch_targets`]).
         ToolInput::ApplyPatch(p) => {
             out = match crate::permission::types::apply_patch_edit_targets(&p.patch) {
@@ -510,10 +510,10 @@ pub(crate) struct HubPolicyContext<'a> {
     pub(crate) base_prompt_policy: crate::permission::types::PromptPolicy,
     /// The session's real working directory (path rules and relative paths anchor here).
     pub(crate) cwd: &'a std::path::Path,
-    /// R-145(1): the session's own cwd, whose folder under `<fuigo home>/sessions/` is its own for the session fence
+    /// The session's own cwd, whose folder under `<fuigo home>/sessions/` is its own for the session fence
     /// (`cwd` is the directory this pass judges, which may be a `workdir`).
     pub(crate) session_cwd: &'a std::path::Path,
-    /// R-145(4): where the session's persistent shell starts a command (its last `cd`), when its backend keeps one.
+    /// Where the session's persistent shell starts a command (its last `cd`), when its backend keeps one.
     pub(crate) shell_cwd: Option<&'a std::path::Path>,
     /// The toolset's display cwd ([`fuigo_tools::types::resources::DisplayCwd`]), which the tools resolve model paths
     /// against.
@@ -545,7 +545,7 @@ pub(crate) struct HubPolicyContext<'a> {
     pub(crate) outside: Option<&'a crate::permission::shell_access::OutsideGuard>,
 }
 
-/// R-56(f): the strict outside-write flag (any tier) and its extra roots (user and managed tiers only, `base`), sealed
+/// The strict outside-write flag (any tier) and its extra roots (user and managed tiers only, `base`), sealed
 /// as the local manager seals them, on a guard rooted at the session cwd, so a `workdir` never becomes a root. `None`
 /// when the flag is off.
 pub(crate) fn hub_outside_guard(
@@ -612,7 +612,7 @@ pub(crate) async fn hub_read_spellings(
 /// Whether a config's Read/Grep rules need content searches walked file by file (see
 /// [`HubPolicyContext::walk_searches`]): a patterned ask rule, or a patterned deny rule, except an any-depth `**/...`
 /// deny when the search tool applies the Read-deny excludes itself (ripgrep then never reads those files). A tool that
-/// does not apply them is walked for every patterned deny (Grok #2).
+/// does not apply them is walked for every patterned deny.
 pub(crate) fn hub_searches_need_walk(
     config: &crate::permission::types::PermissionConfig,
     search_excludes_applied: bool,
@@ -633,7 +633,7 @@ pub(crate) fn hub_searches_need_walk(
 /// The directories a content search with `path` could read: the root the search tools resolve
 /// (`resolve_model_path`: `~` expanded, quotes stripped, a relative `/{path}` under the cwd remapped, a display-cwd
 /// path mapped to the real one), and the plain absolute-or-joined root the codex and OpenCode `grep` use. Both are
-/// judged (Grok #1).
+/// judged.
 fn hub_search_roots(path: Option<&str>, ctx: &HubPolicyContext<'_>) -> Vec<std::path::PathBuf> {
     let raw = path.filter(|p| !p.is_empty());
     let joined = match raw {
@@ -671,7 +671,7 @@ fn stricter(a: HubPolicyVerdict, b: HubPolicyVerdict) -> HubPolicyVerdict {
 /// - the shell gate (a Bash ask rule, or a command it cannot clear against the rules) needs approval in every mode,
 ///   as locally; so does a protected path. The hub asserts always-approve per session, so unlike a local
 ///   `--always-approve` it does not waive the protected floor; a protected path is refused under dontAsk and
-///   `alwaysAllow`, as the local manager refuses it (R-147(3));
+///   `alwaysAllow`, as the local manager refuses it;
 /// - under always-approve everything else runs, as locally;
 /// - otherwise an ask rule needs approval; a side-effecting tool (P165) needs approval unless an allow rule names it;
 /// - what the local manager would prompt for by default (no rule, or a broad allow rule the bash floor defers) is
@@ -691,7 +691,7 @@ fn hub_policy_judged(access: &AccessKind, ctx: &HubPolicyContext<'_>) -> (HubPol
     let AccessKind::Grep { path, glob } = access else {
         return (verdict, without_grant);
     };
-    // The search root as the tool resolves it is judged too, not only the literal argument (Grok #1).
+    // The search root as the tool resolves it is judged too, not only the literal argument.
     let roots = hub_search_roots(path.as_deref(), ctx);
     let verdict = roots.iter().fold(verdict, |verdict, root| {
         let resolved = AccessKind::Grep {
@@ -701,7 +701,7 @@ fn hub_policy_judged(access: &AccessKind, ctx: &HubPolicyContext<'_>) -> (HubPol
         stricter(verdict, hub_access_judged(&resolved, ctx).0)
     });
     // A root that only needs approval still has its files walked: a denied descendant must refuse the search, or
-    // approving the prompt would release it (Grok r2).
+    // approving the prompt would release it.
     if !ctx.walk_searches || matches!(verdict, HubPolicyVerdict::Deny(_)) {
         return (verdict, without_grant);
     }
@@ -734,7 +734,7 @@ fn settle_prompt_policy(reason: &'static str, ctx: &HubPolicyContext<'_>) -> Hub
 /// the hub side's agent. Always-approve, an allow rule, `bypassPermissions` and the sandbox card are grants or
 /// overrides (`false`). An approval the hub prompt settles is the user's answer and is not an allow here.
 fn hub_access_judged(access: &AccessKind, ctx: &HubPolicyContext<'_>) -> (HubPolicyVerdict, bool) {
-    // R-56(f): with the strict flag on, a shell or file-tool write outside the working folders is refused before any
+    // With the strict flag on, a shell or file-tool write outside the working folders is refused before any
     // allow, in every mode, exactly as the local manager's guard judges it (S1's own asks stay local).
     if let Some(guard) = ctx.outside {
         use crate::permission::shell_access::{edit_effects, s1_effects};
@@ -849,7 +849,7 @@ fn hub_protected_refusal(
         .then(|| HubPolicyVerdict::Deny(reason.refusal_text()))
 }
 
-/// R-46(7): `f` on its own thread, `None` when it does not finish within `limit`. The thread is left to end on its
+/// `f` on its own thread, `None` when it does not finish within `limit`. The thread is left to end on its
 /// own, as the local helper leaves its blocking task; a thread that cannot start is `None` too (fail closed).
 fn bounded<T: Send + 'static>(
     limit: std::time::Duration,
@@ -883,7 +883,7 @@ fn hub_private_spellings(
         .iter()
         .map(|r| (r.spellings.clone(), r.resolved))
         .collect();
-    // R-27(2): each listed read's opened forms and spellings walked hop by hop (the spellings follow links only to the
+    // Each listed read's opened forms and spellings walked hop by hop (the spellings follow links only to the
     // end, except the reader's look-alike-name fallback, which names the on-disk link itself).
     private.extend(reads.iter().map(|r| {
         let mut walk = vec![
@@ -893,17 +893,17 @@ fn hub_private_spellings(
         walk.extend(r.spellings.iter().map(std::path::PathBuf::from));
         private_hops(&walk, remote)
     }));
-    // R-4: a Grep root and a bare Read path (one `read_spellings` does not list) with symlinks followed.
+    // A Grep root and a bare Read path (one `read_spellings` does not list) with symlinks followed.
     if let Some(roots) = roots {
         private.extend(roots.iter().map(|root| followed_spellings(root)));
         private.push(private_hops(&roots, remote));
     }
     if let Some((path, patch_target)) = edit {
-        // R-46(6): whether an edit target is resolved is the walk's verdict, as in the local helper: a new file in a
+        // Whether an edit target is resolved is the walk's verdict, as in the local helper: a new file in a
         // directory that does not exist yet has no physical path, but the kernel finds nothing either.
         let (mut spellings, _) = EditTargetSpellings::new(cwd, &path).process_private_spellings();
         let mut walk = vec![cwd.join(&path)];
-        // R-4: a single-file Edit also in the form its tool opens (`resolve_model_path`).
+        // A single-file Edit also in the form its tool opens (`resolve_model_path`).
         if !patch_target {
             spellings.extend(edit_model_path_spellings(cwd, display_cwd, &path).0);
             walk.push(resolve_model_path(cwd, display_cwd, &path));
@@ -923,7 +923,7 @@ fn hub_access_judged_in_trusted(
     use crate::permission::types::{Decision, PromptPolicy};
     const DONT_ASK: &str = "denied by prompt policy (tool not pre-approved)";
     use crate::permission::gate_preflight::{EditTargetSpellings, GatePreflight};
-    // W-SEC-20: a process's private files, in every mode and with no policy, before any rule or grant. R-46(7): the
+    // W-SEC-20: a process's private files, in every mode and with no policy, before any rule or grant. the
     // walks run under the local helper's bound; one that does not finish in time is refused as unresolved.
     let roots = match access {
         AccessKind::Grep { path, .. } => Some(hub_search_roots(path.as_deref(), ctx)),
@@ -1056,7 +1056,7 @@ pub(crate) struct HubCallVerdict {
     /// The first access the policy refuses, which refuses the whole call.
     pub(crate) denied: Option<(String, usize)>,
     /// Every access that needs approval (reason, index), each asked for on its own, deduplicated: approving one
-    /// target never releases another (Astra r3 H).
+    /// target never releases another.
     pub(crate) asks: Vec<(&'static str, usize)>,
     /// u35 g9: some access was allowed without a grant ([`hub_access_judged`]), so the call carries
     /// `ApprovedWithoutGrant(true)` to the shell runner. Accesses the hub prompt settles do not count: the user answered.
@@ -1099,7 +1099,7 @@ pub(crate) fn hub_policy_verdict_all(
 
 /// u35 g11 / t4b: one hub-routed call judged in every directory it starts in (the session cwd, and a bash `workdir`,
 /// judged as well as, never instead of, it), each by `verdict_in`: the first refusal refuses the call, and every ask
-/// is asked once. u35 t4b (Grok r3): the call carries "approved without a grant" only when every one of those
+/// is asked once. u35 t4b: the call carries "approved without a grant" only when every one of those
 /// directories is trusted. In one that is not, a shell command runs only on a grant or the user's answer, so that, not
 /// another directory's read-only allow, approved it, and the shell runner must not refuse it afterwards.
 pub(crate) fn hub_verdict_over_run_dirs(
@@ -1129,7 +1129,7 @@ pub(crate) fn hub_verdict_over_run_dirs(
     merged
 }
 
-/// Astra r3 G/J: a content search under a permitted root reads every file below it. Walk what ripgrep would search
+/// A content search under a permitted root reads every file below it. Walk what ripgrep would search
 /// (ripgrep's own walker, with the same `--glob` overrides the search tool passes: the caller's glob and, when the tool
 /// applies them, the Read-deny excludes) and judge every file as a search of it with the policy's own path matcher: a file a deny rule covers refuses the search,
 /// one an ask rule covers needs approval (waived under always-approve, as locally). Hidden files are walked too, which
@@ -1153,7 +1153,7 @@ fn hub_search_scope_verdict_capped(
     walk_cap: usize,
 ) -> HubPolicyVerdict {
     use crate::permission::types::Decision;
-    // Only excludes the search tool itself applies may shrink the walk (Grok #2).
+    // Only excludes the search tool itself applies may shrink the walk.
     let excludes: &[String] = if ctx.search_excludes_applied {
         ctx.search_excludes
     } else {
@@ -1170,7 +1170,7 @@ fn hub_search_scope_verdict_capped(
                 .iter()
                 .try_for_each(|deny| add(&format!("!{deny}")))
         });
-    // A walk that cannot finish cannot show the search reads nothing denied: refuse it (Grok r2).
+    // A walk that cannot finish cannot show the search reads nothing denied: refuse it.
     let Ok(overrides) = added.and_then(|()| overrides.build()) else {
         return HubPolicyVerdict::Deny(
             "the search glob could not be checked against the local Read rules; narrow or fix the glob".to_owned(),
@@ -1195,7 +1195,7 @@ fn hub_search_scope_verdict_capped(
             continue;
         }
         let file = entry.path().to_string_lossy().into_owned();
-        // Judged as the search it is: Grep rules match it, and Read rules match a Grep access too (Grok #4).
+        // Judged as the search it is: Grep rules match it, and Read rules match a Grep access too.
         let searched = AccessKind::Grep {
             path: Some(file.clone()),
             glob: None,
@@ -1222,7 +1222,7 @@ fn hub_search_scope_verdict_capped(
 }
 
 /// Settle every access of one call that needs approval, each on its own prompt and in order; the first refusal
-/// refuses the call (Astra r3 H). `prompt_accesses[i]` is what the prompt shows for `accesses[i]` (the model view).
+/// refuses the call. `prompt_accesses[i]` is what the prompt shows for `accesses[i]` (the model view).
 pub(crate) async fn settle_hub_asks(
     transport: Option<&dyn PermissionHookTransport>,
     asks: &[(&'static str, usize)],
@@ -1256,7 +1256,7 @@ pub(crate) async fn settle_hub_asks_caused(
 ) -> Result<(), (fuigo_tool_runtime::ToolError, DenialCause)> {
     for &(reason, index) in asks {
         let prompt_access = prompt_accesses.get(index).unwrap_or(&accesses[index]);
-        // u35 g9 (Fable r8 Low): a command asked about because of the environment names the variable, as the local
+        // u35 g9: a command asked about because of the environment names the variable, as the local
         // prompt does.
         let note = match (&accesses[index], cwd) {
             (AccessKind::Bash(cmd), Some(cwd)) => {
@@ -1381,7 +1381,7 @@ pub async fn request_permission_via_hub(
     request_permission_via_hub_noted(transport, access, tool_call_id, hook_ask, None).await
 }
 
-/// u35 g9 (Fable r8 Low): the hub prompt's description names the environment variable the command asks because of
+/// u35 g9: the hub prompt's description names the environment variable the command asks because of
 /// (`GIT_ASKPASS` from an editor terminal), as the local prompt's title does.
 pub(crate) fn with_env_steering_description(mut payload: Value, env_var: Option<&str>) -> Value {
     if let (Some(var), Some(Value::String(description))) = (
@@ -1566,7 +1566,7 @@ mod tests {
             }
         }
     }
-    /// P165 (Astra r2 MEDIUM): on the hub path too, a workflow dry run is not gated; a launch, a control op, or
+    /// P165: on the hub path too, a workflow dry run is not gated; a launch, a control op, or
     /// arguments that do not parse are.
     #[test]
     fn hub_leaves_workflow_dry_runs_ungated() {
@@ -2062,7 +2062,7 @@ mod tests {
         }
     }
 
-    /// Astra r1: what the local manager prompts for by default is refused under dontAsk with or without the flag, and a
+    /// What the local manager prompts for by default is refused under dontAsk with or without the flag, and a
     /// broad allow rule the bash floor defers still prompts under the flag; safe commands and reads run.
     #[test]
     fn hub_verdict_follows_local_default_prompts() {
@@ -2131,7 +2131,7 @@ mod tests {
         ));
     }
 
-    /// Astra r2 C: `git status` in a repository whose config runs a program is not a safe command for the hub either.
+    /// `git status` in a repository whose config runs a program is not a safe command for the hub either.
     #[test]
     fn hub_default_prompt_runs_the_ambient_git_scan() {
         use crate::permission::types::PromptPolicy;
@@ -2161,7 +2161,7 @@ mod tests {
         );
     }
 
-    /// Astra r3 H: every access that needs approval is asked for on its own (deduplicated), so approving one target
+    /// Every access that needs approval is asked for on its own (deduplicated), so approving one target
     /// never releases another.
     #[test]
     fn hub_verdict_all_asks_for_every_target() {
@@ -2186,7 +2186,7 @@ mod tests {
         );
     }
 
-    /// Astra r3 L: a parsed patch is judged by its real targets, without the `Edit("apply_patch")` sentinel.
+    /// A parsed patch is judged by its real targets, without the `Edit("apply_patch")` sentinel.
     #[test]
     fn parsed_patch_is_judged_by_its_targets_alone() {
         let input = fuigo_tools::types::ToolInput::ApplyPatch(
@@ -2213,7 +2213,7 @@ mod tests {
         );
     }
 
-    /// Astra r3 G/J: a content search is judged by every file it would read, with the policy's own matcher: an
+    /// A content search is judged by every file it would read, with the policy's own matcher: an
     /// absolute Read deny the ripgrep excludes cannot express refuses it; a Read ask rule needs approval; files the
     /// excludes already remove do not count.
     #[test]
@@ -2287,7 +2287,7 @@ mod tests {
         c.search_excludes = &excludes;
         c.search_excludes_applied = true;
         assert_eq!(hub_policy_verdict(&search, &c), HubPolicyVerdict::Allow);
-        // Grok #2: a search tool that does not apply the excludes is walked for an any-depth deny too, without them.
+        // A search tool that does not apply the excludes is walked for an any-depth deny too, without them.
         assert!(hub_searches_need_walk(&any_depth_config, false));
         c.search_excludes_applied = false;
         assert!(
@@ -2296,7 +2296,7 @@ mod tests {
         );
     }
 
-    /// Grok #1: the search root is judged where the tools resolve it: `~` expanded, and a relative path that is the
+    /// The search root is judged where the tools resolve it: `~` expanded, and a relative path that is the
     /// absolute path missing its leading slash mapped back under the cwd.
     #[test]
     fn hub_search_roots_resolve_like_the_search_tools() {
@@ -2344,7 +2344,7 @@ mod tests {
         ));
     }
 
-    /// Grok r2 HIGH: a root that only needs approval (a broad ask rule) does not skip the walk: a denied descendant
+    /// A root that only needs approval (a broad ask rule) does not skip the walk: a denied descendant
     /// still refuses the search, so approving the prompt cannot release it.
     #[test]
     fn hub_grep_root_ask_does_not_skip_an_absolute_descendant_deny() {
@@ -2387,7 +2387,7 @@ mod tests {
         );
     }
 
-    /// Grok r2 MEDIUM: a walk that cannot finish (past the cap, or a glob it cannot parse) refuses the search; only a
+    /// A walk that cannot finish (past the cap, or a glob it cannot parse) refuses the search; only a
     /// finished walk that meets an ask rule needs approval.
     #[test]
     fn hub_search_walk_that_cannot_finish_refuses() {
@@ -2419,7 +2419,7 @@ mod tests {
         );
     }
 
-    /// Grok #4: the walk judges each file as a search of it, so Grep rules apply (and Read rules still do).
+    /// The walk judges each file as a search of it, so Grep rules apply (and Read rules still do).
     #[test]
     fn hub_search_walk_applies_grep_rules() {
         let dir = tempfile::tempdir().unwrap();
@@ -2529,7 +2529,7 @@ mod tests {
         );
     }
 
-    /// u35 g9 (Fable r8 High, hub path): a hub-routed call carries whether it was approved without a grant. A command
+    /// u35 g9 (hub path): a hub-routed call carries whether it was approved without a grant. A command
     /// the read-only lists approve carries `true`, so the shell runner judges its environment; one approved by
     /// always-approve, an allow rule, `bypassPermissions` or the sandbox card carries `false` and is never refused for
     /// its environment.
@@ -2570,7 +2570,7 @@ mod tests {
         );
     }
 
-    /// u35 t4b (Grok r3 Medium): a hub call whose session cwd R is trusted and whose `workdir` U is not. `ls` asks
+    /// u35 t4b: a hub call whose session cwd R is trusted and whose `workdir` U is not. `ls` asks
     /// (judged in U), and the call does not carry "approved without a grant" from R's read-only allow: the user's answer
     /// approved it, so the shell runner, which refuses an ungranted command outside a trusted folder, lets it run. A
     /// call whose every directory is trusted still carries it (the runner still judges its environment).
@@ -2607,7 +2607,7 @@ mod tests {
         );
     }
 
-    /// u35 g9 (Fable r8 Low): a hub prompt for a command asked about because of the environment names the variable,
+    /// u35 g9: a hub prompt for a command asked about because of the environment names the variable,
     /// as the local prompt does; a command the environment does not steer gets no note.
     #[test]
     fn u35_g9_hub_prompt_names_the_steering_variable() {
@@ -2805,7 +2805,7 @@ mod tests {
         }
     }
 
-    /// Grok #8: every ask of a call is settled: approving the first does not release the second.
+    /// Every ask of a call is settled: approving the first does not release the second.
     #[tokio::test]
     async fn settle_hub_asks_settles_every_ask() {
         use fuigo_tool_runtime::ToolErrorKind;
@@ -2996,7 +2996,7 @@ mod tests {
         );
     }
 
-    /// R-46(7): the hub's private check is bounded. Not testable through a real walk (it needs a stalled mount), so
+    /// The hub's private check is bounded. Not testable through a real walk (it needs a stalled mount), so
     /// the bound itself is pinned with a short limit.
     #[test]
     fn hub_private_check_is_bounded() {
@@ -3007,7 +3007,7 @@ mod tests {
         assert_eq!(bounded(std::time::Duration::from_secs(5), || 7), Some(7));
     }
 
-    /// R-46(6): whether a hub Edit target is resolved is the walk's verdict, as in the local helper. A target the
+    /// Whether a hub Edit target is resolved is the walk's verdict, as in the local helper. A target the
     /// symlink resolver cannot finish but the kernel cannot open either (`ok.txt/f.txt` under a file: `ENOTDIR`), or a
     /// new file in a directory that does not exist yet, is judged like a new file, not refused as unresolved; as a
     /// single-file edit and as a patch target.
@@ -3041,7 +3041,7 @@ mod tests {
         }
     }
 
-    /// R-46(2): a hub file-tool edit of `.git/config` needs approval even under always-approve; a hub `git config`
+    /// A hub file-tool edit of `.git/config` needs approval even under always-approve; a hub `git config`
     /// command does not.
     #[test]
     fn hub_git_config_edit_is_protected_but_the_command_is_not() {
@@ -3069,7 +3069,7 @@ mod tests {
         );
     }
 
-    /// R-56(f): with `blockWritesOutsideWorkingDirectories` on, a hub-routed shell write or Edit outside the working
+    /// With `blockWritesOutsideWorkingDirectories` on, a hub-routed shell write or Edit outside the working
     /// folders is refused under always-approve and `bypassPermissions`; the roots stay anchored at the session cwd
     /// when the call runs in another `workdir`. Writes inside and `git config` are unchanged.
     #[test]
@@ -3389,7 +3389,7 @@ mod tests {
         }
     }
 
-    /// R-4: a hub Grep root and a bare hub Read path are judged with symlinks followed, and a single-file Edit in the
+    /// A hub Grep root and a bare hub Read path are judged with symlinks followed, and a single-file Edit in the
     /// form the edit tools open (`~` is the home), so neither a link nor a `~` folder in the cwd hides `/proc/self`.
     #[cfg(target_os = "linux")]
     #[test]
@@ -3418,7 +3418,7 @@ mod tests {
         assert!(!denied(&AccessKind::Edit("~/new.txt".to_owned())));
     }
 
-    /// R-27(2) (Astra High): a hub read (listed and bare), grep root and edit through a link is judged at every hop,
+    /// A hub read (listed and bare), grep root and edit through a link is judged at every hop,
     /// so `key -> /proc/self/fd/N`, whose end is an ordinary (or unlinked) file, is refused even under always-approve.
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -3460,7 +3460,7 @@ mod tests {
         }
     }
 
-    /// R-27(2): a hub read the Fuigo reader resolves by a look-alike name to a link is judged at every hop.
+    /// A hub read the Fuigo reader resolves by a look-alike name to a link is judged at every hop.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn hub_look_alike_name_link_is_refused() {
@@ -3659,7 +3659,7 @@ mod tests {
         );
     }
 
-    /// R-145(2): a hub write into another session's folder under `alwaysAllow` (prompt policy Allow) is refused, as the
+    /// A hub write into another session's folder under `alwaysAllow` (prompt policy Allow) is refused, as the
     /// local manager refuses it, in a trusted and an untrusted folder; always-approve asks; its own folder is unchanged.
     #[test]
     fn sessfence_r145_hub_always_allow_refuses_another_session() {
@@ -3673,7 +3673,7 @@ mod tests {
         let write = AccessKind::Bash(format!("echo x > '{}'", other.join("new.txt").display()));
         for dir in [trusted.path(), untrusted.path()] {
             let own = sessions.join(fuigo_config::encode_cwd_dirname(&dir.to_string_lossy()));
-            // R-147(1): a fence hit that also has an older protected reason is refused the same way.
+            // A fence hit that also has an older protected reason is refused the same way.
             let mixed = [
                 format!("echo x > '{}'", other.join("permission.toml").display()),
                 format!(
@@ -3754,7 +3754,7 @@ mod tests {
                 "git config core.hooksPath /tmp/evil-hooks".into(),
                 R::Sensitive,
             ),
-            // Control: a literal fence hit, already refused since SESSFENCE (R-145(2)).
+            // Control: a literal fence hit, already refused since SESSFENCE.
             (
                 format!("echo x > '{}'", other.join("new.txt").display()),
                 R::OtherSession,
@@ -3836,7 +3836,7 @@ mod tests {
         );
     }
 
-    /// R-147(3): a pinned launch policy file is never the agent's to edit on the hub either, in every mode, as the local
+    /// A pinned launch policy file is never the agent's to edit on the hub either, in every mode, as the local
     /// manager hard-refuses it (`a_pinned_policy_file_is_never_editable`).
     #[test]
     fn hubparity_r147_pinned_launch_policy_is_refused_in_every_mode() {
@@ -3899,7 +3899,7 @@ mod tests {
         );
     }
 
-    /// R-147(3): the fail-closed `Sensitive` refusal says it cannot tell where the command writes, not "protected file".
+    /// The fail-closed `Sensitive` refusal says it cannot tell where the command writes, not "protected file".
     #[test]
     fn hubparity_sensitive_refusal_text_is_not_a_protected_file() {
         let text = crate::permission::ProtectedEditReason::Sensitive.refusal_text();

@@ -452,7 +452,7 @@ mod tests {
         );
     }
 
-    /// P181 (Grok round): the transcript view serializes a rendered cell buffer straight to ANSI text, so a hidden
+    /// P181: the transcript view serializes a rendered cell buffer straight to ANSI text, so a hidden
     /// character in a block must not survive into the bytes.
     #[test]
     fn transcript_ansi_never_carries_a_hidden_character() {

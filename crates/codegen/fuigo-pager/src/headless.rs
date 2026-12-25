@@ -1022,7 +1022,7 @@ impl HeadlessEmitter {
         }
         let Some(meta) = meta else { return };
         if let Some(err) = meta.get("structuredOutputError").and_then(|v| v.as_str()) {
-            // P149 (S8, Astra r3 #1): a schema-validation error quotes the rejected value, and it rides an `Ok`
+            // P149 (S8): a schema-validation error quotes the rejected value, and it rides an `Ok`
             // reply the ACP reply-rail scrub never sees; it is printed on the terminal document, so scrub it here.
             self.structured_output = Some(Err(fuigo_telemetry::sent_credentials::scrub_owned(
                 err.to_string(),
@@ -1147,7 +1147,7 @@ impl HeadlessEmitter {
         request_id: &str,
         error: Option<&str>,
     ) {
-        // P149 (S8, Astra r2): the run-level error folded into the terminal document is an error output too.
+        // P149 (S8): the run-level error folded into the terminal document is an error output too.
         let scrubbed = error.map(fuigo_telemetry::sent_credentials::scrub);
         let error = scrubbed.as_deref();
         self.terminal_emitted = true;
@@ -2021,7 +2021,7 @@ fn headless_materialize_ctx<'a>(
 /// `--permission-mode plan` has no headless meaning. Plan mode ends with `exit_plan_mode`, which waits for a person to
 /// approve the plan, and a headless run has nobody to ask. Running in some other mode instead would quietly give the
 /// caller something they did not ask for, so the flag is refused up front, before the agent starts.
-/// R-106 (2): the `--permission-mode` flag as the CLI hint the session stores (`agent` and headless both set it).
+/// The `--permission-mode` flag as the CLI hint the session stores (`agent` and headless both set it).
 pub fn parse_permission_mode_flag(
     flag: Option<&str>,
 ) -> Result<Option<fuigo_agent::config::PermissionMode>> {
@@ -3170,7 +3170,7 @@ fn finish_turn(
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
                 if emitter.format != OutputFormat::Plain && answer_completed {
-                    // P195 (K25, Grok r1): the answer COMPLETED and its spend then reached the goal's budget. The run
+                    // P195 (K25): the answer COMPLETED and its spend then reached the goal's budget. The run
                     // still ends with exit 3, but its one terminal document is the normal result carrying the answer
                     // and the typed denial, as on the timeout path: never the `type:error` document without the text.
                     if emitter.parse_structured_output
@@ -3190,7 +3190,7 @@ fn finish_turn(
                         };
                     }
                     if emitter.format == OutputFormat::StreamingMessagesJson {
-                        // Grok r2: the Messages stream has no `permissionDenied` field, so the one `result`
+                        // The Messages stream has no `permissionDenied` field, so the one `result`
                         // line is the denial: `is_error`, `errors[]` the agent's text (as the no-answer path),
                         // `stop_reason` null (empty), and `result` still the answer.
                         let text = fuigo_shell::sampling::error::acp_error_text(&err);
@@ -3201,7 +3201,7 @@ fn finish_turn(
                 } else if emitter.format != OutputFormat::Plain {
                     emitter.on_error(&fuigo_shell::sampling::error::acp_error_text(&err), None);
                 } else {
-                    // P188 (Astra r1): the reply text held for the response still reaches stdout
+                    // P188: the reply text held for the response still reaches stdout
                     emitter.flush_plain_pending();
                 }
                 return Ok(TurnStop::BudgetDenied(rule));

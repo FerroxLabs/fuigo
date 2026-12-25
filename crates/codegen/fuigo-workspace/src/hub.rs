@@ -855,7 +855,7 @@ async fn enforce_hub_policy_inner(
     // session cwd, so the call must pass in both.
     let mut cwds = vec![session_cwd.clone()];
     cwds.extend(facts.exec_cwd.filter(|w| *w != cwds[0]));
-    // R-145(4): a persistent shell starts a command where its last `cd` left it; the session fence judges it there too.
+    // A persistent shell starts a command where its last `cd` left it; the session fence judges it there too.
     let shell_cwd = if judged
         .iter()
         .any(|a| matches!(a, crate::permission::AccessKind::Bash(_)))
@@ -1171,7 +1171,7 @@ impl ToolServerHandler for SessionRoutedToolHandler {
                 .unwrap_or_default(),
             None => accesses.clone(),
         };
-        // A bash `workdir` (after renames, Grok #3) is where the command runs: judge it there too, resolved the way
+        // A bash `workdir` is where the command runs: judge it there too, resolved the way
         // the OpenCode bash resolves it (absolute, or under the session cwd).
         let exec_cwd = input.workdir.map(|w| session.cwd().join(w));
         let display_cwd = toolset
@@ -1286,7 +1286,7 @@ impl ToolServerHandler for SessionRoutedToolHandler {
         );
         tracker.tool_call_started(&call_id, self.name(), hub_session.as_deref());
         // Search tools skip what Read rules deny (grep under a permitted root), as in a local session. The policy's
-        // globs ride on this call only (Grok #9): nothing shared is written, so a concurrent call cannot replace them.
+        // globs ride on this call only: nothing shared is written, so a concurrent call cannot replace them.
         let tracker = self.workspace.shared.activity_tracker.clone();
         let name = self.name().to_owned();
         let session_label = session_id.to_owned();

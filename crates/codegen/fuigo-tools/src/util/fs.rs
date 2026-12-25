@@ -385,7 +385,7 @@ mod tests {
         assert!(result.is_none());
     }
 
-    /// R-186: the look-alike fallback runs on every read of a missing name, and a listing of a huge parent directory
+    /// The look-alike fallback runs on every read of a missing name, and a listing of a huge parent directory
     /// outlasted the permission check's 5 s, which then refused the read. A name that cannot have a look-alike never
     /// lists its parent.
     #[tokio::test]

@@ -161,7 +161,7 @@ for fault_case in launcher-changed:"launcher bin/fuigo-bootstrap.js differs" lau
     env PATH="$WORK/shim-meta-$label:$PATH" "$HERE/registry-release-inputs.sh" "$VERSION" "$WORK/meta-$label/bin" "$WORK/meta-$label/npm"
 done
 
-# audit S8-F7: registry bytes are checked for the release signature identity, and the manifest's
+# Registry bytes are checked for the release signature identity, and the manifest's
 # sourceCommit is the stamp read from the binaries, not this run's commit.
 refuses "refuses unsigned macOS and Windows registry binaries" "not signed with the release identity" \
   env -u FUIGO_ALLOW_UNSIGNED "$HERE/registry-release-inputs.sh" "$VERSION" "$WORK/unsigned/bin" "$WORK/unsigned/npm"

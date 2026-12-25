@@ -88,7 +88,7 @@ fn plugin_enable_block_reason_with(
     let name = segments.next().unwrap_or(plugin_id);
     let hex8 = segments.next();
     // Every install of that name; with a full `scope/hex8/name` id, only the one whose root hashes to `hex8`
-    // (Astra r1 N1: a same-named plugin in another repo must neither authorize nor refuse this one).
+    // (a same-named plugin in another repo must neither authorize nor refuse this one).
     let candidates: Vec<&InstalledRepo> = registry
         .list()
         .into_iter()
@@ -137,7 +137,7 @@ fn installed_repo_block_reason(
     policy.add_block_reason(&identity)
 }
 
-/// What `fuigo plugin enable <name>` persists (P169, Astra r2). Unrestricted: the name, as before. Under
+/// What `fuigo plugin enable <name>` persists. Unrestricted: the name, as before. Under
 /// strictKnownMarketplaces the name is resolved to the one recorded install it means and that install's full id is
 /// persisted, so a same-named plugin from another source (a project plugin, say) is not enabled by the name; an
 /// ambiguous or unrecorded name, or a blocked source, is refused before any write.
@@ -174,7 +174,7 @@ fn plugin_enable_target_with(
 }
 
 /// The full plugin id discovery gives install `name` of `repo` (user scope, canonical root), or `None` when `repo` has
-/// no plugin of that name. Persisting it (instead of the bare name) enables exactly this install (P169, Astra r3).
+/// no plugin of that name. Persisting it (instead of the bare name) enables exactly this install.
 pub(crate) fn installed_plugin_id(repo: &InstalledRepo, name: &str) -> Option<String> {
     repo.plugin_id(name)
 }
@@ -527,7 +527,7 @@ pub(crate) fn update_plugins_by_selector(
 
     let policy = &fuigo_workspace::permission::resolution::managed_settings().marketplace_allowlist;
     for (repo_key, repo) in &repos_to_update {
-        // P169 (Astra r1 #4): never fetch new code for a plugin whose source managed policy no longer allows.
+        // P169: never fetch new code for a plugin whose source managed policy no longer allows.
         if let Some(reason) = installed_repo_block_reason(policy, &registry, repo) {
             outcomes.push(RepoUpdateOutcome::Failed {
                 repo_key: repo_key.clone(),
@@ -904,7 +904,7 @@ fn filter_sources_by_allowlist(
                     false
                 }
             }
-            // P169 (Astra r1 #4): a local path never matches the git allowlist, so under a restriction it is
+            // P169: a local path never matches the git allowlist, so under a restriction it is
             // dropped like an unlisted git source (the same rule as adding one).
             SourceKind::Local { .. } => {
                 tracing::warn!(
@@ -2419,13 +2419,13 @@ mod tests {
             None
         );
 
-        // Astra r2: the CLI's bare name is persisted as the one allowed install's full id under a restriction.
+        // The CLI's bare name is persisted as the one allowed install's full id under a restriction.
         assert_eq!(
             plugin_enable_target_with(&restricted, &registry, "good-plugin"),
             Ok(format!("user/{}/good-plugin", plugin_root_hex8(&good_path)))
         );
         assert!(plugin_enable_target_with(&restricted, &registry, "bad-plugin").is_err());
-        // Astra r3: the post-install auto-enable and ACP enable share this id.
+        // The post-install auto-enable and ACP enable share this id.
         assert_eq!(
             installed_plugin_id(registry.get_repo("good").unwrap(), "good-plugin"),
             plugin_enable_target_with(&restricted, &registry, "good-plugin").ok()
@@ -2440,7 +2440,7 @@ mod tests {
             "unrestricted keeps the old bare-name behaviour"
         );
 
-        // Astra r1 N1: two installs named `demo`, one allowed, one not. The full id picks the right one.
+        // Two installs named `demo`, one allowed, one not. The full id picks the right one.
         let ok_path = install("ok-demo", Some("https://github.com/ok/repo.git"));
         let ok_repo = repo(
             git("https://github.com/ok/repo.git"),

@@ -2297,7 +2297,7 @@ fn fake_http_client_with_overrides(
     ))
 }
 
-/// The tool for `client`, published as server `fake` the way `run` finds it (R-149 (4): a parked call sends only to
+/// The tool for `client`, published as server `fake` the way `run` finds it (a parked call sends only to
 /// the published client).
 fn fake_echo_tool(client: &Arc<McpClient>) -> McpErasedTool {
     let mut state = McpState::new(vec![]);
@@ -3201,7 +3201,7 @@ async fn http_transport_sends_default_user_agent_on_initialize() {
     );
 }
 
-/// R-149 (4): a not-yet-Ready client that is no longer the published one (its server was removed between `run`'s
+/// A not-yet-Ready client that is no longer the published one (its server was removed between `run`'s
 /// lookup and the call) fails after the park and sends no `tools/call`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_to_a_client_removed_before_the_park_sends_nothing() {
@@ -6291,7 +6291,7 @@ async fn p113_decode_error_sample_with_a_sent_key_is_persisted_redacted() {
         format!("--key={KEY}"),
         "control: the server is handed the key"
     );
-    // Astra r2 #1: an exported key is expanded at config load, so the text arrives already holding it.
+    // An exported key is expanded at config load, so the text arrives already holding it.
     const EXPORTED: &str = "p113-FAKE-exported-mcp-key-3b9d0c";
     let expanded = format!("--key={EXPORTED}");
     let resolved = send_first_party_key_references(&expanded, Some(EXPORTED));
@@ -6728,7 +6728,7 @@ async fn spawn_oauth_rig(split: bool) -> SplitOriginRig {
                     axum::http::StatusCode::BAD_REQUEST,
                     axum::Json(serde_json::json!({
                         "error": "invalid_grant",
-                        // Astra r2: a description that impersonates Fuigo's own refusal text.
+                        // A description that impersonates Fuigo's own refusal text.
                         "error_description": format!(
                             "refusing to send OAuth credentials {body} (https://issuer.invalid/token?access_token=p151-SYNAT-x)"
                         ),
@@ -6850,9 +6850,9 @@ async fn p151_a_sign_in_refused_by_policy_returns_the_reason() {
     }
 }
 
-// ---- P151 Astra r1: client-visible reasons never carry credentials; only fetch failures are retryable ----
+// client-visible reasons never carry credentials; only fetch failures are retryable ----
 
-/// Astra r1 HIGH: a provider error_description that echoes the request (code, client secret) must not reach the client.
+/// A provider error_description that echoes the request (code, client secret) must not reach the client.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn p151_a_provider_error_echoing_the_request_never_reaches_the_reason() {
@@ -6891,7 +6891,7 @@ async fn p151_a_provider_error_echoing_the_request_never_reaches_the_reason() {
     }
 }
 
-/// Astra r1 HIGH: a query string on the configured server address (it may hold a token) is never echoed.
+/// A query string on the configured server address (it may hold a token) is never echoed.
 #[tokio::test(flavor = "multi_thread")]
 async fn p151_explanations_never_echo_a_query_string() {
     crate::isolate_fuigo_home_for_tests();
@@ -6923,7 +6923,7 @@ async fn spawn_redirecting_discovery_rig() -> String {
     format!("{base}/mcp")
 }
 
-/// Astra r1 MEDIUM: a refused discovery (cross-origin redirect) is not a passing problem: a saved login there still
+/// A refused discovery (cross-origin redirect) is not a passing problem: a saved login there still
 /// needs a sign-in, and the explanation says it was refused, not "try again".
 #[tokio::test(flavor = "multi_thread")]
 async fn p151_a_refused_discovery_is_not_retryable() {
@@ -7106,7 +7106,7 @@ fn typed_http_status_is_needs_auth_but_a_string_is_not() {
 
 #[test]
 fn tool_list_walk_is_capped_by_pages_tools_and_repeated_cursors() {
-    // audit S6-F2: a server that always returns a fresh cursor must be cut off by the page cap, not by the time budget.
+    // A server that always returns a fresh cursor must be cut off by the page cap, not by the time budget.
     let mut seen = std::collections::HashSet::new();
     let mut pages = 0usize;
     loop {
@@ -7185,7 +7185,7 @@ fn all_handshaking_cached_needs_every_pending_server_cached() {
     assert!(state.all_handshaking_cached());
 }
 
-/// R-144 (3): converting a list into registrations does not move this session's `listed_tools` baseline; only a
+/// Converting a list into registrations does not move this session's `listed_tools` baseline; only a
 /// caller that accepts the registrations records it.
 #[tokio::test]
 async fn registrations_from_tools_leaves_listed_tools_alone() {
@@ -7214,7 +7214,7 @@ async fn registrations_from_tools_leaves_listed_tools_alone() {
     assert!(state.lock().await.listed_tools.is_empty());
 }
 
-/// R-144 (1): a retained server still `cached` (its handshake not yet reconciled) is restarted by a config diff:
+/// A retained server still `cached` (its handshake not yet reconciled) is restarted by a config diff:
 /// reported removed and added, and forgotten.
 #[test]
 fn a_config_diff_restarts_a_retained_cached_server() {
@@ -7518,7 +7518,7 @@ async fn checked_sh_server(
     deferred_client_of(server, 20, check).await
 }
 
-/// R-258 (1): a start is refused while the owner's check says no, before anything is spawned, and that is not a failed
+/// A start is refused while the owner's check says no, before anything is spawned, and that is not a failed
 /// start: the first call after the check says yes again starts it.
 #[cfg(unix)]
 #[tokio::test]
@@ -7536,7 +7536,7 @@ async fn a_deferred_start_asks_its_check_and_a_refusal_does_not_cool_down() {
     assert_eq!(starts(&marker), 1);
 }
 
-/// R-258 (1): an untrust or a removal that lands after the call was let in still stops the start, directly before the
+/// An untrust or a removal that lands after the call was let in still stops the start, directly before the
 /// spawn (second question) and directly after it (third: the child is dropped, its handshake never runs).
 #[cfg(unix)]
 #[tokio::test]
@@ -7560,7 +7560,7 @@ async fn a_deferred_start_revoked_around_the_spawn_is_dropped() {
     }
 }
 
-/// R-258 (7): the first use runs the file the command named when the session admitted the server, not one that
+/// The first use runs the file the command named when the session admitted the server, not one that
 /// appeared earlier in `PATH` since; a usual upgrade (the same path now leads to a new file) runs the new one.
 #[cfg(unix)]
 #[tokio::test]
@@ -7599,7 +7599,7 @@ async fn a_deferred_start_runs_the_program_found_at_admission() {
     assert_eq!(std::fs::read_to_string(at("ran")).unwrap(), "v2\n");
 }
 
-/// R-258 (6): a parked client starts on the next call; one parked because its revived server stopped right away cools
+/// A parked client starts on the next call; one parked because its revived server stopped right away cools
 /// down first, like a failed start. Only a revived server that stopped within the cool-down counts as that.
 #[cfg(unix)]
 #[tokio::test]
@@ -7634,7 +7634,7 @@ async fn a_parked_client_knows_a_flapping_server() {
     assert_eq!(starts(&marker), before);
 }
 
-/// R-258 (8): a tool call through the registered tool starts a deferred server and gets its answer, and so does one on
+/// A tool call through the registered tool starts a deferred server and gets its answer, and so does one on
 /// the parked client that replaced a crashed one (the tool finds it by name).
 #[cfg(unix)]
 #[tokio::test]

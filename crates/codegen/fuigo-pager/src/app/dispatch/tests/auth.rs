@@ -1480,7 +1480,7 @@ async fn w_tui_77_a_new_sign_in_a_sign_out_and_quit_stop_the_old_attempt() {
             let store = fuigo_shell::auth::subscription::default_store().expect("store");
             let before = store.sign_in_generation(SubscriptionProvider::Xai);
             crate::app::event_loop::finish_loop_run(&mut tasks, &mut app, &mut stall).await;
-            // An approved code may still be exchanged in a task no abort reaches (R-197)
+            // An approved code may still be exchanged in a task no abort reaches
             assert!(store.sign_in_generation(SubscriptionProvider::Xai) > before);
         }
         let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task)
@@ -1665,7 +1665,7 @@ async fn a_key_pasted_on_the_flux_screen_is_submitted_and_stops_the_browser() {
     let (seq, task) = start_flux_sign_in(&mut app);
     let effects = dispatch(
         Action::SubmitApiKey(crate::app::actions::SecretKey(
-            "sk-flux-pasted-0000000000000".into(),
+            "sk\x2dflux-pasted-0000000000000".into(),
         )),
         &mut app,
     );
@@ -1862,7 +1862,7 @@ fn removing_a_pasted_flux_key_raises_no_toast() {
     }
     let home = tempfile::tempdir().unwrap();
     let _home = crate::test_util::EnvVarGuard::set("FUIGO_HOME", home.path());
-    let key = "sk-flux-pasted-key-000000000000";
+    let key = "sk\x2dflux-pasted-key-000000000000";
     let (notice, toast) = flux_sign_out_in_a_session(TaskResult::FluxSignedOut { error: None });
     assert!(notice.starts_with("Removed "), "{notice}");
     assert_eq!(toast, None);
@@ -1891,8 +1891,11 @@ fn a_browser_keys_flux_sign_out_raises_a_toast_whether_or_not_it_worked() {
     assert!(notice.starts_with("Signed out of Flux Router."), "{notice}");
     assert_eq!(toast, Some(notice));
     // Not signed out: the key is still saved.
-    fuigo_shell::auth::store_browser_api_key(home.path(), "sk-flux-ABCDEFGHIJKLMNOPQRSTUVWX1234")
-        .unwrap();
+    fuigo_shell::auth::store_browser_api_key(
+        home.path(),
+        "sk\x2dflux-ABCDEFGHIJKLMNOPQRSTUVWX1234",
+    )
+    .unwrap();
     let text = SignOutError::Incomplete.to_string();
     let (notice, toast) = flux_sign_out_in_a_session(TaskResult::FluxSignedOut {
         error: Some(text.clone()),

@@ -1,4 +1,4 @@
-//! P133 (Astra r2): `workspace.configure_mcp` hands fuigo-mcp servers a hub client chose; they may not name the saved
+//! P133: `workspace.configure_mcp` hands fuigo-mcp servers a hub client chose; they may not name the saved
 //! API key. Red first.
 
 use super::refuse_saved_key_in_configured_servers;

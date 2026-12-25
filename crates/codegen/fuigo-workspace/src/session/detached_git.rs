@@ -1,4 +1,4 @@
-//! Starts a snapshot's git in its own session through `posix_spawn` (R-432).
+//! Starts a snapshot's git in its own session through `posix_spawn`.
 //!
 //! `fuigo_tty_utils::detach_std_command` asks for the new session in a `pre_exec` hook, which makes std use `fork`. A fork
 //! copies the page tables of the whole process and holds the allocator's locks meanwhile, and every turn starts several

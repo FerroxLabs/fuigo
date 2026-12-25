@@ -104,7 +104,7 @@ impl SessionActor {
                     .unwrap_or_default();
 
                 let num_shell_windows = file_meta.map_or(0, |m| m.num_shell_windows);
-                // No window, or one that only partly knows the prompt (R-42 (6), (7)).
+                // No window, or one that only partly knows the prompt ((7)).
                 let shell_unknown = file_meta
                     .is_some_and(|m| m.shell_ran && (num_shell_windows == 0 || m.shell_partial));
                 RewindPointInfo {
@@ -313,12 +313,12 @@ impl SessionActor {
         > = std::collections::HashMap::new();
         // Shell-made changes (F3 §3.4): restored from the workspace tree snapshots, planned here, read-only.
         let mut shell = ShellRewindPlan::default();
-        // What each file-tool target's newest write left there (R-42).
+        // What each file-tool target's newest write left there.
         let mut identities: HashMap<FlexiblePath, Option<FileIdentity>> = HashMap::new();
-        // R-55: file-tool targets restored as 1.0.50, with no identity check (a legacy record, or one the backend
+        // File-tool targets restored as 1.0.50, with no identity check (a legacy record, or one the backend
         // could not report).
         let mut unchecked: Vec<String> = Vec::new();
-        // R-71 (1): per file-tool target with a before-image (and not marked unknown by an undone window), the bytes
+        // Per file-tool target with a before-image (and not marked unknown by an undone window), the bytes
         // the tool's newest write left there.
         let mut tool_after: HashMap<FlexiblePath, String> = HashMap::new();
 
@@ -371,7 +371,7 @@ impl SessionActor {
             }
 
             identities = file_tool_identities(&all_points);
-            // Fable R4 M3: a device number can change across a remount or a reboot. The same inode on another device is
+            // A device number can change across a remount or a reboot. The same inode on another device is
             // checked as a legacy record: restored as 1.0.50 and listed as not checked.
             for (path, id) in identities.iter_mut() {
                 if let Some(FileIdentity::Object { dev, ino, link }) = *id
@@ -792,7 +792,7 @@ impl SessionActor {
         // Execute file revert. A file that cannot be restored or deleted is reported, never counted as reverted (DI-02).
         let mut reverted_files = Vec::new();
         let mut failed_files: Vec<(String, String)> = Vec::new();
-        // R-65 (1): what the writes below left at the file-tool targets, for the saved points.
+        // What the writes below left at the file-tool targets, for the saved points.
         let mut rewound = Vec::new();
         // The copies saved before the rewind changed anything, for undo.
         let mut copies = SavedFirst::default();
@@ -817,7 +817,7 @@ impl SessionActor {
             moved.extend(copies.changed_since(&delete_paths).await);
             shell.keep_changed(&moved);
             let mut shell_done = shell.restore(false).await;
-            // Grok R4 M: a shell delete the restore kept (R-23) leaves what is below it as it is: a file-tool target
+            // A shell delete the restore kept leaves what is below it as it is: a file-tool target
             // there is a not-restored line, as the preview's unknown conflict said, never a failure.
             let kept: HashSet<String> = shell
                 .not_restored
@@ -849,13 +849,13 @@ impl SessionActor {
             // R-71 (2), (3): a target with a known identity is staged (its temp written, not yet renamed); what each
             // staged file will leave at its path is saved before any of them replaces its path.
             let mut staged = Vec::new();
-            // What each restore write or delete left at its path, from the write itself (R-71 (2)).
+            // What each restore write or delete left at its path, from the write itself.
             let mut left: Vec<(std::path::PathBuf, FileIdentity)> = Vec::new();
             for (rel_path, content) in files_to_revert {
                 let expected = identities.get(&rel_path).copied().flatten();
                 let known = shell.saw_known(&rel_path, &cwd);
                 let saw = known || held.contains(&rel_path);
-                // Legacy records (R-42 (4)); an identity decides the rest, checked again now the shell deletes ran.
+                // Legacy records; an identity decides the rest, checked again now the shell deletes ran.
                 let refused = if expected.is_none() && shell.through_link(&rel_path, &cwd) {
                     Some(LINK_NOW)
                 } else if !identity_holds(expected, &rel_path, &cwd, &HashSet::new(), saw) {
@@ -934,7 +934,7 @@ impl SessionActor {
                     }
                 }
             }
-            // R-84 (1): the shell writes are staged too, and what they will leave is saved with the file-tool ones.
+            // The shell writes are staged too, and what they will leave is saved with the file-tool ones.
             let mut shell_staged = shell.stage(true).await;
             let shell_planned: Vec<_> = shell_staged
                 .iter()
@@ -942,7 +942,7 @@ impl SessionActor {
                 .flat_map(|s| s.identities())
                 .map(|(path, identity)| (cwd.join(path), identity))
                 .collect();
-            // Astra R5 H2: saved first, so a Fuigo killed after a rename below still finds that file after a resume.
+            // Saved first, so a Fuigo killed after a rename below still finds that file after a resume.
             // Killed before its rename, the path still holds the tool's bytes, which R-71 (1) accepts. Paths no record
             // names need no save.
             let planned: Vec<_> = staged
@@ -972,7 +972,7 @@ impl SessionActor {
                 };
             }
             for (rel_path, abs, expected, known, replacement, identity) in staged {
-                // R-84 (2): a same-bytes approval holds only while the path still holds those bytes, read again
+                // A same-bytes approval holds only while the path still holds those bytes, read again
                 // right before its rename.
                 let saw = known
                     || match tool_after.get(&rel_path) {
@@ -1059,7 +1059,7 @@ impl SessionActor {
                     }
                 }
             }
-            // R-84 (1): a shell write saved first and not renamed (failed or kept): its records get back what the path
+            // A shell write saved first and not renamed (failed or kept): its records get back what the path
             // still holds.
             for (abs, _) in shell_planned
                 .iter()
@@ -1079,7 +1079,7 @@ impl SessionActor {
             {
                 return Ok(killed);
             }
-            // R-55 (a): what this rewind wrote or deleted is what a later rewind (or a retry) finds there.
+            // What this rewind wrote or deleted is what a later rewind (or a retry) finds there.
             rewound = self
                 .file_state_tracker
                 .note_rewind_writes(&cwd, &left)
@@ -1094,7 +1094,7 @@ impl SessionActor {
         // point in time that some files do not match, and dropping the snapshots would lose the only saved contents of
         // the files that were not restored.
         if !failed_files.is_empty() {
-            // R-65 (1): the files it did write are saved with what it left there, so the same rewind run again finds
+            // The files it did write are saved with what it left there, so the same rewind run again finds
             // them, also after a resume. No row is dropped.
             if !rewound.is_empty() {
                 match self
@@ -1247,7 +1247,7 @@ impl SessionActor {
                     let _ = release.await;
                 }
             }
-            // The rewound history must be stored before the rewind can succeed (P111, Astra r4): it is persisted
+            // The rewound history must be stored before the rewind can succeed: it is persisted
             // first, with the disk acknowledged, and only then applied in memory, with the prompt index and the
             // compaction marker, in one step. A failure leaves the conversation as it was and keeps every snapshot,
             // like a partial file revert above, so the same rewind can be retried.
@@ -1694,7 +1694,7 @@ impl SessionActor {
     }
 
     /// The rewind's rewrite of `rewind_points.jsonl`, while it holds the rewrite lock; on success, what the file held
-    /// and what was written. `rewound`: what the rewind left at the files it wrote, for the rows that stay (R-65 (1)).
+    /// and what was written. `rewound`: what the rewind left at the files it wrote, for the rows that stay.
     async fn rewrite_rewind_points_for_rewind(
         &self,
         rewrite: crate::session::storage::RewindPointsRewrite,
@@ -1868,7 +1868,7 @@ struct PlannedConversationRewind {
 /// How long the first tool waits for the start pass. Past it the prompt has no window ("unknown") and the pass
 /// finishes in the background, filling the stat cache for the next one (F3 §8a).
 const START_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
-/// Tests wait longer (R-45 (d)): under a full suite's load a start pass can take over 3 s, and then no window is stored.
+/// Tests wait longer: under a full suite's load a start pass can take over 3 s, and then no window is stored.
 #[cfg(test)]
 const TEST_START_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 /// Test hook: the sessions whose first tool waits only the production [`START_JOIN_BOUND`] (the forced-expiry test).
@@ -1929,21 +1929,21 @@ fn session_key(path: &FlexiblePath, cwd: &std::path::Path) -> Option<String> {
     }
 }
 
-/// The conflict type of a path whose state Fuigo could not read (R-23).
+/// The conflict type of a path whose state Fuigo could not read.
 const STATE_UNKNOWN: &str = "state_unknown";
 
 /// Why a file-tool revert left a path: a command made it, or a folder above it, a link.
 const LINK_NOW: &str =
     "it or a folder in its path is now a link, so Fuigo does not write through it";
 
-/// Why a file-tool revert left a path (R-42): it no longer holds what the tool's newest write left there.
+/// Why a file-tool revert left a path: it no longer holds what the tool's newest write left there.
 const REPLACED: &str = "it is no longer the file Fuigo's tool left there (replaced, or now a link), so Fuigo does not \
                         write it";
 
-/// The picker's note for a prompt whose window only partly knows it (R-42 (6), (7)).
+/// The picker's note for a prompt whose window only partly knows it ((7)).
 const PARTLY_SAVED: &str = "some of that turn's changes were not saved";
 
-/// R-71 (2): a file-tool restore staged as the file tools write (`LocalFs`): the temp beside the target is written and
+/// A file-tool restore staged as the file tools write (`LocalFs`): the temp beside the target is written and
 /// synced, not yet renamed. The identity is the temp's, which the rename puts at the path, never a later look at it.
 #[allow(
     clippy::disallowed_methods,
@@ -1965,7 +1965,7 @@ async fn stage_restore(
             &data,
             fuigo_config::write_through::NewFileMode::Default,
         )?;
-        // A FIFO or device is written in place (no temp): unavailable, as for the tool's own write (R-65 (3)).
+        // A FIFO or device is written in place (no temp): unavailable, as for the tool's own write.
         let identity = match staged.temp_path().and_then(FileIdentity::of) {
             Some(FileIdentity::Object { dev, ino, .. }) => FileIdentity::Object { dev, ino, link },
             _ => FileIdentity::Unavailable,
@@ -1994,7 +1994,7 @@ fn after_save_first(session: &str) {
     }
 }
 
-/// Test hook (Astra R5 H1): run right after a session's file-tool restore renamed its file into place.
+/// Test hook: run right after a session's file-tool restore renamed its file into place.
 #[cfg(test)]
 pub(crate) static AFTER_RESTORE_WRITE: std::sync::Mutex<Vec<AfterRestoreWrite>> =
     std::sync::Mutex::new(Vec::new());
@@ -2016,8 +2016,8 @@ fn after_restore_write(session: &str, path: &std::path::Path) {
     }
 }
 
-/// Per file-tool target, what the newest file-tool write in `points` left there (R-42); `None` = a legacy record, or
-/// an identity the backend could not report (R-55): both restore as 1.0.50.
+/// Per file-tool target, what the newest file-tool write in `points` left there; `None` = a legacy record, or
+/// an identity the backend could not report: both restore as 1.0.50.
 fn file_tool_identities(points: &[RewindPoint]) -> HashMap<FlexiblePath, Option<FileIdentity>> {
     let mut newest: HashMap<FlexiblePath, (usize, Option<FileIdentity>)> = HashMap::new();
     for point in points {
@@ -2034,11 +2034,11 @@ fn file_tool_identities(points: &[RewindPoint]) -> HashMap<FlexiblePath, Option<
     newest.into_iter().map(|(p, (_, id))| (p, id)).collect()
 }
 
-/// Whether a file-tool revert may write or delete `path` (R-42): it still resolves to what the tool's newest write left
+/// Whether a file-tool revert may write or delete `path`: it still resolves to what the tool's newest write left
 /// (`expected`), or it is absent (or a shell delete in `removed` runs first and removes it or a folder above it) and
 /// no link is on its way down from `cwd`, so a recreated file lands inside the workspace. `None` = a legacy record,
 /// restored as 1.0.50. `window_saw`: an undone window saw, and knew, a command change it after that write (R-55 (b),
-/// R-65 (2)), or it holds exactly the bytes that write left and the record has a before-image (R-71 (1)).
+/// R-65 (2)), or it holds exactly the bytes that write left and the record has a before-image.
 fn identity_holds(
     expected: Option<FileIdentity>,
     path: &FlexiblePath,
@@ -2076,7 +2076,7 @@ fn identity_holds(
     }
     match FileIdentity::of(&cwd.join(&key)) {
         Some(FileIdentity::Absent) => absent_and_no_link(),
-        // R-55 (b): a command replaced it and a window saw that (`git checkout`, `sed -i`): a regular file with no link
+        // A command replaced it and a window saw that (`git checkout`, `sed -i`): a regular file with no link
         // on its way down from `cwd` is restored, as in 1.0.50. Inode equality applies only where no window saw it.
         Some(FileIdentity::Object { link: false, .. }) if window_saw => {
             key.match_indices('/').all(|(i, _)| {
@@ -2335,7 +2335,7 @@ struct ShellRewindPlan {
     clean: HashSet<String>,
     /// Shell restore targets whose newest after-state is a file tool's: today's content check.
     file_tool_baselines: Vec<String>,
-    /// Paths an undone window changed without vouching for them (R-65 (2)): its start was Unknown, or it skipped the
+    /// Paths an undone window changed without vouching for them: its start was Unknown, or it skipped the
     /// path, a folder above it or its whole scope at either end.
     unknown_seen: HashSet<String>,
     not_restored: Vec<NotRestoredFile>,
@@ -2343,7 +2343,7 @@ struct ShellRewindPlan {
 }
 
 impl ShellRewindPlan {
-    /// R-55 (b), R-65 (2): an undone window saw a command change `path` after the file tool's write, and knew the
+    /// An undone window saw a command change `path` after the file tool's write, and knew the
     /// change.
     fn saw_known(&self, path: &FlexiblePath, cwd: &std::path::Path) -> bool {
         session_key(path, cwd).is_some_and(|k| {
@@ -2352,7 +2352,7 @@ impl ShellRewindPlan {
     }
 
     /// Current raw bytes against each window baseline: `(clean, conflicts)`. A path whose state now or before the
-    /// turn is Unknown (R-23) is a conflict.
+    /// turn is Unknown is a conflict.
     async fn window_conflicts(&self) -> anyhow::Result<(Vec<String>, Vec<RewindConflictInfo>)> {
         let unknown = self.not_restored.iter().map(|n| RewindConflictInfo {
             path: n.path.clone(),
@@ -2470,7 +2470,7 @@ impl ShellRewindPlan {
             }));
     }
 
-    /// R-42 (2): a file-tool target whose path no longer holds what the tool's newest write left is not written or
+    /// A file-tool target whose path no longer holds what the tool's newest write left is not written or
     /// deleted: a not-restored line, and a conflict in the preview. The shell deletes run first, so a path they remove
     /// counts as absent.
     fn guard_identities(
@@ -2543,7 +2543,7 @@ impl ShellRewindPlan {
     /// Put the planned paths back: the deletes (`writes == false`), or the writes. A failure is reported per path,
     /// never counted as reverted (DI-02).
     /// A delete the ctime guard refused, or a file that cannot go back over the folder that now holds files there, is
-    /// Unknown (R-23): a not-restored line, not a failure.
+    /// Unknown: a not-restored line, not a failure.
     async fn restore(
         &mut self,
         writes: bool,
@@ -2552,7 +2552,7 @@ impl ShellRewindPlan {
         self.commit(staged, None).await
     }
 
-    /// [`Self::restore`] up to the renames (R-84 (1)): the deletes run, every write is staged.
+    /// [`Self::restore`] up to the renames: the deletes run, every write is staged.
     async fn stage(&self, writes: bool) -> Vec<StagedShell> {
         let Some(store) = &self.store else {
             return vec![];
@@ -2629,7 +2629,7 @@ enum Earliest {
 }
 
 impl SessionActor {
-    /// R-71 (1), Fable R5: the targets in `tool_after` that now hold exactly those bytes. Replacing what such a path
+    /// The targets in `tool_after` that now hold exactly those bytes. Replacing what such a path
     /// holds loses nothing, so a command that rewrote it with the same bytes (`git stash && git stash pop`, `sed -i`
     /// with no match) does not stop its restore; the regular-file and no-link checks still apply.
     async fn tool_bytes_held(
@@ -2930,7 +2930,7 @@ impl SessionActor {
             .flatten()
     }
 
-    /// Whether a resolved call makes the prompt's shell window count (F3 §3.3, R-23): a command, an MCP tool, a
+    /// Whether a resolved call makes the prompt's shell window count (F3 §3.3): a command, an MCP tool, a
     /// subagent or a background-task start. A command hook counts once it has run ([`Self::ran_command_hook`],
     /// [`Self::command_hook_matches`]).
     pub(super) fn is_shell_class_call(&self, resolved_tool_name: &str) -> bool {
@@ -2953,7 +2953,7 @@ impl SessionActor {
             || crate::session::mcp_servers::parse_mcp_tool_name(resolved_tool_name).is_some()
     }
 
-    /// Whether an enabled command-type hook for `event` passes `f` (R-23: only a command hook runs a command here).
+    /// Whether an enabled command-type hook for `event` passes `f` (only a command hook runs a command here).
     fn any_command_hook(
         &self,
         event: fuigo_hooks::event::HookEventName,
@@ -3023,8 +3023,8 @@ impl SessionActor {
                 s.pending_end = Some(h);
             }
             s.start = None;
-            // R-42 (6), R-45 (b): a command hook that ran in this prompt or since the last end, on any event, ran a
-            // command outside the tools, so the prompt is only partly known. R-55 (c): the prompt is over.
+            // A command hook that ran in this prompt or since the last end, on any event, ran a
+            // command outside the tools, so the prompt is only partly known. the prompt is over.
             let between = std::mem::take(&mut s.hook_ran);
             let in_turn = std::mem::take(&mut s.hook_ran_in_turn);
             // A command no window covered (no store, the store turned off, a call outside the batch path).
@@ -3408,7 +3408,7 @@ impl SessionActor {
     /// Plan the shell domain of a rewind to `target_index` (F3 §3.4 steps 1-2). Per path the earliest capture wins: a
     /// window's start against a file-tool before-image; a window wins a tie, because it starts before any tool of its
     /// prompt. A path the window wins leaves `files_to_revert`. Nothing changes on disk. `Err` = a window it undoes
-    /// cannot be read, so the rewind is refused before anything changes (R-23).
+    /// cannot be read, so the rewind is refused before anything changes.
     /// Known limit (F3 §3.5): a command that moves an unsaved file onto a saved name gets the saved name's earlier
     /// content back; the moved file does not come back under its old name.
     async fn plan_shell_rewind(
@@ -3598,7 +3598,7 @@ impl SessionActor {
                 }
             }
         }
-        // Astra H2: a skip at the path, at any folder above it or of the whole scope: a start-side one in an earlier or
+        // A skip at the path, at any folder above it or of the whole scope: a start-side one in an earlier or
         // the same window, an end-only one in an earlier window.
         let skip_of = |path: &str, at: chrono::DateTime<chrono::Utc>| -> Option<SkipReason> {
             std::iter::once("")
@@ -3610,10 +3610,10 @@ impl SessionActor {
                     start.or(end).map(|(_, reason)| *reason)
                 })
         };
-        // Astra H1: a file-tool capture inside a window is not the state before the turn when a command changed the
+        // A file-tool capture inside a window is not the state before the turn when a command changed the
         // file first; the window's start tree is, even when the window's net diff omits the path. A path the tree holds
         // is restored from it (a path it does not hold keeps its file-tool image: absent, ignored and secret look alike
-        // there, and the image is written only while the path holds what the tool left, R-42 (3)).
+        // there, and the image is written only while the path holds what the tool left).
         let mut inside: HashMap<usize, Vec<String>> = HashMap::new();
         for (path, (at, source)) in &earliest {
             if matches!(source, Earliest::FileTool)
@@ -3675,7 +3675,7 @@ impl SessionActor {
                 }
                 Earliest::Tree(tree, started_at) => {
                     files_to_revert.retain(|k, _| session_key(k, cwd).as_deref() != Some(&path));
-                    // Unknown before the turn (R-23): never a target (a later file-tool image is not the state before
+                    // Unknown before the turn: never a target (a later file-tool image is not the state before
                     // the turn either), never a silent success.
                     if let Some(reason) = skip_of(&path, at) {
                         plan.not_restored.push(NotRestoredFile {
@@ -3760,9 +3760,9 @@ impl SessionActor {
                 });
             }
         }
-        // A file-tool revert never writes through a link an undone window touched (Fable, Astra R3 H1): a legacy target
+        // A file-tool revert never writes through a link an undone window touched (Fable): a legacy target
         // that is such a link, or is below one no shell delete removes first, is Unknown, a not-restored line. An
-        // identity decides the rest (R-42), so the user's own links keep working.
+        // identity decides the rest, so the user's own links keep working.
         let removed: HashSet<&str> = plan
             .deletes
             .values()

@@ -138,7 +138,7 @@ impl std::fmt::Debug for DownloadSessionResponse {
 mod p70a_redacted_debug {
     use super::*;
 
-    /// P70a (Astra r1): a pre-signed download URL never reaches a `{:?}`.
+    /// P70a: a pre-signed download URL never reaches a `{:?}`.
     #[test]
     fn download_session_response_debug_redacts_the_download_url() {
         let response = DownloadSessionResponse {

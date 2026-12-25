@@ -5367,7 +5367,7 @@ async fn test_reject_hunk_does_not_overwrite_when_saved_edit_changed_the_hunk() 
 }
 
 // =========================================================================
-// Folder-trust gate on the in-process status scan (audit S2-F2)
+// Folder-trust gate on the in-process status scan
 // =========================================================================
 
 /// Refuses any directory whose path contains `untrusted-fixture`, so other tests in this process are unaffected.

@@ -88,7 +88,7 @@ fn share_call_gate(
 }
 
 /// The names whose start and calls depend on the folder's trust: only a definition the folder itself contributed.
-/// `/untrust` leaves the user's own server running, shared or private alike (R-442 (4)).
+/// `/untrust` leaves the user's own server running, shared or private alike.
 /// The `project_scoped` branch is unreachable today (`share_consent` admits only `user\0` keys); it is kept for R-440.
 fn folder_owned(name: &str, project_scoped: bool) -> std::collections::HashSet<String> {
     match project_scoped {
@@ -205,7 +205,7 @@ impl SessionActor {
                 let startup = crate::util::config::get_mcp_server_config(&server.name)
                     .and_then(|config| config.startup_timeout_sec)
                     .unwrap_or_else(crate::util::config::resolved_mcp_startup_timeout_secs);
-                // R-442 (3): the tool timeouts and image setting a private client of this server gets, and the restart rule.
+                // The tool timeouts and image setting a private client of this server gets, and the restart rule.
                 let overrides = crate::session::mcp_servers::resolve_overrides(
                     &server.name,
                     Some(&consent_cwd),
@@ -412,7 +412,7 @@ impl SessionActor {
     /// Follow a published lease: a tools revision relists through the lease; a retired generation drops the lease
     /// and its tools, then reserves again with fresh consent or starts privately. Ends with the session or once this
     /// membership left the session's map; a config change that keeps the server keeps its lease and this watch
-    /// (R-442 (2)).
+    /// .
     pub(super) async fn watch_shared(&self, name: String, (mut changes, mut seen): ShareWatch) {
         let Some(member) = self
             .mcp_state
@@ -557,7 +557,7 @@ impl SessionActor {
                 }
             }
         }
-        // R-442 (3): with `mcp_auto_restart` off, a server the pool will not start again stays down, as a private one.
+        // With `mcp_auto_restart` off, a server the pool will not start again stays down, as a private one.
         if !tokio::task::spawn_blocking(auto_restart)
             .await
             .unwrap_or(true)
@@ -572,7 +572,7 @@ impl SessionActor {
     }
 
     /// The private fallback: the server starts exactly as an unshared one would on restart. An outdated init or watch
-    /// starts nothing: the config's current init owns the server (R-442 (2)).
+    /// starts nothing: the config's current init owns the server.
     pub(super) async fn start_shared_privately(
         &self,
         name: &str,

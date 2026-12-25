@@ -1085,7 +1085,7 @@ fn prepare_logout(
 }
 
 /// Delete credential copies that outlive a logout (corrupt backups, crash-orphaned temp files) and report whether a
-/// saved API key is still stored (audit S1-F6).
+/// saved API key is still stored.
 fn sweep_logout_leftovers(mut result: LogoutResult, auth_manager: &AuthManager) -> LogoutResult {
     let path = auth_manager.auth_json_path();
     super::storage::remove_credential_leftovers(path);

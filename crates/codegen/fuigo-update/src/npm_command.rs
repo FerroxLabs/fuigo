@@ -29,7 +29,7 @@ const LAUNCHABLE: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
 /// `PATHEXT` when the variable is unset or empty (the Windows default, launchable part).
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
-/// The first executable called `name` in an absolute `PATH` entry (audit S8-F11). Relative and empty entries
+/// The first executable called `name` in an absolute `PATH` entry. Relative and empty entries
 /// are skipped, so a repository cannot plant `gh` or `node` in a `PATH` entry like `.` and have the updater
 /// run it. `None` when no such file exists.
 pub(crate) fn find_on_absolute_path(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
@@ -679,7 +679,7 @@ mod tests {
         }
     }
 
-    /// audit S8-F11: a relative PATH entry is never searched, an absolute one is.
+    /// A relative PATH entry is never searched, an absolute one is.
     /// Review R01: with no helper on an absolute `PATH` entry the lookup is an error naming the helper, never the
     /// bare name (which would run the normal search again, relative entries included).
     #[cfg(unix)]

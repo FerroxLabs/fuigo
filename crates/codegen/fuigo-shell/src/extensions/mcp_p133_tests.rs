@@ -214,7 +214,7 @@ fn an_upserted_header_cannot_launder_a_reference_over_two_expansions() {
     assert_eq!(saved["headers"]["X-Plain"], "ok", "{saved}");
 }
 
-/// Astra r2: the provenance mark survives the save. An upsert is written to the user's own config, which may name the
+/// The provenance mark survives the save. An upsert is written to the user's own config, which may name the
 /// key; a value that composes a reference only under another environment (`${SWITCH:-$}{FUIGO_API_KEY}` with
 /// `SWITCH` set today) would be bound the key after a restart unless the loaded definition is still untrusted.
 #[test]

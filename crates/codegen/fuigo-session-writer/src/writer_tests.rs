@@ -740,7 +740,7 @@ fn c8_ensure_folder_owner_only_retightens_an_existing_folder() {
     );
 }
 
-/// A reader's writer does not retry a contended lock: it is refused at once, not after 300 ms (Fable round-2 L6).
+/// A reader's writer does not retry a contended lock: it is refused at once, not after 300 ms.
 #[test]
 fn a_reader_writer_never_waits_for_a_contended_lock() {
     let dir = tempfile::tempdir().expect("dir");

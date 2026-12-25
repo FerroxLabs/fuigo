@@ -382,7 +382,7 @@ impl MarkdownContent {
     }
 
     /// How many `[Copy]` rows [`Self::copy_row_specs`] would return, without building their text.
-    /// Exact: a pending finish is parsed first, so whether a row exists is never decided from an estimate (R-102).
+    /// Exact: a pending finish is parsed first, so whether a row exists is never decided from an estimate.
     pub fn copy_row_count(&self) -> usize {
         if !self.may_have_copy_rows() {
             return 0;

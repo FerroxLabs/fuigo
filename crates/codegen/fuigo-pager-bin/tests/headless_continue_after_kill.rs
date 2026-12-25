@@ -367,7 +367,7 @@ async fn a_live_recoverer_elsewhere_bounds_the_load_then_releases_it() {
     .unwrap();
 }
 
-/// Astra r1 HIGH: a session whose log holds a background task with no completion (its process died with the
+/// A session whose log holds a background task with no completion (its process died with the
 /// session) gets a synthetic `task_completed` on load. The no-replay load must not wait for the headless client to
 /// handle it, or `--continue -p` hangs exactly as the marker did. Present in 1.0.20 too.
 /// Mutant discriminated: awaiting the reconciliation completions under `no_replay`.

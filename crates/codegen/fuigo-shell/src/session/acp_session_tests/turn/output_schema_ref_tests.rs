@@ -1,4 +1,4 @@
-//! R-171: a `$ref` in the caller's output schema, on the real turn path. A remote schema is fetched under the fuigo
+//! A `$ref` in the caller's output schema, on the real turn path. A remote schema is fetched under the fuigo
 //! egress policy, a `file:` one is read from disk, and a self-contained schema fetches nothing.
 
 use super::disk_full_tests::{

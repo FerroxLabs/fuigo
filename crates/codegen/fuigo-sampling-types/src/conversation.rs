@@ -818,7 +818,7 @@ impl LengthPolicy {
 }
 
 /// What a model call is for. Never part of a request body; a Flux-routed request carries [`Self::wire_tag`] in a
-/// header (R-160).
+/// header.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestPurpose {
@@ -843,7 +843,7 @@ pub enum RequestPurpose {
 }
 
 impl RequestPurpose {
-    /// Comma-separated spend tags, read by the Flux gateway (R-160).
+    /// Comma-separated spend tags, read by the Flux gateway.
     pub const SPEND_TAGS_HEADER: &str = "x-litellm-tags";
 
     pub fn spend_tags(self, is_subagent: bool) -> String {
@@ -1924,10 +1924,10 @@ impl ConversationItem {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Shared-compaction L1 bridge: `CompactionItem` / `CompactionItemFactory`
 // for `ConversationItem`
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 //
 // Lets the shared engine in `crates/common/fuigo-compaction` operate over fuigo-build's `ConversationItem` without depending on this crate
 // The orphan rule forces the impls to live here, next to the type

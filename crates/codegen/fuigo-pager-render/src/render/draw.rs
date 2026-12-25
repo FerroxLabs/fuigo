@@ -936,7 +936,7 @@ mod tests {
     }
 
     /// Startup builds the terminal on another thread, then hands the queue to the event loop: once, when that thread is
-    /// done and its output is flushed. The guard holds before and after (R-204).
+    /// done and its output is flushed. The guard holds before and after.
     #[test]
     #[cfg(debug_assertions)]
     fn the_queue_is_handed_over_once_after_set_up_is_joined_and_flushed() {

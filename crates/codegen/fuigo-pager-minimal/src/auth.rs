@@ -473,7 +473,7 @@ mod tests {
         assert_eq!(cell(0, 2), "d");
     }
 
-    /// P181 (Astra round 2): a path or message is not a URL; its hidden characters show as one placeholder each, never as
+    /// P181: a path or message is not a URL; its hidden characters show as one placeholder each, never as
     /// percent bytes that would read as part of a real name.
     #[test]
     fn path_painting_shows_hidden_characters_as_a_placeholder() {

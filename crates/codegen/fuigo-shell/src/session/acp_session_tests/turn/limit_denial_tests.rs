@@ -345,7 +345,7 @@ async fn a_process_limit_refusal_ends_the_turn_as_that_limits_denial() {
         .await;
 }
 
-/// P144 (Astra r1): the model-call limit reserved the turn's last call for the final answer, the model
+/// P144: the model-call limit reserved the turn's last call for the final answer, the model
 /// answered, and a Stop hook then kept the turn working. The continuation finds the execution already
 /// finalized and ends the prompt there. That limit ended the run, so the prompt fails with its typed
 /// denial (`fuigo -p` exits 3, B4), the receipt fields kept, not with an untyped receipt (exit 1).

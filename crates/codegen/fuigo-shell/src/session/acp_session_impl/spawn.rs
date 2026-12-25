@@ -509,7 +509,7 @@ pub(crate) async fn spawn_session_actor(
             project_trusted,
         )
         .await;
-        // W-SEC-05 (R-46(4)): the flag without a sandbox stops only the writes Fuigo parses; say so once.
+        // W-SEC-05: the flag without a sandbox stops only the writes Fuigo parses; say so once.
         if let Some(warning) = crate::config::block_outside_without_sandbox_warning(
             permission_config
                 .as_ref()
@@ -894,7 +894,7 @@ pub(crate) async fn spawn_session_actor(
         tool_context.gateway.is_some(),
         cursor_harness,
     );
-    // R-30(a): shell snapshots are local only when commands run in this process's filesystem.
+    // Shell snapshots are local only when commands run in this process's filesystem.
     let commands_on_client =
         commands_run_on_client(terminal_backend_kind, parent_terminal_backend.as_ref());
     let effective_cfg = matches!(
@@ -1452,7 +1452,7 @@ pub(crate) async fn spawn_session_actor(
             prompt_display_cwd.as_deref(),
             tool_context.cwd.as_path(),
         );
-    // R-103(4): a trusted child in concise mode also gets the requestable block in its first message.
+    // A trusted child in concise mode also gets the requestable block in its first message.
     let first_instructions = if is_subagent_spawn && built_trusted && !head_withheld {
         subagent_first_instructions(&agent, &session_info.cwd, prompt_display_cwd.as_deref()).await
     } else {
@@ -3037,7 +3037,7 @@ pub(crate) async fn spawn_session_on_thread(
     let sid = session_info.id.0.to_string();
     let thread_name = format!("ses-{}", &sid[..sid.len().min(8)]);
     const SESSION_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
-    // P136 (Astra r1 #4): the session thread loads part of the session's config (its hooks); its refusals belong to the
+    // P136: the session thread loads part of the session's config (its hooks); its refusals belong to the
     // session whose setup started it.
     let notice_scope = fuigo_config::key_naming::NoticeScope::current();
     let join_handle = std::thread::Builder::new()
@@ -3343,7 +3343,7 @@ enum TerminalBackendKind {
     LocalPersistent,
     LocalNonPersistent,
 }
-/// Whether this session's commands run on the ACP client (R-30(a)): its own client terminal, or a parent's it reuses.
+/// Whether this session's commands run on the ACP client: its own client terminal, or a parent's it reuses.
 fn commands_run_on_client(
     kind: TerminalBackendKind,
     parent: Option<&std::sync::Arc<dyn fuigo_tools::computer::types::TerminalBackend>>,

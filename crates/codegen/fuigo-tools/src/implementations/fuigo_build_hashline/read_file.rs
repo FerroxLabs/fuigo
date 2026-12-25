@@ -287,9 +287,9 @@ mod tests {
         resources
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // format_hashline_content unit tests
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     #[test]
     fn format_basic_file() {
@@ -369,9 +369,9 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // HashlineReadTool integration tests
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     #[test]
     fn tool_metadata() {
@@ -474,7 +474,7 @@ mod tests {
         }
     }
 
-    /// P166/S12, Astra r3 MEDIUM: the anchor reread goes through the bounded read too, never an uncapped `read_file`.
+    /// The anchor reread goes through the bounded read too, never an uncapped `read_file`.
     #[tokio::test]
     async fn hashline_reread_uses_the_bounded_read() {
         struct BoundedOnly;

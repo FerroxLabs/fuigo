@@ -18,7 +18,7 @@ pub(super) enum DestinationKind {
     /// A write whose landing place the command line does not pin (archive members, names a diff or a server picks,
     /// names `xargs`/`find -exec` supply, a git worktree rewrite): fails closed to `Sensitive`.
     Unpinned,
-    /// A git pathspec (P166 Grok r5 HIGH 1): the file it names is written from the index or a commit. It is pinned only
+    /// A git pathspec: the file it names is written from the index or a commit. It is pinned only
     /// when it names an existing non-directory; a directory, or a path not there now (it may be a directory in the
     /// commit), fails closed.
     Pathspec,
@@ -192,7 +192,7 @@ pub(super) fn target_directory_operands<'a>(program: &str, inner: &'a [String]) 
     dirs
 }
 
-/// Whether a `cp` dereferences symlinks inside a copied tree (P166 Grok r4 HIGH 2): `-L`/`--dereference`, or a
+/// Whether a `cp` dereferences symlinks inside a copied tree: `-L`/`--dereference`, or a
 /// lowercase `-r` without `-P`/`-d`/`-a`/`--no-dereference` (macOS and FreeBSD `cp -r` walk logically; GNU `-r` does
 /// not, which only makes the check stricter there). `-H` follows command-line operands only, which the walk already
 /// does for the source itself. Short clusters are read like getopt: `-S SUFFIX` and `-t DIR` end the cluster.
@@ -534,7 +534,7 @@ pub(super) fn ditto_operands(inner: &[String]) -> Vec<&str> {
     operands
 }
 
-/// Directory-destination writes of a `cp`/`mv`/`ln`/`install`/`rsync`/`ditto` (P166/S5, Grok r4), and whether a
+/// Directory-destination writes of a `cp`/`mv`/`ln`/`install`/`rsync`/`ditto` (P166/S5), and whether a
 /// target directory was given. The destination operand alone names only the directory, so `cp mcp.json ~/.fuigo/`
 /// would be invisible to the protected-target floor. With `-t DIR` every operand is a source; otherwise the last
 /// operand is the destination.
@@ -546,7 +546,7 @@ pub(super) fn command_words_destination_writes(words: &[String]) -> (Vec<Destina
     else {
         return (Vec::new(), false);
     };
-    // P166 Grok r5 HIGH 1: `scp` (remote sources name only the file they bring) and `pax -rw` (operands keep their
+    // `scp` (remote sources name only the file they bring) and `pax -rw` (operands keep their
     // relative paths under the destination).
     if program == "scp" {
         return (scp_destination_writes(inner), false);

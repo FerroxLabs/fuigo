@@ -212,7 +212,7 @@ impl EventWriter {
 /// object key and withholds the whole line if one is still there (a credential formed around the placeholder).
 ///
 /// The event's `type` tag is Fuigo's own constant, never outside text, and readers (interrupted-turn recovery) find
-/// events by it, so it is kept as written even if a recorded credential happens to equal it (Astra r2 #6).
+/// events by it, so it is kept as written even if a recorded credential happens to equal it.
 fn encode_line(entry: &EventEntry) -> serde_json::Result<Vec<u8>> {
     use fuigo_secrets::sent_credentials;
     let mut line = if sent_credentials::is_empty() {
@@ -410,7 +410,7 @@ mod tests {
         );
     }
 
-    /// P113 (Astra r2 #6): a recorded credential that equals an event's `type` tag leaves the tag as written, so
+    /// P113: a recorded credential that equals an event's `type` tag leaves the tag as written, so
     /// readers still recognise the event; the same text elsewhere in the event is still replaced. Its own process:
     /// recording `turn_ended` would rewrite every other test's events.
     #[test]
@@ -565,7 +565,7 @@ mod tests {
         let lines: Vec<&str> = text.trim().split('\n').collect();
         assert_eq!(lines.len(), 2, "both writes should go to the same file");
     }
-    /// P120 (Astra r1 #6): `events.jsonl` is owner-only, created so and tightened when it already exists loose.
+    /// P120: `events.jsonl` is owner-only, created so and tightened when it already exists loose.
     #[cfg(unix)]
     #[test]
     fn p120_events_log_is_owner_only() {

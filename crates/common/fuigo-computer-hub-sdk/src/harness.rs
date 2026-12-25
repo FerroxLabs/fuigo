@@ -1915,7 +1915,7 @@ fn parse_permission_request_hook(value: &Value) -> Option<fuigo_tool_protocol::H
 /// drop anything else. A permission request with no handler registered is
 /// answered with the returned `reject` reply, which the caller sends at once:
 /// nobody here can approve it, and leaving it unanswered would hold the
-/// workspace's call until its backstop deadline (P173, Grok #5).
+/// workspace's call until its backstop deadline.
 fn dispatch_inbound_hook_request(
     value: &Value,
     handler: &parking_lot::Mutex<Option<HookRequestHandler>>,

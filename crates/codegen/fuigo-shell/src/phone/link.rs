@@ -110,7 +110,7 @@ pub enum LinkError {
     Destination,
 }
 
-/// What the footer shows. Only a named refusal from Members Auth signs out (R-408, R-409); a relay refusal, a lost
+/// What the footer shows. Only a named refusal from Members Auth signs out; a relay refusal, a lost
 /// answer or a relay `retry` is "reconnecting"; no pairing that still qualifies is "pair again".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -301,7 +301,7 @@ pub enum MachineEvent {
     /// a one-sided revoke never ends a new pairing with that machine.
     Refused(Endpoint),
     /// The peer role ended on this socket (withdrawn, unsaved or lower counter, switch off): end every machine tunnel.
-    /// A withdrawal this link decided carries the attempt id it read then (R-473); `None` (a counter change) ends any.
+    /// A withdrawal this link decided carries the attempt id it read then; `None` (a counter change) ends any.
     Down(Option<u64>),
     /// One frame of kinds 23 to 28 from another machine, past the peer barrier and the per-message checks.
     Frame {
@@ -354,13 +354,13 @@ pub struct Handle {
     /// The pairing counter this link last observed for the signed-in account, set before `Ready`: offers and the
     /// endpoint's gate use it, never a fresh load that may be older when a mark could not be saved.
     pub observed: watch::Receiver<Option<(Uuid, u64)>>,
-    /// Machine pairing for the pager's screens (R-453): present only with the machine switch on at spawn.
+    /// Machine pairing for the pager's screens: present only with the machine switch on at spawn.
     pub machines: Option<MachineControl>,
-    /// R-460 (2): the pair references of paired machines whose tunnel's first hello met another wire version (the
+    /// The pair references of paired machines whose tunnel's first hello met another wire version (the
     /// Machines screen shows `peer::UPDATE_GUIDANCE` for them). A route that comes up, or a pin that is gone, clears
     /// its entry. Always empty with the machine switch off.
     pub incompatible: watch::Receiver<std::collections::BTreeSet<[u8; 16]>>,
-    /// R-461: the pair references with a live route, installed after the tunnel's authenticated hellos (§2.3), never
+    /// The pair references with a live route, installed after the tunnel's authenticated hellos (§2.3), never
     /// from relay presence. The route's end or a pin that is gone removes the entry. Always empty with the switch off.
     pub online: watch::Receiver<std::collections::BTreeSet<[u8; 16]>>,
     /// The phone sessions the relay reports removed on this connection (HOST_STATE and SESSION_REMOVED): their push
@@ -435,7 +435,7 @@ pub struct Link<A> {
     machines: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Set while a machine pairing offer or an entered paste is live (X1): the peer role may join with no grant.
     machine_pairing: Option<Arc<AtomicBool>>,
-    /// The machine driver's current attempt id, stored after `machine_pairing` (R-473).
+    /// The machine driver's current attempt id, stored after `machine_pairing`.
     machine_attempt: Arc<AtomicU64>,
     /// The account and peer counter K this link acknowledged last (19): machine attempts capture it.
     peer_observed: watch::Sender<Option<(Uuid, u64)>>,
@@ -443,7 +443,7 @@ pub struct Link<A> {
     drive_machines: bool,
     /// The machine driver's frames: drained apart from the pager's, so they never wait for the phone barrier.
     machine_outgoing: Option<mpsc::Receiver<Outgoing>>,
-    /// Poked by the machine driver when `machine_pairing` changes, so the peer role joins at once (R-460 (5)).
+    /// Poked by the machine driver when `machine_pairing` changes, so the peer role joins at once.
     machine_wake: Option<Arc<tokio::sync::Notify>>,
     #[cfg(any(test, feature = "test-support"))]
     machine_directory: Option<Arc<PeerDirectory>>,
@@ -1016,7 +1016,7 @@ impl<A: Access> Link<A> {
             // withdraw when that ends. Without all of them nothing of 17 to 28 is ever sent.
             if ready && xpeer {
                 // Read before `live` (the driver stores it after): an attempt begun after this decision has a newer
-                // id, so the withdrawal below never burns it (R-473).
+                // id, so the withdrawal below never burns it.
                 let seen = self.machine_attempt.load(Ordering::SeqCst);
                 let mut want =
                     (self.machines)() && (machine_grants > 0 || self.machine_pairing_live());
@@ -1031,7 +1031,7 @@ impl<A: Access> Link<A> {
                 let withdrawing = machine_joined && !want;
                 #[cfg(test)]
                 self.checkpoint(withdrawing, "withdraw").await;
-                // `live` once more right before the off (R-475): an attempt begun since the decision keeps the role,
+                // `live` once more right before the off: an attempt begun since the decision keeps the role,
                 // so the other machine sees no departure that fails its IK1. With the switch off the role goes.
                 if withdrawing && (self.machines)() && self.machine_pairing_live() {
                     want = true;
@@ -1309,7 +1309,7 @@ impl<A: Access> Link<A> {
                             let _ = events.send(Event::Lost(departed)).await;
                         }
                         18 if machine_joined => {
-                            // A join or a new K suspends peer routing until 19 and the matching 20 (§2.4, R-405).
+                            // A join or a new K suspends peer routing until 19 and the matching 20 (§2.4).
                             let value = u64::from_be_bytes(payload.try_into().unwrap_or_default());
                             let observed = with_pairings(&pairings, move |p| {
                                 let machines = p.machines.as_mut()?;
@@ -1522,7 +1522,7 @@ fn at_unix_ms(ms: u64) -> Instant {
 
 // --- Machines (W-XPEER, XP/X2b): the link's own driver of machine events, so the pager never sees 17-28. ---
 
-/// What the pager asks of a machine pairing (R-453): one attempt at a time, from the interactive pager only.
+/// What the pager asks of a machine pairing: one attempt at a time, from the interactive pager only.
 pub enum PairCommand {
     /// A: show an offer. Answered with the attempt id and the paste, or the reason there is none.
     Offer(tokio::sync::oneshot::Sender<Result<(u64, String), String>>),
@@ -1544,7 +1544,7 @@ pub struct MachineControl {
     pub events: mpsc::Receiver<AttemptEvent>,
 }
 
-/// One pairing event and the attempt it belongs to (R-456): the id the Offer or Enter answer gave. Events of an
+/// One pairing event and the attempt it belongs to: the id the Offer or Enter answer gave. Events of an
 /// attempt the pager no longer shows (cancelled, replaced) are dropped by comparing ids.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttemptEvent {
@@ -1571,13 +1571,13 @@ struct MachineDriver {
     peer_observed: watch::Receiver<Option<(Uuid, u64)>>,
     /// The flag the link reads to join the peer role with no grant: set for the life of an attempt.
     live: Arc<AtomicBool>,
-    /// `attempt` as the link reads it, stored after `live` (R-473).
+    /// `attempt` as the link reads it, stored after `live`.
     published: Arc<AtomicU64>,
-    /// Wakes the link loop on every change of `live` (R-460 (5)).
+    /// Wakes the link loop on every change of `live`.
     wake: Arc<tokio::sync::Notify>,
-    /// Pairs whose tunnel met another wire version at its first hello (R-460 (2)): `Handle::incompatible`.
+    /// Pairs whose tunnel met another wire version at its first hello: `Handle::incompatible`.
     incompatible: watch::Sender<std::collections::BTreeSet<[u8; 16]>>,
-    /// Pairs with a live route (R-461): `Handle::online`.
+    /// Pairs with a live route: `Handle::online`.
     online: watch::Sender<std::collections::BTreeSet<[u8; 16]>>,
     send: mpsc::Sender<Outgoing>,
     events: mpsc::Sender<AttemptEvent>,
@@ -1639,7 +1639,7 @@ impl MachineDriver {
     /// The link reads `live` at its loop top: wake it so the peer role joins (or leaves) now, not at the next ping.
     fn set_live(&self, on: bool) {
         self.live.store(on, Ordering::SeqCst);
-        // After `live`: a link that read this id, then `live` off, decided before the attempt began (R-473).
+        // After `live`: a link that read this id, then `live` off, decided before the attempt began.
         self.published.store(self.attempt, Ordering::SeqCst);
         self.wake.notify_one();
     }
@@ -1762,7 +1762,7 @@ impl MachineDriver {
             MachineEvent::Lost(endpoint) => self.lost(endpoint).await,
             MachineEvent::Refused(endpoint) => self.close_link(endpoint).await,
             MachineEvent::Down(seen) => {
-                // An attempt begun after the link decided to withdraw is kept (R-473): `live` makes the link rejoin,
+                // An attempt begun after the link decided to withdraw is kept: `live` makes the link rejoin,
                 // and `me` stays, so a Ready with another endpoint still burns it.
                 if seen.is_none_or(|seen| seen == self.attempt) {
                     self.me = None;
@@ -2108,7 +2108,7 @@ fn answered(answer: Answer, is_send: bool) -> Option<Reply> {
         // Fixed local rendering (§3.2): the other machine's own reason text never reaches the user or the model.
         Answer::Reply(Reply::Unavailable { .. }) => unavailable(OTHER_MACHINE_UNAVAILABLE),
         Answer::Reply(reply) => Some(reply),
-        // R-457 (1): another version answered; nothing was handed on.
+        // Another version answered; nothing was handed on.
         Answer::NotSent(super::peer::Failure::Update) => unavailable(super::peer::UPDATE_GUIDANCE),
         Answer::NotSent(_) if is_send => Some(Reply::Send {
             outcome: fuigo_peer::DeliveryOutcome::Rejected {

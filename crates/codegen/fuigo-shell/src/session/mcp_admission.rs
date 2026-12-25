@@ -3,7 +3,7 @@
 //! The launch wrappers in `session::mcp_servers` take [`AdmittedMcpLaunch`], whose only constructors are the gate
 //! ([`admit_mcp_launch`] and its variants) and [`admit_installed`] for objects the gate already installed, so a launch
 //! that skips the gate does not compile. The gate runs on the exact list about to be installed, after every overlay,
-//! on the blocking pool before any session-state lock (review Astra M4); a server's admission stamp (key + digest of
+//! on the blocking pool before any session-state lock; a server's admission stamp (key + digest of
 //! the definition it was built from, in the same read) decides:
 //! * marked uncovered (plugin, client-supplied, managed/system layer): admitted;
 //! * neither a stamp nor that mark, or a stamp that does not parse: held (a covered loader always stamps);
@@ -136,8 +136,8 @@ impl Admission {
 
 /// The held servers the gate last saw, by session and approval key (scope and name): what turning one on in that
 /// session's `/mcp` approves (exactly the digest that session's gate held, not a fresh read). Keyed by scope so a toggle
-/// in one project can never approve another project's same-named server (review Fable M2), and by session so one
-/// session's toggle never approves a definition only another session held (review Astra H1). Passes with no session
+/// in one project can never approve another project's same-named server, and by session so one
+/// session's toggle never approves a definition only another session held. Passes with no session
 /// (doctor, the sessionless pool) are kept under `""`, which no toggle names.
 static HELD: Mutex<BTreeMap<(String, String), HeldMcpServer>> = Mutex::new(BTreeMap::new());
 
@@ -308,7 +308,7 @@ pub(crate) fn admit_in(
         }
         match state.digests(&stamp.key) {
             Some(set) if set.contains(&stamp.digest) => {
-                // R-108 (4): the session UI says when the approval is this process's alone
+                // The session UI says when the approval is this process's alone
                 if ap::approved_for_session_only(&stamp.key, &stamp.digest) {
                     out.notices.push(format!(
                         "MCP server `{}`: {}",
@@ -328,7 +328,7 @@ pub(crate) fn admit_in(
                     hold(&mut out, false);
                     out.notices.push(ap::held_notice(&name, &stamp.origin));
                 }
-                // Review Astra M2: the locked re-read failed, so absence is not established: hold, never allow.
+                // The locked re-read failed, so absence is not established: hold, never allow.
                 Ok(ap::FirstSeen::Unavailable(reason)) => {
                     hold(&mut out, true);
                     if !unavailable_noted {
@@ -398,7 +398,7 @@ pub(crate) fn install_admitted_diff(
 }
 
 /// What a toggle of `server` answers after its gate pass: turned on but still held is an error saying why, never ok
-/// (review Fable confirm 2).
+/// .
 pub(crate) fn toggle_outcome(
     admission: &Admission,
     server: &str,

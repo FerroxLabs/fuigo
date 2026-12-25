@@ -532,11 +532,11 @@ pub fn discover_plugins(
         });
     }
 
-    // An untrusted Project candidate is inactive, so it must not displace a same-named plugin that can run (audit S7-F2).
+    // An untrusted Project candidate is inactive, so it must not displace a same-named plugin that can run.
     drop_untrusted_project_shadows(&mut candidates);
 
     // A bare name in `enabled` is the user's word for THEIR plugin of that name; it must not also switch on, and
-    // hand the name to, a repository's same-named plugin (audit S7-F9).
+    // hand the name to, a repository's same-named plugin.
     drop_project_shadows_of_bare_enabled(&mut candidates, &config.enabled);
 
     // Within the same plugin_name, the highest-priority scope wins; within same scope, first-found (alphabetical by canonical path) wins
@@ -1781,7 +1781,7 @@ mod tests {
 
     #[test]
     fn untrusted_project_plugin_does_not_displace_user_plugin() {
-        // audit S7-F2: Project (ordinal 1) beats User (ordinal 2) in the name-conflict pass.
+        // Project (ordinal 1) beats User (ordinal 2) in the name-conflict pass.
         let tmp = tempfile::tempdir().unwrap();
         let user_plugin = make_manifest_plugin(&tmp.path().join("user"), "x");
         let proj_plugin = make_manifest_plugin(&tmp.path().join("proj"), "x");

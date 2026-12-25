@@ -585,7 +585,7 @@ impl ServeArgs {
         secret
     }
 }
-/// Length of the auto-generated serve secret: 32 hex characters, the whole of a v4 UUID's random bits (audit S10-F2).
+/// Length of the auto-generated serve secret: 32 hex characters, the whole of a v4 UUID's random bits.
 const SERVE_SECRET_LEN: usize = 32;
 /// Generate a random alphanumeric key of the given length.
 fn generate_random_key(len: usize) -> String {
@@ -3256,7 +3256,7 @@ mod tests {
         assert_eq!(agent.reasoning_effort.as_deref(), Some("max"));
     }
 
-    /// P181 (Grok r3 MEDIUM 2): clap 4.5.53 echoes an offending argument value raw (its error code has no escaping),
+    /// P181: clap 4.5.53 echoes an offending argument value raw (its error code has no escaping),
     /// so the rendered error goes through the line filter; the message and the value stay readable.
     #[test]
     fn a_clap_error_echoing_an_argument_carries_no_escape_sequence() {
@@ -3374,7 +3374,7 @@ mod tests {
         }
     }
 
-    /// Round S7 (Grok r6, M1): a bare ESC, an unterminated CSI, OSC, DCS or a lone trailing ESC next to a line break
+    /// Round S7 (M1): a bare ESC, an unterminated CSI, OSC, DCS or a lone trailing ESC next to a line break
     /// renders like the hand-flattened twin (the form clap itself shows), with no forged line and no ESC.
     #[test]
     fn a_bare_escape_before_a_line_break_stays_one_error() {

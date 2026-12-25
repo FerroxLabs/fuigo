@@ -219,7 +219,7 @@ const EXPECTED: &[(&str, usize)] = &[
         "crates/codegen/fuigo-pager/src/app/dispatch/interject.rs",
         2,
     ),
-    // R-404: +1 in-process tab key on the history effect, built per agent.
+    // +1 in-process tab key on the history effect, built per agent.
     ("crates/codegen/fuigo-pager/src/app/dispatch/notes.rs", 12), // TUI/T7: +1 agent-view lookup for restored /btw tabs.
     ("crates/codegen/fuigo-pager/src/app/dispatch/peer.rs", 2), // pager-local tab id / in-process `agent_id` field of a TaskResult or action literal (re-pinned by GATE-HYG after U32 pager work); never a request body. Keep.
     ("crates/codegen/fuigo-pager/src/app/dispatch/prompt.rs", 7),
@@ -280,7 +280,7 @@ const EXPECTED: &[(&str, usize)] = &[
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/modes.rs",
         13,
     ),
-    // R-376: The BtwHistoryLoaded fixture uses a pager-local tab ID in an in-process action.
+    // The BtwHistoryLoaded fixture uses a pager-local tab ID in an in-process action.
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/notes.rs",
         20,
@@ -310,7 +310,7 @@ const EXPECTED: &[(&str, usize)] = &[
         31,
     ), // 1.0.36 (7ac81cb38/82701a6e1): +1 `agent_id:` test-literal field (pager-local AgentId of an in-process action); never a request body. Keep. // U33-TUI: in-process `agent_id` params/test literals, never a request body. Keep. // P66 (97efd30a) deleted the dead local-workspace tests; pager-local fixtures, no body site (re-pinned by P54-K, R080 §11)
     // +2 Two SessionLoaded fixtures use local tab IDs for mode restoration and a stale load.
-    // R-376: The BtwResponse fixture uses a pager-local tab ID in an in-process action.
+    // The BtwResponse fixture uses a pager-local tab ID in an in-process action.
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/session/load.rs",
         67,
@@ -360,7 +360,7 @@ const EXPECTED: &[(&str, usize)] = &[
     // T6 Local pager tab in a history request fixture.
     ("crates/codegen/fuigo-pager/src/app/effects/tests.rs", 4), // P77: +1 fixture
     // +1 The reconnect test supplies a local tab ID in a SessionLoaded result.
-    // R-404: +3 in-process tab keys in the SessionLoaded, BtwHistoryLoaded, and reconnect outcome fixtures.
+    // +3 in-process tab keys in the SessionLoaded, BtwHistoryLoaded, and reconnect outcome fixtures.
     // REM/R3 s10: +2 in-process tab keys in the restored-plan-review reconnect test's `AgentLoadOutcome` literals.
     // REM/R3 s13: +2 in-process tab keys in the plan-turn reload test's `SessionLoaded` and `AgentLoadOutcome` literals.
     // +1 in-process tab key in the `AgentLoadOutcome` literal of the reconnect test for an owed folder-trust reload.
@@ -531,11 +531,11 @@ const EXPECTED: &[(&str, usize)] = &[
     ),
     ("crates/codegen/fuigo-shell/src/managed_config/tests.rs", 33), // 1.0.54: +6 are the `deployment_id: None` / `team_id: None` fields of three test `ManagedConfigResponse`s (parsed, never sent). u46-w3fix: +3 are the `deployment_id`, `team_id` and marker `principal` of test `apply_under_lock_refuses_to_replace_the_policy_when_the_floor_cannot_be_persisted` (signed payload and marker written to a temp home, parsed, never sent; same class as dfix5-3). 1.0.46 rustfmt: +2, the `deployment_id: None` / `team_id: None` fields of the existing one-line `withdrawn` test `ManagedConfigResponse` now sit on their own lines (a reflow, no new site; parsed, never sent). review R06/R07: +3 test markers and a test `ManagedConfigResponse` (`principal`, `deployment_id: None`, `team_id`), parsed, never sent. P147: +2 are `deployment_id: None` / `team_id: None` in a test `ManagedConfigResponse` (a FluxRouter response being parsed, not a body Fuigo sends). P167: +1 is the `team_id` of a local test login written to a temp `FUIGO_AUTH_PATH` file (read back, never sent). dfix5-3: +3 are the `deployment_id`, `team_id` and marker `principal` of a test payload applied to a temp home (parsed, never sent).
     ("crates/codegen/fuigo-shell/src/relay/sync.rs", 14), // P77: the relay-sync `initialize` `_meta.hostname`, gated by `relay_initialize_meta` (parameter, key, removal), and its tests (`hostname` and "agentId" fixtures); 1 is the pre-P77 session-scoped "agentId"
-    // R-388: typed email goes only to the pinned Members OTP and verify operations.
+    // Typed email goes only to the pinned Members OTP and verify operations.
     // The verification type literal and the inbound verified email account for the other two hits.
     ("crates/codegen/fuigo-shell/src/phone/auth/client.rs", 4),
     ("crates/codegen/fuigo-shell/src/phone/devices.rs", 2), // Private pairing record field and local paired_key lookup parameter.
-    // R-388: local fake request and response fields, plus the synthetic pairing for the account-switch test.
+    // Local fake request and response fields, plus the synthetic pairing for the account-switch test.
     ("crates/codegen/fuigo-shell/src/phone/tests/auth.rs", 5),
     ("crates/codegen/fuigo-shell/src/phone/tests/devices.rs", 1), // Synthetic local pairing record.
     ("crates/codegen/fuigo-shell/src/phone/tests/link.rs", 1),    // Synthetic local pairing record.

@@ -1178,7 +1178,7 @@ async fn copy_session_data_inherits_source_summary_fields() {
     assert_eq!(loaded.sandbox_profile.as_deref(), Some("workspace"));
 }
 
-/// R-143 (Fable M2): a copy into a worktree keeps the parent's automatic-switch flag while it keeps the parent's model.
+/// A copy into a worktree keeps the parent's automatic-switch flag while it keeps the parent's model.
 #[tokio::test]
 #[serial_test::serial]
 async fn worktree_copy_carries_the_auto_window_flag() {
@@ -2145,7 +2145,7 @@ async fn fork_cut_between_compactions_is_refused_when_the_kept_checkpoint_is_mis
     );
 }
 
-/// P111 (Astra r1, the same rule as DI-04): a fork cut BEFORE the compaction the source's history starts from. The cut
+/// P111 (the same rule as DI-04): a fork cut BEFORE the compaction the source's history starts from. The cut
 /// has no compaction, so truncating the source's chat kept that compaction's summary of P0 to P2 in a child forked
 /// at P0 (R095 had accepted this as the 1.0.17 behaviour). The fork is refused and creates nothing.
 #[tokio::test]
@@ -2224,7 +2224,7 @@ async fn fork_before_the_compaction_the_history_starts_from_is_refused() {
     );
 }
 
-/// P111 (Astra r2): compactions at 2 and 4, then a rewind to 3 abandons the second. The source's history starts from
+/// P111: compactions at 2 and 4, then a rewind to 3 abandons the second. The source's history starts from
 /// the FIRST compaction (a summary of P0 and P1); a fork at P0 must not inherit it. A replay of the whole transcript
 /// loses the first compaction at the rewind, so the live timeline's markers decide.
 #[tokio::test]
@@ -2310,7 +2310,7 @@ async fn fork_before_the_surviving_compaction_after_a_rewind_is_refused() {
     );
 }
 
-/// P111 (Astra r2): P88's rewound-away-compaction fork, with the abandoned compaction's checkpoint file gone. That
+/// P111: P88's rewound-away-compaction fork, with the abandoned compaction's checkpoint file gone. That
 /// checkpoint is on a dead branch and decides nothing: the fork still truncates the source's live history.
 #[tokio::test]
 async fn an_unreadable_abandoned_checkpoint_does_not_block_a_fork() {
@@ -2398,7 +2398,7 @@ fn a_killed_forks_staged_transcript_holds_no_recorded_value() {
     assert!(text.contains("<redacted>"), "{text}");
 }
 
-/// P111 (Astra r2): the staged cut is session content; its directory is owner-only.
+/// P111: the staged cut is session content; its directory is owner-only.
 #[cfg(unix)]
 #[test]
 fn the_fork_staging_directory_is_private() {
@@ -2423,7 +2423,7 @@ fn the_fork_staging_directory_is_private() {
     assert_eq!(mode, 0o700, "staging directory mode {mode:o}");
 }
 
-/// P111 (Astra r4 #6): a fork with an explicit `newSessionId` that names an existing session replaced that session's
+/// P111: a fork with an explicit `newSessionId` that names an existing session replaced that session's
 /// transcript, chat history and summary. The copy must be refused with nothing written, for a whole copy and for a
 /// point-in-time one.
 #[tokio::test]
@@ -2506,7 +2506,7 @@ async fn copy_into_an_existing_session_is_refused_and_writes_nothing() {
     }
 }
 
-/// P111 (Astra r3): the only compaction's checkpoint is missing (so the cut cannot be replayed) and the saved history
+/// P111: the only compaction's checkpoint is missing (so the cut cannot be replayed) and the saved history
 /// after its summary has no prompt markers (written before them). Truncating it would count turns from the summary as
 /// prompt 0 and keep P6 and P7 in a child forked at P5. The cut cannot be proven, so the fork is refused.
 #[tokio::test]
@@ -2643,7 +2643,7 @@ async fn a_refused_fork_removes_the_cwd_directory_only_when_it_created_it() {
     }
 }
 
-/// P132 (Astra r1): a cwd directory is claimed only by the call that makes it (an exclusive `create_dir`), never one
+/// P132: a cwd directory is claimed only by the call that makes it (an exclusive `create_dir`), never one
 /// another process made first.
 #[test]
 fn claim_cwd_dir_claims_only_what_it_creates() {
@@ -2769,7 +2769,7 @@ async fn assert_fork_refused(adapter: &JsonlStorageAdapter, source: &Info, targe
     );
 }
 
-/// P111 (Astra r4 #1): unmarked P5..P7 (written before prompt markers), then a marked P8 written after an upgrade, and
+/// P111: unmarked P5..P7 (written before prompt markers), then a marked P8 written after an upgrade, and
 /// the checkpoint is missing. A fork at P5 cuts the transcript after P5, but the truncation of the saved history cuts
 /// at the first marker past P5, which is P8, and would hand the child P6 and P7. The cut is not provable: refused.
 #[tokio::test]
@@ -2781,7 +2781,7 @@ async fn fork_of_a_mixed_unmarked_then_marked_history_is_refused_where_the_cut_i
     assert_fork_refused(&adapter, &source, 6).await;
 }
 
-/// P111 (Astra r4 #1), the mixed history where the cut IS provable: forking at P7 cuts right before the marked P8, and
+/// P111, the mixed history where the cut IS provable: forking at P7 cuts right before the marked P8, and
 /// every turn before P8 is at or before P7, so the child gets the summary and P5..P7 exactly.
 #[tokio::test]
 async fn fork_of_a_mixed_history_right_before_the_first_marker_truncates_exactly() {
@@ -2799,7 +2799,7 @@ async fn fork_of_a_mixed_history_right_before_the_first_marker_truncates_exactly
     assert_eq!(forked, serde_json::to_value(expected).unwrap());
 }
 
-/// P111 (Astra r4 #1): the reverse mix (a marked P5, then unmarked P6..P8 written by an older version). Marker-only
+/// P111: the reverse mix (a marked P5, then unmarked P6..P8 written by an older version). Marker-only
 /// truncation finds no marker past P5 and would keep P6..P8; the target's turn is marked but unmarked turns follow it.
 #[tokio::test]
 async fn fork_of_a_marked_then_unmarked_history_is_refused() {
@@ -2930,7 +2930,7 @@ async fn fork_after_a_legacy_checkpoint_keeps_the_tools() {
     assert_eq!(forked, serde_json::to_value(chat).unwrap());
 }
 
-/// P111 (Astra r6 #5): a copy reads the source's chat history before it stages the transcript. The source history is
+/// P111: a copy reads the source's chat history before it stages the transcript. The source history is
 /// fingerprinted first and checked after: appended to since is coherent, replaced (a rewind or compaction rewrite that
 /// finished in between) is not, and the copy is then refused before the target exists.
 #[test]
@@ -2964,7 +2964,7 @@ fn the_copy_coherence_check_accepts_appends_and_refuses_replacements() {
     );
 }
 
-/// P111 (Astra r7 #2): the source commits a compaction (checkpoint, then marker) after the copy read its chat history
+/// P111: the source commits a compaction (checkpoint, then marker) after the copy read its chat history
 /// and before it staged the transcript; the separate rewrite of the source's chat history has not run yet. The chat
 /// history the copy read is the pre-compaction one, while the transcript it stages ends with the new marker, and the
 /// child would resume the pre-compaction history under a committed compaction, with no witness to recover from. The
@@ -3052,7 +3052,7 @@ async fn a_compaction_committed_mid_copy_refuses_the_copy() {
     );
 }
 
-/// P111 (Astra r8 #1): the source's compaction committed (checkpoint, witness, marker) before the copy started, and its
+/// P111: the source's compaction committed (checkpoint, witness, marker) before the copy started, and its
 /// separate rewrite of the chat history lands after the copy read that history and before the copy checks the witness.
 /// The compaction kept the whole history it started from, so the rewrite STARTS with the bytes the copy read and the
 /// coherence check accepts it. The witness must then be judged against the history the copy read (not the file as it
@@ -3359,7 +3359,7 @@ async fn forks_with_an_unusable_temp_dir(root: std::path::PathBuf) {
     }
 }
 
-/// P114 (Astra r1 #4, #5): a staging directory sits next to the target session, where the listings skip it, and the
+/// P114: a staging directory sits next to the target session, where the listings skip it, and the
 /// sweep of stale ones removes only directories that are old AND whose copy no longer holds their lock (a live copy,
 /// even one suspended for days, keeps its directory).
 #[tokio::test]
@@ -3651,7 +3651,7 @@ async fn the_copy_snapshot_waits_for_an_append_in_progress() {
     }
 }
 
-/// P123 (Astra r1 MEDIUM): a copy that keeps no transcript (a subagent's context copy, `fork_filter`) does not read the
+/// P123: a copy that keeps no transcript (a subagent's context copy, `fork_filter`) does not read the
 /// transcript, so a transcript writer that holds its lock must not hold the copy up.
 #[tokio::test]
 async fn a_subagent_context_copy_does_not_wait_for_the_transcript_lock() {
@@ -3869,7 +3869,7 @@ async fn a_subagent_resume_reads_a_repaired_history() {
     );
 }
 
-/// P123 (Astra r3 N3): a fork that is suspended must hold the source's writers only for the two stats. The snapshot
+/// P123: a fork that is suspended must hold the source's writers only for the two stats. The snapshot
 /// releases the append locks before it reads the chat history (checked by taking them from the seam that runs between).
 #[tokio::test]
 async fn the_snapshot_releases_its_locks_before_it_reads_the_history() {
@@ -4343,7 +4343,7 @@ async fn worktree_fork_keeps_source_title_after_rename() {
     assert!(fork.title_is_manual, "the manual pin carries over");
 }
 
-/// F3-SNAP-14 (R-87): resume, fork and worktree fork keep the approval mode (with Auto's reviewer), the sandbox profile
+/// Resume, fork and worktree fork keep the approval mode (with Auto's reviewer), the sandbox profile
 /// and the cwd the session runs in. Resume is a summary rewrite (any patch on load); the forks are copies.
 #[tokio::test]
 async fn resume_and_forks_keep_approvals_sandbox_cwd_and_reviewer() {

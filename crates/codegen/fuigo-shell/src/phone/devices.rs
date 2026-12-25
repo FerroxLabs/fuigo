@@ -118,7 +118,7 @@ impl DeviceStore {
         &self.devices
     }
 
-    /// The rows this machine's host key confirmed (R-396(2)); without a readable key there are none.
+    /// The rows this machine's host key confirmed; without a readable key there are none.
     pub fn confirmed_devices(&mut self, host: Option<&super::keys::StaticKey>) -> Vec<&Device> {
         let Some(host) = host else {
             return Vec::new();
@@ -176,7 +176,7 @@ impl DeviceStore {
 
     /// Phones or machines of another account: both kinds are cleared explicitly before the subject changes.
     pub(super) fn has_other_subject(&self, sub: Uuid) -> super::auth::Result<bool> {
-        // A damaged peers.json is no paired machine and blocks no sign-in (R-444 (2)); Unpair all machines removes it.
+        // A damaged peers.json is no paired machine and blocks no sign-in; Unpair all machines removes it.
         if let Ok(Some(peers)) = read_peer_file(&self.root)
             && peers.sub != sub
         {
@@ -243,7 +243,7 @@ impl DeviceStore {
             }
             // A key a machine pairing uses (this machine's own peer key or a pinned one) is never a phone. Read under
             // the shared lock; a damaged peers.json pins no machine and is removed unread before any machine pairs
-            // again (R-444 (2)), so it never blocks a phone.
+            // again, so it never blocks a phone.
             let peers = read_peer_file(&self.root);
             if let Ok(Some(peers)) = peers
                 && (super::keys::PeerKey::from_bytes(peers.peer_static_private).public()
@@ -553,7 +553,7 @@ const PEERS: &str = "peers.json";
 /// The per-account peer high-water marks, saved on their own before an increase is acknowledged (R-396 for machines).
 const PEER_MARKS: &str = "peer_marks.json";
 
-/// Shown when peers.json cannot be read: no machine is paired until Unpair all machines removes it (R-444 (2)).
+/// Shown when peers.json cannot be read: no machine is paired until Unpair all machines removes it.
 pub const DAMAGED_PEERS_MESSAGE: &str =
     "The list of paired machines is damaged. Use Unpair all machines, then pair again.";
 /// Shown when devices.json cannot be read while a machine pairs: its keys cannot be checked against the new pin.
@@ -575,12 +575,12 @@ pub struct PeerRow {
     pub paired_unix: u64,
     pub last_seen_unix: u64,
     pub deliver_without_asking: bool,
-    /// R-444 (1): HMAC by this machine's host key over every field but `last_seen_unix`, written only by
+    /// HMAC by this machine's host key over every field but `last_seen_unix`, written only by
     /// [`PeerStore::pair_confirmed`] and [`PeerStore::set_choice`]. A row without a valid one is not paired.
     pub confirmation: String,
 }
 
-/// R-444 (1): the row's fields that matter, bound to the account and this machine's own peer key, so a row planted,
+/// The row's fields that matter, bound to the account and this machine's own peer key, so a row planted,
 /// edited (the choice included) or copied from another machine's file never verifies.
 fn peer_confirmation_mac(
     host: &super::keys::StaticKey,
@@ -800,19 +800,19 @@ impl PeerStore {
     }
 
     /// Whether peers.json exists but cannot be read: no machine is paired, and pairing one says so and offers
-    /// Unpair all machines ([`DAMAGED_PEERS_MESSAGE`], R-444 (2)).
+    /// Unpair all machines ([`DAMAGED_PEERS_MESSAGE`]).
     pub fn damaged(&self) -> bool {
         self.read_file().is_err()
     }
 
-    /// The account this machine store belongs to (`None`: no store yet). A damaged store is an error. R-456: the
+    /// The account this machine store belongs to (`None`: no store yet). A damaged store is an error. the
     /// pager's `/remote revoke --peer all` compares it with the signed-in account and clears another account's store.
     pub fn subject(&self) -> io::Result<Option<Uuid>> {
         Ok(self.read_file()?.map(|file| file.sub))
     }
 
     /// The rows that admit a machine now: this account, a counter equal to the mark (also the saved one), and the
-    /// confirmation of this machine's host key (R-444 (1)).
+    /// confirmation of this machine's host key.
     pub fn qualifying(
         &mut self,
         sub: Uuid,
@@ -842,7 +842,7 @@ impl PeerStore {
     }
 
     /// Every row of this account's store, each with whether it qualifies now (the check of [`Self::qualifying`]).
-    /// No private key is returned. R-456: the Machines screen shows the others as "Pairing incomplete" and removes
+    /// No private key is returned. the Machines screen shows the others as "Pairing incomplete" and removes
     /// them with [`Self::revoke`].
     pub fn rows(
         &mut self,
@@ -1088,7 +1088,7 @@ impl PeerStore {
     }
 
     /// `/remote revoke --peer all` (Unpair all machines): remove every machine pairing; the local key stays for the
-    /// next ceremony. A damaged file is removed unread (R-444 (2)).
+    /// next ceremony. A damaged file is removed unread.
     pub fn revoke_all(&self) -> io::Result<()> {
         if self.damaged() {
             return self.clear_subject();
@@ -1102,7 +1102,7 @@ impl PeerStore {
     }
 
     /// Clearing the subject retires the local peer key with every row (W-XPEER §6). Removes the file unread, so a
-    /// damaged one goes too (R-444 (2)).
+    /// damaged one goes too.
     pub fn clear_subject(&self) -> io::Result<()> {
         self.check_writable()?;
         let _lock = store::lock(&self.root, LOCK)?;

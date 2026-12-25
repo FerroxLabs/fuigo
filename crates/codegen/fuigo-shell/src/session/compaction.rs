@@ -608,7 +608,7 @@ impl SessionActor {
                 target: "two_pass",
                 "two_pass: cached NOTE1 stale or model changed; falling back to single-pass"
             );
-            // The history moved on under an idle attempt: nothing failed, so it is skipped (R-436 (4)).
+            // The history moved on under an idle attempt: nothing failed, so it is skipped.
             if idle {
                 self.compaction.idle.skip.set(Some("skipped_stale"));
             }
@@ -1715,7 +1715,7 @@ impl SessionActor {
             )
             .await;
         let two_pass_used = two_pass_output.is_some();
-        // Idle compaction budgets two samples: a missing pass-2 never falls into the single-pass summary (R-428 (2)).
+        // Idle compaction budgets two samples: a missing pass-2 never falls into the single-pass summary.
         if idle && !two_pass_used {
             if cancel.is_cancelled() {
                 return Err(
@@ -2510,7 +2510,7 @@ impl SessionActor {
                 "stale compaction candidate: settings changed",
             ));
         }
-        // The idle step check, again just before the commit (R-436 (8)).
+        // The idle step check, again just before the commit.
         if idle && self.idle_step_stopped() {
             if cancel.is_cancelled() {
                 return self.emit_compact_cancelled(false).await;
@@ -2545,7 +2545,7 @@ impl SessionActor {
         if let Err(CommitFailure::Stale(_)) = &committed
             && idle
         {
-            // A turn, a rewind or a credential refresh moved the history on: the idle attempt is skipped (R-436 (4)).
+            // A turn, a rewind or a credential refresh moved the history on: the idle attempt is skipped.
             self.compaction.idle.skip.set(Some("skipped_stale"));
         }
         committed.map_err(CommitFailure::into_error)?;
@@ -2905,7 +2905,7 @@ impl SessionActor {
             percentage: trigger_info.percentage,
         });
         let idle = trigger_info.idle;
-        // Idle (R-428 (3), (4)): no Started, since the terminal holds the user's next prompt until an outcome and an idle
+        // Idle ((4)): no Started, since the terminal holds the user's next prompt until an outcome and an idle
         // cancel sends none; no memory flush, a model call idle compaction did not budget. It counts as a compaction
         // only once its commit landed (REVIEW-2 item 12).
         if !idle {

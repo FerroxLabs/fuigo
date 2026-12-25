@@ -314,7 +314,7 @@ pub fn check_fetch_identity(
     Ok(())
 }
 
-/// Refuse a payload whose `revision` is below the highest this machine has accepted (audit S12-F2).
+/// Refuse a payload whose `revision` is below the highest this machine has accepted.
 pub fn check_not_rolled_back(
     payload: &SignedPayload,
     highest_accepted: u64,

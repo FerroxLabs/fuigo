@@ -403,10 +403,10 @@ fn note_spawned_leader(conn: &LeaderConnection) {
         &FUTILE_EVICTIONS,
     );
 }
-/// R-468 F1: the pid of the first older leader that won a respawn race after this process asked its predecessor to vacate
+/// The pid of the first older leader that won a respawn race after this process asked its predecessor to vacate
 /// (an older sibling window respawned its own leader first); the pid is kept for telemetry and tests.
 static LOST_RACE_TO: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
-/// R-471(2): the one sentence naming both versions, shown while a reconnecting window loses to an older leader and then
+/// The one sentence naming both versions, shown while a reconnecting window loses to an older leader and then
 /// attaches to it. The TUI puts it on its reconnect toast (the tracing and stderr paths never reach its screen).
 pub fn older_leader_attach_text(leader_version: &str, client_version: &str) -> String {
     format!(
@@ -438,15 +438,15 @@ fn emit_attach_warning(text: &str, lost: u32, bounded: bool) {
     #[cfg(test)]
     ATTACH_WARNINGS.lock().unwrap().push(text.to_string());
 }
-/// R-471(1): once this process has lost a race to an older leader it never asks ANY older leader to vacate again (another
+/// Once this process has lost a race to an older leader it never asks ANY older leader to vacate again (another
 /// window's vacate brings up a different older leader, so a per-leader record would churn).
 fn lost_a_race() -> bool {
     LOST_RACE_TO.lock().is_ok_and(|lost| lost.is_some())
 }
-/// The error that leaves this client without the leader while an older leader serves the socket (R-468, narrowed by R-470).
+/// The error that leaves this client without the leader while an older leader serves the socket (narrowed by R-470).
 /// A window that gets it at startup runs on its embedded agent for its whole life (as `--no-leader`); there is no live
 /// embedded-to-leader handover. A window that gets it while reconnecting (TUI or bridge) joins the current leader on a later
-/// retry once one serves the socket; after 5 consecutive losses it attaches to the older leader with one warning (R-471(2)).
+/// retry once one serves the socket; after 5 consecutive losses it attaches to the older leader with one warning.
 /// The next window to start joins the current leader.
 fn stay_leaderless(conn: &LeaderConnection) -> ConnectionError {
     ConnectionError::OlderLeaderWonRace {
@@ -1255,7 +1255,7 @@ pub enum ConnectionError {
          requirement)"
     )]
     SandboxConfinement(&'static str),
-    /// R-468 F1: an older leader won the respawn race, so this client did not attach to it (see `stay_leaderless`).
+    /// An older leader won the respawn race, so this client did not attach to it (see `stay_leaderless`).
     #[error(
         "an older Fuigo leader (version {leader_version}) is serving other windows, so this one (version \
          {client_version}) runs without the leader"
@@ -1580,12 +1580,12 @@ impl LeaderReconnector {
         policy: ReconnectPolicy,
         cancel: &CancellationToken,
     ) -> Result<LeaderConnection, ConnectionError> {
-        // R-471(2): consecutive losses to an older leader. A reconnecting window cannot fall back to its embedded agent, so
+        // Consecutive losses to an older leader. A reconnecting window cannot fall back to its embedded agent, so
         // at the 5th it attaches to that leader (the pre-F1 behaviour) with one warning naming both versions.
         let losses = std::sync::atomic::AtomicU32::new(0);
         let tries = std::sync::atomic::AtomicU32::new(0);
         let (losses, tries) = (&losses, &tries);
-        // R-470(4): the bounded bridge never exits for an older leader, so its LAST attempt attaches even when a timeout
+        // The bounded bridge never exits for an older leader, so its LAST attempt attaches even when a timeout
         // broke the run of losses.
         let last = match policy {
             ReconnectPolicy::Bounded { max_attempts } => Some(max_attempts),
@@ -2191,7 +2191,7 @@ pub async fn connect_or_spawn(
     .await
 }
 /// [`connect_or_spawn`] with the vacate budget and the leader spawn injected, so a test can reach the bound without waiting
-/// out the real one, and can stand an older sibling's leader up where the spawned one would be (R-468 F1).
+/// out the real one, and can stand an older sibling's leader up where the spawned one would be.
 async fn connect_or_spawn_with_vacate_budget(
     client_type: &str,
     mode: ClientMode,
@@ -2247,7 +2247,7 @@ async fn connect_or_spawn_with_vacate_budget(
     let mut evict_attempts: Option<(u32, u32)> = None;
     let mut self_spawn_attempts: u32 = 0;
     let mut vacate_since: Option<std::time::Instant> = None;
-    // The leader this call asked to vacate; a DIFFERENT older leader holding the lock next is a sibling's respawn (R-468 F1).
+    // The leader this call asked to vacate; a DIFFERENT older leader holding the lock next is a sibling's respawn.
     let mut vacated_pid: Option<u32> = None;
     loop {
         match lock.try_acquire() {
@@ -2324,7 +2324,7 @@ async fn connect_or_spawn_with_vacate_budget(
                     }
                     Err(e) => return Err(e),
                 };
-                // Below the floor and not the leader this call spawned: an older sibling's leader won the race (R-468 F1).
+                // Below the floor and not the leader this call spawned: an older sibling's leader won the race.
                 // Only a leader this process spawned itself may be recorded as futile (P124/P129).
                 // shortcut: an unknown leader pid (a Windows leader that does not answer, or on any OS a lock file still empty
                 // mid-write) keeps the old adopt, upgrade if it shows up.
@@ -2528,7 +2528,7 @@ fn spawn_leader_process(mut cmd: Command) -> std::io::Result<std::process::Child
     #[allow(clippy::disallowed_methods)]
     cmd.spawn()
 }
-/// R-100 (2): the sandbox choice the leader inherits from the client that spawns it. An explicitly chosen `off`
+/// The sandbox choice the leader inherits from the client that spawns it. An explicitly chosen `off`
 /// (`--sandbox off`, a resumed explicit `off`) is passed as `FUIGO_SANDBOX=off`, a choice the leader keeps, so the
 /// block-outside switch never engages in the leader for other clients; anything else the leader resolves itself.
 fn leader_sandbox_env(stamp: (Option<&str>, bool)) -> Option<(&'static str, &'static str)> {
@@ -2711,7 +2711,7 @@ mod tests {
         };
         assert!(capabilities.inline_image_previews);
     }
-    /// R-100 (2): a client that chose `off` explicitly hands it to the leader it spawns, so the block-outside switch
+    /// A client that chose `off` explicitly hands it to the leader it spawns, so the block-outside switch
     /// never engages in the shared leader for other clients; a default `off` or another profile is the leader's own.
     #[test]
     fn r100_leader_inherits_an_explicit_off() {
@@ -3456,7 +3456,7 @@ mod tests {
         );
         assert_eq!(*LOST_RACE_TO.lock().unwrap(), Some(F1_NOT_A_PID));
     }
-    /// R-468 F1: a window left leaderless joins a current leader on its next attempt once one serves the socket.
+    /// A window left leaderless joins a current leader on its next attempt once one serves the socket.
     #[tokio::test]
     #[serial_test::serial(FUIGO_LEADER_SOCKET)]
     async fn f1_a_leaderless_window_joins_a_current_leader_once_one_is_up() {
@@ -3564,7 +3564,7 @@ mod tests {
         assert_eq!(version, Ok(Some("0.0.1-f1e".to_string())));
         assert_eq!(relaunches, 0, "no vacate request");
     }
-    /// R-470(4): a timeout in the middle of the bounded bridge's losses must not make it exit. Attempts 1, 2, 4 and 5 lose to
+    /// A timeout in the middle of the bounded bridge's losses must not make it exit. Attempts 1, 2, 4 and 5 lose to
     /// the older leader and attempt 3 times out: only 2 losses are consecutive at the end, yet the last attempt attaches.
     #[tokio::test]
     #[serial_test::serial(FUIGO_LEADER_SOCKET)]
@@ -3681,7 +3681,7 @@ mod tests {
         assert!(matches!(other, Err(ConnectionError::Timeout)));
         assert_eq!(older_leader_notice(), None);
     }
-    /// R-471(2): a TUI (unbounded reconnect) whose leader died and whose respawn a 1.0.50 window won attaches to that older
+    /// A TUI (unbounded reconnect) whose leader died and whose respawn a 1.0.50 window won attaches to that older
     /// leader with one warning after 5 consecutive losses, instead of showing "Reconnecting" forever.
     #[tokio::test]
     #[serial_test::serial(FUIGO_LEADER_SOCKET)]
@@ -3691,7 +3691,7 @@ mod tests {
         assert_eq!(version, Ok(Some("0.0.1-r471b".to_string())));
         assert_eq!(relaunches, 0, "no vacate request");
     }
-    /// R-471(1): two reconnecting 1.0.53 windows cause no repeated vacate. This process lost a race to one older leader
+    /// Two reconnecting 1.0.53 windows cause no repeated vacate. This process lost a race to one older leader
     /// (`F1_NOT_A_PID`); the other window's vacate then let a different older leader take the socket. No attempt asks
     /// that one to vacate either: each stays leaderless at once.
     #[tokio::test]

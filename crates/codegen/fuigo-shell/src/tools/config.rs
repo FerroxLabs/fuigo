@@ -205,7 +205,7 @@ pub(crate) fn web_search_sampling_config(base: SamplerConfig) -> SamplerConfig {
 }
 
 /// The web search tool sends its own request, past the sampler, so a Flux-routed search gets its spend tags here
-/// (R-160), after any value the user configured. Of a name configured in several casings only the last goes on the wire.
+/// after any value the user configured. Of a name configured in several casings only the last goes on the wire.
 pub(crate) fn tag_web_search(cfg: &mut SamplerConfig, is_subagent: bool) {
     use fuigo_sampling_types::{RequestPurpose, refusal::is_flux_routed};
     if !reqwest::Url::parse(&cfg.base_url)
@@ -317,9 +317,9 @@ impl ShellToolsetConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // File toolset selection
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Configurable in `config.toml` under `[toolset.hashline]`:
 /// ```toml

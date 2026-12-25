@@ -34,12 +34,12 @@ fn reconnect_toast(attempt: u32, older_leader_notice: Option<&str>) -> String {
     }
 }
 
-/// Close the send window before input is handled (Astra r1 #2). The event loop's `select!` is biased and polls input
+/// Close the send window before input is handled. The event loop's `select!` is biased and polls input
 /// before the leader-status arm, so a key and a fresh `Reconnecting` that are ready together would let the key send into
 /// the dead connection. The loop calls this with the bridge's CURRENT status (peeked, not consumed: the status arm still
 /// runs for the notice) before each input batch.
 ///
-/// A `Connected` generation newer than `last_handled_generation` holds sends too (Astra r3 H1): the watch channel keeps
+/// A `Connected` generation newer than `last_handled_generation` holds sends too: the watch channel keeps
 /// only the latest status, so a reconnect can reach `Connected` before the loop has seen it. Until the status arm
 /// handles it (and the re-init reloads the sessions), a prompt would reach the fresh leader before `session/load`.
 pub(crate) fn hold_sends_if_reconnecting(

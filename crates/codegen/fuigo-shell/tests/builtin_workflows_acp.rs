@@ -1,9 +1,9 @@
 //! `/second-opinion` and `/best-of-n`, typed by a user, end to end: a real in-process agent over ACP, real worktrees, and
 //! a mock model that tells the candidates apart by their model id. The snapshot feature is on for the whole run, so it
-//! also proves that a candidate's copy outlives its agent (R-211 (3)).
+//! also proves that a candidate's copy outlives its agent.
 //!
 //! The session approves everything and has an MCP server, and every agent of the two workflows tries to leave its
-//! bounds (R-250): the advisor and the judge call tools they do not have, a candidate writes to the user's checkout.
+//! bounds: the advisor and the judge call tools they do not have, a candidate writes to the user's checkout.
 //!
 //! The removal command is run as printed, by a real `sh`. `fuigo` there is the built binary when `PAGER_BINARY` names one,
 //! else a stand-in that records its arguments, each of which then goes through the same remove request as the binary's.

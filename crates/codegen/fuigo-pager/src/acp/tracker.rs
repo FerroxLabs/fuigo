@@ -341,7 +341,7 @@ pub struct PendingCompaction {
 #[derive(Debug, Default)]
 pub struct AcpUpdateTracker {
     /// The last prompts whose assistant text has reached this session, live, flushed from a buffer or dropped.
-    /// Speech starts a turn only at the chunk that adds it (R-412). A few are kept so a dropped stale chunk cannot
+    /// Speech starts a turn only at the chunk that adds it. A few are kept so a dropped stale chunk cannot
     /// make the running turn's next chunk look first.
     assistant_text_prompts: std::collections::VecDeque<String>,
     /// Entry currently receiving AgentMessageChunk deltas.
@@ -410,7 +410,7 @@ pub struct AcpUpdateTracker {
     /// Session project cwd for display-only redundant-`cd` stripping.
     /// Set from [`AgentSession::cwd`]; not used for execution.
     session_cwd: Option<PathBuf>,
-    /// The session's MCP preview folder (`<session>/images`), only while this pager draws thumbnails (R-449).
+    /// The session's MCP preview folder (`<session>/images`), only while this pager draws thumbnails.
     mcp_preview_dir: Option<PathBuf>,
     /// The session and cwd [`Self::mcp_preview_dir`] was computed for.
     mcp_preview_session: Option<(acp::SessionId, PathBuf)>,
@@ -536,7 +536,7 @@ impl AcpUpdateTracker {
             .iter()
             .any(|seen| seen == prompt)
     }
-    /// `running` is the session's running turn: the oldest other prompt makes room, never it (R-423).
+    /// `running` is the session's running turn: the oldest other prompt makes room, never it.
     pub(crate) fn note_assistant_text(&mut self, prompt: &str, running: Option<&str>) {
         if !self.assistant_text_started(prompt) {
             if self.assistant_text_prompts.len() == 4
@@ -598,7 +598,7 @@ impl AcpUpdateTracker {
             self.session_cwd = Some(cwd.to_path_buf());
         }
     }
-    /// Record the session whose MCP previews this pager may show (R-449). Only on a terminal that draws thumbnails;
+    /// Record the session whose MCP previews this pager may show. Only on a terminal that draws thumbnails;
     /// recomputed when the session or its cwd (the session folder is keyed by both) changes.
     pub fn set_mcp_preview_session(&mut self, id: &acp::SessionId, cwd: &Path) {
         if self

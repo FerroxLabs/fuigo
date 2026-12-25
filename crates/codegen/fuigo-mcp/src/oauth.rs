@@ -65,7 +65,7 @@ pub(crate) fn metadata_unavailable(error: &AuthError) -> bool {
         AuthError::HttpError(_) => true,
         // rmcp's `discovery_failed` wraps every failed GET. Only a retryable status (rmcp raises "unexpected HTTP status"
         // for 5xx/408/425/429 alone) or a transport failure counts; a cross-origin or looping redirect, a refused
-        // address or an oversized body is a verdict, not a blip (Astra r1).
+        // address or an oversized body is a verdict, not a blip.
         AuthError::MetadataError(message) => {
             message.starts_with("OAuth metadata discovery failed for")
                 && discovery_cause_is_retryable(message)
@@ -497,7 +497,7 @@ fn open_consent_browser(server_name: &str, auth_url: &str) -> Result<(), String>
     tracing::info!(server = server_name, "Opening browser for OAuth consent");
     if let Err(e) = webbrowser::open(auth_url) {
         // eprintln! corrupts the TUI alternate screen (in-process, fd 2); the URL sink shows it instead.
-        // The URL itself is never logged (R-175), and an automatic re-sign-in has no sink: say where to get one.
+        // The URL itself is never logged, and an automatic re-sign-in has no sink: say where to get one.
         tracing::warn!(
             server = server_name,
             %e,
@@ -1068,7 +1068,7 @@ mod tests {
     #[tokio::test]
     async fn stored_refresh_token_for_another_issuer_never_reaches_synthesized_fallback_endpoints()
     {
-        // Astra r3 HIGH: with no usable AS metadata rmcp's hydration re-resolves and synthesizes `{base}/token`.
+        // With no usable AS metadata rmcp's hydration re-resolves and synthesizes `{base}/token`.
         use crate::rmcp::transport::auth::InMemoryCredentialStore;
         use std::sync::atomic::Ordering;
         let rig = token_binding_rig().await;

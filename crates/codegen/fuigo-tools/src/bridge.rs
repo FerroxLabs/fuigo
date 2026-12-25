@@ -296,7 +296,7 @@ impl ToolBridge {
     }
 
     /// The start-up files the session-start check left out. Concise mode lists them in the first message, because no
-    /// touch reminder will announce them (R-88(1)).
+    /// touch reminder will announce them.
     pub async fn dropped_instruction_paths(&self) -> Vec<std::path::PathBuf> {
         let res = self.registry.resources.lock().await;
         res.get::<AgentsMdTracker>()

@@ -1178,7 +1178,7 @@ fn execute_standalone_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResul
 
     let start = std::time::Instant::now();
 
-    // u35 t3 (Astra r2 H3): an untrusted source gets no worktree; refuse before anything is created.
+    // u35 t3: an untrusted source gets no worktree; refuse before anything is created.
     if !fuigo_tty_utils::repo_exec_allowed(&source_root) {
         return Err(fuigo_tty_utils::RepoUntrusted { dir: source_root }.into());
     }
@@ -1204,7 +1204,7 @@ fn execute_standalone_worktree(plan: WorktreePlan) -> Result<CreateWorktreeResul
     std::fs::create_dir_all(&dest)
         .with_context(|| format!("failed to create dest directory: {}", dest.display()))?;
 
-    // u35 t3 (Astra r2 H3): the reset/clean/checkout below run git in `dest` before the worktree database records it,
+    // u35 t3: the reset/clean/checkout below run git in `dest` before the worktree database records it,
     // when the folder-trust judge still sees `dest` as a folder of its own. Creation authority (validated: a fresh,
     // user-owned directory in Fuigo's worktree directory, built from this trusted source) covers git there until it is
     // dropped at the end of this function, on success or failure.

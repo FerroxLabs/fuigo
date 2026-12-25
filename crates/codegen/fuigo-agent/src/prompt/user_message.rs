@@ -25,7 +25,7 @@ pub const USER_MESSAGE_DATE_FORMAT: &str = "%A %b %-d, %Y";
 /// It is applied per repo at render, never at gather, so other consumers of the raw status are unaffected.
 pub const GIT_STATUS_CHARACTER_LIMIT: usize = 10_000;
 const RULES_SECTION_INTRO: &str = "The rules section has a number of possible rules/memories/context that you should consider. In each subsection, we provide instructions about what information the subsection contains and how you should consider/follow the contents of the subsection.";
-/// Every rule renderer's escape (R-81(5)): the shared one (any-case reminder and memory-context tags), plus any-case
+/// Every rule renderer's escape: the shared one (any-case reminder and memory-context tags), plus any-case
 /// open and close tags of the rule frames, so file text cannot close or forge one.
 fn neutralize_file_rule_content(content: &str) -> String {
     fuigo_tools::types::agents_md_tracker::escape_frame_tags(
@@ -132,7 +132,7 @@ pub fn format_rules_section_spans(
 }
 /// The `<agent_requestable_workspace_rules>` block: one line per `AgentFetched` rule, path plus description. The model
 /// reads the rule with the Read tool when it needs it. `late` lists, by path only, instruction files left out because
-/// they were written after the session started, where no touch reminder will announce them (R-88(1)).
+/// they were written after the session started, where no touch reminder will announce them.
 pub fn format_agent_requestable_rules(
     rules: &[crate::prompt::agents_md::RequestableRule],
     late: &[String],
@@ -799,7 +799,7 @@ mod tests {
         assert!(out.ends_with("</agent_requestable_workspace_rules>"));
     }
 
-    /// R-81(5): every rule frame is closed only by the harness, whatever case the rule text uses, and the shared
+    /// Every rule frame is closed only by the harness, whatever case the rule text uses, and the shared
     /// escape covers any-case reminder tags.
     #[test]
     fn rule_text_cannot_close_its_frame_in_any_case() {
@@ -842,7 +842,7 @@ mod tests {
         }
     }
 
-    /// R-92(C), Astra H3: a rule path with quotes and frame tags cannot end its `name` attribute, close its frame or
+    /// A rule path with quotes and frame tags cannot end its `name` attribute, close its frame or
     /// open a reminder.
     #[test]
     fn r92_a_rule_path_cannot_end_its_attribute_or_open_a_frame() {

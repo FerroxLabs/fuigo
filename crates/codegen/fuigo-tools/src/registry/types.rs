@@ -5824,7 +5824,7 @@ mod tests {
             .expect("WorkspaceViewerContext must be stamped on the ctx");
         assert!(wvc.stream_tool_progress);
     }
-    /// u35 g9 (Fable r8 High): how the permission check approved a call rides on that call's context, where the
+    /// u35 g9: how the permission check approved a call rides on that call's context, where the
     /// shell tools read it; a call dispatched without one carries none (and is judged as approved without a grant).
     #[tokio::test]
     async fn u35_g9_approval_rides_on_the_call_context() {
@@ -5867,7 +5867,7 @@ mod tests {
             .get::<crate::sandbox_launch::ApprovedWithoutGrant>();
         assert!(flag.is_none() && crate::sandbox_launch::ApprovedWithoutGrant::of(flag.as_deref()));
     }
-    /// u35 g10 (Fable r9 Medium): the flag a call is dispatched with reaches the shell runner through each bash
+    /// u35 g10: the flag a call is dispatched with reaches the shell runner through each bash
     /// tool, foreground and background: a call approved by a grant runs, the same call approved without one is
     /// judged and refused while its environment steers.
     #[tokio::test]
@@ -5934,7 +5934,7 @@ mod tests {
             );
         }
     }
-    /// u35 g11 (Fable r10 Low): the flag reaches the runner through the monitor tool too. Its task is labelled
+    /// u35 g11: the flag reaches the runner through the monitor tool too. Its task is labelled
     /// `[monitor] DESCRIPTION`; the runner judges the command it runs, not the label.
     #[tokio::test]
     async fn u35_g11_monitor_flag_judges_the_command_not_its_label() {

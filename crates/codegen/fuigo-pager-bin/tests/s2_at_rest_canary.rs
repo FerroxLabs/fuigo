@@ -197,7 +197,7 @@ async fn a_secret_env_value_is_never_written_at_rest() {
         census.len(),
         census.join("\n")
     );
-    // Census (Fable r2 #1.4): a file name under the roots that nobody classified fails, even if the canary missed it.
+    // Census: a file name under the roots that nobody classified fails, even if the canary missed it.
     let unknown: Vec<&String> = census
         .iter()
         .filter(|f| {

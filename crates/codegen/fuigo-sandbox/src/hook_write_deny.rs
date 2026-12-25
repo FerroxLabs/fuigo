@@ -263,7 +263,7 @@ pub fn prepare_hook_write_deny(
     let fuigo = fuigo_home();
     ensure_fuigo_hook_slots(fuigo.as_path())?;
     let remote = fuigo.join(fuigo_config::REMOTE_PAIRING_DIR);
-    // R-396(1): while Remote is off its slot never stops a start; the Remote stores keep their strict checks.
+    // While Remote is off its slot never stops a start; the Remote stores keep their strict checks.
     if let Err(problem) = prepare_remote_slot(&remote) {
         if fuigo_config::remote_control_enabled() {
             return Err(problem);

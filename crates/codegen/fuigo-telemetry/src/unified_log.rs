@@ -29,9 +29,9 @@ pub const MAX_SIZE: u64 = 5 * 1024 * 1024;
 /// ACP method name for unified log notifications.
 pub const LOG_METHOD: &str = "fuigo/log";
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Log entry types
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, Serialize, Deserialize)]
 #[strum(serialize_all = "lowercase")]
@@ -109,9 +109,9 @@ pub struct ClientLogEntry {
     pub ctx: Option<serde_json::Value>,
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Writer
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// How often a writer re-checks that its handle still refers to the file at `path`, and that the file is still under [`MAX_SIZE`].
 /// Time-based rather than byte-based so a low-volume process detects a stale handle just as fast as a chatty one.
@@ -312,7 +312,7 @@ thread_local! {
 }
 
 fn write_lines(lines: &[u8]) {
-    // Scrubbed before the lock, which every session of the process shares (R-431).
+    // Scrubbed before the lock, which every session of the process shares.
     let generation = fuigo_secrets::generation();
     let mut ready = scrubbed(lines);
     #[cfg(test)]
@@ -406,9 +406,9 @@ pub fn trim_file(path: &std::path::Path) {
     // The lock is released when `file` drops.
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Public API
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Return a new timestamp string in the unified log format.
 fn now_ts() -> String {
@@ -586,7 +586,7 @@ mod tests {
         assert!(line.contains("bad key <redacted> / <redacted>"), "{line}");
     }
 
-    /// R-431: one session's slow scrub must not hold up the log lines of the others.
+    /// One session's slow scrub must not hold up the log lines of the others.
     #[test]
     fn a_line_is_scrubbed_before_the_log_is_locked() {
         let (scrubbed, in_scrub) = std::sync::mpsc::channel();

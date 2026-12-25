@@ -1478,7 +1478,7 @@ jobs:
         shell: bash
         run: node crates/codegen/fuigo-pager/npm/fuigo/scripts/verify-published-platform.js '${{ matrix.platform }}'
 
-      # Registry signatures and npm provenance attestations of what was just published (audit S8-F7). Installs
+      # Registry signatures and npm provenance attestations of what was just published. Installs
       # the meta package (and this runner's platform package) with scripts off into a scratch project, then
       # `npm audit signatures` checks every installed package against the registry's keys and its attestation.
       # Linux x64 only: one check covers the published packages. This job only runs on a real release; nothing here publishes, tags or changes what was published.

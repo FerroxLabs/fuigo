@@ -23,7 +23,7 @@ pub const MANAGED_ARTIFACT_FILES: [&str; 4] = [
 /// organisation's console, and the sync converges or removes them. A file there that Fuigo has no record of syncing (no
 /// sync marker) was not written by the sync, for example one a user made by hand: before the sync removes or replaces
 /// it, its content is copied to `<name>.user-<unix time>.bak` with a warning that names both paths, so it is never lost.
-/// The original stays in place until the sync's own atomic replace or removal (Astra r1 #2: a failed refresh never
+/// The original stays in place until the sync's own atomic replace or removal (a failed refresh never
 /// leaves the slot empty). Runs under the managed-config lock. Returns the files it could not back up, with the error:
 /// the caller leaves those alone.
 #[allow(
@@ -42,7 +42,7 @@ pub(super) fn back_up_unsynced_policy_files(
         fuigo_config::MANAGED_CONFIG_FILENAME,
         fuigo_config::REQUIREMENTS_FILENAME,
     ] {
-        // Only a marker that records this file as served is a record that Fuigo wrote it (Astra r1, r2: a squatting
+        // Only a marker that records this file as served is a record that Fuigo wrote it (r2: a squatting
         // directory, a corrupt marker, or one whose sync did not serve this file is no record).
         if fuigo_config::managed_marker_records_file(home, name) {
             continue;

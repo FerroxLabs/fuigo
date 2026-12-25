@@ -97,7 +97,7 @@ fn p158_workspace_git_hooks_and_config_are_denied() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// R-115 (1): an extra write root that is its own git repo gets the workspace's hooks and config floor.
+/// An extra write root that is its own git repo gets the workspace's hooks and config floor.
 #[test]
 fn r115_extra_root_git_repo_gets_the_hooks_and_config_floor() {
     let root = scratch("extra-root");
@@ -115,7 +115,7 @@ fn r115_extra_root_git_repo_gets_the_hooks_and_config_floor() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// R-115 (b): under the switch an extra root whose git files cannot be read loses its floor with a warning and startup
+/// Under the switch an extra root whose git files cannot be read loses its floor with a warning and startup
 /// continues; the same root under an explicit profile still fails closed.
 #[test]
 fn r115_unreadable_extra_root_git_is_skipped_only_under_the_switch() {
@@ -867,7 +867,7 @@ fn p158_linux_plan_binds_git_targets_inside_writable_roots() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #1: an ordinary `.git` must not grow a `commondir` that sends git elsewhere.
+/// An ordinary `.git` must not grow a `commondir` that sends git elsewhere.
 #[test]
 fn p158_r1_an_ordinary_git_dir_denies_a_new_commondir() {
     let root = scratch("r1-commondir");
@@ -881,7 +881,7 @@ fn p158_r1_an_ordinary_git_dir_denies_a_new_commondir() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #2: a symlinked `.git` is a link node, so it cannot be re-pointed.
+/// A symlinked `.git` is a link node, so it cannot be re-pointed.
 #[cfg(unix)]
 #[test]
 fn p158_r1_a_symlinked_git_dir_is_a_link_node() {
@@ -897,7 +897,7 @@ fn p158_r1_a_symlinked_git_dir_is_a_link_node() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #3: a hook that is a symlink is protected where it leads.
+/// A hook that is a symlink is protected where it leads.
 #[cfg(unix)]
 #[test]
 fn p158_r1_a_symlinked_hook_protects_its_target() {
@@ -915,7 +915,7 @@ fn p158_r1_a_symlinked_hook_protects_its_target() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #4: `..` after a symlink resolves where the kernel puts it.
+/// `..` after a symlink resolves where the kernel puts it.
 #[cfg(unix)]
 #[test]
 fn p158_r1_dot_dot_after_a_symlink_resolves_as_the_kernel_does() {
@@ -942,7 +942,7 @@ fn p158_r1_dot_dot_after_a_symlink_resolves_as_the_kernel_does() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #5: a present submodule's checkout pointer is protected, and a linked-worktree
+/// A present submodule's checkout pointer is protected, and a linked-worktree
 /// workspace's submodules get their entries.
 #[test]
 fn p158_r1_present_submodule_checkout_pointers_are_protected() {
@@ -973,7 +973,7 @@ fn p158_r1_present_submodule_checkout_pointers_are_protected() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #6: a `core.hooksPath` in the system config is protected; the system config is
+/// A `core.hooksPath` in the system config is protected; the system config is
 /// where `GIT_CONFIG_SYSTEM` / `GIT_CONFIG_NOSYSTEM` put it.
 #[cfg(unix)]
 #[test]
@@ -1008,7 +1008,7 @@ fn p158_r1_the_system_config_hooks_path_is_protected() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #7: a submodule or separate-git-dir checkout has no `commondir`; it is denied where it
+/// A submodule or separate-git-dir checkout has no `commondir`; it is denied where it
 /// can be but never made required (Linux would create it empty, which git refuses).
 #[test]
 fn p158_r1_a_missing_pointer_file_is_optional() {
@@ -1027,7 +1027,7 @@ fn p158_r1_a_missing_pointer_file_is_optional() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #8: `core.hooksPath=/dev/null` (git's way to disable hooks) protects no device.
+/// `core.hooksPath=/dev/null` (git's way to disable hooks) protects no device.
 #[cfg(unix)]
 #[test]
 fn p158_r1_a_device_hooks_path_is_not_protected() {
@@ -1040,7 +1040,7 @@ fn p158_r1_a_device_hooks_path_is_not_protected() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #9: a shared relative `core.hooksPath` is anchored on the workspace only, so the
+/// A shared relative `core.hooksPath` is anchored on the workspace only, so the
 /// other linked worktrees (which Fuigo removes) get no protected trees.
 #[test]
 fn p158_r1_other_worktrees_are_not_anchored() {
@@ -1059,7 +1059,7 @@ fn p158_r1_other_worktrees_are_not_anchored() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #3 on Linux: a symlinked hook inside a bound hooks tree does not refuse, and its
+/// A symlinked hook inside a bound hooks tree does not refuse, and its
 /// target is bound; a missing optional pointer is not created.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1094,7 +1094,7 @@ fn p158_r1_linux_plan_binds_symlinked_hook_targets_and_skips_missing_pointers() 
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r2 N1: a dangling hook link protects what it would lead to, as a hook that must exist
+/// A dangling hook link protects what it would lead to, as a hook that must exist
 /// (Linux refuses; macOS denies creating it).
 #[cfg(unix)]
 #[test]
@@ -1112,7 +1112,7 @@ fn p158_r2_a_dangling_hook_link_protects_its_future_target() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r2 N2: a submodule git directory must not grow a `commondir` either.
+/// A submodule git directory must not grow a `commondir` either.
 #[test]
 fn p158_r2_a_submodule_git_dir_denies_a_new_commondir() {
     let root = scratch("r2-sub-commondir");
@@ -1128,7 +1128,7 @@ fn p158_r2_a_submodule_git_dir_denies_a_new_commondir() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r2 N3: a relative global `core.hooksPath` is protected in every present submodule
+/// A relative global `core.hooksPath` is protected in every present submodule
 /// checkout too, where a commit inside the submodule runs it.
 #[test]
 fn p158_r2_an_inherited_relative_hooks_path_covers_submodule_checkouts() {
@@ -1147,7 +1147,7 @@ fn p158_r2_an_inherited_relative_hooks_path_covers_submodule_checkouts() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r2 N6: a protected hook with a hard-link alias refuses (a write through the alias
+/// A protected hook with a hard-link alias refuses (a write through the alias
 /// would change it), and so does a hard-linked config.
 #[cfg(unix)]
 #[test]
@@ -1184,7 +1184,7 @@ fn p158_r2_a_hard_linked_hook_or_config_refuses() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r2 N8: an unquoted value keeps its inner tab as written, and the space spelling older
+/// An unquoted value keeps its inner tab as written, and the space spelling older
 /// git reads is protected beside it.
 #[test]
 fn p158_r2_inner_whitespace_is_kept_and_both_spellings_protected() {
@@ -1248,7 +1248,7 @@ fn drop_file_identity() {
     );
 }
 
-/// Astra r3 N6: a protected tree that cannot be listed refuses (it may hide an aliased hook).
+/// A protected tree that cannot be listed refuses (it may hide an aliased hook).
 /// Run with an unprivileged user's permissions, also as root (Grok G5b).
 #[cfg(unix)]
 #[test]
@@ -1281,7 +1281,7 @@ fn p158_r3_an_unlistable_hooks_tree_refuses() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r3 N8: an include whose tab older git reads as a space is read in that spelling too.
+/// An include whose tab older git reads as a space is read in that spelling too.
 #[test]
 fn p158_r3_the_tab_variant_of_an_include_is_read() {
     let root = scratch("r3-include-tab");
@@ -1296,7 +1296,7 @@ fn p158_r3_the_tab_variant_of_an_include_is_read() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r3 N11: a pointer keeps every byte but its trailing CR/LF, as git reads it.
+/// A pointer keeps every byte but its trailing CR/LF, as git reads it.
 #[test]
 fn p158_r3_a_pointer_keeps_significant_spaces() {
     let root = scratch("r3-pointer-space");
@@ -1310,7 +1310,7 @@ fn p158_r3_a_pointer_keeps_significant_spaces() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r3 N12: a `.git` directory with an existing `commondir` protects the common directory.
+/// A `.git` directory with an existing `commondir` protects the common directory.
 #[test]
 fn p158_r3_a_git_dir_follows_an_existing_commondir() {
     let root = scratch("r3-dir-commondir");
@@ -1332,7 +1332,7 @@ fn p158_r3_a_git_dir_follows_an_existing_commondir() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r3 N13: a symlinked submodule git directory is followed and its link protected.
+/// A symlinked submodule git directory is followed and its link protected.
 #[cfg(unix)]
 #[test]
 fn p158_r3_a_symlinked_module_dir_is_followed() {
@@ -1561,7 +1561,7 @@ fn p158_g3_a_symlinked_template_hook_is_protected_where_it_leads() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Grok r2: a template whose `hooks` is a symlink to a directory, or whose `config` (or
+/// A template whose `hooks` is a symlink to a directory, or whose `config` (or
 /// `config.worktree`) is a symlink to a file, is copied with the links kept; each target is
 /// protected, also when the template holds no write root.
 #[cfg(unix)]
@@ -1587,7 +1587,7 @@ fn p158_g5_symlinked_template_hooks_and_config_are_protected_where_they_lead() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Grok r3: git copies a template symlink's text, so a relative one resolves from each new git
+/// Git copies a template symlink's text, so a relative one resolves from each new git
 /// directory, not from the template; it cannot be protected here and refuses (an entry link and
 /// a hook link in a real `hooks` directory alike). The template lies outside the write roots.
 #[cfg(unix)]
@@ -1629,7 +1629,7 @@ fn p158_g6_a_relative_template_link_is_unread() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Grok r3 LOW: a symlink loop under a tree already bound read-only names no writable file and
+/// A symlink loop under a tree already bound read-only names no writable file and
 /// cannot be re-pointed, so the Linux plan skips that leaf; a loop nothing covers still refuses.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1710,7 +1710,7 @@ fn p158_g3_template_names_track_the_hook_names() {
     assert_eq!(want, got);
 }
 
-/// R-130 (3), Fable R3 M3: an unreadable file the workspace shares with a switched extra root (a linked worktree's
+/// An unreadable file the workspace shares with a switched extra root (a linked worktree's
 /// common `config`) is skipped for the extra root only; the workspace's own record still fails closed.
 #[test]
 fn r130_a_shared_unread_file_still_fails_closed_for_the_workspace() {
@@ -1737,7 +1737,7 @@ fn r130_a_shared_unread_file_still_fails_closed_for_the_workspace() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// R-130 (4), Fable R3 M2: the switch root is matched to the scanned root by canonical path, so a spelling through a
+/// The switch root is matched to the scanned root by canonical path, so a spelling through a
 /// symlink still skips the unreadable extra root instead of stopping startup.
 #[cfg(unix)]
 #[test]

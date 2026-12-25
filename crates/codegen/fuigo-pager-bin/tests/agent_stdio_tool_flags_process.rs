@@ -1,5 +1,5 @@
 //! `fuigo --disallowed-tools X agent stdio` at the PROCESS boundary: the flag was accepted and did nothing. It removes
-//! the tool from the model request, together with what `[toolset] disabled` in `FUIGO_CONFIG` removes (R-235).
+//! the tool from the model request, together with what `[toolset] disabled` in `FUIGO_CONFIG` removes.
 
 use std::process::Stdio;
 use std::time::Duration;

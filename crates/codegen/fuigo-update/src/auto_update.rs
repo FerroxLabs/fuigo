@@ -2227,7 +2227,7 @@ async fn download_verified_from_base(
     let checked = async {
         // The downloaded binary is already +x (see `publish_downloaded_artifact`)
         download_cli_artifact_from_gcs(gcs_base_url, &binary_name, &staged, true).await?;
-        // Digest check BEFORE anything runs the file (audit S8-F9): the smoke test below executes it.
+        // Digest check BEFORE anything runs the file: the smoke test below executes it.
         verify_internal_download(gcs_base_url, &binary_name, &staged).await?;
         // Smoke-test: run the binary before activating it
         // A truncated, corrupt or wrong-version download is caught here and never becomes the active fuigo
@@ -2370,7 +2370,7 @@ async fn regenerate_completions(binary: &std::path::Path, fuigo_home: &std::path
 
 /// Write a completions file through a unique temp file and a rename. A destination that is a symlink (dotfile
 /// managers make them) is written through when what it points at is a file inside the user's home, so the target is
-/// refreshed and the link stays; anywhere else it is left alone (audit S8-F12: the old direct write followed a link to
+/// refreshed and the link stays; anywhere else it is left alone (the old direct write followed a link to
 /// wherever it pointed) with a warning, printed once per file rather than on every update (review L26).
 async fn write_completion_file(dest: &std::path::Path, contents: &[u8]) {
     let user_home = fuigo_dirs::home_dir().unwrap_or_default();
@@ -3263,7 +3263,7 @@ async fn install_gh_release(target: Option<&str>) -> Result<()> {
 ///
 /// The file sits in a fresh owner-only directory (`PrivateNpmCache`, dropped with the guard) and is created with
 /// `create_new` and mode 0600 at open, so a planted file or symlink is never followed and the token is never readable
-/// by another user (audit S8-F3).
+/// by another user.
 struct TempNpmrc(
     std::path::PathBuf,
     #[allow(dead_code)] crate::version::PrivateNpmCache,
@@ -3928,7 +3928,7 @@ fn canonical_points_at(version: &str) -> bool {
 }
 
 /// Whether two files hold the same bytes: lengths first, then a streaming comparison. A length-only test
-/// treats two builds of equal size as the same binary (audit S8-F12).
+/// treats two builds of equal size as the same binary.
 #[cfg_attr(unix, allow(dead_code))]
 fn same_file_content(a: &std::path::Path, b: &std::path::Path) -> bool {
     use std::io::Read;

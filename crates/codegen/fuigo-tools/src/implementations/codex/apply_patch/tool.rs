@@ -337,7 +337,7 @@ async fn compute_all_changes(
             Hunk::DeleteFile { path } => {
                 let resolved = resolve(path);
                 // Deleting needs no decode: a non-UTF-8 file is still deleted, reported without a snapshot.
-                // A file over the source cap is still deleted, reported without a snapshot (audit S4-F7).
+                // A file over the source cap is still deleted, reported without a snapshot.
                 let original_content = match read_tool_source(fs.as_ref(), &resolved).await {
                     Ok(bytes) => String::from_utf8(bytes).ok(),
                     Err(e) if e.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => None,
@@ -371,7 +371,7 @@ async fn compute_all_changes(
                     if same_file(&resolved, &resolved_dest).await {
                         // A Move onto the file itself (same spelling, or a case-only rename on a case-insensitive
                         // volume) is an in-place update: writing the destination and then deleting the source would
-                        // delete the file just written (audit S4-F4). A case-only rename still renames afterwards.
+                        // delete the file just written. A case-only rename still renames afterwards.
                         let case_only = norm_path(&resolved) != norm_path(&resolved_dest)
                             && resolved
                                 .as_os_str()
@@ -422,7 +422,7 @@ fn change_path(change: &FileChange) -> &std::path::Path {
 }
 
 /// What the model reads when a write fails part way through a patch: the files already applied and the ones not,
-/// so it can repair the tree instead of guessing (audit S4-F9).
+/// so it can repair the tree instead of guessing.
 fn partial_failure_message(
     changes: &[FileChange],
     failed: usize,
@@ -467,7 +467,7 @@ async fn read_file_as_string(
         .await
         .map_err(|e| format!("{e}"))?;
     // Refuse non-UTF-8 content: a lossy decode plus a whole-file rewrite (or a lossy rewind snapshot) would replace
-    // every invalid byte in the file (audit S4-F5).
+    // every invalid byte in the file.
     String::from_utf8(bytes).map_err(|_| {
         "the file is not valid UTF-8, so apply_patch cannot change it without corrupting the other bytes; \
          edit it with a shell command (sed, patch) instead"
@@ -697,7 +697,7 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
         // Every path is the cwd join of the patch's spelling, which is the path the permission check judges (P184).
         let resolve = |path: &std::path::Path| cwd.join(path);
         // Hold every target's edit lock from the read to the last write, so a single-file edit of one of these files
-        // in the same parallel batch cannot interleave with the patch (audit S4-F9).
+        // in the same parallel batch cannot interleave with the patch.
         let target_paths: Vec<PathBuf> = patch_target_paths(&parsed.hunks)
             .iter()
             .map(|p| resolve(std::path::Path::new(p)))
@@ -728,7 +728,7 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
         }
 
         // Make every destination directory before writing any file: a path component that is a file (the usual reason a
-        // later write cannot succeed) is found while nothing has changed yet (audit S4-F9).
+        // later write cannot succeed) is found while nothing has changed yet.
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         for change in &changes {
             let dest = match change {
@@ -796,7 +796,7 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             content: String::new(),
                             previous_content: original_content.clone(),
                             is_new_file: false,
-                            // The delete itself left nothing (R-45 (c)): never a later look that a command could race.
+                            // The delete itself left nothing: never a later look that a command could race.
                             identity: Some(crate::notification::types::FileIdentity::deleted()),
                         });
 
@@ -1332,7 +1332,7 @@ mod tests {
         out
     }
 
-    /// R-65 (3), Fable R4 M5: every path apply_patch writes reports what the write left there (an update, an add, a
+    /// Every path apply_patch writes reports what the write left there (an update, an add, a
     /// move's destination), and a delete and a move's source report it absent.
     #[cfg(unix)]
     #[tokio::test]

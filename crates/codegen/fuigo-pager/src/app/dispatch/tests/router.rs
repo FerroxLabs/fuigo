@@ -977,7 +977,7 @@ fn switch_model_dispatch_produces_effect_and_sets_pending() {
     assert!(app.agents[&id].session.model_switch_pending);
     assert!(app.agents[&id].session.state.is_idle());
 }
-/// R-49 (2): the bare `/model <name>` form reaches the shell through `SetDefaultModel`; a typed one reports
+/// The bare `/model <name>` form reaches the shell through `SetDefaultModel`; a typed one reports
 /// `"command"`, one sent by the in-session picker `"picker"`, and the settings picker (a direct action) `"picker"`.
 #[test]
 fn a_bare_model_switch_reports_its_real_source() {
@@ -1015,7 +1015,7 @@ fn a_bare_model_switch_reports_its_real_source() {
         "picker"
     );
 }
-/// R-49 (2): a switch stashed before the session exists keeps its source and reports it when it fires.
+/// A switch stashed before the session exists keeps its source and reports it when it fires.
 #[test]
 fn a_deferred_typed_switch_still_reports_command_when_it_fires() {
     for (action, label) in [
@@ -1047,7 +1047,7 @@ fn a_deferred_typed_switch_still_reports_command_when_it_fires() {
         assert_eq!(outcome.switch.map(|s| s.source), Some(label));
     }
 }
-/// R-22 (Grok M): a model picked in the in-session picker reaches the shell as a slash command sent with
+/// A model picked in the in-session picker reaches the shell as a slash command sent with
 /// `SendSlashCommandPreservingDraft`; its hook label is `"picker"`, while a typed `/model` stays `"command"`.
 #[test]
 fn an_in_session_picker_switch_is_labelled_picker_and_a_typed_one_command() {
@@ -2274,7 +2274,7 @@ fn switch_to_agent_surfaces_launch_block_notice_once() {
     assert!(app.agents[&id2].toast.is_none());
     assert_eq!(app.agents[&id2].scrollback.iter_entries().count(), 0);
 }
-/// R-124 (1): switching to a non-auto agent leaves the window default (here Auto) alone, and does not copy it onto the
+/// Switching to a non-auto agent leaves the window default (here Auto) alone, and does not copy it onto the
 /// now-active agent.
 #[test]
 fn switch_to_agent_leaves_the_window_default() {

@@ -147,7 +147,7 @@ mod ansi_title_tests {
             sanitize_and_cap_title("  \x1b[1mFix\x1b[0m login ").as_deref(),
             Some("Fix login")
         );
-        // The 8-bit CSI introducer goes whole too (R-19).
+        // The 8-bit CSI introducer goes whole too.
         assert_eq!(
             sanitize_rename_title("a\u{9b}31mred\u{9b}0m").as_ref(),
             "ared"
@@ -450,7 +450,7 @@ pub enum PersistenceMsg {
     /// held and what was written. The lock never travels in a message: one given up on cannot keep it.
     RewriteRewindPointsAndAck {
         rewrite: crate::session::storage::RewindPointsRewrite,
-        /// What the rewind left at the files it wrote (R-65 (1)).
+        /// What the rewind left at the files it wrote.
         rewound: Vec<fuigo_workspace::session::file_state::RewoundIdentity>,
         /// What the rewind commits next, for its journal (P164); `None`: the rewind leaves the conversation as it is.
         conversation: Option<crate::session::storage::RewindConversation>,
@@ -513,7 +513,7 @@ pub enum PersistenceMsg {
     /// Generated session title from background LLM task.
     /// Routed back through the persistence channel so the storage write stays sequential with other summary.json mutations.
     GeneratedTitle(String),
-    /// Make no title request for this session (an `agent` hook's child, R-217).
+    /// Make no title request for this session (an `agent` hook's child).
     SkipTitleRequest,
     /// P121 (K6): rebuilt title client after a model switch or a catalog reload.
     ReplaceSummaryHelper(crate::session::summary::SummaryHelper),
@@ -1231,12 +1231,12 @@ pub fn resumed_session_sandbox_profile(
     resumed_session_sandbox_profile_in_root(session_id, cwd, &fuigo_config::sessions_root())
 }
 
-/// SEC/SANDBOX-RS (R-90): set once a resume pinned a saved profile nobody chose, so the sessions this process creates
+/// SEC/SANDBOX-RS: set once a resume pinned a saved profile nobody chose, so the sessions this process creates
 /// save it as unchosen too.
 static RESUMED_PIN_IS_DEFAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Set once an explicit `--sandbox`/`FUIGO_SANDBOX` is given at start: a choice, resume or not (R-90).
+/// Set once an explicit `--sandbox`/`FUIGO_SANDBOX` is given at start: a choice, resume or not.
 static SANDBOX_FLAG_GIVEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1251,7 +1251,7 @@ pub fn resumed_pin_is_default() -> bool {
         && !SANDBOX_FLAG_GIVEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The profile a resume pins from a saved summary (R-90). A saved `off` nobody chose (old sessions included) is not
+/// The profile a resume pins from a saved summary. A saved `off` nobody chose (old sessions included) is not
 /// pinned while `permission.block_writes_outside_working_directories` is on, so the switch starts `workspace`.
 pub fn resume_sandbox_pin(summary: &Summary, cwd: Option<&str>) -> Option<String> {
     let block_outside =
@@ -1334,12 +1334,12 @@ pub(crate) async fn write_permission_policy_marker(
         .await
 }
 
-/// R-104 (6): stamp the R-101 model pin into `summary.json` through the locked summary writer, as the marker above.
+/// Stamp the R-101 model pin into `summary.json` through the locked summary writer, as the marker above.
 /// A session with no stored summary (persistence off, a chat kind) has nothing to stamp.
 pub(crate) async fn write_model_pinned(info: &Info, pinned: bool) -> std::io::Result<()> {
     let adapter = crate::session::storage::JsonlStorageAdapter::with_root(fuigo_home());
     if !session_dir(info).join("summary.json").exists() {
-        // R-119 (2): no summary, so no writer yet: queue the pin for the first summary write.
+        // No summary, so no writer yet: queue the pin for the first summary write.
         adapter.hold_model_pin(info, pinned);
         return Ok(());
     }
@@ -1353,13 +1353,13 @@ pub(crate) async fn write_model_pinned(info: &Info, pinned: bool) -> std::io::Re
         )
         .await;
     if result.is_err() {
-        // R-127 (b): also a failure to claim the writer; the next summary write lands the pin.
+        // Also a failure to claim the writer; the next summary write lands the pin.
         adapter.hold_model_pin(info, pinned);
     }
     result
 }
 
-/// R-132: stamp the session's `last_switch_auto` into `summary.json`, queued like [`write_model_pinned`] when there is
+/// Stamp the session's `last_switch_auto` into `summary.json`, queued like [`write_model_pinned`] when there is
 /// no summary yet or the write fails.
 pub(crate) async fn write_auto_window(info: &Info, auto: bool) -> std::io::Result<()> {
     let adapter = crate::session::storage::JsonlStorageAdapter::with_root(fuigo_home());
@@ -1394,7 +1394,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// F3-SNAP-14 (R-87): record the session's approval mode through the locked summary writer.
+/// Record the session's approval mode through the locked summary writer.
 pub(crate) async fn write_permission_mode_marker(info: &Info, mode: &str) -> std::io::Result<()> {
     #[cfg(test)]
     MARKER_WRITES_CLAIMED.with(|writes| {
@@ -1420,7 +1420,7 @@ pub(crate) async fn write_permission_mode_marker(info: &Info, mode: &str) -> std
         .await
 }
 
-/// F3-SNAP-14 (R-99): the approval-mode marker in the session's summary (`None`: no summary, or no marker).
+/// The approval-mode marker in the session's summary (`None`: no summary, or no marker).
 pub(crate) async fn stored_permission_mode(info: &Info) -> Option<String> {
     use crate::session::storage::StorageAdapter as _;
     crate::session::storage::JsonlStorageAdapter::with_root(fuigo_home())
@@ -1430,7 +1430,7 @@ pub(crate) async fn stored_permission_mode(info: &Info) -> Option<String> {
         .permission_mode
 }
 
-/// F3-SNAP-14 (R-93): the session's effective approval mode, after the always-approve pin and the Auto gate.
+/// The session's effective approval mode, after the always-approve pin and the Auto gate.
 pub(crate) fn effective_permission_mode(
     permissions: &fuigo_workspace::permission::PermissionHandle,
 ) -> &'static str {
@@ -1443,7 +1443,7 @@ pub(crate) fn effective_permission_mode(
     }
 }
 
-/// F3-SNAP-14 (R-93): the stored mode a load restores. `default` (or none, or a value this build does not know) means
+/// The stored mode a load restores. `default` (or none, or a value this build does not know) means
 /// "no override": the user's configured default stands.
 pub(crate) fn restorable_permission_mode(stored: Option<&str>) -> Option<&str> {
     stored.filter(|m| matches!(*m, "ask" | "auto" | "always-approve"))
@@ -1684,11 +1684,11 @@ pub struct Summary {
     /// `None` for sessions created before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_profile: Option<String>,
-    /// SEC/SANDBOX-RS (R-90): whether someone chose `sandbox_profile` (any source but the built-in default). Absent on
+    /// SEC/SANDBOX-RS: whether someone chose `sandbox_profile` (any source but the built-in default). Absent on
     /// older sessions, which then count as default, so a resumed default `off` takes the block-outside switch.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sandbox_profile_explicit: bool,
-    /// F3-SNAP-14 (R-87, R-93): the effective approval mode this session last changed to (`ask`, `auto` or
+    /// The effective approval mode this session last changed to (`ask`, `auto` or
     /// `always-approve`), so resume, fork and worktree fork keep it. Auto carries its classifier reviewer. `None`: never
     /// recorded; an older build's `default` reads as no override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1721,24 +1721,24 @@ pub struct Summary {
     /// of a marked session must carry the same `_meta` key and hash; the marker never supplies a hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_policy: Option<fuigo_workspace::permission::launch_policy::PolicyBinding>,
-    /// R-92(A): the instruction cutoff for home, global and inherited text, recorded once when the session is created
+    /// The instruction cutoff for home, global and inherited text, recorded once when the session is created
     /// (its own creation for a new session, the parent's for a child, the source's for a fork) and never re-derived.
-    /// `None` (a summary written before this field) is backfilled once, on first open, to `created_at` (R-98); a fork
-    /// of such a summary records its source's `created_at` (R-103(1)).
+    /// `None` (a summary written before this field) is backfilled once, on first open, to `created_at`; a fork
+    /// of such a summary records its source's `created_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_cutoff: Option<DateTime<Utc>>,
-    /// R-92(A): the same for the project's files; later than `rules_cutoff` only where a worktree was copied for this
+    /// The same for the project's files; later than `rules_cutoff` only where a worktree was copied for this
     /// session (the copy time), since every copied file carries a fresh change time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_rules_cutoff: Option<DateTime<Utc>>,
-    /// R-103(3): the project root `project_rules_cutoff` was recorded for (the copied tree); a session working in any
+    /// The project root `project_rules_cutoff` was recorded for (the copied tree); a session working in any
     /// other tree judges it by `rules_cutoff`. `None` judges every tree by `rules_cutoff`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_rules_root: Option<String>,
-    /// R-104 (6): the user picked `current_model_id` (R-101 (1) pin), so a resumed session is never auto-switched off it.
+    /// The user picked `current_model_id` (R-101 (1) pin), so a resumed session is never auto-switched off it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub model_pinned: bool,
-    /// R-132: the session's last model switch was automatic (`last_switch_auto`), so its window stays capped by
+    /// The session's last model switch was automatic (`last_switch_auto`), so its window stays capped by
     /// `window_for_pair` after resume until a user pick.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_window: bool,
@@ -1938,7 +1938,7 @@ pub(crate) type RetryStatusMirrorSlot =
     Arc<std::sync::OnceLock<mpsc::UnboundedSender<crate::session::replay_events::SessionEvent>>>;
 
 /// Weak handles on the live [`PersistenceHandle::noop`] channels, so the execution record can tell
-/// "persistence off" from a persisted actor that stopped (R-85(1)). Weak, so a no-op session's channel
+/// "persistence off" from a persisted actor that stopped. Weak, so a no-op session's channel
 /// still closes when the session drops: the execution registry prunes on exactly that.
 /// Each with its session's id, which outlives the channel ([`NoopSession`]).
 static NOOP_CHANNELS: std::sync::Mutex<Vec<(u64, mpsc::WeakUnboundedSender<PersistenceMsg>)>> =
@@ -1954,7 +1954,7 @@ fn noop_channels() -> std::sync::MutexGuard<'static, NoopChannels> {
 }
 
 /// The no-op session `tx` belongs to, if it is a [`PersistenceHandle::noop`] channel: the session is
-/// not persisted (R-85(1)).
+/// not persisted.
 pub(crate) fn noop_session_id(tx: &mpsc::UnboundedSender<PersistenceMsg>) -> Option<u64> {
     noop_channels().iter().find_map(|(id, weak)| {
         weak.upgrade()
@@ -1963,7 +1963,7 @@ pub(crate) fn noop_session_id(tx: &mpsc::UnboundedSender<PersistenceMsg>) -> Opt
     })
 }
 
-/// Whether `tx` is a [`PersistenceHandle::noop`] channel: the session is not persisted (R-85(1)).
+/// Whether `tx` is a [`PersistenceHandle::noop`] channel: the session is not persisted.
 pub(crate) fn is_noop_sender(tx: &mpsc::UnboundedSender<PersistenceMsg>) -> bool {
     noop_session_id(tx).is_some()
 }
@@ -4035,7 +4035,7 @@ pub(crate) async fn new(
 /// - Skips gateway (lifecycle notifications are handled by the coordinator).
 ///
 /// `lineage`, for a child created now (not one resumed from a stored copy, which carries its own), records the parent id
-/// and the cutoffs the creator decided, once, before the summary is first written (R-92(A)).
+/// and the cutoffs the creator decided, once, before the summary is first written.
 #[allow(clippy::too_many_arguments)] // The child writer and launch auth belong to the same session.
 pub(crate) async fn new_with_explicit_dir(
     info: &Info,
@@ -4245,7 +4245,7 @@ pub(crate) async fn load_light(
 
     // A rewind Fuigo was killed in the middle of left its durable copy of rewind_points.jsonl behind: undone or
     // finished here, under the rewind's own lock, before anything of the session is read (P164, K19). The history
-    // this load returns is read after it (Astra r3): read before, it could be the conversation a rewind that went
+    // this load returns is read after it: read before, it could be the conversation a rewind that went
     // through had already replaced, which startup would then write back. It also runs before the repair below, which
     // may rewrite chat_history.jsonl, the file that tells whether the rewind went through. A session only on the
     // backend has no leftover here.
@@ -5041,12 +5041,12 @@ async fn mark_session_live_with(
     if !is_regular_summary() {
         return Ok(mark);
     }
-    // P178 (Astra r1): a worktree identity repair (`summary_write::repair_worktree_identity`, run by session listing)
+    // P178: a worktree identity repair (`summary_write::repair_worktree_identity`, run by session listing)
     // records summary.json's mtime, rewrites the file and restores that older mtime, all under `summary.json.lock`. A
     // bump in between would be erased and the sweep would then see an idle session this attach is loading. So the
     // summary is bumped under the same lock; when it cannot be taken (a writer holds it past the limit, a planted
     // link) the transcript is bumped instead, which the repair never touches.
-    // Only a lock actually taken excludes a repair (Astra r2); it is held to the end of the mark.
+    // Only a lock actually taken excludes a repair; it is held to the end of the mark.
     // rb/re marks for B-F5 (design F5 §9.4): the liveness bump is a sanctioned summary section under the summary lock;
     // declared before the lock so the lock closes inside the marks.
     let _rmw_marks = fuigo_session_writer::trace::sanctioned_rmw_guard(&[
@@ -5080,7 +5080,7 @@ async fn mark_session_live_with(
         return Ok(mark);
     }
     // Recent use is trusted only under the summary lock: without it, an identity repair may have published a fresh
-    // summary that it is about to backdate (Astra r2). The summary lock this mark may just have created is not use.
+    // summary that it is about to backdate. The summary lock this mark may just have created is not use.
     let recently_used = summary_held
         && session_activity_scan(
             session_dir,
@@ -5285,7 +5285,7 @@ fn cleanup_pinned_level(
         if name_text.starts_with(REMOVING_PREFIX) && matches!(level, CleanupLevel::Cwd) {
             // An idle session whose removal was decided and started (it was renamed off its path) but not finished.
             // P176: only under its session's sweep lock, held exclusively: the sweep that moved it holds that lock
-            // until it has either committed to the removal or put the session back (Astra r1 HIGH: another sweep
+            // until it has either committed to the removal or put the session back (another sweep
             // deleted a folder the first one was putting back). One with activity newer than the TTL is kept (a
             // removal that had to be put back and could not be). A name that does not parse is kept.
             if let Some(session_name) = removing_session_name(&name_text)
@@ -5735,7 +5735,7 @@ fn put_back(
     name: &std::ffi::OsStr,
     session_dir: &Path,
 ) {
-    // Never over anything at the path, not even an empty folder a creator is about to fill (Astra r3)
+    // Never over anything at the path, not even an empty folder a creator is about to fill
     match cwd.rename_child_noreplace_strict(removing_name, name) {
         Ok(()) => tracing::info!(
             target: "fuigo_shell::session::persistence",

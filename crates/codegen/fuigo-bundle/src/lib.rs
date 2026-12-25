@@ -400,7 +400,7 @@ fn write_bundle_file(absolute_path: &Path, content: &[u8]) -> Result<()> {
     }
     // Never write through a symlink at the destination, and never leave a half-written file in place: write a
     // fresh temp file next to it (create_new, so a planted link there is not followed) and rename it over
-    // the destination (audit S7-F10).
+    // the destination.
     if std::fs::symlink_metadata(absolute_path).is_ok_and(|m| m.file_type().is_symlink()) {
         anyhow::bail!(
             "refusing to write {}: it is a symlink",
@@ -592,7 +592,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// R-88(4), Fable M6: the skill writes `.md` rules, where a `description:` alone still loads in every session, so it
+    /// The skill writes `.md` rules, where a `description:` alone still loads in every session, so it
     /// never offers `description:` as a way to make a rule load only when relevant.
     #[test]
     fn generate_rule_skill_offers_only_the_md_rule_kinds() {
@@ -671,7 +671,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&ship).unwrap(), published);
     }
 
-    /// audit S7-F10: a symlink at the destination is refused, not written through; a normal write leaves no temp file.
+    /// A symlink at the destination is refused, not written through; a normal write leaves no temp file.
     #[cfg(unix)]
     #[test]
     fn write_bundle_file_refuses_a_symlink_and_leaves_no_temp_file() {
@@ -1703,7 +1703,7 @@ mod tests {
         );
     }
 
-    /// R-85(2): every read-only git command the review and ship skills spell is `git --no-pager ...`, which the
+    /// Every read-only git command the review and ship skills spell is `git --no-pager ...`, which the
     /// permission check proves cannot page, so an inherited `GIT_PAGER` does not make it ask. Writes (`switch`,
     /// `push`) ask anyway and keep their plain spelling, so a user's `git push` grant still covers them.
     #[test]

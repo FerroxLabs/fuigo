@@ -109,7 +109,7 @@ pub(super) fn generated_names_protection(
     edit_target_protection(prefix).or_else(|| prefix.parent().and_then(edit_target_protection))
 }
 
-/// The git verbs that rewrite worktree files (P166 Grok r5 HIGH 1). `pathspecs` are literal file pathspecs judged as
+/// The git verbs that rewrite worktree files. `pathspecs` are literal file pathspecs judged as
 /// [`DestinationKind::Pathspec`]; `paths` are plain write targets (`git mv` destination, `git merge-file`'s current file,
 /// `git config --file`, `git bundle create`); `unpinned` is a rewrite whose files the command line does not name
 /// (`git apply`, `git reset --hard`, a branch switch, `pull`/`merge`/`rebase`/`am`/`cherry-pick`/`revert`, `stash`
@@ -262,7 +262,7 @@ pub(super) fn git_worktree_writes(inner: &[String]) -> GitWrites {
             }
         }
     };
-    // `git -C DIR checkout main`: a lone branch-like operand is a branch name, not a path (P166 r8B, Grok r7 MEDIUM 5).
+    // `git -C DIR checkout main`: a lone branch-like operand is a branch name, not a path (P166 r8B).
     // P166 r12 item 4: `git remote add|set-url` stores a URL in `.git/config`; one that names a command is a
     // command-valued SET like `git config remote.<n>.url`.
     if verb == "remote" {
@@ -479,7 +479,7 @@ pub(super) fn git_worktree_writes(inner: &[String]) -> GitWrites {
         writes.unpinned = true;
     } else {
         // The directory git is moved into (`-C`, `--git-dir`, `--work-tree`) is itself judged for EVERY verb (P166 r10,
-        // Grok r9 M6): `git -C .git/hooks init` is a protected write, `git -C ../other checkout main` is not.
+        // `git -C .git/hooks init` is a protected write, `git -C ../other checkout main` is not.
         if moved
             && !branch_switch
             && (writes.unpinned
@@ -651,7 +651,7 @@ pub(crate) fn tree_has_uncertain_cwd_change(root: Node<'_>, src: &str) -> bool {
             {
                 return true;
             }
-            // u35 r3 (Astra r2 H5): a `cd` on the right of an `&&` runs only if the left succeeded; when the script goes
+            // u35 r3: a `cd` on the right of an `&&` runs only if the left succeeded; when the script goes
             // on after the whole `&&`/`||` list (`ls /missing && cd clean; git status`), what follows may run in
             // either directory.
             let mut top_list = None;

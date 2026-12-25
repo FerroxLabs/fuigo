@@ -20,7 +20,7 @@ impl SessionActor {
             }
             BuiltinAction::SetYolo { enabled } => {
                 let was = self.permissions.is_yolo_mode();
-                // F3-SNAP-14 (R-99): the one mode setter, so the change is stored in order with every other.
+                // The one mode setter, so the change is stored in order with every other.
                 self.set_permission_mode(Some(super::run_loop::PermissionModeChange::Yolo(
                     enabled,
                 )))

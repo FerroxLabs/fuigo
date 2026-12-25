@@ -49,7 +49,7 @@ impl ModelsManager {
         // Some models are a different model id at each effort, so swap in the id this effort asks for.
         // Do this before the log, or the log records an id we are not sending.
         if let Some(routed) = self.model_for_effort(&sampling.model, effort) {
-            // P169 (Astra r1 #6): a fleet `allowed_models` pin also binds the per-effort model id.
+            // P169: a fleet `allowed_models` pin also binds the per-effort model id.
             if self.effort_route_allowed(&routed) {
                 // A tier with its own window (Flux Auto's reasoning tier) is sized by it, not by the parent row.
                 if let Some(window) = self.window_for_effort(&sampling.model, effort, true) {

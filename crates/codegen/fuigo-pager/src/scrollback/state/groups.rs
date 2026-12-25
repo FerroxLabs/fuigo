@@ -640,7 +640,7 @@ mod tests {
         }
     }
 
-    /// R-449: an MCP row showing a screenshot thumbnail (use_tool or direct call) never folds into a verb
+    /// An MCP row showing a screenshot thumbnail (use_tool or direct call) never folds into a verb
     /// run, so the run's header cannot hide the image; without graphics the same rows fold as before.
     #[test]
     fn mcp_thumbnail_rows_stay_out_of_verb_runs() {

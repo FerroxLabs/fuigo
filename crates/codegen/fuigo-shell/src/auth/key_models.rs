@@ -367,7 +367,7 @@ pub async fn refresh(
 /// `env_key` or a command `auth`. A literal `api_key` alone lists only built-in entries, whose own credential must
 /// replace the standard key. Only an exact built-in id inherits that provider's defaults: its entry's own credential
 /// lists it, at the entry's `base_url` or the provider's own, unless the entry accepts a discovered standard key
-/// (R-104 (1), see [`entry_lists_built_in`]). Differently spelled ids are independent entries.
+/// (see [`entry_lists_built_in`]). Differently spelled ids are independent entries.
 fn listable_config_providers(
     providers: &IndexMap<String, ModelProviderConfig>,
 ) -> impl Iterator<Item = (&str, &ModelProviderConfig, &str, Option<&'static Provider>)> {
@@ -398,7 +398,7 @@ fn listable_config_providers(
     })
 }
 
-/// R-104 (1): a built-in provider whose standard key is found keeps its 1.0.50 `<id>-key/<model>` rows (the `/provider`
+/// A built-in provider whose standard key is found keeps its 1.0.50 `<id>-key/<model>` rows (the `/provider`
 /// wizard writes `base_url` + that same `env_key`), so saved sessions and the default keep their model. Its entry lists
 /// it when no standard key is accepted (a different `env_key`, command auth, or literal key).
 fn entry_lists_built_in(
@@ -428,7 +428,7 @@ fn config_provider_auth_name(id: &str, provider: &ModelProviderConfig) -> Option
 /// The credential for one listing request: a literal key, the `env_key` value, else a token from the command helper
 /// (the same named slot the session uses, so a fresh token is reused). A subscription helper is not a command.
 /// Unforced (the startup refresh), the helper is never run, only a token it already minted is used: it runs at first
-/// use, never at startup (R-101 (6)).
+/// use, never at startup.
 async fn config_provider_credential(
     id: &str,
     provider: &ModelProviderConfig,
@@ -1411,7 +1411,7 @@ mod tests {
         assert!(model_refresh_disabled(Some(OsStr::new("true"))));
     }
 
-    /// R-317: a differently spelled id is an independent gateway, not the built-in provider.
+    /// A differently spelled id is an independent gateway, not the built-in provider.
     #[tokio::test]
     async fn provkey_r317_mixed_case_gateway_keeps_standard_key_at_official_address() {
         use crate::agent::config::Config;
@@ -1957,7 +1957,7 @@ mod tests {
 
     /// Before SEC/PROVKEY these cache IDs regenerate standard-key rows at the gateway; the first
     /// ownership assertion fails. The same test sends real sampler requests for both auth schemes,
-    /// and preserves same-variable (R-104), multi-variable, and address-only entries as controls.
+    /// and preserves same-variable, multi-variable, and address-only entries as controls.
     #[tokio::test]
     async fn provkey_cached_chat_routes_keep_keys_bound_and_compatible_entries_work() {
         use crate::agent::config::{resolve_credentials, sampling_config_for_model};
@@ -2127,7 +2127,7 @@ mod tests {
         }
     }
 
-    /// R-101 (6): a built-in provider id whose entry names its own `env_key` lists that provider's models with that
+    /// A built-in provider id whose entry names its own `env_key` lists that provider's models with that
     /// credential, though the provider's standard variable is unset; its rows are routed through the entry.
     #[tokio::test]
     async fn r101_a_built_in_id_with_a_configured_env_key_lists_with_it() {
@@ -2160,7 +2160,7 @@ mod tests {
         assert_eq!(rows[0].1.model_provider.as_deref(), Some("openai"));
     }
 
-    /// R-104 (1): 1.0.50 parity. The `/provider` wizard writes `base_url` + `env_key = "ANTHROPIC_API_KEY"` for a
+    /// 1.0.50 parity. The `/provider` wizard writes `base_url` + `env_key = "ANTHROPIC_API_KEY"` for a
     /// built-in id. With that standard key set, the found-key rows keep their 1.0.50 keys (`anthropic-key/<model>`),
     /// so a session or default saved on one still resolves; the entry neither lists nor adds `anthropic/<model>` rows.
     #[tokio::test]
@@ -2199,7 +2199,7 @@ mod tests {
         );
     }
 
-    /// R-101 (6): a command `auth` helper runs at first use, not at startup. The background (unforced) refresh never
+    /// A command `auth` helper runs at first use, not at startup. The background (unforced) refresh never
     /// runs it; the wizard's forced listing does, once; after that, a background refresh lists with the token the
     /// helper already minted and does not run it again.
     #[cfg(unix)]

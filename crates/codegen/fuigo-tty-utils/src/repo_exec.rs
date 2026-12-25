@@ -203,7 +203,7 @@ pub fn direnv_command_in(dir: &Path) -> Result<std::process::Command, RepoUntrus
 /// on `run_dir` itself, which must physically be that repository (or inside it) or inside `managed_root` (the user's
 /// Fuigo worktree directory). An untrusted source repository gets no managed worktree.
 ///
-/// u35 t2 (Fable M1, Grok 2): the source named by a worktree's own `.git` file is repository-supplied, so the run
+/// u35 t2: the source named by a worktree's own `.git` file is repository-supplied, so the run
 /// directory is judged too: the folder-trust judge gives a validated linked or registered managed worktree its source's
 /// key, and a forged one its own. A path that does not resolve physically is refused, never compared lexically.
 pub fn git_command_for_worktree(
@@ -271,7 +271,7 @@ impl Drop for WorktreeCreation {
     }
 }
 
-/// u35 t3 (Astra r2 H3): authority for Fuigo to run git in a worktree it is creating, before the worktree database
+/// u35 t3: authority for Fuigo to run git in a worktree it is creating, before the worktree database
 /// records it (until then the folder-trust judge sees the new destination as a folder of its own and refuses it).
 ///
 /// Refused when the judge refuses `source_repo`: an untrusted repository gets no managed worktree. Granted only for a
@@ -461,7 +461,7 @@ mod tests {
         assert!(git_command_for_worktree(&repo, &elsewhere, &root).is_err());
     }
 
-    /// u35 t2 (Fable M1, Grok 2): the run directory of a managed-worktree operation is judged itself (so a forged
+    /// u35 t2: the run directory of a managed-worktree operation is judged itself (so a forged
     /// worktree under the managed root does not borrow its claimed source's trust), and one that does not resolve
     /// to a physical path is refused, never compared lexically.
     #[test]
@@ -507,7 +507,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
-    /// u35 t3 (Astra r2 H3): creation authority is refused for an untrusted source, granted only for a fresh, real
+    /// u35 t3: creation authority is refused for an untrusted source, granted only for a fresh, real
     /// directory inside the managed root, honoured by the managed-worktree builder for exactly that destination and
     /// source, and withdrawn when dropped.
     #[test]

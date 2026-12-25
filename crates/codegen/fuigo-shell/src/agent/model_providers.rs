@@ -1537,7 +1537,7 @@ mod p70_redacted_debug {
             tried_refresh_token: Some("p70tr-FAKE-7b8c9d0e".into()),
         };
         assert_redacted(&outcome, &["p70tk-FAKE-3d4e5f6a", "p70tr-FAKE-7b8c9d0e"]);
-        // P70a (Astra r1): a pre-signed download URL is a bearer capability.
+        // P70a: a pre-signed download URL is a bearer capability.
         let download: crate::agent::session_registry_client::DownloadResponse =
             serde_json::from_value(serde_json::json!({
                 "downloadUrl": "https://storage.p70.invalid/o?X-Goog-Signature=p70dl-FAKE-9a0b1c2d",

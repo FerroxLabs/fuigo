@@ -294,7 +294,7 @@ mod tests {
             "echo a=b user@host 50% +x a,b c:d",
             "grep -rn foo src '--include=*.rs'",
             "git status &&\n git diff",
-            // g4 (Fable r3 L1): every redirect form the gate accepts, and a tab separator.
+            // g4: every redirect form the gate accepts, and a tab separator.
             "ls &>>/dev/null",
             "ls 2</dev/null",
             "2>/dev/null ls",
@@ -389,7 +389,7 @@ mod tests {
             "ls\r",
             "> /dev/null",
             "ls \\\n -la",
-            // g4 (Fable r3 L1): unterminated quotes, case terminators, a newline in double quotes, and redirect
+            // g4: unterminated quotes, case terminators, a newline in double quotes, and redirect
             // targets that only look like `/dev/null`.
             "ls 'abc",
             "ls \"abc",

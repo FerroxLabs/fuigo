@@ -619,7 +619,7 @@ fn p152_typing_no_to_the_fork_question_forks_without_a_worktree() {
     }
 }
 
-/// P152 (Astra r1 #4): a typed `yes` / `y` is an answer too (on the worktree question `y` does not copy the label).
+/// P152: a typed `yes` / `y` is an answer too (on the worktree question `y` does not copy the label).
 #[test]
 fn p152_typing_yes_to_the_fork_question_forks_in_a_worktree() {
     for typed in ["yes", "y", "Yes"] {
@@ -653,7 +653,7 @@ fn p152_typing_an_unknown_answer_to_the_fork_question_creates_no_worktree() {
     );
 }
 
-/// P152 (Astra r1 #4): the typed-answer fallback is for the worktree questions only. On an ACP `ask_user_question`
+/// P152: the typed-answer fallback is for the worktree questions only. On an ACP `ask_user_question`
 /// card, one letter that names no option does not open the typed ("Other") answer or move the cursor. A second letter
 /// typed right after it is a word, and the whole word becomes the typed answer (W-TUI-54).
 #[test]

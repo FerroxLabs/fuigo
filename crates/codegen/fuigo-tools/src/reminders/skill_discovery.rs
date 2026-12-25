@@ -260,7 +260,7 @@ mod tests {
     use super::*;
     use crate::types::output::ApplyPatchFileResult;
 
-    /// Fable r4 Low: a nested `<dir>/.fuigo/skills/<g>/skills/<x>/SKILL.md` belongs to `<dir>` (the folder owning the
+    /// A nested `<dir>/.fuigo/skills/<g>/skills/<x>/SKILL.md` belongs to `<dir>` (the folder owning the
     /// config dir), as at startup, not to the nearest `skills` ancestor.
     #[test]
     fn m5_nested_project_skill_belongs_to_the_config_dir_owner() {

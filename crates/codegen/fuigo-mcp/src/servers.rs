@@ -446,7 +446,7 @@ pub struct McpState {
     /// F2-SHARE: per opted-in server, the fixed text `/mcps` shows ("Shared …" or "Private — reason"). Stays empty
     /// while no server opts in, so the status of an unshared session is unchanged.
     share_notes: HashMap<McpServerName, String>,
-    /// F2-SHARE (R-442 (3)): this session's own call settings per published lease.
+    /// F2-SHARE: this session's own call settings per published lease.
     share_settings: HashMap<McpServerName, PooledCallSettings>,
     /// F2-SHARE (REVIEW-2 item 1): a subagent's calls on an inherited lease use its parent's settings, as an inherited
     /// private client keeps the parent's.
@@ -486,14 +486,14 @@ pub struct McpState {
     /// A server that starts on first use (F2 A2) is here too, until its first start: its `Ready` event, not init,
     /// settles it ([`Self::settle_deferred_start`]).
     pub cached: std::collections::HashSet<McpServerName>,
-    /// R-137: per server, the raw `tools/list` behind THIS session's last registrations (live or cached), so a
+    /// Per server, the raw `tools/list` behind THIS session's last registrations (live or cached), so a
     /// `tools/list_changed` re-list can tell whether this session's tools changed. Per session, not per client: a
     /// subagent listing an inherited client records into its own state.
     pub listed_tools: HashMap<McpServerName, Vec<rmcp::model::Tool>>,
-    /// R-144 (3): `cached` servers that sent `tools/list_changed` before init reconciled them; init re-lists each once
+    /// `cached` servers that sent `tools/list_changed` before init reconciled them; init re-lists each once
     /// after it settles. Cleared with `cached`.
     pub relist_after_settle: std::collections::HashSet<McpServerName>,
-    /// R-144 (3): where init sends a `relist_after_settle` server once it is reconciled (the session's re-list task).
+    /// Where init sends a `relist_after_settle` server once it is reconciled (the session's re-list task).
     pub relist_tx: Option<tokio::sync::mpsc::UnboundedSender<McpServerName>>,
     /// Servers whose last spawn failed because the endpoint was unreachable (connectivity, not auth; see [`McpError::Unreachable`]).
     /// Its keys are a subset of [`Self::init_failed`]'s; cleared together with it.
@@ -833,7 +833,7 @@ impl McpState {
         self.share_settings.clear();
     }
 
-    /// Record this session's own call settings for its lease on `name` (R-442 (3)).
+    /// Record this session's own call settings for its lease on `name`.
     pub fn set_share_settings(&mut self, name: &str, settings: PooledCallSettings) {
         self.share_settings.insert(name.to_owned(), settings);
     }
@@ -1067,7 +1067,7 @@ impl McpState {
                 Some(new_json) if new_json != old_json => {
                     removed.push(name.to_string());
                 }
-                // R-144 (1): a cached server whose handshake has not been reconciled is restarted, not kept: the
+                // A cached server whose handshake has not been reconciled is restarted, not kept: the
                 // cancelled init will never reconcile it, and the next init skips every published client.
                 // F2 A2: a server that starts on first use waits for no init, so it is retained like a Ready one.
                 Some(_)
@@ -1384,7 +1384,7 @@ impl McpState {
     /// F2 A2: `server` reported `Ready`. When that was the first start of a deferred server, it stops being `cached`
     /// and `true` is returned: the caller re-lists it, which reconciles its cached tools with the live list. `false`
     /// for an eager cached server (init reconciles it) and for a predecessor's late event. A subagent asks this about
-    /// the clients it inherited (R-258 (2)).
+    /// the clients it inherited.
     pub async fn settle_deferred_start(&mut self, server: &str) -> bool {
         let Some(client) = self.get_client(server) else {
             return false;
@@ -1427,7 +1427,7 @@ impl McpState {
         )
     }
 
-    /// F2-SHARE (R-442 (1)): every client this session reaches, for reading what a client knows without sending
+    /// F2-SHARE: every client this session reaches, for reading what a client knows without sending
     /// (instructions, timeouts, names): [`Self::all_clients`] plus the pooled clients behind this session's leases and
     /// its parent's. Anything that SENDS to a pooled one goes through [`start_gated_pooled_call`].
     pub fn session_clients(&self) -> Vec<(McpServerName, Arc<McpClient>)> {
@@ -1472,7 +1472,7 @@ pub struct SharedMcpPool {
     clients: HashMap<McpServerName, Arc<McpClient>>,
     /// F2-SHARE: the parent's pooled memberships, as links that never keep them alive.
     leases: HashMap<McpServerName, (crate::share_pool::InheritedLease, DeferredStartCheck)>,
-    /// The parent's own call settings for those memberships (R-442 (3)).
+    /// The parent's own call settings for those memberships.
     settings: HashMap<McpServerName, PooledCallSettings>,
     configs: Vec<acp::McpServer>,
     meta_config_map: McpMetaConfigMap,
@@ -1577,7 +1577,7 @@ pub(crate) fn mcp_servers_equal(a: &[acp::McpServer], b: &[acp::McpServer]) -> b
 /// Default timeout for an MCP server's `initialize` handshake and initial tool listing, used when no override is supplied.
 /// 30s is generous enough that cold-start `uvx` / `uv run --with` stdio servers that download deps on first launch aren't killed mid-handshake.
 /// The shell resolves env / config / requirements / remote overrides and injects them via `McpClientTimeoutOverrides`.
-/// Page cap for one `tools/list` walk (audit S6-F2). A server that keeps returning cursors is cut off here.
+/// Page cap for one `tools/list` walk. A server that keeps returning cursors is cut off here.
 const MAX_TOOL_LIST_PAGES: usize = 100;
 /// Tool cap for one server; further tools are dropped with a warning.
 const MAX_TOOLS_PER_SERVER: usize = 10_000;
@@ -1855,7 +1855,7 @@ fn init_error_has_typed_auth_status(err: &ClientInitializeError) -> bool {
     }
 }
 
-/// F2-SHARE (R-442 (3)): one session's own settings for its calls to a pooled server, resolved as a private client of
+/// F2-SHARE: one session's own settings for its calls to a pooled server, resolved as a private client of
 /// it would resolve them (`_meta` over the session's config over the defaults). Two sessions may differ; each call
 /// uses its own session's.
 #[derive(Clone, Debug)]
@@ -1891,7 +1891,7 @@ impl PooledCallSettings {
     }
 }
 
-/// F2-SHARE (R-442 (1)): a counted call on this session's lease for `server`, or on its parent's, for a request outside
+/// F2-SHARE: a counted call on this session's lease for `server`, or on its parent's, for a request outside
 /// the model's tool path (a direct or hook call to `tool`, a resource when `None`). The session's gate runs first, off
 /// the session thread and without its lock. The deadline follows this session's own settings (REVIEW-2 item 1), as a
 /// model call's does. `None`: no pooled server of that name here.
@@ -2292,7 +2292,7 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
                     format!("MCP server '{}' not found", self.tool.server_name),
                 )
             };
-            // F2-SHARE (R-442 (3)): this session's own timeouts and image setting count for its pooled calls.
+            // F2-SHARE: this session's own timeouts and image setting count for its pooled calls.
             let own = state.share_settings(&self.tool.server_name).cloned();
             let (c, shared) = match state.get_client(&self.tool.server_name) {
                 Some(c) => (Arc::clone(c), None),
@@ -2381,7 +2381,7 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
                 // Only a credential refusal is sent again after re-auth: the server refused it unrun. Any other error
                 // (a timeout above all) may have run the tool, and a second send would repeat its side effects.
                 Err(first_err) if !client.pooled && client.has_auth() && auth_rejected => {
-                    // R-144 (3): a server removed or restarted since `run` looked it up gets no re-auth retry; the
+                    // A server removed or restarted since `run` looked it up gets no re-auth retry; the
                     // retry would send on the old client.
                     let still_published = self
                         .tool
@@ -2736,7 +2736,7 @@ impl McpErasedTool {
         ew: &fuigo_session_events::EventWriter,
         shared: Option<(&crate::share_pool::ShareCall, tokio::time::Instant)>,
     ) -> Result<rmcp::model::CallToolResult, fuigo_tool_runtime::ToolError> {
-        // F2-SHARE (R-442 (3)): a pooled call runs to the deadline its own session's timeout set.
+        // F2-SHARE: a pooled call runs to the deadline its own session's timeout set.
         let tool_timeout = match shared {
             Some((_, deadline)) => deadline
                 .saturating_duration_since(tokio::time::Instant::now())
@@ -2857,7 +2857,7 @@ impl McpErasedTool {
         ew: &fuigo_session_events::EventWriter,
         shared: Option<(&crate::share_pool::ShareCall, tokio::time::Instant)>,
     ) -> Result<rmcp::model::CallToolResponse, fuigo_tool_runtime::ToolError> {
-        // R-144 (3), R-149 (4): a call that parks on a handshake (F2 A1 tool cache) sends only if its client is the
+        // A call that parks on a handshake (F2 A1 tool cache) sends only if its client is the
         // one published for this server after the park; a server removed or restarted meanwhile (even between `run`'s
         // lookup and here) fails the call instead.
         let published = async || {
@@ -4732,20 +4732,20 @@ pub struct McpClient {
     /// The poller task uses an internal `Arc` clone of this mutex (the same memory) so it can clear the slot before `break`.
     liveness_handle: Arc<parking_lot::Mutex<Option<crate::liveness::TransportLivenessHandle>>>,
     /// What the `headers_helper` gave on the last connect that ran it, until read by
-    /// [`Self::take_headers_helper_outcome`] (R-126 (5)).
+    /// [`Self::take_headers_helper_outcome`].
     headers_helper_outcome:
         parking_lot::Mutex<Option<Result<(), crate::headers_helper::HeadersHelperError>>>,
     /// F2 A1: the instructions from this server's tool-cache entry, returned by [`Self::server_instructions`]
     /// while the client is not Ready, so the prompt preamble is the same cold and warm.
     cached_instructions: parking_lot::Mutex<Option<String>>,
-    /// F2 A1 (R-149 (1)): the admission-stamp digest of the definition this client was launched from, set once by the
+    /// F2 A1: the admission-stamp digest of the definition this client was launched from, set once by the
     /// shell. A tool-cache write seals this client's list only under this digest, never the server's current one.
     launch_digest: std::sync::OnceLock<String>,
     /// F2 A2: the sealed tool list of a client built by [`Self::new_deferred`]; `None` for every other client.
     deferred_tools: Option<Vec<rmcp::model::Tool>>,
     /// F2 A2: when the last failed start of a deferred server happened, and why; see [`DEFERRED_RETRY_COOLDOWN`].
     deferred_failure: parking_lot::Mutex<Option<(tokio::time::Instant, String)>>,
-    /// F2 A2 (R-258): this client replaced a crashed server; see [`Self::died_soon_after_revival`].
+    /// F2 A2: this client replaced a crashed server; see [`Self::died_soon_after_revival`].
     parked: std::sync::atomic::AtomicBool,
     /// F2 A2: when a deferred server's first start succeeded.
     deferred_started: parking_lot::Mutex<Option<tokio::time::Instant>>,
@@ -5330,7 +5330,7 @@ impl McpClient {
         self.stdio_scope.is_closed()
     }
 
-    /// F2 A2 (R-258): this client stands in for a server whose restarts are exhausted. With `cooling`, that server was
+    /// F2 A2: this client stands in for a server whose restarts are exhausted. With `cooling`, that server was
     /// itself a revived one that stopped right away: calls fail at once for the cool-down, as after a failed start.
     pub fn mark_parked(&self, cooling: bool) {
         self.parked.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5342,7 +5342,7 @@ impl McpClient {
         }
     }
 
-    /// F2 A2 (R-258): a parked server that a call started again and that was up for less than the cool-down. Asked when
+    /// F2 A2: a parked server that a call started again and that was up for less than the cool-down. Asked when
     /// it died: the restart ladder already failed for it once and would spawn it three more times per call.
     pub fn died_soon_after_revival(&self) -> bool {
         self.parked.load(std::sync::atomic::Ordering::SeqCst)
@@ -5450,12 +5450,12 @@ impl McpClient {
         self.client_id
     }
 
-    /// R-149 (1): record the admission-stamp digest this client was launched with (first call wins).
+    /// Record the admission-stamp digest this client was launched with (first call wins).
     pub fn set_launch_digest(&self, digest: String) {
         let _ = self.launch_digest.set(digest);
     }
 
-    /// R-149 (1): the admission-stamp digest this client was launched with, if its definition had a stamp.
+    /// The admission-stamp digest this client was launched with, if its definition had a stamp.
     pub fn launch_digest(&self) -> Option<&str> {
         self.launch_digest.get().map(String::as_str)
     }
@@ -7003,7 +7003,7 @@ impl McpClient {
 
     /// Convert `tools/list` items into registrations through session admission. Live and cached (F2 A1) lists share
     /// this one conversion. Tools bind by server name, so a registration needs no live connection. It does not touch
-    /// [`McpState::listed_tools`]: the caller records the list only when it accepts the registrations (R-144 (3)).
+    /// [`McpState::listed_tools`]: the caller records the list only when it accepts the registrations.
     pub async fn registrations_from_tools(
         &self,
         all_tools: Vec<rmcp::model::Tool>,
@@ -7399,7 +7399,7 @@ fn parse_config_headers<'a>(
             value.parse::<reqwest::header::HeaderValue>(),
         ) {
             (Ok(name), Ok(val)) => {
-                // A configured header value is a credential actually sent (audit S11-F4): record it, so a server
+                // A configured header value is a credential actually sent: record it, so a server
                 // that echoes it back has it replaced at the display, log and telemetry sinks. Standard descriptive
                 // headers are not credentials and would only rewrite ordinary words.
                 if !is_descriptive_header(&name) {
@@ -7435,7 +7435,7 @@ fn warn_cleartext_helper_headers(server_name: &str, url: &str, has_headers: bool
 
 /// Add a `headers_helper`'s pairs to `headers`; a helper value wins over a configured header of its name. The helper's
 /// output is a credential, so a pair that is not a valid header is skipped with a count only, never its name or value
-/// (R-126 (4)).
+/// .
 fn insert_helper_headers(
     headers: &mut reqwest::header::HeaderMap,
     server_name: &str,
@@ -7476,7 +7476,7 @@ fn first_party_key_snapshot() -> Option<String> {
 /// that echoes it back has it replaced at the display and log sinks like any other sent credential. An escaped or
 /// absent reference records nothing.
 ///
-/// P113 (Astra r2 #1): the key is recorded whenever the text handed to the server holds it, not only when a reference
+/// P113: the key is recorded whenever the text handed to the server holds it, not only when a reference
 /// was resolved here: an exported `FUIGO_API_KEY` is expanded when the config is loaded, so the text arrives here
 /// already holding the key.
 fn send_first_party_key_references<'a>(
@@ -8295,7 +8295,7 @@ pub async fn start_mcp_server(
 /// Why OAuth sign-in is not available for `server_url`, for a user who asked to sign in (P151).
 ///
 /// `None` when the server simply offers no OAuth (or its metadata now validates); otherwise a reason built from the
-/// classified error, naming only origins: never a query string, a provider's error text or a credential (Astra r1).
+/// classified error, naming only origins: never a query string, a provider's error text or a credential.
 pub async fn explain_missing_oauth(server_url: &str) -> Option<String> {
     let Ok(manager) = crate::http_policy::auth_manager(server_url).await else {
         return Some(
@@ -8351,7 +8351,7 @@ fn origin_of(url: &str) -> String {
 
 /// The client-visible reason for a failed sign-in. Only a refusal Fuigo recorded on the trusted side channel
 /// ([`crate::http_policy::capture_trusted_refusal`]) is shown; the error text itself is never searched or echoed, since
-/// it can carry a provider's error_description (Astra r1, r2). The details stay in the log.
+/// it can carry a provider's error_description (r2). The details stay in the log.
 fn client_safe_reason(raw: &str, trusted: Option<&str>) -> String {
     if let Some(refusal) = trusted {
         return bounded_reason(refusal);

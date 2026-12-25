@@ -1540,7 +1540,7 @@ fn p175b_r5_abbreviated_target_directory_keeps_the_protected_floor() {
     super::p166_r13_tests::check_floor(&deep, &rows, true);
 }
 
-/// Part B round 6 (Grok r5): `cp --parents` keeps the source path under the destination directory.
+/// Part B round 6: `cp --parents` keeps the source path under the destination directory.
 #[test]
 fn p175b_r6_cp_parents_writes_the_full_source_path() {
     let repo = part_b_repo();

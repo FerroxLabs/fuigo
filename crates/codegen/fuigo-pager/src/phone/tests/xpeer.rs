@@ -1,4 +1,4 @@
-//! XP/X3 (R-463, R-466 (1)): the pager's machine surfaces through real links and the recording relay fixture, and
+//! XP/X3: the pager's machine surfaces through real links and the recording relay fixture, and
 //! machine messaging as a release build has it.
 //!
 //! - Each pager here is a real `AppView` whose Remote starts the real link (`Link` with the fixture destination);
@@ -97,7 +97,7 @@ struct Relayed {
     label: &'static str,
     dial: Dial,
     machines: Option<bool>,
-    /// The terminal's own peer directory, for the message tests (R-467 (1)).
+    /// The terminal's own peer directory, for the message tests.
     directory: Option<machine::MachineDirectory>,
 }
 
@@ -444,7 +444,7 @@ async fn deliver_without_asking(on: &mut Pager, label: &str) {
     assert!(!on.app.phone.pairing_open());
 }
 
-/// R-463 (1): two pagers pair through their own screens and the relay, either one starting; each store pins the
+/// Two pagers pair through their own screens and the relay, either one starting; each store pins the
 /// other once, both relay roles are ready, and the new pin waits by default on both ends.
 #[tokio::test]
 async fn two_pagers_pair_through_their_screens_whichever_starts() {
@@ -492,7 +492,7 @@ async fn two_pagers_pair_through_their_screens_whichever_starts() {
     desk.press(KeyCode::Esc);
 }
 
-/// R-463 (1): two machines and a phone at once. A pager with a paired phone pairs two machines; its phone stays
+/// Two machines and a phone at once. A pager with a paired phone pairs two machines; its phone stays
 /// paired and reachable at the relay, and `/remote` lists all three.
 #[tokio::test]
 async fn two_machines_and_a_phone_at_once() {
@@ -549,7 +549,7 @@ async fn two_machines_and_a_phone_at_once() {
     desk.press(KeyCode::Esc);
 }
 
-/// R-463 (1): revoke, then re-pair. `/remote revoke --peer <ref>` ends the pairing here and leaves the phone alone;
+/// Revoke, then re-pair. `/remote revoke --peer <ref>` ends the pairing here and leaves the phone alone;
 /// a fresh ceremony makes a new pairing, never the old one back.
 #[tokio::test]
 async fn revoke_then_re_pair_through_the_screens() {
@@ -588,7 +588,7 @@ async fn revoke_then_re_pair_through_the_screens() {
     );
 }
 
-/// R-463 (1): both resets, as the relay applies them. Unpair all machines (a new K) ends every machine pairing and
+/// Both resets, as the relay applies them. Unpair all machines (a new K) ends every machine pairing and
 /// leaves the phone; Unpair all phones (a new phone counter) ends the phone and leaves the machines.
 #[tokio::test]
 async fn each_reset_ends_only_its_own_pairings() {
@@ -687,7 +687,7 @@ async fn the_delivery_choice_stays_on_the_one_row_it_was_made_for() {
     assert!(!desk.pin_of(&laptop).deliver_without_asking);
 }
 
-// --- Machine messages (R-463 (1), R-467 (1)): each terminal has its own peer directory ---
+// --- Machine messages: each terminal has its own peer directory ---
 
 const HOST_DESK: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HOST_LAPTOP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

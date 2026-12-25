@@ -284,7 +284,7 @@ async fn scenario(cwd: &Path, mock: &MockInferenceServer, kill: Kill) -> Vec<Str
         return failures;
     }
     let notes = recorder.notes(&session);
-    // Astra r3: the history the load returns is read after the reconcile. Read before it, it could be the conversation
+    // The history the load returns is read after the reconcile. Read before it, it could be the conversation
     // a rewind that went through had already replaced (and startup would write it back).
     if rewind_crash_seam::copy_was_present_at_history_read(&session.0) != Some(false) {
         failures.push(format!(

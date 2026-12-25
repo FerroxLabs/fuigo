@@ -404,7 +404,7 @@ mod p174_tests {
         }
     }
 
-    /// Astra r1 HIGH: the codex form ignores `target_file`, so only `files` was judged; dedupe must not turn the
+    /// The codex form ignores `target_file`, so only `files` was judged; dedupe must not turn the
     /// ignored key into a `files` entry (which the rewritten call would read unjudged).
     #[test]
     fn dedupe_never_adds_a_path_the_permission_check_did_not_judge() {
@@ -421,7 +421,7 @@ mod p174_tests {
                 .collect::<Vec<_>>(),
             vec!["/w/secrets/key", "/w/ok.txt"]
         );
-        // Astra r2 HIGH: dedupe hashes the file the reader opens, never its own `cwd.join` of the spelling.
+        // Dedupe hashes the file the reader opens, never its own `cwd.join` of the spelling.
         assert_eq!(
             entries
                 .iter()

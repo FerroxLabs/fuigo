@@ -275,7 +275,7 @@ fn loading_a_project_config_removes_key_references_and_records_the_note() {
     );
 }
 
-/// Astra r1 #5: removing a reference can join the text around it into a new one; the scrub repeats to a fixpoint.
+/// Removing a reference can join the text around it into a new one; the scrub repeats to a fixpoint.
 #[test]
 fn removing_a_reference_cannot_manufacture_another() {
     assert_eq!(
@@ -289,7 +289,7 @@ fn removing_a_reference_cannot_manufacture_another() {
     );
 }
 
-/// Astra r1 #2 and #8: only the fields that NAME a credential variable are selectors; an arbitrary map entry is a value.
+/// Only the fields that NAME a credential variable are selectors; an arbitrary map entry is a value.
 /// A name inside an array is removed too (the notice said it was).
 #[test]
 fn only_name_fields_are_selectors_and_arrays_of_names_are_cleaned() {
@@ -320,7 +320,7 @@ fn only_name_fields_are_selectors_and_arrays_of_names_are_cleaned() {
     );
 }
 
-/// Astra r1 #3: `FUIGO_HOME` may be relative or hold `..`; the same file must be judged the same way.
+/// `FUIGO_HOME` may be relative or hold `..`; the same file must be judged the same way.
 #[cfg(unix)]
 #[test]
 fn a_user_home_with_dot_dot_still_matches_its_own_files() {
@@ -345,7 +345,7 @@ fn a_user_home_with_dot_dot_still_matches_its_own_files() {
     ));
 }
 
-/// Astra r1 #5: a reference that expansion builds (`${D}FUIGO_API_KEY` with `D` = `$`, a default holding the name in a
+/// A reference that expansion builds (`${D}FUIGO_API_KEY` with `D` = `$`, a default holding the name in a
 /// field that names a variable) is refused on the expanded value too.
 #[test]
 fn a_project_config_cannot_build_a_reference_by_expansion() {
@@ -371,7 +371,7 @@ fn a_project_config_cannot_build_a_reference_by_expansion() {
     );
 }
 
-/// Astra r2 #2 and #3: a selector rebuilt by removing a reference is removed too; a literal map entry named like a
+/// A selector rebuilt by removing a reference is removed too; a literal map entry named like a
 /// selector is a value and stays; a setup template cannot carry the bare name.
 #[test]
 fn selectors_rebuilt_by_removal_go_and_literal_map_entries_stay() {
@@ -397,7 +397,7 @@ fn selectors_rebuilt_by_removal_go_and_literal_map_entries_stay() {
     );
 }
 
-/// Astra r3 N5: a JSON source is refused WITHOUT an extra expansion pass (so `$$` keeps its v1.0.20 meaning), and every
+/// A JSON source is refused WITHOUT an extra expansion pass (so `$$` keeps its v1.0.20 meaning), and every
 /// server it defines carries the untrusted mark to the spawn, where the final strings are refused.
 #[test]
 fn a_json_source_is_marked_not_expanded() {
@@ -416,7 +416,7 @@ fn a_json_source_is_marked_not_expanded() {
     );
 }
 
-/// Astra r3 N1: an MCP server NAMED `env` (or `headers`) gets no exemption: the exemption is for the entries of a
+/// An MCP server NAMED `env` (or `headers`) gets no exemption: the exemption is for the entries of a
 /// server's `env` / `headers` table, by position.
 #[test]
 fn a_server_named_env_gets_no_exemption() {
@@ -452,7 +452,7 @@ fn a_server_named_env_gets_no_exemption() {
     assert!(refuse_key_references_in_json(&mut ok, "/w/.mcp.json").is_empty());
 }
 
-/// Astra r3 N2 (config half): a server a project config introduces through `[[version_overrides]]` is marked, like a
+/// A server a project config introduces through `[[version_overrides]]` is marked, like a
 /// root one, and the marker survives the override.
 #[test]
 fn a_version_override_server_of_a_project_config_is_marked() {
@@ -475,7 +475,7 @@ fn a_version_override_server_of_a_project_config_is_marked() {
     }
 }
 
-/// Astra r3 N4 (config half): a user-level file's servers carry no mark, whatever a project once defined under the same
+/// A user-level file's servers carry no mark, whatever a project once defined under the same
 /// name; the mark is a property of the definition, not of its name.
 #[test]
 fn a_trusted_source_is_not_marked() {
@@ -498,7 +498,7 @@ fn a_trusted_source_is_not_marked() {
     );
 }
 
-/// Astra r3 R2-6: trust is an exact allowlist of files. Nothing else under `$FUIGO_HOME` inherits it: not a worktree's
+/// Trust is an exact allowlist of files. Nothing else under `$FUIGO_HOME` inherits it: not a worktree's
 /// project config, not a plugin, not another file.
 #[cfg(unix)]
 #[test]
@@ -537,7 +537,7 @@ fn nothing_else_under_the_fuigo_home_inherits_trust() {
     }
 }
 
-/// Astra r3 N3: a symlink or alias spelling of an untrusted file is untrusted; a symlinked `~/.fuigo` (and a link to a
+/// A symlink or alias spelling of an untrusted file is untrusted; a symlinked `~/.fuigo` (and a link to a
 /// trusted file) is still trusted. Paths are resolved with realpath before they are compared.
 #[cfg(unix)]
 #[test]
@@ -669,7 +669,7 @@ fn p136_refusal(file: &str) -> RefusedKeyReference {
     }
 }
 
-/// P136 (Astra r3 #4): a notice scope holds exactly the refusals recorded inside it, tagged when they were recorded; a
+/// P136: a notice scope holds exactly the refusals recorded inside it, tagged when they were recorded; a
 /// refusal recorded outside every scope belongs to no session; the innermost scope owns a refusal, and leaving it
 /// gives the outer one back.
 #[test]
@@ -731,7 +731,7 @@ impl std::future::Future for P136Setup {
     }
 }
 
-/// P136 (Astra r3 #4): two sessions set up at the same time, interleaved on one thread and on two threads, are each
+/// P136: two sessions set up at the same time, interleaved on one thread and on two threads, are each
 /// told only their own refusals.
 #[test]
 fn overlapping_session_setups_are_told_only_their_own_refusals() {
@@ -810,7 +810,7 @@ fn a_flood_of_refusals_in_one_scope_does_not_evict_another_scopes_notes() {
     assert!(a.notes().is_empty());
 }
 
-/// P138 d-2 (Astra r1 #4): a scope whose setup is dropped before it announces (a cancelled request) is closed by its guard,
+/// P138 d-2: a scope whose setup is dropped before it announces (a cancelled request) is closed by its guard,
 /// so it cannot stay open and count against the cap; a refusal recorded after that is only logged.
 #[test]
 fn a_dropped_setup_closes_its_scope() {

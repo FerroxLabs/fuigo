@@ -1,5 +1,5 @@
 //! 1.0.47 S2 (SL-06): every byte-taking method and hatch of the writer goes through the at-rest layer, and the
-//! verbatim rewind store does not (design §2.2, test 3; Grok r2 #2; Fable r2 #2, #3, F#7).
+//! verbatim rewind store does not (design §2.2, test 3).
 
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;

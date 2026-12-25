@@ -23,7 +23,7 @@ async fn a_refused_key_reference_is_announced_to_the_session() {
     handle.cmd_tx = tx;
     let sid = acp::SessionId::new("p133-announce");
     agent.insert_resident(&sid, handle);
-    // P136 (Astra r3 #4): a refusal belongs to the session whose setup recorded it, tagged when it was recorded. One
+    // P136: a refusal belongs to the session whose setup recorded it, tagged when it was recorded. One
     // recorded outside any session, or by another session set up at the same time (a project file or a label that is
     // no path at all), is not this session's; the shared FUIGO_CONFIG_PATH file this session loaded is.
     let mine = fuigo_config::key_naming::NoticeScope::new();

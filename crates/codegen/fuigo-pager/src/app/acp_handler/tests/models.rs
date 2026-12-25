@@ -98,7 +98,7 @@
         );
     }
 
-    /// R-481: the agent keeps sending `currentModelId` (the process default, for older clients); a 1.0.53 pager reads only the
+    /// The agent keeps sending `currentModelId` (the process default, for older clients); a 1.0.53 pager reads only the
     /// catalog, so an update naming another model changes neither the app default nor any session's model.
     #[test]
     fn models_update_never_takes_a_current_model_from_the_broadcast() {

@@ -348,7 +348,7 @@ mod tests {
         }
     }
 
-    /// The exception is wired to the recipient (Astra r1): the PRODUCTION client for each
+    /// The exception is wired to the recipient: the PRODUCTION client for each
     /// recipient gets past the guard for exactly its own host. The test hook stops the
     /// lookup at the guard, so nothing is resolved or contacted. Kills a constructor that
     /// installs the plain guard (xAI subscriptions refused) or no guard at all.
@@ -385,7 +385,7 @@ mod tests {
         }
     }
 
-    /// Astra r2: userinfo in the URL is refused at build, before reqwest can turn it
+    /// Userinfo in the URL is refused at build, before reqwest can turn it
     /// into a Basic `Authorization` header that `execute` would no longer see.
     #[test]
     fn userinfo_in_the_request_url_is_refused() {

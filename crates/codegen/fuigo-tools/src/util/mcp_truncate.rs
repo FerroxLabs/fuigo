@@ -695,7 +695,7 @@ mod tests {
         assert!(!dir.path().join("images").exists(), "nothing written");
     }
 
-    /// R-449: an MCP screenshot is saved beside generated images under its call id; the output (and so the ACP
+    /// An MCP screenshot is saved beside generated images under its call id; the output (and so the ACP
     /// update and the saved session) carries no path. Another call gets its own file.
     #[tokio::test]
     async fn mcp_image_is_saved_as_a_preview_beside_generated_images() {

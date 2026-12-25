@@ -281,7 +281,7 @@ fn write_bytes_atomic_outcome_with(
     sync_parent: impl Fn() -> io::Result<()>,
 ) -> Result<(), AtomicWriteError> {
     let rel = writer.rel_of(path).map_err(AtomicWriteError::NotReplaced)?;
-    // S2 (Grok r2 #5): the summary carries conversation text; it lands through the at-rest layer like every other
+    // S2: the summary carries conversation text; it lands through the at-rest layer like every other
     // session file.
     let bytes: &[u8] = &writer.at_rest_bytes(rel, bytes);
     let tmp = temp_sibling(path);
@@ -1512,7 +1512,7 @@ pub struct CopySessionOptions {
     /// The original workspace directory this worktree session was spawned from.
     /// Propagated to the forked session's `Summary::source_workspace_dir`.
     pub source_workspace_dir: Option<String>,
-    /// R-92(A): set only by a fork that copied a new worktree for the target, to the copy time; the target's project
+    /// Set only by a fork that copied a new worktree for the target, to the copy time; the target's project
     /// files are judged from it. Otherwise the target keeps the source's recorded cutoff.
     pub project_rules_cutoff: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -2133,7 +2133,7 @@ pub struct RewindPointsUndo {
     pub(crate) previous: Option<Vec<u8>>,
     /// What the rewind's rewrite wrote: a put-back keeps whatever was appended after it.
     pub(crate) written: Vec<u8>,
-    /// What the rewind left at the files it wrote (R-65 (1)): a put-back keeps it, since those writes stay.
+    /// What the rewind left at the files it wrote: a put-back keeps it, since those writes stay.
     pub(crate) rewound: Vec<fuigo_workspace::session::file_state::RewoundIdentity>,
 }
 
@@ -2152,7 +2152,7 @@ pub mod rewind_crash_seam {
     /// Where the rewind stops.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Stage {
-        /// The files are written back; `rewind_points.jsonl` is not rewritten yet (R-71 (3)).
+        /// The files are written back; `rewind_points.jsonl` is not rewritten yet.
         AfterFileWrites,
         /// `rewind_points.jsonl` was rewritten (its journal and durable copy are on disk); the conversation is not saved.
         AfterPointsRewrite,
@@ -2176,7 +2176,7 @@ pub mod rewind_crash_seam {
 
     static HISTORY_READS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
 
-    /// A load read the session's history; `copy_present`: a rewind's durable copy was still there (Astra r3: the
+    /// A load read the session's history; `copy_present`: a rewind's durable copy was still there (the
     /// history a load returns must be read after the reconcile, never before it).
     pub(crate) fn note_history_read(session_id: &str, copy_present: bool) {
         HISTORY_READS
@@ -2263,7 +2263,7 @@ pub enum RewindPointsRewrite {
     TruncateFrom(usize),
     /// A conversation-only rewind: fold the points of prompts `target_index` and later into the one before.
     MergeFrom(usize),
-    /// A file rewind to `target_index` that stopped part way (R-65 (1)): no row is dropped; the files it wrote are
+    /// A file rewind to `target_index` that stopped part way: no row is dropped; the files it wrote are
     /// saved with what it left there.
     Identities(usize),
 }
@@ -2541,7 +2541,7 @@ pub trait StorageAdapter: Send + Sync {
     /// Before the copy it writes the rewind's journal (P164): `conversation` is what the rewind then commits, `None`
     /// for a rewind that leaves the conversation as it is (FilesOnly). A load that finds the copy left behind uses it to
     /// finish or undo that rewind. `rewound`: what the rewind left at the files it wrote, given to the rows that stay,
-    /// and kept by a put-back or an undo, since those writes stay (R-65 (1)).
+    /// and kept by a put-back or an undo, since those writes stay.
     async fn rewrite_rewind_points_holding(
         &self,
         info: &Info,
@@ -3292,9 +3292,9 @@ pub fn collect_tool_metadata(iter: impl Iterator<Item = io::Result<SessionUpdate
     meta
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Selective serde structs: only the fields we care about
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Peek inside ACP or Ferrox Labs `params` to read the `update.sessionUpdate` tag and any fields relevant to `user_message_chunk` or `rewind_marker`.
 ///
@@ -4014,7 +4014,7 @@ mod tests {
             SessionUpdate::Fuigo(n)
         }
 
-        /// Astra r1 HIGH: an accepted text-only response, then a continuation that fails and is resent. Only the
+        /// An accepted text-only response, then a continuation that fails and is resent. Only the
         /// continuation's attempt is void; the accepted text stays (no tool call marks the boundary in the file).
         #[test]
         fn a_discard_names_its_attempt_and_spares_accepted_text_before_it() {
@@ -4185,7 +4185,7 @@ mod tests {
                 .collect()
         }
 
-        /// P201 r2 (Grok r1 HIGH): a hosted row of a failed attempt is closed (`failed`, no output) AFTER the notice
+        /// P201 r2: a hosted row of a failed attempt is closed (`failed`, no output) AFTER the notice
         /// that voids the attempt. The rebuilt history holds the accepted attempt only: no text, tool call or tool
         /// result of the dead one, and the late closing update commits nothing.
         #[test]

@@ -70,7 +70,7 @@ pub fn try_unregister_in(root: &Path, session_id: &acp::SessionId) -> io::Result
     .map(|opt| opt.is_some())
 }
 
-/// How long the startup sweep waits for the registry lock before skipping the sweep (audit S12-F6).
+/// How long the startup sweep waits for the registry lock before skipping the sweep.
 const SWEEP_LOCK_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub fn collect_crashed_in(root: &Path) -> io::Result<Vec<ActiveSession>> {

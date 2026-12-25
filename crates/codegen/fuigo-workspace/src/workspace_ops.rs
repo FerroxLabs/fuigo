@@ -2464,7 +2464,7 @@ mod tests {
         let registry = wire_to_hook_registry(&new).expect("decodes");
         assert!(registry.hooks_for(fuigo_hooks::event::HookEventName::PreToolUse)[0].fail_closed);
     }
-    /// R-10 (a): a 1.0.50 peer decodes the registry into its own `HookSpec`, whose `HandlerType` has no `prompt` or
+    /// A 1.0.50 peer decodes the registry into its own `HookSpec`, whose `HandlerType` has no `prompt` or
     /// `agent` variant; one such spec on the wire would fail its whole registry decode. The server leaves them out.
     #[test]
     fn hook_registry_wire_decodes_with_the_1_0_50_handler_type() {

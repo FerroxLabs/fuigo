@@ -13,14 +13,14 @@
 # subdirectory of <dir> (two invocations given the same KEEP never share fixtures); its path is printed at the end.
 # Exit 0 only if every case behaves as expected.
 #
-# Skipped / erroring assertions FAIL the suite (Fable audit, HIGH): the suite re-runs itself with its stderr
+# Skipped / erroring assertions FAIL the suite: the suite re-runs itself with its stderr
 # captured to a file and fails if anything at all reached stderr (a "command not found", a bash syntax or
 # runtime error, a "Killed" job report); and a command_not_found_handle records every unknown command in a
 # file that is checked at the end, so an assertion calling an undefined helper can never be silently skipped,
 # not even inside a subshell or a command substitution.
 set -uo pipefail
 unset CDPATH    # an exported CDPATH makes `cd` print its target and would corrupt HERE
-# HERMETIC ENVIRONMENT (Astra R36/R37). The suite must give the same verdict whatever the caller exported (NODOC, ISO_*, ABORT_*, FEAT,
+# HERMETIC ENVIRONMENT. The suite must give the same verdict whatever the caller exported (NODOC, ISO_*, ABORT_*, FEAT,
 # CARGO_BUILD_TARGET, GIT_CONFIG_COUNT, GIT_DIR, a locale, ...). Unless the environment already consists of the names below and
 # nothing else, re-execute once under `env -i` with exactly: PATH and HOME (to find cargo/rustup, git, systemd-run), a fixed C locale,
 # git cut off from host and user configuration, and the suite's own documented switches.
@@ -83,7 +83,7 @@ wd_log_wait() {
   done
 }
 # Every fixture process inherits FUIGO_SELFTEST_ID, so any name-selected pid is verified to be THIS run's before it is signalled or
-# described (an unrelated host process with the same command line is never touched; Astra R27/R28 HIGH).
+# described (an unrelated host process with the same command line is never touched).
 # GATE_SELFTEST_NONCE=<digits> is for the MUTANT harness only (gate-mutants.py): it is appended to this run's identity (marker, tag, and
 # therefore every fixture process name, unit name and lane name), so the harness can find this run's leftovers and nothing else.
 case ${GATE_SELFTEST_NONCE:-} in *[!0-9]*) echo "selftest: GATE_SELFTEST_NONCE must be digits only"; exit 2;; esac
@@ -309,7 +309,7 @@ expect ansi-complete-accepted         "$W/ansi.log" 2 0 'ADMISSIBLE: YES'
 dt() { sy "$HDR" "running 2 tests"; echo "test x ... FAILED"; sy "" "failures:" "" "---- x stdout ----" "boom" "" "failures:" "    src/lib.rs - example (line 12)" "    tests::two" ""; echo "test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"; }
 expect doctest-names-in-failset       "$(syn doctest dt | sed 's/$//')" 1 1 'failing_set:    2 '
 grep -qx 'src/lib.rs - example (line 12)' "$W/doctest.log.failset" && { pass=$((pass+1)); echo "PASS  doctest failset content exact"; } || { failn=$((failn+1)); echo "FAIL  doctest failset content"; }
-# ---- Doc-tests PAIRING rule (Fable audit, MEDIUM). REAL log: an edition-2024 crate on toolchain 1.94.0 with two
+# ---- Doc-tests PAIRING rule. REAL log: an edition-2024 crate on toolchain 1.94.0 with two
 # normal doctests (merged run: `running 2 tests`) and one compile_fail doctest (standalone run: `running 1 test`)
 # under ONE `Doc-tests dtpair` header (generated on hetzner-dsm, see R029; committed as fixtures/, sha256 in R029).
 DT2=$HERE/fixtures/doctest-two-pair-1.94.0.log
@@ -338,7 +338,7 @@ expect doctest-single-pair-still-accepted                "$(syn dty y_dt_one_pai
 z_running_two_pairs() { sy "$HDR" "running 2 tests"; RES 2; sy "running 1 test"; RES 1; }
 expect running-section-two-pairs-still-rejected          "$(syn dtz z_running_two_pairs)" 1 3 'unfinished:     1'
 
-# ---- final-gate.sh refuses self-test hooks from the environment (Fable audit, MEDIUM) and validates the sha.
+# ---- final-gate.sh refuses self-test hooks from the environment and validates the sha.
 # Each refusal happens before any lane/run directory is created: the lane name used here must not appear.
 # --src is a fake checkout (a `.git` FILE, no repo) so that even a broken gate that got past these checks could never
 # clone or build: it would stop at `git rev-parse HEAD`. Any lane dir it created is detected, then removed.
@@ -412,7 +412,7 @@ echo b >> "$R/f"; gate_tree_check "$R" >/dev/null; chk "modified tracked file re
 git -C "$R" checkout -q f; : > "$R/new"; gate_tree_check "$R" >/dev/null; chk "untracked file refused" "$?" 1
 rm "$R/new"; echo c >> "$R/f"; git -C "$R" add f; gate_tree_check "$R" >/dev/null; chk "staged change refused" "$?" 1
 ( export GIT_CEILING_DIRECTORIES="${W%/*}"; gate_tree_check "$W" >/dev/null 2>&1 ); chk "not-a-repo fails closed (2)" "$?" 2
-# an IGNORED file can change the build (e.g. .cargo/config.toml): it must be refused too (Fable audit, LOW)
+# an IGNORED file can change the build (e.g. .cargo/config.toml): it must be refused too
 git -C "$R" reset -q --hard; printf '.cargo/\n' > "$R/.gitignore"; git -C "$R" add .gitignore; git -C "$R" -c user.name=t -c user.email=t@t commit -q -m ign
 gate_tree_check "$R" >/dev/null; chk "control: tree with a .gitignore and no ignored file is clean" "$?" 0
 mkdir -p "$R/.cargo"; printf '[build]\nrustflags = ["--cfg", "evil"]\n' > "$R/.cargo/config.toml"

@@ -557,7 +557,7 @@ impl WorkspaceHandle {
         tool_defs_enabled: bool,
         identity: crate::upload::environment::WorkspaceIdentity,
     ) -> WorkspaceResult<Self> {
-        // u35 g10 (Fable r9 Medium): the shell runner's check for calls approved without a grant is installed with
+        // u35 g10: the shell runner's check for calls approved without a grant is installed with
         // the workspace, so a hub-routed call is judged even in a process where no permission manager was spawned.
         crate::permission::install_runner_env_judge();
         // u35 t1: and its folder-trust check, likewise.
@@ -1888,14 +1888,17 @@ impl WorkspaceHandle {
             }
         }
         let normalized: PathBuf = components.into_iter().collect();
-        let escapes =
-            || WorkspaceError::HubError(format!("path escapes workspace root: {req_path}"));
-        let lexically_inside =
-            normalized.starts_with(root) || normalized.starts_with(canonical_root);
-        // Windows paths are case-insensitive: the root spelled in another case fails this lexical check, so there the
-        // canonical check below decides (and a path none of whose ancestors resolves is refused)
-        if !lexically_inside && !cfg!(windows) {
-            return Err(escapes());
+        // Windows paths are case-insensitive, so the root may be spelled in another case. Any other path is refused
+        // here, before the lookups below.
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        let inside = |base: &Path| {
+            normalized.starts_with(base)
+                || (cfg!(windows) && lower(&normalized).starts_with(lower(base)))
+        };
+        if !inside(root) && !inside(canonical_root) {
+            return Err(WorkspaceError::HubError(format!(
+                "path escapes workspace root: {req_path}"
+            )));
         }
         const MAX_SYMLINK_HOPS: usize = 40;
         let mut symlink_hops = 0usize;
@@ -1945,9 +1948,6 @@ impl WorkspaceHandle {
                             check_path = parent.to_path_buf();
                         }
                         _ => {
-                            if !lexically_inside {
-                                return Err(escapes());
-                            }
                             tracing::warn!(
                                 "symlink containment: parent chain exhausted without canonicalize for {req_path}"
                             );
@@ -5199,7 +5199,7 @@ impl WorkspaceHandle {
     /// Each tool is resolved dynamically from the session's live [`FinalizedToolset`] at call time.
     /// Tool config hot-reloads (via `update_tool_config()`) therefore take effect automatically.
     ///
-    /// u35 g10 (Fable r9 Low): no permission check runs here, so a call carries no approval flag and the shell runner
+    /// u35 g10: no permission check runs here, so a call carries no approval flag and the shell runner
     /// judges it as approved without a grant (a granted command is refused under a steering environment).
     pub fn create_local_harness(
         &self,

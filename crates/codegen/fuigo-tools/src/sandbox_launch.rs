@@ -241,7 +241,7 @@ pub type EnvJudge =
 static ENV_JUDGE: std::sync::RwLock<Option<EnvJudge>> = std::sync::RwLock::new(None);
 
 /// Install the rule the shell runner applies to a no-grant call's environment ([`check_child_env`]).
-/// u35 g11 (Grok r10 Low): a poisoned lock still takes the judge (the slot holds a plain `fn`).
+/// u35 g11: a poisoned lock still takes the judge (the slot holds a plain `fn`).
 pub fn install_env_judge(judge: EnvJudge) {
     *ENV_JUDGE
         .write()
@@ -366,7 +366,7 @@ pub(crate) fn u35_test_trust_judge(command: &str, dirs: &[&std::path::Path]) -> 
             .any(|dir| dir.to_string_lossy().contains("u35-t1-untrusted"))
 }
 
-/// u35 g10 (Fable r9 Low): the remedies named are the ones that exist when this refuses; a remembered
+/// u35 g10: the remedies named are the ones that exist when this refuses; a remembered
 /// "always allow" is written only by a prompt answer, and nothing prompts here.
 /// u35 g9: a command approved without a grant did not run, because the environment its shell
 /// would give it (the login shell's capture, the persistent shell's exports, hook env files,
@@ -398,7 +398,7 @@ pub struct UnvouchedShell {
     pub shell: String,
 }
 
-/// u35 g11 (Fable/Grok r10 Low): no judge installed for a call approved without a grant. Every
+/// u35 g11: no judge installed for a call approved without a grant. Every
 /// production entry point installs one before it approves anything, so this is an entry point that
 /// did not; the call is refused (`strict`). This crate's own tests install the judge they need, so
 /// they are not strict.
@@ -432,7 +432,7 @@ pub fn check_runner_shell(
 }
 
 /// The Windows shell the runner uses (`None` on Unix); in this crate's tests, the one a test set
-/// ([`TestRunnerShell`]), so the refusal is proved on every host (u35 g12, Fable r11 Low).
+/// ([`TestRunnerShell`]), so the refusal is proved on every host (u35 g12).
 fn runner_shell_family() -> Option<fuigo_config::shell::WindowsShellFamily> {
     #[cfg(test)]
     if let Some(shell) = TEST_RUNNER_SHELL.with(std::cell::Cell::get) {
@@ -465,7 +465,7 @@ impl Drop for TestRunnerShell {
     }
 }
 
-/// u35 g11 (Fable/Grok r10 Low): what a call approved without a grant gets when no judge is installed.
+/// u35 g11: what a call approved without a grant gets when no judge is installed.
 ///
 /// # Errors
 /// [`NoEnvJudge`] when `strict`.

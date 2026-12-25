@@ -158,7 +158,7 @@ fn lock_entries(lock: &str, name: &str) -> (usize, Vec<String>) {
 
 /// `[patch.crates-io]` only replaces the versions the vendored copies declare. A `cargo update`
 /// that moves tiff or usvg to another version would silently resolve back to crates.io and to
-/// its raw prints (R077, Astra r6). The lockfile must keep both on the local copies.
+/// its raw prints (R077). The lockfile must keep both on the local copies.
 #[test]
 fn tiff_and_usvg_resolve_to_the_print_free_vendored_copies() {
     let lock_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Cargo.lock");

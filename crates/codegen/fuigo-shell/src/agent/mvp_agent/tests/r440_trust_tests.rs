@@ -1,4 +1,4 @@
-//! R-440: every resident session follows a trust change, each from its own plugin set.
+//! Every resident session follows a trust change, each from its own plugin set.
 
 use super::u36_launch_policy_tests::run_with_agent;
 use agent_client_protocol as acp;
@@ -61,7 +61,7 @@ async fn until(handle: &crate::session::SessionHandle, expected: &[&str], when: 
     }
 }
 
-/// R-440 (2) (3): an untrust in one session stops the folder's servers in every session it covers, one in a subfolder
+/// An untrust in one session stops the folder's servers in every session it covers, one in a subfolder
 /// included; a session of an unrelated folder keeps its own. Trusted again, the servers are back in all of them, with no
 /// client that reloads sessions.
 #[test]
@@ -130,7 +130,7 @@ fn an_untrust_and_a_trust_reach_every_resident_session() {
     });
 }
 
-/// R-440 (2) (3): a session that started in the untrusted folder has its hooks and servers after a trust in another session.
+/// A session that started in the untrusted folder has its hooks and servers after a trust in another session.
 #[test]
 #[serial_test::serial]
 fn a_trust_in_one_session_reaches_one_that_started_untrusted() {
@@ -165,7 +165,7 @@ fn a_trust_in_one_session_reaches_one_that_started_untrusted() {
     );
 }
 
-/// R-440 (3) (4): a new session of a folder other than the launch folder starts with its own plugins' servers, and its
+/// A new session of a folder other than the launch folder starts with its own plugins' servers, and its
 /// first reload, a client update and `/hooks reload` change nothing about them.
 #[test]
 #[serial_test::serial]

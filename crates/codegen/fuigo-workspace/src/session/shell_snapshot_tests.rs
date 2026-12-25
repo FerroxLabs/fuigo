@@ -89,7 +89,7 @@ fn paths(changes: &[Change]) -> Vec<&str> {
     v
 }
 
-/// The changes whose start state is Unknown (R-23).
+/// The changes whose start state is Unknown.
 fn unknown_paths(changes: &[Change]) -> Vec<&str> {
     let mut v: Vec<&str> = changes
         .iter()
@@ -687,7 +687,7 @@ fn removed_and_retyped_paths_track_across_passes() {
         .await;
         let changes = store.changed(&w).await.unwrap();
         assert_eq!(paths(&changes), ["a", "b.txt"]);
-        // R-23: the walk to a/inner at the start meets file `a` (a non-folder component), so its start is unknown.
+        // The walk to a/inner at the start meets file `a` (a non-folder component), so its start is unknown.
         assert_eq!(unknown_paths(&changes), ["a/inner"]);
         // A third pass with no change is clean.
         let start = store.snapshot().await.unwrap();
@@ -824,9 +824,9 @@ fn a_directory_link_a_command_made_is_removed_not_followed() {
     });
 }
 
-// R-11: rewind deletes a path only when the start snapshot positively recorded it absent.
+// Rewind deletes a path only when the start snapshot positively recorded it absent.
 
-/// Fable H1: a nested repo that loses `.git` in the turn; its files existed before and are never deleted.
+/// A nested repo that loses `.git` in the turn; its files existed before and are never deleted.
 #[test]
 fn r11_nested_repo_that_loses_git_is_never_deleted() {
     rt().block_on(async {
@@ -873,7 +873,7 @@ fn r11_ignore_rule_removed_mid_turn_never_deletes_what_it_hid() {
     });
 }
 
-/// Astra H3: a folder unreadable at the start (tracked and untracked files inside) that the turn makes readable.
+/// A folder unreadable at the start (tracked and untracked files inside) that the turn makes readable.
 /// Root reads through mode 000, so this proves nothing as root: the lane runs it as an unprivileged user.
 #[cfg(unix)]
 #[test]
@@ -900,7 +900,7 @@ fn r11_unreadable_folder_that_becomes_readable_is_never_deleted() {
     });
 }
 
-/// Astra H2: files at restore's temp names that restore did not create are never touched.
+/// Files at restore's temp names that restore did not create are never touched.
 #[test]
 fn r11_restore_temp_name_collision_leaves_the_other_file() {
     rt().block_on(async {
@@ -924,7 +924,7 @@ fn r11_restore_temp_name_collision_leaves_the_other_file() {
     });
 }
 
-/// Astra H1: with cwd `repo/a/b`, folder `a` swapped for a link to an outside folder holding `b/` before restore.
+/// With cwd `repo/a/b`, folder `a` swapped for a link to an outside folder holding `b/` before restore.
 #[cfg(unix)]
 #[test]
 fn r11_scope_folder_swapped_for_a_link_before_restore_writes_nothing_outside() {
@@ -946,7 +946,7 @@ fn r11_scope_folder_swapped_for_a_link_before_restore_writes_nothing_outside() {
     });
 }
 
-/// Astra H5: a file swapped for a link to an outside secret between its lstat and its hash is unknown, and the
+/// A file swapped for a link to an outside secret between its lstat and its hash is unknown, and the
 /// secret's bytes are not kept in the store.
 #[cfg(unix)]
 #[test]
@@ -1018,7 +1018,7 @@ fn a_file_gone_while_a_pass_hashes_does_not_fail_the_pass() {
     }
 }
 
-/// Fable H2: a window keeps only skips that changed between its two passes, so unchanged skips cost nothing.
+/// A window keeps only skips that changed between its two passes, so unchanged skips cost nothing.
 #[test]
 fn r11_skip_list_stays_bounded_across_windows() {
     rt().block_on(async {
@@ -1040,7 +1040,7 @@ fn r11_skip_list_stays_bounded_across_windows() {
     });
 }
 
-// R-23: one tri-state everywhere. Rewind writes or deletes only Present and Absent targets; Unknown stays as it is.
+// One tri-state everywhere. Rewind writes or deletes only Present and Absent targets; Unknown stays as it is.
 
 /// A path as a walk that never follows a link sees it.
 #[cfg(unix)]
@@ -1321,7 +1321,7 @@ fn r23_each_unknown_case_is_load_bearing() {
     });
 }
 
-/// Fable r2 H1: a session inside an ignored folder; the turn un-ignores it, or force-adds one file. Nothing it hid is
+/// A session inside an ignored folder; the turn un-ignores it, or force-adds one file. Nothing it hid is
 /// deleted.
 #[test]
 fn r23_session_inside_an_ignored_folder_never_deletes() {
@@ -1351,7 +1351,7 @@ fn r23_session_inside_an_ignored_folder_never_deletes() {
     });
 }
 
-/// Fable r2 H2: a gitlink whose folder has no `.git`; the turn drops the gitlink. Its files are never deleted.
+/// A gitlink whose folder has no `.git`; the turn drops the gitlink. Its files are never deleted.
 #[test]
 fn r23_gitlink_folder_without_git_is_never_deleted() {
     rt().block_on(async {
@@ -1388,7 +1388,7 @@ fn loose(f: &Fixture, id: &str) -> PathBuf {
         .join(&id[2..])
 }
 
-/// Astra r2 H1: a file changes to the bytes of an object an earlier snapshot holds between the first hash and the write,
+/// A file changes to the bytes of an object an earlier snapshot holds between the first hash and the write,
 /// and is then dropped as changed-while-read. The earlier object stays.
 #[test]
 fn r23_an_object_an_earlier_snapshot_holds_is_never_removed() {
@@ -1422,7 +1422,7 @@ fn skip_reason(o: &SnapshotOutcome, path: &str) -> Option<SkipReason> {
     o.skipped.iter().find(|s| s.path == path).map(|s| s.reason)
 }
 
-/// Astra r2 H2: a write batch that fails after storing a swapped-in outside secret keeps no object it created.
+/// A write batch that fails after storing a swapped-in outside secret keeps no object it created.
 #[cfg(unix)]
 #[test]
 fn r23_a_failed_write_batch_keeps_no_object() {
@@ -1538,7 +1538,7 @@ fn r23_a_file_older_than_the_window_is_never_deleted() {
     });
 }
 
-/// R-23: the current state of a path below a link is Unknown, never Absent; ENOENT is Absent.
+/// The current state of a path below a link is Unknown, never Absent; ENOENT is Absent.
 #[cfg(unix)]
 #[test]
 fn r23_current_state_below_a_link_is_unknown() {
@@ -1588,7 +1588,7 @@ fn warm_snapshot_pass_on_a_large_repo() {
     });
 }
 
-/// R-23: any error on the walk other than ENOENT is Unknown, never Absent (ENAMETOOLONG works as root).
+/// Any error on the walk other than ENOENT is Unknown, never Absent (ENAMETOOLONG works as root).
 #[cfg(unix)]
 #[test]
 fn r23_a_walk_error_is_unknown_never_absent() {

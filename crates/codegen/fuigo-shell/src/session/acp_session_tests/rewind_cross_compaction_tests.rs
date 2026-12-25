@@ -1002,7 +1002,7 @@ async fn run_partial_file_revert_scenario() {
     assert_eq!(drained_truncate_requests(&persistence_rx), vec![1]);
 }
 
-/// P111 (Astra r1): a resumed session loads its saved file contents (`rewind_points.jsonl`) lazily. When that read
+/// P111: a resumed session loads its saved file contents (`rewind_points.jsonl`) lazily. When that read
 /// fails, the rewind must stop with nothing changed. Before, it planned from the in-memory points alone: it restored
 /// only those files, rewound the conversation and reported success, and a later successful load inside
 /// `truncate_from` then dropped the snapshots of the files it never restored.
@@ -1078,7 +1078,7 @@ async fn run_unreadable_snapshots_scenario() {
     assert!(drained_truncate_requests(&persistence_rx).is_empty());
 }
 
-/// P111 (Astra r3): a malformed row in the saved file contents. The rows that parse would restore only some files; a
+/// P111: a malformed row in the saved file contents. The rows that parse would restore only some files; a
 /// rewind that reverts files refuses instead, before and after a lenient load (a cancel or a conversation-only rewind
 /// loads the same file leniently, skipping the row) consumed the deferred source.
 #[tokio::test(flavor = "current_thread")]
@@ -1169,7 +1169,7 @@ async fn run_malformed_snapshot_row_scenario() {
     assert!(drained_truncate_requests(&persistence_rx).is_empty());
 }
 
-/// P111 (Astra r4 #4): a rewind requested its chat history replacement without an acknowledgement, dropped the
+/// P111: a rewind requested its chat history replacement without an acknowledgement, dropped the
 /// snapshots and reported success, while the persistence actor only logged a failed replacement. Here the real
 /// persistence actor (production `JsonlStorageAdapter`, `ChannelChatPersistence` between the chat state and it) fails
 /// every replacement: the rewind must report failure, keep the conversation and every snapshot, and leave
@@ -1698,7 +1698,7 @@ async fn run_rewind_points_rewrite_failure_scenario() {
     assert_eq!(rewrites.lock().unwrap().len(), 2);
 }
 
-/// P146 (Astra r3 #4): a durable copy left by a rewind that did not finish (`rewind_points.jsonl.pre-rewind`) may hold
+/// P146: a durable copy left by a rewind that did not finish (`rewind_points.jsonl.pre-rewind`) may hold
 /// saved file versions rewind_points.jsonl lost. The next rewind is refused, names the file and says what to do, and
 /// changes nothing.
 #[tokio::test(flavor = "current_thread")]

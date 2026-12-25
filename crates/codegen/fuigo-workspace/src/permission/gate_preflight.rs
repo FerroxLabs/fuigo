@@ -73,7 +73,7 @@ impl EditTargetSpellings {
     }
 }
 
-/// W-SEC-20 (R-4): `path` and the file it names with every symlink followed, for [`process_private_denial`];
+/// W-SEC-20: `path` and the file it names with every symlink followed, for [`process_private_denial`];
 /// unresolved (`false`) when the links cannot be followed.
 pub(crate) fn followed_spellings(path: &Path) -> (Vec<String>, bool) {
     let followed = crate::permission::policy::resolve_following_symlinks(path);
@@ -83,7 +83,7 @@ pub(crate) fn followed_spellings(path: &Path) -> (Vec<String>, bool) {
     (spellings, resolved)
 }
 
-/// W-SEC-20 (R-4): a single-file Edit in the form the edit tools open (`resolve_model_path`: `~` expanded, a
+/// W-SEC-20: a single-file Edit in the form the edit tools open (`resolve_model_path`: `~` expanded, a
 /// display-cwd path mapped), with symlinks followed.
 pub(crate) fn edit_model_path_spellings(
     cwd: &Path,
@@ -97,10 +97,10 @@ pub(crate) fn edit_model_path_spellings(
     ))
 }
 
-/// R-27(2): the private link hop of each path in `walk` ([`fuigo_tools::util::read_deny::private_link_hop`]), or the
+/// The private link hop of each path in `walk` ([`fuigo_tools::util::read_deny::private_link_hop`]), or the
 /// Remote store it passes through, for [`process_private_denial`]. Each target's other spellings follow its links to the end, which loses a hop:
 /// `ws/key -> /proc/self/fd/3` ends at the descriptor's file. `walk` holds a target's absolute forms before any link is
-/// followed; unresolved (`false`) when the walk of a form errs (R-41: a loop, a step error other than not found, or a
+/// followed; unresolved (`false`) when the walk of a form errs (a loop, a step error other than not found, or a
 /// file other than the one the kernel opens).
 pub(crate) fn private_hops(
     walk: &[std::path::PathBuf],
@@ -118,7 +118,7 @@ pub(crate) fn private_hops(
     (hops, resolved)
 }
 
-/// Fable R3 M1: a walk that stops on `EACCES` or `ENOTDIR` where the kernel's own lookup of the same form fails the same
+/// A walk that stops on `EACCES` or `ENOTDIR` where the kernel's own lookup of the same form fails the same
 /// way names a form no tool can open, so it hides nothing; other errors (a loop, `ENAMETOOLONG`, a mismatch) still refuse.
 fn kernel_fails_alike(path: &Path, error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{NotADirectory, PermissionDenied};
@@ -193,7 +193,7 @@ pub(crate) async fn process_private_spellings(
     }
     let mut out = Vec::with_capacity(reads.len() * 2 + edits.len());
     for path in reads {
-        // R-27(2): both opened forms and every absolute spelling (the reader's look-alike-name fallback opens the
+        // Both opened forms and every absolute spelling (the reader's look-alike-name fallback opens the
         // on-disk name, links not followed) walked hop by hop, on the blocking pool under the same timeout.
         let mut walk = vec![
             fuigo_tools::types::resources::resolve_model_path(cwd, display_cwd, path),
@@ -217,14 +217,14 @@ pub(crate) async fn process_private_spellings(
             },
         );
     }
-    // A single-file Edit's tool opens the `resolve_model_path` form; `apply_patch` writes `cwd.join` (R-4).
+    // A single-file Edit's tool opens the `resolve_model_path` form; `apply_patch` writes `cwd.join`.
     let single_file = patch_targets.is_none();
     for path in edits {
         let (owned_cwd, owned_path) = (cwd.to_path_buf(), path.to_owned());
         let owned_display = display_cwd.map(Path::to_path_buf);
         let remote = remote.clone();
         let resolve = tokio::task::spawn_blocking(move || {
-            // Whether a target is resolved is the walk's verdict (R-41), as for reads: a directory a new file's path
+            // Whether a target is resolved is the walk's verdict, as for reads: a directory a new file's path
             // passes through that does not exist yet leaves no physical path, but the kernel finds nothing either.
             let (mut spellings, _) =
                 EditTargetSpellings::new(&owned_cwd, &owned_path).process_private_spellings();
@@ -262,7 +262,7 @@ impl GatePreflight {
         auto_mode: bool,
     ) -> Self {
         // One filesystem wait and one new-form budget for the whole preflight, the launch policy's pass included
-        // (round-6 Astra H1).
+        // .
         let _scope = crate::permission::policy::decision_scope();
         let (direct, native_symlink_fail_closed) = match policy {
             Some(policy) => policy.evaluate_with_cwd_details(access, Some(cwd)),
@@ -358,7 +358,7 @@ impl GatePreflight {
             if target.physical.is_none() {
                 restrictive = combine_decisions(restrictive, Some(Decision::Ask));
             }
-            // Astra r2 H1 / r3 HIGH: a backslash spelling on Unix can match a rule for another file
+            // A backslash spelling on Unix can match a rule for another file
             if !target.allow_trusted && matches!(written, Some(Decision::Allow)) {
                 written = None;
             }
@@ -420,7 +420,7 @@ impl GatePreflight {
         let mut all_allow = !targets.is_empty();
         let mut native_symlink_fail_closed = base.native_symlink_fail_closed;
         for (spellings, resolved) in targets {
-            // A target whose file could not be resolved in time is refused (Astra r3: an approvable prompt for the
+            // A target whose file could not be resolved in time is refused (an approvable prompt for the
             // spelling would let the reader open a file nobody judged).
             let mut decision = (!resolved).then(|| {
                 Decision::Reject(
@@ -685,7 +685,7 @@ pub(crate) mod tests {
                 "{root}"
             );
         }
-        // R-27(2): the process directories are searchable; the grep tools filter their secret entries.
+        // The process directories are searchable; the grep tools filter their secret entries.
         for root in ["/proc/self".to_owned(), format!("/proc/{pid}")] {
             assert!(
                 private(grep(Some(&root)), None, None, dir.path())
@@ -720,7 +720,7 @@ pub(crate) mod tests {
                 .await
                 .is_none()
         );
-        // R-27(2): `/proc/mounts`, `/etc/mtab`, `/proc/net/*` and status-style files read, for `self` and a numeric pid.
+        // `/proc/mounts`, `/etc/mtab`, `/proc/net/*` and status-style files read, for `self` and a numeric pid.
         #[cfg(target_os = "linux")]
         {
             let pid = std::process::id();
@@ -802,7 +802,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// R-4 (b): a single-file Edit is also judged as the edit tools open it (`resolve_model_path` expands `~` to the
+    /// A single-file Edit is also judged as the edit tools open it (`resolve_model_path` expands `~` to the
     /// home), so a `~` folder in the cwd cannot make a climb to `/proc/self/mem` look like a workspace path.
     #[tokio::test]
     async fn edit_tilde_dotdot_judged_as_the_editor_opens_it() {
@@ -888,7 +888,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// R-27(2) (Astra High): a link is judged at every hop, not only at its end, for a listed read in both
+    /// A link is judged at every hop, not only at its end, for a listed read in both
     /// resolutions, a bare read, a grep root and an edit; links to readable places still pass.
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -920,7 +920,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// R-27(2): the Fuigo reader's look-alike-name fallback opens the on-disk name it finds, links not followed; a
+    /// The Fuigo reader's look-alike-name fallback opens the on-disk name it finds, links not followed; a
     /// link found that way is judged at every hop too.
     #[cfg(target_os = "linux")]
     #[tokio::test]

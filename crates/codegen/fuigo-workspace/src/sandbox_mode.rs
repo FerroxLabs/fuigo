@@ -110,7 +110,7 @@ pub fn resolve_sandbox_mode_in(inputs: SandboxModeInputs<'_>) -> ResolvedSandbox
     )
 }
 
-/// SEC/SANDBOX-SW for hub sessions (R-70(a), R-82): with `permission.block_writes_outside_working_directories` on, an
+/// SEC/SANDBOX-SW for hub sessions: with `permission.block_writes_outside_working_directories` on, an
 /// `off` nobody chose (the default, or a folder file, which may only tighten) runs as `enforce`; an `off` from the env,
 /// the managed file or the user's file is a choice, kept with one warning. No backend: `enforce` runs `off`, loudly.
 fn block_outside_switch(
@@ -123,7 +123,7 @@ fn block_outside_switch(
     }
     match resolved.source {
         SandboxModeSource::Default | SandboxModeSource::WorkspaceConfig => {
-            // R-108 (2): no hub backend here (Linux): say so once and run on (R-70(a))
+            // No hub backend here (Linux): say so once and run on
             if !backend_available {
                 fuigo_sandbox::warn_once(
                     "hub-block-outside-no-backend".into(),
@@ -150,7 +150,7 @@ pub(crate) const HUB_BLOCK_OUTSIDE_SWITCH_ON: &str = "note: permission.block_wri
 pub(crate) const HUB_BLOCK_OUTSIDE_NO_BACKEND: &str = "strict mode: hub commands are not sandboxed on this platform; \
      tool writes outside the project are still blocked";
 
-/// Whether the block-outside switch produced `resolved` (R-100 (3)): only the switch resolves `enforce` from the
+/// Whether the block-outside switch produced `resolved`: only the switch resolves `enforce` from the
 /// default layer; the default itself is `off`.
 pub(crate) fn is_block_outside_switch(resolved: &ResolvedSandboxMode) -> bool {
     resolved.mode == SandboxMode::Enforce

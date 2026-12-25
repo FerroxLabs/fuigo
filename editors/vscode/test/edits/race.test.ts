@@ -1,4 +1,4 @@
-// Grok R2 scenarios against real files: what the diff showed must be the file that is saved, or the save fails.
+// What the diff showed must be the file that is saved, or the save fails.
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -17,7 +17,7 @@ async function held(ctl: EditController): Promise<void> {
 const posix = process.platform === 'win32' ? it.skip : it;
 
 function setup() {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fuigo-race-')));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'fuigo-race-')));
   const repo = path.join(dir, 'repo');
   const outside = path.join(dir, 'outside');
   fs.mkdirSync(repo);

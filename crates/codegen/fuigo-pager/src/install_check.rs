@@ -57,7 +57,7 @@ pub fn find_other_installs(
             break;
         }
         // An empty or relative entry resolves against the current folder; the shell would never prefer it, and
-        // running a file from the repo at startup is not something a PATH scan should do (audit S8-F4).
+        // running a file from the repo at startup is not something a PATH scan should do.
         if !dir.is_absolute() {
             continue;
         }

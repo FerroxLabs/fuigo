@@ -238,7 +238,7 @@ pub(crate) async fn require_pty(
 }
 
 /// P113 r3: remove Fuigo's own secrets from a PTY command's base environment. Read from the builder's own base
-/// environment, not this process's (Astra r3 #2): on Windows `CommandBuilder::new` also loads the system and user
+/// environment, not this process's: on Windows `CommandBuilder::new` also loads the system and user
 /// registry environment, which can hold a secret this process does not. This process's names too, for a value that is
 /// not UTF-8 (`iter_full_env_as_str` skips it).
 fn remove_fuigo_secrets(cmd: &mut CommandBuilder) {
@@ -873,7 +873,7 @@ pub async fn load(
 mod tests {
     use super::*;
 
-    /// u35-winenv r2 (Astra r2 Medium): a PTY shell that fails to start is logged with the OS error
+    /// u35-winenv r2: a PTY shell that fails to start is logged with the OS error
     /// code. `portable-pty` returns the Windows `CreateProcessW` failure as a formatted string, so the
     /// r1 downcast logged `os_error=None, kind=Other`; the code is now read back from the message.
     /// The real spawn runs on every platform; the code assertion is Windows' (on Unix
@@ -1020,7 +1020,7 @@ mod unix_tests {
         }
     }
 
-    /// P113 Astra r4 #7: a secret present only in the builder's base environment (on Windows, the registry) is removed
+    /// A secret present only in the builder's base environment (on Windows, the registry) is removed
     /// too, not only one this process holds.
     #[test]
     fn p113_pty_removes_a_secret_only_the_builder_holds() {

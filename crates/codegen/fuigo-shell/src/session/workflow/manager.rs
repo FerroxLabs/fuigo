@@ -216,7 +216,7 @@ impl WorkflowManager {
                     }
                     None => Journal::new(None),
                 };
-                // R-40: recomputed on every load from the escaped range the failure recorded; a failure recorded
+                // Recomputed on every load from the escaped range the failure recorded; a failure recorded
                 // before R-40 has none and keeps trailing-only recovery.
                 match existing.escaped.clone() {
                     Some(escaped) => journal.recover_escaped(
@@ -550,7 +550,7 @@ impl WorkflowManager {
             if let Some(mut state) = state {
                 let mut persisted = true;
                 // A run cleared under its finishing watcher has no state left to write; it still ended as it
-                // reports (R-12(g)). Its source is unregistered before the storage tombstones it.
+                // reports. Its source is unregistered before the storage tombstones it.
                 if let Err(error) = store.persist_ack(&state).await
                     && store.script_for(&watcher_run_id).is_some()
                 {
@@ -661,7 +661,7 @@ impl WorkflowManager {
 
     /// Whether `child` left a finished session record under this session, the same record `resume_from` continues
     /// from (`agent/subagent/mod.rs` `durable_resume_source_for`), and the child session it names is on disk
-    /// (its `summary.json`, the first file the resume copy reads; R-12(d)). A crashed child's `running` record is
+    /// (its `summary.json`, the first file the resume copy reads). A crashed child's `running` record is
     /// healed to `cancelled` when the session loads; until then it is not evidence.
     fn child_session_on_disk(&self, child: &str) -> bool {
         let Some(session_dir) = &self.session_dir else {
@@ -705,7 +705,7 @@ impl WorkflowManager {
                 Some("completed" | "failed" | "cancelled")
             )
             && child_dir.join(crate::session::storage::SUMMARY_FILE).is_file()
-            // The same check the resume makes (`agent/subagent/mod.rs`): a transcript that loads and is not empty (R-24).
+            // The same check the resume makes (`agent/subagent/mod.rs`): a transcript that loads and is not empty.
             && crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
                 crate::util::fuigo_home::fuigo_home(),
             )
@@ -1143,7 +1143,7 @@ mod tests {
             Vec<fuigo_tools::implementations::fuigo_build::task::types::SubagentCancelTarget>,
         >,
     >;
-    /// R-40: how the test persistence answers the first manifest write that records a dispatched seq (once each).
+    /// How the test persistence answers the first manifest write that records a dispatched seq (once each).
     #[derive(Clone, Copy)]
     enum AckFault {
         Fail,
@@ -4257,7 +4257,7 @@ mod tests {
         });
     }
 
-    /// R-12(d): a surviving child record whose own session is gone is not evidence. The resume refuses with
+    /// A surviving child record whose own session is gone is not evidence. The resume refuses with
     /// `UnknownOutcome` and dispatches nothing, instead of a resume that fails in the backend.
     #[test]
     fn restart_resume_with_child_record_but_no_child_session_stays_unknown_outcome() {
@@ -4286,7 +4286,7 @@ mod tests {
         });
     }
 
-    /// R-24: a surviving `summary.json` without a resumable child history is not evidence either: the resume
+    /// A surviving `summary.json` without a resumable child history is not evidence either: the resume
     /// reader rejects an empty transcript, so the run stays `UnknownOutcome` and dispatches nothing.
     #[test]
     fn restart_resume_with_summary_but_no_child_history_stays_unknown_outcome() {
@@ -4316,7 +4316,7 @@ mod tests {
         });
     }
 
-    /// R-44(a) (Astra R6 High): a child history the full loader repairs to nothing is not resume evidence: an
+    /// A child history the full loader repairs to nothing is not resume evidence: an
     /// unreadable line plus only orphan tool results, and orphan tool results beside an earlier load's `.corrupt`
     /// copy. A readable history is (the control).
     #[test]
@@ -4350,7 +4350,7 @@ mod tests {
         });
     }
 
-    /// R-40 (Astra R4 High): a caught NotDispatched (seq 0) followed by a successful retry (seq 1) is not
+    /// A caught NotDispatched (seq 0) followed by a successful retry (seq 1) is not
     /// re-dispatched when a later call (seq 2) fails with the same message: only the call that escaped is recovered.
     #[test]
     fn resume_recovers_only_the_escaped_call_not_a_caught_not_dispatched() {
@@ -4401,7 +4401,7 @@ mod tests {
         });
     }
 
-    /// R-40 (Astra R4 Medium): with a budget of 3, `[NotDispatched, ok, ok]` resumes within budget. The entry a
+    /// With a budget of 3, `[NotDispatched, ok, ok]` resumes within budget. The entry a
     /// resume re-dispatches is not counted as a reservation as well, so the host's budget check admits its replacement.
     #[test]
     fn resume_of_not_dispatched_job_fits_the_reservation_budget() {
@@ -4447,7 +4447,7 @@ mod tests {
         });
     }
 
-    /// R-40 (Astra R4 Medium): a crash after the resume went Active but before the replacement was acked keeps the
+    /// A crash after the resume went Active but before the replacement was acked keeps the
     /// recovery: the next resume after the restart re-dispatches the escaped job instead of replaying its failure.
     #[test]
     fn crash_between_resume_and_replacement_still_recovers_after_restore() {
@@ -4597,7 +4597,7 @@ mod tests {
         });
     }
 
-    /// R-53 (Fable R8 Low), on the real host: a RESUMED child's re-dispatch ack fails. The seq already has an acked
+    /// R-53, on the real host: a RESUMED child's re-dispatch ack fails. The seq already has an acked
     /// child, so the call is an effect-bearing `Failed`, never `NotDispatched`, and the child record is put back.
     #[test]
     fn failed_ack_of_a_resumed_child_is_failed_and_restores_the_record() {
@@ -4667,7 +4667,7 @@ mod tests {
         });
     }
 
-    /// R-12(g): a run cleared while its last agent finishes still reports Completed. The terminal write that
+    /// A run cleared while its last agent finishes still reports Completed. The terminal write that
     /// finds it cleared is not a persistence failure.
     #[test]
     fn terminal_ack_of_a_cleared_run_reports_completed() {

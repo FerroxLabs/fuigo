@@ -502,7 +502,7 @@ impl SessionActor {
             new_max_completion_tokens,
         );
     }
-    /// Applies what the idle refresh fetched. The window goes through the one setter, so a user's window stays (R-48).
+    /// Applies what the idle refresh fetched. The window goes through the one setter, so a user's window stays.
     pub(super) fn apply_refreshed_metadata(
         &self,
         current_config: &fuigo_sampling_types::SamplingConfig,
@@ -556,7 +556,7 @@ impl SessionActor {
         let mut config_changed = false;
         let mut new_context_window = current_config.context_window;
         let mut new_max_completion_tokens = current_config.max_completion_tokens;
-        // R-54(a): the header is this destination's report for the session's pair, so it goes through the
+        // The header is this destination's report for the session's pair, so it goes through the
         // one setter: a lower report is applied, a higher one never is.
         if let Some(new_cw) = metadata
             .context_window
@@ -565,7 +565,7 @@ impl SessionActor {
             && new_cw < current_config.context_window
             && !self.is_context_window_fixed(current_config.context_window)
         {
-            // R-64: a runtime source only lowers; a raise waits for the next resolution.
+            // A runtime source only lowers; a raise waits for the next resolution.
             tracing::info!(
                 old_context_window = current_config.context_window.get(),
                 new_context_window = new_cw.get(),
@@ -598,8 +598,8 @@ impl SessionActor {
     }
     /// R-116, the one place the effective numeric window is computed (every model switch, auto or user, and the
     /// turn-start reapply): the stored selection while the row lists it, else the row's default. The selection itself
-    /// is kept. R-127: only after an automatic switch (`auto`) is it capped by what
-    /// [`crate::agent::config::window_for_pair`] knows for the pair (R-104/R-116); a user-set window is used as is (R-64).
+    /// is kept. only after an automatic switch (`auto`) is it capped by what
+    /// [`crate::agent::config::window_for_pair`] knows for the pair; a user-set window is used as is.
     pub(super) fn effective_window(
         model: &str,
         base_url: &str,
@@ -617,7 +617,7 @@ impl SessionActor {
             wanted
         }
     }
-    /// R-143: a resume that loads `auto = true` caps the current numeric window by `window_for_pair` at once, keeping the
+    /// A resume that loads `auto = true` caps the current numeric window by `window_for_pair` at once, keeping the
     /// stored selection. A failed restore leaves the spawn window (a debug override included) and the turn reapply skips an override.
     pub(super) async fn cap_window_for_auto_switch(&self) {
         let Some(cfg) = self.chat_state_handle.get_sampling_config().await else {
@@ -687,7 +687,7 @@ impl SessionActor {
         let pair = crate::agent::config::pair_endpoint(&cfg.base_url);
         let models = self.models_manager.models();
         let rows = || Self::pair_rows(&models, cfg, &pair);
-        // R-48: a window the user set wins outright; no report or header moves it. R-67/R-68: only when the
+        // A window the user set wins outright; no report or header moves it. only when the
         // session's own row is a user row (it holds the session's window); a non-user session that shares the pair
         // with a user row still takes a lower report.
         if rows().any(|e| e.info.window_user && e.info.context_window == cfg.context_window) {
@@ -708,7 +708,7 @@ impl SessionActor {
             .and_then(|v| v.context_window)
             .unwrap_or(info.context_window)
     }
-    /// Rows for the session's pair: the row of its own wire id, and the parents whose `variants` name it (R-64).
+    /// Rows for the session's pair: the row of its own wire id, and the parents whose `variants` name it.
     fn pair_rows<'a>(
         models: &'a indexmap::IndexMap<String, crate::agent::config::ModelEntry>,
         cfg: &'a fuigo_sampling_types::SamplingConfig,
@@ -911,7 +911,7 @@ fn refreshed_metadata(
         .into_iter()
         .find(|m| m.model == current_model)
         .map(|m| {
-            // R-54(a): an unsized row reports nothing (its 200K is only the parser's working size); a sized
+            // An unsized row reports nothing (its 200K is only the parser's working size); a sized
             // one goes through the one setter for the session's pair.
             let report = (!m.window_unknown).then_some(m.context_window);
             let (window, known) =
@@ -984,7 +984,7 @@ mod idle_refresh_tests {
         );
     }
 
-    /// R-54(a): the idle refresh is a report for the session's pair: an unsized row changes nothing (it
+    /// The idle refresh is a report for the session's pair: an unsized row changes nothing (it
     /// used to apply the parser's 200K working size), and a sized one goes through the one setter.
     #[test]
     fn idle_refresh_window_goes_through_the_one_setter() {

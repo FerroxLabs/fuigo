@@ -245,7 +245,7 @@ fn mcp_stderr_logs_in_the_archive_keep_both_ends_of_an_oversized_log() {
     assert!(files[0].data.ends_with(&vec![b't'; cap / 2]));
 }
 
-// ---- Round 2 (Grok r1, U13) ----
+// ---- Round 2 (U13) ----
 
 /// A log that is over the cap at `stat` and shrinks before the tail seek is kept (capped), never dropped.
 /// The race is controlled by `read_log_with_hook`, which runs between the head read and the tail seek: the

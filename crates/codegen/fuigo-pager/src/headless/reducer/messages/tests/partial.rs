@@ -510,7 +510,7 @@ fn p188_discarded_attempts_never_reach_a_frame() {
     }
 }
 
-/// P188 (Astra r2): a hosted call reported by a dead attempt goes with it. Its late completion is ignored, so the
+/// P188: a hosted call reported by a dead attempt goes with it. Its late completion is ignored, so the
 /// stream has neither an orphan `tool_use` nor an orphan `tool_result`, and the resend's partial message starts
 /// its blocks at index 0 again.
 #[test]
@@ -555,7 +555,7 @@ fn p188_a_dead_attempts_hosted_call_goes_with_it() {
     assert_eq!(block_start["event"]["index"], 0, "{out:#?}");
 }
 
-/// P201 r2 (Grok r1 HIGH): a failed attempt showed a hosted row; the notice that voids it comes first, then the
+/// P201 r2: a failed attempt showed a hosted row; the notice that voids it comes first, then the
 /// row's closing update (`failed`, no output). The transcript holds the accepted attempt only: no text, `tool_use`
 /// or `tool_result` of the dead one, for `web_search` (deferred call) and the split-path hosted tools alike.
 #[test]

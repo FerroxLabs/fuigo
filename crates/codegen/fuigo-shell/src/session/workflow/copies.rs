@@ -1,4 +1,4 @@
-//! The copies of the repository a run's isolated agents made (F1/G, R-250). They stay on disk, so every way out of a run
+//! The copies of the repository a run's isolated agents made (F1/G). They stay on disk, so every way out of a run
 //! names them, by their ids in the worktree database: an id is letters, digits, `-`, `_` and `.`, so the command needs no
 //! quoting in any shell, and `fuigo worktree rm` checks that the folder is still the one recorded under it.
 

@@ -495,7 +495,7 @@ fn a_card_shows_the_subagent_label_and_the_auto_review_reason() {
     assert_eq!(selected(&mut response).as_deref(), Some("allow-once"));
 }
 
-/// R-441 (3): a request whose detail cannot be shown whole is answered in the terminal only. The phone gets a
+/// A request whose detail cannot be shown whole is answered in the terminal only. The phone gets a
 /// `terminal` card that says so and fits one message; an answer, even with the full card's digest, is refused and the
 /// request stays queued for the terminal.
 #[test]
@@ -772,7 +772,7 @@ fn other_processes_rows_are_not_mirrored() {
     }
 }
 
-/// R-438 B: `peek` of a row another process lists reads that session's last 40 items from disk off the UI thread,
+/// `peek` of a row another process lists reads that session's last 40 items from disk off the UI thread,
 /// with the roster's directory, at most two at a time per phone; the reply goes only to the phone that asked and
 /// only while its tunnel lasts.
 #[tokio::test]
@@ -883,7 +883,7 @@ async fn run_effect(effect: Effect) -> TaskResult {
     tasks.join_next().await.unwrap().unwrap()
 }
 
-/// R-438 A: a plan review is shown as a `terminal` card and an answer to it is refused; the plan stays open.
+/// A plan review is shown as a `terminal` card and an answer to it is refused; the plan stays open.
 #[test]
 fn a_plan_review_is_shown_for_the_terminal_and_an_answer_is_refused() {
     let mut app = test_app_with_agent();
@@ -1319,7 +1319,7 @@ fn a_single_question_offers_kind_option_and_takes_an_answer() {
     assert!(rx.try_recv().is_ok());
 }
 
-/// R-441 (1): the hidden home session nobody used is not listed to the phone; once a phone acts on it (prompt, answer
+/// The hidden home session nobody used is not listed to the phone; once a phone acts on it (prompt, answer
 /// or `new` from it) it is no longer an unused husk, on Welcome and on the dashboard opened from Welcome, so Ctrl+N,
 /// resume, load and a worktree session leave it alone. On Welcome it comes on screen.
 #[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
@@ -1452,7 +1452,7 @@ fn cancels_session(effects: &[Effect], stop_subagents: bool) -> bool {
     )
 }
 
-/// R-441 (2): the phone's `cancel` never opens the stop-subagents picker: without a saved preference the subagents
+/// The phone's `cancel` never opens the stop-subagents picker: without a saved preference the subagents
 /// stop too, with one the preference decides; the terminal's own Esc still asks.
 #[test]
 fn a_phone_cancel_stops_the_turn_without_the_picker() {
@@ -1478,7 +1478,7 @@ fn a_phone_cancel_stops_the_turn_without_the_picker() {
     assert!(agent0(&mut app).cancel_turn_view.is_some());
 }
 
-/// R-441 (2): with a subagent's view open or a subagent focused in the terminal, the phone's `cancel` still ends the
+/// With a subagent's view open or a subagent focused in the terminal, the phone's `cancel` still ends the
 /// turn of the session it named, not only that child's turn and not a kill of the child.
 #[test]
 fn a_phone_cancel_acts_on_the_named_session_whatever_view_is_open() {

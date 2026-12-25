@@ -1,4 +1,4 @@
-//! P136 (Astra round 3 on P133, #1): provenance is honoured at every credential extraction point. A definition marked
+//! P136: provenance is honoured at every credential extraction point. A definition marked
 //! `untrusted_source` never resolves the saved API key, through `bearer_token_env_var` or through either OAuth
 //! client-secret variable, by name or by an alias that holds the key. Red first.
 
@@ -129,7 +129,7 @@ fn a_trusted_definition_keeps_the_saved_key_and_others_keep_their_secrets() {
     );
 }
 
-/// P147 (Astra r1 #4): a JSON source's (`~/.claude.json`) `${FUIGO_API_KEY:-default}` in `command`, `cwd` or `url` (which
+/// P147: a JSON source's (`~/.claude.json`) `${FUIGO_API_KEY:-default}` in `command`, `cwd` or `url` (which
 /// never receive the saved key) is its default after loading, as without a key in 1.0.20; in `args`, `env` and
 /// `headers` it is kept for the spawn to resolve.
 #[test]

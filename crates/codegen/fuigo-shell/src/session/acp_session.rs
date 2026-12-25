@@ -799,7 +799,7 @@ pub(crate) struct McpMergeState {
     /// The config notices this session was sent, so a later merge does not repeat one (P148).
     pub(crate) told: std::cell::RefCell<std::collections::HashSet<String>>,
     /// The folder-trust verdict the session's stored plugin set was built on; `None` when unknown. The set is rebuilt
-    /// when the verdict differs, and only then (R-440).
+    /// when the verdict differs, and only then.
     pub(crate) plugins_trusted: std::cell::Cell<Option<bool>>,
     /// The verdict the session's hooks were loaded on.
     pub(crate) hooks_trusted: std::cell::Cell<Option<bool>>,
@@ -922,7 +922,7 @@ pub(crate) struct SessionActor {
     /// Startup hints for the session: they customize the user message prefix and the git status mode.
     /// (Non-interactive mode gets the fast no-untracked git status.)
     pub(crate) startup_hints: StartupHints,
-    /// F3-SNAP-14 (R-99, R-112 (2)): this session's mode changes and their marker writes happen under this lock, so
+    /// This session's mode changes and their marker writes happen under this lock, so
     /// the writes land in the order the changes were applied (actor loop or `/always-approve` turn). Per session: a
     /// slow session folder never stalls another session.
     pub(crate) permission_mode_order: tokio::sync::Mutex<()>,
@@ -939,7 +939,7 @@ pub(crate) struct SessionActor {
     /// `nonInteractive` for the CURRENT attachment (same lifecycle as `delivery_tools`).
     /// `startup_hints.non_interactive` keeps governing spawn-time structure (system prompt variant, user-message prefix, git-status mode).
     pub(crate) attach_non_interactive: std::rc::Rc<std::cell::Cell<bool>>,
-    /// Commands run in the ACP client's terminal, not in this process's filesystem, so shell snapshots are off (R-30(a)).
+    /// Commands run in the ACP client's terminal, not in this process's filesystem, so shell snapshots are off.
     pub(crate) commands_on_client: bool,
     /// Verbatim mirror-fork override: when `Some`, every turn sends this exact parent tool schema instead of the locally-built toolset.
     /// That keeps the child's request prefix byte-identical to the parent for radix cache reuse.
@@ -1267,7 +1267,7 @@ pub(crate) struct SessionActor {
     /// `None` until this actor sends its first main-turn request, and again after a model or agent switch.
     pub(crate) last_sent_tool_specs:
         std::cell::RefCell<Option<Vec<fuigo_sampling_types::ToolSpec>>>,
-    /// R-127: whether the last model switch was automatic. In memory only: set by an automatic switch, cleared by a
+    /// Whether the last model switch was automatic. In memory only: set by an automatic switch, cleared by a
     /// user switch; while set, `effective_window` caps the window by `window_for_pair`.
     pub(crate) last_switch_auto: std::cell::Cell<bool>,
     /// The in-flight title-refresh side-call, if any.

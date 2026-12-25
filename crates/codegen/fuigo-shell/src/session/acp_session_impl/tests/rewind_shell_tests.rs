@@ -210,7 +210,7 @@ async fn turn(actor: &SessionActor, prompt: usize, ran: bool, tools: impl AsyncF
 }
 
 /// A file tool's write as the tools make it: the before-image, a replacing write through `LocalFs` (a new file object,
-/// links written through) that reports what it left at the path (R-42, R-45 (c)), sent on as the bridge does.
+/// links written through) that reports what it left at the path, sent on as the bridge does.
 async fn file_tool_write(actor: &SessionActor, fx: &Fixture, rel: &str, bytes: &[u8]) {
     let path = fx.path(rel);
     let before = std::fs::read(&path)
@@ -528,7 +528,7 @@ fn r7_a_moved_head_is_reported_and_left_alone() {
     })
 }
 
-/// R8 through the shipped batch path (Astra R3 M): the first command waits for a slow start pass, so the start tree
+/// R8 through the shipped batch path: the first command waits for a slow start pass, so the start tree
 /// predates it and the rewind removes the file it made.
 #[test]
 fn r8_a_slow_start_pass_holds_the_first_tool() {
@@ -695,7 +695,7 @@ fn the_picker_counts_shell_changes_and_offers_a_shell_only_prompt_for_files() {
     })
 }
 
-// R-23: one tri-state. Unknown is a conflict in the preview and a not-restored line in the result; a window that cannot
+// One tri-state. Unknown is a conflict in the preview and a not-restored line in the result; a window that cannot
 // be read refuses the rewind before anything changes.
 
 #[test]
@@ -784,7 +784,7 @@ fn r23_a_file_older_than_the_turn_is_not_restored_not_a_failure() {
     })
 }
 
-/// Astra H2: a folder skipped by an earlier window keeps everything below it, even when a later window lists it.
+/// A folder skipped by an earlier window keeps everything below it, even when a later window lists it.
 #[test]
 fn r23_a_skipped_ancestor_in_an_earlier_window_holds_across_windows() {
     local(async {
@@ -815,7 +815,7 @@ fn r23_a_skipped_ancestor_in_an_earlier_window_holds_across_windows() {
     })
 }
 
-/// Astra H1: a command changes a file, a file tool edits it, a command puts the start bytes back. The window's net diff
+/// A command changes a file, a file tool edits it, a command puts the start bytes back. The window's net diff
 /// omits it; the prompt-start state still wins over the file tool's mid-turn image.
 #[test]
 fn r23_the_window_start_applies_to_a_file_tool_target_the_diff_omits() {
@@ -895,9 +895,9 @@ fn r23_a_linked_folder_swap_never_reverts_a_file_tool_edit_through_the_link() {
     })
 }
 
-// R3 review fixes (R-30). Each test failed on 6da53a8d+b92eb891.
+// R3 review fixes. Each test failed on 6da53a8d+b92eb891.
 
-/// Fable/Astra R3 High 1: turn 0's file tool edits cfg.json; turn 1's command swaps the file itself for a link to a file
+/// Turn 0's file tool edits cfg.json; turn 1's command swaps the file itself for a link to a file
 /// outside the workspace. The link is never written through: cfg.json is a preview conflict and a not-restored line.
 #[cfg(unix)]
 #[test]
@@ -939,7 +939,7 @@ fn r30_a_file_swapped_for_a_link_is_never_written_through() {
     })
 }
 
-/// Astra R3 High 2: a command moves aside a file the start pass could not vouch for (git-ignored, or a secret name), a
+/// A command moves aside a file the start pass could not vouch for (git-ignored, or a secret name), a
 /// file tool creates that path (before-image "absent"), and a command moves the original back. Its state before the
 /// turn is Unknown, so it is never deleted or written: a not-restored line.
 #[test]
@@ -979,7 +979,7 @@ fn r30_an_unknown_start_never_falls_through_to_a_file_tool_restore() {
     })
 }
 
-/// Astra/Grok R3 High 3: a hook of another handler type (HTTP here) runs no command, so it never opens a window.
+/// A hook of another handler type (HTTP here) runs no command, so it never opens a window.
 #[test]
 fn r30_only_a_command_hook_counts() {
     local(async {
@@ -1076,7 +1076,7 @@ fn r30_only_a_command_hook_counts() {
     })
 }
 
-/// R-30(a): a session whose commands run in the ACP client's terminal takes no snapshot of this process's files.
+/// A session whose commands run in the ACP client's terminal takes no snapshot of this process's files.
 #[test]
 fn r30_commands_in_the_client_terminal_take_no_snapshot() {
     local(async {
@@ -1097,7 +1097,7 @@ fn r30_commands_in_the_client_terminal_take_no_snapshot() {
     })
 }
 
-/// Fable R3 M2: a command turns file x into a folder holding x/a. x/a is Unknown (a non-folder on its way at the start,
+/// A command turns file x into a folder holding x/a. x/a is Unknown (a non-folder on its way at the start,
 /// R-23) and x cannot go back over a folder that holds files: both are not-restored lines, and the rewind succeeds.
 #[test]
 fn r30_a_file_that_became_a_folder_is_not_restored_not_a_failure() {
@@ -1121,7 +1121,7 @@ fn r30_a_file_that_became_a_folder_is_not_restored_not_a_failure() {
     })
 }
 
-/// Fable R3 M3: a git-ignored folder swapped for a link to an outside folder. A file-tool revert below it never goes
+/// A git-ignored folder swapped for a link to an outside folder. A file-tool revert below it never goes
 /// through the link: a not-restored line.
 #[cfg(unix)]
 #[test]
@@ -1170,7 +1170,7 @@ fn r42_a_target_swapped_for_a_link_is_never_written_through_with_or_without_a_wi
             write(&outside, b"outside");
             let actor = fx.shell_actor(1).await;
             if !window {
-                // The one test that forces the production 3 s bound to expire (R-45 (d)).
+                // The one test that forces the production 3 s bound to expire.
                 super::PRODUCTION_START_JOIN
                     .lock()
                     .unwrap()
@@ -1230,7 +1230,7 @@ fn r42_a_target_swapped_for_a_link_is_never_written_through_with_or_without_a_wi
     }
 }
 
-/// R-42 (A): with no window, a command swaps the folder above a file-tool target for a link to an outside folder that
+/// With no window, a command swaps the folder above a file-tool target for a link to an outside folder that
 /// lacks the file. The path is absent now, and a link is on the way: it is not recreated through the link.
 #[cfg(unix)]
 #[test]
@@ -1256,7 +1256,7 @@ fn r42_a_folder_swapped_for_a_link_without_a_window_is_never_written_through() {
     })
 }
 
-/// R-42 (3): a file tool edits `.env` (a secret name the snapshot never saves) in a turn that ran a command. 1.0.50
+/// A file tool edits `.env` (a secret name the snapshot never saves) in a turn that ran a command. 1.0.50
 /// restores it, and so does this: the path still holds what the tool left.
 #[test]
 fn r42_an_env_edit_in_a_command_turn_is_restored() {
@@ -1317,7 +1317,7 @@ fn r42_a_formatter_after_a_tool_edit_still_rewinds_in_a_window() {
     })
 }
 
-/// R-42 (2): the user's own `.env` is a link to a file outside the workspace. A file tool edits it through the link in a
+/// The user's own `.env` is a link to a file outside the workspace. A file tool edits it through the link in a
 /// command turn; nothing swapped it, so the rewind restores the file through the user's link.
 #[cfg(unix)]
 #[test]
@@ -1347,7 +1347,7 @@ fn r42_the_users_own_unchanged_link_target_is_restored() {
     })
 }
 
-/// R-42 (4): a record without an identity (written before R-42) restores as 1.0.50 did, even over a file another
+/// A record without an identity (written before R-42) restores as 1.0.50 did, even over a file another
 /// program replaced. Passes on 8216322b too: it guards the legacy path.
 #[test]
 fn r42_a_legacy_record_restores_as_1_0_50() {
@@ -1367,7 +1367,7 @@ fn r42_a_legacy_record_restores_as_1_0_50() {
     })
 }
 
-/// R-42 (6): an enabled `UserPromptSubmit` command hook runs a command outside the turn's tools, so the turn is marked
+/// An enabled `UserPromptSubmit` command hook runs a command outside the turn's tools, so the turn is marked
 /// shell-unknown and the picker shows the note. Driven through `handle_prompt`.
 #[test]
 fn r42_a_user_prompt_submit_command_hook_marks_the_turn_unknown() {
@@ -1453,7 +1453,7 @@ fn r42_a_window_with_a_skipped_path_shows_the_unknown_note() {
     })
 }
 
-/// R-45 (b): a command hook that runs on any event marks the turn shell-unknown. Here a `PreCompact` command hook,
+/// A command hook that runs on any event marks the turn shell-unknown. Here a `PreCompact` command hook,
 /// through the real dispatch: once before turn 0's start pass (the turn ran no command of its own, so it gets no window,
 /// Fable R5 M2) and once inside turn 1, which has a window (the picker says it is partly saved).
 #[test]
@@ -1591,7 +1591,7 @@ fn r55_a_command_that_made_the_target_a_link_is_still_not_written_through() {
     })
 }
 
-/// R-55 (a), Fable shape B, Astra R4 H3: file-tool turns write A, B and C; a rewind to B writes B back as a new file
+/// file-tool turns write A, B and C; a rewind to B writes B back as a new file
 /// object, and a second rewind, to A, still finds it. Every replaced object is kept open, so a new file cannot reuse an
 /// old inode and pass by luck. The first rewind is All, then files-only.
 #[cfg(unix)]
@@ -1621,7 +1621,7 @@ fn r55_a_second_rewind_after_a_restore_still_restores() {
     }
 }
 
-/// R-55 (a): a rewind that stops part way (a folder a command wrote into became a link) has already written a
+/// A rewind that stops part way (a folder a command wrote into became a link) has already written a
 /// file-tool target back. Once the cause is fixed, the same rewind run again still restores it.
 #[cfg(unix)]
 #[test]
@@ -1657,7 +1657,7 @@ fn r55_a_retried_partial_rewind_still_restores_what_it_wrote() {
     })
 }
 
-/// R-55: an identity is known, unavailable (an ACP client's file system, Windows) or absent (a legacy record). The
+/// An identity is known, unavailable (an ACP client's file system, Windows) or absent (a legacy record). The
 /// last two restore as 1.0.50 did, even over a file another program replaced, and the rewind lists them as not
 /// checked; a known one is guarded and not listed.
 #[cfg(unix)]
@@ -1707,7 +1707,7 @@ fn r55_unavailable_and_legacy_identities_restore_as_1_0_50_and_are_listed() {
     })
 }
 
-/// R-55 (c): a prompt that runs a `UserPromptSubmit` command hook (`script`, which also touches `ran`) through `first`
+/// A prompt that runs a `UserPromptSubmit` command hook (`script`, which also touches `ran`) through `first`
 /// and never reaches its end leaves no shell mark on the next prompt, which runs no hook at all.
 fn r55_a_hook_turn_leaves_no_mark_on_the_next(
     script: &str,
@@ -1846,7 +1846,7 @@ fn r55_a_hook_in_a_cancelled_turn_leaves_no_mark() {
 
 // ── R-65 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/// R-65 (1): an actor on the session's real saved files: the production persistence actor on a JSONL store in the
+/// An actor on the session's real saved files: the production persistence actor on a JSONL store in the
 /// session folder, and a chat state that saves through it. `resume`: load that session again, as a restarted Fuigo
 /// does (a rewind cut short is finished or undone, then the saved points load lazily from `rewind_points.jsonl`).
 async fn saved_actor(
@@ -1948,7 +1948,7 @@ async fn two_tool_turns(actor: &SessionActor, fx: &Fixture) -> Vec<std::fs::File
     open
 }
 
-/// R-65 (1): file-tool turns write A, B and C; a rewind to B writes B back; the session is resumed; a rewind to A still
+/// File-tool turns write A, B and C; a rewind to B writes B back; the session is resumed; a rewind to A still
 /// restores the file (the saved points hold what the first rewind left).
 #[cfg(unix)]
 #[test]
@@ -1977,7 +1977,7 @@ fn r65_a_restore_survives_a_resume_between_two_rewinds() {
     })
 }
 
-/// R-65 (1): a rewind that stops part way (a folder a command wrote into became a link) has written a file-tool target
+/// A rewind that stops part way (a folder a command wrote into became a link) has written a file-tool target
 /// back; the session is resumed; once the cause is fixed the same rewind restores everything.
 #[cfg(unix)]
 #[test]
@@ -2018,7 +2018,7 @@ fn r65_a_partial_rewind_then_a_resume_then_the_retry_restores() {
     })
 }
 
-/// R-65 (1): the rewound conversation cannot be saved, so `rewind_points.jsonl` is put back after the file was already
+/// The rewound conversation cannot be saved, so `rewind_points.jsonl` is put back after the file was already
 /// written back; after a resume the same rewind still restores it.
 #[cfg(unix)]
 #[test]
@@ -2052,7 +2052,7 @@ fn r65_a_rewind_put_back_after_its_writes_still_restores_after_a_resume() {
     })
 }
 
-/// R-65 (1): Fuigo stops right after the rewind rewrote `rewind_points.jsonl` (its files are written back, the
+/// Fuigo stops right after the rewind rewrote `rewind_points.jsonl` (its files are written back, the
 /// conversation is not). The load undoes that rewind; the same rewind then still restores the file.
 #[cfg(unix)]
 #[test]
@@ -2084,7 +2084,7 @@ fn r65_a_rewind_undone_at_load_still_restores_what_it_wrote() {
     })
 }
 
-/// R-65 (4): a file-tool turn writes `a.txt`; a command in the next turn replaces it; a rewind of that turn writes the
+/// A file-tool turn writes `a.txt`; a command in the next turn replaces it; a rewind of that turn writes the
 /// file back from the shell snapshot (a new file object). The older file-tool record still restores it, in the same
 /// session and after a resume.
 #[cfg(unix)]
@@ -2128,7 +2128,7 @@ fn r65_a_file_the_shell_restore_wrote_is_still_restored_by_an_older_tool_record(
     }
 }
 
-/// R-65 (2): the shape-A restore (R-55 (b)) needs the window to have seen the change as known. Here the command also
+/// The shape-A restore needs the window to have seen the change as known. Here the command also
 /// drops the ignore rule that hid `a.txt`, so the window could not vouch for its start: the inode check applies, the
 /// preview shows the conflict and the file is left.
 #[cfg(unix)]
@@ -2165,7 +2165,7 @@ fn r65_a_replace_the_window_marked_unknown_keeps_the_inode_check() {
     })
 }
 
-/// R-65 (3), Grok R4 Medium: a file-tool target below a path a planned shell delete removes. Here the delete is kept
+/// A file-tool target below a path a planned shell delete removes. Here the delete is kept
 /// (a link that predates the turn, moved over the folder by the command), so the target cannot be written: the rewind
 /// still goes through, with a not-restored line the preview warned about, and nothing is written through the link.
 #[cfg(unix)]
@@ -2234,7 +2234,7 @@ fn a_turn_where_only_a_hook_ran_is_unknown() {
     })
 }
 
-/// R-65 (3), Fable R4 M3: a device number can change across a remount or a reboot. The same inode on another device
+/// A device number can change across a remount or a reboot. The same inode on another device
 /// is not checked (restored as 1.0.50) and is listed as not checked.
 #[cfg(unix)]
 #[test]
@@ -2272,7 +2272,7 @@ fn r65_a_device_number_change_alone_restores_and_is_listed_unchecked() {
     })
 }
 
-/// R-65 (3), Fable R4 M5: a file tool's delete records the path as absent (as apply_patch sends it through the bridge),
+/// A file tool's delete records the path as absent (as apply_patch sends it through the bridge),
 /// and a rewind brings the file back.
 #[cfg(unix)]
 #[test]
@@ -2306,7 +2306,7 @@ fn r65_a_tool_delete_is_restored_through_its_absent_identity() {
 
 // ── R-71 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/// R-71 (1), Fable R5: a file tool writes `a.txt` in turn 0; in turn 1 something copies it and renames the copy over it
+/// A file tool writes `a.txt` in turn 0; in turn 1 something copies it and renames the copy over it
 /// (as `git stash && git stash pop` does): a new file object with the tool's bytes. A rewind across both turns restores
 /// it, with a window for turn 1 and without one. The turn-0 object is kept open, so the copy cannot reuse its inode.
 #[cfg(unix)]
@@ -2343,7 +2343,7 @@ fn r71_a_same_bytes_replace_after_a_tool_edit_is_restored() {
     }
 }
 
-/// R-71 (2), Astra R5 H1: right after a rewind writes `a.txt` back, another program replaces it. The records take what
+/// Right after a rewind writes `a.txt` back, another program replaces it. The records take what
 /// the rewind's own write left, not what the path holds once the rewind is done, so a later rewind leaves the other
 /// program's file alone.
 #[cfg(unix)]
@@ -2390,7 +2390,7 @@ fn r71_a_restore_takes_its_identity_from_its_own_write() {
     })
 }
 
-/// R-71 (3), Astra R5 H2: file-tool turns write A, B and C; a rewind to C writes B back, and Fuigo is killed after
+/// File-tool turns write A, B and C; a rewind to C writes B back, and Fuigo is killed after
 /// that write and before `rewind_points.jsonl` is rewritten. The session is resumed (the real load and its lazy saved
 /// points); an earlier rewind, to B, still restores A. Every replaced object is kept open.
 #[cfg(unix)]
@@ -2424,7 +2424,7 @@ fn r71_a_kill_between_the_file_writes_and_the_points_rewrite_then_a_resume_still
     })
 }
 
-/// Fable R5 M2: a command hook ran between prompts (before the next prompt's start pass). The next prompt, which ran
+/// A command hook ran between prompts (before the next prompt's start pass). The next prompt, which ran
 /// no command, gets no window (it could hold none of the hook's changes) and keeps the unknown note.
 #[test]
 fn r71_a_hook_between_prompts_gives_the_next_prompt_no_window() {
@@ -2453,7 +2453,7 @@ fn r71_a_hook_between_prompts_gives_the_next_prompt_no_window() {
 
 // ── R-84 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/// R-84 (1), Astra and Grok R6 H1: a file tool writes A in turn 0, a command writes B in turn 1, a file tool writes C in
+/// A file tool writes A in turn 0, a command writes B in turn 1, a file tool writes C in
 /// turn 2. A rewind to turn 1 writes A back from the shell snapshot, and Fuigo is killed after that write and before
 /// `rewind_points.jsonl` is rewritten. After a resume, a rewind to turn 0 still restores the file. Every replaced
 /// object is kept open.
@@ -2501,7 +2501,7 @@ fn r84_a_kill_after_a_shell_restore_then_a_resume_still_restores() {
     })
 }
 
-/// R-84 (2), Astra and Grok R6 H2: a file tool writes `a.txt` and `b.txt` in turn 0; in turn 1 (no window) each is
+/// A file tool writes `a.txt` and `b.txt` in turn 0; in turn 1 (no window) each is
 /// replaced by a copy with the same bytes, so the rewind approves both by their bytes. Right after the first is renamed
 /// into place, an editor replaces the other with different bytes. The editor's file is kept and listed.
 #[cfg(unix)]

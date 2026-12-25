@@ -616,7 +616,7 @@ async fn handle_update_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequest) -> 
     };
 
     let compat = agent.cfg.borrow().compat_resolved;
-    // P136 (Astra r1 #4): the refusals this update records are this session's, and it is told.
+    // P136: the refusals this update records are this session's, and it is told.
     // The merge records held campaign definitions in the approvals store: blocking file I/O, off the agent thread.
     let plugins = handle.plugin_registry.get();
     let mcp_servers = params.mcp_servers;
@@ -648,7 +648,7 @@ async fn handle_update_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequest) -> 
 
     // Store the admitted (not raw) client set: hot-reloads re-merge from this seed
     // A raw list would re-spawn a previously rejected vendor server once on-disk attribution vanishes
-    // P141 (Astra r1, r2): the actor's plugin reload re-merges its own copy of the seed, so it gets the new one too, and
+    // P141 (r2): the actor's plugin reload re-merges its own copy of the seed, so it gets the new one too, and
     // BEFORE the update: the actor handles commands in order, so no plugin reload can re-merge the old seed once this
     // update is queued (MCP initialization runs asynchronously and a `ReloadPlugins` may be handled meanwhile).
     let _ = handle
@@ -1020,7 +1020,7 @@ async fn handle_session_fork(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
             Some(policy_error) => policy_error.clone().into_acp_error(),
             None => crate::acp_error::internal_error(e.to_string()),
         })?;
-    // F3-SNAP-14 (R-99): the copy runs the mode its source runs now, not the source's stored marker.
+    // The copy runs the mode its source runs now, not the source's stored marker.
     let child = crate::session::info::Info {
         id: acp::SessionId::new(response.new_session_id.clone()),
         cwd: response.new_cwd.clone(),
@@ -1029,7 +1029,7 @@ async fn handle_session_fork(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
         .stamp_fork_permission_mode(&response.parent_session_id, &child)
         .await
     {
-        // R-112 (2): the child is removed (after this fork's own claim on it is released), never left with the copied marker.
+        // The child is removed (after this fork's own claim on it is released), never left with the copied marker.
         response.target_writer = None;
         return Err(agent.remove_unstamped_fork(&child, &e).await);
     }

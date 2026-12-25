@@ -568,7 +568,7 @@ mod tests {
         }
     }
 
-    /// R-25 (g): a non-interactive worker (headless `-p`, stdio ACP) arms the peer host with no driver, so its sessions
+    /// A non-interactive worker (headless `-p`, stdio ACP) arms the peer host with no driver, so its sessions
     /// are never admitted for inbound messages, and still serves the registry.
     #[test]
     fn a_non_interactive_worker_arms_without_a_driver_and_serves_the_registry() {
@@ -612,7 +612,7 @@ mod tests {
         );
     }
 
-    /// P149 m1 follow-up (Fable re-audit MEDIUM): the call site in `spawn_agent_thread_direct` must wire the
+    /// P149 m1 follow-up: the call site in `spawn_agent_thread_direct` must wire the
     /// scrubbing gateway. Spawns the real worker thread with an echoing agent; no emitter or `main` scrub is in the
     /// loop, so reverting the call to an unscrubbed `AcpGatewayReceiver::new` fails this test alone.
     #[test]

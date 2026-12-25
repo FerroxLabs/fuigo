@@ -1248,7 +1248,7 @@ impl acp::Agent for MvpAgent {
         arguments: acp::LoadSessionRequest,
     ) -> Result<acp::LoadSessionResponse, acp::Error> {
         let session_id = arguments.session_id.clone();
-        // P189 (Astra r1 #6): a parked load's MCP reconnect may exchange `_fuigo/mcp/sdk_call` with the client,
+        // P189: a parked load's MCP reconnect may exchange `_fuigo/mcp/sdk_call` with the client,
         // as part of answering the client's own load; other reverse MCP calls of the parked tree wait.
         let _parked_load = crate::session::quiesce::entry(session_id.0.as_ref())
             .is_some_and(|entry| entry.phase == crate::session::quiesce::ParkPhase::Parked)
@@ -1353,7 +1353,7 @@ impl acp::Agent for MvpAgent {
             return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
         }
         let _implicit_unpark = if crate::session::quiesce::entry(arguments.session_id.0.as_ref()).is_some() {
-            // Grok r4 #3: a prompt whose session is still parked after the unpark attempt fails here.
+            // A prompt whose session is still parked after the unpark attempt fails here.
             crate::extensions::session_park::implicit_unpark(self, &handle, arguments.session_id.0.as_ref())
                 .await?
         } else {
@@ -2700,7 +2700,7 @@ impl acp::Agent for MvpAgent {
             self.ensure_owner_ext(args.params.get(), false, args.method.as_ref())?;
             return crate::extensions::to_raw_response(&serde_json::json!({}));
         }
-        // R-259: these run on the session's model beside its turns, so they wait for the pick a prompt waits for.
+        // These run on the session's model beside its turns, so they wait for the pick a prompt waits for.
         // `fuigo/btw` waits in its handler, where it can be cancelled.
         if matches!(
             args.method.as_ref(),
@@ -3119,7 +3119,7 @@ impl acp::Agent for MvpAgent {
             } else {
                 crate::upload::turn::SenderScope::Product(sender_id)
             };
-            // R-150 (3): a notice naming a session (a pager tab's change) changes only that session, within the scope.
+            // A notice naming a session (a pager tab's change) changes only that session, within the scope.
             let target = params.get("sessionId").and_then(|v| v.as_str());
             let scope_and_target = |sid: &str, h: &crate::session::SessionHandle| -> bool {
                 target.is_none_or(|t| t == sid) && scope.matches(sid, h)
@@ -3236,7 +3236,7 @@ impl acp::Agent for MvpAgent {
         {
             self.display_clients.borrow_mut().gone(Some(connection));
             self.drop_model_picks_of(connection);
-            // R-449: the leader names the sessions no remaining client draws MCP thumbnails for; they stop saving.
+            // The leader names the sessions no remaining client draws MCP thumbnails for; they stop saving.
             for sid in params
                 .get("previewsOff")
                 .and_then(|v| v.as_array())

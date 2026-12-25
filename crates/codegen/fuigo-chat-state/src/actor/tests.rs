@@ -6069,7 +6069,7 @@ async fn resumed_conversation_matches_live_before_first_prompt() {
     );
 }
 
-/// R-231: what the next request carries, as its serialized items.
+/// What the next request carries, as its serialized items.
 async fn request_items(handle: &crate::handle::ChatStateHandle) -> Vec<String> {
     let request = handle
         .build_request(vec![], None, false, None, "c".into(), "r".into())
@@ -6206,7 +6206,7 @@ async fn whole_results(
         .collect()
 }
 
-/// R-268: everything the runtime pushes in the middle of a turn leaves the trimming edge, and with it the prefix of the
+/// Everything the runtime pushes in the middle of a turn leaves the trimming edge, and with it the prefix of the
 /// request before, where it is. `prompt_index` is ahead of the history, as it is after a compaction.
 #[tokio::test]
 async fn requests_within_one_turn_keep_one_prefix() {
@@ -6246,7 +6246,7 @@ async fn requests_within_one_turn_keep_one_prefix() {
     }
 }
 
-/// R-279: messages that arrive while a turn runs do not age its results, however many there are. The one result stays
+/// Messages that arrive while a turn runs do not age its results, however many there are. The one result stays
 /// whole in the request, in memory and after a restore; the marked message that opens a turn does count.
 #[tokio::test]
 async fn messages_within_a_turn_never_clear_its_result() {
@@ -6276,7 +6276,7 @@ async fn messages_within_a_turn_never_clear_its_result() {
     assert_eq!(whole_results(&h.handle, vec![]).await, [false], "turns");
 }
 
-/// R-268: a turn the runtime starts by itself (a finished task, a scheduled prompt) ages results like one of the user's,
+/// A turn the runtime starts by itself (a finished task, a scheduled prompt) ages results like one of the user's,
 /// also when its text is a reminder block.
 #[tokio::test]
 async fn a_wake_up_turn_counts_as_a_turn() {
@@ -6297,7 +6297,7 @@ async fn a_wake_up_turn_counts_as_a_turn() {
     assert_eq!(whole.iter().filter(|w| !**w).count(), 6, "{whole:?}");
 }
 
-/// R-268: the edge on pinned turns, with the history far below half of the window. Each request is compared with what was
+/// The edge on pinned turns, with the history far below half of the window. Each request is compared with what was
 /// pushed: only results past the edge differ, and 1.0.51, whose edge moved every turn, had cleared those as well, at most four
 /// turns earlier.
 #[tokio::test]
@@ -6342,7 +6342,7 @@ async fn below_half_only_the_stepped_edge_changes_a_request() {
     }
 }
 
-/// R-268: tool schemas and the images inside tool results fill the window too.
+/// Tool schemas and the images inside tool results fill the window too.
 #[tokio::test]
 async fn tool_schemas_and_result_images_count_towards_half_of_the_window() {
     let images = |n: usize| {

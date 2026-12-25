@@ -76,7 +76,7 @@ function installVersionedBinary(vendoredBinPath, version, canonicalDir) {
     return { canonicalPath, versionedPath, versionedName };
 }
 
-// audit S8-F8: these tests run the SHIPPED cleanup (bin/fuigo-install.js), not a copy. The shipped
+// These tests run the SHIPPED cleanup (bin/fuigo-install.js), not a copy. The shipped
 // function spares fresh files, symlinks and binaries in use, so the helpers below age every file in
 // the directory first; the dedicated tests further down cover the sparing rules.
 const shippedInstall = require('../bin/fuigo-install.js');

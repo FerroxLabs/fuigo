@@ -1515,7 +1515,7 @@ fn describe_project_config_file(path: &Path) -> Option<(String, Option<String>)>
 /// An admin-owned layer in either state refuses to start (`validate_requirements`), so inspect only meets these on the user layer.
 /// Contribution comes from `requirements_layers()` via `requirements_layer_contributes`.
 fn describe_requirements_file(path: &Path) -> Option<(String, Option<String>)> {
-    // P183 round 4: `symlink_metadata`, not `exists`, so a dangling symlink is listed; it is classified by startup's reader
+    // `symlink_metadata`, not `exists`, so a dangling symlink is listed; it is classified by startup's reader
     if std::fs::symlink_metadata(path).is_err() {
         return None;
     }
@@ -2304,7 +2304,7 @@ mod tests {
         );
     }
 
-    /// Fable r4 Low: `fuigo inspect` shows a project config linked outside its folder as not loaded, matching the
+    /// `fuigo inspect` shows a project config linked outside its folder as not loaded, matching the
     /// session, instead of as a parsed layer.
     #[cfg(unix)]
     #[test]
@@ -2392,7 +2392,7 @@ mod tests {
         assert!(note.starts_with("version_overrides refused ("), "{note}");
     }
 
-    /// P183 round 4 (Grok M5): a dangling user requirements symlink is shown as not loaded, not omitted.
+    /// A dangling user requirements symlink is shown as not loaded, not omitted.
     #[cfg(unix)]
     #[test]
     fn describe_requirements_file_shows_dangling_symlink_p183r4() {
@@ -3318,7 +3318,7 @@ mod tests {
         }
     }
 
-    /// P181 (Grok round S3): hostile bytes in a git root, an instruction path, a skill, a plugin, an MCP server and a
+    /// P181: hostile bytes in a git root, an instruction path, a skill, a plugin, an MCP server and a
     /// marketplace name reach the report as inert visible text, whether stdout is a terminal or a pipe: the fields are
     /// scrubbed before they join a line, so no erase-line, conceal or newline can rewrite the trusted verdict.
     #[test]
@@ -3389,7 +3389,7 @@ mod tests {
         }
     }
 
-    /// P181 (Grok r3 MEDIUM 1): a git root of one letter, a run of spaces and a fake verdict row is quoted and capped,
+    /// P181: a git root of one letter, a run of spaces and a fake verdict row is quoted and capped,
     /// so on a narrow terminal it cannot wrap into a row that looks like Fuigo's own; combining floods and wide names
     /// pad by columns.
     #[test]
@@ -3485,7 +3485,7 @@ mod tests {
         );
     }
 
-    /// P181 (Grok r3, L2): `print_columns` pads by display columns, not bytes.
+    /// P181 (L2): `print_columns` pads by display columns, not bytes.
     #[test]
     fn print_columns_pads_by_display_width() {
         let mut out = Vec::new();

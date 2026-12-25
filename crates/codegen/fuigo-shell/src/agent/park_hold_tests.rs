@@ -349,7 +349,7 @@ async fn nothing_is_held_without_a_park() {
     assert_eq!(hold.held_frames(), 0);
 }
 
-/// Astra r1 #11: a held fs/terminal request sent by an explicit unpark carries `_meta["fuigo/released"]`, like
+/// A held fs/terminal request sent by an explicit unpark carries `_meta["fuigo/released"]`, like
 /// a held permission request.
 #[tokio::test(flavor = "current_thread")]
 async fn released_fs_and_terminal_requests_are_marked() {
@@ -394,7 +394,7 @@ async fn released_fs_and_terminal_requests_are_marked() {
         .await;
 }
 
-/// Astra r1 #9: closing a parked root (its actor guard drops) must stop this connection holding
+/// Closing a parked root (its actor guard drops) must stop this connection holding
 /// process-wide frames; a later frame goes straight out.
 #[tokio::test(flavor = "current_thread")]
 async fn closing_a_parked_root_stops_holding_process_wide_frames() {
@@ -422,7 +422,7 @@ fn sdk_call() -> acp::ExtRequest {
     acp::ExtRequest::new("fuigo/mcp/sdk_call", std::sync::Arc::from(params))
 }
 
-/// Astra r2 #6: a reverse `fuigo/mcp/sdk_call` goes through the hold: while a live park holds the connection (and
+/// A reverse `fuigo/mcp/sdk_call` goes through the hold: while a live park holds the connection (and
 /// no parked load is being answered) it waits, and it goes out after the unpark marked `fuigo/released`.
 #[tokio::test(flavor = "current_thread")]
 async fn reverse_mcp_calls_are_held_by_a_live_park_and_marked_released() {
@@ -695,7 +695,7 @@ async fn the_internal_ticket_is_never_written() {
         .await;
 }
 
-/// Grok r4 #6: a call created while its tree was parked (outside any load window) that finds the park already
+/// A call created while its tree was parked (outside any load window) that finds the park already
 /// ended at its first admission check still goes out marked `fuigo/released`, not unmarked.
 #[tokio::test(flavor = "current_thread")]
 async fn a_ticket_created_while_parked_is_marked_released_when_an_unpark_won_first() {

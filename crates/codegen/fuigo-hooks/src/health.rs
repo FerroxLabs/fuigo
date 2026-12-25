@@ -680,7 +680,7 @@ mod tests {
         );
     }
 
-    /// R-17 (g) (h): notes on hooks that still run are counted in the notice, grouped by setting; a gate event Fuigo
+    /// Notes on hooks that still run are counted in the notice, grouped by setting; a gate event Fuigo
     /// lacks is the loud kind whatever its case.
     #[test]
     fn load_notice_counts_settings_that_still_run() {

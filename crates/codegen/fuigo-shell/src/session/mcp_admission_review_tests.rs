@@ -172,7 +172,7 @@ fn enabling_approves_the_shown_definition_before_the_enable_is_written_and_an_en
 
 #[test]
 fn a_toggle_approves_only_what_its_own_session_held() {
-    // Astra H1: held entries are per session; session A's toggle can never approve (or see) what only B held.
+    // Held entries are per session; session A's toggle can never approve (or see) what only B held.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
     }
@@ -210,7 +210,7 @@ fn a_toggle_approves_only_what_its_own_session_held() {
 
 #[test]
 fn an_upsert_object_is_stamped_and_held_while_the_store_is_unavailable() {
-    // Astra M1: the live `mcp/upsert` object carries the stamp of the saved definition (the next read's key and
+    // The live `mcp/upsert` object carries the stamp of the saved definition (the next read's key and
     // digest); with an unreadable store it is held, never admitted as uncovered. The saved edit stays.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
@@ -268,7 +268,7 @@ fn an_upsert_object_is_stamped_and_held_while_the_store_is_unavailable() {
 
 #[test]
 fn a_locked_reread_or_lock_failure_holds_and_only_a_write_failure_after_absence_admits() {
-    // Astra M2: the initial read said the key is missing; what happens under the lock decides.
+    // The initial read said the key is missing; what happens under the lock decides.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
     }
@@ -1132,7 +1132,7 @@ fn a_client_server_named_like_a_user_config_server_still_runs_the_users_definiti
 
 #[test]
 fn rotating_a_value_in_a_partial_user_override_of_a_managed_server_starts() {
-    // Review Astra confirm M3: the user table sets only `args` over a managed `command`; it does not parse alone, so the
+    // The user table sets only `args` over a managed `command`; it does not parse alone, so the
     // raw definition is recovered at the merged layer. Rotating the value starts; changing the reference is held.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
@@ -1178,7 +1178,7 @@ fn rotating_a_value_in_a_partial_user_override_of_a_managed_server_starts() {
 
 #[test]
 fn a_client_copy_of_a_changed_project_definition_is_held() {
-    // Review Fable confirm 4: the pager forwards project-scope servers too (`.mcp.json`, `.fuigo/config.toml`). Through
+    // The pager forwards project-scope servers too (`.mcp.json`, `.fuigo/config.toml`). Through
     // the real forward path (the pager's load, the session's seed at ingress, the hot reload re-merging that seed), the
     // copy is recognised as the disk definition: a changed definition is held under the project key, both for a new
     // session's fresh forward and for an open session's stale seed.
@@ -1448,7 +1448,7 @@ fn a_forwarded_helper_copy_in_an_untrusted_folder_is_held_back() {
 
 #[test]
 fn a_forwarded_disk_definition_keeps_its_helper_and_its_approval_check() {
-    // R-126 (1): the pager and headless both forward `load_mcp_servers(cwd)` (`fuigo-pager` `app/effects/mod.rs`,
+    // The pager and headless both forward `load_mcp_servers(cwd)` (`fuigo-pager` `app/effects/mod.rs`,
     // `headless.rs`). Each forwarded copy of a disk definition is matched as sent, so its helper survives the client
     // ingress: the launch is covered (held-definition check), runs its helper at connect, and records no "ignored"
     // note. A server the client supplied itself still loses its helper.

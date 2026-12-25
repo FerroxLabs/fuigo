@@ -2734,7 +2734,7 @@ fn system_lines(app: &AppView, id: AgentId) -> Vec<String> {
         .collect()
 }
 
-/// W-TUI-14 (R-428): a user cancel drops the queued `/compact` with one line; the queued prompt still drains
+/// W-TUI-14: a user cancel drops the queued `/compact` with one line; the queued prompt still drains
 #[test]
 fn user_cancel_removes_queued_compact_and_drains_prompt() {
     let mut app = test_app_with_agent();
@@ -2784,7 +2784,7 @@ fn user_cancel_removes_queued_compact_and_drains_prompt() {
     );
 }
 
-/// W-TUI-14 (R-428): a turn that ends on its own keeps the queued `/compact`, and it starts
+/// W-TUI-14: a turn that ends on its own keeps the queued `/compact`, and it starts
 #[test]
 fn normal_turn_end_still_runs_queued_compact() {
     let mut app = test_app_with_agent();
@@ -3095,7 +3095,7 @@ fn p152_turn_end_clears_a_stale_starting_session_seed() {
     );
 }
 
-/// P152 (Astra r1 #2): the event loop peeks the bridge status before each input batch, so a key that is handled before
+/// P152: the event loop peeks the bridge status before each input batch, so a key that is handled before
 /// the queued `Reconnecting` arm still cannot send; a connected status changes nothing.
 #[test]
 fn p152_input_after_a_started_reconnect_cannot_send() {
@@ -3143,7 +3143,7 @@ fn p152_input_after_a_started_reconnect_cannot_send() {
     );
 }
 
-/// P152 (Astra r2 #2): a queued prompt the leader connection lost is answered by the bridge with a transport-loss
+/// P152: a queued prompt the leader connection lost is answered by the bridge with a transport-loss
 /// error. It never became the running turn, so the old code retired it silently; now the user is told it was not sent,
 /// with its text. Other errors leave the running turn alone and say the message was not sent (W3B item 3).
 #[test]
@@ -6135,7 +6135,7 @@ mod prompt_history_recording_tests {
         assert_eq!(history(&app), ["/rename payment retries"]);
     }
 
-    /// R-221 (2): a key typed into `/provider` is in no recall list, through the real submit path; ordinary
+    /// A key typed into `/provider` is in no recall list, through the real submit path; ordinary
     /// `/provider` commands are.
     #[test]
     fn a_key_typed_into_provider_stays_out_of_the_history() {
@@ -6171,7 +6171,7 @@ mod prompt_history_recording_tests {
         }
     }
 
-    /// R-237 (2): no shape gives these away; the configuration does. What it stores as a credential, and the value of a
+    /// No shape gives these away; the configuration does. What it stores as a credential, and the value of a
     /// variable it names, is refused in every place of the line, not repeated, and in no recall list.
     #[test]
     fn a_secret_the_config_knows_is_refused_and_stays_out_of_the_history() {

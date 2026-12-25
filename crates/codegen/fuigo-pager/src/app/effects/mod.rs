@@ -50,7 +50,7 @@ fn apply_permission_mode_override(
     meta.insert("yoloMode".into(), serde_json::Value::Bool(mode.is_always_approve()));
     meta.insert("autoMode".into(), serde_json::Value::Bool(mode.is_auto()));
 }
-/// F3-SNAP-14 (R-93): the shell restores a resumed session's stored approval mode when the load asks for it (`true`), and
+/// The shell restores a resumed session's stored approval mode when the load asks for it (`true`), and
 /// names the mode the session then runs in, in the response under the same key. A permission flag on the command line
 /// wins, and chat has no modes, so neither asks.
 pub(crate) const RESTORE_PERMISSION_MODE_META: &str = "fuigo/restorePermissionMode";

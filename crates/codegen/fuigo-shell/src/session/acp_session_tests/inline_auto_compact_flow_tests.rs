@@ -437,7 +437,7 @@ async fn test_context_window_override_to_smaller_triggers_compact() {
         })
         .await;
 }
-/// R-64: a lower header is applied, a higher one never raises the window.
+/// A lower header is applied, a higher one never raises the window.
 #[tokio::test(flavor = "current_thread")]
 async fn test_response_header_lowers_and_never_raises() {
     let local = tokio::task::LocalSet::new();
@@ -513,8 +513,8 @@ async fn r54_after_overflow(actor: &SessionActor, server: u64) -> u64 {
         .get()
 }
 
-/// Astra R3 H3: an `x-grok-context-window` header never raises a Grok session (resolved at its 500000
-/// snapshot limit) to 1000000; it goes through the one setter (R-54(a)).
+/// An `x-grok-context-window` header never raises a Grok session (resolved at its 500000
+/// snapshot limit) to 1000000; it goes through the one setter.
 #[tokio::test(flavor = "current_thread")]
 async fn r54_the_header_never_raises_a_window_above_its_known_limit() {
     let local = tokio::task::LocalSet::new();
@@ -526,7 +526,7 @@ async fn r54_the_header_never_raises_a_window_above_its_known_limit() {
         .await;
 }
 
-/// R-54(a): the overflow window the server reports goes through the same setter.
+/// The overflow window the server reports goes through the same setter.
 #[tokio::test(flavor = "current_thread")]
 async fn r54_the_overflow_window_never_exceeds_its_known_limit() {
     let local = tokio::task::LocalSet::new();
@@ -538,8 +538,8 @@ async fn r54_the_overflow_window_never_exceeds_its_known_limit() {
         .await;
 }
 
-/// R-54(a): a session whose resolved row reports 100000 for its own pair is held there by a header or
-/// an overflow window of 1000000 (Astra R3 H2's row, at runtime).
+/// A session whose resolved row reports 100000 for its own pair is held there by a header or
+/// an overflow window of 1000000.
 #[tokio::test(flavor = "current_thread")]
 async fn r54_header_and_overflow_never_exceed_the_pairs_own_report() {
     let local = tokio::task::LocalSet::new();
@@ -1311,7 +1311,7 @@ async fn compaction_at_tokens_fixed_and_disabled() {
         .await;
 }
 
-/// R-48: a window the user set (`window_user`) is never moved by the header or the idle refresh; only a confirmed overflow lowers it (R-64, R-67).
+/// A window the user set (`window_user`) is never moved by the header or the idle refresh; only a confirmed overflow lowers it.
 #[tokio::test(flavor = "current_thread")]
 async fn r48_a_user_window_is_never_moved_by_a_runtime_report() {
     let local = tokio::task::LocalSet::new();
@@ -1326,7 +1326,7 @@ async fn r48_a_user_window_is_never_moved_by_a_runtime_report() {
             assert_eq!(actor.runtime_window(&cfg, w(1_000_000)).get(), 300_000);
             assert_eq!(actor.runtime_window(&cfg, w(100_000)).get(), 300_000);
             assert_eq!(r54_after_header(&actor, 1_000_000).await, 300_000);
-            // an overflow is a hard fact: it lowers even a user's window (R-64)
+            // an overflow is a hard fact: it lowers even a user's window
             assert_eq!(r54_after_overflow(&actor, 100_000).await, 100_000);
         })
         .await;
@@ -1362,7 +1362,7 @@ fn nz(n: u64) -> std::num::NonZeroU64 {
     std::num::NonZeroU64::new(n).unwrap()
 }
 
-/// R-64, Astra H2: a Grok session at 500000 that gets a 100000 header drops to 100000.
+/// A Grok session at 500000 that gets a 100000 header drops to 100000.
 #[tokio::test(flavor = "current_thread")]
 async fn r64_a_lower_header_is_applied_to_a_non_user_window() {
     let local = tokio::task::LocalSet::new();
@@ -1375,7 +1375,7 @@ async fn r64_a_lower_header_is_applied_to_a_non_user_window() {
         .await;
 }
 
-/// R-64, Astra H1: the idle refresh never raises a non-user row resolved at 100000.
+/// The idle refresh never raises a non-user row resolved at 100000.
 #[tokio::test(flavor = "current_thread")]
 async fn r64_the_idle_refresh_never_raises_a_non_user_window() {
     let local = tokio::task::LocalSet::new();
@@ -1393,7 +1393,7 @@ async fn r64_the_idle_refresh_never_raises_a_non_user_window() {
         .await;
 }
 
-/// R-64: an overflow report never raises a non-user window.
+/// An overflow report never raises a non-user window.
 #[tokio::test(flavor = "current_thread")]
 async fn r64_an_overflow_never_raises_a_non_user_window() {
     let local = tokio::task::LocalSet::new();
@@ -1415,7 +1415,7 @@ async fn r64_an_overflow_never_raises_a_non_user_window() {
         .await;
 }
 
-/// R-64: a variant inherits its parent's limits: `flux-standard` (a `flux-auto` effort) stays at the 129024 floor
+/// A variant inherits its parent's limits: `flux-standard` (a `flux-auto` effort) stays at the 129024 floor
 /// whatever a header or refresh reports.
 #[tokio::test(flavor = "current_thread")]
 async fn r64_a_variant_inherits_its_parents_router_floor() {
@@ -1444,7 +1444,7 @@ async fn r64_a_variant_inherits_its_parents_router_floor() {
         .await;
 }
 
-/// R-64: a provider overflow is a hard fact, so it lowers even a user's window for this session, with one warning
+/// A provider overflow is a hard fact, so it lowers even a user's window for this session, with one warning
 /// naming both numbers; the row (and so the config) is untouched, and a header never touches the user window.
 #[tokio::test(flavor = "current_thread")]
 async fn r64_an_overflow_lowers_a_user_window_for_the_session_with_one_warning() {
@@ -1497,7 +1497,7 @@ async fn r64_an_overflow_lowers_a_user_window_for_the_session_with_one_warning()
 }
 
 /// Resolves `toml_src` through the real `resolve_model_list` and puts every resolved row into a real session
-/// that starts on `session_row` (R-67(3)), with `estimate` tokens staged.
+/// that starts on `session_row`, with `estimate` tokens staged.
 async fn resolved_actor_ex(
     toml_src: &str,
     session_row: &str,
@@ -1530,7 +1530,7 @@ async fn resolved_actor(toml_src: &str, session_row: &str) -> SessionActor {
     resolved_actor_ex(toml_src, session_row, 200_000).await.0
 }
 
-/// R-67(1): two user rows name one wire model and endpoint (1000000 and 300000). The session on the larger row
+/// Two user rows name one wire model and endpoint (1000000 and 300000). The session on the larger row
 /// keeps its own window through a header and an idle refresh; the smaller row never leaks in.
 #[tokio::test(flavor = "current_thread")]
 async fn r67_two_user_rows_on_one_pair_keep_the_active_sessions_window() {
@@ -1562,7 +1562,7 @@ async fn r67_two_user_rows_on_one_pair_keep_the_active_sessions_window() {
         .await;
 }
 
-/// R-67(2): a generic 400 that carries a smaller window header and a larger token estimate is not a confirmed
+/// A generic 400 that carries a smaller window header and a larger token estimate is not a confirmed
 /// overflow, so it leaves a user's window alone; a context-length error lowers it.
 #[tokio::test(flavor = "current_thread")]
 async fn r67_only_a_confirmed_overflow_lowers_a_user_window() {
@@ -1616,7 +1616,7 @@ async fn r67_only_a_confirmed_overflow_lowers_a_user_window() {
         .await;
 }
 
-/// R-68: a non-user session that shares its pair with a user row still takes a lower header; only a session whose
+/// A non-user session that shares its pair with a user row still takes a lower header; only a session whose
 /// own row is the user's keeps its window.
 #[tokio::test(flavor = "current_thread")]
 async fn r68_a_non_user_session_sharing_a_pair_with_a_user_row_takes_a_lower_header() {

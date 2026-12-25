@@ -96,14 +96,14 @@ pub(crate) async fn apply_pick(
         hooks,
         Some(crate::session::ModelSwitchOrigin::Client { .. })
     );
-    // R-132: an automatic switch sets the session's cap origin, a user pick clears it, a restore loads or keeps it.
+    // An automatic switch sets the session's cap origin, a user pick clears it, a restore loads or keeps it.
     let origin_auto = match &hooks {
         Some(crate::session::ModelSwitchOrigin::Auto) => Some(true),
         Some(crate::session::ModelSwitchOrigin::Client { .. }) => Some(false),
         Some(crate::session::ModelSwitchOrigin::Restore { auto }) => *auto,
         None => None,
     };
-    // R-101 (1): a model the user picked for this session is never replaced automatically; checked under the lock.
+    // A model the user picked for this session is never replaced automatically; checked under the lock.
     if auto && agent.session_model_pinned(&session_id) {
         return Err(crate::acp_error::invalid_request(
             "the user picked this session's model; an automatic switch does not replace it",
@@ -268,7 +268,7 @@ pub(crate) async fn apply_pick(
         pending_rebuild_definition = None;
     }
     // Hooks, the same-model check and the confirm token all use the catalog key, never the routing slug
-    // (`model_sampling.model`): a request naming either spelling of one model is the same model (R-22).
+    // (`model_sampling.model`): a request naming either spelling of one model is the same model.
     let (to_model, from_model) = {
         let models = agent.models_manager.models();
         let key = |id: &acp::ModelId| {
@@ -310,7 +310,7 @@ pub(crate) async fn apply_pick(
             ));
         }
         check_parent()?;
-        // R-104 (3): the user may have picked this same model while the hook ran.
+        // The user may have picked this same model while the hook ran.
         if auto && agent.session_model_pinned(&session_id) {
             return Err(crate::acp_error::invalid_request(
                 "the user picked this session's model; an automatic switch does not replace it",
@@ -358,8 +358,8 @@ pub(crate) async fn apply_pick(
         return Err(crate::acp_error::invalid_params("unknown model id"));
     }
     pick.map_or(Ok(()), |pick| pick.still_wanted())?;
-    // R-116: the window is computed once, by the actor's `effective_window`, for automatic and user switches alike
-    // (never above `window_for_pair`, R-54/R-64). R-109: the actor caps the debug `context_window_override` on `auto`.
+    // The window is computed once, by the actor's `effective_window`, for automatic and user switches alike
+    // (never above `window_for_pair`). the actor caps the debug `context_window_override` on `auto`.
     let rebuilt_tools = if let Some(def) = pending_rebuild_definition {
         let (rebuild_tx, rebuild_rx) = oneshot::channel();
         let _ = handle
@@ -468,13 +468,13 @@ pub(crate) async fn apply_pick(
     if auto || user_pick {
         agent.persist_switch_auto(&session_id, auto).await;
     }
-    // R-259: a later pick replaced this one while the session changed its model. The session runs it until that one lands,
+    // A later pick replaced this one while the session changed its model. The session runs it until that one lands,
     // as told above, but it is not the user's choice any more.
     pick.map_or(Ok(()), |pick| pick.still_wanted())?;
     if user_pick {
         agent.pin_session_model(&session_id).await;
     }
-    // R-101 (2): an automatic switch moves this session only; the process default (new sessions, the picker) and the
+    // An automatic switch moves this session only; the process default (new sessions, the picker) and the
     // key derived from it stay the user's.
     if !auto && agent.cfg.borrow().mode != config::AgentMode::Leader {
         agent.models_manager.set_current_model_id(model_id.clone());
@@ -482,7 +482,7 @@ pub(crate) async fn apply_pick(
             .models_manager
             .set_current_reasoning_effort(applied_effort);
     }
-    // R-104 (5): an automatic switch leaves the process key alone.
+    // An automatic switch leaves the process key alone.
     if !auto {
         agent.sync_process_static_api_key(Some(model_id.0.as_ref()));
     }

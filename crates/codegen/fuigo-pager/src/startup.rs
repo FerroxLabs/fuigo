@@ -80,7 +80,7 @@ pub fn sandbox_unavailable_startup_warning(warning: Option<&str>) -> Option<Star
     })
 }
 
-/// The welcome-screen line for "outside writes are blocked but no sandbox profile is active" (R-50(a)).
+/// The welcome-screen line for "outside writes are blocked but no sandbox profile is active".
 /// `warned` is `fuigo_shell::config::block_outside_without_sandbox_now()` (config, not spawn state); the stderr warning is gone once the TUI takes the screen.
 pub fn block_outside_startup_warning(warned: bool) -> Option<StartupWarning> {
     warned.then(|| StartupWarning {
@@ -90,7 +90,7 @@ pub fn block_outside_startup_warning(warned: bool) -> Option<StartupWarning> {
     })
 }
 
-/// R-56(g): add the outside-writes line to the welcome warnings, ahead of the others.
+/// Add the outside-writes line to the welcome warnings, ahead of the others.
 pub fn add_block_outside_warning(warnings: &mut Vec<StartupWarning>, warned: bool) {
     if let Some(w) = block_outside_startup_warning(warned) {
         // First: the banner stacks every Warning in list order, so this one leads.
@@ -133,7 +133,7 @@ mod tests {
         assert!(block_outside_startup_warning(false).is_none());
     }
 
-    /// R-56(g): with a competing Warning already assembled, the banner still shows the outside-writes line.
+    /// With a competing Warning already assembled, the banner still shows the outside-writes line.
     #[test]
     fn block_outside_warning_wins_the_banner_over_a_competing_warning() {
         let mut list = vec![

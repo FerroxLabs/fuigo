@@ -189,7 +189,7 @@ fn a_non_interactive_embedder_that_is_silent_or_missing_gets_the_no_operator_rep
             "a missing embedder is answered at once, took {missing_elapsed:?}"
         );
 
-        // Astra r1 (P148): a session an interactive client started, then loaded by an app that attaches
+        // A session an interactive client started, then loaded by an app that attaches
         // non-interactively (`startupHints` on `session/load`), follows the attached app: a silent one gets the
         // no-operator reply within 30 seconds, not the interactive 30-minute wait.
         let attached = tokio::time::timeout(

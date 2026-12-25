@@ -342,7 +342,7 @@ fn p167_moved_or_noncanonical_key_is_refused_before_any_write() {
             "{outcome:?}"
         );
     }
-    // Astra r1 #3: a missing but absolute, normal key (a standalone worktree whose recorded source repo is gone) is
+    // A missing but absolute, normal key (a standalone worktree whose recorded source repo is gone) is
     // still grantable as written, as before P167.
     let outcome = grant_folder_trust_key_in(&fixture, &gone);
     assert!(

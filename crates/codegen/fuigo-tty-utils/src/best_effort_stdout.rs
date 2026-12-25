@@ -299,7 +299,7 @@ macro_rules! cli_print {
 mod tests {
     use super::*;
 
-    /// P181 (Grok round): on a terminal, stdout text is display text; on a pipe it stays exact (it may be data).
+    /// P181: on a terminal, stdout text is display text; on a pipe it stays exact (it may be data).
     #[test]
     fn terminal_text_is_scrubbed_and_piped_text_is_not() {
         assert_eq!(
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(stdout_text("a\x1bb\u{2028}\n", false), "a\x1bb\u{2028}\n");
     }
 
-    /// P181 (Grok round): human output written through a writer is scrubbed as a whole on a terminal, even when a
+    /// P181: human output written through a writer is scrubbed as a whole on a terminal, even when a
     /// sequence arrives split across writes, and is exact on a pipe.
     #[test]
     fn display_writer_scrubs_on_a_terminal_and_is_exact_on_a_pipe() {

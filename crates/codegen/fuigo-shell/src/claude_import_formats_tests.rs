@@ -391,7 +391,7 @@ fn format_claude_json_mcp_servers() {
     });
     w.write(&w.home.join(".claude.json"), &claude_json.to_string());
     let plan = w.scan();
-    // audit S7-F11: the user-level server is global; the one recorded for this project is a project server.
+    // The user-level server is global; the one recorded for this project is a project server.
     assert_eq!(mcp_names(&plan.global_items), ["user-srv"]);
     assert_eq!(mcp_names(&plan.project_items), ["proj-local-srv"]);
 

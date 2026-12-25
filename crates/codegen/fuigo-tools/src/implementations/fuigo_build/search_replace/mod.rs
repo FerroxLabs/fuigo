@@ -186,7 +186,7 @@ pub(crate) async fn run_search_replace(
         }
         Err(_) => resolved,
     };
-    // Serialised with `apply_patch` on the same file (audit S4-F9).
+    // Serialised with `apply_patch` on the same file.
     let _edit_lock = crate::util::lock_path::lock_edit_paths(&[&path], &cwd).await;
     if let Some(err) = validate_path_length(&input.file_path) {
         return Ok(err);
@@ -206,7 +206,7 @@ pub(crate) async fn run_search_replace(
                 .then(|| res.get::<GitignoreFilter>().cloned())
                 .flatten()
         };
-        // P166/S7 parity (Grok r4 MEDIUM 5): the logical path too, not only the canonical target.
+        // P166/S7 parity: the logical path too, not only the canonical target.
         if let Some(filter) = filter
             && crate::implementations::fuigo_build::read_file::gitignore_refuses(
                 filter,
@@ -343,7 +343,7 @@ async fn handle_new_file_creation(
     hint_deny_globs: &[String],
     empty_old_string_does_not_override: bool,
 ) -> Result<SearchReplaceOutput, fuigo_tool_runtime::ToolError> {
-    // One bounded read serves both the exists check and the prior-state snapshot (audit S4-F7).
+    // One bounded read serves both the exists check and the prior-state snapshot.
     let read =
         crate::implementations::fuigo_build::read_file::read_tool_source(fs.as_ref(), path).await;
     if let Err(e) = &read
@@ -362,7 +362,7 @@ async fn handle_new_file_creation(
             .io_error_kind()
             .is_some_and(|k| k != std::io::ErrorKind::NotFound),
     };
-    // Snapshot the true prior state: an empty or non-UTF-8 file is not a new file (audit S4-F3).
+    // Snapshot the true prior state: an empty or non-UTF-8 file is not a new file.
     let prior = crate::notification::types::PriorContent::from_read(read);
     if file_exists && empty_old_string_does_not_override {
         let old_string_name;
@@ -574,7 +574,7 @@ fn build_confusable_hint(
 const LINE_ENDING_DIFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 /// Rewrite an edited text (all `\n`) for a file that had CRLF somewhere: lines the edit left alone keep the ending
 /// they had, and a replaced or inserted span takes the ending of the first line it replaces (the previous line's for a
-/// pure insert), so a mixed file does not change on lines the edit never touched (audit S4-F8). `old_text` is the
+/// pure insert), so a mixed file does not change on lines the edit never touched. `old_text` is the
 /// file as read, `match_text` its LF-normalised form and `new_text` the edited LF-normalised text.
 fn restore_mixed_line_endings(old_text: &str, match_text: &str, new_text: &str) -> String {
     let new_text = new_text.replace("\r\n", "\n");
@@ -1947,7 +1947,7 @@ mod tests {
             other => panic!("Expected FileWritten notification, got {:?}", other),
         }
     }
-    /// R-65 (3), Fable R4 M5: an edit and a new file report what the write left at the path.
+    /// An edit and a new file report what the write left at the path.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_write_reports_what_it_left_at_the_path() {
@@ -2970,7 +2970,7 @@ neutTest_set);
         }
     }
     /// Mixed line endings (\r\n and \n in the same file): lines outside the edit keep their endings and the
-    /// replaced span takes the endings of the lines it replaces (audit S4-F8).
+    /// replaced span takes the endings of the lines it replaces.
     #[tokio::test]
     async fn crlf_mixed_line_endings() {
         let tmp = TempDir::new().unwrap();
@@ -3038,7 +3038,7 @@ neutTest_set);
         );
     }
 
-    /// P166 Grok r4 MEDIUM 5 (S7 parity): `search_replace` refuses an ignored LOGICAL path, even when its symlink
+    /// `search_replace` refuses an ignored LOGICAL path, even when its symlink
     /// resolves outside the repo. Before, only the canonical (outside) path was checked, so the edit went through.
     #[cfg(unix)]
     #[tokio::test]

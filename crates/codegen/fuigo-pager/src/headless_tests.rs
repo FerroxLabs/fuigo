@@ -1354,7 +1354,7 @@ fn a_prompt_error_echoing_a_sent_credential_is_redacted_in_every_format() {
     }
 }
 
-/// P149 (S8, Astra r3 #1): a schema-validation error quotes the rejected value and rides an `Ok` reply, past the ACP
+/// P149 (S8): a schema-validation error quotes the rejected value and rides an `Ok` reply, past the ACP
 /// reply-rail scrub; the terminal document's structured-output error carries `<redacted>` for a sent credential.
 #[test]
 fn a_structured_output_error_quoting_a_sent_credential_is_redacted() {
@@ -1382,7 +1382,7 @@ fn a_structured_output_error_quoting_a_sent_credential_is_redacted() {
     );
 }
 
-/// P149 (S8, Astra r2 #6): the run-level error `on_end` folds into the terminal document is scrubbed too.
+/// P149 (S8): the run-level error `on_end` folds into the terminal document is scrubbed too.
 #[test]
 fn a_run_level_error_on_the_terminal_document_is_redacted() {
     const SENT: &str = "fuigo-p149-SYNTH-on-end-key-000001";
@@ -2002,7 +2002,7 @@ mod permission_denial {
         );
     }
 
-    /// P149 (S8, Astra r1 #1): a denied tool call whose title holds a credential this process sent prints that title
+    /// P149 (S8): a denied tool call whose title holds a credential this process sent prints that title
     /// on stderr (`human_line` on exit 3, `notice_line` when the run continued) and puts it in the denial record of
     /// the terminal document. Every one of them carries `<redacted>` in its place.
     #[test]
@@ -3528,7 +3528,7 @@ mod denial_record_per_format {
         }
     }
 
-    /// P195 (K25, Grok r1): the shell's denial for an answer that COMPLETED and then spent the goal's budget.
+    /// P195 (K25): the shell's denial for an answer that COMPLETED and then spent the goal's budget.
     fn plain_budget_error() -> acp::Error {
         fuigo_shell::acp_error::ExecutionBudgetDenial {
             rule: fuigo_shell::acp_error::ExecutionBudgetRule::TotalTokensExhausted,
@@ -3629,7 +3629,7 @@ mod denial_record_per_format {
             results[0]["result"], "ANSWER-TEXT-42",
             "result carries the last text: {out}"
         );
-        // Grok r2: the stream must say why the exit code is 3, so the line is the denial's, not a success.
+        // The stream must say why the exit code is 3, so the line is the denial's, not a success.
         assert_eq!(results[0]["is_error"], true, "{out}");
         assert_eq!(results[0]["subtype"], "error_during_execution", "{out}");
         assert_eq!(
@@ -3956,7 +3956,7 @@ fn p188_a_discarded_attempt_never_reaches_the_reply_in_any_format() {
             emitter.on_thought_chunk(&format!("thinking {dead}"), Some(stream));
             emitter.on_text_chunk(dead, Some(stream));
             if stream == 3 {
-                // Astra r1: a hosted tool (x_search) reports mid-attempt; it is not a response boundary
+                // A hosted tool (x_search) reports mid-attempt; it is not a response boundary
                 emitter.reduce_and_emit(StreamEvent::ToolCall(
                     super::reducer::ToolCallEvent::hosted_for_test("xs-1", "x_search"),
                 ));
@@ -4019,7 +4019,7 @@ fn p188_a_discarded_attempt_never_reaches_the_reply_in_any_format() {
                     .expect("result line");
                 // `result` is the last assistant frame's text, as for any multi-response turn
                 assert_eq!(result["result"], "A3", "{out}");
-                // Astra r1 HIGH: the hosted call reported by a dead attempt keeps its tool_use, so its error
+                // The hosted call reported by a dead attempt keeps its tool_use, so its error
                 // tool_result is never an orphan
                 let ids = |kind: &str, key: &str| -> Vec<String> {
                     lines
@@ -4044,7 +4044,7 @@ fn p188_a_discarded_attempt_never_reaches_the_reply_in_any_format() {
     }
 }
 
-/// P181 (Grok round): plain output on a terminal is the model's text, which is untrusted, so it goes through the shared
+/// P181: plain output on a terminal is the model's text, which is untrusted, so it goes through the shared
 /// terminal filter; every other format and a piped plain stream stay exact.
 #[test]
 fn plain_output_to_a_terminal_is_scrubbed_and_piped_output_is_exact() {
@@ -4123,7 +4123,7 @@ fn p181_plain_terminal_output_scrubs_the_first_and_the_resent_attempt() {
     assert!(!out.contains("void"), "{out:?}");
 }
 
-/// P181 (Grok r3 HIGH): plain model text on a terminal cannot restyle the terminal, so the denial that follows is intact.
+/// P181: plain model text on a terminal cannot restyle the terminal, so the denial that follows is intact.
 /// The audit's attack bytes (reset, a fake Fuigo line, black on black, faint, strikethrough) arrive as inert text with
 /// no ESC; split across chunks the sequence is joined before the scrub; the only escape on the stream is Fuigo's own
 /// leading reset on the denial line.
@@ -4189,7 +4189,7 @@ fn p181_r3_model_text_on_a_terminal_cannot_restyle_the_denial_that_follows() {
     }
 }
 
-/// P181 (Grok r3 HIGH): a sequence split across chunks of one response cannot survive: the chunks are joined first.
+/// P181: a sequence split across chunks of one response cannot survive: the chunks are joined first.
 #[test]
 fn p181_r3_a_sequence_split_across_chunks_is_judged_whole() {
     let captured = CapturedOut::default();
@@ -4213,7 +4213,7 @@ fn p181_r3_a_sequence_split_across_chunks_is_judged_whole() {
     assert_eq!(captured.text(), "a [30;40mb  ]0;title c  2Jd\n");
 }
 
-/// P181 (Grok r3 HIGH): both attempts of a P188 discard-and-resend get the strict scrub; the voided one never appears.
+/// P181: both attempts of a P188 discard-and-resend get the strict scrub; the voided one never appears.
 #[test]
 fn p181_r3_the_resend_path_is_strictly_scrubbed_on_both_attempts() {
     use super::StreamEvent;
@@ -4715,7 +4715,7 @@ fn the_remedy_fits_the_refused_tool() {
     );
 }
 
-/// R-106 (2): `agent --permission-mode` sets the same CLI hint headless does, so the session stores its mode.
+/// `agent --permission-mode` sets the same CLI hint headless does, so the session stores its mode.
 #[test]
 fn permission_mode_flag_is_the_cli_hint() {
     use fuigo_agent::config::PermissionMode;
@@ -4831,7 +4831,7 @@ async fn headless_resume_id_and_title_pass_early_validation() {
     }
 }
 
-/// R-22 (c): `-m` refused by a PreModelSwitch `ask` prints the hook's reason on stderr, never the confirm token (a
+/// `-m` refused by a PreModelSwitch `ask` prints the hook's reason on stderr, never the confirm token (a
 /// headless run cannot ask, so the token must not leak to logs or a terminal).
 #[tokio::test]
 async fn a_refused_headless_model_switch_never_prints_the_confirm_token() {

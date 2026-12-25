@@ -349,7 +349,7 @@ fn dashboard_from_welcome_exits_back_to_welcome() {
     assert!(app.agents.contains_key(&home));
 }
 
-/// R-415: a Welcome session whose only content is a side answer is not an unused husk, on every way out of Welcome.
+/// A Welcome session whose only content is a side answer is not an unused husk, on every way out of Welcome.
 #[test]
 fn r415_side_tabs_keep_the_welcome_session_on_resume_and_worktree() {
     for worktree in [false, true] {

@@ -981,11 +981,11 @@ fn output_flag_spellings_are_writes() {
         // rustc `--out-dir` and its abbreviations.
         ("rustc --out-dir=d main.rs", &["d"]),
         ("rustc --out-d d main.rs", &["d"]),
-        // git `--output-directory` (format-patch) in full and abbreviated (Astra R1 HIGH).
+        // git `--output-directory` (format-patch) in full and abbreviated.
         ("git format-patch --output-directory=out -1", &["out"]),
         ("git format-patch --output-directory out -1", &["out"]),
         ("git format-patch --output-dir out -1", &["out"]),
-        // git keeps a literal `=`: only Go strips it (Astra R1 HIGH).
+        // git keeps a literal `=`: only Go strips it.
         ("git -c alias.a=archive a -o=blocked HEAD", &["=blocked"]),
         ("git archive -o=out HEAD", &["=out"]),
         ("sort a -o=out", &["=out"]),
@@ -993,11 +993,11 @@ fn output_flag_spellings_are_writes() {
         ("rustc --emit=link=out main.rs", &["out"]),
         ("rustc --emit obj=o1,link=o2 main.rs", &["o1", "o2"]),
         // An optional-argument letter never consumes the next word, and scanning starts after the git verb
-        // (Astra R2 HIGH).
+        // .
         ("git format-patch -M -o out -1", &["out"]),
         ("git format-patch -C -B -X -U -o out -1", &["out"]),
         ("git --namespace -- archive -o out HEAD", &["out"]),
-        // A `--` that may be an option's value does not end the scan (Astra R3 HIGH).
+        // A `--` that may be an option's value does not end the scan.
         ("sort --temp -- -o out a", &["out"]),
         ("go build -tags -- -o out ./cmd", &["out"]),
         // Round 4 (Grok 4.7): a `--` among git's global options ends them; the next word is the verb.
@@ -1035,23 +1035,23 @@ fn output_flag_spellings_are_writes() {
         "go test -json ./...",
         "sort --check a",
         "git diff --output-indicator-new=x",
-        // The verb is the first word after git's global options, not any word (Astra R1 MEDIUM).
+        // The verb is the first word after git's global options, not any word.
         "git status -uno .env archive",
         "git -C archive status -uno",
         // Global-option values are never rescanned as the verb's options.
         "git --git-dir -o status",
-        // `--` ends options, and a word consumed as another option's value is not a flag (Astra R1 MEDIUM).
+        // `--` ends options, and a word consumed as another option's value is not a flag.
         "sort -- -ro .env",
         "go build -- -o=out",
         "git log --grep --out -1",
         "sort -t -o out",
         "sort --key -o out",
         "rustc --emit=link main.rs",
-        // Values of `-S` and `--remap-path-prefix` are not rescanned as flags (Astra R2 MEDIUM).
+        // Values of `-S` and `--remap-path-prefix` are not rescanned as flags.
         "git log -1 -S --out Cargo.toml",
         "git log -G -o x",
         "rustc --remap-path-prefix --emit=link=.env --print=cfg",
-        // A clustered git pickaxe takes the next word (Astra R3 MEDIUM).
+        // A clustered git pickaxe takes the next word.
         "git log -1 -pS --out Cargo.toml",
         // format-patch `-v` takes `-o` as its value (git 2.50: no write).
         "git format-patch -v -o x HEAD~1",

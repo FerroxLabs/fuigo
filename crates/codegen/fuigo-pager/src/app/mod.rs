@@ -1159,7 +1159,7 @@ pub async fn run(
     connect_flags.status_line = status_line_policy::reserves_a_row_with_admin(
         &event_loop::load_initial_ui_config().status_line,
     );
-    // R-449: read before the screen-mode globals are installed, so minimal is excluded by the mode itself.
+    // Read before the screen-mode globals are installed, so minimal is excluded by the mode itself.
     connect_flags.inline_image_previews =
         !minimal && crate::terminal::image::scrollback_inline_overlay_active();
     let relaunched_into_minimal = screen_mode_override == Some(ScreenMode::Minimal);
@@ -2885,7 +2885,7 @@ mod tests {
         assert!(out.contains(&format!("\n  {}…\n", "r".repeat(17))));
         assert!(out.contains("  fuigo --resume sess-abc\n"));
     }
-    /// P181 (Grok round S3): the sandbox profile name can come from a resumed session's saved summary or from config, so the
+    /// P181: the sandbox profile name can come from a resumed session's saved summary or from config, so the
     /// startup note writes it as inert visible text: no ESC (OSC 52 clipboard, title, screen clear), CR or LF.
     #[test]
     fn the_sandbox_note_carries_a_hostile_profile_name_as_inert_text() {

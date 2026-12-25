@@ -2396,7 +2396,7 @@ fn a_root_opened_through_a_link_builds_at_its_real_path() {
     assert!(!under_workspace(&through).is_empty());
 }
 
-/// R-108 (1): the writes-only policy reads, reaches the network and passes the environment as an unsandboxed command
+/// The writes-only policy reads, reaches the network and passes the environment as an unsandboxed command
 /// does, lets the fuigo home be written, and still fences writes outside the roots and keeps the floor.
 #[test]
 fn r108_writes_only_policy_fences_writes_and_nothing_else() {
@@ -2416,7 +2416,7 @@ fn r108_writes_only_policy_fences_writes_and_nothing_else() {
     assert!(policy.would_allow(&read(fx.fuigo_home.join("auth.json"))));
     assert!(policy.would_allow(&net));
     assert!(policy.would_allow(&write(fx.fuigo_home.join("logs/run.log"))));
-    // R-123 (1): another folder's session data is not (the sessions tree stays fenced)
+    // Another folder's session data is not (the sessions tree stays fenced)
     assert!(!policy.would_allow(&write(fx.fuigo_home.join("sessions/other/s.jsonl"))));
     assert!(!policy.would_allow(&write(fx.home.join("outside.txt"))));
     assert!(!policy.would_allow(&write(fx.home.join(".ssh/id_rsa"))));
@@ -2430,7 +2430,7 @@ fn r108_writes_only_policy_fences_writes_and_nothing_else() {
     assert_eq!(NetworkPolicy::Proxy { port: 4242 }, enforce.network);
 }
 
-/// R-115 (d): a sibling write root that is its own git repo gets the hooks and config floor, in the enforce and the
+/// A sibling write root that is its own git repo gets the hooks and config floor, in the enforce and the
 /// writes-only (switch) policy alike.
 #[test]
 fn r115_sibling_write_root_repo_is_floored() {
@@ -2570,7 +2570,7 @@ fn subfolder_launch_below_submodule_or_worktree_is_floored() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// R-115 (e), R-123 (1): the writes-only policy keeps another workspace's grant and permission files write-protected,
+/// The writes-only policy keeps another workspace's grant and permission files write-protected,
 /// present or not yet created, and its ordinary session data too.
 #[test]
 fn r115_writes_only_denies_another_workspaces_authorization_files() {
@@ -2589,7 +2589,7 @@ fn r115_writes_only_denies_another_workspaces_authorization_files() {
     assert!(!policy.would_allow(&write(other.join("s.jsonl"))));
 }
 
-/// R-123 (1): writes-only fences `<fuigo home>/sessions` as a tree whose one exception is the own session directory, so
+/// Writes-only fences `<fuigo home>/sessions` as a tree whose one exception is the own session directory, so
 /// the two-`mv` swap (`mv <other> <sessions>/aside; mv <fuigo home>/stage <other>`) is refused at both renames, as is
 /// a staged directory moved in as a folder never served; in the own session directory ordinary data is writable and
 /// the authorization files are not. The entry is enforce's own, its exception widened from the command directory.
@@ -2641,7 +2641,7 @@ fn r123_writes_only_fences_the_sessions_tree_but_the_own_session_dir() {
     assert_eq!(vec![own], sessions_entry(&policy));
 }
 
-/// R-123 (1): the Seatbelt text of the writes-only policy holds the sessions directory and the own session directory
+/// The Seatbelt text of the writes-only policy holds the sessions directory and the own session directory
 /// against rename (the tree rule excepts the own directory's subpath, so its node is pinned as an ancestor).
 #[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
 #[test]
@@ -2664,7 +2664,7 @@ fn r123_writes_only_seatbelt_pins_the_sessions_and_own_session_dirs() {
     }
 }
 
-/// R-123 (2): under the switch an extra write root whose git files cannot be read (a `.git/config` past the read limit)
+/// Under the switch an extra write root whose git files cannot be read (a `.git/config` past the read limit)
 /// is warned about and keeps its floor, so the hub still wraps commands (an empty `unread_git_metadata`); the
 /// workspace's own unread file and an explicit `enforce` still refuse.
 #[test]
@@ -2715,7 +2715,7 @@ fn r123_switch_hub_skips_an_unreadable_extra_root_git_and_an_explicit_enforce_re
     );
 }
 
-/// R-108 (1): the Seatbelt text of the writes-only policy opens the network (upstream's full-network rules) and denies
+/// The Seatbelt text of the writes-only policy opens the network (upstream's full-network rules) and denies
 /// no read; the explicit `enforce` profile keeps only the proxy port and its read denies. Rendered on Linux; the macOS
 /// gate runs it under `sandbox-exec`.
 #[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
@@ -2742,7 +2742,7 @@ fn r108_writes_only_seatbelt_profile_opens_reads_and_network() {
     assert!(writes_only.contains("(deny file-write* file-link "));
 }
 
-/// R-130 (1): on a volume that compares names without case, the writes-only Seatbelt text denies a not-yet-existing
+/// On a volume that compares names without case, the writes-only Seatbelt text denies a not-yet-existing
 /// per-client permission file in the own session directory in any letter case, not only as the glob spells it.
 #[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
 #[test]
@@ -2784,8 +2784,8 @@ fn r130_writes_only_seatbelt_denies_the_permission_glob_in_any_letter_case() {
     assert!(!denied(&own.join("s.jsonl")), "{}", sbpl.profile);
 }
 
-/// R-130 (2): the fuigo home's credential stores stay write-denied when writes-only clears the read denies; reading
-/// them is unchanged (R-108) and the rest of the fuigo home stays writable.
+/// The fuigo home's credential stores stay write-denied when writes-only clears the read denies; reading
+/// them is unchanged and the rest of the fuigo home stays writable.
 #[test]
 fn r130_writes_only_keeps_the_fuigo_credentials_write_denied() {
     let f = Fixture::new("r130-credentials");
@@ -2839,7 +2839,7 @@ fn remote_store_reads_and_writes_are_denied_for_both_directory_spellings() {
     }
 }
 
-/// R-396: where the volume compares names without case (macOS; the rule is injected here), a command may neither read
+/// Where the volume compares names without case (macOS; the rule is injected here), a command may neither read
 /// nor write either Remote store in any letter case, also before the store exists and also under writes-only.
 #[test]
 fn remote_store_case_variants_are_denied_on_a_case_insensitive_volume() {
@@ -2873,7 +2873,7 @@ fn remote_store_case_variants_are_denied_on_a_case_insensitive_volume() {
     });
 }
 
-/// R-396: on Windows (forced here) the volume ignores letter case while the host rule stays exact: a command may
+/// On Windows (forced here) the volume ignores letter case while the host rule stays exact: a command may
 /// neither read nor write either Remote store in any letter case, also before the store exists and under
 /// writes-only, while a look-alike name keeps its own access.
 #[test]

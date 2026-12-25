@@ -288,7 +288,7 @@ impl SandboxPolicy {
         SandboxPolicy::build_at_pin(&inputs, false)
     }
 
-    /// R-123 (2): the block-outside switch's hub policy, [`SandboxPolicy::build`] made
+    /// The block-outside switch's hub policy, [`SandboxPolicy::build`] made
     /// [`SandboxPolicy::writes_only`]. As in the main process, a switch write root whose git files cannot be read is
     /// warned about once and keeps the floor entries it has, never refusing every command; an explicit `enforce`
     /// ([`SandboxPolicy::build`]) still refuses.
@@ -328,7 +328,7 @@ impl SandboxPolicy {
             git_env: inputs.git_env,
         };
         let mut floor = protected::floor_with_unread(&protected_inputs);
-        // R-100 (3): a profile write root above the workspace (the block-outside switch's git root) gets the floor's git
+        // A profile write root above the workspace (the block-outside switch's git root) gets the floor's git
         // entries too: fuigo runs that repository's hooks and reads its config outside any sandbox
         for repo_root in
             floored_write_roots(inputs.profile, inputs.workspace_root, inputs.user_home)
@@ -385,10 +385,10 @@ impl SandboxPolicy {
         self.read = ReadPolicy::AllExcept { deny: Vec::new() };
         self.network = NetworkPolicy::Unrestricted;
         self.env = EnvPolicy::default();
-        // The fuigo home's tree entry goes. R-123 (1): the sessions tree stays fenced as a tree, its exception widened from
+        // The fuigo home's tree entry goes. the sessions tree stays fenced as a tree, its exception widened from
         // the own command directory to the own session directory, so no other folder's session directory, present or
         // future, can be written or swapped in by a rename; in the own one the authorization files stay protected by
-        // name, the future `permission_<client>.toml` and temp names too (R-115 (e))
+        // name, the future `permission_<client>.toml` and temp names too
         let sessions = fuigo_config::sessions_root_in(&fuigo_home);
         let authorization: Option<Vec<Protected>> =
             ["*/sandbox_grants.toml*", "*/permission*.toml"]
@@ -414,7 +414,7 @@ impl SandboxPolicy {
             })
             .collect();
         self.protected.extend(authorization.into_iter().flatten());
-        // R-130 (2): reads of the credential stores are as unsandboxed (R-108); writing them never is
+        // Reads of the credential stores are as unsandboxed; writing them never is
         self.protected
             .extend(FUIGO_HOME_CREDENTIALS.iter().map(|(glob, file)| {
                 super::protected::glob_under(&fuigo_home, glob).unwrap_or_else(|| Protected::Path {
@@ -430,7 +430,7 @@ impl SandboxPolicy {
     }
 }
 
-/// The profile's absolute `read_write` roots that hold the workspace or are a git repo of their own (R-115 (d): a sibling
+/// The profile's absolute `read_write` roots that hold the workspace or are a git repo of their own (a sibling
 /// extra root), canonical, the workspace itself left out.
 fn floored_write_roots(
     profile: &crate::SandboxProfile,
@@ -643,7 +643,7 @@ pub fn daemon_tmp_dirs() -> &'static [ServedRoot] {
     })
 }
 
-/// The fuigo home's credential stores, write-protected under writes-only (R-130 (2)): each as a glob that takes its
+/// The fuigo home's credential stores, write-protected under writes-only: each as a glob that takes its
 /// lock and temp names too, and the file itself when the home cannot be spelled as a glob.
 const FUIGO_HOME_CREDENTIALS: [(&str, &str); 4] = [
     ("auth*", "auth.json"),

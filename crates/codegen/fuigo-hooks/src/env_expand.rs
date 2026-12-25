@@ -167,7 +167,7 @@ fn mask_modifier_forms_with(input: &str, sentinel: &str, dollar_sentinel: &str) 
     out
 }
 
-/// P118 (Astra r1 #1): inside a masked modifier body, a `$`-run of two or more before the first-party name is an
+/// P118: inside a masked modifier body, a `$`-run of two or more before the first-party name is an
 /// escape that must survive shellexpand (which would turn `$$` into `$` and make `${OTHER:-$$FUIGO_API_KEY}` read as a
 /// reference). Each such run becomes `<sentinel>D<n>.` and is restored to its `n` dollars after expansion.
 fn protect_kept_runs(body: &str, sentinel: &str) -> String {
@@ -376,7 +376,7 @@ pub(crate) fn hook_child_env<'a>(
     extra_env: &'a HashMap<String, String>,
     may_name_saved_key: bool,
 ) -> std::borrow::Cow<'a, HashMap<String, String>> {
-    // P118 (Astra r2 #5): a project hook, a plugin hook or an agent's hook is never handed the saved key, whatever its
+    // P118: a project hook, a plugin hook or an agent's hook is never handed the saved key, whatever its
     // strings turned into after parsing and later expansion passes.
     let in_configured = may_name_saved_key && configured.is_some_and(references_first_party_key);
     let in_env = may_name_saved_key && extra_env.values().any(|v| references_first_party_key(v));

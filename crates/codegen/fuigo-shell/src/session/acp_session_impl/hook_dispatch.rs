@@ -863,12 +863,12 @@ impl SessionActor {
         {
             return;
         }
-        // R-45 (b): a command hook that ran, on any event, ran a command outside the tools, so its turn is shell-unknown.
+        // A command hook that ran, on any event, ran a command outside the tools, so its turn is shell-unknown.
         if fuigo_hooks::event::HookEventName::parse_key(event_name)
             .is_some_and(|event| self.ran_command_hook(event, results.iter().copied()))
         {
             let mut s = self.file_state_tracker.shell_snapshots().lock().await;
-            // R-55 (c): bound to the open prompt; between prompts, to the next one.
+            // Bound to the open prompt; between prompts, to the next one.
             if s.turn_open {
                 s.hook_ran_in_turn = true;
             } else {

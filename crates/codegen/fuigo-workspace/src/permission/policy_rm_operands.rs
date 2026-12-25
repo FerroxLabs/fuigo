@@ -489,7 +489,7 @@ fn device_of(cwd: &Path) -> Option<u64> {
 
 /// `job` on its own thread, its answer awaited at most until the decision's filesystem deadline (the read-target
 /// timeout, `manager/mod.rs`, across the whole decision), so a filesystem that does not answer cannot stall the
-/// permission actor; `None` past it (Grok round-4 M, R:169/R:570). A job that times out with (nearly) the whole budget
+/// permission actor; `None` past it. A job that times out with (nearly) the whole budget
 /// starts a [`FS_BACKOFF`] for its cwd's device (round-5 M1, M2; round-6 M1, M2): one that only had a decision's
 /// leftover proves no hang.
 fn off_actor<T: Send + 'static>(cwd: &Path, job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -1118,7 +1118,7 @@ fn home_unset() -> bool {
 /// `~` as bash expands it, as a directory: `HOME`, or when it is unset the user database's home (round-3 R3-8); `None`
 /// when `HOME` is set but empty (`~` is then the empty string, see [`tilde_value`]; round-5: never the database's home).
 /// The database is only read here from what [`prefetch_tilde_users`] looked up off the actor; not looked up (yet, or
-/// in time) means no home, so `~` stays literal (Grok round-4 H).
+/// in time) means no home, so `~` stays literal.
 fn tilde_home() -> Option<PathBuf> {
     match env_home() {
         Some(home) if home.is_empty() => None,
@@ -1649,7 +1649,7 @@ static USER_HOMES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Known>>>
 enum Known {
     /// Kept for the process.
     Home(String),
-    /// No home, or no answer within the budget: not asked again until [`MISS_TTL`] has passed (Grok round-4 M), so a
+    /// No home, or no answer within the budget: not asked again until [`MISS_TTL`] has passed, so a
     /// user created later is still seen (round-3 L3).
     Miss(std::time::Instant),
 }
@@ -1742,7 +1742,7 @@ fn tilde_user_names(policy: &CompiledPolicy, cmd: &str, want_self: bool) -> Vec<
             let name = &after[..after.find('/').unwrap_or(after.len())];
             if login_name(name) && !known(&cache, name) && !names.iter().any(|n| n == name) {
                 names.push(name.to_owned());
-                // Past the cap the current user's own home is still looked up (round-6 Astra H3).
+                // Past the cap the current user's own home is still looked up.
                 if names.len() == USERS_PER_COMMAND {
                     break 'commands;
                 }
@@ -1850,11 +1850,11 @@ pub(crate) async fn prefetch_tilde_users(
 }
 
 /// Most user-database lookups running at once, each on a thread of its own outside the shared blocking pool, so a
-/// stalled user database cannot starve other blocking work (round-5 Astra H). A name past it is not looked up and stays
+/// stalled user database cannot starve other blocking work. A name past it is not looked up and stays
 /// literal for that request; the current user's own lookup always runs (at most one, see [`IN_FLIGHT`]).
 const LOOKUP_THREADS_CAP: usize = 16;
 static LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// The current user's own lookups, counted apart so one never takes one of the [`LOOKUP_THREADS_CAP`] (round-6 Grok L).
+/// The current user's own lookups, counted apart so one never takes one of the [`LOOKUP_THREADS_CAP`].
 static SELF_LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The counter and cap a lookup of `name` runs under.
@@ -1868,7 +1868,7 @@ fn lookup_slots(name: &str) -> (&'static std::sync::atomic::AtomicUsize, usize) 
 
 /// Look each of `names` up on its own lookup thread (one slow name holds no other, round-5 L3), sharing a lookup
 /// already running, waiting at most [`USER_LOOKUP_BUDGET`]; a name still unanswered then is remembered as a miss, so
-/// the next requests do not wait on it again for [`MISS_TTL`] (Grok round-4 M). A name no thread was free for is
+/// the next requests do not wait on it again for [`MISS_TTL`]. A name no thread was free for is
 /// not a miss: nothing was asked.
 async fn prefetch_users(mut names: Vec<String>) {
     if let Ok(cache) = USER_HOMES.lock() {
@@ -2301,7 +2301,7 @@ mod expand_tests {
         assert_eq!(expand_word("~nobody_u50y/x", cwd, None, None), None);
     }
 
-    /// Round-3 L3 and Grok round-4 M: a `~name` the user database does not know is remembered as a miss for
+    /// A `~name` the user database does not know is remembered as a miss for
     /// [`super::MISS_TTL`] (no lookup per request), then looked up again, so a user created later is seen.
     #[cfg(unix)]
     #[test]
@@ -2328,7 +2328,7 @@ mod expand_tests {
         );
     }
 
-    /// Grok round-4 M: a `~name` lookup that times out is remembered as a miss, so the next request does not wait the
+    /// A `~name` lookup that times out is remembered as a miss, so the next request does not wait the
     /// budget on it again: the lookup never ends, the first request waits on it once, the second not at all.
     #[cfg(unix)]
     #[tokio::test]
@@ -2346,7 +2346,7 @@ mod expand_tests {
         assert!(super::IN_FLIGHT.lock().unwrap().contains_key("u50hangttl"));
     }
 
-    /// Grok round-4 H: with `HOME` unset the current user's home comes from the user database off the caller, bounded
+    /// With `HOME` unset the current user's home comes from the user database off the caller, bounded
     /// like `~name`; a database that hangs leaves `~` literal and returns well inside the hang.
     #[cfg(unix)]
     #[tokio::test]
@@ -2367,7 +2367,7 @@ mod expand_tests {
         assert!(super::IN_FLIGHT.lock().unwrap().contains_key(super::SELF));
     }
 
-    /// Astra round-4 H3: `$HOME` is the variable alone (unset: empty, so `"$HOME/secret"` is `/secret`); only `~`
+    /// `$HOME` is the variable alone (unset: empty, so `"$HOME/secret"` is `/secret`); only `~`
     /// takes the user database's home.
     #[test]
     fn dollar_home_never_takes_the_user_database_home() {
@@ -2513,7 +2513,7 @@ mod expand_tests {
         assert!(super::IN_FLIGHT.lock().unwrap().contains_key("u50hangl3"));
     }
 
-    /// Round-6 Astra H3: with `HOME` unset, a command naming more unknown users than the per-command cap still looks
+    /// With `HOME` unset, a command naming more unknown users than the per-command cap still looks
     /// up the current user's own home.
     #[cfg(unix)]
     #[test]
@@ -2531,7 +2531,7 @@ mod expand_tests {
         assert!(names.iter().any(|name| name == super::SELF));
     }
 
-    /// Round-6 Grok L: the current user's own lookup is counted apart, never in the capped shared table.
+    /// The current user's own lookup is counted apart, never in the capped shared table.
     #[test]
     fn the_own_lookup_takes_no_shared_slot() {
         let (running, cap) = super::lookup_slots(super::SELF);
@@ -2558,7 +2558,7 @@ mod expand_tests {
         }
     }
 
-    /// Round-5 Astra H: lookups run on their own threads, never the shared blocking pool, so names whose lookups hang
+    /// Lookups run on their own threads, never the shared blocking pool, so names whose lookups hang
     /// leave `spawn_blocking` free (here a pool of two threads, four hung names).
     #[cfg(unix)]
     #[test]
@@ -2581,7 +2581,7 @@ mod expand_tests {
         });
     }
 
-    /// Round-5 Astra M: a full cache drops its expired misses, so a new name is still remembered.
+    /// A full cache drops its expired misses, so a new name is still remembered.
     #[test]
     fn a_full_cache_evicts_expired_misses() {
         // An instant that old exists only on a host up that long (round-6 L10).
@@ -2788,7 +2788,7 @@ mod budget_tests {
         assert!(ticks <= spent + 16 * 200_000, "{ticks}");
     }
 
-    /// Round-7 Astra H (backstop A, item B): a 2 KiB `HOME` outside the cwd and 20,000 `~/x` operands charge each form
+    /// A 2 KiB `HOME` outside the cwd and 20,000 `~/x` operands charge each form
     /// its expanded bytes before it is built and build none over [`super::FORM_CAP`] (some 40 MB a rank form before).
     #[test]
     fn long_expanded_spellings_are_charged_and_capped() {
@@ -2873,7 +2873,7 @@ mod budget_tests {
         assert_eq!(again, None, "the decision stays out of time");
     }
 
-    /// Round-8 Astra H2: once the decision's clock has tripped, every later `rm` segment returns at once, before the
+    /// Once the decision's clock has tripped, every later `rm` segment returns at once, before the
     /// rule scan: 1,000 more segments under 400 rules take a constant few loop iterations each and no filesystem job.
     #[test]
     fn after_the_backstop_trips_later_segments_do_constant_work() {
@@ -2917,7 +2917,7 @@ mod budget_tests {
         assert_eq!(jobs_after, jobs);
     }
 
-    /// Round-7 Grok L: a full cwd→device map keeps the cwds on a device in backoff, so learning a 1025th cwd does not
+    /// A full cwd→device map keeps the cwds on a device in backoff, so learning a 1025th cwd does not
     /// drop an active backoff.
     #[test]
     fn a_full_device_map_keeps_active_backoffs() {
@@ -3045,7 +3045,7 @@ mod budget_tests {
         assert!(matches!(rc, Some(super::GateDecision::Reject(_))), "{rc:?}");
     }
 
-    /// Round-9 Grok H, settled by measurement: the glob crate's `*` gives up the whole match once a later `*` runs off
+    /// The glob crate's `*` gives up the whole match once a later `*` runs off
     /// the end, so `*a` x25 then `*b` against `rm ` + 24 a's + `b` is linear, not exponential (e^24 calls).
     #[test]
     fn many_star_groups_match_in_linear_time() {
@@ -3070,7 +3070,7 @@ mod budget_tests {
         }
     }
 
-    /// Round-9 Astra H2: with `HOME` /z, deny `rm /z/*` + 30,000 a's + `[b]` against `rm "$HOME/<60,000 a's>"` is some
+    /// With `HOME` /z, deny `rm /z/*` + 30,000 a's + `[b]` against `rm "$HOME/<60,000 a's>"` is some
     /// 9e8 comparisons in one glob match. The match is charged its estimate first, which the budget cannot cover, so it
     /// is skipped: quick, no new-form deny. The 1.0.50 forms still bind.
     #[test]
@@ -3174,7 +3174,7 @@ mod budget_tests {
         assert!(matches!(decided, Some(super::GateDecision::Reject(_))));
     }
 
-    /// Round-6 Astra H2: an operand with a large fold group (here 20,000 spellings and in-cwd paths) under 200 scoped
+    /// An operand with a large fold group (here 20,000 spellings and in-cwd paths) under 200 scoped
     /// rules stops building forms once its work is spent, rather than building every spelling and path per rule.
     #[test]
     fn a_large_fold_group_stops_building_when_spent() {
@@ -3210,7 +3210,7 @@ mod budget_tests {
         assert!(took < Duration::from_secs(120), "{took:?}");
     }
 
-    /// Round-5 Astra H, Grok M: with `HOME` set but empty bash expands `~` to nothing (`rm ~/secret` removes
+    /// With `HOME` set but empty bash expands `~` to nothing (`rm ~/secret` removes
     /// `/secret`), never to the user database's home.
     #[cfg(unix)]
     #[test]

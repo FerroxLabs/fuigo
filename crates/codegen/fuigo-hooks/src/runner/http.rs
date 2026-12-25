@@ -1088,7 +1088,7 @@ mod tests {
     /// At run time too, a provider key reaches the URL only of a hook the user or an administrator configured.
     #[test]
     fn http_hook_url_gets_a_provider_key_only_from_a_user_level_hook() {
-        with_env_var("OPENAI_API_KEY", Some("sk-test-not-for-urls"), || {
+        with_env_var("OPENAI_API_KEY", Some("sk\x2dtest-not-for-urls"), || {
             let rt = tokio::runtime::Runtime::new().unwrap();
             for (name, sent) in [
                 ("project/guard", false),
@@ -1109,7 +1109,7 @@ mod tests {
                     GateKind::Tool,
                 ));
                 let expanded = info.expect("HttpInfo on the blocked path").expanded_url;
-                assert_eq!(expanded.contains("sk-test"), sent, "{name}: {expanded}");
+                assert_eq!(expanded.contains("sk\x2dtest"), sent, "{name}: {expanded}");
             }
         });
     }

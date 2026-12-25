@@ -1,4 +1,4 @@
-//! P166 round 8B (Grok r7, git and metadata findings). Rows are `(command, blocked)`: `blocked` means the protected
+//! P166 round 8B (git and metadata findings). Rows are `(command, blocked)`: `blocked` means the protected
 //! floor must fire, `false` means it must stay silent.
 
 use super::ClassifierSecurityFinding;

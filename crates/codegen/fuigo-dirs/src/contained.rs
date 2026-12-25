@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(read_scoped(&root.join("out.md"), None).unwrap(), "SECRET");
     }
 
-    /// Astra r4 High: the root is pinned at admission. Replacing the whole root folder with a link to an outside
+    /// The root is pinned at admission. Replacing the whole root folder with a link to an outside
     /// tree after that moves every path outside the pinned root, so the read is refused instead of the boundary
     /// moving with the link.
     #[cfg(unix)]
@@ -413,7 +413,7 @@ mod tests {
         assert_eq!(handle_path(&file).unwrap(), resolved);
     }
 
-    /// Astra r4 High: without a handle path the read fails closed instead of re-resolving the pathname.
+    /// Without a handle path the read fails closed instead of re-resolving the pathname.
     #[test]
     fn m5_no_handle_path_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();

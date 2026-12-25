@@ -161,7 +161,7 @@ fn stamp_carries_the_admitted_oauth() {
 
 #[test]
 fn keys_follow_the_scope_directory_not_the_file() {
-    // Fable r2 M1: moving a server between the three project files of one directory keeps its key.
+    // Moving a server between the three project files of one directory keeps its key.
     let dir = tempfile::tempdir().unwrap();
     let toml = DefinitionOrigin::project_dir(dir.path(), &dir.path().join(".fuigo/config.toml"));
     let json = DefinitionOrigin::project_dir(dir.path(), &dir.path().join(".mcp.json"));
@@ -368,7 +368,7 @@ fn r115_nondenial_approval_child() {
     }
 }
 
-/// R-115 (f): a confined session admits an unsaved approval only for a sandbox denial; a full disk or an I/O error is raised.
+/// A confined session admits an unsaved approval only for a sandbox denial; a full disk or an I/O error is raised.
 #[test]
 fn r115_admit_for_session_only_on_a_sandbox_denial() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -420,7 +420,7 @@ fn r100_sandboxed_approval_child() {
     let after = gate(&server);
     assert_eq!(1, after.admitted.len(), "{:?}", after.notices);
     assert!(after.held.is_empty());
-    // R-108 (4): the session UI gets the notice with the admission, not only stderr
+    // The session UI gets the notice with the admission, not only stderr
     assert!(
         after
             .notices

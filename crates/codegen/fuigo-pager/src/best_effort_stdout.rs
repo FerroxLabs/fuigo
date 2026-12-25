@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(hits, vec![1, 5, 7, 8]);
     }
 
-    /// P181 (Grok round): the CLI subcommands that print human output through a writer take it from `display_stdout()`,
+    /// P181: the CLI subcommands that print human output through a writer take it from `display_stdout()`,
     /// which filters the text on a terminal. A bare `stdout()` handle in these files would print a path, branch or server
     /// name unfiltered.
     #[test]

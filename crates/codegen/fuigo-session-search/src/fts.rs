@@ -44,7 +44,7 @@ fn claim_stamp(now_unix: i64, token: &str) -> String {
     format!("{now_unix}:{token}")
 }
 
-/// `text` as the index stores it: through the at-rest layer (S2, Astra r2 N1). Every bind of a stored string (title,
+/// `text` as the index stores it: through the at-rest layer (S2). Every bind of a stored string (title,
 /// content, and the `session_id` and `cwd` keys, Astra code review High 4) goes through here, whatever built the
 /// document; a lookup by `session_id` binds the same transform, so it still finds the row. The cwd filter matches
 /// [`cwd_key`] instead, which does not depend on the process's recorded set.
@@ -102,7 +102,7 @@ pub struct QueryResult {
 /// existing one, or a sibling an older version left looser, is tightened by path. Best effort and Unix only: a
 /// filesystem without modes must not stop search; Windows keeps the folder's ACL.
 ///
-/// An existing database is never opened here (Astra r3): on Unix, closing any descriptor of a file drops every POSIX
+/// An existing database is never opened here: on Unix, closing any descriptor of a file drops every POSIX
 /// lock the process holds on it, which would release the locks of a transaction another connection has open. Only
 /// `create_new` opens, and it fails without opening when the file exists.
 fn prepare_owner_only(db_path: &Path) {
@@ -1796,7 +1796,7 @@ fn p150_session_search_index_files_are_owner_only() {
     assert_eq!(mode(&db), 0o600, "a looser index is tightened");
 }
 
-/// P150 (Astra r3, HIGH): preparing the database must not open and close a live one. On Unix, closing any descriptor
+/// P150 (HIGH): preparing the database must not open and close a live one. On Unix, closing any descriptor
 /// of a file drops every POSIX lock the process holds on it, so a stray open/close would release the locks of an
 /// active SQLite transaction and let another process write into it. Linux open-file-description locks conflict with
 /// those POSIX locks even inside one process, which makes the release observable.

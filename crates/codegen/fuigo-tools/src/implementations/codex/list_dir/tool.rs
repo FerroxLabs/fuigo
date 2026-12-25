@@ -129,7 +129,7 @@ async fn list_dir_slice(
     deny: Option<&crate::util::read_deny::ReadDenyFilter>,
 ) -> Result<Vec<String>, String> {
     let mut entries = Vec::new();
-    // A root that is a symlink into a denied tree is judged by its canonical place too (P198 round 2).
+    // A root that is a symlink into a denied tree is judged by its canonical place too.
     let rooted = deny.map(|d| d.clone().rooted(dir_path));
     collect_entries(
         dir_path,

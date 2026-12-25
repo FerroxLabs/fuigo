@@ -300,7 +300,7 @@ impl ParkFrameHold {
     /// whether to send it or answer it cancelled (see [`RequestGate`]).
     async fn wait_request_allowed(&self, session_id: Option<&str>) -> RequestGate {
         let Some(session_id) = session_id else {
-            // Astra r1 #6: a session-less request waits while a live park holds this connection.
+            // A session-less request waits while a live park holds this connection.
             let mut changes = quiesce::subscribe();
             let mut waited = false;
             while Self::still_held(&self.state.borrow(), None) {
@@ -314,7 +314,7 @@ impl ParkFrameHold {
         let Some(root) = quiesce::parked_root(session_id) else {
             return RequestGate::Send { released: false };
         };
-        // The cancel generation lives in the registry (dropped with the root, Astra r1 #12) so an implicit
+        // The cancel generation lives in the registry (dropped with the root) so an implicit
         // unpark through any connection cancels what this one holds.
         let generation = quiesce::cancel_generation(&root);
         let mut changes = quiesce::subscribe();
@@ -510,7 +510,7 @@ impl<C: acp::Client + 'static> acp::Client for ParkHoldClient<C> {
             return Ok(acp::ExtResponse::new(empty_raw()));
         }
         let session_id = params_session_id(&args.params);
-        // P189 r4 (Astra r3 F5): a reverse MCP call waits on its OWN ticket (its session's park, a parked load's
+        // P189 r4: a reverse MCP call waits on its OWN ticket (its session's park, a parked load's
         // window, its cancellation), not on "any park on this connection". Without a ticket it waits like any
         // session-less request (fail closed). A ticket whose call is over (invoker timeout) is cancelled.
         if let Some(id) = ticket

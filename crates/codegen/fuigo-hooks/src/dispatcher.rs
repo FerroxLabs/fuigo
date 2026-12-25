@@ -4302,7 +4302,7 @@ mod tests {
         assert!(outcome.block.is_none());
     }
 
-    /// R-17: an MCP tool whose own deadline (1 s) passes before the hook's (30 s) is a typed timeout, so a
+    /// An MCP tool whose own deadline (1 s) passes before the hook's (30 s) is a typed timeout, so a
     /// PreModelSwitch hook on it blocks the switch like any other timeout.
     #[tokio::test]
     async fn pre_model_switch_mcp_tool_timeout_blocks() {

@@ -476,7 +476,7 @@ async fn p113_lsp_servers_never_see_fuigo_internal_secrets() {
     }
 }
 
-/// P113 (Astra r2 #4), search children: the search tools' child (`rg`, or a wrapper named by `RG_BIN_PATH`) is
+/// P113, search children: the search tools' child (`rg`, or a wrapper named by `RG_BIN_PATH`) is
 /// prepared by `crate::util::detach_search_command`, the one place all four search tools call; it gets the policy
 /// base environment, so none of Fuigo's own secrets. (With the LSP probe because both share the planted parent.)
 #[cfg(all(test, unix))]

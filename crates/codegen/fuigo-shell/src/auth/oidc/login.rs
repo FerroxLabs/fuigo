@@ -29,7 +29,7 @@ use super::protocol::{
 const AUTH_CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// How long a sign-in error redirect that carries no `state` is held. A redirect with the valid state that arrives in
-/// that window wins; otherwise the held error is shown (review Fable 9). Valid-state callbacks are never delayed.
+/// that window wins; otherwise the held error is shown. Valid-state callbacks are never delayed.
 const STATELESS_ERROR_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Parse user-pasted input into `(code, state)`.
@@ -46,7 +46,7 @@ fn parse_pasted_input(input: &str) -> Result<Callback, OidcError> {
     if let Ok(url) = url::Url::parse(input) {
         let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
         if let Some(code) = params.get("code") {
-            // Only a bare code may omit the state; a pasted callback URL carries it (audit S1-F5)
+            // Only a bare code may omit the state; a pasted callback URL carries it
             let state = params
                 .get("state")
                 .filter(|s| !s.is_empty())
@@ -159,7 +159,7 @@ async fn handle_callback(
     Query(params): Query<HashMap<String, String>>,
 ) -> (StatusCode, Html<String>) {
     // Any local process or web page can send a request to this port. Only the redirect that carries the state this
-    // sign-in issued may end it; anything else gets an error page and the flow keeps listening (audit S1-F5).
+    // sign-in issued may end it; anything else gets an error page and the flow keeps listening.
     if params.get("state").map(String::as_str) != Some(&*expected_state) {
         // A provider error redirect that carries no state at all (some providers omit it) ends the wait with the
         // provider's error rather than a 400 and a CLI left waiting (review L22). A WRONG state is still ignored.
@@ -168,7 +168,7 @@ async fn handle_callback(
                 Err(sanitize_provider_error(&parse_provider_error(&params)));
             let response = callback_response(&result);
             // Hold the error for a short grace period: a callback with the valid state that arrives meanwhile wins
-            // (the receiver is gone by then and this send fails harmlessly) (review Fable 9).
+            // (the receiver is gone by then and this send fails harmlessly).
             tokio::spawn(async move {
                 tokio::time::sleep(stateless_error_grace).await;
                 if tx.try_send(result).is_err() {
@@ -1529,7 +1529,7 @@ mod s1_f5_callback_state_tests {
         assert_eq!(callback.code, "real-code");
     }
 
-    /// Review Fable 9: a stateless error redirect is held for the grace period; a valid-state callback that arrives
+    /// A stateless error redirect is held for the grace period; a valid-state callback that arrives
     /// inside it wins.
     #[tokio::test]
     async fn valid_callback_during_the_grace_period_beats_a_stateless_error() {
@@ -1560,7 +1560,7 @@ mod s1_f5_callback_state_tests {
         tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
     }
 
-    /// Review Fable 9: a stateless error with nothing else behind it still surfaces, but only after the grace period.
+    /// A stateless error with nothing else behind it still surfaces, but only after the grace period.
     #[tokio::test]
     async fn stateless_error_alone_surfaces_after_the_grace_period() {
         let grace = std::time::Duration::from_millis(800);
@@ -1590,7 +1590,7 @@ mod s1_f5_callback_state_tests {
         assert!(format!("{:#}", outcome.unwrap_err()).contains("access_denied"));
     }
 
-    /// Review Fable 9: a valid-state callback (success or error) is handled at once, whatever the grace period.
+    /// A valid-state callback (success or error) is handled at once, whatever the grace period.
     #[tokio::test]
     async fn valid_state_callbacks_are_not_delayed_by_the_grace_period() {
         for query in [

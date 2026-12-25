@@ -1219,11 +1219,11 @@ pub enum PermissionModePersist {
     /// Shift+Tab on an existing session: a failed save is handled like `BestEffort`, but a change the leader refuses for the
     /// session (this window does not own it) puts the window back in this canonical mode.
     Cycle(&'static str),
-    /// R-152 (Fable R7 M1): put the saved default back to the effect's canonical, only while the file still holds this
+    /// Put the saved default back to the effect's canonical, only while the file still holds this
     /// (looser) value a confirm did not apply. Not a mode change: it supersedes nothing and writes no window request.
     Restore(&'static str),
 }
-/// F3-SNAP-14 (R-112): the state a permission mode change replaced, taken before its optimistic apply. The window's
+/// The state a permission mode change replaced, taken before its optimistic apply. The window's
 /// default for `/new` and a tab's own mode are separate values: a refused or unsaved change restores the default only from
 /// here and the tab only from its own rollback, whichever tab is in view, and never derives one from the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1235,7 +1235,7 @@ pub struct PermissionModeSnapshot {
     /// The window default: `default_yolo` and the canonical `ui.permission_mode` mirror.
     pub default_yolo: bool,
     pub window_mode: Option<&'static str>,
-    /// R-146 (1): the mode change this snapshot was taken for; its result settles only this request.
+    /// The mode change this snapshot was taken for; its result settles only this request.
     pub request: u64,
 }
 impl PermissionModeSnapshot {
@@ -1248,7 +1248,7 @@ impl PermissionModeSnapshot {
         }
     }
 }
-/// R-124 (2): every way a permission mode save can end. Only `Saved` (saved as the default and sent to the session)
+/// Every way a permission mode save can end. Only `Saved` (saved as the default and sent to the session)
 /// confirms the change; each other result goes back to the last confirmed state.
 #[derive(Debug)]
 pub enum PermissionModeResult {
@@ -1270,7 +1270,7 @@ pub enum PermissionModeResult {
         rollback: &'static str,
         before: PermissionModeSnapshot,
     },
-    /// R-140 (Astra R5 H2): the session was not told, so the change is not confirmed (R-154: a loosening is then not
+    /// The session was not told, so the change is not confirmed (a loosening is then not
     /// saved either; a tightening already was).
     NotNotified {
         rollback: &'static str,
@@ -1281,7 +1281,7 @@ pub enum PermissionModeResult {
     BestEffortSaveFailed {
         error: crate::config_write_queue::WriteFailure,
     },
-    /// R-152 (Fable R7 M3): a later change on the tab was asked for first, so this loosening was neither saved nor sent.
+    /// A later change on the tab was asked for first, so this loosening was neither saved nor sent.
     Superseded,
 }
 impl PermissionModeResult {
@@ -1339,7 +1339,7 @@ impl PermissionModeResult {
         }
     }
 }
-/// R-117: the LAST CONFIRMED mode state while permission mode changes are in flight. A change that was refused or could
+/// The LAST CONFIRMED mode state while permission mode changes are in flight. A change that was refused or could
 /// not be saved goes back to what the leader last acknowledged, never to the optimistic state another in-flight change
 /// left behind. Changes are counted when their effect leaves `dispatch` and settled by the result the save task returns.
 #[derive(Debug, Default)]
@@ -1350,15 +1350,15 @@ pub struct ConfirmedModes {
     window: Option<(bool, Option<&'static str>)>,
     /// Each tab with a change in flight: its confirmed mode and restore provenance.
     tabs: std::collections::HashMap<AgentId, (&'static str, bool)>,
-    /// R-150 (5), Fable R6 M3: the latest request whose window default applied (at once, or on its confirm).
-    /// R-154: shared with the save tasks, which check it inside the config edit.
+    /// The latest request whose window default applied (at once, or on its confirm).
+    /// Shared with the save tasks, which check it inside the config edit.
     window_request: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// R-154: shared with the save tasks.
+    /// Shared with the save tasks.
     saves: SharedModeSaves,
 }
 /// [`ModeSaves`], shared with the save tasks.
 pub type SharedModeSaves = std::sync::Arc<std::sync::Mutex<ModeSaves>>;
-/// R-154: what the event loop and the permission mode save tasks tell each other.
+/// What the event loop and the permission mode save tasks tell each other.
 #[derive(Debug, Default)]
 pub struct ModeSaves {
     /// The window default as last tightened with no save, and the request id asked before which it counts.
@@ -1402,22 +1402,22 @@ impl ModeSaves {
     }
 }
 impl ConfirmedModes {
-    /// R-154: the state shared with the save tasks.
+    /// The state shared with the save tasks.
     pub fn saves(&self) -> SharedModeSaves {
         self.saves.clone()
     }
-    /// R-150 (5): change `request` wrote the window default.
+    /// Change `request` wrote the window default.
     pub fn note_window_request(&mut self, request: u64) {
         self.window_request
             .fetch_max(request, std::sync::atomic::Ordering::SeqCst);
     }
-    /// R-150 (5): whether a change asked after `request` has written the window default (even to the same rank).
+    /// Whether a change asked after `request` has written the window default (even to the same rank).
     pub fn window_written_after(&self, request: u64) -> bool {
         self.window_request
             .load(std::sync::atomic::Ordering::SeqCst)
             > request
     }
-    /// R-154: the guard behind [`Self::window_written_after`], for a save task to check right before it writes.
+    /// The guard behind [`Self::window_written_after`], for a save task to check right before it writes.
     pub fn window_guard(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         self.window_request.clone()
     }
@@ -1435,14 +1435,14 @@ impl ConfirmedModes {
     pub fn tracking(&self) -> bool {
         self.inflight > 0
     }
-    /// R-124 (2): the shell reported the mode `tab` runs in (a load or a reconnect); while changes are in flight, that is
+    /// The shell reported the mode `tab` runs in (a load or a reconnect); while changes are in flight, that is
     /// the tab's confirmed mode. The window default is not the shell's to report.
     pub fn report(&mut self, tab: AgentId, mode: &'static str, restored: bool) {
         if self.inflight > 0 {
             self.tabs.insert(tab, (mode, restored));
         }
     }
-    /// Fable R5 Low 1: a change no leader can refuse (Shift+Tab before the session exists) wrote the window default; while
+    /// A change no leader can refuse (Shift+Tab before the session exists) wrote the window default; while
     /// changes are in flight, that is the confirmed window default.
     pub fn note_window(&mut self, default_yolo: bool, window_mode: Option<&'static str>) {
         if self.inflight > 0 {
@@ -1463,7 +1463,7 @@ impl ConfirmedModes {
         }
         self.confirm(tab, canonical, true)
     }
-    /// R-140: `tab` now confirmed in `canonical`; the window default too only when `window` (a loosening's confirm skips a
+    /// `tab` now confirmed in `canonical`; the window default too only when `window` (a loosening's confirm skips a
     /// window default that was tightened since, and a tightening kept after a failed save leaves a waiting window part).
     pub fn confirm(
         &mut self,
@@ -1477,7 +1477,7 @@ impl ConfirmedModes {
         }
         self.finish()
     }
-    /// R-140: a loosening that failed (or was superseded) applied nothing, so it confirms nothing and restores nothing of
+    /// A loosening that failed (or was superseded) applied nothing, so it confirms nothing and restores nothing of
     /// its own; an earlier failure's restore still runs once nothing is in flight.
     pub fn abandon(&mut self) -> Vec<(&'static str, PermissionModeSnapshot)> {
         self.finish()
@@ -1597,7 +1597,7 @@ impl PermissionModeKind {
             _ => None,
         }
     }
-    /// R-140: how much a mode approves without asking, ask < accept-edits < auto < always-approve (`default` asks, like
+    /// How much a mode approves without asking, ask < accept-edits < auto < always-approve (`default` asks, like
     /// `ask`; the pager has no accept-edits, which would rank 1). A change up this order waits for its result.
     pub fn approval_rank(self) -> u8 {
         match self {
@@ -1607,11 +1607,11 @@ impl PermissionModeKind {
         }
     }
 }
-/// R-140: [`PermissionModeKind::approval_rank`] of a canonical string (an unknown one ranks as asking).
+/// [`PermissionModeKind::approval_rank`] of a canonical string (an unknown one ranks as asking).
 pub fn approval_rank(canonical: &str) -> u8 {
     PermissionModeKind::from_canonical(canonical).map_or(0, PermissionModeKind::approval_rank)
 }
-/// R-140: whether a change to `canonical` loosens tab `before.tab` (in `tab_mode`) or the window default; a loosening is
+/// Whether a change to `canonical` loosens tab `before.tab` (in `tab_mode`) or the window default; a loosening is
 /// applied only once it is confirmed, never optimistically.
 pub fn loosens(canonical: &str, tab_mode: &str, before: &PermissionModeSnapshot) -> bool {
     let rank = approval_rank(canonical);
@@ -2317,7 +2317,7 @@ pub enum Effect {
         canonical: &'static str,
         session_id: Option<acp::SessionId>,
         persist: PermissionModePersist,
-        /// What a refused or unsaved change goes back to (R-112).
+        /// What a refused or unsaved change goes back to.
         before: PermissionModeSnapshot,
     },
     /// The new live value is also the value to write.
@@ -3168,7 +3168,7 @@ pub enum TaskResult {
         scheduler_background_loops: Option<bool>,
         /// The load attempt that produced this result; a result of a superseded attempt is ignored.
         attempt: u64,
-        /// F3-SNAP-14 (R-87): the stored approval mode this load applied (`None`: the default or a CLI flag applied).
+        /// The stored approval mode this load applied (`None`: the default or a CLI flag applied).
         restored_permission_mode: Option<PermissionModeKind>,
         /// The shell re-parks a plan review after this load (`_meta["fuigo/planReviewRestoring"]`): hold queued prompts.
         plan_review_restoring: bool,
@@ -4017,21 +4017,21 @@ pub enum TaskResult {
         error: crate::config_write_queue::WriteFailure,
     },
     /// The shared leader predates `fuigo/session/owner_check` (an older version kept running): it cannot say whether this
-    /// window owns the session, so the mode was neither saved nor sent, and the change goes back like a refusal (R-124).
+    /// window owns the session, so the mode was neither saved nor sent, and the change goes back like a refusal.
     PermissionModeNotSavedOldLeader {
         rollback: &'static str,
         before: PermissionModeSnapshot,
     },
     /// A permission mode save task finished: `result` is how it ended, and `tab`'s change to `canonical` is settled
-    /// (R-117, R-124 (2)).
+    /// .
     PermissionModeResolved {
         tab: AgentId,
         canonical: &'static str,
-        /// R-146 (1): the request this result settles ([`PermissionModeSnapshot::request`]).
+        /// The request this result settles ([`PermissionModeSnapshot::request`]).
         request: u64,
-        /// R-140: the change loosened the tab or the window default, so that part was not applied yet.
+        /// The change loosened the tab or the window default, so that part was not applied yet.
         loosening: bool,
-        /// R-140: the change loosened the tab itself (else the tab took it at once).
+        /// The change loosened the tab itself (else the tab took it at once).
         tab_waits: bool,
         result: PermissionModeResult,
     },

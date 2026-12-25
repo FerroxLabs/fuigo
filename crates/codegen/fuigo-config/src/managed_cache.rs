@@ -37,7 +37,7 @@ struct ManagedConfigCache {
     /// As forgeable as the rest of the marker: defeats a passive clock change, not a file edit.
     #[serde(default)]
     rollback_floor: u64,
-    /// The revision floor of the policy identity the last sync applied, also read by older binaries (audit S12-F2).
+    /// The revision floor of the policy identity the last sync applied, also read by older binaries.
     /// A marker without [`Self::revision_floors`] has only this, and it then binds its recorded `principal` alone.
     #[serde(default)]
     highest_revision: u64,

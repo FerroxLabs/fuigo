@@ -529,7 +529,7 @@ mod tests {
             );
         }
 
-        /// R-102: a replayed reply decides its `[Copy]` rows from the parse, not the source estimate, so its first output
+        /// A replayed reply decides its `[Copy]` rows from the parse, not the source estimate, so its first output
         /// already has the row of a fence the estimate misses (inside a blockquote) and the next output does not grow.
         #[test]
         fn r102_replayed_reply_copy_row_is_decided_after_the_parse() {

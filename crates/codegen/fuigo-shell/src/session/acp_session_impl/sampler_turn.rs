@@ -1338,9 +1338,9 @@ impl SessionActor {
         Ok(sampling_client)
     }
 
-    // -----------------------------------------------------------------
+    // --------------------------------------------------------------
     // Sampler-driven turn: per-turn config refresh and failure recovery
-    // -----------------------------------------------------------------
+    // --------------------------------------------------------------
 
     // (See `SamplerFailureRecovery` enum near the bottom of the impl block.)
 
@@ -2352,7 +2352,7 @@ impl SessionActor {
         let request_id_str = request_id.as_str().to_string();
         let collected = {
             let gate_span = region!("turn.sampling_gate", Parent::Inherit);
-            // P189 (Astra r1 #5): re-check the park AFTER the permit, so a park acknowledged while this call
+            // P189: re-check the park AFTER the permit, so a park acknowledged while this call
             // queued for the permit still holds it; give the permit back while waiting for the unpark.
             let _permit = loop {
                 crate::session::quiesce::wait_model_allowed(self.session_info.id.0.as_ref()).await;
@@ -3181,7 +3181,7 @@ impl SessionActor {
     ) -> fuigo_sampling_types::SamplingConfig {
         if let Some(new_cw) = std::num::NonZeroU64::new(cw)
             && self.compaction.context_window_override.is_none()
-            // R-67: only a context-length error can lower a user-selected window.
+            // Only a context-length error can lower a user-selected window.
             && (self.user_window(&cfg).is_none() || compaction::error_names_context_overflow(error))
         {
             let lowered = self.overflow_window(&cfg, new_cw).await;
@@ -3193,7 +3193,7 @@ impl SessionActor {
         cfg
     }
 
-    /// [`Self::context_window_after_overflow`], and one warning when it lowers a window the user set (R-64).
+    /// [`Self::context_window_after_overflow`], and one warning when it lowers a window the user set.
     pub(in crate::session) async fn overflow_window(
         &self,
         cfg: &fuigo_sampling_types::SamplingConfig,
@@ -3228,8 +3228,8 @@ impl SessionActor {
         cfg: &fuigo_sampling_types::SamplingConfig,
         server_window: std::num::NonZeroU64,
     ) -> std::num::NonZeroU64 {
-        // R-54(a): the server's window is a report for the session's pair; the one setter bounds it.
-        // R-64: it only lowers. An overflow is a hard fact, so it also lowers a user's window, for this session.
+        // The server's window is a report for the session's pair; the one setter bounds it.
+        // It only lowers. An overflow is a hard fact, so it also lowers a user's window, for this session.
         let server_window = if self.user_window(cfg).is_some() {
             server_window
         } else {

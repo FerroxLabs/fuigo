@@ -327,7 +327,7 @@ impl SessionActor {
     }
 
     /// Rebuild this session's plugins on `project_trusted` ([`Self::plugins_for_hook_reload`]) and keep them as the session's
-    /// registry, with the verdict they were built on, so every later merge and spawn starts from them (R-435, R-440).
+    /// registry, with the verdict they were built on, so every later merge and spawn starts from them.
     /// A subagent, or a session without a registry handle, keeps the registry it has.
     fn rebuild_plugin_registry(
         &self,
@@ -364,7 +364,7 @@ impl SessionActor {
         }
     }
 
-    /// The trust of some folder changed in this process (R-440): follow the verdict of this session's own folder.
+    /// The trust of some folder changed in this process: follow the verdict of this session's own folder.
     /// The hooks stay loaded after an untrust (the dispatcher skips the folder's), so they are loaded again only when this
     /// session loaded them while its folder was untrusted.
     pub(super) async fn follow_folder_trust(self: &Arc<Self>) {
@@ -1118,7 +1118,7 @@ impl SessionActor {
                     };
                 }
                 let resolved = Self::resolve_path(&self.session_info.cwd, &path);
-                // P169 (Astra r1 #4): a plugin path is a local source; under strictKnownMarketplaces it is refused
+                // P169: a plugin path is a local source; under strictKnownMarketplaces it is refused
                 // before the config write, like a direct install.
                 if let Some(reason) = crate::plugin::direct_install_block_reason(
                     &fuigo_agent::plugins::git_install::InstallSource::Local {
@@ -1164,7 +1164,7 @@ impl SessionActor {
             }
             PluginsAction::Enable { plugin_id } => {
                 // P169: managed marketplace policy refuses before either config write; under a restriction a bare
-                // name is persisted as the one allowed install's full id (Astra r3).
+                // name is persisted as the one allowed install's full id.
                 let target = match crate::plugin::plugin_enable_target(&plugin_id) {
                     Ok(target) => target,
                     Err(reason) => {
@@ -1511,7 +1511,7 @@ impl SessionActor {
     /// A config reload (global or project) or a trust change: the merge runs here, in this actor's order, from its own
     /// seed and plugin registry (see [`crate::session::SessionCommand::ReloadMcpServers`]), on the current trust verdict.
     /// So after an untrust the folder's MCP servers leave the session, the ones waiting for their first use included
-    /// (R-258 (1)). A child only drops what is no longer allowed.
+    /// . A child only drops what is no longer allowed.
     pub(crate) async fn reload_mcp_servers(&self) {
         if self.startup_hints.is_subagent {
             let cwd: &std::path::Path = &self.session_info.cwd_path();
@@ -2393,7 +2393,7 @@ mod u39_plugin_registry_publish_tests {
             .await;
     }
 
-    /// R-17 (g): an agent definition's own hook notes come back with its hooks (for `/hooks` and the session notice),
+    /// An agent definition's own hook notes come back with its hooks (for `/hooks` and the session notice),
     /// under the same gate: an untrusted folder or a plugin agent gets neither.
     #[test]
     fn agent_inline_hook_notes_are_returned() {

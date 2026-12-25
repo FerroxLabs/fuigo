@@ -418,7 +418,7 @@ fn parse_scanned_workflow(path: &Path, script: &str) -> Result<WorkflowMeta, Str
 }
 
 /// Names of bundled workflows that replace a compiled-in workflow without being the bundle updater's own
-/// unedited copy (audit S7-F10). The unedited copy is the normal update channel and is kept quiet.
+/// unedited copy. The unedited copy is the normal update channel and is kept quiet.
 fn unmanaged_shadows(entries: &[RegistryEntry]) -> Vec<String> {
     entries
         .iter()

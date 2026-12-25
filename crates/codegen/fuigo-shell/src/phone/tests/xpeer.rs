@@ -114,9 +114,9 @@ async fn two_links_pair_through_the_relay_with_consent_and_the_typed_code() {
     assert_eq!(on_a[0].machine_id, key_id(&b.key.public()));
     assert_eq!(on_b[0].machine_id, key_id(&a.key.public()));
     assert!(!on_a[0].deliver_without_asking && !on_b[0].deliver_without_asking);
-    // R-456: the store's account, for /remote revoke --peer all.
+    // The store's account, for /remote revoke --peer all.
     assert_eq!(PeerStore::new(a.home.path()).subject().unwrap(), Some(SUB));
-    // R-456: every row with whether it qualifies; another account sees none.
+    // Every row with whether it qualifies; another account sees none.
     let mut store = PeerStore::new(a.home.path());
     let counters = PeerCounters::load(&mut store, &a.key);
     let rows = store.rows(SUB, &counters, &a.key);
@@ -355,7 +355,7 @@ async fn a_stale_pins_refused_knock_never_burns_the_re_pairing() {
     ));
 }
 
-/// R-473: after a revoke the link decides to withdraw its peer role, and before that withdrawal reaches the driver the
+/// After a revoke the link decides to withdraw its peer role, and before that withdrawal reaches the driver the
 /// pager starts an offer on the readiness the driver still holds. The withdrawal never burns that offer: the link
 /// rejoins and the offer answers the other machine. A withdrawal decided while the offer was live still burns it.
 /// This test plays the link, so the order is exact.
@@ -567,7 +567,7 @@ impl Checkpointed {
     }
 }
 
-/// R-475 (1): an offer begun after the link decided to leave the peer role, but before it sent the off, keeps the
+/// An offer begun after the link decided to leave the peer role, but before it sent the off, keeps the
 /// role: the link reads `live` once more right before 17, so the other machine never sees a departure that would fail
 /// its IK1 against the kept offer.
 #[tokio::test]
@@ -604,7 +604,7 @@ async fn an_offer_begun_after_the_withdrawal_decision_keeps_the_role() {
     desk.cancel.cancel();
 }
 
-/// R-475 (2): through the real link loop and driver, an offer begun after the loop last observed `live` off (at the
+/// Through the real link loop and driver, an offer begun after the loop last observed `live` off (at the
 /// off itself) gets the pre-offer id in the withdrawal's `Down`, so the driver keeps it. The link reads the id before
 /// that last `live` read; reading it after turns this red.
 #[tokio::test]
@@ -626,7 +626,7 @@ async fn a_down_carries_the_attempt_id_read_before_the_last_live_read() {
     desk.cancel.cancel();
 }
 
-// --- Leader mode (R-459 (2)) ---
+// --- Leader mode ---
 
 /// The pager's leader bridge, as `P/acp/leader_bridge.rs` runs it: probe, offer service, and while serving pass the
 /// serving directory's packets to the leader and answer the leader's Check and Outbound from that directory.
@@ -897,7 +897,7 @@ async fn with_the_switch_off_the_leader_starts_no_handoff() {
     assert!(crate::peer_inbox::xpeer::serving_directory().is_none());
 }
 
-// --- XP/X2b part A: delivery through the tunnel (W-XPEER §8.2 X2b row; R-457) ---
+// --- XP/X2b part A: delivery through the tunnel (W-XPEER §8.2 X2b row) ---
 
 use crate::peer_inbox::xpeer::RemoteMessage;
 use crate::session::commands::SessionCommand;
@@ -1007,7 +1007,7 @@ async fn the_peer_role_stays_joined_when_the_first_pairing_ends() {
     );
 }
 
-/// R-457 (4): a tunnel hello naming another machine (after a valid KK with a paired pin) is refused: the link closes
+/// A tunnel hello naming another machine (after a valid KK with a paired pin) is refused: the link closes
 /// and no route starts on either side. Kills the "any JSON hello" mutant.
 #[tokio::test]
 async fn a_forged_tunnel_hello_is_refused_and_no_route_starts() {
@@ -1179,7 +1179,7 @@ async fn holding(relay: &fixture::Relay) -> (Driven, Driven, Receiver, RemoteMes
     (a, b, at_b, origin, pair_ref)
 }
 
-/// R-457 (3): a revoke at B blocks even an explicit release at once, not at the link's 5 s reread.
+/// A revoke at B blocks even an explicit release at once, not at the link's 5 s reread.
 #[tokio::test]
 async fn a_revoke_blocks_an_explicit_release_at_once() {
     let _on = force_peer_messaging_for_test(true);
@@ -1222,7 +1222,7 @@ async fn an_unreadable_store_refuses_one_decision_and_the_route_lives_on() {
     assert!(origin.current().is_some(), "the route decides again");
 }
 
-/// R-457 (3): B's choice, turned on and off in its store, shows at once in the message's grant (and moves its
+/// B's choice, turned on and off in its store, shows at once in the message's grant (and moves its
 /// revision), not at the link's 5 s reread.
 #[tokio::test]
 async fn a_choice_change_counts_at_the_next_decision() {
@@ -1283,7 +1283,7 @@ async fn machine_traffic_does_not_wait_for_the_phone_barrier() {
     );
 }
 
-/// R-460 (2): a paired machine that speaks another wire version. The tunnel's first hello fails on both ends (either
+/// A paired machine that speaks another wire version. The tunnel's first hello fails on both ends (either
 /// may be the initiator: the lower machine ID starts), no route starts, and each link's handle lists the pair as
 /// incompatible, for the Machines screen's update guidance.
 #[tokio::test]
@@ -1308,7 +1308,7 @@ async fn another_version_at_the_first_hello_marks_the_pair_incompatible_on_both_
     );
 }
 
-/// R-461: `Handle::online` lists a pair once its route is up (after the tunnel's hellos), drops it when the other
+/// `Handle::online` lists a pair once its route is up (after the tunnel's hellos), drops it when the other
 /// machine's link goes (the relay's 22 ends the tunnel), and drops it when the local pin is gone.
 #[tokio::test]
 async fn online_follows_the_route_up_the_link_drop_and_the_pin() {
@@ -1376,7 +1376,7 @@ async fn a_local_revoke_blocks_the_next_send_at_once() {
     assert_eq!(at_b.state.held_count(), 0, "nothing reached B");
 }
 
-/// R-460 (5): starting a pairing wakes the link loop. With the keepalive pinned at 10 minutes (nothing else wakes
+/// Starting a pairing wakes the link loop. With the keepalive pinned at 10 minutes (nothing else wakes
 /// the loop), an offer joins the peer role (17 [1,1]) and is answered at once, not at the next ping (15 s in
 /// production).
 #[tokio::test]
@@ -1422,7 +1422,7 @@ async fn a_pairing_offer_joins_the_peer_role_without_waiting_for_the_ping() {
     assert_eq!(joins(), 1);
 }
 
-/// R-462 (c): notice, release and drain through a leader. A runs in leader mode; B's messages are held in the leader's
+/// Notice, release and drain through a leader. A runs in leader mode; B's messages are held in the leader's
 /// session for A's human, with A's local label for B. A refusal and a release each send one notice back to B through
 /// A's pager tunnel; the leader's drain delivers the released message. After A revokes B, a message released before
 /// the revoke is not delivered at the next drain: the leader route's own pin reread decides.

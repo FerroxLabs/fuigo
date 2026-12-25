@@ -32,7 +32,7 @@ struct MachineBridge {
     service: Option<CancellationToken>,
     last_request: Option<u64>,
     reported: MachineOwners,
-    /// While serving: the pager-side directory the link's routes land in (R-459 (2)).
+    /// While serving: the pager-side directory the link's routes land in.
     leader: Option<LeaderService>,
 }
 
@@ -154,7 +154,7 @@ async fn forward_outbound_line(
     forward_outbound_line_tracked(leader_tx, cancel, pending, None).await
 }
 
-/// [`forward_outbound_line`] that also records a sent REQUEST in `inflight` (P152, Astra r2 #2). The record is made
+/// [`forward_outbound_line`] that also records a sent REQUEST in `inflight`. The record is made
 /// while the tx lock is held, so it is atomic with the send: the reader's drain at the connection swap (under the same
 /// lock) sees exactly the requests that went to the old connection.
 async fn forward_outbound_line_tracked(
@@ -200,7 +200,7 @@ pub(crate) const STALE_REQUEST_ERROR_MESSAGE: &str =
     "The Fuigo leader restarted before this request reached it, so nothing was sent. Try again.";
 
 /// The JSON-RPC error response for a REQUEST line the writer dropped as stale, or `None` for a notification or a
-/// response (P152, Astra r1 #2). The request never reached any leader; without an answer the caller's `acp_send` would
+/// response. The request never reached any leader; without an answer the caller's `acp_send` would
 /// wait forever and a prompt would vanish with no response and no error. The reader injects this line so the pending
 /// call fails with a message the user can act on.
 fn stale_request_failure_line(line: &str) -> Option<String> {
@@ -217,7 +217,7 @@ fn stale_request_failure_line(line: &str) -> Option<String> {
     )
 }
 
-/// What a request sent to a leader connection that then died gets back instead of silence (P152, Astra r2 #2).
+/// What a request sent to a leader connection that then died gets back instead of silence.
 pub(crate) const LOST_REQUEST_ERROR_MESSAGE: &str = "The connection to the Fuigo leader was lost before this request was answered, \
      so it may not have run. Try again.";
 
@@ -249,7 +249,7 @@ fn lost_request_failure_line(id: &str) -> Option<String> {
     )
 }
 
-/// Requests sent to the current leader connection that it has not answered yet (P152, Astra r2 #2). A request the
+/// Requests sent to the current leader connection that it has not answered yet. A request the
 /// forwarding stage accepted can still die with the connection (the IPC adapter or the socket write fails after the
 /// hand-off); when the connection ends, every such request is answered with an error so its caller fails visibly.
 #[derive(Default)]
@@ -632,7 +632,7 @@ fn bridge_channels_with_owners(
                                     }
                                     None => {
                                         tracing::warn!("Leader connection closed");
-                                        // P152 (Astra r2 #2): the dead connection answers nothing more; fail what it
+                                        // P152: the dead connection answers nothing more; fail what it
                                         // still owed now, so no caller waits forever on a lost prompt.
                                         let mut write_failed = false;
                                         for answer in inflight_r.fail_all() {
@@ -899,7 +899,7 @@ mod tests {
     use super::*;
     use fuigo_acp_lib::acp_send;
 
-    /// R-462 (b): the production bridge loop (`bridge_channels_with_owners`), not a copy, against a real leader with the machine
+    /// The production bridge loop (`bridge_channels_with_owners`), not a copy, against a real leader with the machine
     /// handoff on. Gate off (this build's machine switch is off): no machine bridge, nothing served. Gate on: the loop
     /// probes and offers service, starts the serving directory on Serve, forwards the link's route to the leader and
     /// answers its Check (the leader holds the route), carries the leader's Outbound to the tunnel, and carries the other
@@ -1072,7 +1072,7 @@ mod tests {
 
     const OLD_LEADER_LINE: &str = r#"{"jsonrpc":"2.0","method":"fuigo/leader/version_mismatch","params":{"clientVersion":"0.1.157","leaderVersion":"0.1.150"}}"#;
 
-    /// P152 (Astra r1 #2): a request the writer drops as stale is answered with an error for the same id, so the
+    /// P152: a request the writer drops as stale is answered with an error for the same id, so the
     /// caller's `acp_send` fails visibly; notifications and responses get nothing.
     #[test]
     fn stale_request_failure_line_answers_requests_only() {
@@ -1127,7 +1127,7 @@ mod tests {
         }
     }
 
-    /// P152 (Astra r2 #2): a request the forwarding stage accepted is recorded until the leader answers it; when the
+    /// P152: a request the forwarding stage accepted is recorded until the leader answers it; when the
     /// connection dies, every unanswered request gets an error for its own id, once.
     #[tokio::test]
     async fn unanswered_requests_are_failed_when_the_connection_dies() {

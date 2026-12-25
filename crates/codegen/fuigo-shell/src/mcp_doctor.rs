@@ -848,7 +848,7 @@ pub async fn login(
 }
 
 /// Drop the tool cache of the server `name` just removed from `config_path`, the user's `config.toml` or a project's
-/// `<dir>/.fuigo/config.toml` (R-131 (5)). Every home source shares one key; at worst that costs one cache miss.
+/// `<dir>/.fuigo/config.toml`. Every home source shares one key; at worst that costs one cache miss.
 pub fn forget_cached_tools(config_path: &Path, name: &str) {
     use mcp_approvals::DefinitionOrigin;
     let origin = if config_path == crate::util::config::user_config_path() {
@@ -1270,7 +1270,7 @@ for line in sys.stdin:
         for refusal in rig.both_refusals("repo").await {
             assert_eq!(refusal.label, "folder untrusted");
         }
-        // R-180 (3): the user's own server named like a sanitized project name is refused, as in a session.
+        // The user's own server named like a sanitized project name is refused, as in a session.
         std::fs::write(
             project.join("config.toml"),
             [rig.definition("repo"), rig.definition("\"re.po\"")].concat(),
@@ -1297,7 +1297,7 @@ for line in sys.stdin:
         ]
     }
 
-    /// R-180 (2): a vendor source the user turned off is off for both commands, which name the setting; doctor still
+    /// A vendor source the user turned off is off for both commands, which name the setting; doctor still
     /// shows its servers.
     #[cfg(unix)]
     #[tokio::test]
@@ -1341,7 +1341,7 @@ for line in sys.stdin:
         assert!(report.servers[0].healthy, "doctor shows everything");
     }
 
-    /// R-180 (2): the sign-in of a plugin's server does not pick up the OAuth client of a same-named `~/.claude.json`
+    /// The sign-in of a plugin's server does not pick up the OAuth client of a same-named `~/.claude.json`
     /// server when that source is off.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
@@ -1460,12 +1460,12 @@ for line in sys.stdin:
             .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
             .count();
         assert_eq!(asides, 1);
-        // R-175: the failed browser is logged, the sign-in URL is not.
+        // The failed browser is logged, the sign-in URL is not.
         let log = std::fs::read_to_string(&log).unwrap();
         let shown = shown.lock().unwrap();
         assert_eq!(shown.len(), 1);
         assert!(log.contains("Failed to open browser for MCP OAuth"));
-        // R-180 (5): an automatic re-sign-in shows no URL, so the warning says where to get one.
+        // An automatic re-sign-in shows no URL, so the warning says where to get one.
         assert!(log.contains("`fuigo mcp login fx`") && log.contains("/mcps"));
         assert!(!log.contains(&shown[0]), "the sign-in URL is logged");
     }

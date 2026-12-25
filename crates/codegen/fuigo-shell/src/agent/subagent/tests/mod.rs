@@ -713,7 +713,7 @@ fn subagent_bypass_permission_mode_gated_by_policy_pin() {
             PermissionMode::Default,
         );
 }
-/// audit S7-F8: a bypass child under an asking parent produces a notice; nothing else does.
+/// A bypass child under an asking parent produces a notice; nothing else does.
 #[test]
 fn subagent_bypass_under_asking_parent_produces_a_notice() {
     use fuigo_agent::config::PermissionMode;
@@ -907,7 +907,7 @@ pub(crate) fn commands_of_completed_run(
     present_child_completion(completion, &gateway, true);
     std::iter::from_fn(|| parent_cmd_rx.try_recv().ok()).collect()
 }
-/// R-177: a completion is presented on the worker pool, so a wake can rebind the child first. The finish notice still names
+/// A completion is presented on the worker pool, so a wake can rebind the child first. The finish notice still names
 /// the run that finished.
 #[test]
 fn a_finish_notice_sent_after_a_wake_names_the_run_that_finished() {

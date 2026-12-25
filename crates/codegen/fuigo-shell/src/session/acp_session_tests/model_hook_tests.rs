@@ -210,7 +210,7 @@ async fn a_timed_out_agent_hook_cancels_its_child() {
         .await;
 }
 
-/// R-232: hook agents take no subagent slot, so what bounds them is that one dispatch, and so one tool call, has at most
+/// Hook agents take no subagent slot, so what bounds them is that one dispatch, and so one tool call, has at most
 /// one running, however many hooks it has.
 #[tokio::test(flavor = "current_thread")]
 async fn one_dispatch_runs_one_hook_agent_at_a_time() {
@@ -517,7 +517,7 @@ fn a_project_config_cannot_set_the_prompt_model() {
     assert_eq!(prompt_model().as_deref(), Some("mine"));
 }
 
-/// R-215: an organization sets the hook model from its managed or requirements file, for the user or the whole machine.
+/// An organization sets the hook model from its managed or requirements file, for the user or the whole machine.
 #[allow(
     clippy::disallowed_methods,
     reason = "managed_config.toml and requirements.toml in test policy directories outside session storage"

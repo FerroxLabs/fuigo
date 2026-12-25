@@ -184,7 +184,7 @@ fn a_key_late_bound_through_a_hook_env_value_is_recorded_too() {
     assert!(!scrubbed.contains(P70A_TEST_KEY), "{scrubbed}");
 }
 
-/// Astra r1 #1: an escaped reference inside another variable's default stays escaped through the hook expander, so
+/// An escaped reference inside another variable's default stays escaped through the hook expander, so
 /// the hook is not taken to name the key (in any tier).
 #[test]
 fn an_escaped_reference_in_a_default_stays_escaped_in_a_hook() {
@@ -215,7 +215,7 @@ fn an_escaped_reference_in_a_default_stays_escaped_in_a_hook() {
     }
 }
 
-/// Astra r1 #5: a project or plugin hook cannot build a reference out of an alias (`${D}FUIGO_API_KEY`, `D = "$"`).
+/// A project or plugin hook cannot build a reference out of an alias (`${D}FUIGO_API_KEY`, `D = "$"`).
 #[test]
 fn a_project_hook_cannot_build_a_reference_from_an_alias() {
     install_p70a_key_resolver();
@@ -235,7 +235,7 @@ fn a_project_hook_cannot_build_a_reference_from_an_alias() {
     );
 }
 
-/// Astra r2 #1: ordinary modifier text that merely looks like the old marker never reaches the restorer's arithmetic.
+/// Ordinary modifier text that merely looks like the old marker never reaches the restorer's arithmetic.
 #[test]
 fn a_modifier_body_that_looks_like_a_marker_does_not_panic() {
     let json = hook_json("echo ${D18446744073709551615.}", serde_json::json!({}));
@@ -248,7 +248,7 @@ fn a_modifier_body_that_looks_like_a_marker_does_not_panic() {
     );
 }
 
-/// Astra r2 #5: a project, plugin or agent hook is never handed the saved key, whatever its strings became.
+/// A project, plugin or agent hook is never handed the saved key, whatever its strings became.
 #[test]
 fn the_runner_never_binds_the_key_into_a_project_or_plugin_hook() {
     install_p70a_key_resolver();
@@ -259,7 +259,7 @@ fn the_runner_never_binds_the_key_into_a_project_or_plugin_hook() {
     assert!(!env["TOKEN"].contains(P70A_TEST_KEY), "{:?}", env["TOKEN"]);
 }
 
-/// Astra r3 R2-6: a source the caller classed as global that sits under `$FUIGO_HOME/worktrees` (or `plugins`) is a
+/// A source the caller classed as global that sits under `$FUIGO_HOME/worktrees` (or `plugins`) is a
 /// project's, not the user's; `$FUIGO_HOME/hooks` is the control and keeps naming the key.
 #[cfg(unix)]
 #[test]

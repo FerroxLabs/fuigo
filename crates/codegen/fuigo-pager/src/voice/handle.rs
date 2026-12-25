@@ -18,7 +18,7 @@ pub(crate) fn combine_prompt_with_voice_text(existing: &str, text: &str) -> Stri
 }
 
 /// What dictation may put into a blank draft.
-/// Fuigo runs a line that starts with a slash or the shell prefix, or is an exit word, so speech never lands in that form (R-426).
+/// Fuigo runs a line that starts with a slash or the shell prefix, or is an exit word, so speech never lands in that form.
 fn spoken_text_for_blank_draft(text: &str) -> String {
     let words = text
         .trim_start_matches(|c: char| c.is_whitespace() || c == '/' || c == '!')
@@ -49,7 +49,7 @@ fn append_voice_text_to_prompt(
         let existing = prompt.text();
         let cursor = prompt.cursor();
         let blank = existing.trim().is_empty();
-        // Image chips are chrome: a draft of only chips is cleaned like a blank one, but the chips stay (R-426).
+        // Image chips are chrome: a draft of only chips is cleaned like a blank one, but the chips stay.
         let text = if blank || prompt.text_without_image_chips().trim().is_empty() {
             spoken_text_for_blank_draft(text)
         } else {

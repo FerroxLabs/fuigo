@@ -1339,7 +1339,7 @@ fn a_command_hook_of_any_session_is_not_a_changed_protected_file() {
     five.integrity_arm(&r);
     #[cfg(unix)]
     {
-        // Arming made the run folder (R-430); take it away, then plant the link.
+        // Arming made the run folder; take it away, then plant the link.
         std::fs::remove_dir(&run_dir).unwrap();
         std::os::unix::fs::symlink(cwd.path(), &run_dir).unwrap();
         assert_eq!(
@@ -1453,7 +1453,7 @@ fn the_run_folder_is_no_change_with_production_roots_below_the_default_home() {
     assert!(held_integrity(&three, "p5"));
 }
 
-/// R-430: the run folder is left out by the REAL path of the listed folder, once per listing.
+/// The run folder is left out by the REAL path of the listed folder, once per listing.
 #[cfg(unix)]
 #[test]
 fn only_a_listing_whose_real_path_is_the_fuigo_hooks_folder_leaves_out_the_run_folder() {

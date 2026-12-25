@@ -564,7 +564,7 @@ impl MvpAgent {
     }
     /// Admit client servers and merge local / plugin / client sources.
     ///
-    /// The plugins are the session's own (R-440): those of `resident`, or a set built for `cwd`, which is returned for the
+    /// The plugins are the session's own: those of `resident`, or a set built for `cwd`, which is returned for the
     /// spawn. The process-wide registry is ensured first for what has no session.
     pub(super) async fn resolve_mcp_servers(
         &self,
@@ -2195,7 +2195,7 @@ impl MvpAgent {
             if busy {
                 if let Some(handle) = self.resident_handle(&id) {
                     handle.set_status_line_wanted(false);
-                    // R-449: nobody draws thumbnails now; the next attach decides again.
+                    // Nobody draws thumbnails now; the next attach decides again.
                     handle.set_inline_image_previews_wanted(false);
                 }
                 self.set_session_live_state(&id, SessionLiveState::Working);
@@ -2982,7 +2982,7 @@ impl MvpAgent {
         session_id: &acp::SessionId,
     ) -> acp::SessionModelState {
         let mut state = self.model_state(Some(session_id));
-        // The session's `/context-window` selection rides on the current model's meta (R-119: the effective window).
+        // The session's `/context-window` selection rides on the current model's meta (the effective window).
         if let Some(window) = self.effective_window_selection(session_id).await
             && let Some(info) = state
                 .available_models
@@ -2996,8 +2996,8 @@ impl MvpAgent {
         }
         state
     }
-    /// R-119 (Fable M3): the window selection the client is told. The stored selection is kept, but the client sees the
-    /// session's effective window (the actor's `effective_window`). R-127 (a): that window also when the row does not
+    /// The window selection the client is told. The stored selection is kept, but the client sees the
+    /// session's effective window (the actor's `effective_window`). that window also when the row does not
     /// list the selection and the row's own window applies.
     pub(crate) async fn effective_window_selection(&self, session_id: &acp::SessionId) -> Option<std::num::NonZeroU64> {
         let handle = self.resident_handle(session_id)?;
@@ -3771,7 +3771,7 @@ impl MvpAgent {
             false,
         )
     }
-    /// Whether the requesting client draws MCP image thumbnails (R-449). Session `_meta` first, as above. A request a
+    /// Whether the requesting client draws MCP image thumbnails. Session `_meta` first, as above. A request a
     /// leader forwarded (it carries the leader's connection id) is decided by its session `_meta` alone: the leader stamps
     /// `clientInlineImagePreviews` only when a client on the session draws them, and the process `initialize` belongs
     /// to whichever client started the leader.
@@ -3993,7 +3993,7 @@ impl MvpAgent {
             .into_iter()
             .flatten()
             .any(|m| m.get("fuigo/permissionPrompts").and_then(|v| v.as_bool()) == Some(true));
-        // F3-SNAP-14 (R-106): a TUI launched with a mode flag says so in the session meta; a headless one in its overrides.
+        // A TUI launched with a mode flag says so in the session meta; a headless one in its overrides.
         let explicit_permission_mode = session_meta
             .and_then(|m| m.get(super::session_setup::PERMISSION_MODE_FROM_CLI_META))
             .and_then(|v| v.as_bool())
@@ -4273,7 +4273,7 @@ impl MvpAgent {
             fuigo_agent::config::ModelOverride::Override(id) => {
                 let mid = acp::ModelId::new(Arc::from(id.as_str()));
                 match self.resolve_model_id(&mid) {
-                    // P169 (Astra r1 #5): a fleet `allowed_models` pin binds agent profiles too.
+                    // P169: a fleet `allowed_models` pin binds agent profiles too.
                     Ok(entry)
                         if !entry.info.user_selectable
                             && crate::agent::models::effective_allowlist(&self.cfg.borrow())
@@ -4636,7 +4636,7 @@ impl MvpAgent {
             let _ = persistence
                 .tx
                 .send(crate::session::persistence::PersistenceMsg::CurrentModel {
-                    // R-234: never the one that stands in: the file has the model asked for.
+                    // Never the one that stands in: the file has the model asked for.
                     model_id: (!self.stands_in(&session_info.id)).then_some(saved_model_id),
                     agent_name: Some(agent_definition.name.clone()),
                     reasoning_effort: reasoning_effort_to_persist,

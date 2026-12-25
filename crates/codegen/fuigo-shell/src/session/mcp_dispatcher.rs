@@ -882,7 +882,7 @@ mod tests {
             .await;
     }
 
-    /// R-137 (1): a burst of `tools/list_changed` for one server asks for exactly one re-list of that server, other
+    /// A burst of `tools/list_changed` for one server asks for exactly one re-list of that server, other
     /// kinds ask for none, and it works with auto-restart off (`restart_actions = None`).
     #[tokio::test(start_paused = true, flavor = "current_thread")]
     async fn tools_changed_burst_requests_one_relist() {

@@ -373,9 +373,9 @@ async fn attempt_auth_recovery(
 }
 /// Internal function that runs the reconnection loop.
 /// The HTTP CONNECT proxy for the relay's destination (`resolve` is `proxy::resolve_proxy_for_host` in production),
-/// logged once when there is one. P70a (Astra r4): a proxy URL taken from `HTTPS_PROXY` may carry a user name and
+/// logged once when there is one. P70a: a proxy URL taken from `HTTPS_PROXY` may carry a user name and
 /// password (`http://alice:secret@proxy:3128`), so the log line prints only the address the tunnel dials (P113,
-/// Astra r1 #5: `redact_url` kept a password holding an unencoded `/` as a path); the URL returned for the
+/// `redact_url` kept a password holding an unencoded `/` as a path); the URL returned for the
 /// connection is unchanged.
 pub(super) fn relay_proxy_for(
     ws_url: &str,
@@ -2947,7 +2947,7 @@ mod tests {
             assert_eq!(&got, want, "{url}");
         }
     }
-    // ===== P81 (Astra round 1): cloud-environment owners, value kinds, raw values, the writer after a dropped frame =====
+    // ===== P81: cloud-environment owners, value kinds, raw values, the writer after a dropped frame =====
 
     /// The cloud-environment responses, built from the REAL wire types exactly as `acp_agent.rs` builds them
     /// (`json!({ "environments": resp.environments })`, `json!({ "environment": resp.environment })`), with what a relay
@@ -3003,7 +3003,7 @@ mod tests {
             ("create / update", one.clone(), withheld(&one)),
         ]
     }
-    /// P81 hostile (Astra round 1, HIGH): the cloud-environment responses name the owning account and team; a relay
+    /// P81 hostile: the cloud-environment responses name the owning account and team; a relay
     /// that is not FluxRouter-operated does not receive those ids, in any row, and receives everything else.
     #[test]
     fn p81_relay_outbound_frame_withholds_environment_owners_from_a_non_fluxrouter_relay() {
@@ -3108,7 +3108,7 @@ mod tests {
             assert_eq!(relay_outbound_frame(&p77_withheld(), untouched.clone()), untouched);
         }
     }
-    /// P81 (Astra round 1): a withheld account field is withheld whatever JSON value it holds, and everything beside it
+    /// P81: a withheld account field is withheld whatever JSON value it holds, and everything beside it
     /// is written back byte for byte (number spellings, escapes, inner whitespace, nesting deeper than a full parse
     /// allows).
     #[test]
@@ -3175,7 +3175,7 @@ mod tests {
         );
         assert_eq!(sent, frame(""), "only the two account fields are gone");
     }
-    /// P81 (Astra round 1): the writer keeps writing after a frame it did not send (fail closed is per frame).
+    /// P81: the writer keeps writing after a frame it did not send (fail closed is per frame).
     #[tokio::test]
     async fn p81_ws_session_keeps_writing_after_a_frame_it_withheld() {
         let unreadable = r#"[{"result":{"email":"ada@corp.example"}}]"#.to_string();
@@ -3199,7 +3199,7 @@ mod tests {
         let fluxrouter = p81_relay_config("wss://api.fluxrouter.ai/ws/relay").body_identity();
         assert_eq!(p81_relay_receives_n(&fluxrouter, &frames, 4).await, frames);
     }
-    /// P81 (Astra round 1): a machine id that JSON has to escape (a configured `FUIGO_AGENT_ID`) is recognised by its
+    /// P81: a machine id that JSON has to escape (a configured `FUIGO_AGENT_ID`) is recognised by its
     /// value, not by its spelling on the wire.
     #[test]
     fn p81_a_machine_id_that_needs_json_escapes_is_still_replaced() {
@@ -3226,7 +3226,7 @@ mod tests {
             relay_outbound_frame(&identity, p81_initialize_response(&escaped_machine_id()))
         );
     }
-    /// P81 (Astra round 2): three combinations no other fixture has. An `agentId` that is NOT the machine id stays as
+    /// P81: three combinations no other fixture has. An `agentId` that is NOT the machine id stays as
     /// it is even when the same `_meta` loses another field; the account is withheld from a `_meta` whose machine id
     /// was replaced; and the values kept in an environment that lost its owner are written back byte for byte.
     #[test]
@@ -3286,7 +3286,7 @@ mod tests {
 
 #[cfg(test)]
 mod p70a_relay_proxy_log {
-    /// P70a (Astra r4, r5): the relay's proxy resolution (the function `run_relay_loop` calls, with the proxy lookup
+    /// P70a (r5): the relay's proxy resolution (the function `run_relay_loop` calls, with the proxy lookup
     /// injected) logs the proxy host, never the password in its userinfo, and returns the URL unchanged for the
     /// connection.
     #[test]

@@ -162,7 +162,7 @@ where
                 name.to_ascii_uppercase()
             })
         })
-        // P113 r3 (Astra r3 #1): a built-in provider name a config names (an MCP `bearer_token_env_var =
+        // P113 r3: a built-in provider name a config names (an MCP `bearer_token_env_var =
         // "OPENAI_API_KEY"`) is kept too: children are denied it either way, but `!` commands and client terminals,
         // which keep the user's own provider keys, must lose it ([`is_fuigo_secret`]).
         .collect();
@@ -488,7 +488,7 @@ mod u35_winenv_tests {
         assert!(!is_provider_credential("shell"));
     }
 
-    /// u35-winenv r2 (Astra r2 High): on Unix a credential whose name differs from a never-credential
+    /// u35-winenv r2: on Unix a credential whose name differs from a never-credential
     /// name only by a Unicode case alias (`\u{17f}HELL`, `SHELL`) is a DIFFERENT variable. Registering
     /// it must deny it to children; the wide fold must not make it count as `SHELL` and be dropped
     /// (b62b45bfa dropped it, so the secret reached every child). `SHELL` itself still survives. On

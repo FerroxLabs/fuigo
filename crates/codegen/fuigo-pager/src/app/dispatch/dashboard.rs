@@ -24,9 +24,9 @@ use crate::app::cancel_latency::CancelOrigin;
 use agent_client_protocol as acp;
 use fuigo_telemetry::events::CancellationScope;
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Agent Dashboard dispatchers
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Build a `DashboardState` from the persisted layout (pins, reorder, grouping), loading and caching `app.dashboard_persisted` on first use.
 /// Callers use it both to build the real dashboard and to compute the cycle order before the dashboard has been opened.
@@ -2057,7 +2057,7 @@ pub(crate) fn stop_session(app: &mut AppView, id: AgentId) -> Option<Vec<Effect>
 }
 
 /// The cancel core for the phone: the turn of session `id` itself, never a picker in the terminal and never only the
-/// child view that happens to be open (R-441 (2)); the saved preference decides for its subagents, without one they
+/// child view that happens to be open; the saved preference decides for its subagents, without one they
 /// stop too. The terminal's view is left as it is.
 pub(crate) fn cancel_session(app: &mut AppView, id: AgentId) -> Vec<Effect> {
     super::turn::cancel_top_level_turn(app, id, /* ask */ false)

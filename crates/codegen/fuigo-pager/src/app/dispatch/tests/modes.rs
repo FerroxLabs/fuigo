@@ -284,11 +284,11 @@ fn set_plan_mode_mutates_only_active_agent_not_others() {
     );
 }
 
-// ----------------------------------------------------------------
+// -------------------------------------------------------------
 // `set_yolo_mode` dispatcher unit tests (security-relevant)
 //
 // SHELL-owned, but with rollback
-// A disk-write failure or a refusal routes through `roll_back_permission_mode`, which restores the tab and the window default from the change's snapshot (R-112)
+// A disk-write failure or a refusal routes through `roll_back_permission_mode`, which restores the tab and the window default from the change's snapshot
 // The outer setter never re-emits `Effect::PersistPermissionMode` on rollback, so a persistent disk failure does not loop
 //
 // Security invariants the test suite pins:
@@ -308,7 +308,7 @@ fn set_plan_mode_mutates_only_active_agent_not_others() {
 //     - OFF: "✓ Always-approve: off" (standard success format, restoring the safe default)
 //   - Failure toast: "✗ Could not save permission_mode: {error}"
 //     `rollback_permission_mode_reverts_state_no_effect` pins the exact format via `assert_eq!`
-// ----------------------------------------------------------------
+// -------------------------------------------------------------
 
 /// Slash gate sync: both toggles stay offered while modes change; only the auto feature gate suppresses `/auto`.
 #[test]
@@ -1362,7 +1362,7 @@ fn set_yolo_mode_refreshes_open_modal_snapshots() {
     );
 }
 
-// ----------------------------------------------------------------
+// -------------------------------------------------------------
 // Dispatch-layer integration tests for `Action::SetPermissionMode(kind)`
 //
 // The kind enum, the picker outcome layer (which Action gets dispatched), and the effect-routing layer (route fn) are covered elsewhere
@@ -1378,7 +1378,7 @@ fn set_yolo_mode_refreshes_open_modal_snapshots() {
 //   - `permission_mode_toast(kind)` is the dispatched toast for each kind
 //     `Default` toasts "✓ Permission mode: Default", `Ask` toasts "✓ Permission mode: Ask", and `AlwaysApprove` reuses the ⚠ `yolo_toast(true)`
 //   - a failed save restores `current_ui.permission_mode = Some("default")` from the snapshot without re-emitting any Effect
-// ----------------------------------------------------------------
+// -------------------------------------------------------------
 
 #[test]
 fn set_permission_mode_default_overrides_canonical_to_default() {
@@ -2317,7 +2317,7 @@ async fn owner_shift_tab_is_kept_and_saved() {
 }
 
 /// A shared leader older than `fuigo/session/owner_check` (kept running after an upgrade) cannot say who owns the session:
-/// the mode is neither saved nor sent, so it goes back (R-124 (2)), and one toast (once per window) says why and what to do.
+/// the mode is neither saved nor sent, so it goes back, and one toast (once per window) says why and what to do.
 #[tokio::test]
 async fn an_out_of_date_leader_does_not_save_the_mode_and_says_so_once() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -2387,7 +2387,7 @@ fn refused_set_mode_drops_the_optimistic_plan_state() {
     );
 }
 
-/// R-112 (1): the tab a resume of `sid` opens, with the shell reporting it applied `mode`.
+/// The tab a resume of `sid` opens, with the shell reporting it applied `mode`.
 fn resume_reporting(
     app: &mut AppView,
     sid: &str,
@@ -2416,7 +2416,7 @@ fn resume_reporting(
     tab
 }
 
-/// R-112 (1): run the save `effects` asked for against `tx`, as the effect runner does.
+/// Run the save `effects` asked for against `tx`, as the effect runner does.
 async fn save_effect(effects: &[Effect], tx: fuigo_acp_lib::AcpAgentTx) -> TaskResult {
     let (canonical, session_id, persist, before) = effects
         .iter()
@@ -2436,7 +2436,7 @@ async fn save_effect(effects: &[Effect], tx: fuigo_acp_lib::AcpAgentTx) -> TaskR
     .await
 }
 
-/// R-112 (1): FUIGO_HOME in a temp dir, or (`writable` false) a plain file, so saving `ui.permission_mode` fails.
+/// FUIGO_HOME in a temp dir, or (`writable` false) a plain file, so saving `ui.permission_mode` fails.
 fn mode_save_home(writable: bool) -> tempfile::TempDir {
     crate::test_util::require_own_process_for("FUIGO_HOME");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2490,7 +2490,7 @@ async fn refused_or_unsaved_change_on_a_restored_tab_keeps_the_window_default() 
         };
         let result = tracked_save(&effects, tx).await;
         dispatch(Action::TaskComplete(result), &mut app);
-        // R-140: a refusal goes back to the tab's own always-approve; a failed save of a tightening keeps it.
+        // A refusal goes back to the tab's own always-approve; a failed save of a tightening keeps it.
         assert_eq!(
             app.agents[&tab].session.is_yolo(),
             refused,
@@ -2555,7 +2555,7 @@ async fn refused_or_unsaved_change_after_a_tab_switch_keeps_the_window_default()
     }
 }
 
-/// R-117: the result the save task returns for a mode change the dispatch asked for, acknowledged or refused.
+/// The result the save task returns for a mode change the dispatch asked for, acknowledged or refused.
 fn mode_change_result(effects: &[Effect], acknowledged: bool) -> TaskResult {
     use crate::app::actions::PermissionModePersist as P;
     let (canonical, persist, before) = effects
@@ -2594,7 +2594,7 @@ fn mode_change_result(effects: &[Effect], acknowledged: bool) -> TaskResult {
     }
 }
 
-/// R-117: two changes in flight on one tab (Ask to Always-Approve, then to Auto); each result arrives in turn, and the
+/// Two changes in flight on one tab (Ask to Always-Approve, then to Auto); each result arrives in turn, and the
 /// tab and the window end at `expected`, the last CONFIRMED mode, never at the optimistic state the other change left.
 fn overlapping_mode_changes(a_ok: bool, b_ok: bool, b_first: bool, expected: &str) {
     use crate::app::actions::PermissionModeKind as K;
@@ -2645,14 +2645,14 @@ fn overlapping_mode_changes(a_ok: bool, b_ok: bool, b_first: bool, expected: &st
     );
 }
 
-/// R-117: both in-flight changes refused, in either order: the tab is back in the last confirmed mode, Ask.
+/// Both in-flight changes refused, in either order: the tab is back in the last confirmed mode, Ask.
 #[test]
 fn two_refused_overlapping_mode_changes_end_at_the_last_confirmed_mode() {
     overlapping_mode_changes(false, false, false, "ask");
     overlapping_mode_changes(false, false, true, "ask");
 }
 
-/// R-117: one refused, one confirmed, in both orders of the two changes and both orders of their results: the end state
+/// One refused, one confirmed, in both orders of the two changes and both orders of their results: the end state
 /// is the confirmed mode.
 #[test]
 fn one_refused_and_one_confirmed_overlapping_mode_change_end_at_the_confirmed_mode() {
@@ -2662,7 +2662,7 @@ fn one_refused_and_one_confirmed_overlapping_mode_change_end_at_the_confirmed_mo
     overlapping_mode_changes(true, false, true, "always-approve");
 }
 
-/// R-124: run the save `effects` asked for against `tx` through the tracked save task, as the effect runner does.
+/// Run the save `effects` asked for against `tx` through the tracked save task, as the effect runner does.
 async fn tracked_save(effects: &[Effect], tx: fuigo_acp_lib::AcpAgentTx) -> TaskResult {
     let (canonical, session_id, persist, before) = effects
         .iter()
@@ -2701,7 +2701,7 @@ fn new_tab_flags(app: &mut AppView) -> (bool, bool) {
     (next.yolo_mode, next.auto_mode)
 }
 
-/// R-124 (1), Astra and Grok round 4: confirmed Auto on (not restored) tab A and confirmed Ask on tab B; a change on B is
+/// Confirmed Auto on (not restored) tab A and confirmed Ask on tab B; a change on B is
 /// in flight while the user switches to A, then refused (or its save fails). `/new` is Ask, the confirmed window default:
 /// the rollback never re-derives it from the tab in view, and neither does a later tab switch.
 #[tokio::test]
@@ -2760,7 +2760,7 @@ async fn refused_change_after_switching_to_a_confirmed_auto_tab_keeps_the_window
     }
 }
 
-/// R-124 (1): with the window default in Auto and a tab of its own in Ask, Shift+Tab Normal to Plan writes no window mode,
+/// With the window default in Auto and a tab of its own in Ask, Shift+Tab Normal to Plan writes no window mode,
 /// so the tab is not given the window's Auto.
 #[test]
 fn normal_to_plan_does_not_copy_the_window_default_onto_the_tab() {
@@ -2777,7 +2777,7 @@ fn normal_to_plan_does_not_copy_the_window_default_onto_the_tab() {
     assert!(!agent.session.is_auto(), "the tab stays in its own Ask");
 }
 
-/// R-124 (2): how the first of two in-flight changes ends.
+/// How the first of two in-flight changes ends.
 #[derive(Clone, Copy, Debug)]
 enum FirstChangeEnds {
     Refused,
@@ -2786,7 +2786,7 @@ enum FirstChangeEnds {
     OldLeader,
 }
 
-/// R-124 (2), Grok and Astra round 4: from a confirmed Auto, Always-Approve then Ask are in flight. The first ends in
+/// From a confirmed Auto, Always-Approve then Ask are in flight. The first ends in
 /// `ends` and the second is refused, in either order of the results. Neither was confirmed, so the tab, the window default
 /// and `/new` end at Auto, and the session was never told about either change.
 async fn failed_change_and_refusal(ends: FirstChangeEnds, refusal_first: bool) {
@@ -2851,7 +2851,7 @@ async fn failed_change_and_refusal(ends: FirstChangeEnds, refusal_first: bool) {
         "{case}: /new is Auto"
     );
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    // R-154: a loosening is told first, so one whose save then fails is told once more, back to the tab's mode.
+    // A loosening is told first, so one whose save then fails is told once more, back to the tab's mode.
     let told = match ends {
         FirstChangeEnds::SaveFailed | FirstChangeEnds::ShiftTabSaveFailed => 2,
         _ => 0,
@@ -2880,7 +2880,7 @@ async fn every_failed_permission_change_settles_as_failed_in_both_orders() {
     }
 }
 
-/// R-124 (2): a mode the shell reports for a tab (a load or a reconnect) while a change on it is in flight is that tab's
+/// A mode the shell reports for a tab (a load or a reconnect) while a change on it is in flight is that tab's
 /// confirmed mode; the refusal settles back to it, not to the mode before the change.
 #[tokio::test]
 async fn refusal_after_a_shell_report_goes_back_to_the_reported_mode() {
@@ -2905,7 +2905,7 @@ async fn refusal_after_a_shell_report_goes_back_to_the_reported_mode() {
     );
 }
 
-/// R-124 (3), Fable M2: three changes on two tabs in flight. On tab A, Ask to Auto (saved); on tab B, Ask to
+/// Three changes on two tabs in flight. On tab A, Ask to Auto (saved); on tab B, Ask to
 /// Always-Approve (refused, and its result arrives first); on tab A again, Auto to Always-Approve (an out-of-date leader).
 /// Tab A ends in its confirmed Auto, tab B in Ask, and `/new` in Auto, the confirmed window default.
 #[tokio::test]
@@ -2946,7 +2946,7 @@ async fn three_changes_on_two_tabs_end_at_the_confirmed_modes() {
     );
 }
 
-/// R-124 (1): a reload of an existing tab (a restore, a resume into it) carries that tab's own mode, not the window
+/// A reload of an existing tab (a restore, a resume into it) carries that tab's own mode, not the window
 /// default, so an Ask tab under an Auto default is not raised to Auto by its own reload.
 #[test]
 fn a_load_of_an_existing_tab_carries_the_tabs_own_mode() {
@@ -2976,7 +2976,7 @@ fn a_load_of_an_existing_tab_carries_the_tabs_own_mode() {
     );
 }
 
-/// R-140: an agent that allows the owner check but fails every `fuigo/yolo_mode_changed` send (the session is not told).
+/// An agent that allows the owner check but fails every `fuigo/yolo_mode_changed` send (the session is not told).
 fn notify_failing_owner() -> fuigo_acp_lib::AcpAgentTx {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -2999,7 +2999,7 @@ fn notify_failing_owner() -> fuigo_acp_lib::AcpAgentTx {
     tx
 }
 
-/// R-140, Astra R5 H1: a change to more approval waits for its result. `/new` before the refusal takes the confirmed
+/// A change to more approval waits for its result. `/new` before the refusal takes the confirmed
 /// mode, and so does the tab; the refusal then changes nothing.
 #[tokio::test]
 async fn new_tab_during_a_pending_loosening_takes_the_confirmed_mode() {
@@ -3030,7 +3030,7 @@ async fn new_tab_during_a_pending_loosening_takes_the_confirmed_mode() {
     );
 }
 
-/// R-140, Astra R5 H2: the default was saved but the session was not told. The loosening is not confirmed, so it never
+/// The default was saved but the session was not told. The loosening is not confirmed, so it never
 /// applies, and a later refusal cannot restore it either.
 #[tokio::test]
 async fn a_loosening_saved_but_not_told_to_the_session_does_not_apply() {
@@ -3075,7 +3075,7 @@ async fn a_loosening_saved_but_not_told_to_the_session_does_not_apply() {
     assert_eq!(new_tab_flags(&mut app), (false, false), "/new is still Ask");
 }
 
-/// R-140: a tightening applies at once. A restored always-approve tab under an Ask default asks for Auto: the tab is in
+/// A tightening applies at once. A restored always-approve tab under an Ask default asks for Auto: the tab is in
 /// Auto at once, but Ask to Auto loosens the window default, so `/new` stays Ask until the change is confirmed.
 #[tokio::test]
 async fn a_tightening_applies_at_once_and_a_loosened_window_default_waits() {
@@ -3106,7 +3106,7 @@ async fn a_tightening_applies_at_once_and_a_loosened_window_default_waits() {
     );
 }
 
-/// R-140: a tightening whose save fails stays in place with a warning, and the session is still told.
+/// A tightening whose save fails stays in place with a warning, and the session is still told.
 #[tokio::test]
 async fn a_failed_tightening_save_keeps_the_tighter_mode() {
     use crate::app::actions::PermissionModeKind as K;
@@ -3138,7 +3138,7 @@ async fn a_failed_tightening_save_keeps_the_tighter_mode() {
     );
 }
 
-/// R-140: a pending loosening shows "switching" and leaves the tab in its confirmed mode.
+/// A pending loosening shows "switching" and leaves the tab in its confirmed mode.
 #[test]
 fn a_pending_loosening_shows_switching() {
     use crate::app::actions::PermissionModeKind as K;
@@ -3155,7 +3155,7 @@ fn a_pending_loosening_shows_switching() {
     assert!(!agent.session.is_auto(), "still Ask until confirmed");
 }
 
-/// R-140: a split change (the tab tightens, the window default loosens) whose save fails: the tab keeps the tighter
+/// A split change (the tab tightens, the window default loosens) whose save fails: the tab keeps the tighter
 /// mode and the session is told about it, while the window default never moved.
 #[tokio::test]
 async fn a_split_change_whose_save_fails_keeps_the_tab_and_tells_the_session() {
@@ -3187,7 +3187,7 @@ async fn a_split_change_whose_save_fails_keeps_the_tab_and_tells_the_session() {
     );
 }
 
-/// R-140: a refused split change goes back like any refused tightening: the tab returns to its own always-approve
+/// A refused split change goes back like any refused tightening: the tab returns to its own always-approve
 /// (what the session still runs), the window default never moved, and nothing is left waiting.
 #[tokio::test]
 async fn a_refused_split_change_puts_the_tab_back() {
@@ -3265,7 +3265,7 @@ fn queue_one_permission(
     response_rx
 }
 
-/// R-140: always-approve that waits for its result, and is then refused, answers no queued permission.
+/// Always-approve that waits for its result, and is then refused, answers no queued permission.
 #[tokio::test]
 async fn a_pending_or_refused_always_approve_leaves_queued_permissions_alone() {
     use crate::app::actions::PermissionModeKind as K;
@@ -3296,7 +3296,7 @@ async fn a_pending_or_refused_always_approve_leaves_queued_permissions_alone() {
     assert!(rx.try_recv().is_err(), "refused: not answered");
 }
 
-/// R-140: a late confirm of a loosening on tab A does not undo a tightening of the window default made since on tab B
+/// A late confirm of a loosening on tab A does not undo a tightening of the window default made since on tab B
 /// (tighten instant wins); tab A still takes its confirmed mode.
 #[tokio::test]
 async fn a_late_confirm_does_not_loosen_a_window_default_tightened_since() {
@@ -3328,7 +3328,7 @@ async fn a_late_confirm_does_not_loosen_a_window_default_tightened_since() {
     );
 }
 
-/// Fable R5 Low 1: Shift+Tab on a tab whose session does not exist yet is confirmed at once (no leader can refuse it),
+/// Shift+Tab on a tab whose session does not exist yet is confirmed at once (no leader can refuse it),
 /// so a refusal of another tab's change settling later does not undo it.
 #[tokio::test]
 async fn a_pre_session_shift_tab_survives_another_tabs_refusal() {
@@ -3368,7 +3368,7 @@ async fn a_pre_session_shift_tab_survives_another_tabs_refusal() {
     );
 }
 
-/// R-146: a slow leader that answers each `fuigo/session/owner_check` 100 ms late, in order from `refuse` (true refuses),
+/// A slow leader that answers each `fuigo/session/owner_check` 100 ms late, in order from `refuse` (true refuses),
 /// and logs what reached it: "check" on arrival, "answered" on the reply, "told <mode>" for each `yolo_mode_changed`.
 fn slow_scripted_leader(
     refuse: Vec<bool>,
@@ -3427,7 +3427,7 @@ fn slow_scripted_leader(
     (tx, log)
 }
 
-/// R-146: run `effects` through the event loop's effect runner, then dispatch every result as it lands (and run what
+/// Run `effects` through the event loop's effect runner, then dispatch every result as it lands (and run what
 /// those results ask for) until nothing is left.
 async fn run_mode_effects(app: &mut AppView, effects: Vec<Effect>) {
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3440,7 +3440,7 @@ async fn run_mode_effects(app: &mut AppView, effects: Vec<Effect>) {
     }
 }
 
-/// R-146 (1), R-152 (Fable R7 M3): two loosenings on one tab (Auto, then Always-Approve) under a slow leader that
+/// Two loosenings on one tab (Auto, then Always-Approve) under a slow leader that
 /// refuses. Only the newest goes out: the superseded Auto is never checked, saved or sent, the refusal settles the
 /// Always-Approve, and the tab, `/new` and the file stay at the confirmed Ask.
 #[tokio::test]
@@ -3483,8 +3483,8 @@ async fn two_overlapping_loosenings_with_one_refused_settle_one_at_a_time() {
     );
 }
 
-/// R-146 (1), Fable M1: loosen, tighten, loosen on one tab under a slow leader that refuses the third. Each change is
-/// sent only after the one before it settled; the first, superseded by the tightening, is never sent (R-152, Fable R7
+/// Loosen, tighten, loosen on one tab under a slow leader that refuses the third. Each change is
+/// sent only after the one before it settled; the first, superseded by the tightening, is never sent (Fable R7
 /// M3), so the refused third leaves the tab, `/new` and the file at the confirmed Ask.
 #[tokio::test]
 async fn loosen_tighten_loosen_on_one_tab_under_a_slow_leader_ends_at_the_confirmed_mode() {
@@ -3521,8 +3521,8 @@ async fn loosen_tighten_loosen_on_one_tab_under_a_slow_leader_ends_at_the_confir
     assert!(saved.contains("\"ask\""), "the file ends at Ask: {saved}");
 }
 
-/// R-152 (R-146 (3)): a loosening asked before the tab's session exists saves nothing and is held on the tab. Once the
-/// session exists only the newest held request is sent to it (Fable R7 M3), and the tab takes it only when that is
+/// A loosening asked before the tab's session exists saves nothing and is held on the tab. Once the
+/// session exists only the newest held request is sent to it, and the tab takes it only when that is
 /// confirmed. A confirm for a tab that is gone puts the saved default back to the window's confirmed one.
 #[test]
 fn a_held_pre_session_loosening_is_sent_once_the_session_exists() {
@@ -3612,7 +3612,7 @@ fn restores_ask(effects: &[Effect]) -> bool {
     })
 }
 
-/// R-152: run only the permission mode effects of `effects` (and what their results ask for) through the effect runner.
+/// Run only the permission mode effects of `effects` (and what their results ask for) through the effect runner.
 async fn run_mode_only(app: &mut AppView, effects: Vec<Effect>) {
     let effects = effects
         .into_iter()
@@ -3623,8 +3623,8 @@ async fn run_mode_only(app: &mut AppView, effects: Vec<Effect>) {
 
 /// R-152, stop rule: a loosening asked for before the tab has a session saves nothing until it is confirmed. Every way it
 /// ends without a confirm (refused, an old leader, the save failed, a fork that failed before or after the change's
-/// first pass, the tab closed, quit, a load bound the tab) leaves `config.toml` byte-identical (Grok R7 H1-H3, Astra R7
-/// H2, Fable R7 M2), and the tab and `/new` at the confirmed Ask.
+/// first pass, the tab closed, quit, a load bound the tab) leaves `config.toml` byte-identical (Astra R7
+/// H2), and the tab and `/new` at the confirmed Ask.
 #[tokio::test]
 async fn every_unconfirmed_pre_session_loosening_leaves_the_config_byte_identical() {
     use crate::app::actions::PermissionModeKind as K;
@@ -3732,7 +3732,7 @@ async fn every_unconfirmed_pre_session_loosening_leaves_the_config_byte_identica
     }
 }
 
-/// R-152 (Fable R7 M1): a restore is not a mode change. Window Ask; tab A asks for Auto, tab B is set to Ask, tab A asks
+/// A restore is not a mode change. Window Ask; tab A asks for Auto, tab B is set to Ask, tab A asks
 /// for Always-Approve. A's first confirm puts the saved default back; that restore neither drops A's second, still
 /// waiting request nor marks the window rewritten, so A's second confirm applies to the tab and the window.
 #[test]
@@ -3772,7 +3772,7 @@ fn a_restore_does_not_supersede_another_waiting_loosening() {
     assert_eq!(new_tab_flags(&mut app), (true, false));
 }
 
-/// R-152 (Fable R7 M3): under a slow leader, tab A in Ask asks for Always-Approve, and while its owner check is out asks
+/// Under a slow leader, tab A in Ask asks for Always-Approve, and while its owner check is out asks
 /// for Ask. The superseded loosening is never saved or sent: the session is only ever told Ask.
 #[tokio::test]
 async fn a_loosening_superseded_during_its_owner_check_is_never_sent() {
@@ -3813,7 +3813,7 @@ async fn a_loosening_superseded_during_its_owner_check_is_never_sent() {
     assert!(!saved.contains("always-approve"), "{saved}");
 }
 
-/// R-154 (Fable R8 H1, Astra R8 H1, Astra R7 H1): tab A asks for a loosening; another tab then confirms Ask (the file
+/// Tab A asks for a loosening; another tab then confirms Ask (the file
 /// holds it); A's session is not told. Whatever the window default was, nothing of A's change reaches the file.
 #[tokio::test]
 async fn a_loosening_the_session_was_not_told_never_reaches_the_file() {
@@ -3857,7 +3857,7 @@ async fn a_loosening_the_session_was_not_told_never_reaches_the_file() {
     }
 }
 
-/// R-154: a leader that allows every owner check at once and acks each `fuigo/yolo_mode_changed` 100 ms late, logging
+/// A leader that allows every owner check at once and acks each `fuigo/yolo_mode_changed` 100 ms late, logging
 /// "told <mode>" when it arrives.
 fn slow_notify_leader() -> (
     fuigo_acp_lib::AcpAgentTx,
@@ -3893,7 +3893,7 @@ fn slow_notify_leader() -> (
     (tx, log)
 }
 
-/// R-154: wait until `mode` has reached the leader (its ack is still out).
+/// Wait until `mode` has reached the leader (its ack is still out).
 async fn wait_until_told(log: &std::sync::Mutex<Vec<String>>, mode: &str) {
     let told = format!("told {mode}");
     let wait = async {
@@ -3909,7 +3909,7 @@ async fn wait_until_told(log: &std::sync::Mutex<Vec<String>>, mode: &str) {
     }
 }
 
-/// R-154 (Astra R8 H2): tab A in Ask asks for Always-Approve; while its session is being told, A is set to Ask, whose
+/// Tab A in Ask asks for Always-Approve; while its session is being told, A is set to Ask, whose
 /// save then fails. The superseded loosening never writes, so the file keeps the confirmed Ask, and A's session ends in
 /// Ask.
 #[tokio::test]
@@ -3954,7 +3954,7 @@ async fn a_loosening_superseded_before_its_save_never_writes() {
     );
 }
 
-/// R-154 (Astra R8 H3): a loosening to Always-Approve (asked on a resumed tab, or held until the session was created)
+/// A loosening to Always-Approve (asked on a resumed tab, or held until the session was created)
 /// is being told to its session when the app quits. The file keeps the confirmed Ask: a loosening is saved only on the
 /// session's ack.
 #[tokio::test]
@@ -4022,7 +4022,7 @@ async fn quit_while_a_loosening_is_being_told_leaves_the_file_at_the_confirmed_m
     }
 }
 
-/// R-154 (2): tab A in Ask asks for Always-Approve; its session has it, but the save fails. The session is put straight
+/// Tab A in Ask asks for Always-Approve; its session has it, but the save fails. The session is put straight
 /// back to Ask (a tightening), and the tab stays Ask.
 #[tokio::test]
 async fn a_loosening_whose_save_fails_after_the_ack_puts_the_session_back() {
@@ -4049,7 +4049,7 @@ async fn a_loosening_whose_save_fails_after_the_ack_puts_the_session_back() {
     assert!(app.agents[&tab].pending_permission_modes.is_empty());
 }
 
-/// R-154: a load binds `tab` to session `sid`, which runs in Ask.
+/// A load binds `tab` to session `sid`, which runs in Ask.
 fn resume_into(app: &mut AppView, tab: AgentId, sid: &str) {
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
@@ -4073,7 +4073,7 @@ fn resume_into(app: &mut AppView, tab: AgentId, sid: &str) {
     );
 }
 
-/// R-154: window Auto; resumed tab A in Ask asks for Always-Approve. While its session is being told, its window default
+/// Window Auto; resumed tab A in Ask asks for Always-Approve. While its session is being told, its window default
 /// stops applying: another tab sets the window default to Ask, the Auto gate closes, A is closed, or a load binds A to
 /// another session. A's
 /// save never writes the looser value, so a quit right after A's task ends (its result never dispatched) leaves the file
@@ -4143,7 +4143,7 @@ async fn a_loosening_whose_window_default_will_not_apply_never_writes() {
     assert!(written.is_empty(), "config.toml was rewritten: {written:?}");
 }
 
-/// R-154: window and file Always-Approve; resumed tab A in Ask asks for Auto, which tightens the window default at once.
+/// Window and file Always-Approve; resumed tab A in Ask asks for Auto, which tightens the window default at once.
 /// A is closed, or a load binds it to another session, while its session is being told: the tightened default is still
 /// saved, so the file is never left looser than the window default.
 #[tokio::test]
@@ -4190,7 +4190,7 @@ async fn a_void_change_still_saves_the_window_default_it_tightened() {
     }
 }
 
-/// R-154 (Astra R9 M): window and file Always-Approve; a tab (in Ask, or in Always-Approve) asks for Auto, which
+/// Window and file Always-Approve; a tab (in Ask, or in Always-Approve) asks for Auto, which
 /// tightens the window default at once. Before its save writes, the Auto gate tightens the window default to Ask with no
 /// save. The file then gets that Ask: not the Auto, and not left at Always-Approve.
 #[tokio::test]
@@ -4295,7 +4295,7 @@ async fn a_slow_tightening_never_loosens_the_file_another_tab_tightened() {
     );
 }
 
-/// R-154 (Astra R9 H, the residual): a loosening to Always-Approve has written `config.toml` and its result is not
+/// R-154 (the residual): a loosening to Always-Approve has written `config.toml` and its result is not
 /// dispatched yet when its tab closes and the app quits. Quit puts the file back to the confirmed Ask. With the tab still
 /// open the loosening was saved and told, so the file keeps it; quit does not run its confirm.
 #[tokio::test]
@@ -4360,7 +4360,7 @@ async fn quit_after_a_loosening_wrote_puts_it_back_when_its_tab_closed() {
     }
 }
 
-/// R-154: quit waits at most 2 seconds for a started save that does not end.
+/// Quit waits at most 2 seconds for a started save that does not end.
 #[tokio::test]
 async fn quit_waits_at_most_two_seconds_for_a_started_save() {
     let mut app = test_app();
@@ -4377,7 +4377,7 @@ async fn quit_waits_at_most_two_seconds_for_a_started_save() {
     assert!(quit.elapsed() >= std::time::Duration::from_secs(2));
 }
 
-/// R-154 (Fable R8 M1): a held loosening is sent with the window default of the moment it is sent. Window Auto
+/// A held loosening is sent with the window default of the moment it is sent. Window Auto
 /// (confirmed on resumed tab B); session-less tab A asks for Always-Approve (held); a session-less tab C then sets the
 /// window default to Ask; A's session is created and its request sent; B's tightening to Ask is then refused. The
 /// restore puts back the confirmed window default, Ask, never the Auto A's request was asked under.
@@ -4444,7 +4444,7 @@ async fn a_held_loosening_is_sent_with_the_current_window_default() {
     );
 }
 
-/// R-150 (3), Astra R6 H1: a tab's mode change is sent naming that tab's session, so the shell changes only it and
+/// A tab's mode change is sent naming that tab's session, so the shell changes only it and
 /// never a sibling session of the same window.
 #[tokio::test]
 async fn a_mode_change_notice_names_only_its_tabs_session() {
@@ -4500,7 +4500,7 @@ async fn a_mode_change_notice_names_only_its_tabs_session() {
     }
 }
 
-/// R-150 (5), Fable R6 M3: under an Ask window, tab A asks for Always-Approve (it waits); tab B, restored in Auto, is set
+/// Under an Ask window, tab A asks for Always-Approve (it waits); tab B, restored in Auto, is set
 /// to Ask (instant, the same rank as the window). A's later confirm must not raise the window over B's newer Ask, and
 /// the saved default goes back to Ask.
 #[test]
@@ -4929,7 +4929,7 @@ fn mode_requests(effects: &[Effect]) -> Vec<(&'static str, Option<String>, u64)>
         .collect()
 }
 
-/// W-TUI-115 (R-192): the old review is answered `abandoned` and the old session is sent nothing; the new tab, in the same
+/// W-TUI-115: the old review is answered `abandoned` and the old session is sent nothing; the new tab, in the same
 /// folder, gets the plan with the user's comments and notes as its first prompt, verbatim.
 #[test]
 fn clear_context_abandons_the_old_review_and_prompts_only_the_new_tab() {
@@ -5094,7 +5094,7 @@ fn clear_context_opens_no_worktree_question() {
     }
 }
 
-/// W-TUI-115 (R-193): when the new session cannot start, its tab stays in view in Ask with the whole plan in its prompt
+/// W-TUI-115: when the new session cannot start, its tab stays in view in Ask with the whole plan in its prompt
 /// box; nothing is sent or saved, and the old tab's prompt box is not touched.
 #[test]
 fn clear_context_failed_start_keeps_the_plan_in_the_new_tab() {
@@ -5129,7 +5129,7 @@ fn clear_context_failed_start_keeps_the_plan_in_the_new_tab() {
     assert_eq!(app.agents[&AgentId(1)].prompt.text(), queued);
 }
 
-/// R-193: every other tab whose session cannot start is removed as before, and its input goes to the tab then in view.
+/// Every other tab whose session cannot start is removed as before, and its input goes to the tab then in view.
 #[test]
 fn failed_start_of_an_ordinary_new_tab_still_removes_it() {
     let mut app = app_in_mode(crate::app::actions::PermissionModeKind::Ask);
@@ -5249,7 +5249,7 @@ fn plain_approve_key_is_unchanged() {
     assert_eq!(app.agents.len(), 1);
 }
 
-/// R-198 (8): `t` works in either case, and `A`, which Caps Lock sends for `a`, approves here. `n` stays the preview's
+/// `t` works in either case, and `A`, which Caps Lock sends for `a`, approves here. `n` stays the preview's
 /// next search match, and an unarmed `T` is text for the notes.
 #[test]
 fn clear_context_key_is_t_in_either_case_and_capital_a_approves() {
@@ -5298,7 +5298,7 @@ fn old_tab_sends(effects: &[Effect]) -> Vec<&str> {
         .collect()
 }
 
-/// R-199 (1): the user's local queued prompts leave the old tab's queue at once, and their text is in its prompt box in
+/// The user's local queued prompts leave the old tab's queue at once, and their text is in its prompt box in
 /// queue order, after the draft from before the review. Nothing is left to run there, and a message sent there later
 /// sends only itself. A shell command and a shell-mode draft keep their `!`, scheduled prompts and another window's rows
 /// stay queued.
@@ -5360,7 +5360,7 @@ fn clear_context_puts_the_old_tabs_queue_back_in_its_prompt_box() {
     }
 }
 
-/// R-199 (1): with nothing queued, the old tab keeps its draft, its input mode and its transcript, and the review is
+/// With nothing queued, the old tab keeps its draft, its input mode and its transcript, and the review is
 /// answered at once.
 #[test]
 fn clear_context_with_an_empty_queue_changes_nothing_in_the_old_tab() {
@@ -5408,7 +5408,7 @@ fn shell_queue(app: &mut AppView, rows: &[(&str, u64, &str)], running: Option<&s
     from_shell(app, "fuigo/queue/changed", params);
 }
 
-/// A queue update that names what the shell took out for a take-back (R-319 (5): the only evidence a prompt came back).
+/// A queue update that names what the shell took out for a take-back (the only evidence a prompt came back).
 fn shell_queue_withdrawing(
     app: &mut AppView,
     rows: &[(&str, u64, &str)],
@@ -5440,7 +5440,7 @@ fn take_backs(effects: &[Effect]) -> Vec<(&str, u64)> {
         .collect()
 }
 
-/// R-203: rows the shell holds keep the review open. They are asked back once, go to the draft the review keeps once the
+/// Rows the shell holds keep the review open. They are asked back once, go to the draft the review keeps once the
 /// shell's update shows them gone, and only then does the key start the plan. A row that ran or was interjected is not in
 /// the prompt box, one that comes back changed stays queued and is asked for again, and an echo the shell has not listed
 /// yet is not asked for.
@@ -5513,7 +5513,7 @@ fn clear_context_keeps_the_review_open_until_the_shell_gave_the_prompts_back() {
     }
 }
 
-/// R-203: approving in this tab while the shell still holds a prompt it was asked to give back: the text goes to the live
+/// Approving in this tab while the shell still holds a prompt it was asked to give back: the text goes to the live
 /// prompt box when it comes.
 #[test]
 fn a_prompt_given_back_after_the_review_closed_goes_to_the_prompt_box() {
@@ -5532,7 +5532,7 @@ fn a_prompt_given_back_after_the_review_closed_goes_to_the_prompt_box() {
     assert_eq!(app.agents.len(), 1);
 }
 
-/// R-199 (1): the draft and a queued prompt each number their images from 1. Both images stay attached, each to its own
+/// The draft and a queued prompt each number their images from 1. Both images stay attached, each to its own
 /// placeholder.
 #[test]
 fn clear_context_keeps_the_images_of_the_draft_and_of_a_queued_prompt() {
@@ -5580,7 +5580,7 @@ fn clear_context_keeps_the_images_of_the_draft_and_of_a_queued_prompt() {
     assert_eq!(attached, [(1, "image/png"), (2, "image/webp")]);
 }
 
-/// R-198 (2): a plan file that is gone, unreadable or empty keeps the review open and says why; the reviewed text is not
+/// A plan file that is gone, unreadable or empty keeps the review open and says why; the reviewed text is not
 /// sent in its place.
 #[test]
 fn clear_context_with_no_plan_file_to_read_keeps_the_review_open() {
@@ -5611,7 +5611,7 @@ fn clear_context_with_no_plan_file_to_read_keeps_the_review_open() {
     }
 }
 
-/// R-198 (2): a line comment quotes the text that is sent, and one past the end of a shortened file quotes nothing.
+/// A line comment quotes the text that is sent, and one past the end of a shortened file quotes nothing.
 #[test]
 fn clear_context_comments_quote_the_plan_that_is_sent() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -5645,7 +5645,7 @@ fn clear_context_comments_quote_the_plan_that_is_sent() {
     );
 }
 
-/// R-198 (3): a mode picked during the review and not confirmed yet is the one the new tab asks for. The new tab stays in
+/// A mode picked during the review and not confirmed yet is the one the new tab asks for. The new tab stays in
 /// Ask, and the old tab's own request is left as it was.
 #[test]
 fn clear_context_asks_for_the_mode_picked_during_the_review() {
@@ -5701,7 +5701,7 @@ async fn a_launch_flag_mode_is_restored_on_the_tab_and_never_saved() {
     }
 }
 
-/// R-198 (9): while the session is told of a tab-only restore, a second tab tightens, the app quits, or a load binds the
+/// While the session is told of a tab-only restore, a second tab tightens, the app quits, or a load binds the
 /// tab to another session; or it is confirmed. The restore is tab-only when the mode was the plan tab's own (new tab) or
 /// came from a launch flag (plain approval and new tab). The file keeps the Ask it holds, which is also the second
 /// tab's pick.
@@ -5721,7 +5721,7 @@ async fn a_tab_only_restore_never_writes_the_file() {
     }
 }
 
-/// R-198 (9): the plan nudge's jump lowered the window default from a saved Always-Approve, and the plain approval or the
+/// The plan nudge's jump lowered the window default from a saved Always-Approve, and the plain approval or the
 /// new tab puts it back. The tab, the window default and the file stay at Ask until it is saved and the session was told;
 /// a quit or a load that binds the tab meanwhile leaves them there, and a second tab that tightens keeps the window
 /// default and the file there.
@@ -5824,7 +5824,7 @@ async fn restore_through_the_file(
     (saved, tab_mode(&app), window)
 }
 
-/// R-198 (7): `--permission-mode plan` still armed (the reviewing session was loaded) does not put the implementing tab
+/// `--permission-mode plan` still armed (the reviewing session was loaded) does not put the implementing tab
 /// into plan mode.
 #[test]
 fn clear_context_tab_does_not_inherit_an_armed_launch_plan_mode() {
@@ -5859,7 +5859,7 @@ fn history_has(app: &AppView, text: &str) -> bool {
     })
 }
 
-/// R-210: what became of a prompt that was asked back is taken from what the shell says, never from its absence: it is in
+/// What became of a prompt that was asked back is taken from what the shell says, never from its absence: it is in
 /// the prompt box if the shell took it out, and not if it ran, alone or combined. When nobody can tell, its text stays in the
 /// history. An older shell only lists what is queued.
 #[test]
@@ -5910,7 +5910,7 @@ fn a_prompt_that_was_asked_back_runs_or_comes_back_never_both() {
     }
 }
 
-/// R-319 (5): a prompt is known by its queue id, never by its words. One that says the same as a segment of the prompt
+/// A prompt is known by its queue id, never by its words. One that says the same as a segment of the prompt
 /// that is running stays asked for until the shell says it was taken out, and then comes back.
 #[test]
 fn a_queued_prompt_with_the_words_of_a_running_one_is_still_taken_back() {
@@ -5941,7 +5941,7 @@ fn a_queued_prompt_with_the_words_of_a_running_one_is_still_taken_back() {
     assert_eq!(agent.prompt.text(), "continue");
 }
 
-/// R-319 (5): a shell that does not say which prompts it took out never has one put back by the tab: a prompt that
+/// A shell that does not say which prompts it took out never has one put back by the tab: a prompt that
 /// vanished may have run (another client sent it into a goal), so its text stays in the history.
 #[test]
 fn an_older_shell_never_gets_a_prompt_put_back_without_a_withdrawal() {
@@ -5959,7 +5959,7 @@ fn an_older_shell_never_gets_a_prompt_put_back_without_a_withdrawal() {
     assert!(history_has(&app, "implement"));
 }
 
-/// R-210: the connection is lost after a row was asked back. When the replay ends the tab asks again by itself, and the
+/// The connection is lost after a row was asked back. When the replay ends the tab asks again by itself, and the
 /// shell's answer settles it. What ran during the replay, seen in it or live, does not come back.
 #[test]
 fn a_reconnect_neither_loses_nor_doubles_a_prompt_that_was_asked_back() {
@@ -6030,7 +6030,7 @@ fn a_reconnect_neither_loses_nor_doubles_a_prompt_that_was_asked_back() {
                 | "still queued"
                 | "combined during the replay"
         ) {
-            // R-319 (5): a prompt is known by its id alone, so a combined run (text) settles nothing: it is asked again.
+            // A prompt is known by its id alone, so a combined run (text) settles nothing: it is asked again.
             assert_eq!(take_backs(&asks), [("mine", 2)], "{case}: asked again");
         } else {
             assert!(take_backs(&asks).is_empty(), "{case}: settled");
@@ -6054,7 +6054,7 @@ fn a_reconnect_neither_loses_nor_doubles_a_prompt_that_was_asked_back() {
     }
 }
 
-/// R-210: a queued prompt with images stays queued, because the shell's queue gives back only its text; and a tab that moves
+/// A queued prompt with images stays queued, because the shell's queue gives back only its text; and a tab that moves
 /// to another session does not take back what it asked of the old one.
 #[test]
 fn a_prompt_with_images_or_of_another_session_is_not_taken_back() {
@@ -6076,7 +6076,7 @@ fn a_prompt_with_images_or_of_another_session_is_not_taken_back() {
     assert!(history_has(&app, "implement"), "its text is not lost");
 }
 
-/// R-210: a tab that could not start gives its input back, and the images of two joined prompts keep their own numbers.
+/// A tab that could not start gives its input back, and the images of two joined prompts keep their own numbers.
 #[test]
 fn a_failed_start_keeps_the_images_of_joined_prompts_apart() {
     let prompt = |name: &str| {
@@ -6115,7 +6115,7 @@ fn a_failed_start_keeps_the_images_of_joined_prompts_apart() {
     assert_eq!(numbers, [1, 2]);
 }
 
-/// W-TUI-121: a queued prompt the shell holds is asked back by Esc, once. R-319 (5): an update that does not name it as withdrawn
+/// W-TUI-121: a queued prompt the shell holds is asked back by Esc, once. an update that does not name it as withdrawn
 /// puts nothing in the composer.
 #[test]
 fn esc_asks_the_shell_for_the_last_queued_prompt() {
@@ -6142,7 +6142,7 @@ fn esc_asks_the_shell_for_the_last_queued_prompt() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(esc(&mut app), InputOutcome::Changed), "asked once");
-    // R-319 (5): without the shell's withdrawnIds (an older shell) nothing is restored by guessing; the text stays in history.
+    // Without the shell's withdrawnIds (an older shell) nothing is restored by guessing; the text stays in history.
     shell_queue(&mut app, &rows[1..], Some("turn"));
     assert_eq!(app.agents[&AgentId(0)].prompt.text(), "");
     assert!(history_has(&app, "implement"), "its text is not lost");

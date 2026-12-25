@@ -208,7 +208,7 @@ impl fuigo_tool_runtime::Tool for GrepTool {
             _ => cwd,
         };
 
-        // P166 Grok r5 MEDIUM 3 sweep: ripgrep searches a path it is given even when that path is gitignored, so an
+        // Ripgrep searches a path it is given even when that path is gitignored, so an
         // ignored search path (logical or physical) is refused like `read_file` refuses it.
         if let Some(path) = input.path.as_deref().filter(|path| !path.is_empty())
             && crate::implementations::fuigo_build::read_file::tool_path_refused_by_gitignore(
@@ -277,7 +277,7 @@ impl fuigo_tool_runtime::Tool for GrepTool {
                 file_matches: Vec::new(),
             });
         }
-        // P198 round 3: no excludes. With rules, ripgrep prints `--null` records and every denied file is dropped
+        // No excludes. With rules, ripgrep prints `--null` records and every denied file is dropped
         // below (one matcher: the policy's). Cost: ripgrep still reads denied files.
         let mut result_filter = crate::util::rg_json::RgJsonStream::new(
             crate::util::rg_json::RgJsonMode::Pipe,
@@ -326,7 +326,7 @@ impl fuigo_tool_runtime::Tool for GrepTool {
         let status = child.wait().await.ok();
         let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
 
-        // Read rules only (P198 round 4, Part G): ripgrep's stderr names files and is never returned, EXCEPT its OWN
+        // Read rules only (Part G): ripgrep's stderr names files and is never returned, EXCEPT its OWN
         // pattern or flag error (`is_own_error`: exit 2, empty stdout, regex/flag diagnostic), which names no file and is
         // returned as without rules. No allowed output at all is "No files found" whatever the exit code.
         if filtering {
@@ -1373,7 +1373,7 @@ mod tests {
     // The code path (line 189) returns "No files found" and is simple
     // enough to verify by inspection. Documented as a known gap.
 
-    /// P166 Grok r5 MEDIUM 3 sweep: ripgrep searches an explicitly named path even when it is gitignored, so with
+    /// Ripgrep searches an explicitly named path even when it is gitignored, so with
     /// `RespectGitignore` on, an ignored search path (logical or physical) is refused like `read_file` refuses it.
     #[cfg(unix)]
     #[tokio::test]
@@ -1465,7 +1465,7 @@ mod tests {
         .await;
     }
 
-    /// P198 round 4: binary notices, odd names, a failing ripgrep and "nothing denied" through the `--json` records.
+    /// Binary notices, odd names, a failing ripgrep and "nothing denied" through the `--json` records.
     #[cfg(unix)]
     #[tokio::test]
     async fn json_records_hide_denied_files() {
@@ -1509,7 +1509,7 @@ mod tests {
         );
     }
 
-    /// P198 round 3: results are post-filtered by the policy matcher.
+    /// Results are post-filtered by the policy matcher.
     #[cfg(unix)]
     #[tokio::test]
     async fn results_are_post_filtered_by_the_policy_matcher() {
@@ -1519,7 +1519,7 @@ mod tests {
         .await;
     }
 
-    /// P198 round 3: when every match is denied the tool says so, and a denied file is not in the match count.
+    /// When every match is denied the tool says so, and a denied file is not in the match count.
     #[cfg(unix)]
     #[tokio::test]
     async fn denied_matches_are_not_counted() {

@@ -289,7 +289,7 @@ fn policy_source_path_helper_is_name_only() {
     );
 }
 
-/// Astra r1 #7: before a real catalog, a fail-closed pin refuses and a fleet pin refuses an explicit disallowed choice.
+/// Before a real catalog, a fail-closed pin refuses and a fleet pin refuses an explicit disallowed choice.
 #[test]
 fn fleet_pin_is_checked_before_the_catalog_arrives() {
     use crate::agent::models::validate_fleet_pin_pre_catalog;
@@ -312,7 +312,7 @@ fn fleet_pin_is_checked_before_the_catalog_arrives() {
     assert!(validate_fleet_pin_pre_catalog(&cfg, &catalog).is_err());
 }
 
-/// Astra r1 #6: a reasoning-effort route to a model id the fleet pin excludes is not taken.
+/// A reasoning-effort route to a model id the fleet pin excludes is not taken.
 #[test]
 fn effort_routes_obey_the_fleet_pin() {
     use crate::agent::models::effort_route_allowed;
@@ -326,7 +326,7 @@ fn effort_routes_obey_the_fleet_pin() {
     assert!(!effort_route_allowed(&cfg, "alpha-high"));
 }
 
-/// Astra r2: with a real catalog, an explicit choice the catalog does not know is refused under a fleet pin, not
+/// With a real catalog, an explicit choice the catalog does not know is refused under a fleet pin, not
 /// silently replaced.
 #[test]
 fn fleet_pin_refuses_an_unknown_explicit_choice() {
@@ -502,7 +502,7 @@ fn restricted_marketplaces_load_no_unverifiable_plugin_hooks_or_mcp() {
     }
 }
 
-// ---- Round 6 (Grok round-5 HIGH): a fleet `allowed_models` pin binds helper (side-call) sampling ----
+// ---- Round 6: a fleet `allowed_models` pin binds helper (side-call) sampling ----
 
 const HELPER_MODELS: &str = r#"
 [models]

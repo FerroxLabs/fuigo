@@ -37,7 +37,7 @@ describe('edit write path in the extension host', () => {
     assert.ok(ctl.reviewPermission({ toolCall: { toolCallId: id, kind: 'edit' }, options: [{ optionId: 'a', kind: 'allow_once' }] }));
   }
 
-  // Grok R3 #2: does an edit built before a keystroke lands still apply over it? Settled on the real API.
+  // Does an edit built before a keystroke lands still apply over it? Settled on the real API.
   for (const how of ['extension edit', 'type command'] as const) {
     it(`applyEdit refuses a whole-buffer replace when the buffer moved after its version was read (${how})`, async () => {
       const { doc, ed } = await open('one\ntwo\n', 'D');

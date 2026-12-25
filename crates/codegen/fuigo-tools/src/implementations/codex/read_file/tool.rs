@@ -399,7 +399,7 @@ async fn read_one(
             ));
         }
 
-        // P166/S7 parity (Grok r4 MEDIUM 5): `.gitignore` on the logical path and the physical target, as `read_file`.
+        // P166/S7 parity: `.gitignore` on the logical path and the physical target, as `read_file`.
         if let Some(filter) =
             crate::implementations::fuigo_build::read_file::read_gitignore_filter(resources).await
         {
@@ -1237,7 +1237,7 @@ mod tests {
         assert!(read_target_paths(&none).is_empty());
     }
 
-    /// P166 Grok r4 MEDIUM 5 (S7 parity): the codex read tool denies an ignored LOGICAL path, even when its symlink
+    /// The codex read tool denies an ignored LOGICAL path, even when its symlink
     /// resolves outside the repo. Before, it never consulted the gitignore filter at all.
     #[cfg(unix)]
     #[tokio::test]

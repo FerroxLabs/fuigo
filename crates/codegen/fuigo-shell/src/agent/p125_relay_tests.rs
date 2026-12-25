@@ -237,7 +237,7 @@ async fn spawn_recording_relay() -> (std::net::SocketAddr, Arc<std::sync::Mutex<
     (addr, frames)
 }
 
-/// Allowed sync still syncs (Astra r1): an opted-in relay that completes the handshake receives the queued and
+/// Allowed sync still syncs: an opted-in relay that completes the handshake receives the queued and
 /// flushed session notification, not just a connection.
 #[test]
 fn relay_sync_to_an_opted_in_relay_delivers_the_session() {

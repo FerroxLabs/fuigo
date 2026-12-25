@@ -3469,7 +3469,7 @@ mod auto_classifier_boundaries {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                // u35 g14 (Astra r13 H4): `--kubeconfig` loads a configuration file, so a model allow of it asks
+                // u35 g14: `--kubeconfig` loads a configuration file, so a model allow of it asks
                 // (u35_g14_fixed_allow_classifier_asks_for_cargo_build_settings_and_config_options); `--server`
                 // keeps the special surface without one.
                 for cmd in [
@@ -4331,7 +4331,7 @@ async fn auto_mode_injection_env_reaches_classifier_allow() {
             mgr.set_auto_mode(true);
             let (clf, seen) = capturing_classifier(ClassifierVerdict::Allow);
             mgr.set_classifier(Some(clf));
-            // u35 g12 (Astra r11 High; lead decision): a git command whose configuration Fuigo did not read (it
+            // u35 g12 (lead decision): a git command whose configuration Fuigo did not read (it
             // is redirected through `GIT_CONFIG_*`) asks after the model allows it; the user
             // (RecordingClient) rejects. Injection into a program that is not git still follows the model.
             for (cmd, asks) in [
@@ -4394,7 +4394,7 @@ async fn auto_mode_opaque_shell_reaches_classifier_allow() {
                 mgr.set_auto_mode(true);
                 let (clf, seen) = capturing_classifier(ClassifierVerdict::Allow);
                 mgr.set_classifier(Some(clf));
-                // u35 g13 (Astra r12 High): git inside `bash -c` runs where no ambient scan looked, so the model's
+                // u35 g13: git inside `bash -c` runs where no ambient scan looked, so the model's
                 // allow asks (this client rejects at the prompt); the other opaque scripts follow the model.
                 let hidden = "bash -c 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git status'";
                 let d = decide(&mgr, AccessKind::Bash(hidden.into()), tool_call()).await;
@@ -4590,7 +4590,7 @@ async fn protected_creation_floor_gates_mkdir_touch() {
         .await;
 }
 
-/// P166/S5, Astra r1/r2 MEDIUM: ordinary project writes stay unprotected, so an exact grant keeps working.
+/// Ordinary project writes stay unprotected, so an exact grant keeps working.
 /// A relative write resolves against the cwds it can run in (only `cd`s that precede it in its scope);
 /// `DIR/<name>` is a write only when `DIR` is a directory; only an unpinnable `cd` or a contents copy fails closed.
 #[cfg(unix)]
@@ -4605,7 +4605,7 @@ fn protected_write_target_resolution() {
     std::fs::write(cwd.join("src").join("b.rs"), "b").unwrap();
     std::fs::create_dir_all(cwd.join("out")).unwrap();
     std::fs::create_dir_all(cwd.join("payload")).unwrap();
-    // Astra r3: a directory source whose tree holds a protected name.
+    // A directory source whose tree holds a protected name.
     std::fs::create_dir_all(cwd.join("kit").join("nested")).unwrap();
     std::fs::write(cwd.join("kit").join("nested").join(".mcp.json"), "{}").unwrap();
     std::fs::create_dir_all(cwd.join("drop")).unwrap();
@@ -4636,7 +4636,7 @@ fn protected_write_target_resolution() {
         ("cd - && cp a b", Some(R::Sensitive)),
         ("cd \"$DIR\" && cp a b", Some(R::Sensitive)),
         ("pushd src && popd && cp a b", Some(R::Sensitive)),
-        // Astra r3 HIGH: contents copies (GNU -T, BSD trailing slash, SRC/.) and whole-tree copies are judged by
+        // Contents copies (GNU -T, BSD trailing slash, SRC/.) and whole-tree copies are judged by
         // the source tree's names, not failed closed: an ordinary tree copies freely.
         ("cp -rT drop out", Some(R::McpConfig)),
         ("cp -R drop/ out", Some(R::McpConfig)),
@@ -4646,7 +4646,7 @@ fn protected_write_target_resolution() {
         ("cp -r payload/. out/", None),
         ("cp -r src out/", None),
         ("cp -rT src out", None),
-        // Astra r3 MEDIUM: with a parsed `-t DIR` the last operand is a source, not the destination.
+        // With a parsed `-t DIR` the last operand is a source, not the destination.
         ("cp -t out .fuigo/lsp.json", None),
         ("install -oroot -m 644 src/a.rs out/", None),
         // `-oroot` is the owner, so the last operand stays the (protected) destination.
@@ -4654,7 +4654,7 @@ fn protected_write_target_resolution() {
             "install -oroot -m 644 src/a.rs .fuigo/lsp.json",
             Some(R::McpConfig),
         ),
-        // Astra r3 MEDIUM: a command's own redirect runs before its `cd`.
+        // A command's own redirect runs before its `cd`.
         ("cd /etc > cd.log", None),
         ("cd /etc 2> err.log && touch hosts", Some(R::Etc)),
     ] {
@@ -4667,7 +4667,7 @@ fn protected_write_target_resolution() {
     }
 }
 
-/// P166 Grok r4: link-following tree copies, archive/sync/in-place writers, and redirects on compound commands.
+/// Link-following tree copies, archive/sync/in-place writers, and redirects on compound commands.
 /// HIGH 2: `cp -RL` (and macOS `cp -r`) copy a symlinked directory's contents, so the walk follows directory links
 /// (cycle-safe); a plain `cp -R` copies the link itself. HIGH 3: `tar`/`unzip`/`rsync`/`ditto`/`cpio`/`7z`/
 /// `perl -i`/`ruby -i` destinations are write targets; an archive that may write outside them is `Sensitive`.
@@ -4731,7 +4731,7 @@ fn grok_r4_protected_write_targets() {
             Some(R::McpConfig),
         ),
         ("tar -czf .mcp.json src".to_owned(), Some(R::McpConfig)),
-        // Grok r5 MEDIUM 2: an extraction's members are not inspected, so it prompts even into a plain directory.
+        // An extraction's members are not inspected, so it prompts even into a plain directory.
         ("tar -xf p.tar -C out".to_owned(), Some(R::Sensitive)),
         ("tar -xf p.tar".to_owned(), Some(R::Sensitive)),
         ("tar -tf p.tar".to_owned(), None),
@@ -4804,7 +4804,7 @@ fn grok_r4_protected_write_targets() {
     }
 }
 
-/// P166 Grok r4 HIGH 3(a): archive extraction, sync and in-place interpreter edits are file writes, so a broad bash
+/// Archive extraction, sync and in-place interpreter edits are file writes, so a broad bash
 /// grant (`allow_bash_execute`, a prefix grant, sandbox auto-allow) prompts instead of auto-allowing them.
 /// Listing modes write nothing. Interpreter runs (`python3 -c`) stay unfloored by design (receipt: known limit).
 #[test]
@@ -4851,7 +4851,7 @@ fn grok_r4_archive_and_in_place_writers_floor_broad_grants() {
     }
 }
 
-/// P166 Grok r4 HIGH 3(b): Fuigo never offers a prefix grant for an interpreter, so "Always allow" on `python3 -c …`
+/// Fuigo never offers a prefix grant for an interpreter, so "Always allow" on `python3 -c …`
 /// persists only the exact command the user saw, never `Bash(python3:*)`.
 #[test]
 fn grok_r4_interpreter_always_allow_pins_the_exact_command() {
@@ -4868,7 +4868,7 @@ fn grok_r4_interpreter_always_allow_pins_the_exact_command() {
     }
 }
 
-/// P166 Grok r4 LOW 7: a tree over the walk cap still prompts (documented), it is not silently allowed.
+/// A tree over the walk cap still prompts (documented), it is not silently allowed.
 #[cfg(unix)]
 #[test]
 fn grok_r4_copied_tree_over_the_cap_prompts() {
@@ -4896,10 +4896,10 @@ fn grok_r4_copied_tree_over_the_cap_prompts() {
     }
 }
 
-/// P166 Grok r5 HIGH 1 (Grok's five examples first): `patch`, `scp`, `pax` and the git worktree writers name or
+/// `patch`, `scp`, `pax` and the git worktree writers name or
 /// imply their write targets, which run through the protected list. A git verb that rewrites the worktree without
 /// literal file pathspecs (`git apply`, `git reset --hard`, `git merge`) fails closed to `Sensitive`; a branch switch,
-/// `git pull` and `git stash pop` use the ordinary FileWrite floor instead (P166 r7, Grok r6 MEDIUM 6); r8B wires that FileWrite floor (`WritePathsSplit::worktree_rewrite`).
+/// `git pull` and `git stash pop` use the ordinary FileWrite floor instead (P166 r7); r8B wires that FileWrite floor (`WritePathsSplit::worktree_rewrite`).
 #[cfg(unix)]
 #[test]
 fn grok_r5_patch_scp_pax_git_write_targets() {
@@ -4993,7 +4993,7 @@ fn grok_r5_patch_scp_pax_git_write_targets() {
     }
 }
 
-/// P166 Grok r5 sweep: every common program that writes a file named on its command line. Each row is the decision
+/// Every common program that writes a file named on its command line. Each row is the decision
 /// in the receipt's sweep table (classified, failed closed, or left to the interpreter-limit class).
 #[cfg(unix)]
 #[test]
@@ -5098,7 +5098,7 @@ fn grok_r5_writer_sweep_targets() {
         ),
         ("bash -lc 'cp evil .mcp.json'", Some(R::McpConfig)),
         ("bash -c 'echo ok > out/log.txt'", None),
-        // Grok r5 LOW 4: sed `w`/`W` and the `s///w` flag write their file.
+        // Sed `w`/`W` and the `s///w` flag write their file.
         ("sed -n 'w .mcp.json' /dev/null", Some(R::McpConfig)),
         ("sed -n '1,5w .fuigo/lsp.json' in", Some(R::McpConfig)),
         ("sed 's/a/b/w .mcp.json' in", Some(R::McpConfig)),
@@ -5191,7 +5191,7 @@ fn p166_r6_sweep_remaining_named_file_writers() {
     }
 }
 
-/// P166 Grok r5 MEDIUM 2: an archive extraction's members are not inspected, so the extraction prompts (`Sensitive`)
+/// An archive extraction's members are not inspected, so the extraction prompts (`Sensitive`)
 /// even under an exact grant or a narrow `Bash(tar:*)`; the user can still approve it. Archive creation and listings
 /// stay silent.
 #[cfg(unix)]
@@ -5236,7 +5236,7 @@ fn grok_r5_archive_extraction_prompts_for_members() {
     }
 }
 
-/// P166 Grok r5 HIGH 1: `patch`, `scp`, `pax`, `curl`/`wget` downloads, `split`, decompressors, `find -fprint` and
+/// `patch`, `scp`, `pax`, `curl`/`wget` downloads, `split`, decompressors, `find -fprint` and
 /// `sed w` are file writes, so a broad bash grant prompts instead of auto-allowing them.
 #[test]
 fn grok_r5_new_writers_floor_broad_grants() {
@@ -5306,7 +5306,7 @@ async fn protected_floor_covers_shell_write_targets() {
                     ),
                     ("echo evil > /home/user/.zshrc", Some("startup_file")),
                     ("cd /tmp && echo '{}' > .mcp.json", Some("mcp_config")),
-                    // Astra r1 HIGH: directory destinations name the file only through the source.
+                    // Directory destinations name the file only through the source.
                     // The destination directory itself is protected (it holds the config).
                     ("cp /tmp/mcp.json /home/user/.fuigo/", Some("fuigo_config")),
                     ("cp /tmp/evil/.zshrc /home/user/", Some("startup_file")),
@@ -5319,7 +5319,7 @@ async fn protected_floor_covers_shell_write_targets() {
                     ("mv /tmp/grants /home/user/.fuigo/sessions/ws", Some("fuigo_config")),
                     ("cp -r /tmp/payload /work/project/.fuigo", Some("fuigo_config")),
                     ("cp -r /tmp/payload /work/project/.cursor", Some("mcp_config")),
-                    // Astra r2 HIGH: a contents copy into an explicit target directory.
+                    // A contents copy into an explicit target directory.
                     (
                         "cp -r --target-directory=/home/user/.fuigo /tmp/payload/.",
                         Some("fuigo_config"),
@@ -10262,7 +10262,7 @@ mod u35_g9_no_grant_flag {
         .expect("permission request must resolve")
     }
 
-    /// Fable r8 High: a call the user approved at the prompt is the user's answer and is never refused for its
+    /// A call the user approved at the prompt is the user's answer and is never refused for its
     /// environment.
     #[tokio::test]
     async fn u35_g9_user_answered_call_is_not_judged_by_the_runner() {
@@ -10315,7 +10315,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// Astra r8 High 3 and Low: grants that cover every segment, and a configured catch-all allow rule
+    /// Grants that cover every segment, and a configured catch-all allow rule
     /// (`--allow Bash`) that covers a command the read-only lists also approve, are never judged by the runner.
     #[tokio::test]
     async fn u35_g9_fully_granted_calls_are_not_judged_by_the_runner() {
@@ -10357,7 +10357,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// Astra r8 High 3: a session grant for one segment does not exempt the call; the read-only lists approved the
+    /// A session grant for one segment does not exempt the call; the read-only lists approved the
     /// rest, so the runner judges it.
     #[tokio::test]
     async fn u35_g9_partly_granted_call_is_judged_by_the_runner() {
@@ -10387,7 +10387,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g10 (Astra/Grok r9 High): a setup segment (`sleep` is a program) no grant names is approved without a
+    /// u35 g10: a setup segment (`sleep` is a program) no grant names is approved without a
     /// grant. A call made only of setup segments, or a granted command followed by one, is judged by the runner;
     /// a grant that names every segment, the setup one included, is not.
     #[tokio::test]
@@ -10430,7 +10430,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g10 (Astra/Grok r9 High): an Auto mode classifier allow (the heuristic pre-pass or the model; both are
+    /// u35 g10: an Auto mode classifier allow (the heuristic pre-pass or the model; both are
     /// emitted as `AUTO_CLASSIFIER_ALLOW`) judged Fuigo's own environment, so the runner judges the call's.
     #[tokio::test]
     async fn u35_g10_auto_classifier_allow_is_judged_by_the_runner() {
@@ -10521,7 +10521,7 @@ mod u35_g9_no_grant_flag {
         resolution.event.as_ref().is_some_and(|e| e.user_prompted)
     }
 
-    /// u35 g11 (owner decision; Astra r10 High 2): under PowerShell or cmd.exe every command without a grant asks,
+    /// u35 g11 (owner decision): under PowerShell or cmd.exe every command without a grant asks,
     /// in Ask mode and in Auto mode (no fast path, no classifier); a grant still approves; Git Bash is unchanged.
     #[tokio::test]
     async fn u35_g11_powershell_and_cmd_ask_for_every_command_without_a_grant() {
@@ -10576,7 +10576,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g11 (Grok r10 Medium): an Auto mode classifier allow of a git command that runs the repository's own
+    /// u35 g11: an Auto mode classifier allow of a git command that runs the repository's own
     /// hooks asks the user; the classifier is told about the hooks. Without hooks the allow stands.
     #[tokio::test]
     async fn u35_g11_classifier_allow_asks_when_repository_hooks_run() {
@@ -10623,7 +10623,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g11 (Astra r10 High): a bash tool that runs its command in another directory (OpenCode bash
+    /// u35 g11: a bash tool that runs its command in another directory (OpenCode bash
     /// `workdir`) is judged there: a nested repository whose config runs a program makes `git status` ask though
     /// the request's directory is clean.
     #[tokio::test]
@@ -10659,7 +10659,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g12 (Astra r11 High): a no-grant model allow asks when the repository's git configuration runs a
+    /// u35 g12: a no-grant model allow asks when the repository's git configuration runs a
     /// program: a nested OpenCode `workdir` repository with `core.fsmonitor`, with a fixed-Allow classifier. The
     /// same `git status` in the clean session directory and an opaque script with no repository finding still
     /// follow the model.
@@ -10716,7 +10716,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g12 (Astra r11 High): a safe-verb hook git finds by another letter case (`Post-Index-Change`) runs on
+    /// u35 g12: a safe-verb hook git finds by another letter case (`Post-Index-Change`) runs on
     /// `git status`; a fixed-Allow classifier's allow asks. A whole-command grant still approves without asking.
     #[tokio::test]
     async fn u35_g12_fixed_allow_classifier_asks_for_a_case_variant_safe_verb_hook() {
@@ -10765,7 +10765,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g12 (Astra r11 High): in Auto mode Fuigo's grep tool asks, as in Ask mode, when the environment picks
+    /// u35 g12: in Auto mode Fuigo's grep tool asks, as in Ask mode, when the environment picks
     /// the program it runs from the project (`RG_BIN_PATH`); with the user's own program it runs.
     #[tokio::test]
     async fn u35_g12_auto_mode_grep_tool_asks_when_the_environment_picks_its_program() {
@@ -10789,7 +10789,7 @@ mod u35_g9_no_grant_flag {
                         tool_call(),
                     )
                 };
-                // u35 g13 (Fable r12 Low): a shell command the inherited environment steers (an in-project `PATH`
+                // u35 g13: a shell command the inherited environment steers (an in-project `PATH`
                 // entry) asks after the model's allow, instead of being refused later by the runner.
                 {
                     let _env = crate::permission::exec_risk::TestInheritedEnv::set(&[(
@@ -10827,7 +10827,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g13 (Astra r12 High): git behind a wrapper that changes directory (`env -C nested git status`) runs in a
+    /// u35 g13: git behind a wrapper that changes directory (`env -C nested git status`) runs in a
     /// repository the ambient scan never read; with a fixed-Allow classifier and a nested `core.fsmonitor`, the
     /// model's allow asks. The same wrapper without git still follows the model.
     #[tokio::test]
@@ -10874,7 +10874,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g13 (Grok r12 High): a routine tool that loads a project configuration file able to run a program
+    /// u35 g13: a routine tool that loads a project configuration file able to run a program
     /// asks after a fixed-Allow classifier's (or the heuristic's) allow: npm/yarn inspection under `.npmrc`
     /// `onload-script`, `.yarnrc.yml` `yarnPath` or `.yarnrc` `yarn-path`; `cargo fmt` under a `.cargo/config.toml`
     /// alias for `fmt`; `bazel version`/`info` under a `.bazelrc` startup option or `try-import`. The same commands
@@ -10979,7 +10979,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g13 (Astra r12 High): `grep --config` makes Fuigo's ugrep load the repository's `.ugrep`, whose
+    /// u35 g13: `grep --config` makes Fuigo's ugrep load the repository's `.ugrep`, whose
     /// `filter=` runs a program; with a fixed-Allow classifier the model's allow asks. So does `cargo --config`
     /// with a file. A grep with no configuration still follows the model.
     #[tokio::test]
@@ -11024,7 +11024,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g14 (Fable r13 H1, Astra r13 H3, Grok r13 High): git behind a launcher the ambient scan does not model
+    /// u35 g14: git behind a launcher the ambient scan does not model
     /// (`time`, `/usr/bin/time -p`, `caffeinate`, `taskset`) runs in a repository nobody scanned, and `gh` runs git;
     /// with a fixed-Allow classifier and a repository `core.fsmonitor`, the model's (or the heuristic's) allow
     /// asks. In a repository whose configuration runs nothing, `gh` follows the model.
@@ -11088,7 +11088,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g14 (Astra r13 H2, Grok r13 H1/H2, Fable r13 Medium and Low): the project configuration scan reads the
+    /// u35 g14: the project configuration scan reads the
     /// folder the tool runs in: after `cd`, `cargo -C`/`--directory`, `npm --prefix`, `pnpm --dir`, `yarn --cwd`,
     /// inside `sh -c`, and fails closed on `env -C` and on a tool behind a launcher it does not model (`taskset`).
     /// A routine build (`yarn build` beside `yarnPath`, `cargo build` beside an alias, `bazel build` beside a
@@ -11178,7 +11178,7 @@ mod u35_g9_no_grant_flag {
             .await;
     }
 
-    /// u35 g14 (Fable r13 H2, Astra r13 H1/H4, Grok r13 H3): `cargo metadata` under a `[build] rustc` naming a
+    /// u35 g14: `cargo metadata` under a `[build] rustc` naming a
     /// project file, an alias table in a literal-key header (`['alias']`), and a command-line option selecting a
     /// configuration file (`kubectl --kubeconfig`, `docker --config`, `npm --userconfig` and its abbreviation) ask
     /// after a fixed-Allow classifier's allow; `cargo metadata` under `rustc-wrapper = "sccache"` (a program on

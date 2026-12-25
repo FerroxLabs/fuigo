@@ -1,4 +1,4 @@
-//! Run an external helper (ffmpeg, ffprobe, sips) with a wall-clock budget and a stdout cap (audit S9-F2).
+//! Run an external helper (ffmpeg, ffprobe, sips) with a wall-clock budget and a stdout cap.
 //!
 //! These helpers run on the draw path, so a crafted or slow input must not block the UI for as long as the helper
 //! chooses to run. On a timeout the helper's whole process group is killed and reaped.

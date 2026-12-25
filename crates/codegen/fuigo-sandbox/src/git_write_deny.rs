@@ -340,7 +340,7 @@ fn system_configs(
 pub(crate) struct GitEntries {
     pub protected: Vec<GitProtectedPath>,
     pub unread: Vec<GitMetadataUnread>,
-    /// The part of `unread` that came from scanning each extra write root that is its own repo (R-115 (1)).
+    /// The part of `unread` that came from scanning each extra write root that is its own repo.
     pub extra_root_unread: Vec<(PathBuf, Vec<GitMetadataUnread>)>,
 }
 
@@ -524,7 +524,7 @@ pub(crate) fn git_entries_in(
         user_home: user_home.map(Path::to_path_buf),
         ..GitScan::default()
     };
-    // R-115 (1): an extra write root that is its own git repo gets the same floor as the workspace repo
+    // An extra write root that is its own git repo gets the same floor as the workspace repo
     let ws_canon = canonical_path(ws);
     let mut repos = vec![ws.to_path_buf()];
     repos.extend(
@@ -1716,7 +1716,7 @@ fn config_value(chars: &mut std::str::Chars<'_>) -> Option<String> {
     }
 }
 
-/// The one warning, main process and hub alike (R-123 (2)), for a switch write root whose git files cannot be read: it
+/// The one warning, main process and hub alike, for a switch write root whose git files cannot be read: it
 /// names those files, since what goes unprotected is the hooks path they may set; the entries already found stay.
 pub(crate) fn warn_git_floor_skipped<T: std::fmt::Display>(root: &Path, skipped: &[T]) {
     crate::warn_once(
@@ -1742,7 +1742,7 @@ pub(crate) fn resolve_git_write_deny(
     resolve_git_write_deny_with(workspace, write_roots, crate::switch_write_roots())
 }
 
-/// [`resolve_git_write_deny`] with the switch's extra roots given (R-115 (b)): under the switch a root of its own
+/// [`resolve_git_write_deny`] with the switch's extra roots given: under the switch a root of its own
 /// whose git metadata cannot be read loses its floor with one warning instead of stopping startup; any other
 /// unread file, and every root of an explicit profile, still fails closed.
 pub(crate) fn resolve_git_write_deny_with(
@@ -1758,13 +1758,13 @@ pub(crate) fn resolve_git_write_deny_with(
         &GitConfigEnv::from_host(),
     );
     for (root, skipped) in std::mem::take(&mut got.extra_root_unread) {
-        // R-130 (4), Fable R3 M2: one root however it is spelled
+        // One root however it is spelled
         let canonical = canonical_path(&root);
         if switch_roots
             .iter()
             .any(|switch| canonical_path(switch) == canonical)
         {
-            // R-130 (3), Fable R3 M3: drop only this root's own records, so a file the workspace (or another root)
+            // Drop only this root's own records, so a file the workspace (or another root)
             // also recorded still fails closed
             for gone in &skipped {
                 if let Some(at) = got.unread.iter().rposition(|unread| unread == gone) {

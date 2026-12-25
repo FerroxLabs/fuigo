@@ -314,7 +314,7 @@ pub(crate) fn render_link_node_rules(
     writable_roots: &[PathBuf],
 ) -> anyhow::Result<SeatbeltRules> {
     let mut out = SeatbeltRules::default();
-    // A node's own directories inside a writable root are pinned too (P177, Astra r3 N12):
+    // A node's own directories inside a writable root are pinned too:
     // otherwise a link's parent could be swapped for a prepared one holding a new target
     let mut all: Vec<PathBuf> = Vec::new();
     for node in nodes {

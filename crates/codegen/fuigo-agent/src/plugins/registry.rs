@@ -320,7 +320,7 @@ impl PluginRegistry {
     /// List only enabled and trusted plugins (active for the session).
     ///
     /// `trusted` is the verdict of the build, and a registry outlives it (a session's copy, the process-wide snapshot):
-    /// a folder's own plugins are active only while the folder is trusted now (R-435).
+    /// a folder's own plugins are active only while the folder is trusted now.
     pub fn active_plugins(&self) -> Vec<&LoadedPlugin> {
         let mut active = self.list();
         active.retain(|p| p.enabled && p.trusted);

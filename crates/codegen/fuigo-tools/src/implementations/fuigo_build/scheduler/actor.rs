@@ -2640,7 +2640,7 @@ mod tests {
         snapshot.await.unwrap();
     }
 
-    /// R-433 (1): the grace counts from when the watcher saw the change. A scheduler that handles the change after the
+    /// The grace counts from when the watcher saw the change. A scheduler that handles the change after the
     /// grace has passed (busy with other asks) must still hold the child's own last write.
     #[tokio::test]
     async fn a_write_the_watcher_saw_inside_the_grace_is_held_though_handled_after_it() {
@@ -2692,7 +2692,7 @@ mod tests {
         cancel.cancel();
     }
 
-    /// R-433 (2): a change made while the child still runs is held, never fired by itself, and listed by the next fire.
+    /// A change made while the child still runs is held, never fired by itself, and listed by the next fire.
     #[tokio::test]
     async fn a_change_made_while_the_child_runs_is_held_for_the_next_fire() {
         let (handle, cancel, mut notifications, mut subagents, resources) =
@@ -2736,7 +2736,7 @@ mod tests {
         cancel.cancel();
     }
 
-    /// R-433 (4): the real coordinator and the real scheduler together. The coordinator records when the task's child
+    /// The real coordinator and the real scheduler together. The coordinator records when the task's child
     /// ended and answers with it; the scheduler judges a save by that end. Nothing here answers for the coordinator.
     #[tokio::test]
     async fn the_real_coordinator_and_scheduler_judge_a_save_by_the_childs_real_end() {
@@ -4754,7 +4754,7 @@ mod tests {
         task_id
     }
 
-    /// Astra r1 #7: a two-phase fold whose commit never comes changes nothing: the due fire runs as usual
+    /// A two-phase fold whose commit never comes changes nothing: the due fire runs as usual
     /// after the resume (it is never advanced without its reminder reaching the next turn).
     #[tokio::test]
     async fn folded_resume_without_commit_mutates_nothing() {
@@ -4883,7 +4883,7 @@ mod tests {
         cancel.cancel();
     }
 
-    /// Astra r1 #7: a durable one-shot that came due while parked is folded like any other one-shot.
+    /// A durable one-shot that came due while parked is folded like any other one-shot.
     #[tokio::test]
     async fn folded_resume_folds_a_durable_one_shot() {
         let (handle, cancel, mut notif_rx, _subagent_rx) = make_test_actor_with_subagents();
@@ -5632,7 +5632,7 @@ mod tests {
             spawns += usize::from(matches!(event, SubagentEvent::Spawn(_)));
         }
         assert_eq!(spawns, 0, "a fire spawned after shutdown");
-        // Grok R6 LOW 4: a cancelled resources wait publishes no upsert either.
+        // A cancelled resources wait publishes no upsert either.
         while let Ok(notification) = notif_rx.try_recv() {
             assert!(
                 !matches!(
@@ -5654,7 +5654,7 @@ mod tests {
         );
     }
 
-    /// Grok R5 LOW 2: the foreground and one-shot arm has no await between the entry check and its commit, so the
+    /// The foreground and one-shot arm has no await between the entry check and its commit, so the
     /// shutdown runs from a hook on the "Firing scheduled task" event inside that window. Nothing commits and nothing
     /// is published; the cadence advance and one-shot removal stand as in 1.0.38.
     #[tokio::test]
@@ -5736,7 +5736,7 @@ mod tests {
         }
     }
 
-    /// Astra R6-H2: a due one-shot is removed, a concurrent persistence snapshot captures the resources, then shutdown
+    /// A due one-shot is removed, a concurrent persistence snapshot captures the resources, then shutdown
     /// lands before the commit. What the snapshot persists and what the dying actor holds must agree with 1.0.38 (the
     /// one-shot gone from both), with no in-memory-only reinsert, and nothing is published.
     #[tokio::test]
@@ -5823,7 +5823,7 @@ mod tests {
         }
     }
 
-    /// Fable R6 MEDIUM / Grok R6 LOW 1: cancelled while the background fire waits on the coordinator's unit-active
+    /// Cancelled while the background fire waits on the coordinator's unit-active
     /// query. The cancel arm returns `Dead`: no spawn, no fire, no `ScheduledTaskCreated` upsert, no admission, and the
     /// cadence advance stands as in 1.0.38.
     #[tokio::test]

@@ -158,7 +158,7 @@ fn http(name: &str, url: &str) -> acp::McpServer {
     acp::McpServer::Http(acp::McpServerHttp::new(name, url).headers(vec![]))
 }
 
-/// Astra r2: OAuth settings are loaded from disk by NAME. A client-supplied server that reuses a configured server's
+/// OAuth settings are loaded from disk by NAME. A client-supplied server that reuses a configured server's
 /// name but points elsewhere must not be handed that server's client secret (which may be the saved API key).
 #[test]
 fn an_oauth_setting_is_kept_only_for_the_destination_it_was_configured_for() {
@@ -177,7 +177,7 @@ fn an_oauth_setting_is_kept_only_for_the_destination_it_was_configured_for() {
         !map.contains_key("corp"),
         "the configured secret would reach another destination"
     );
-    // P136 (Astra r3 #2): fail closed. A setting with no server of that name about to start, or with no enabled
+    // P136: fail closed. A setting with no server of that name about to start, or with no enabled
     // definition on disk, is not kept.
     assert!(
         !map.contains_key("other") && !map.contains_key("unlisted"),

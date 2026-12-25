@@ -316,7 +316,7 @@ fn an_enabled_plugins_hook_fires_on_the_first_turn_and_in_its_subagents() {
     });
 }
 
-/// R-29 (1): a primary session whose agent carries inline hooks is built by the spawn override, which loads the disk and
+/// A primary session whose agent carries inline hooks is built by the spawn override, which loads the disk and
 /// plugin hooks itself. Its load notes (here a plugin hook on an event Fuigo does not have) must reach the session's
 /// `hook_load_errors`, and so `/hooks`, as they do on the plain spawn-time load. Red before: the override only logged them.
 #[allow(

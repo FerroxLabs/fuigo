@@ -355,9 +355,9 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
 
         let display_dcwd = display_cwd_or_cwd(&cwd, display_cwd.as_deref());
         let joined_path = resolve_model_path(&cwd, display_cwd.as_deref(), &input.file_path);
-        // Serialised with `apply_patch` on the same file (audit S4-F9).
+        // Serialised with `apply_patch` on the same file.
         let _edit_lock = crate::util::lock_path::lock_edit_paths(&[&joined_path], &cwd).await;
-        // P166 Grok r5 MEDIUM 3: refuse a gitignored path (logical or physical) before reading it, like `search_replace`.
+        // Refuse a gitignored path (logical or physical) before reading it, like `search_replace`.
         if crate::implementations::fuigo_build::read_file::tool_path_refused_by_gitignore(
             &resources,
             &joined_path,
@@ -387,7 +387,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                     if input.edits.len() == 1
                         && let HashlineOp::Write { ref content } = input.edits[0]
                     {
-                        // Fable R5 M3: a canonicalize error is not proof the file is new (a slow file system, a
+                        // A canonicalize error is not proof the file is new (a slow file system, a
                         // client's file system): it is new only when a read finds nothing there.
                         let prior = crate::notification::types::PriorContent::from_read(
                             fs.read_file(&joined_path).await,
@@ -418,7 +418,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                             }
                         };
                         let abs = crate::util::fs::canonicalize_with_timeout(joined_path).await;
-                        // Fable R4 M4: reported as the other file tools report a write, so a rewind restores it.
+                        // Reported as the other file tools report a write, so a rewind restores it.
                         notification_handle.send_file_written(FileWritten {
                             tool_call_id: tool_call_id.clone(),
                             absolute_path: abs.clone(),
@@ -490,7 +490,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
             }
         };
         // Refuse non-UTF-8 content: a lossy decode plus a whole-file rewrite would replace every invalid byte in the
-        // file, not only the edited region (audit S4-F5).
+        // file, not only the edited region.
         let old_content = match String::from_utf8(file_bytes) {
             Ok(text) => text,
             Err(_) => {
@@ -508,7 +508,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
 
         if let Some(ref new_content) = apply_result.new_content {
             match fs.write_file_identity(&path, new_content.as_bytes()).await {
-                // Fable R4 M4: reported as the other file tools report a write, so a rewind restores it.
+                // Reported as the other file tools report a write, so a rewind restores it.
                 Ok(identity) => notification_handle.send_file_written(FileWritten {
                     tool_call_id,
                     absolute_path: path.clone(),
@@ -652,7 +652,7 @@ mod tests {
         }
     }
 
-    /// R-65 (3), Fable R4 M4: an edit and a new file both report the write as the other file tools do (`FileWritten`
+    /// An edit and a new file both report the write as the other file tools do (`FileWritten`
     /// with the content before it and what the write left at the path), so a rewind restores them and an older tracked
     /// edit of the same file still finds it.
     #[cfg(unix)]
@@ -716,7 +716,7 @@ mod tests {
         }
     }
 
-    /// Fable R5 M3: a whole-file write to a path the local disk cannot resolve (here a file only the tool's file system
+    /// A whole-file write to a path the local disk cannot resolve (here a file only the tool's file system
     /// holds, as with a client's file system) is not claimed as a new file: its content before the write is reported,
     /// so a rewind writes it back instead of deleting it.
     #[tokio::test]
@@ -1366,7 +1366,7 @@ mod tests {
         );
     }
 
-    /// P166 Grok r5 MEDIUM 3: like `search_replace`, an edit of a gitignored path is refused before the file is read,
+    /// Like `search_replace`, an edit of a gitignored path is refused before the file is read,
     /// for the logical path the model named (a symlinked ignored directory) as well as the physical target.
     #[cfg(unix)]
     #[tokio::test]

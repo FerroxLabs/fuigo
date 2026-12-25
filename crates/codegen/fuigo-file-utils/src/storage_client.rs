@@ -1710,7 +1710,7 @@ impl StorageClient {
         part_size: u64,
         max_concurrent: usize,
     ) -> Result<Vec<UploadedPartInfo>> {
-        // Every URL is checked before the first byte is sent (audit S11-F9).
+        // Every URL is checked before the first byte is sent.
         let urls: Vec<String> = part_urls.iter().map(|p| p.url.clone()).collect();
         check_signed_urls(&urls, &self.base_url).await?;
         let semaphore = Arc::new(Semaphore::new(max_concurrent));
@@ -2225,7 +2225,7 @@ fn refuse_signed_url(why: &str) -> anyhow::Error {
     anyhow::anyhow!("Refusing the signed URL from the storage proxy: {why}")
 }
 
-/// The scheme and host rules for a signed URL the storage proxy returned (audit S11-F9). Storage may be any provider,
+/// The scheme and host rules for a signed URL the storage proxy returned. Storage may be any provider,
 /// so the host is not matched against a list; instead the URL must be `https` and must not name this machine or a
 /// private network. Returns the domain still to be resolved and checked with [`ensure_public_addrs`], or `None` when
 /// the URL needs no lookup (an IP literal, already checked; the proxy's own host; a loopback proxy's loopback URL).
@@ -2334,7 +2334,7 @@ fn library_proxy_matcher() -> &'static hyper_util::client::proxy::matcher::Match
 /// Whether the configured client sends a request to `signed_url` through a proxy (which then resolves the host), as
 /// the library selects it ([`library_proxy_matcher`]). `HTTP_PROXY` serves `http` only, and a `NO_PROXY` host
 /// connects directly, so neither skips the local address check (review M2 residual). The opted-in OS proxy
-/// (`[network] use_system_proxy`) is added to the configured client by `proxy_gate!`, so it counts too (R-194).
+/// (`[network] use_system_proxy`) is added to the configured client by `proxy_gate!`, so it counts too.
 fn proxy_carries_signed_url(
     signed_url: &str,
     system_proxy: impl Fn(&url::Url) -> Option<url::Url>,
@@ -2759,7 +2759,7 @@ pub struct MultipartCompleteResponse {
 
 #[cfg(test)]
 mod system_proxy_tests {
-    /// R-194: the opted-in OS proxy carries a signed URL too, minus the hosts that bypass it.
+    /// The opted-in OS proxy carries a signed URL too, minus the hosts that bypass it.
     #[test]
     fn the_system_proxy_carries_signed_urls() {
         let system = |url: &url::Url| {

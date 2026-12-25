@@ -61,7 +61,7 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// The real path of `path`: symlinks and aliases resolved (P118 round 3, N3). A file or directory that does not exist
+/// The real path of `path`: symlinks and aliases resolved (N3). A file or directory that does not exist
 /// yet resolves through its nearest existing ancestor, so the answer is the same before and after it is created.
 fn canonical(path: &Path) -> PathBuf {
     // Astra P147 r1: an existing path is resolved by the OS as written, so `link/..` follows the link first (a lexical
@@ -115,7 +115,7 @@ pub(crate) const TRUSTED_SYSTEM_FILES: [&str; 2] = ["managed_config.toml", "requ
 
 /// [`source_may_name_saved_key`] with the directories given.
 ///
-/// Trust is an EXACT allowlist of real files (P118 round 3, R2-6/N3), never a directory prefix: `$FUIGO_HOME` holds
+/// Trust is an EXACT allowlist of real files (R2-6/N3), never a directory prefix: `$FUIGO_HOME` holds
 /// worktrees, plugins and other repositories' files that must not inherit user authority. Both sides are resolved with
 /// `realpath` (and case-folded where the file system is case-insensitive) before they are compared, so a symlink or an
 /// alias spelling of an untrusted file is untrusted and an alias of a trusted file (a symlinked `~/.fuigo`) is trusted.
@@ -220,7 +220,7 @@ pub fn holds_saved_key(value: &str) -> bool {
 }
 
 /// Remove the saved key's VALUE from every string of ONE server's definition (JSON), recording a refusal for each
-/// (P136, Astra r1 #3): a definition from an untrusted source whose text only became the key after expansion (a
+/// a definition from an untrusted source whose text only became the key after expansion (a
 /// persisted `${SWITCH:-$}{FUIGO_API_KEY}` loaded with the key exported) holds no reference any more, only the value.
 pub fn refuse_key_values_in_server_json(
     value: &mut serde_json::Value,
@@ -677,14 +677,14 @@ where
 
 static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Who a refusal belongs to (P136, Astra r3 #4): the session (or connection) whose config load produced it. A session
+/// Who a refusal belongs to: the session (or connection) whose config load produced it. A session
 /// takes a scope before it loads, runs its setup inside it ([`NoticeScope::run`], [`NoticeScope::scoped`], and its
 /// session thread through [`NoticeScope::enter`]), and is told exactly the refusals recorded inside it
 /// ([`NoticeScope::notes`]). The tag is set when the refusal is recorded, never guessed afterwards from the file's path,
 /// so another session's refusals never reach this one; and a shared file every session loads (the user config, a
 /// `FUIGO_CONFIG_PATH` file) is recorded, and announced, in each.
 ///
-/// Each scope keeps its own notes (P136 Astra r1 #5), so another session's refusals cannot push them out: a scope holds
+/// Each scope keeps its own notes, so another session's refusals cannot push them out: a scope holds
 /// at most [`MAX_NOTES_PER_SCOPE`] distinct notes (more are counted and summed up in one last note), and at most
 /// [`MAX_OPEN_SCOPES`] scopes are open at once (opening one more closes the oldest).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -917,7 +917,7 @@ pub fn file_label(path: &Path) -> String {
     PathBuf::from(path).display().to_string()
 }
 
-/// The key an untrusted source's MCP server table carries from load to spawn (P118 round 3). It is set by the loader
+/// The key an untrusted source's MCP server table carries from load to spawn. It is set by the loader
 /// of a source that may not name the saved key, on every server it defines (including those inside its
 /// `version_overrides`), and read back by the server config as `untrusted_source`. A server's provenance is therefore a
 /// property of its final definition: it travels with the definition through merge, overlay and override, and a
@@ -988,7 +988,7 @@ pub fn refuse_toml_source(v: &mut toml::Value, file: &str) -> Vec<RefusedKeyRefe
 
 /// The whole refusal for a JSON source that may not name the saved key (a project `.mcp.json`, a plugin manifest):
 /// refuse the references and mark its servers. It does NOT expand `$VAR` (an extra pass would change `$$` for text
-/// unrelated to the key, Astra r3 N5); the strings the later passes build are refused on each server's final
+/// unrelated to the key); the strings the later passes build are refused on each server's final
 /// definition, at the point it becomes a spawn (`McpServerConfig::to_acp_mcp_server`).
 pub fn refuse_json_source(value: &mut serde_json::Value, file: &str) -> Vec<RefusedKeyReference> {
     let refused = refuse_key_references_in_json(value, file);

@@ -35,7 +35,7 @@ pub const MAX_WARM_PATHS: usize = 20_000;
 pub const MAX_STORE_BYTES: u64 = 2 << 30;
 /// A warm snapshot slower than this, twice, turns snapshots off for the session. Unit tests run many git-heavy
 /// suites side by side on a loaded box, so they get a bound no healthy pass reaches.
-/// Downstream test builds (fuigo-shell, via `test-support`) get 30 s (R-45 (d)); production is 3 s.
+/// Downstream test builds (fuigo-shell, via `test-support`) get 30 s; production is 3 s.
 pub const SLOW_SNAPSHOT: Duration = Duration::from_secs(if cfg!(test) {
     600
 } else if cfg!(feature = "test-support") {
@@ -123,7 +123,7 @@ pub struct SnapshotOutcome {
     /// Session-relative paths this pass did not save.
     pub skipped: Vec<SkippedPath>,
     /// Every session path this pass cannot vouch for (its skips and git-ignored entries) with its lstat, so a window
-    /// keeps only the ones that differ between its two passes (R-11(d)). In memory only.
+    /// keeps only the ones that differ between its two passes. In memory only.
     unknown: BTreeMap<String, (SkipReason, Option<StatKey>)>,
 }
 
@@ -151,12 +151,12 @@ pub struct Change {
     pub before: Option<(u32, String)>,
     /// `(mode, blob)` at the end of the window; `None` = absent.
     pub after: Option<(u32, String)>,
-    /// R-23: the start state is Unknown (a skipped path at or above it, or a link or non-folder on its way). Never a
+    /// The start state is Unknown (a skipped path at or above it, or a link or non-folder on its way). Never a
     /// restore target: a conflict in the preview and a not-restored line in the result.
     pub unknown: Option<SkipReason>,
 }
 
-/// A path's state now (R-23): its git mode and raw blob id, positively absent (ENOENT on the no-follow walk from the repo root), or
+/// A path's state now: its git mode and raw blob id, positively absent (ENOENT on the no-follow walk from the repo root), or
 /// unknown (a link or non-folder on the way, a folder or special file at the path, or any error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathState {
@@ -238,11 +238,11 @@ pub fn shell_window(
 }
 
 /// Why restore left a file it was asked to delete: the file's ctime or birth time is not later than the window start
-/// (R-23). Its state before the turn is Unknown, never a delete target.
+/// . Its state before the turn is Unknown, never a delete target.
 pub const BEFORE_WINDOW: &str = "it was there before the turn, so Fuigo cannot tell what it held";
 
 /// Why restore left a file it was asked to write: a folder that holds files is at its path now (a file that became a
-/// folder). Unknown (R-23): a not-restored line, never a failure.
+/// folder). Unknown: a not-restored line, never a failure.
 pub const NOW_A_FOLDER: &str = "it is now a folder that holds files";
 
 /// Why restore left a file that matched what the turn left there when the rewind checked it, and changed before the
@@ -296,11 +296,11 @@ pub struct ShellSnapshotSession {
     pub shell_ran: bool,
     /// A command was prepared and no window has covered it yet: the prompt ends unknown unless one does.
     pub awaiting_window: bool,
-    /// A command hook ran between prompts, on any event (R-45 (b)): the next prompt end marks its prompt shell-unknown.
+    /// A command hook ran between prompts, on any event: the next prompt end marks its prompt shell-unknown.
     pub hook_ran: bool,
     /// A prompt is open (from its input, before `UserPromptSubmit`, to its end): a command hook then sets
     /// `hook_ran_in_turn`, bound to that prompt. A prompt that never reaches its end (`!cmd`, a blocked or invalid
-    /// prompt, a cancel) drops it on its way out (R-55 (c)).
+    /// prompt, a cancel) drops it on its way out.
     pub turn_open: bool,
     pub hook_ran_in_turn: bool,
     /// The one "shell snapshots are off" line was shown.
@@ -556,7 +556,7 @@ enum Kind {
     Other,
 }
 
-/// What the walk saw at one path (R-23): `Ok(Some(..))` = present, `Ok(None)` = positively absent (ENOENT reached by
+/// What the walk saw at one path: `Ok(Some(..))` = present, `Ok(None)` = positively absent (ENOENT reached by
 /// the no-follow walk from the repo root), `Err(())` = unknown (a link or non-folder on the way, or any other error).
 type Seen = std::result::Result<Option<(Kind, StatKey)>, ()>;
 
@@ -583,7 +583,7 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
     par_chunks(items, |c| c.iter().map(&f).collect())
 }
 
-/// The state of every repo path under `root` (R-23). Each path is reached from one held `root` handle by
+/// The state of every repo path under `root`. Each path is reached from one held `root` handle by
 /// `openat(O_DIRECTORY|O_NOFOLLOW)` per folder and `fstatat(AT_SYMLINK_NOFOLLOW)` on its name; paths are walked in sorted
 /// order so each worker keeps the handles of the folder it is in. Nothing is read through a linked folder.
 fn stat_all(root: &Path, paths: &[String]) -> Vec<Seen> {
@@ -1004,7 +1004,7 @@ impl ShellSnapshotStore {
     }
 
     /// Session path of a repo path this pass cannot vouch for. One at or above the scope (the session folder is inside
-    /// an ignored or skipped folder) is `""`: the whole scope is unknown (R-23).
+    /// an ignored or skipped folder) is `""`: the whole scope is unknown.
     fn unknown_session_path(&self, repo_path: &str) -> Option<String> {
         let above = !self.scope.is_empty()
             && (repo_path.is_empty()
@@ -1061,7 +1061,7 @@ impl ShellSnapshotStore {
         Ok(cmd)
     }
 
-    /// Stage `bytes` in a fresh temp file of the store, made exclusively: an existing file is never reused (R-11(a)).
+    /// Stage `bytes` in a fresh temp file of the store, made exclusively: an existing file is never reused.
     fn stage(&self, st: &mut State, bytes: &[u8]) -> Result<PathBuf> {
         loop {
             st.temp_seq += 1;
@@ -1165,7 +1165,7 @@ impl ShellSnapshotStore {
             "--",
         ])
         .arg(format!(":(top,literal){}", self.scope));
-        // What git ignores now, folders collapsed: a window whose rules change leaves those paths unknown (R-11).
+        // What git ignores now, folders collapsed: a window whose rules change leaves those paths unknown.
         let mut ign = self.git(false)?;
         ign.args([
             "ls-files",
@@ -1257,7 +1257,7 @@ impl ShellSnapshotStore {
                 continue;
             }
             let Ok(s) = s else {
-                // R-23: a link or non-folder on the way, or any error: unknown, never absent.
+                // A link or non-folder on the way, or any error: unknown, never absent.
                 skipped.push((p, SkipReason::Unknown));
                 continue;
             };
@@ -1385,9 +1385,9 @@ impl ShellSnapshotStore {
         // On any error from here until the objects are kept, `incoming` goes with every object this pass created.
         let ids = hashed?;
 
-        // R-11(c): a path whose lstat moved while it was read may have been read through a swapped link. It is
+        // A path whose lstat moved while it was read may have been read through a swapped link. It is
         // unknown, and an object this pass created only for it leaves with `incoming`; an object that was already in
-        // either store is never removed (R-23).
+        // either store is never removed.
         let still = self.unmoved(&work).await?;
         let (mut kept_work, mut kept_ids) = (Vec::new(), Vec::new());
         for (((p, kind, key), id), same) in work.into_iter().zip(ids).zip(still) {
@@ -1479,7 +1479,7 @@ impl ShellSnapshotStore {
             st.disabled = Some(DisabledReason::StoreFull);
         }
 
-        // R-11(d): each path this pass cannot vouch for, with its lstat (metadata only; nothing is read).
+        // Each path this pass cannot vouch for, with its lstat (metadata only; nothing is read).
         let (root, skip_paths) = (
             self.repo_root.clone(),
             skipped.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
@@ -1519,7 +1519,7 @@ impl ShellSnapshotStore {
             }
         }
         if on(knob::IGNORED) {
-            // Each ignored entry's lstat type only (Fable R3 M3): a folder or file swapped for a link differs between
+            // Each ignored entry's lstat type only: a folder or file swapped for a link differs between
             // the passes, while an ignored folder whose contents churn (build output) does not.
             let ignored: Vec<String> = nul_fields(&ignored_raw)
                 .map(|f| String::from_utf8_lossy(f).trim_end_matches('/').to_owned())
@@ -1829,7 +1829,7 @@ impl ShellSnapshotStore {
     }
 
     /// The paths that differ between a window's start and end trees. A path whose start state is Unknown carries
-    /// `unknown` and is never a restore target (R-23): one at or below a skipped path (`""` = the whole scope), and one
+    /// `unknown` and is never a restore target: one at or below a skipped path (`""` = the whole scope), and one
     /// absent from the start tree with a file or link of the start tree on its way (a link or non-folder component).
     pub async fn changed(&self, w: &ShellWindow) -> Result<Vec<Change>> {
         let end = w
@@ -1899,7 +1899,7 @@ impl ShellSnapshotStore {
         Ok(changes)
     }
 
-    /// Each session path's state now (R-23), by the no-follow walk from the repo root: a file or link (by its
+    /// Each session path's state now, by the no-follow walk from the repo root: a file or link (by its
     /// target) is `Present` with its git mode and raw-form blob id; ENOENT is `Absent`; a folder, a special file, a link or
     /// non-folder on the way, or any error is `Unknown`.
     pub async fn hash_current(&self, paths: &[String]) -> Result<Vec<PathState>> {
@@ -1984,8 +1984,8 @@ impl ShellSnapshotStore {
     /// Put each session path back as `tree` holds it: deletes first (absent from `tree`), then writes. Every create,
     /// rename and unlink is relative to no-follow folder handles walked from one repo-root handle, held for the whole
     /// restore, through every scope component. `window_start` is when the window of `tree` began: a file whose ctime
-    /// (or birth time) is not later than it existed before the window and is never deleted (R-23, defence in depth).
-    /// Each success carries what it left at the path (R-71 (2)): `Absent` for a delete, the written file's identity
+    /// (or birth time) is not later than it existed before the window and is never deleted (defence in depth).
+    /// Each success carries what it left at the path: `Absent` for a delete, the written file's identity
     /// taken before its rename, `None` when that cannot be told (a link).
     pub async fn restore(
         &self,
@@ -1999,7 +1999,7 @@ impl ShellSnapshotStore {
             .await
     }
 
-    /// [`Self::restore`] up to the renames (R-84 (1)): the deletes are done and every write is staged (its temp
+    /// [`Self::restore`] up to the renames: the deletes are done and every write is staged (its temp
     /// written beside its path), so what each will leave there can be saved before any of them replaces its path.
     pub async fn stage_restore(
         &self,
@@ -2403,7 +2403,7 @@ impl ShellSnapshotStore {
     }
 }
 
-/// A restore with its deletes done and its writes staged, not yet renamed into place (R-84 (1)). Dropped uncommitted,
+/// A restore with its deletes done and its writes staged, not yet renamed into place. Dropped uncommitted,
 /// every temp is removed and nothing is written.
 pub struct StagedRestore {
     paths: Vec<String>,
@@ -2469,7 +2469,7 @@ impl StagedRestore {
     }
 }
 
-/// A stamp that records only an entry's type (an ignored entry's, R-11(d)).
+/// A stamp that records only an entry's type (an ignored entry's).
 fn type_stamp(kind: Kind) -> StatKey {
     StatKey {
         dev: 0,
@@ -2518,7 +2518,7 @@ mod confined {
 
     const LINKED_FOLDER: &str = "a folder in its path is a link";
 
-    /// A fresh number for each temp name: a whole restore's temps sit side by side until their renames (R-84 (1)).
+    /// A fresh number for each temp name: a whole restore's temps sit side by side until their renames.
     fn next_temp() -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -2712,7 +2712,7 @@ mod confined {
             Ok(())
         }
 
-        /// A restore write's temp in its folder, written and not yet renamed (R-84 (1)).
+        /// A restore write's temp in its folder, written and not yet renamed.
         pub(crate) struct Temp {
             name: CString,
             pub(super) identity: Option<FileIdentity>,
@@ -2782,7 +2782,7 @@ mod confined {
                     Err(e) => return Err(e).context("create the temp file"),
                 }
             };
-            // R-71 (2): what the rename puts at the path, taken from the temp itself; `None` for a link.
+            // What the rename puts at the path, taken from the temp itself; `None` for a link.
             let mut identity = None;
             if let Some(mut file) = file {
                 let perm = match (kept, mode == 0o100755) {
@@ -2941,10 +2941,10 @@ mod confined {
             }
         }
 
-        /// A restore write's temp in its folder, written and not yet renamed (R-84 (1)).
+        /// A restore write's temp in its folder, written and not yet renamed.
         pub(crate) struct Temp {
             path: PathBuf,
-            /// Windows stays at 1.0.50 behaviour (R-55): no identity.
+            /// Windows stays at 1.0.50 behaviour: no identity.
             pub(super) identity: Option<FileIdentity>,
         }
 
@@ -3063,7 +3063,7 @@ mod confined {
         }
     }
 
-    /// The folder handles a whole staged restore holds, from the root down, one per folder (R-84 (1)).
+    /// The folder handles a whole staged restore holds, from the root down, one per folder.
     pub(super) struct Folders {
         root: Arc<imp::Dir>,
         held: HashMap<Vec<OsString>, Arc<imp::Dir>>,
@@ -3099,7 +3099,7 @@ mod confined {
         }
     }
 
-    /// A restore write staged in its held folder, not yet renamed into place (R-84 (1)). Dropped unplaced, its temp is
+    /// A restore write staged in its held folder, not yet renamed into place. Dropped unplaced, its temp is
     /// removed.
     pub(super) struct Staged {
         dir: Arc<imp::Dir>,
@@ -3112,7 +3112,7 @@ mod confined {
             &self.dir
         }
 
-        /// What the rename will put at the path, taken from the temp (R-71 (2)); `None` for a link.
+        /// What the rename will put at the path, taken from the temp; `None` for a link.
         pub(super) fn identity(&self) -> Option<FileIdentity> {
             self.temp.as_ref().and_then(|t| t.identity)
         }

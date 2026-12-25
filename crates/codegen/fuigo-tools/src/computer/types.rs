@@ -81,9 +81,9 @@ pub trait AsyncFileSystem: Send + Sync {
 
     async fn write_file(&self, path: &Path, data: &[u8]) -> Result<(), ComputerError>;
 
-    /// [`Self::write_file`], then what the write left at `path` (R-42). The local backend takes it from the write
-    /// itself, so a swap right after the write can never match it (R-45 (c)). The default cannot tell (an ACP client's
-    /// file system is on another machine), so it says `Unavailable`, never a later look at this disk (R-55).
+    /// [`Self::write_file`], then what the write left at `path`. The local backend takes it from the write
+    /// itself, so a swap right after the write can never match it. The default cannot tell (an ACP client's
+    /// file system is on another machine), so it says `Unavailable`, never a later look at this disk.
     async fn write_file_identity(
         &self,
         path: &Path,
@@ -430,7 +430,7 @@ pub struct HookExportIssues {
 
 #[async_trait::async_trait]
 pub trait TerminalBackend: Send + Sync {
-    /// Whether commands run on the ACP client's machine, not in this process's filesystem (R-30(a)).
+    /// Whether commands run on the ACP client's machine, not in this process's filesystem.
     fn runs_on_client(&self) -> bool {
         false
     }

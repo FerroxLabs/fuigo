@@ -1,4 +1,4 @@
-//! P166 round 12 (Grok r11). Redirect targets fold `$HOME` / `$PWD` and fail closed when undecodable (item 1), `~name`
+//! P166 round 12. Redirect targets fold `$HOME` / `$PWD` and fail closed when undecodable (item 1), `~name`
 //! words (item 2), every scp/rsync destination path is judged whatever the host (item 3), non-setting `git config`
 //! forms (item 6), URLs that run code (item 4), undecodable words in readers (item 5). Rows are
 //! `(command, blocked)`: `blocked` means the protected floor must fire, `false` that it stays silent.

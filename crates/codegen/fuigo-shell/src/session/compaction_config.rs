@@ -26,7 +26,7 @@ pub(crate) const SUPPRESS_UNTIL_SUCCESS: u8 = 3;
 /// Auth-expired auto-compact: suppress until login/token refresh, not until 200.
 /// Waiting for a sample deadlocks when context is already over the window.
 pub(crate) const SUPPRESS_AUTH: u8 = 4;
-/// An `agent` hook's child never compacts (R-232): each compaction is a model call the hook's owner did not ask for.
+/// An `agent` hook's child never compacts: each compaction is a model call the hook's owner did not ask for.
 /// Nothing clears it: the child has one turn on one model.
 pub(crate) const SUPPRESS_ALWAYS: u8 = 6;
 

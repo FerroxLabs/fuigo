@@ -296,7 +296,7 @@ impl SessionActor {
     /// The nudge cap (`max_nudges_per_session`) and the classifier telemetry events flow through the same code path in both modes.
     /// Debug mode adds logging; it does not bypass the production decision logic.
     pub(crate) async fn maybe_fire_laziness_check(self: Arc<Self>) {
-        // An `agent` hook's child makes no model request but its own turns (R-217).
+        // An `agent` hook's child makes no model request but its own turns.
         if self.is_hook_agent() {
             return;
         }

@@ -1,4 +1,4 @@
-//! R-205, R-207, R-208: an empty `FUIGO_HOME` whose only login is a Flux key saved at `FUIGO_AUTH_PATH`, and a client that never calls
+//! An empty `FUIGO_HOME` whose only login is a Flux key saved at `FUIGO_AUTH_PATH`, and a client that never calls
 //! `authenticate`. The key is read before the startup fetch, which waits for the held list up to its deadline.
 //!
 //! Against the REAL binary over stdio. The inference endpoint is the mock's; the Flux model list is a listener of the
@@ -286,7 +286,7 @@ impl Cold {
             .collect()
     }
 
-    /// [`Self::frames`] without `fuigo/models/update`, whose current model is the process default (R-234).
+    /// [`Self::frames`] without `fuigo/models/update`, whose current model is the process default.
     fn of_a_session(&self, needles: &[&str]) -> Vec<usize> {
         let transcript = self.client.transcript();
         let mut frames = self.frames(needles);
@@ -294,7 +294,7 @@ impl Cold {
         frames
     }
 
-    /// R-208: no session so far has `model` as its current one, in the model state or in the config options.
+    /// No session so far has `model` as its current one, in the model state or in the config options.
     fn never_current(&self, model: &str) {
         for key in ["currentModelId", "currentValue", "model_id"] {
             let named = format!("\"{key}\":\"{model}\"");
@@ -643,7 +643,7 @@ async fn signed_out_asks_for_no_list() {
     }
 }
 
-/// R-207 (6): no custom models address, only the inference address replaced, which keeps the fetch kind of an ordinary
+/// No custom models address, only the inference address replaced, which keeps the fetch kind of an ordinary
 /// set-up, and a list that is held. With a saved key the bundled catalog answers first: it hides `flux-fast` and has
 /// `flux-reasoning` only as an effort of `flux-auto`. With the key in the environment the list is asked for at the start.
 #[tokio::test(flavor = "current_thread")]
@@ -721,7 +721,7 @@ async fn the_list_loads_without_a_prompt() {
     .await;
     assert_eq!(cold.model(&sid).await, FAST);
     // The notification belongs to no session: its `currentModelId` stays the process default (`AUTO`) for older clients, not
-    // this session's `FAST` (R-481). Its `availableModels` ids stay: embedders read the catalog from them.
+    // this session's `FAST`. Its `availableModels` ids stay: embedders read the catalog from them.
     let transcript = cold.client.transcript();
     for i in cold.frames(&["_fuigo/models/update", LISTED]) {
         let frame: Value = serde_json::from_str(&transcript[i]).expect("a JSON frame");
@@ -737,7 +737,7 @@ async fn the_list_loads_without_a_prompt() {
     }
 }
 
-/// R-242: `authenticate` with the client's own key, sent right behind `initialize`, asks for the list at once and answers
+/// `authenticate` with the client's own key, sent right behind `initialize`, asks for the list at once and answers
 /// when it is there; the next `session/new` has the models. The key stays in memory: no file has it.
 #[tokio::test(flavor = "current_thread")]
 async fn authenticate_with_a_key_answers_with_the_list_in() {
@@ -983,7 +983,7 @@ async fn a_cold_load_runs_the_saved_model() {
     }
 }
 
-/// R-234: a start whose model no list could name runs the fallback, and the session keeps the model it was asked for: the
+/// A start whose model no list could name runs the fallback, and the session keeps the model it was asked for: the
 /// next process, with the list, runs it. With a list that does not come, and with remote fetch off meanwhile.
 #[tokio::test(flavor = "current_thread")]
 async fn a_fallback_is_never_saved() {
@@ -1006,7 +1006,7 @@ async fn a_fallback_is_never_saved() {
         let reply = cold.reply(&prompt).await;
         assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
         cold.only_on(AUTO, "ON-THE-FALLBACK");
-        // R-236: the effort is saved, the model that stands in is not.
+        // The effort is saved, the model that stands in is not.
         let effort = json!({ "sessionId": sid, "configId": "reasoning_effort", "value": "high" });
         let effort = cold.call("session/set_config_option", effort).await;
         assert!(effort.get("result").is_some(), "{effort}");
@@ -1150,7 +1150,7 @@ impl Cold {
     }
 }
 
-/// R-259: the client that started the session is gone while its model is pending: the session still gets that model.
+/// The client that started the session is gone while its model is pending: the session still gets that model.
 #[tokio::test(flavor = "current_thread")]
 async fn the_start_model_survives_its_client() {
     let mut cold = Cold::start(&["-m", LISTED], &[]).await;
@@ -1170,7 +1170,7 @@ async fn the_start_model_survives_its_client() {
     cold.ran_on(&sid, LISTED, &prompt).await;
 }
 
-/// R-259: a side question sent while the model is pending waits for it as a prompt does; one cancelled meanwhile is
+/// A side question sent while the model is pending waits for it as a prompt does; one cancelled meanwhile is
 /// never asked.
 #[tokio::test(flavor = "current_thread")]
 async fn a_side_question_waits_for_the_pending_model() {
@@ -1209,7 +1209,7 @@ async fn a_side_question_waits_for_the_pending_model() {
     assert_eq!(asked(&cold, "COLD-DROPPED"), Vec::<String>::new());
 }
 
-/// R-259: a model set for a subagent that only the list knows: the subagent waits for the list and runs on it. When the
+/// A model set for a subagent that only the list knows: the subagent waits for the list and runs on it. When the
 /// list fails, one notice on the subagent's session says what it runs instead; an effort's name runs at that effort. A
 /// day-old cached list that names the model (`CACHED`) is used while the next one is held.
 #[tokio::test(flavor = "current_thread")]

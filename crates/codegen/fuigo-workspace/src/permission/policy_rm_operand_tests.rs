@@ -157,7 +157,7 @@ fn u50_perm_rm_multiple_operands_are_each_checked() {
     ));
 }
 
-/// Fable M1: `rm` unlinks a symlink operand itself, so a link out of the cwd is not respelled as its target; a trailing
+/// `rm` unlinks a symlink operand itself, so a link out of the cwd is not respelled as its target; a trailing
 /// `/` does follow it.
 #[test]
 fn u50_perm_rm_final_symlink_component_is_not_followed() {
@@ -1113,7 +1113,7 @@ fn u50_rm2_rc_forms_are_never_dropped_under_the_budget() {
     assert!(rejected(&deny, &cmd, &cwd));
 }
 
-/// Astra round-4 H3: with `HOME` unset, `"$HOME/secret"` is `/secret` (bash expands the unset variable to nothing),
+/// With `HOME` unset, `"$HOME/secret"` is `/secret` (bash expands the unset variable to nothing),
 /// never the user database's home.
 #[test]
 fn u50_rm2_unset_home_variable_expands_to_nothing() {
@@ -1245,7 +1245,7 @@ fn u50_rm2_a_slow_filesystem_starts_no_backoff() {
     assert!(rejected(&deny, "rm -f ./secret", &slow));
 }
 
-/// Round-6 Astra H1: the merged policy's pass and the launch policy's pass share one decision's bounds (one
+/// The merged policy's pass and the launch policy's pass share one decision's bounds (one
 /// filesystem deadline, one new-form budget): a preflight opens one decision scope, not one per pass.
 #[test]
 fn u50_rm2_the_launch_pass_shares_the_decision_budget() {
@@ -1264,7 +1264,7 @@ fn u50_rm2_the_launch_pass_shares_the_decision_budget() {
     );
 }
 
-/// Round-5 Grok M: run at home, `rm -rf $HOME` names the home itself, which `Bash(rm -rf ~)` covers.
+/// Run at home, `rm -rf $HOME` names the home itself, which `Bash(rm -rf ~)` covers.
 #[test]
 fn u50_rm2_home_rule_reaches_the_home_from_the_home() {
     let dir = tempfile::tempdir().unwrap();

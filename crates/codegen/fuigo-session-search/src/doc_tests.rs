@@ -68,7 +68,7 @@ fn test_should_skip_session_nonexistent_file() {
     ));
 }
 
-/// S2 (Astra r2 N1): text assembled from separately scrubbed chunks (or a legacy transcript) is scrubbed before it is
+/// S2: text assembled from separately scrubbed chunks (or a legacy transcript) is scrubbed before it is
 /// hashed and bound, and so is the title.
 #[test]
 fn s2_assembled_text_and_title_are_scrubbed_before_hashing() {

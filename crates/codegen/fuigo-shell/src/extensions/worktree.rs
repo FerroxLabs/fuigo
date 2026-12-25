@@ -782,7 +782,7 @@ pub async fn handle(
                 grove_worktree,
             )
             .await;
-            // F3-SNAP-14 (R-99): the copy runs the mode its source runs now. `parent_session_id` is the session actually
+            // The copy runs the mode its source runs now. `parent_session_id` is the session actually
             // copied (a restored child when the request named its remote parent); a remote restore copies no live source.
             if let Ok(resp) = &resumed
                 && !resp.remote_restored
@@ -791,7 +791,7 @@ pub async fn handle(
                     id: acp::SessionId::new(resp.session_id.clone()),
                     cwd: resp.effective_cwd.clone(),
                 };
-                // R-124 (4): the stamp runs under this request's claim on the child, as the session fork's does.
+                // The stamp runs under this request's claim on the child, as the session fork's does.
                 let stamped = match fuigo_session_writer::SessionWriter::try_claim(
                     child.id.0.to_string(),
                     crate::session::persistence::session_dir(&child),
@@ -808,7 +808,7 @@ pub async fn handle(
                     )),
                 };
                 if let Err(e) = stamped {
-                    // R-112 (2): the child session is removed; its new worktree goes with it, as on any failed resume.
+                    // The child session is removed; its new worktree goes with it, as on any failed resume.
                     let error = agent.remove_unstamped_fork(&child, &e).await;
                     crate::session::worktree_cleanup::cleanup_worktree_on_failure(
                         &req.source_cwd,

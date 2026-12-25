@@ -334,7 +334,7 @@ fn copy_dir_all(src: &Path, dst: &Path) {
     }
 }
 
-/// P149 (Astra r1): the process-wide sent-credential registry is shared by every test in this binary, and some
+/// P149: the process-wide sent-credential registry is shared by every test in this binary, and some
 /// tests clear it (`sent_credentials::clear_for_tests`). Every test that records a credential and then expects it
 /// replaced, and every test that clears the registry, holds this lock, so a clear can never land in between.
 pub(crate) fn sent_credentials_lock() -> std::sync::MutexGuard<'static, ()> {

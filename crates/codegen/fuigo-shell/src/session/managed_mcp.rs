@@ -410,7 +410,7 @@ fn current_disk_definition_of_copy(
 /// them; also returns, for each admitted server (same order), the name of the disk definition it IS, `None` for a
 /// server the client supplied itself.
 ///
-/// P136 (Astra r3 #3): a client server that IS one of them (the pager loads the user's own config and forwards it in
+/// P136: a client server that IS one of them (the pager loads the user's own config and forwards it in
 /// `session/new` and `session/load`) is replaced by that disk definition, with its provenance: a user config that
 /// names the saved key keeps working exactly as in v1.0.20. Any other client server, a same-named one that differs
 /// included, is an untrusted source: it is scrubbed and inherits nothing from the disk definition.
@@ -427,7 +427,7 @@ fn admit_client_mcp_servers_tracked(
         .into_iter()
         .filter(|(s, _)| unblocked(s))
         // MC-03: a client-supplied object never carries an admission stamp; a copy gets the disk definition's own.
-        // R-126 (1): whether it is a copy is decided on the object as sent (the comparison ignores any stamp), so the
+        // Whether it is a copy is decided on the object as sent (the comparison ignores any stamp), so the
         // `client` mark, and the `headers_helper` strip that comes with it, reach only a server the client supplied.
         .filter_map(|(mut s, copy_of)| match copy_of {
             // P141: a seed's forwarded copy is the CURRENT disk definition of the name it copied (an edit takes
@@ -610,8 +610,8 @@ pub(crate) fn merge_managed_mcp_servers_with_policy(
             );
             continue;
         }
-        // P136 (Astra r1 #1): a client server never overwrites a TRUSTED disk definition of its name that it is not a
-        // copy of (P141 / Astra r1: a forwarded copy the ingress renamed onto that name included). The user's own definition runs; this also keeps a stale forwarded copy (the seed a hot reload
+        // P136: a client server never overwrites a TRUSTED disk definition of its name that it is not a
+        // A forwarded copy the ingress renamed onto that name included). The user's own definition runs; this also keeps a stale forwarded copy (the seed a hot reload
         // re-merges after the user edited the server) from replacing the edited definition with a scrubbed one.
         let substitute = trusted_disk_definition_named_as(&server, &disk);
         // Grok u45 round 3 Low 1: the user's definition is judged by its own (disk) name, not the sanitized name it
@@ -637,7 +637,7 @@ pub(crate) fn merge_managed_mcp_servers_with_policy(
             }
             _ => server,
         };
-        // P141 (Astra r2): the kill switch judges what is inserted, the user's definition substituted above included.
+        // P141: the kill switch judges what is inserted, the user's definition substituted above included.
         if !blocked.is_empty() && blocked.contains(&mcp_vendor_block_key(&server)) {
             continue;
         }
@@ -646,7 +646,7 @@ pub(crate) fn merge_managed_mcp_servers_with_policy(
         // name). The ACP client is the trusted host, and its mounts change ports, tokens and paths on every run. A copy
         // of a disk definition was replaced above by that definition, which stays gated under its own key.
         let key = mcp_merge_key(&server);
-        // Review Fable confirm 2: say so when that happens to a covered definition (once per distinct server).
+        // Say so when that happens to a covered definition (once per distinct server).
         if crate::util::config::mcp_approvals::uncovered_source(&server) == Some("client")
             && servers
                 .get(&key)
@@ -993,7 +993,7 @@ fn load_plugin_mcp_servers(
     load_plugin_mcp_servers_from_config(&config, plugin_name, plugin_root, plugin_data)
 }
 
-/// The manifest file a plugin's inline MCP servers were read from, for a refusal note (Astra r3 R2-7): the first
+/// The manifest file a plugin's inline MCP servers were read from, for a refusal note: the first
 /// manifest the plugin directory holds, in the order the loader tries them.
 fn plugin_manifest_label(plugin_root: &std::path::Path, plugin_name: &str) -> String {
     fuigo_agent::plugins::manifest::MANIFEST_PATHS
@@ -1214,7 +1214,7 @@ fn first_report_of_differing_server(server: &acp::McpServer) -> bool {
 /// OAuth settings are loaded from disk BY NAME; a server an ACP client supplies under the name of a configured one may
 /// point anywhere, and would otherwise be handed the configured server's secret (which may be the saved API key,
 /// `oauth_client_secret_env_var = "FUIGO_API_KEY"`). `disk` is the enabled definitions the settings were loaded with,
-/// `active` the servers about to be started. Fail closed (Astra r3 #2): a setting survives only on positive evidence,
+/// `active` the servers about to be started. Fail closed: a setting survives only on positive evidence,
 /// an enabled disk definition of that name AND an active server that is that very definition. A missing or disabled
 /// definition, or an active server that differs from it (another URL, other headers), keeps nothing.
 pub(crate) fn retain_oauth_for_same_destination(

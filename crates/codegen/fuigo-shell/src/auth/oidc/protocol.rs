@@ -340,7 +340,7 @@ async fn discover_once(issuer_key: &str) -> anyhow::Result<Discovery> {
     );
     Ok(doc)
 }
-/// The discovery document is data from the network (audit S1-F10): when it names an `issuer` it must be the configured
+/// The discovery document is data from the network: when it names an `issuer` it must be the configured
 /// one, and the URLs the browser opener and the JWKS fetch are handed must be https without userinfo (plain http only
 /// to loopback under the same local-dev rule as the token endpoint).
 fn check_discovery_document(issuer_key: &str, doc: &serde_json::Value) -> anyhow::Result<()> {

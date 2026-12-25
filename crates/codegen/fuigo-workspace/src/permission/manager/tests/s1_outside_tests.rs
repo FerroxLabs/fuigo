@@ -259,7 +259,7 @@ fn pre_allow_rules_loaded_at_start_exempt_and_broad_ones_do_not() {
     });
 }
 
-/// Grok r3 H3: a README gets a user-tier allow rule written, then deletes the outside file. The write asks (bypass)
+/// A README gets a user-tier allow rule written, then deletes the outside file. The write asks (bypass)
 /// or is denied (headless); a rule that appears during the session never exempts.
 #[test]
 fn an_allow_rule_installed_during_the_session_never_exempts() {
@@ -312,7 +312,7 @@ fn edit_tools_overwriting_outside_files_ask_and_agent_created_files_do_not() {
         assert!(s1_denied(
             &ask(&mgr, &o, AccessKind::Edit(o.db.display().to_string())).await
         ));
-        // Fable r2 N3: create, then edit, the agent's own outside file in headless bypass.
+        // Create, then edit, the agent's own outside file in headless bypass.
         let notes = o.home.join("Documents/notes.md");
         std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
         let edit = AccessKind::Edit(notes.display().to_string());
@@ -405,7 +405,7 @@ fn hub_routed_calls_are_pinned_to_base() {
     }
 }
 
-/// F1/G (R-250 C): under an always-approve parent a confined child asks for a write outside its copy, is refused where
+/// F1/G: under an always-approve parent a confined child asks for a write outside its copy, is refused where
 /// nobody can be asked, and runs the rest; the parent's own handle is as before.
 #[test]
 fn a_confined_handle_asks_under_bypass_and_is_refused_headless() {

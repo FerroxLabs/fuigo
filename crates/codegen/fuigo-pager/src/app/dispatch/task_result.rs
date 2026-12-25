@@ -305,12 +305,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 new_models,
                 scheduler_background_loops,
             );
-            // R-152: a loosening held (not saved) until the session existed is sent to it now.
+            // A loosening held (not saved) until the session existed is sent to it now.
             effects.extend(super::modes::send_held_loosening(app, agent_id));
             effects
         }
         TaskResult::SessionFailed { agent_id, error } => {
-            // R-152: no session came, so what the tab held goes unsent (nothing was saved).
+            // No session came, so what the tab held goes unsent (nothing was saved).
             super::modes::drop_held_loosenings(app, agent_id);
             handle_session_failed(app, agent_id, error)
         }
@@ -1783,7 +1783,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                         super::notes::FEEDBACK_THANKS.to_string(),
                     ));
             } else {
-                // P152 (Astra r2 #6, r3 LOW): the tab the report came from closed meanwhile; confirm it where the user
+                // P152 (r3 LOW): the tab the report came from closed meanwhile; confirm it where the user
                 // is, as a scrollback line (minimal mode does not draw toasts).
                 feedback_outcome_on_active_tab(app, super::notes::FEEDBACK_THANKS.to_string());
             }
@@ -2245,7 +2245,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             use crate::app::actions::PermissionModeResult as R;
             crate::app::actions::ModeSaves::lock(&app.confirmed_modes.saves()).settle(request);
             // R-140 ("loosen waits, tighten instant"): a loosened part (tab or window default) is not applied yet; a
-            // tightened tab already is. R-124 (2): one classification over every result, with no wildcard, keyed on the
+            // tightened tab already is. one classification over every result, with no wildcard, keyed on the
             // tab. Only a change saved and told to the session confirms. A tab that waited has nothing to undo; a tab
             // that tightened stays tighter (with a warning) when the save or the send failed, and goes back to the last
             // confirmed state when the change was refused or the leader is out of date (the session never changed).
@@ -2258,7 +2258,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             let settle = match (&result, tab_waits) {
                 (R::Saved { .. }, _) => Settle::Confirm,
-                // R-152 (Fable R7 M3): a later change on the tab was asked first; this one did nothing, so says nothing.
+                // A later change on the tab was asked first; this one did nothing, so says nothing.
                 (R::Superseded, _) => Settle::Superseded,
                 (R::SaveFailed { error, .. }, true) => {
                     Settle::Abandon(Some(format!("could not save it: {}", error.message)))

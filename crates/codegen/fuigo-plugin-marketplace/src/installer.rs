@@ -829,7 +829,7 @@ mod tests {
     static TEST_HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Plugin install maps a missing git binary to "install git", not a raw OS error (R-77).
+    /// Plugin install maps a missing git binary to "install git", not a raw OS error.
     #[test]
     #[allow(clippy::disallowed_methods)] // a spawn that must fail: the binary does not exist
     fn a_missing_git_binary_says_install_git_at_install() {

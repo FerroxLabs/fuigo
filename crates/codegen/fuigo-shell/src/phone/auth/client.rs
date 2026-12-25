@@ -135,7 +135,7 @@ impl ErrorBody {
     }
 }
 
-/// R-408: a revoked session, a deleted or banned user and a bad token, the same list as the relay.
+/// A revoked session, a deleted or banned user and a bad token, the same list as the relay.
 const SIGNED_OUT: &[&str] = &[
     "session_not_found",
     "session_expired",
@@ -143,7 +143,7 @@ const SIGNED_OUT: &[&str] = &[
     "bad_jwt",
     "user_banned",
 ];
-/// R-409: the token request's own refusals of a refresh token.
+/// The token request's own refusals of a refresh token.
 const REFRESH_REFUSED: &[&str] = &["refresh_token_not_found", "refresh_token_already_used"];
 
 pub(super) struct AuthClient {
@@ -218,7 +218,7 @@ impl AuthClient {
             return Ok(response);
         }
         let error = response.json::<ErrorBody>().await.unwrap_or_default();
-        // R-409 and R-408: a renewal or live check ends a login only on a named refusal; anything else is uncertain.
+        // A renewal or live check ends a login only on a named refusal; anything else is uncertain.
         let status_in = |codes: &[u16]| codes.contains(&status.as_u16());
         match op {
             Operation::Refresh

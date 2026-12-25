@@ -1,4 +1,4 @@
-//! Read-rule filtering of a ripgrep SEARCH by its typed `--json` records (P198 round 4).
+//! Read-rule filtering of a ripgrep SEARCH by its typed `--json` records.
 //!
 //! Text output cannot be parsed safely: a notice such as `X: binary file matches (...)` is a newline-terminated line
 //! that glues onto the next record, and a file name may hold `:`, `|` or a newline. With `--json` every emitted line

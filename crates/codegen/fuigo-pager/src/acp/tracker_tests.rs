@@ -5580,7 +5580,7 @@ fn p188_discard_removes_the_dead_attempts_rows() {
         );
     }
 }
-/// Astra r1 HIGH: an accepted text-only response, then an attempt that streams only tool-call deltas (no rows) and is
+/// An accepted text-only response, then an attempt that streams only tool-call deltas (no rows) and is
 /// resent. Its discard names a stream that drew nothing here, so the accepted response stays.
 #[test]
 fn p188_discard_of_a_rowless_attempt_spares_the_accepted_response() {
@@ -5689,7 +5689,7 @@ fn origin_survives_history_only_with_runtime_provenance() {
         );
     }
 }
-/// R-449: an MCP result whose raw output carries an `image/png` placeholder per image.
+/// An MCP result whose raw output carries an `image/png` placeholder per image.
 fn mcp_image_tool_call(images: usize) -> acp::ToolCall {
     let placeholder = fuigo_tools::util::base64_images::IMAGE_CONTENT_PLACEHOLDER;
     let text = std::iter::once("Took a screenshot".to_string())
@@ -5821,7 +5821,7 @@ fn direct_mcp_image_call_keeps_its_text_and_adds_a_thumbnail() {
         assert!(block.summary.is_empty());
     }
 }
-/// R-449 (b): a session saved by a client that does not draw thumbnails has no preview files; resumed in Ghostty,
+/// A session saved by a client that does not draw thumbnails has no preview files; resumed in Ghostty,
 /// its MCP image calls keep the rows a pager without thumbnails shows, with no error and no path.
 #[test]
 fn a_session_saved_without_previews_resumes_as_text_rows() {
@@ -5867,7 +5867,7 @@ fn use_tool_block_in(
     };
     ut
 }
-/// R-449: an MCP screenshot's saved preview becomes the block's inline media, like a generated image.
+/// An MCP screenshot's saved preview becomes the block's inline media, like a generated image.
 #[test]
 fn mcp_image_result_gets_an_inline_thumbnail() {
     use crate::scrollback::block::BlockContent;
@@ -5972,7 +5972,7 @@ fn mcp_oversized_preview_is_refused() {
     assert!(block.inline_media().is_none());
     assert_eq!(block.more_images, 0);
 }
-/// R-449: a pager that does not draw thumbnails has no preview folder and never looks for a file, even when the
+/// A pager that does not draw thumbnails has no preview folder and never looks for a file, even when the
 /// agent saved one for another client on the session; the text fallback is unchanged.
 #[test]
 fn mcp_image_result_without_a_preview_folder_stays_text_only() {

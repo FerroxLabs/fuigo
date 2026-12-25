@@ -1,4 +1,4 @@
-//! REM/R3 extension (W-XPEER §§2.1, 2.2, 2.4, 8.2; R-452 (a), R-453): `/remote` machine status, the typed machine
+//! REM/R3 extension (W-XPEER §§2.1, 2.2, 2.4, 8.2): `/remote` machine status, the typed machine
 //! revoke and the "Deliver messages from this machine without asking" choice on the machine store. The machine switch is
 //! passed in through the wiring, as the link's `with_machines` does: production keeps it off until X3.
 
@@ -463,7 +463,7 @@ async fn delivery_choice_needs_the_shown_warning_and_a_key_confirmation() {
     assert!(screen(&app).contains("changed"), "{}", screen(&app));
 }
 
-// --- Machine pairing screens (W-XPEER §2.2, R-453 (2)) over the link's machine control, as X2b's link hands it out.
+// --- Machine pairing screens (W-XPEER §2.2) over the link's machine control, as X2b's link hands it out.
 
 use fuigo_shell::phone::link::{AttemptEvent, MachineControl, PairCommand};
 use fuigo_shell::phone::peer_pairing::{FAILED, PairingEvent, STOPPED};
@@ -572,7 +572,7 @@ impl Linking {
         self.ends.lock().unwrap().as_mut()?.commands.try_recv().ok()
     }
 
-    /// What the link says is online and incompatible now (R-461, R-460 (2)).
+    /// What the link says is online and incompatible now.
     fn set_live(&self, online: &[[u8; 16]], incompatible: &[[u8; 16]]) {
         let ends = self.ends.lock().unwrap();
         let ends = ends.as_ref().unwrap();
@@ -736,7 +736,7 @@ async fn show_offer_then_the_typed_code_drive_the_link_control() {
     );
 }
 
-/// R-464 (1): on a host with no phone, a failed machine pairing closes the Remote it started; a successful one keeps it
+/// On a host with no phone, a failed machine pairing closes the Remote it started; a successful one keeps it
 /// up (as a paired phone does), so the new machine's route comes up without `/remote on`. Esc is covered by
 /// `esc_cancels_the_attempt_and_refusals_are_shown`.
 #[tokio::test]
@@ -883,7 +883,7 @@ async fn esc_cancels_the_attempt_and_refusals_are_shown() {
     assert!(pairing_screen(&app).contains(MACHINES_RESTART));
 }
 
-/// R-456 (2): on a link that outlives the attempt (a phone is paired), only the events of the attempt the screen shows
+/// On a link that outlives the attempt (a phone is paired), only the events of the attempt the screen shows
 /// reach it. A cancelled attempt's "Pairing cancelled.", early or late, never reaches the next screen, whether Esc came
 /// before or after the link's answer; the screen's own attempt still shows its events.
 #[tokio::test]
@@ -987,7 +987,7 @@ async fn esc_cancels_the_attempt_even_with_a_full_command_queue() {
     assert_eq!(fake.links(), 1);
 }
 
-/// R-456 (3): a bracketed (or key-coalesced) paste reaches the hidden Enter-offer input only, and only while it is the
+/// A bracketed (or key-coalesced) paste reaches the hidden Enter-offer input only, and only while it is the
 /// focused stage; it is never drawn, never submits by itself (a trailing newline is dropped) and reaches nothing else.
 #[tokio::test]
 async fn a_paste_reaches_only_the_hidden_enter_offer_input() {
@@ -1168,7 +1168,7 @@ async fn an_incomplete_row_is_shown_and_removed_on_its_own() {
     assert!(!file.contains("Tower"));
 }
 
-/// R-456 (2): after a Murage account switch, `/remote revoke --peer all` clears the other account's machine store whole
+/// After a Murage account switch, `/remote revoke --peer all` clears the other account's machine store whole
 /// (its local key too), so pairing as the signed-in account no longer ends on "clear local pairings first"; the same
 /// account's store keeps its key. Typed with the switch off; phones are untouched.
 #[tokio::test]
@@ -1203,7 +1203,7 @@ async fn revoke_all_clears_another_accounts_machine_store() {
     );
 }
 
-/// R-456 (6), R-460 (2): Machines and `/remote` status show each complete pairing online, offline or incompatible from
+/// Machines and `/remote` status show each complete pairing online, offline or incompatible from
 /// the link's live sets, read when drawn (a change after the screen opened shows); an incompatible row carries the
 /// update guidance; with no link every row is offline.
 #[tokio::test]
@@ -1260,7 +1260,7 @@ async fn machines_show_online_offline_and_incompatible_from_the_link() {
     assert_eq!(status.matches(guidance).count(), 1, "{status}");
 }
 
-/// R-462 (d): with only machines paired, `/remote on` (and auto-connect: the same `connect`) starts the link when the
+/// With only machines paired, `/remote on` (and auto-connect: the same `connect`) starts the link when the
 /// machine switch is on; with the switch off nothing changes (no link, "No phone is paired"); an incomplete machine row
 /// alone starts nothing (the link would not run for it).
 #[tokio::test]

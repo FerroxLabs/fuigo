@@ -501,7 +501,7 @@ impl SessionActor {
         if guard.entries.is_empty() {
             return Ok(false);
         }
-        // R-459 (3): remote content taken in without asking seals the turn's tools from here (no await since the recheck).
+        // Remote content taken in without asking seals the turn's tools from here (no await since the recheck).
         if guard.entries.iter().any(|entry| {
             matches!(&entry.authority, InterjectionAuthority::Peer { message_id, from }
                 if is_machine_peer(from)

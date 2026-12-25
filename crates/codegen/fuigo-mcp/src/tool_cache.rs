@@ -86,7 +86,7 @@ pub fn load_in(dir: &Path, key: &str, digest: &str, seal: Option<&str>) -> Optio
     let path = entry_path_in(dir, key);
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    // R-144 (3): a FIFO swapped in for the entry must not block the open; non-regular files are misses.
+    // A FIFO swapped in for the entry must not block the open; non-regular files are misses.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;

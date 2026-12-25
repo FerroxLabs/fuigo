@@ -1349,7 +1349,7 @@ async fn reconstruct_full_config_wires_bearer_resolver_for_session_method_despit
         .await;
 }
 
-/// R-160: the session's subagent marker reaches its model clients, helper routes included.
+/// The session's subagent marker reaches its model clients, helper routes included.
 #[tokio::test(flavor = "current_thread")]
 async fn model_clients_of_a_subagent_session_say_so() {
     let local = tokio::task::LocalSet::new();

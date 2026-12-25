@@ -345,7 +345,7 @@ pub fn check_previous_crashes(crash_dir: &Path, current_version: &str) -> Vec<Cr
         let put_back = || {
             let _ = std::fs::rename(&claimed, crash_dir.join(&original));
         };
-        // Bounded read (audit S11-F6): a real blob never exceeds MAX_FILE_SIZE, so anything longer is not ours.
+        // Bounded read: a real blob never exceeds MAX_FILE_SIZE, so anything longer is not ours.
         let data = match read_capped(&claimed, format::MAX_FILE_SIZE) {
             Ok(Some(data)) => data,
             Ok(None) => {
@@ -500,7 +500,7 @@ fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // O_NOFOLLOW and no truncate-on-open: a planted link is refused, and a file is only truncated after
-        // it has been checked to be a regular file of ours (audit S11-F5).
+        // it has been checked to be a regular file of ours.
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)

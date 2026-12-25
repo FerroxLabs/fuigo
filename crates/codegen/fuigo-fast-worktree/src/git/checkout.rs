@@ -75,7 +75,7 @@ fn linked_worktree_source(worktree: &Path) -> Option<PathBuf> {
 /// to that repository or the Fuigo worktree directory. A directory that is neither (a worktree the user made elsewhere)
 /// is judged on itself. A refusal is the "trust this folder first" error and starts nothing.
 ///
-/// u35 t3 (Astra r2 H3): a standalone worktree Fuigo is still creating has its own `.git` directory and no database
+/// u35 t3: a standalone worktree Fuigo is still creating has its own `.git` directory and no database
 /// record yet; while its [`fuigo_tty_utils::WorktreeCreation`] lives it is judged on the source it is built from.
 pub(crate) fn git_command_judged(
     run_dir: &Path,

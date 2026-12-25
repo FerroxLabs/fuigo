@@ -4923,7 +4923,7 @@ fn load_with_stored_mode(
     )
 }
 
-/// F3-SNAP-14 (R-87): a session resumed in a mode looser than the user's default runs in it and says so ("warn, don't
+/// A session resumed in a mode looser than the user's default runs in it and says so ("warn, don't
 /// refuse"). The saved setting and the next new session's mode stay the user's default.
 #[test]
 fn resume_in_looser_mode_shows_approvals_notice() {
@@ -4995,7 +4995,7 @@ fn resume_in_default_mode_shows_nothing_new() {
     );
 }
 
-/// F3-SNAP-14 (R-93): Shift+Tab on a tab resumed in Auto (window default ask) leaves Auto; it never stores Auto as the
+/// Shift+Tab on a tab resumed in Auto (window default ask) leaves Auto; it never stores Auto as the
 /// user's mode.
 #[test]
 fn shift_tab_on_restored_auto_tab_leaves_auto() {
@@ -5021,8 +5021,8 @@ fn shift_tab_on_restored_auto_tab_leaves_auto() {
     );
 }
 
-/// F3-SNAP-14 (R-93, Fable H1): a session resumed in Auto runs in Auto in its own tab only. A tab switch never moves the
-/// window default (R-124 (1)), so `/new` keeps the user's default, and a second resumed Auto session still shows the
+/// A session resumed in Auto runs in Auto in its own tab only. A tab switch never moves the
+/// window default, so `/new` keeps the user's default, and a second resumed Auto session still shows the
 /// notice.
 #[test]
 fn restored_auto_does_not_leak_to_new_after_tab_switch() {
@@ -5047,7 +5047,7 @@ fn restored_auto_does_not_leak_to_new_after_tab_switch() {
     );
 }
 
-/// F3-SNAP-14 (R-99, Fable M3): a refused mode change for a tab not in view never copies the restored always-approve of
+/// A refused mode change for a tab not in view never copies the restored always-approve of
 /// the tab in view to the window default, so `/new` keeps the user's default.
 #[test]
 fn rollback_on_other_tab_keeps_restored_mode_out_of_window_default() {
@@ -5082,7 +5082,7 @@ fn rollback_on_other_tab_keeps_restored_mode_out_of_window_default() {
     assert!(!next.yolo_mode, "/new starts in the user's default");
 }
 
-/// F3-SNAP-14 (R-106 (3)): a load that lands inside an open reload window still shows the approvals notice; the notice is
+/// A load that lands inside an open reload window still shows the approvals notice; the notice is
 /// pushed before the load defers to the window, and it survives the window's successful finish.
 #[test]
 fn approvals_notice_survives_a_deferred_load() {

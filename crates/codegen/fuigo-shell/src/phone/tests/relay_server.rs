@@ -80,7 +80,7 @@ pub struct Shared {
     pub from_hosts: Mutex<Vec<Vec<u8>>>,
     /// Host upgrades answer without `Fuigo-XPeer: 1` (a relay without the machine extension).
     pub no_xpeer: AtomicBool,
-    /// The machine counter K per account (W-XPEER §2.4); the relay alone sets it (R-405).
+    /// The machine counter K per account (W-XPEER §2.4); the relay alone sets it.
     peer_counters: Mutex<HashMap<uuid::Uuid, u64>>,
     /// Ignore every 19: joined hosts stay unacknowledged (a hub that lost the ack across a wake).
     pub hold_peer_ready: AtomicBool,

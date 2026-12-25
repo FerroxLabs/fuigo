@@ -191,13 +191,13 @@ pub(crate) fn dispatch(action: Action, app: &mut AppView) -> Vec<Effect> {
     let mut effects = dispatch_inner(action, app);
     app.dispatch_depth = app.dispatch_depth.saturating_sub(1);
     if app.dispatch_depth == 0 {
-        // R-140: a change on a tab that applies at once supersedes that tab's pending loosening.
+        // A change on a tab that applies at once supersedes that tab's pending loosening.
         super::modes::clear_superseded_loosening(app, &effects);
-        // R-152: a tab bound to a session by a load or a fork drops what it held unsent before it had one.
+        // A tab bound to a session by a load or a fork drops what it held unsent before it had one.
         super::modes::drop_held_loosenings_of_bound_tabs(app);
-        // R-154: a tab closed or bound to another session voids the writes of the changes it sent before.
+        // A tab closed or bound to another session voids the writes of the changes it sent before.
         super::modes::void_unbound_mode_changes(app);
-        // R-117: count the mode changes the leader can refuse; the save task's result settles each one.
+        // Count the mode changes the leader can refuse; the save task's result settles each one.
         for effect in &effects {
             if let Effect::SwitchModel { agent_id, .. } = effect
                 && let Some(agent) = app.agents.get_mut(agent_id)
@@ -214,8 +214,8 @@ pub(crate) fn dispatch(action: Action, app: &mut AppView) -> Vec<Effect> {
             {
                 app.confirmed_modes.begin(*before, mode);
             }
-            // R-150 (5): a change whose window default applies at once (it does not loosen the window) wrote it now. A
-            // restore is not a change (R-152, Fable R7 M1).
+            // A change whose window default applies at once (it does not loosen the window) wrote it now. A
+            // restore is not a change.
             if let Effect::PersistPermissionMode {
                 before,
                 canonical,

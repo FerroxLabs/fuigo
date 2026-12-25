@@ -174,7 +174,7 @@ pub fn open_before_check(path: &std::path::Path) -> Option<std::fs::File> {
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     // The handle names the same entry [`file_identity`] does (a reparse point itself, not followed), so the two agree
-    // and a leaf swapped to a link reads nothing (Grok round-4 M).
+    // and a leaf swapped to a link reads nothing.
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -593,7 +593,7 @@ mod tests {
         assert_eq!(super::read_same_file(&file, before), None);
     }
 
-    /// Grok round-4 M: an allowed `@link` (the mention resolves to its target) attaches, because the open and the
+    /// An allowed `@link` (the mention resolves to its target) attaches, because the open and the
     /// identity name the same entry on every platform; the link itself opened as a leaf never reads the target.
     #[test]
     fn a_link_mention_reads_its_target() {

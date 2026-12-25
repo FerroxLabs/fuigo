@@ -1,7 +1,7 @@
 //! P70b, option A, through the production `SamplingClient`: classify first, scrub only at the sinks.
 //!
 //! The credential sent here is literally a classifier marker (`Could not process image`), the case that broke the
-//! scrub-before-classify design P70 tried (Astra r24). The error must still classify as an image rejection, the
+//! scrub-before-classify design P70 tried. The error must still classify as an image rejection, the
 //! internal transport (`SamplingErrorInfo`, which the shell classifies again) must still carry the upstream text as
 //! it arrived, and the display/log scrub must still remove the credential.
 

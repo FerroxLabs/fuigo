@@ -1,4 +1,4 @@
-//! P148 (B19, Astra r2): on a shared leader each client's own `initialize` `startupHints` reach its session requests.
+//! P148 (B19): on a shared leader each client's own `initialize` `startupHints` reach its session requests.
 //! The agent keeps only the first `initialize` it saw, so without this an app that embeds Fuigo non-interactively and
 //! sends its hints only on `initialize` ran its sessions under the first (interactive) client's policy.
 

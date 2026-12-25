@@ -177,7 +177,7 @@ impl fuigo_tool_runtime::Tool for ReadTool {
         let resolved = resolve_model_path(&cwd, display_cwd.as_deref(), &input.file_path);
         let path = crate::util::fs::canonicalize_with_timeout(resolved.clone()).await;
 
-        // P166/S7 parity (Grok r4 MEDIUM 5): `.gitignore` on the logical path and the physical target, as `read_file`.
+        // P166/S7 parity: `.gitignore` on the logical path and the physical target, as `read_file`.
         if let Some(filter) =
             crate::implementations::fuigo_build::read_file::read_gitignore_filter(&resources).await
             && crate::implementations::fuigo_build::read_file::gitignore_refuses(
@@ -1377,7 +1377,7 @@ mod tests {
         }
     }
 
-    /// P166 Grok r4 MEDIUM 5 (S7 parity): the OpenCode read tool denies an ignored LOGICAL path, even when its symlink
+    /// The OpenCode read tool denies an ignored LOGICAL path, even when its symlink
     /// resolves outside the repo. Before, it never consulted the gitignore filter at all.
     #[cfg(unix)]
     #[tokio::test]

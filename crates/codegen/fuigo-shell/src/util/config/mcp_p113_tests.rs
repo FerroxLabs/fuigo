@@ -108,7 +108,7 @@ fn p113_mcp_credential_variables_are_denied_at_resolution() {
     assert!(is_provider_credential("P113_RESOLVE_OAUTH_BLOCK_SECRET"));
 }
 
-/// Astra r1 #4: a `.mcp.json` / `~/.claude.json` server still awaiting its setup choice is skipped by the loader
+/// A `.mcp.json` / `~/.claude.json` server still awaiting its setup choice is skipped by the loader
 /// before it is built, so its token variable is registered when the JSON is parsed and again before the setup gate.
 #[test]
 fn p113_mcp_credential_variables_of_a_server_awaiting_setup_are_denied() {
@@ -125,7 +125,7 @@ fn p113_mcp_credential_variables_of_a_server_awaiting_setup_are_denied() {
             "precondition: {name} is not denied yet"
         );
     }
-    // A server name no preferences file holds a setup choice for (Astra r2 #7), so the server really awaits setup.
+    // A server name no preferences file holds a setup choice for, so the server really awaits setup.
     const SERVER: &str = "p113-awaiting-setup-7c41e9";
     let parsed = mcp_config_from_json_value(
         &serde_json::json!({"mcpServers": serde_json::Map::from_iter([(SERVER.to_string(), pending("P113_SETUP_JSON_BEARER"))])}),

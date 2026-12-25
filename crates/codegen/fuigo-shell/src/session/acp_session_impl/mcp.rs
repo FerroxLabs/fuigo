@@ -192,7 +192,7 @@ async fn register_server_tools(
     }
 }
 
-/// F2 A2 (R-258 (2)): `server_name` was inherited before its first start: its tools are the cached `tools` until
+/// F2 A2: `server_name` was inherited before its first start: its tools are the cached `tools` until
 /// [`SessionActor::reconcile_inherited_servers`] sees it running.
 fn note_inherited_idle(
     mcp_state: &mut crate::session::mcp_servers::McpState,
@@ -231,7 +231,7 @@ pub(crate) fn tool_cache_enabled() -> bool {
     McpLayers::load().tool_cache()
 }
 
-/// The config layers the `[mcp]` booleans come from, each read at most once (R-258 (3): session init asks for two keys
+/// The config layers the `[mcp]` booleans come from, each read at most once (session init asks for two keys
 /// and one value per server).
 struct McpLayers {
     requirements: Option<toml::Value>,
@@ -322,7 +322,7 @@ pub(crate) fn write_tool_cache(
     let Some((bytes, seal)) = fuigo_mcp::tool_cache::encode(&entry) else {
         return;
     };
-    // R-137 (2): nothing is written when the sealed entry on disk already holds these bytes.
+    // Nothing is written when the sealed entry on disk already holds these bytes.
     let store = crate::util::config::mcp_approvals::load_store();
     if store.tool_cache_seal(key) == Some(seal.as_str())
         && fuigo_mcp::tool_cache::load(key, digest, Some(&seal)).is_some()
@@ -451,7 +451,7 @@ mod oauth_lock_tests {
         format!("n=$(( $(cat '{f}' 2>/dev/null || echo 0) + 1 )); echo $n > '{f}'; printf '{{}}'")
     }
 
-    /// Helper runs so far. A failed connect runs it once: the protocol-version fallback reuses its value (R-120 (4)).
+    /// Helper runs so far. A failed connect runs it once: the protocol-version fallback reuses its value.
     fn runs(counter: &std::path::Path) -> usize {
         std::fs::read_to_string(counter)
             .ok()
@@ -598,7 +598,7 @@ mod oauth_lock_tests {
                 assert_eq!(push["status"], "needsauth");
                 assert_eq!(push["requestId"], request_id.to_string());
                 assert!(push.get("detail").is_none(), "{push}");
-                // R-183: session-level, so the gateway stamps both prompt keys as an explicit null.
+                // Session-level, so the gateway stamps both prompt keys as an explicit null.
                 for key in ["promptId", "originPromptId"] {
                     assert_eq!(
                         push["_meta"].get(key),
@@ -611,7 +611,7 @@ mod oauth_lock_tests {
             .await;
     }
 
-    /// R-126 (5): the sign-in error says what the helper did this time: a failing helper is not reported as "ran again".
+    /// The sign-in error says what the helper did this time: a failing helper is not reported as "ran again".
     #[cfg(unix)]
     #[tokio::test]
     async fn auth_trigger_wording_follows_the_helper_outcome() {
@@ -813,7 +813,7 @@ impl SessionActor {
             {
                 let mcp_state = self.mcp_state.lock().await;
                 // R-131 (1), L-265: a server still handshaking whose tools came from the tool cache does not hold the
-                // turn. Only while init runs (R-144 (1)): outside it an empty handshaking set makes the check vacuous.
+                // turn. Only while init runs: outside it an empty handshaking set makes the check vacuous.
                 if mcp_state.is_initialized()
                     || (mcp_state.is_initializing()
                         && !mcp_state.cached.is_empty()
@@ -1026,7 +1026,7 @@ impl SessionActor {
             // L-229: a `headers_helper` is this server's sign-in. A rebuild runs it again; OAuth never opens.
             let _ = client.take_headers_helper_outcome();
             if let Err(reason) = client.recover().await {
-                // R-126 (5): say what the helper did on this attempt.
+                // Say what the helper did on this attempt.
                 let helper = match client.take_headers_helper_outcome() {
                     None => "the headers helper did not run",
                     Some(Err(_)) => "the headers helper failed",
@@ -1890,7 +1890,7 @@ impl SessionActor {
             .await
             .ok_or_else(|| format!("server '{server}' was disabled or removed during respawn"))?;
         let arc_client = Arc::new(new_client);
-        // F2-SHARE (R-442 (2)): never a private copy beside a lease of this session.
+        // F2-SHARE: never a private copy beside a lease of this session.
         if arc_client.is_retired()
             || state.owned_clients.contains_key(server)
             || state.shared_lease(server).is_some()
@@ -2105,7 +2105,7 @@ impl SessionActor {
             loop {
                 {
                     let st = self.mcp_state.lock().await;
-                    // F2-SHARE (R-442 (1)): servers inherited through the parent's pooled membership are waited for too,
+                    // F2-SHARE: servers inherited through the parent's pooled membership are waited for too,
                     // also by a child with servers of its own (REVIEW-2 item 4): it lists them after its own handshakes.
                     if !st.inherited_listing_pending()
                         && (st.is_initialized()
@@ -2380,7 +2380,7 @@ impl SessionActor {
         for notice in notices {
             self.tell_config_notice(notice);
         }
-        // MC-03: gate before the state lock, off the reactor (review Astra M4).
+        // MC-03: gate before the state lock, off the reactor.
         let admission = crate::session::mcp_admission::admit_off_reactor(
             self.session_info.id.0.to_string(),
             desired,
@@ -2458,7 +2458,7 @@ impl SessionActor {
                 .registrations_from_tools(entry.tools.clone(), Arc::clone(&self.mcp_state))
                 .await;
             let mut mcp_state = self.mcp_state.lock().await;
-            // R-149 (1): a config change since this init's generation check owns the servers now; a stale
+            // A config change since this init's generation check owns the servers now; a stale
             // publication here would make the next init skip them.
             if mcp_state.generation() != generation {
                 break;
@@ -2584,9 +2584,9 @@ impl SessionActor {
         }
     }
 
-    /// F2 A1 step 6 (R-131 (3)): write `server_name`'s tool cache from a live list taken outside session init (auth
+    /// F2 A1 step 6: write `server_name`'s tool cache from a live list taken outside session init (auth
     /// trigger, auth retry, unreachable retry, bridge rebuild). Same gates as init: the kill switch and a stamped
-    /// launch; every failure is non-fatal. R-144 (2), R-149 (1): the list is sealed only under the digest `client` was
+    /// launch; every failure is non-fatal. the list is sealed only under the digest `client` was
     /// launched with; when the server's current stamp has another digest (a config change since that launch), the list
     /// belongs to the old definition and nothing is written.
     #[cfg(test)]
@@ -2668,7 +2668,7 @@ impl SessionActor {
 
     /// Register a live list on the caller's held state guard, release it, then write the tool cache. Shared by the
     /// auth trigger, the auth retry, the unreachable retry and the bridge rebuild, so each of them writes the cache
-    /// (R-131 (3)).
+    /// .
     pub(super) async fn register_live_tools(
         &self,
         server_name: &str,
@@ -2770,7 +2770,7 @@ impl SessionActor {
     /// R-137 (1), design step 6: on `tools/list_changed`, re-list `server_name`'s tools. When the list differs from
     /// the one this session last registered (`McpState::listed_tools`), its tools are replaced and pushed once; the cache is then
     /// written (a no-op when the sealed entry already matches). A server still `cached` is queued (once) for init to
-    /// re-list after its reconcile (R-144 (3)).
+    /// re-list after its reconcile.
     pub(super) async fn relist_mcp_server_tools(&self, server_name: &str) {
         self.relist_mcp_server_tools_bounded(server_name, None)
             .await;
@@ -2786,7 +2786,7 @@ impl SessionActor {
         let (client, owned, generation, previous) = {
             let mut st = self.mcp_state.lock().await;
             let client = st.get_client(server_name).cloned();
-            // R-149 (5): an uncached server whose list is in but not yet settled (no client published) queues too.
+            // An uncached server whose list is in but not yet settled (no client published) queues too.
             if st.cached.contains(server_name)
                 || (client.is_none() && st.is_server_handshaking(server_name))
             {
@@ -2897,7 +2897,7 @@ impl SessionActor {
                     mcp_state.disabled_tools = dt;
                 }
             }
-            // F2-SHARE (R-442 (2)): a lease kept across a config change is renewed, never only counted. A dead one is
+            // F2-SHARE: a lease kept across a config change is renewed, never only counted. A dead one is
             // released here and reserved afresh below; a live one lists again through itself after this lock.
             let dead: Vec<String> = mcp_state
                 .shared_lease_names()
@@ -2929,7 +2929,7 @@ impl SessionActor {
                 retained,
             )
         };
-        // A listing the previous init held back is lost with its batch when the config changed (R-442 (2)).
+        // A listing the previous init held back is lost with its batch when the config changed.
         if !retained_leases.is_empty() {
             let me = self.me.clone();
             tokio::task::spawn_local(async move {
@@ -3493,8 +3493,8 @@ impl SessionActor {
                                     mcp_state
                                         .listed_tools
                                         .insert(server_name.clone(), live_tools.clone());
-                                    // R-144 (3), R-149 (5): a `list_changed` that came before the settle is re-listed
-                                    // once now. R-149 (2): a bridge rebuilt meanwhile holds the cached list, so a
+                                    // A `list_changed` that came before the settle is re-listed
+                                    // once now. a bridge rebuilt meanwhile holds the cached list, so a
                                     // changed one drops the baseline and the re-list re-registers on the current bridge.
                                     if mcp_state.relist_after_settle.remove(&server_name)
                                         && let Some(tx) = mcp_state.relist_tx.clone()
@@ -3691,7 +3691,7 @@ impl SessionActor {
                                         {
                                             let _ = tx.send(server_name.clone());
                                         }
-                                        // R-149 (3): the UI drops the cached tools too.
+                                        // The UI drops the cached tools too.
                                         ui_tools_by_server.entry(server_name.clone()).or_default();
                                     }
                                     if needs_auth {
@@ -3894,7 +3894,7 @@ impl SessionActor {
                         }
                     }
                 }
-                // F2-SHARE (R-442 (1)): a subagent with servers of its own lists those it inherited through its parent's
+                // F2-SHARE: a subagent with servers of its own lists those it inherited through its parent's
                 // pooled membership too, here only when the bounded listing before the handshakes did not finish.
                 if !inherited_registered && let Some(actor) = me_bg.upgrade() {
                     actor.register_inherited_leases().await;
@@ -4261,7 +4261,7 @@ mod cache_init_tests {
         assert!(super::tool_cache_enabled());
     }
 
-    /// R-131 (4): a requirements pin wins over the user config; the config is read only without a pin.
+    /// A requirements pin wins over the user config; the config is read only without a pin.
     #[test]
     fn a_requirements_pin_of_false_wins_over_the_config() {
         use super::tool_cache_precedence as p;
@@ -4706,7 +4706,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-131 (3): a live list taken outside init (here the bridge rebuild; the auth and retry paths call the same
+    /// A live list taken outside init (here the bridge rebuild; the auth and retry paths call the same
     /// writer) writes a sealed entry.
     #[tokio::test]
     async fn a_live_list_outside_init_writes_the_cache() {
@@ -4755,7 +4755,7 @@ mod cache_init_tests {
         std::fs::metadata(path).expect("cache entry").ino()
     }
 
-    /// R-137 (2): writing the entry the store already seals rewrites nothing; a different list is written.
+    /// Writing the entry the store already seals rewrites nothing; a different list is written.
     #[cfg(unix)]
     #[test]
     fn an_identical_entry_is_not_rewritten() {
@@ -4778,7 +4778,7 @@ mod cache_init_tests {
         fuigo_mcp::tool_cache::remove(&key);
     }
 
-    /// R-137 (1): on `tools/list_changed` a changed list (one tool removed, one added) replaces this session's tools,
+    /// On `tools/list_changed` a changed list (one tool removed, one added) replaces this session's tools,
     /// pushes once and is cached; a second, identical re-list pushes nothing and rewrites nothing.
     #[tokio::test]
     async fn list_changed_relists_replaces_and_caches() {
@@ -4829,7 +4829,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-137 (1): "changed" is judged against this session's own registrations, not the shared cache: after another
+    /// "changed" is judged against this session's own registrations, not the shared cache: after another
     /// session re-listed and cached the new list, this session still replaces its old tools.
     #[tokio::test]
     async fn list_changed_after_another_session_cached_it_still_replaces() {
@@ -4859,7 +4859,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-137 (1): a subagent listing an inherited client records into its own state, so the parent's later re-list
+    /// A subagent listing an inherited client records into its own state, so the parent's later re-list
     /// still sees its own old list and replaces it.
     #[tokio::test]
     async fn a_subagent_listing_the_shared_client_does_not_hide_the_change() {
@@ -4915,7 +4915,7 @@ mod cache_init_tests {
         }
     }
 
-    /// R-131 (3), R-137 (3): the unreachable retry registers the respawned server's live list and caches it. The auth
+    /// The unreachable retry registers the respawned server's live list and caches it. The auth
     /// trigger and the auth retry call the same `register_live_tools`, but no test drives them (no OAuth fixture).
     #[tokio::test]
     async fn the_unreachable_retry_writes_the_cache() {
@@ -5006,7 +5006,7 @@ mod cache_init_tests {
         false
     }
 
-    /// R-144 (1): a config change that KEEPS a cached server while its handshake is pending restarts it: the next init
+    /// A config change that KEEPS a cached server while its handshake is pending restarts it: the next init
     /// reconciles it against its live list, `cached` empties, and a later `list_changed` re-lists it.
     #[tokio::test]
     async fn a_config_change_mid_init_restarts_a_retained_cached_server() {
@@ -5077,7 +5077,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-144 (1): the Blocking waits treat "every handshaking server is cached" as ready only while init runs; with no
+    /// The Blocking waits treat "every handshaking server is cached" as ready only while init runs; with no
     /// init running, a non-empty `cached` must not release them.
     #[tokio::test]
     async fn the_blocking_waits_need_init_running() {
@@ -5112,7 +5112,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-144 (2), R-149 (1): a live list from a client launched under one definition is never sealed under another.
+    /// A live list from a client launched under one definition is never sealed under another.
     /// The definition moves to an approved d2 while the d1 client stays published (a stale publication); the live
     /// registration, the `list_changed` re-list and the bridge rebuild all seal nothing under d2.
     #[tokio::test]
@@ -5189,7 +5189,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-149 (1): a cache registration from an init whose generation is stale publishes, caches and registers nothing.
+    /// A cache registration from an init whose generation is stale publishes, caches and registers nothing.
     #[tokio::test]
     async fn a_stale_generation_publishes_no_cached_tools() {
         tokio::task::LocalSet::new()
@@ -5228,7 +5228,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-149 (2): a bridge rebuild during a slow cached handshake does not wait on it. The cached tools go onto the
+    /// A bridge rebuild during a slow cached handshake does not wait on it. The cached tools go onto the
     /// new bridge at once; after the settle the live list is there, both when it equals the cache and when it differs.
     #[tokio::test]
     async fn a_bridge_rebuild_does_not_wait_on_a_cached_handshake() {
@@ -5280,7 +5280,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-149 (3): a cached server whose handshake fails drops its baseline and pushes an empty tool list.
+    /// A cached server whose handshake fails drops its baseline and pushes an empty tool list.
     #[tokio::test]
     async fn a_failed_cached_handshake_resets_the_baseline_and_the_ui() {
         tokio::task::LocalSet::new()
@@ -5360,7 +5360,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-149 (5): a `list_changed` from an uncached server whose list is in but not yet settled (it waits on a slow
+    /// A `list_changed` from an uncached server whose list is in but not yet settled (it waits on a slow
     /// peer) is queued once and re-listed after the settle.
     #[tokio::test]
     async fn a_list_changed_before_an_uncached_settle_is_queued() {
@@ -5405,7 +5405,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-144 (3): a `list_changed` that lands while init still holds the server `cached` (its result waits on a slow
+    /// A `list_changed` that lands while init still holds the server `cached` (its result waits on a slow
     /// uncached server) is queued once and re-listed after the settle.
     #[tokio::test]
     async fn a_list_changed_while_cached_is_relisted_once_after_settle() {
@@ -5456,7 +5456,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-144 (3): `listed_tools` moves only when registrations are accepted. Init records it (an identical re-list
+    /// `listed_tools` moves only when registrations are accepted. Init records it (an identical re-list
     /// pushes nothing), and a list taken but not accepted leaves it, so the next re-list still sees the change.
     #[tokio::test]
     async fn a_list_that_is_not_accepted_does_not_move_the_baseline() {
@@ -5496,7 +5496,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-144 (3): a call to a cached tool that parked on the handshake, whose server is removed meanwhile, fails and
+    /// A call to a cached tool that parked on the handshake, whose server is removed meanwhile, fails and
     /// sends nothing.
     #[tokio::test]
     async fn an_early_call_to_a_server_removed_during_the_park_fails() {
@@ -5544,7 +5544,7 @@ mod cache_init_tests {
             .await;
     }
 
-    /// R-144 (3), Fable M: with `[mcp] tool_cache = false` a `list_changed` re-list still replaces the tools (R-137) but
+    /// With `[mcp] tool_cache = false` a `list_changed` re-list still replaces the tools but
     /// writes no cache entry.
     #[tokio::test]
     async fn with_the_cache_off_a_relist_writes_no_entry() {
@@ -6026,7 +6026,7 @@ done"#;
             .await;
     }
 
-    /// R-258 (2): a subagent that inherited a server before its first start offers the cached tools, and takes over the
+    /// A subagent that inherited a server before its first start offers the cached tools, and takes over the
     /// live list before the model request after that start: one push when the lists differ, none when they do not.
     #[cfg(unix)]
     #[tokio::test]
@@ -6083,7 +6083,7 @@ done"#;
             .await;
     }
 
-    /// R-258 (4): a resource list without a server name starts no idle server and says so; one that names it starts it.
+    /// A resource list without a server name starts no idle server and says so; one that names it starts it.
     #[cfg(unix)]
     #[tokio::test]
     async fn listing_all_resources_names_an_idle_server_and_does_not_start_it() {
@@ -6118,7 +6118,7 @@ done"#;
             .await;
     }
 
-    /// R-258 (5): a parked server offers its sealed tools, also when the session had a newer list that was not sealed;
+    /// A parked server offers its sealed tools, also when the session had a newer list that was not sealed;
     /// its next start announces the difference once.
     #[cfg(unix)]
     #[tokio::test]
@@ -6169,7 +6169,7 @@ done"#;
             .await;
     }
 
-    /// R-258 (6): a parked server that a call starts and that stops again is parked with the cool-down: no restart
+    /// A parked server that a call starts and that stops again is parked with the cool-down: no restart
     /// ladder, one process for that call, and the next call fails at once.
     #[cfg(unix)]
     #[tokio::test]
@@ -6564,7 +6564,7 @@ done"#;
         (release, holder)
     }
 
-    /// R-425 (review 3, Opus 5): a subagent's inherited tools are registered before its init can release a turn, also
+    /// R-425 (review 3): a subagent's inherited tools are registered before its init can release a turn, also
     /// when the child has a server of its own: a cached own server releases the wait while its handshake is pending.
     #[cfg(unix)]
     #[tokio::test]
@@ -6611,7 +6611,7 @@ done"#;
             .await;
     }
 
-    /// R-425 (review 3, Opus 4): a re-list and a tool batch (`register_live_tools`) do not wait for the cache write
+    /// R-425 (review 3): a re-list and a tool batch (`register_live_tools`) do not wait for the cache write
     /// that follows them; it lands once the store is free.
     #[cfg(unix)]
     #[tokio::test]
@@ -6706,7 +6706,7 @@ done"#;
             .await;
     }
 
-    /// R-425 (review 3, Opus 3): `fuigo/mcp_initialized`, which clears the pager's "connecting" indicator, does not
+    /// R-425 (review 3): `fuigo/mcp_initialized`, which clears the pager's "connecting" indicator, does not
     /// wait for the init's cache writes.
     #[cfg(unix)]
     #[tokio::test]
@@ -6753,7 +6753,7 @@ done"#;
             .collect()
     }
 
-    /// R-425 (review 3, Opus 1): an untrust that lands while a re-merge waits for the approvals store is not undone.
+    /// R-425 (review 3): an untrust that lands while a re-merge waits for the approvals store is not undone.
     /// The merge filters the folder's servers on the verdict it reads after that wait (`merge_managed_mcp_servers`), so
     /// `remerge_mcp_servers` reads nothing before its await that can go stale; this test holds that.
     #[cfg(unix)]
@@ -6821,7 +6821,7 @@ done"#;
         });
     }
 
-    /// R-258 (8): through the session's own tool dispatch, a call that a hook denies starts nothing; an allowed call
+    /// Through the session's own tool dispatch, a call that a hook denies starts nothing; an allowed call
     /// starts the idle server and is answered, and so is one on a parked server.
     #[cfg(unix)]
     #[tokio::test]
@@ -7006,7 +7006,7 @@ done"#;
         }
     }
 
-    /// R-435: a folder whose plugin `gadget` (`.fuigo/plugins/gadget/plugin.json`) declares the MCP server `gad`, enabled
+    /// A folder whose plugin `gadget` (`.fuigo/plugins/gadget/plugin.json`) declares the MCP server `gad`, enabled
     /// in the user's config, with a real trust store.
     #[cfg(unix)]
     impl TrustHome {
@@ -7161,7 +7161,7 @@ done"#;
         }
     }
 
-    /// R-435: after an untrust the folder plugin's server is gone and stays gone, whatever merges the session's servers
+    /// After an untrust the folder plugin's server is gone and stays gone, whatever merges the session's servers
     /// next, in the session that untrusted and in one that was never told; trust brings it back. While the folder is
     /// trusted the same merges leave the running server alone.
     #[cfg(unix)]
@@ -7212,7 +7212,7 @@ done"#;
         });
     }
 
-    /// R-435: the untrust leaves the session and its handle with the plugins of the new verdict, and a later trust with
+    /// The untrust leaves the session and its handle with the plugins of the new verdict, and a later trust with
     /// those of that one, also when the session started in an untrusted folder.
     #[cfg(unix)]
     #[test]
@@ -7247,7 +7247,7 @@ done"#;
         });
     }
 
-    /// R-435: the process-wide snapshot, which a session create, an update and a trust grant merge from, is judged on the
+    /// The process-wide snapshot, which a session create, an update and a trust grant merge from, is judged on the
     /// verdict of the merge, and so are the hooks, agents and skills that read `active_plugins`.
     #[cfg(unix)]
     #[test]
@@ -7291,7 +7291,7 @@ done"#;
         );
     }
 
-    /// R-435: a folder plugin's server that is installed but not started yet does not start after an untrust.
+    /// A folder plugin's server that is installed but not started yet does not start after an untrust.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -7380,7 +7380,7 @@ done"#;
         });
     }
 
-    /// R-435: a list merged while the folder was trusted and handled after the untrust installs none of its servers, its
+    /// A list merged while the folder was trusted and handled after the untrust installs none of its servers, its
     /// plugins' or its config file's, through the session's own command loop.
     #[cfg(unix)]
     #[test]
@@ -7451,7 +7451,7 @@ done"#;
         });
     }
 
-    /// R-435: an untrust that lands after the merge read the plugins, while the launch gate waits for the approvals store
+    /// An untrust that lands after the merge read the plugins, while the launch gate waits for the approvals store
     /// to record a new server, keeps the folder plugin's server out too.
     #[cfg(unix)]
     #[test]
@@ -7740,7 +7740,7 @@ done"#;
         println!("r440 changed");
     }
 
-    /// R-440 (1): after `/untrust` in one session a tool call of another session of the folder, and of a running subagent,
+    /// After `/untrust` in one session a tool call of another session of the folder, and of a running subagent,
     /// runs no hook the folder contributed (its file, its plugin, its agent); the user's hook runs until the session is told
     /// of the untrust. Trusted again, the hooks run in all of them without a restart.
     #[cfg(unix)]
@@ -7820,7 +7820,7 @@ done"#;
         }
     }
 
-    /// R-440 (1): the same when another Fuigo process wrote the trust store.
+    /// The same when another Fuigo process wrote the trust store.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -7852,7 +7852,7 @@ done"#;
         });
     }
 
-    /// R-440 (1): a folder hook that refuses every call, `failClosed` included, refuses nothing once its folder is not
+    /// A folder hook that refuses every call, `failClosed` included, refuses nothing once its folder is not
     /// trusted, and the client hears nothing of it.
     #[cfg(unix)]
     #[test]
@@ -8035,7 +8035,7 @@ done"#;
         });
     }
 
-    /// R-440 (1): the folder a hook carries is the one its loader judged; the user's hooks carry none.
+    /// The folder a hook carries is the one its loader judged; the user's hooks carry none.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -8080,7 +8080,7 @@ done"#;
         });
     }
 
-    /// R-440 (5): a qualified name of the folder plugin's agent resolves only while the folder is trusted.
+    /// A qualified name of the folder plugin's agent resolves only while the folder is trusted.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -8107,7 +8107,7 @@ done"#;
         assert!(found(), "trusted again");
     }
 
-    /// R-440 (2): a session of another folder that holds the untrusted folder's plugin server loses it when it is told,
+    /// A session of another folder that holds the untrusted folder's plugin server loses it when it is told,
     /// and its own server runs on.
     #[cfg(unix)]
     #[test]
@@ -8426,7 +8426,7 @@ done"#;
             .await;
     }
 
-    /// R-258 (1): after an untrust (`/untrust`, the hooks view, or one made elsewhere) no idle server of that folder can
+    /// After an untrust (`/untrust`, the hooks view, or one made elsewhere) no idle server of that folder can
     /// start, also for a holder of its client; the user's own server is untouched. A trust given back works at once.
     #[cfg(unix)]
     #[test]
@@ -8563,7 +8563,7 @@ done"#;
         });
     }
 
-    /// R-258 (3): `lazy` counts from the file that defines the server: the folder's only while it is trusted. One init
+    /// `lazy` counts from the file that defines the server: the folder's only while it is trusted. One init
     /// reads it once, however many servers it has.
     #[cfg(unix)]
     #[test]
@@ -8602,7 +8602,7 @@ done"#;
         );
     }
 
-    /// R-258 (3): the per-server settings are read once per init, not once per server.
+    /// The per-server settings are read once per init, not once per server.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_lazy_settings_are_read_once_per_init() {

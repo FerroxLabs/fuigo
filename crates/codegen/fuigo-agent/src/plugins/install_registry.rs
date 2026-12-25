@@ -120,7 +120,7 @@ impl InstalledRepo {
     /// The root of this install's plugin `name`: the checkout, or its `subdir`, canonical. `None` when the
     /// repo has no plugin of that name, when the checkout or `subdir` does not canonicalize, or when `subdir` resolves
     /// (a symlink component, an absolute path) outside the checkout. A plugin
-    /// root outside the checkout is never a root of this install (P169 round 7).
+    /// root outside the checkout is never a root of this install.
     pub fn plugin_root(&self, name: &str) -> Option<PathBuf> {
         let plugin = self.plugins.get(name)?;
         let repo = dunce::canonicalize(&self.path).ok()?;
@@ -202,7 +202,7 @@ fn paths_match_plugin_root(
 
 impl InstallRegistry {
     /// The source identity managed `strictKnownMarketplaces` may trust for `repo`, or `None` when the record cannot be
-    /// tied to its checkout (P169 round 6, Grok r5 MEDIUM).
+    /// tied to its checkout.
     ///
     /// `registry.json` is user-writable, so a recorded source string alone proves nothing, and the string returned is
     /// never one from the record that was not itself compared with a checkout. The checkout must canonicalize to a
@@ -495,7 +495,7 @@ impl InstallRegistry {
 
     /// Format: `<basename>-<hash12>` where hash12 is the first 12 hex chars of SHA-256(source).
     ///
-    /// SHA-256 is specified, so the key is the same on every toolchain (audit S7-F5). Installs made before
+    /// SHA-256 is specified, so the key is the same on every toolchain. Installs made before
     /// 1.0.45 carry a [`legacy_repo_key`](Self::legacy_repo_key); those stay registered under that key and are
     /// still recognised by [`find_installed_key`](Self::find_installed_key).
     ///
@@ -752,7 +752,7 @@ mod tests {
         assert_eq!(key.len(), "my-linter-".len() + 12);
     }
 
-    /// audit S7-F5: pinned literals, so a change of hash algorithm fails loudly instead of orphaning installs.
+    /// Pinned literals, so a change of hash algorithm fails loudly instead of orphaning installs.
     #[test]
     fn repo_key_golden_values() {
         assert_eq!(

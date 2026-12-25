@@ -226,7 +226,7 @@ pub(crate) fn effective_auto(yolo: bool, auto: bool) -> bool {
 /// When the auto gate is off, force the displayed permission mode off Auto and clear every agent's per-session auto flag.
 /// The UI / Shift+Tab cycle / settings snapshot and each tab's badge then never show Auto while the feature is disabled.
 /// Shared by the startup reconcile and the mid-session kill-switch.
-/// Clearing every agent (not just when the global mirror still reads "auto") matters: each tab keeps its own mode (R-124 (1)).
+/// Clearing every agent (not just when the global mirror still reads "auto") matters: each tab keeps its own mode.
 pub(crate) fn downgrade_displayed_auto_if_gated(app: &mut AppView) {
     if app.auto_mode_gate {
         return;
@@ -245,7 +245,7 @@ pub(crate) fn downgrade_displayed_auto_if_gated(app: &mut AppView) {
     }
 }
 
-/// R-154: the window default was tightened outside a mode change (a pushed default, the Auto gate), which saves nothing:
+/// The window default was tightened outside a mode change (a pushed default, the Auto gate), which saves nothing:
 /// a change sent before now no longer saves a looser window default.
 pub(crate) fn note_window_changed(app: &mut AppView) {
     let next = NEXT_MODE_REQUEST.load(std::sync::atomic::Ordering::Relaxed);
@@ -261,7 +261,7 @@ pub(crate) fn note_window_changed(app: &mut AppView) {
     crate::app::actions::ModeSaves::lock(&app.confirmed_modes.saves()).note_tightened(next, window);
 }
 
-/// R-154: a tab closed or bound to another session voids the changes it sent before (their confirm applies nothing of
+/// A tab closed or bound to another session voids the changes it sent before (their confirm applies nothing of
 /// the window default); their save tasks check the void right before they write.
 pub(super) fn void_unbound_mode_changes(app: &mut AppView) {
     let next = NEXT_MODE_REQUEST.load(std::sync::atomic::Ordering::Relaxed);
@@ -296,7 +296,7 @@ pub(super) fn sync_active_auto_flag(app: &mut AppView) {
     if let ActiveView::Agent(id) = app.active_view
         && let Some(agent) = app.agents.get_mut(&id)
     {
-        // F3-SNAP-14 (R-93): the user set this tab's mode, so the window default follows it again.
+        // The user set this tab's mode, so the window default follows it again.
         app.mode_from_session.remove(&id);
         agent.session.auto_mode = effective_auto(agent.session.is_yolo(), is_auto);
     }
@@ -442,7 +442,7 @@ fn pend_loosening(
     true
 }
 
-/// R-152: a pending loosening asked before its tab had a session saves nothing: it is held on the tab
+/// A pending loosening asked before its tab had a session saves nothing: it is held on the tab
 /// ([`pend_loosening`] recorded it) and sent once the session exists.
 fn send_unless_held(effect: Effect) -> Vec<Effect> {
     match effect {
@@ -453,13 +453,13 @@ fn send_unless_held(effect: Effect) -> Vec<Effect> {
     }
 }
 
-/// R-140: a pending loosening of `tab` to `canonical` was confirmed (saved, and the session told): apply it to the tab and
+/// A pending loosening of `tab` to `canonical` was confirmed (saved, and the session told): apply it to the tab and
 /// the window default, through the same by-id writer the rollback uses, and drain the tab's queue when it turns yolo on.
 /// The window default is written only if no change tightened it since the request (tighten instant wins). Returns
 /// whether the window default was written, or `None` when nothing applies, with the effects that settle it instead.
-/// R-146: the result settles only its own `request`. A request a change on the tab superseded applies nothing (that
+/// The result settles only its own `request`. A request a change on the tab superseded applies nothing (that
 /// change's save follows it, one change in flight per tab) and puts a looser saved default back. One whose tab is gone or runs another session puts a looser
-/// saved default back to the window's. R-152: a request asked before the tab had a session was held, not saved, and is
+/// saved default back to the window's. a request asked before the tab had a session was held, not saved, and is
 /// sent only once the session exists ([`send_held_loosening`]), so every result names a session.
 pub(super) fn apply_confirmed_loosening(
     app: &mut AppView,
@@ -472,7 +472,7 @@ pub(super) fn apply_confirmed_loosening(
     };
     let session = agent.session.session_id.clone();
     let Some(pending) = settle_pending_loosening(app, tab, request) else {
-        // R-154 (3): superseded while its save ran; the saved value is put back (the newer change's save follows).
+        // Superseded while its save ran; the saved value is put back (the newer change's save follows).
         return (None, restore_saved_default(app, tab, canonical));
     };
     if session != pending.session {
@@ -524,8 +524,8 @@ pub(super) fn apply_confirmed_loosening(
     (Some(write_window), restore)
 }
 
-/// R-152 (R-146 (3)): tab `tab`'s session now exists. Its newest held loosening is sent to it (and applies on that
-/// result); older held ones are dropped unsent (Fable R7 M3: only the newest request per tab goes out). Nothing was saved
+/// Tab `tab`'s session now exists. Its newest held loosening is sent to it (and applies on that
+/// result); older held ones are dropped unsent (only the newest request per tab goes out). Nothing was saved
 /// for any of them.
 pub(super) fn send_held_loosening(
     app: &mut AppView,
@@ -549,7 +549,7 @@ pub(super) fn send_held_loosening(
         .pending_permission_modes
         .retain(|p| p.session.is_some());
     entry.session = Some(sid.clone());
-    // R-154 (Fable R8 M1): sent with the window default of now, not of when it was held (that becomes the confirmed one);
+    // Sent with the window default of now, not of when it was held (that becomes the confirmed one);
     // the request id stays. One the window caught up with keeps its own: it still waits, and its window part is void.
     let fresh = crate::app::actions::PermissionModeSnapshot {
         default_yolo: app.default_yolo,
@@ -574,8 +574,8 @@ pub(super) fn send_held_loosening(
     vec![effect]
 }
 
-/// R-152: the loosenings tab `tab` held before it had a session leave its list unsent (no session came, or the tab was
-/// bound by a load or a fork and runs the mode that session reports, R-93). Nothing was saved, so nothing goes back.
+/// The loosenings tab `tab` held before it had a session leave its list unsent (no session came, or the tab was
+/// bound by a load or a fork and runs the mode that session reports). Nothing was saved, so nothing goes back.
 pub(super) fn drop_held_loosenings(app: &mut AppView, tab: crate::app::agent::AgentId) {
     let Some(agent) = app.agents.get_mut(&tab) else {
         return;
@@ -593,7 +593,7 @@ pub(super) fn drop_held_loosenings(app: &mut AppView, tab: crate::app::agent::Ag
     }
 }
 
-/// R-152: a tab bound to a session outside the two created arms (a load, a fork) drops what it held unsent.
+/// A tab bound to a session outside the two created arms (a load, a fork) drops what it held unsent.
 pub(super) fn drop_held_loosenings_of_bound_tabs(app: &mut AppView) {
     let bound: Vec<_> = app
         .agents
@@ -611,7 +611,7 @@ pub(super) fn drop_held_loosenings_of_bound_tabs(app: &mut AppView) {
     }
 }
 
-/// Whether the window default `pending` saved still applies: nothing tightened it since the request, and (R-150 (5), Fable
+/// Whether the window default `pending` saved still applies: nothing tightened it since the request, and (Fable
 /// R6 M3) no later change wrote it, even to the same rank.
 fn saved_window_applies(app: &AppView, pending: &crate::app::agent_view::PendingLoosening) -> bool {
     use crate::app::actions::approval_rank;
@@ -622,7 +622,7 @@ fn saved_window_applies(app: &AppView, pending: &crate::app::agent_view::Pending
             .window_written_after(pending.before.request)
 }
 
-/// R-154: the app quits with loosening `request` of `tab` saved as `canonical`: what puts the saved default back when its
+/// The app quits with loosening `request` of `tab` saved as `canonical`: what puts the saved default back when its
 /// confirm would not apply it. The confirm itself must not run: it would approve the tab's queued permissions after quit.
 pub(crate) fn put_back_unapplied_save(
     app: &mut AppView,
@@ -644,7 +644,7 @@ pub(crate) fn put_back_unapplied_save(
     restore_saved_default(app, tab, canonical)
 }
 
-/// R-146 (3): a confirmed loosening to `canonical` that applied nothing was still saved as the default; when that is
+/// A confirmed loosening to `canonical` that applied nothing was still saved as the default; when that is
 /// looser than the window's confirmed default, put the window's back while the file still holds it (no session is told:
 /// none changed).
 fn restore_saved_default(
@@ -666,7 +666,7 @@ fn restore_saved_default(
     }]
 }
 
-/// R-140: take tab `tab`'s pending loosening `request` off its list (it settled); `None` when it was not there (a change
+/// Take tab `tab`'s pending loosening `request` off its list (it settled); `None` when it was not there (a change
 /// that applied at once superseded it). The banner then shows the next one still waiting, or clears.
 pub(super) fn settle_pending_loosening(
     app: &mut AppView,
@@ -686,7 +686,7 @@ pub(super) fn settle_pending_loosening(
     Some(pending)
 }
 
-/// R-140: whether `effect` is a change that loosens its tab or the window default (so it waits for its result).
+/// Whether `effect` is a change that loosens its tab or the window default (so it waits for its result).
 fn effect_loosens(effect: &Effect) -> bool {
     match effect {
         Effect::PersistPermissionMode {
@@ -701,7 +701,7 @@ fn effect_loosens(effect: &Effect) -> bool {
     }
 }
 
-/// R-140: a change on a tab that applies at once supersedes the tab's pending loosenings (a restore is not a change).
+/// A change on a tab that applies at once supersedes the tab's pending loosenings (a restore is not a change).
 pub(super) fn clear_superseded_loosening(app: &mut AppView, effects: &[Effect]) {
     for effect in effects {
         if let Effect::PersistPermissionMode {
@@ -743,7 +743,7 @@ fn agent_permission_canonical(app: &AppView, id: crate::app::agent::AgentId) -> 
     }
 }
 
-/// R-112 (1): the window default and the tab's provenance just before a mode change on tab `id`.
+/// The window default and the tab's provenance just before a mode change on tab `id`.
 pub(super) fn permission_mode_snapshot(
     app: &AppView,
     id: crate::app::agent::AgentId,
@@ -758,15 +758,15 @@ pub(super) fn permission_mode_snapshot(
             .as_deref()
             .and_then(crate::app::actions::PermissionModeKind::from_canonical)
             .map(|kind| kind.as_canonical()),
-        // R-146 (1): every snapshot is a new request; its result settles only this one.
+        // Every snapshot is a new request; its result settles only this one.
         request: NEXT_MODE_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     }
 }
 
-/// R-146 (1): the next permission mode change request id (process-wide, so ids never repeat).
+/// The next permission mode change request id (process-wide, so ids never repeat).
 static NEXT_MODE_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// F3-SNAP-14 (R-112 (1)): the one rollback of a mode change the leader refused or that could not be saved, whichever tab
+/// The one rollback of a mode change the leader refused or that could not be saved, whichever tab
 /// is in view. The tab the change was made on goes back to `rollback`, its own mode (and its restore provenance), and the
 /// window default for `/new` goes back to `before`; neither is derived from the other or from the tab in view.
 pub(super) fn roll_back_permission_mode(
@@ -803,7 +803,7 @@ pub(super) fn roll_back_permission_mode(
     vec![]
 }
 
-/// R-117: a change was refused or not saved. With changes counted, it settles against the last CONFIRMED state and the
+/// A change was refused or not saved. With changes counted, it settles against the last CONFIRMED state and the
 /// restore waits until nothing else is in flight; otherwise (a result no dispatch counted) it uses its own snapshot.
 pub(super) fn settle_failed_permission_change(
     app: &mut AppView,
@@ -842,7 +842,7 @@ pub(super) fn set_yolo_mode(app: &mut AppView, new: bool) -> Vec<Effect> {
             )
         })
         .unwrap_or((None, false));
-    // R-112 (1): the tab's own mode and the window default, each restored only from its own snapshot.
+    // The tab's own mode and the window default, each restored only from its own snapshot.
     let prev_canonical = agent_permission_canonical(app, id);
     let before = permission_mode_snapshot(app, id);
     let canonical: &'static str = if new { "always-approve" } else { "ask" };
@@ -879,7 +879,7 @@ pub(super) fn set_yolo_mode(app: &mut AppView, new: bool) -> Vec<Effect> {
 
 /// W-TUI-80: whether the plan nudge's jump lowered the window default from at least `prior`'s mode and nothing wrote or
 /// tightened it since, so leaving the plan may put it back too. A window default from a launch flag was never saved, so
-/// it is not put back: that would write it to `config.toml` (R-198 (4)).
+/// it is not put back: that would write it to `config.toml`.
 fn jump_lowered_window(
     app: &AppView,
     prior: &crate::app::agent_view::PermissionBeforePlan,
@@ -894,9 +894,9 @@ fn jump_lowered_window(
             .is_none()
 }
 
-/// W-TUI-115 (R-192): "Approve, clear context and implement". The open review is answered `abandoned`, so the old session
+/// W-TUI-115: "Approve, clear context and implement". The open review is answered `abandoned`, so the old session
 /// implements nothing, and a new tab in the same folder gets the plan as its first prompt. The new tab starts in Ask
-/// whatever the window default; the mode from before the plan is held on it (R-152) and applies only once confirmed.
+/// whatever the window default; the mode from before the plan is held on it and applies only once confirmed.
 pub(super) fn dispatch_implement_plan_in_new_tab(app: &mut AppView) -> Vec<Effect> {
     use crate::app::actions::PermissionModeKind;
     let ActiveView::Agent(old) = app.active_view else {
@@ -912,7 +912,7 @@ pub(super) fn dispatch_implement_plan_in_new_tab(app: &mut AppView) -> Vec<Effec
         agent.show_plan_notice("A new session can't start now. Press a to approve the plan here.");
         return vec![];
     }
-    // R-198 (3): a mode picked during the review wins over the one from before the plan, confirmed or not.
+    // A mode picked during the review wins over the one from before the plan, confirmed or not.
     let picked = agent.pending_permission_modes.last().map(|p| p.mode);
     let Some(prompt) = agent.plan_for_new_tab() else {
         return vec![];
@@ -936,7 +936,7 @@ pub(super) fn dispatch_implement_plan_in_new_tab(app: &mut AppView) -> Vec<Effec
             due: true,
         },
     );
-    // R-198 (7): a `--permission-mode plan` still armed is not for the tab that implements.
+    // A `--permission-mode plan` still armed is not for the tab that implements.
     app.launch_plan_mode = false;
     let (id, mut effects) =
         super::session::lifecycle::dispatch_new_session_inner_with_id(app, None, false);
@@ -964,7 +964,7 @@ pub(super) fn dispatch_implement_plan_in_new_tab(app: &mut AppView) -> Vec<Effec
     effects
 }
 
-/// R-203: the user's own queued prompts that the shell holds are asked back with `fuigo/queue/remove`, each once. That is
+/// The user's own queued prompts that the shell holds are asked back with `fuigo/queue/remove`, each once. That is
 /// only a notification and the shell may run a row as soon as the review is answered, so the review stays open until the
 /// shell's own queue update shows they are out. `None` when nothing of the user's is left there.
 /// Another window's rows stay queued.
@@ -1014,7 +1014,7 @@ fn take_back_shell_rows(agent: &mut AgentView) -> Option<Vec<Effect>> {
 /// The shell's queue update for this tab. A row that was asked back goes to the prompt box only when the shell says it was
 /// taken out (`withdrawn`): one that is merely gone may have run, alone or inside another prompt. A row that came back at
 /// another version was changed first and stays queued, so `t` asks for it again.
-/// A row is known by its queue id alone, never by its text (R-319 (5)). An older shell does not say it (`None`): then
+/// A row is known by its queue id alone, never by its text. An older shell does not say it (`None`): then
 /// nothing is put back automatically, since a row that is gone may have run, and its text stays in the history.
 pub(crate) fn settle_queue_take_backs(
     agent: &mut AgentView,
@@ -1051,7 +1051,7 @@ pub(crate) fn settle_queue_take_backs(
     put_back_in_prompt_box(agent, back);
 }
 
-/// R-199 (1): take the user's local queued prompts out of the queue, so nothing left there can implement the plan a second
+/// Take the user's local queued prompts out of the queue, so nothing left there can implement the plan a second
 /// time. Scheduled prompts stay queued.
 fn take_back_local_rows(agent: &mut AgentView) {
     let rows: Vec<_> = agent
@@ -1253,12 +1253,12 @@ pub(super) fn set_permission_mode(
             )
         })
         .unwrap_or((None, false));
-    // R-112 (1): the tab's own mode and the window default, each restored only from its own snapshot.
+    // The tab's own mode and the window default, each restored only from its own snapshot.
     let prev_canonical = agent_permission_canonical(app, id);
     let before = permission_mode_snapshot(app, id);
     if restore.is_some_and(|prior| !jump_lowered_window(app, &prior)) {
         // Only the tab goes back: a window default noted as written after this change is neither applied nor saved by its
-        // confirm (R-150 (5), R-154).
+        // confirm.
         let later = permission_mode_snapshot(app, id).request;
         app.confirmed_modes.note_window_request(later);
     }
@@ -1384,7 +1384,7 @@ pub(super) fn dispatch_cycle_mode(app: &mut AppView) -> Vec<Effect> {
             } = effect
             {
                 *rollback = before_press;
-                // R-146 (1): the request stays the one the press made (its pending loosening carries that id).
+                // The request stays the one the press made (its pending loosening carries that id).
                 *before = crate::app::actions::PermissionModeSnapshot {
                     request: before.request,
                     ..snapshot
@@ -1459,9 +1459,9 @@ fn collapse_to_ask_for_nudge_jump(app: &mut AppView) -> Option<Vec<Effect>> {
 pub(super) fn dispatch_cycle_mode_and_sync(app: &mut AppView) -> Vec<Effect> {
     app.permission_mode_from_soft_default = false;
     let effects = dispatch_cycle_mode_inner(app);
-    // R-124 (1): only a press that changed the permission mode wrote the window mode the tab now takes; Normal to Plan
+    // Only a press that changed the permission mode wrote the window mode the tab now takes; Normal to Plan
     // wrote none, and the window default may differ from this tab's own mode.
-    // R-140: a press that waits for its result applied no mode to the tab, so there is nothing to sync.
+    // A press that waits for its result applied no mode to the tab, so there is nothing to sync.
     if effects
         .iter()
         .any(|e| matches!(e, Effect::PersistPermissionMode { .. }))
@@ -1614,7 +1614,7 @@ fn dispatch_cycle_mode_inner(app: &mut AppView) -> Vec<Effect> {
         let mut effects = Vec::new();
         // Persist the displayed mode for the next launch; the pending CreateSession snapshots this mutation before execution.
         if let Some(canonical) = persist_canonical {
-            // Fable R5 Low 1: no leader can refuse a press before the session exists, so it is the confirmed window default.
+            // No leader can refuse a press before the session exists, so it is the confirmed window default.
             app.confirmed_modes
                 .note_window(app.default_yolo, Some(canonical));
             effects.push(Effect::PersistPermissionMode {

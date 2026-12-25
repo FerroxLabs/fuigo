@@ -1,4 +1,4 @@
-//! P183 round 10: test support for the sites that ask "is an admin policy source broken?" (remote fetch, crash handler,
+//! Test support for the sites that ask "is an admin policy source broken?" (remote fetch, crash handler,
 //! worktree hints). They read the real `/etc/fuigo`; `fuigo_config::admin_root_override` and `mdm_override` (cargo feature
 //! `test-seams`, dev-dependencies only, so absent from every release build) point them at a temp directory.
 

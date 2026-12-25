@@ -1120,7 +1120,7 @@ fn env_command_entries(command: &[u8]) -> Option<Vec<EnvEntry>> {
 /// zsh's `export -T NAME name=( word … )` (an exported tied parameter such as `PATH`, also with other attribute
 /// letters such as `-UT`) as `NAME` and its words joined with `:`; `None` for anything else.
 fn zsh_tied_export(command: &[u8]) -> Option<EnvEntry> {
-    // `export -T` and the same with other attribute letters (`-UT` after `typeset -U PATH path`; Fable r3 M3).
+    // `export -T` and the same with other attribute letters (`-UT` after `typeset -U PATH path`).
     let rest = command.trim_ascii().strip_prefix(b"export -")?;
     let (flags, rest) = rest.split_at(rest.iter().position(|&b| b == b' ')?);
     let rest = &rest[1..];
@@ -1251,7 +1251,7 @@ fn is_canonical_option_name(shell: ShellKind, name: &[u8]) -> bool {
 /// ([`is_canonical_option_name`]), and never one that names tracing or echoing input. A traced command expands `PS4`
 /// (command substitutions included, with zsh's `promptsubst`) before the restore guard could switch it off, so
 /// `xtrace` and `verbose` are not replayed in any form, nor `noexec` (no command would run, all silently "succeed";
-/// Fable r3 L1): zsh reads option names ignoring case and underscores and
+/// Zsh reads option names ignoring case and underscores and
 /// takes `noNAME` as the negation, so the check is on the name lower-cased, underscores dropped, with and without a
 /// leading `no`. In bash `history`/`histexpand` are left out too: inside this one eval they would turn on `!`
 /// history expansion for the definitions that follow (`eval` only switches history off for its own text); the guard
@@ -1854,7 +1854,7 @@ mod tests {
         }
     }
 
-    /// P86 (Astra r2 #4): the bash scrub still finds a credential when the shell's IFS was
+    /// P86: the bash scrub still finds a credential when the shell's IFS was
     /// changed (an rc file's `IFS=:` would otherwise make `compgen -e` one word).
     #[cfg(unix)]
     #[test]
@@ -3000,7 +3000,7 @@ mod tests {
         }
     }
 
-    /// u35 g6 (Astra r5 Low): a multiline alias makes the guard's alias loop skip continuation lines; a replayed
+    /// u35 g6: a multiline alias makes the guard's alias loop skip continuation lines; a replayed
     /// `continue` function must not run there (it could define `ls` again after the functions were dropped).
     #[tokio::test]
     async fn u35_replayed_continue_does_not_run_in_the_guard_bash() {
@@ -3091,7 +3091,7 @@ mod tests {
         }
     }
 
-    /// g5a (Fable r4): the zsh fail-closed path. A snapshot that replaces the `functions` hash keeps a shadow the guard
+    /// g5a: the zsh fail-closed path. A snapshot that replaces the `functions` hash keeps a shadow the guard
     /// cannot see, so the command is refused.
     #[tokio::test]
     async fn u35_unremovable_shadow_refuses_the_command_zsh() {
@@ -3110,7 +3110,7 @@ mod tests {
         );
     }
 
-    /// g5a (Fable r4): bash `histexpand` restored from the options block is forced off, so `!` in a plain word stays.
+    /// g5a: bash `histexpand` restored from the options block is forced off, so `!` in a plain word stays.
     #[tokio::test]
     async fn u35_restored_histexpand_does_not_change_plain_args_bash() {
         if !bash_available() {
@@ -3122,7 +3122,7 @@ mod tests {
         assert_eq!((code, stdout.trim()), (0, "hi!x"));
     }
 
-    /// g5a (Fable r4): zsh `AUTO_CD` restored from the options block is forced off, so a directory name in command
+    /// g5a: zsh `AUTO_CD` restored from the options block is forced off, so a directory name in command
     /// position does not change directory.
     #[tokio::test]
     async fn u35_restored_auto_cd_does_not_change_directory_zsh() {
@@ -3147,7 +3147,7 @@ mod tests {
         );
     }
 
-    /// g5a (Fable r4): a shadow an earlier command defined is dropped from the next command (both shells).
+    /// g5a: a shadow an earlier command defined is dropped from the next command (both shells).
     #[tokio::test]
     async fn u35_shadow_from_an_earlier_command_is_dropped() {
         for (shell, available) in [
@@ -3165,11 +3165,11 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------------------------------------------
+    // --------------------------------------------------------------------------------------------------------
     // u46 r2: state replay is data across a per-call trust boundary. The env block replays from its parsed exports,
     // option and alias lines only in the dump's own forms, and functions (code) only into a spawn no less confined
     // than the one that wrote them.
-    // -----------------------------------------------------------------------------------------------------------
+    // --------------------------------------------------------------------------------------------------------
 
     fn available_shells() -> Vec<ShellKind> {
         let mut shells = Vec::new();
@@ -3375,10 +3375,10 @@ export -T PATH path=( /a '/b c' )\nexport Q='it'\\''s'\n";
         );
     }
 
-    // -----------------------------------------------------------------------------------------------------------
+    // --------------------------------------------------------------------------------------------------------
     // u46 r3: one trust rule for all replayed state (env, options, aliases, functions), startup selectors only from
     // an unconfined spawn's state, tracing never replayed in any spelling, multiline aliases read whole.
-    // -----------------------------------------------------------------------------------------------------------
+    // --------------------------------------------------------------------------------------------------------
 
     #[tokio::test]
     async fn hook_exports_are_parsed_not_sourced() {
@@ -3468,7 +3468,7 @@ export -T PATH path=( /a '/b c' )\nexport Q='it'\\''s'\n";
         }
     }
 
-    /// Astra r3 C1: `PS4` with a command substitution plus tracing switched on in any spelling zsh (or bash) accepts
+    /// `PS4` with a command substitution plus tracing switched on in any spelling zsh (or bash) accepts
     /// (`XTRACE`, `x_trace`, `unsetopt noxtrace`) never runs the substitution: not from a sandboxed command's state
     /// into an unsandboxed spawn, not into an equally confined one, and not even from an unconfined state whose `PS4`
     /// does carry (the option layer alone holds).
@@ -3588,7 +3588,7 @@ export -T PATH path=( /a '/b c' )\nexport Q='it'\\''s'\n";
         }
     }
 
-    /// Astra r3 H1: an alias a sandboxed command left (`curl='touch …; curl'`) is not defined in a less sandboxed
+    /// An alias a sandboxed command left (`curl='touch …; curl'`) is not defined in a less sandboxed
     /// spawn; into an equally confined one it carries.
     #[tokio::test]
     async fn u46r3_aliases_from_a_sandboxed_command_skip_a_less_sandboxed_one() {
@@ -3613,7 +3613,7 @@ export -T PATH path=( /a '/b c' )\nexport Q='it'\\''s'\n";
         }
     }
 
-    /// Astra r3 H2 + r3tweak: `BASH_ENV` (and the other startup selectors) a sandboxed command exported reaches no
+    /// `BASH_ENV` (and the other startup selectors) a sandboxed command exported reaches no
     /// less confined spawn; an equally confined one gets it like any variable (no escalation); exported by an
     /// unconfined spawn (the user's own) it carries everywhere.
     #[tokio::test]
@@ -3676,7 +3676,7 @@ export -T PATH path=( /a '/b c' )\nexport Q='it'\\''s'\n";
         }
     }
 
-    /// Astra r3 H4: an alias whose value holds a newline (bash prints it across lines inside single quotes, zsh as
+    /// An alias whose value holds a newline (bash prints it across lines inside single quotes, zsh as
     /// `$'…'`) carries to the next command at the same trust, through a real dump.
     #[tokio::test]
     async fn u46r3_multiline_alias_carries() {
@@ -3815,7 +3815,7 @@ export -T PATH path=( /a '/b c' )\nexport Q='it'\\''s'\n";
         }
     }
 
-    /// Fable r3 M3: `typeset -U PATH path` makes zsh dump `export -UT PATH path=( … )`; a changed `PATH` still carries.
+    /// `typeset -U PATH path` makes zsh dump `export -UT PATH path=( … )`; a changed `PATH` still carries.
     #[tokio::test]
     async fn u46r3_zsh_unique_tied_path_carries() {
         if !zsh_available() {
@@ -3837,7 +3837,7 @@ export -T PATH path=( /a '/b c' )\nexport Q='it'\\''s'\n";
         assert!(stdout.contains("P=/u46/bin"), "{stdout:?}");
     }
 
-    /// Fable r3 H3: a sandboxed command's `PATH` change does not reach the granted re-run (the env falls back whole);
+    /// A sandboxed command's `PATH` change does not reach the granted re-run (the env falls back whole);
     /// the next equally confined command keeps it.
     #[tokio::test]
     async fn u46r3_path_from_a_sandboxed_command_skips_the_granted_rerun() {
@@ -3862,7 +3862,7 @@ export -T PATH path=( /a '/b c' )\nexport Q='it'\\''s'\n";
         }
     }
 
-    /// Fable r3 M2: the env judge reads the same env block the replay does. A forged first block whose end line is
+    /// The env judge reads the same env block the replay does. A forged first block whose end line is
     /// wrong is skipped by both; the later well-formed one is what is judged and what runs.
     #[test]
     fn u46r3_env_judge_and_replay_read_the_same_block() {

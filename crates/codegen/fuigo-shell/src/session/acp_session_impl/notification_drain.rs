@@ -482,7 +482,7 @@ impl SessionActor {
         #[cfg(test)]
         super::peer_admit::run_after_resource_hook();
         // A restore whose hold was taken during the awaits above (starters off the command loop: the MCP-init promote,
-        // the peer and park wakes) still wins: the row goes back as it was and nothing starts (R-450). Its restore
+        // the peer and park wakes) still wins: the row goes back as it was and nothing starts. Its restore
         // starts the queue when it is done.
         if self.plan_restore_holds.get() > 0 {
             *self

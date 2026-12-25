@@ -460,7 +460,7 @@ async fn resume_local_session_in_worktree(
         session_kind: Some("worktree".to_string()),
         target_prompt_index: req.target_prompt_index,
         source_workspace_dir: Some(resolved_source_cwd.to_owned()),
-        // R-92(A): the tree was copied (and checked out) above, so its files are judged from now.
+        // The tree was copied (and checked out) above, so its files are judged from now.
         project_rules_cutoff: Some(chrono::Utc::now()),
         // 1.0.36 item a: the client's launch policy claim; `fork_session` refuses a governed source without a matching
         // one before anything is copied, and binds the new id when it matches.
@@ -534,7 +534,7 @@ async fn finish_worktree_fork(
     }
     result
 }
-/// R-103(3): a stored session whose worktree was just recreated judges that tree's project files from now, the copy time
+/// A stored session whose worktree was just recreated judges that tree's project files from now, the copy time
 /// of this tree, never from the copy time of the tree it replaced. `source_cwd` only locates the summary; the root
 /// recorded is the created tree's. Best effort: unrecorded, the files are announced.
 fn record_recreated_tree(source_cwd: &str, worktree_path: &Path, session_id: &str) {
@@ -1499,7 +1499,7 @@ mod tests {
         assert!(wt_path.join("file.txt").exists());
         assert!(repo_path.join("file.txt").exists());
     }
-    /// R-103(3): a worktree recreated for a stored session records its own copy time and root, so its project files are
+    /// A worktree recreated for a stored session records its own copy time and root, so its project files are
     /// judged by this tree, never by the copy time of the tree it replaced.
     #[tokio::test]
     async fn r103_a_rehydrated_worktree_records_its_own_copy_time() {
@@ -1560,7 +1560,7 @@ mod tests {
             Some(fuigo_agent::prompt::agents_md::project_root(&wt))
         );
     }
-    /// R-110: `source_cwd` only locates the summary; the recorded root is the CREATED tree's, even when the two differ.
+    /// `source_cwd` only locates the summary; the recorded root is the CREATED tree's, even when the two differ.
     #[tokio::test]
     async fn r110_a_recreated_tree_records_its_own_root_not_the_sources() {
         if fuigo_test_support::env::rerun_in_own_process() {

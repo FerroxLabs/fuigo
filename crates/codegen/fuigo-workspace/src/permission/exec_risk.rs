@@ -87,7 +87,7 @@ pub(crate) fn is_planned_git_segment(raw: &[String]) -> bool {
     matches!(normalize_for_exec_risk(raw), NormalizedArgv::Ready(inner) if normalized_program_name(inner).as_deref() == Some("git"))
 }
 
-/// u35 g14 (Grok r13 High): whether the ambient scan counts this raw segment as a `gh` command (canonical wrappers
+/// u35 g14: whether the ambient scan counts this raw segment as a `gh` command (canonical wrappers
 /// peeled, program name `gh`): `gh` runs git in its directory, so it is scanned like a git command
 /// ([`ambient_scan_plan_from_segments`]).
 pub(crate) fn is_planned_gh_segment(raw: &[String]) -> bool {
@@ -279,7 +279,7 @@ pub(crate) enum ConfigValue {
     NotNever,
     /// P166 r12 item 4: a repository URL; a value that is not an ordinary [`UrlRole::Source`] URL is a command.
     Url,
-    /// u35 g6 (Grok r5): a trace target (`trace2.eventTarget`): a boolean or a single-digit file descriptor writes to
+    /// u35 g6: a trace target (`trace2.eventTarget`): a boolean or a single-digit file descriptor writes to
     /// stderr or that descriptor; anything else (a path, `af_unix:`) creates or appends to a file.
     TraceTarget,
 }
@@ -325,7 +325,7 @@ pub(crate) const COMMAND_VALUED_CONFIG_KEYS: &[(&str, ConfigValue)] = &[
     ("protocol.ext.allow", ConfigValue::NotNever),
     ("url.*.insteadof", ConfigValue::ExtBase),
     ("url.*.pushinsteadof", ConfigValue::ExtBase),
-    // P166 r10 (Grok r9 MEDIUM).
+    // P166 r10.
     ("trailer.*.command", ConfigValue::Any),
     ("trailer.*.cmd", ConfigValue::Any),
     ("submodule.*.update", ConfigValue::Bang),
@@ -336,7 +336,7 @@ pub(crate) const COMMAND_VALUED_CONFIG_KEYS: &[(&str, ConfigValue)] = &[
     ("man.*.path", ConfigValue::Any),
     ("instaweb.httpd", ConfigValue::Any),
     ("guitool.*.cmd", ConfigValue::Any),
-    // P166 r11 (Grok r10 MEDIUM 8).
+    // P166 r11.
     ("tar.*.command", ConfigValue::Any),
     ("imap.tunnel", ConfigValue::Any),
     ("sendemail.tocmd", ConfigValue::Any),
@@ -344,11 +344,11 @@ pub(crate) const COMMAND_VALUED_CONFIG_KEYS: &[(&str, ConfigValue)] = &[
     ("sendemail.headercmd", ConfigValue::Any),
     ("protocol.allow", ConfigValue::NotNever),
     ("protocol.*.allow", ConfigValue::NotNever),
-    // P166 r12 item 4 (Grok r11 HIGH 5): a URL that names a remote helper or a transport option runs on the next fetch.
+    // P166 r12 item 4: a URL that names a remote helper or a transport option runs on the next fetch.
     ("remote.*.url", ConfigValue::Url),
     ("remote.*.pushurl", ConfigValue::Url),
     ("submodule.*.url", ConfigValue::Url),
-    // u35 g6 (Grok r5 Medium): a repository's trace target makes a read-only `git status` write a file.
+    // u35 g6: a repository's trace target makes a read-only `git status` write a file.
     ("trace2.normaltarget", ConfigValue::TraceTarget),
     ("trace2.perftarget", ConfigValue::TraceTarget),
     ("trace2.eventtarget", ConfigValue::TraceTarget),
@@ -973,7 +973,7 @@ fn git_safe_query_verb_index(words: &[String]) -> Option<usize> {
 /// True when a `git` invocation carries an option from [`GIT_QUERY_UNSAFE_OPTIONS`] or `git grep`'s short-attached `-O<cmd>`, whatever the verb.
 /// Used by [`git_words_are_read_only_query`] and on its own, so a session whitelist-prefix grant cannot override a driver/write flag.
 ///
-/// u35 r3 (Astra r2 H6, Grok r2 H2): matched on the normalised program name (`/usr/bin/git`, `Git`), and the verb is
+/// u35 r3: matched on the normalised program name (`/usr/bin/git`, `Git`), and the verb is
 /// found past every global option ([`git_subcommand`]), so a path-qualified git or an unmodelled global option
 /// (`--no-optional-locks`) does not hide `grep -O`. The read-only allow ([`git_words_are_read_only_query`]) still
 /// requires the literal name.
@@ -1064,7 +1064,7 @@ pub(crate) fn git_words_are_read_only_query(words: &[String]) -> bool {
         && !git_words_have_unsafe_query_option(words)
 }
 
-/// u35 g3 (Astra r3): per-verb forms of the read-only verbs that are not queries. `branch` is read-only only in its
+/// u35 g3: per-verb forms of the read-only verbs that are not queries. `branch` is read-only only in its
 /// listing forms ([`git_readonly_listing`]; `-d`/`-D`/`-f`/`-m`/`-c`, upstream changes, `--edit-description` and a new
 /// name are not). `diff --no-index`, and a `diff` operand outside the work tree (git then compares two plain files),
 /// print any file; so does `grep --no-index`. `blame --contents FILE` prints FILE, and `-S`/`--ignore-revs-file`
@@ -1115,7 +1115,7 @@ pub(crate) fn local_git_config_entry_is_exec(name: &str, value: &str) -> bool {
     if command_valued_config(&name, Some(value)) {
         return true;
     }
-    // u35 g8 (Grok r7): `log.showsignature` makes the safe verbs `git log` / `git show` verify signatures, which runs
+    // u35 g8: `log.showsignature` makes the safe verbs `git log` / `git show` verify signatures, which runs
     // the system `gpg` (and lets it write `~/.gnupg`). Any value git reads as true counts.
     if name == "log.showsignature"
         && !matches!(
@@ -1140,7 +1140,7 @@ pub(crate) fn local_repo_config_has_exec_risk(cwd: &Path) -> bool {
     }
 }
 
-/// u35 g5b (Grok r4): git subcommands that are part of git itself. git runs a builtin (or a `git-<name>` program on
+/// u35 g5b: git subcommands that are part of git itself. git runs a builtin (or a `git-<name>` program on
 /// its exec path) before it looks up an alias, so `alias.status = reset --hard` in a repository's config never changes
 /// what `git status` runs (probe: git 2.43, 2.50 Apple Git, 2.55; BUILD-LOG g5b). Only names that have been part of
 /// git for many releases are listed, so an older git cannot fall through to an alias for one of them.
@@ -1205,7 +1205,7 @@ const GIT_LONGSTANDING_COMMANDS: &[&str] = &[
     "worktree",
 ];
 
-/// u35 g5b (Grok r4): a subcommand that is not part of git and is defined as an alias in the repository's own config
+/// u35 g5b: a subcommand that is not part of git and is defined as an alias in the repository's own config
 /// (`.git/config` and anything it includes) runs whatever that alias says: another verb (`reset --hard`), or global
 /// options that run a program (`-c core.fsmonitor=./x status`). Such a command always asks.
 pub(crate) fn repo_alias_runs_for(entries: &[(String, String)], verb: &str) -> bool {
@@ -1299,7 +1299,7 @@ pub(crate) fn with_env_view<T>(env: &[(String, String)], f: impl FnOnce() -> T) 
 /// Run `f` with `vars` as the whole inherited environment the classifier sees (this thread only).
 #[cfg(test)]
 pub(crate) fn with_inherited_env<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
-    // u35 g13 (Fable r12 Low): restore what was installed before (a live `TestInheritedEnv` guard included).
+    // u35 g13: restore what was installed before (a live `TestInheritedEnv` guard included).
     let map = vars
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -1312,7 +1312,7 @@ pub(crate) fn with_inherited_env<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T
 
 /// u35 g12: until dropped, `vars` is the whole inherited environment the classifier sees on this thread (for a test
 /// that awaits a manager on a `LocalSet`, where [`with_inherited_env`]'s closure cannot hold the await).
-/// Dropping it restores the environment installed before it (u35 g13, Fable r12 Low).
+/// Dropping it restores the environment installed before it (u35 g13).
 #[cfg(test)]
 pub(crate) struct TestInheritedEnv(Option<std::collections::HashMap<String, String>>);
 
@@ -1467,7 +1467,7 @@ pub(crate) const STEERING_ENV: &[(&[&str], &[&str])] = &[
     (&["go", "make", "cmake"], &["CC", "CXX"]),
     (&["make"], &["MAKEFILES", "MAKEFLAGS", "GNUMAKEFLAGS"]),
     (&["cmake"], &["CMAKE_TOOLCHAIN_FILE"]),
-    // u35 g9 (Grok r8): options an interpreter reads from the environment (`--require`, `-r`, `-M`) load code; a
+    // u35 g9: options an interpreter reads from the environment (`--require`, `-r`, `-M`) load code; a
     // version query does not read them (probed), but no form of these interpreters is approved under them.
     (&["node", "nodejs"], &["NODE_OPTIONS"]),
     (&["ruby", "irb"], &["RUBYOPT"]),
@@ -1489,7 +1489,7 @@ enum UserValue {
 /// u35 g7: variables users commonly set, so presence alone does not decide: the value gets one simple check
 /// ([`UserValue`]); anything else steers the programs listed (`*`: every command).
 ///
-/// u35 g8 (Astra r7): Fuigo's own selectors count too: `SHELL` / `FUIGO_SHELL` pick the shell that runs every
+/// u35 g8: Fuigo's own selectors count too: `SHELL` / `FUIGO_SHELL` pick the shell that runs every
 /// command, `FUIGO_HOME` / `FUIGO_CONFIG_PATH` the configuration (and `FUIGO_HOME` the vendored search tools), and
 /// `FUIGO_TOOLS_UGREP_PATH` / `FUIGO_TOOLS_BFS_PATH` the programs Fuigo's `grep` / `find` shadows run.
 const USER_PATH_ENV: &[(&[&str], &[&str], UserValue)] = &[
@@ -1523,7 +1523,7 @@ const USER_PATH_ENV: &[(&[&str], &[&str], UserValue)] = &[
     ),
 ];
 
-/// u35 g8 (Astra r7): Fuigo's own grep tool, as a program of [`USER_PATH_ENV`]: in a build without a bundled `rg` it
+/// u35 g8: Fuigo's own grep tool, as a program of [`USER_PATH_ENV`]: in a build without a bundled `rg` it
 /// runs `RG_BIN_PATH`, or an `rg` found under `RUNFILES_DIR`. No shell command has this name.
 pub(crate) const FUIGO_GREP_TOOL: &str = "fuigo:grep";
 
@@ -1700,7 +1700,7 @@ pub(crate) fn inherited_env_steers_script(
             }
             continue;
         }
-        // R-85(2): git reads `GIT_PAGER` only to start its pager, so a git that cannot page is not steered by it.
+        // Git reads `GIT_PAGER` only to start its pager, so a git that cannot page is not steered by it.
         let except: &[&str] = if name == "git" && git_cannot_page(words) {
             &["GIT_PAGER", "LESSOPEN", "LESSCLOSE"]
         } else {
@@ -1711,7 +1711,7 @@ pub(crate) fn inherited_env_steers_script(
     found
 }
 
-/// R-85(2): a git invocation that provably starts no pager: `--no-pager` or `-P` among its global options, not
+/// A git invocation that provably starts no pager: `--no-pager` or `-P` among its global options, not
 /// overridden by a later `-p`/`--paginate`, and a builtin subcommand that is neither `grep` (`grep -O` starts the
 /// pager itself) nor `help` or asked for its manual (`--help`, `--html`, ...: git runs `man`, which runs `less`).
 /// Nothing else counts: a subcommand that does not page by default still pages when the configuration's
@@ -1770,11 +1770,11 @@ fn git_word_asks_for_manual(word: &str) -> bool {
         .any(|full| long_option_abbreviates(word, full))
 }
 
-/// u35 g7 (Astra/Grok r6): the git the ambient scan may run: `GIT_BIN_PATH` when it is set, absolute and outside the
+/// u35 g7: the git the ambient scan may run: `GIT_BIN_PATH` when it is set, absolute and outside the
 /// work tree; else the first `git` on a `PATH` entry that is absolute and outside it. `None`: the scan does not run and
 /// git is not auto-approvable. (Tests that install no `PATH` find the host's git.)
 ///
-/// u35 g8 (Astra r7): the git found must also resolve, links followed ([`dunce::canonicalize`]), to a file outside
+/// u35 g8: the git found must also resolve, links followed ([`dunce::canonicalize`]), to a file outside
 /// the work tree: an outside `PATH` entry can hold a `git` symlink into the repository. A git that does not resolve
 /// is not trusted.
 fn trusted_git_program(dir: &Path) -> Option<PathBuf> {
@@ -2037,7 +2037,7 @@ pub(crate) fn ambient_scan_plan_from_segments(
                 None => return AmbientScanPlan::FailClosed,
             },
             Some("popd") => return AmbientScanPlan::FailClosed,
-            // u35 g14 (Grok r13 High): `gh` runs git in the directory it runs in (`gh status`, `gh pr status`,
+            // u35 g14: `gh` runs git in the directory it runs in (`gh status`, `gh pr status`,
             // `gh pr checkout`, ...), so the repository there is scanned as for a git command of unknown verb; a
             // read-only `gh` form runs only read-only git queries, which fire no hook.
             Some("gh") => {
@@ -2502,7 +2502,7 @@ pub(crate) fn ambient_exec_risk_from_plan(plan: &AmbientScanPlan) -> bool {
 pub(crate) struct AmbientGitRisk {
     /// Repository config (or a safe-verb hook) runs a program for any git command there: `ExecOrAmbientGit`.
     pub(crate) exec: bool,
-    /// (Astra r9 High) a git command that is not a read-only query runs in a repository with hooks of its own
+    ///  a git command that is not a read-only query runs in a repository with hooks of its own
     /// (`pre-commit`, `post-checkout`, ...): `RepositoryHook`, which switches off approval without a grant.
     pub(crate) hook: bool,
 }
@@ -2524,7 +2524,7 @@ pub(crate) fn ambient_git_risk_from_plan_in(
         AmbientScanPlan::CheckDirs(dirs, verbs, queries) => {
             for (at, dir) in dirs.iter().enumerate() {
                 let entries = if folder_trusted {
-                    // u35 g7 (Astra/Grok r6): only a trusted git runs. u35 g8: a steering environment no longer stops
+                    // u35 g7: only a trusted git runs. u35 g8: a steering environment no longer stops
                     // the scan (that would floor the user's grants); the scan's git runs without the variables that
                     // could make it run or load anything ([`scan_env_removals`]), and the environment's own finding
                     // is separate.
@@ -2581,7 +2581,7 @@ pub(crate) fn script_may_invoke_git(cmd: &str) -> bool {
     script_names_program(cmd, "git")
 }
 
-/// u35 g14 (Grok r13 High): [`script_may_invoke_git`] for `gh`, which runs git.
+/// u35 g14: [`script_may_invoke_git`] for `gh`, which runs git.
 pub(crate) fn script_may_invoke_gh(cmd: &str) -> bool {
     script_names_program(cmd, "gh")
 }
@@ -2735,7 +2735,7 @@ mod tests {
         )));
     }
 
-    /// u35 g13 (Fable r12 Low): the closure helper and the guard each restore what was installed before them.
+    /// u35 g13: the closure helper and the guard each restore what was installed before them.
     #[test]
     fn u35_g13_inherited_env_helpers_restore_the_previous_environment() {
         let outer = TestInheritedEnv::set(&[("PATH", "bin")]);

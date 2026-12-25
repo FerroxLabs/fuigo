@@ -352,7 +352,7 @@ fn meta_claim_parsing() {
     );
 }
 
-/// Astra r1 #3: a policy key present with a value that is not a string is `bad_claim`, never an ungoverned session.
+/// A policy key present with a value that is not a string is `bad_claim`, never an ungoverned session.
 #[test]
 fn a_non_string_claim_value_is_bad_claim_not_unset() {
     for key in [META_PATH, META_SHA256] {
@@ -381,7 +381,7 @@ fn a_non_string_claim_value_is_bad_claim_not_unset() {
     );
 }
 
-/// Astra r1 #4: an empty domain is not a tool-wide rule.
+/// An empty domain is not a tool-wide rule.
 #[test]
 fn an_empty_domain_rule_is_bad_rule() {
     for bad in ["WebFetch(domain:)", "WebSearch(domain:)"] {
@@ -416,7 +416,7 @@ fn an_empty_domain_rule_is_bad_rule() {
     );
 }
 
-/// Astra r1 #1: a session id's binding is installed once; a different binding, or an ungoverned actor for a governed
+/// A session id's binding is installed once; a different binding, or an ungoverned actor for a governed
 /// id, is refused at the registration step instead of replacing it.
 #[test]
 fn bindings_and_registration_refuse_an_incompatible_actor() {
@@ -474,7 +474,7 @@ fn bindings_and_registration_refuse_an_incompatible_actor() {
     );
 }
 
-/// Astra r1 #6: a hard-link alias of a pinned file is bound by the name the client asserted and reloads with it.
+/// A hard-link alias of a pinned file is bound by the name the client asserted and reloads with it.
 #[cfg(unix)]
 #[test]
 fn an_alias_of_a_pinned_file_reloads_with_its_own_name() {

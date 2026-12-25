@@ -63,7 +63,7 @@ impl AgentView {
             && self.parked_plan_request.is_none();
     }
     /// A load result (first load or reconnect) names the shell's running turn: when it is the plan turn a restored
-    /// review's decision started, its rows wait for its end again (R-451), unless this load already replayed that end.
+    /// review's decision started, its rows wait for its end again, unless this load already replayed that end.
     /// Never cleared here: a decision made before the load result starts that turn after the result was built.
     pub(crate) fn rearm_plan_resume_hold(&mut self, running_prompt_id: Option<&str>) {
         if let Some(id) = running_prompt_id
@@ -77,7 +77,7 @@ impl AgentView {
         }
     }
     /// [`begin_load_attempt`](Self::begin_load_attempt) for a load that asks (`restore`) the shell for the session's
-    /// approval mode: the answer is owed until a load result applies it (R-112 (4)).
+    /// approval mode: the answer is owed until a load result applies it.
     pub(crate) fn begin_restoring_load_attempt(&mut self, restore: bool) -> u64 {
         self.mode_report_owed = restore;
         self.begin_load_attempt()
@@ -621,7 +621,7 @@ impl AgentView {
         self.clear_send_now_expectation();
         self.front_message_committed = true;
         self.optimistic_queue_ids.clear();
-        // R-210: this is the same session, so the rows asked back stay until the shell says what became of them.
+        // This is the same session, so the rows asked back stay until the shell says what became of them.
         self.queue_take_backs_reconnected = !self.queue_take_backs.is_empty();
         self.send_now_awaiting_confirm = None;
         self.send_now_painted_blocks.clear();

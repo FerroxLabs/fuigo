@@ -32,7 +32,7 @@ pub fn system_config_dir() -> Option<PathBuf> {
     }
 }
 
-/// P183 round 10: a test-only replacement for `/etc/fuigo`, so tests of the remote-fetch, crash-handler and hints sites can
+/// A test-only replacement for `/etc/fuigo`, so tests of the remote-fetch, crash-handler and hints sites can
 /// point the whole admin-policy reader at a temp directory. Guarded two ways: it exists only under the `test-seams` cargo
 /// feature (enabled solely from other crates' `[dev-dependencies]`; resolver 2 keeps it out of every normal build, so a
 /// release binary has neither this module nor a way to set it), and it is a function call (per thread), never an environment variable.

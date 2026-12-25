@@ -107,7 +107,7 @@ fn results_text(results: &[HookRunResult]) -> String {
     format!("{results:?}")
 }
 
-// --- (a) gate_output_flaw validates PermissionRequest and PreCompact output (Astra H1, Fable M2) ---
+// --- (a) gate_output_flaw validates PermissionRequest and PreCompact output ---
 
 #[tokio::test]
 async fn fail_closed_permission_request_denies_malformed_output() {
@@ -216,7 +216,7 @@ fn compact_gate_output_flaw_keeps_plain_text_and_judges_json() {
     }
 }
 
-// --- (b) a PreModelSwitch timeout blocks in every runner phase (Astra H2, Fable M1, Grok M) ---
+// --- (b) a PreModelSwitch timeout blocks in every runner phase ---
 
 /// An HTTP hook whose server sends the headers and then stalls: the body read times out, and the switch is blocked.
 #[allow(clippy::disallowed_methods)] // local mock-server test; no TLS policy applies
@@ -344,7 +344,7 @@ async fn pre_model_switch_defer_or_updated_input_is_a_failure() {
     assert!(deny.block.is_some());
 }
 
-/// R-49: an `updatedInput` that is not an object was dropped while parsing, so the switch went through.
+/// An `updatedInput` that is not an object was dropped while parsing, so the switch went through.
 #[tokio::test]
 async fn a_model_switch_hook_with_a_non_object_rewrite_fails() {
     for decision in ["allow", "ask"] {

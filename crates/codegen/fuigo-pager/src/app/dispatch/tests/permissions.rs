@@ -395,7 +395,7 @@ fn set_permission_mode_with_live_yolo_and_no_ui_mirror_rolls_back_to_always_appr
     }
 }
 
-/// A failed save rolls the window back to a "default" canonical it held before (R-112: from the change's snapshot).
+/// A failed save rolls the window back to a "default" canonical it held before (from the change's snapshot).
 /// Rolling back to "default" must NOT collapse onto "ask" via the inner's bool projection.
 #[test]
 fn rollback_permission_mode_default_canonical_preserves_default() {

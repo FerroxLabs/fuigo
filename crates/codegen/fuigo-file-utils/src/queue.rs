@@ -2207,7 +2207,7 @@ async fn upload_with_retries(
             upload_file(&wrapped, &item.gcs_path, source, &item.content_type)
                 .await
                 .map(|url| {
-                    // P149 (Astra r3 #6): a filtered copy is what was stored.
+                    // P149: a filtered copy is what was stored.
                     let stored = filtered
                         .as_ref()
                         .map_or(original_size, |c| file_size(c.path()));

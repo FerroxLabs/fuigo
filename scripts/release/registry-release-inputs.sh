@@ -26,7 +26,7 @@
 # Each tarball's sha512 is computed here and must equal the registry's
 # dist.integrity for that exact version, read separately with `npm view`.
 #
-# Origin checks on top of that integrity match (audit S8-F7): the macOS and Windows executables
+# Origin checks on top of that integrity match: the macOS and Windows executables
 # must carry the Developer ID / Authenticode identity (check-signed-binary.py), and the manifest's
 # sourceCommit is this run's commit only when a registry binary's stamp (the source TREE id) matches
 # this checkout's tree; otherwise it records the stamp, because an earlier run may have built and

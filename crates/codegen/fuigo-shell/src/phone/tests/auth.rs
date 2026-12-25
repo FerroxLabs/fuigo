@@ -638,7 +638,7 @@ fn saved_refresh_token(sessions: &Sessions) -> Option<String> {
     Some(record.credentials?.tokens.refresh_token.clone())
 }
 
-/// R-409: no network, a timeout, 429, 5xx, an unreadable answer, a 4xx without a named refusal, a failed key or
+/// No network, a timeout, 429, 5xx, an unreadable answer, a 4xx without a named refusal, a failed key or
 /// user lookup after the renewal, a crash before the save and a failed local save all keep the login; the next
 /// call succeeds with the SAME saved refresh token.
 #[tokio::test]
@@ -734,7 +734,7 @@ async fn an_uncertain_renewal_keeps_the_login_and_retries_the_same_token() {
     }
 }
 
-/// R-409: a failed key lookup after a renewal (no key id, one the complete key set does not name, a duplicated key)
+/// A failed key lookup after a renewal (no key id, one the complete key set does not name, a duplicated key)
 /// is uncertain and keeps the login; the next call succeeds with the SAME saved refresh token. At sign-in it refuses.
 #[tokio::test]
 async fn a_failed_key_lookup_after_a_renewal_keeps_the_login() {
@@ -941,7 +941,7 @@ async fn a_renewal_inside_its_window_never_brings_back_a_reported_logout() {
     assert!(sessions.state().is_none());
 }
 
-/// R-409 and R-408: only a named refusal ends the login, as a string in `code` or `error_code`.
+/// Only a named refusal ends the login, as a string in `code` or `error_code`.
 #[tokio::test]
 async fn only_a_named_refusal_ends_the_login() {
     let cases = [
@@ -995,7 +995,7 @@ async fn only_a_named_refusal_ends_the_login() {
     }
 }
 
-/// R-396(5): `fuigo remote logout` clears a damaged credential file, and creates nothing when never signed in.
+/// `fuigo remote logout` clears a damaged credential file, and creates nothing when never signed in.
 #[cfg(unix)]
 #[tokio::test]
 async fn logout_clears_a_damaged_credential_file_and_creates_nothing_when_signed_out() {
@@ -1038,7 +1038,7 @@ async fn logout_clears_a_damaged_credential_file_and_creates_nothing_when_signed
     }
 }
 
-/// R-409: logout while the renewal is uncertain clears this computer and reports the server as unconfirmed.
+/// Logout while the renewal is uncertain clears this computer and reports the server as unconfirmed.
 #[tokio::test]
 async fn logout_during_an_uncertain_renewal_clears_this_computer() {
     let home = tempfile::tempdir().unwrap();

@@ -234,7 +234,7 @@ pub fn table_html(rows: &[Vec<String>]) -> String {
 /// Copy a table as HTML with `text` as its plain flavour (W-TUI-97).
 ///
 /// `text` goes through the normal route first (toast, backup file, tmux, OSC 52). A local session then sets both
-/// flavours on the one clipboard handle (R-102); when that handle is unavailable or busy, the text copy stands.
+/// flavours on the one clipboard handle; when that handle is unavailable or busy, the text copy stands.
 /// Over SSH only the text travels: OSC 52 carries no HTML.
 pub fn try_set_html(html: &str, text: &str) -> CopyDelivery {
     #[cfg(any(test, feature = "test-support"))]
@@ -269,7 +269,7 @@ fn set_html_native(html: &str, text: &str) -> anyhow::Result<()> {
         })
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("no clipboard handle"))?;
-    // R-107: the set runs on the shared deadline worker, so a hung pasteboard cannot freeze the UI; the text copy stands.
+    // The set runs on the shared deadline worker, so a hung pasteboard cannot freeze the UI; the text copy stands.
     static WRITE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (html, text) = (html.to_owned(), text.to_owned());
     fuigo_shared::clipboard::write_with_deadline(
@@ -1585,7 +1585,7 @@ mod tests {
     }
 
     /// W-TUI-97: the table HTML is bare table tags around escaped text; a cell's markup, image or link is inert text.
-    /// R-102: the macOS handle build is bounded: a stuck build gives no handle within the deadline, a quick one is kept.
+    /// The macOS handle build is bounded: a stuck build gives no handle within the deadline, a quick one is kept.
     #[test]
     fn r102_html_handle_build_is_bounded() {
         let started = std::time::Instant::now();

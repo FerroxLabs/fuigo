@@ -1,4 +1,4 @@
-//! S2 at-rest layer tests (design §7 tests 1, 2, 4; Astra r2 A#9, A#10, N2; Fable r2 #4, #5, #7).
+//! S2 at-rest layer tests (design §7 tests 1, 2, 4).
 
 use super::*;
 use crate::sent_credentials;
@@ -232,7 +232,7 @@ fn json_escaped_spellings_are_found_and_stay_valid() {
 
 #[test]
 fn a_match_that_begins_inside_an_escape_never_splits_it() {
-    // Astra r2 N2: `nAbc1234` raw inside `"\nAbc1234"` starts on the `n` of `\n`.
+    // `nAbc1234` raw inside `"\nAbc1234"` starts on the `n` of `\n`.
     let _g = fresh();
     record("nAbc1234");
     let out = t(br#"{"a":"\nAbc1234","b":"nAbc1234"}"#);
@@ -282,7 +282,7 @@ fn a_value_outside_a_string_withholds_the_record_never_raw() {
 
 #[test]
 fn the_fallback_is_checked_too() {
-    // Astra r2 A#9: a value equal to the marker's key.
+    // A value equal to the marker's key.
     let _g = fresh();
     record("fuigo_withheld_at_rest");
     let out = t(b"{\"fuigo_withheld_at_rest\":true}\n");
@@ -406,7 +406,7 @@ fn ordinary_output_is_never_held() {
 
 #[test]
 fn finish_keeps_the_context() {
-    // Fable r2 #5: half a value, finish, the other half.
+    // Half a value, finish, the other half.
     let _g = fresh();
     let c = canary();
     record(&c);
@@ -571,7 +571,7 @@ fn media_is_verbatim_by_content_not_by_path() {
     );
 }
 
-/// Fable S2 confirm review (Grok round-1 Medium 1): an id placeholder depends on the id alone, with no per-process
+/// Fable S2 confirm review: an id placeholder depends on the id alone, with no per-process
 /// nonce, so the same id written by two processes gives the same placeholder. The expected string is fixed here, so a
 /// process-dependent input would fail it.
 #[test]
@@ -858,7 +858,7 @@ fn schema_words_stay_only_in_the_records_own_label_positions() {
     assert!(out.starts_with(r#"{"type":"backend_tool_call"}"#), "{out}");
 }
 
-/// Fable round-3 Medium: an `updates.jsonl` notification tag (`params.update.sessionUpdate`) is a label; the same key
+/// An `updates.jsonl` notification tag (`params.update.sessionUpdate`) is a label; the same key
 /// at any other nesting (user JSON) is scrubbed like any string.
 #[test]
 fn session_update_tag_is_a_label_only_at_its_notification_path() {

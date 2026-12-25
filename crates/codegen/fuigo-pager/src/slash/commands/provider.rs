@@ -68,7 +68,7 @@ impl SlashCommand for ProviderCommand {
     }
 
     fn run(&self, ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
-        // Before anything that could repeat an argument (R-221 (2)).
+        // Before anything that could repeat an argument.
         if SecretDetector::load().hits_any(args) {
             return CommandResult::Error(
                 "Nothing was done: that looks like a key. Put a key in an environment variable and give \
@@ -373,7 +373,7 @@ fn process_env(name: &str) -> Option<String> {
 }
 
 /// The one answer to "is this word of a `/provider` line a secret?", for the parser, its messages and the prompt history
-/// (R-237 (2)). It holds the secrets this machine knows, compares, and never prints or logs one: it has no `Debug`.
+/// . It holds the secrets this machine knows, compares, and never prints or logs one: it has no `Debug`.
 struct SecretDetector {
     known: std::collections::HashSet<String>,
 }
@@ -497,7 +497,7 @@ fn collect_credentials(
     }
 }
 
-/// Whether a submitted prompt is a `/provider` line that may hold a key, so that no recall list keeps it (R-221 (2)).
+/// Whether a submitted prompt is a `/provider` line that may hold a key, so that no recall list keeps it.
 /// An unset variable in the usual capitals is an ordinary mistake, not a key.
 pub(crate) fn may_hold_a_key(prompt: &str) -> bool {
     let Some((_, args)) = prompt.split_once("/provider") else {
@@ -854,7 +854,7 @@ fn describe_entry(id: &str, config: &Config) -> String {
 
 /// Ask `id` for its own model list now and render it, and have the agent list it too.
 ///
-/// R-104 (2), R-122 (4): a command-auth provider's models enter `/model` only after its helper has run, and the agent
+/// A command-auth provider's models enter `/model` only after its helper has run, and the agent
 /// runs one only for a forced refresh. For such a provider the agent alone asks, so that the helper runs once.
 pub(crate) async fn offer_models(id: &str, tx: &fuigo_acp_lib::AcpAgentTx) -> String {
     let config = match configured() {
@@ -868,7 +868,7 @@ pub(crate) async fn offer_models(id: &str, tx: &fuigo_acp_lib::AcpAgentTx) -> St
     if entry.is_none() && !key_discovery::PROVIDERS.iter().any(|p| p.id == id) {
         return unknown_provider();
     }
-    // R-221 (7): the request would carry the key unencrypted before the user has read the warning.
+    // The request would carry the key unencrypted before the user has read the warning.
     let address = entry.and_then(|e| e.base_url.as_deref());
     if address.is_some_and(|url| !plaintext_warning(url).is_empty()) {
         return format!(
@@ -923,7 +923,7 @@ fn render_models(id: &str, ids: &[String]) -> String {
     out
 }
 
-/// Names the provider, so the agent runs that provider's credential helper and no other (R-221 (3)).
+/// Names the provider, so the agent runs that provider's credential helper and no other.
 fn force_refresh_request(id: &str) -> acp::ExtRequest {
     let params = serde_json::json!({ "refresh": "force", "provider": id });
     acp::ExtRequest::new(
@@ -1011,7 +1011,7 @@ pub(crate) fn absolute_config_path(path: PathBuf) -> PathBuf {
 }
 
 impl ProviderWriteRequest {
-    /// The provider whose model list follows in a second message (R-221 (5)): the user has not named a model yet.
+    /// The provider whose model list follows in a second message: the user has not named a model yet.
     pub(crate) fn offers_models(&self) -> Option<String> {
         matches!(self.op, ProviderOp::Show | ProviderOp::Endpoint { .. }).then(|| self.id.clone())
     }
@@ -2177,7 +2177,7 @@ mod tests {
 
     // ---- R-221 ----
 
-    /// R-221 (1): a typed address on another origin takes no credential with it but the one typed for it. Every
+    /// A typed address on another origin takes no credential with it but the one typed for it. Every
     /// setting that would be sent there refuses the edit by name, and the file stays as it was.
     #[test]
     fn an_address_change_never_carries_an_old_credential_to_another_origin() {
@@ -2286,7 +2286,7 @@ mod tests {
         }
     }
 
-    /// R-221 (2): a key typed where the model or the provider belongs is refused, and not repeated.
+    /// A key typed where the model or the provider belongs is refused, and not repeated.
     #[test]
     fn a_key_typed_as_a_model_id_is_refused_and_not_echoed() {
         for args in [
@@ -2304,7 +2304,7 @@ mod tests {
         }
     }
 
-    /// R-221 (6): the 1.0.50 answer for a config.toml that does not parse, from the command itself.
+    /// The 1.0.50 answer for a config.toml that does not parse, from the command itself.
     #[test]
     fn an_unparseable_config_is_named_with_its_path_by_the_command() {
         let Some(home) = fuigo_test_support::env::fresh_process_home(
@@ -2376,7 +2376,7 @@ mod tests {
         assert!(!ran.exists(), "the pager itself ran the helper");
     }
 
-    /// R-221 (7): an address that is not encrypted is saved with its warning, and no key is sent to it unasked.
+    /// An address that is not encrypted is saved with its warning, and no key is sent to it unasked.
     #[tokio::test]
     async fn no_model_list_is_asked_for_over_plain_http() {
         let Some(home) = fuigo_test_support::env::fresh_process_home(
@@ -2487,7 +2487,7 @@ mod tests {
         run_planned(&path, "corp work", &[]).unwrap();
     }
 
-    /// R-237 (3): an empty table is an entry without a credential: the address is written and no key is invented.
+    /// An empty table is an entry without a credential: the address is written and no key is invented.
     #[test]
     fn an_empty_entry_takes_an_address_and_stays_without_a_key() {
         let Some(home) = fuigo_test_support::env::fresh_process_home(

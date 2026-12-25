@@ -3676,7 +3676,7 @@ async fn managed_config_toml_rules_resolve_as_non_admin_defaults() {
     }));
 
     // A corrupt user layer is skipped without dropping the healthy one.
-    // P183 round 7: a corrupt root-owned system layer keeps its last validated copy instead (it is admin policy).
+    // A corrupt root-owned system layer keeps its last validated copy instead (it is admin policy).
     std::fs::write(user.path().join("managed_config.toml"), "not valid toml [").unwrap();
     assert_eq!(
         fuigo_config::managed_config_layers_at(Some(system.path()), Some(user.path())).len(),
@@ -3851,9 +3851,9 @@ fn explicit_default_mode_blocks_permission_mode_hint() {
     }
 }
 
-// ── P183 round 7 (Grok r4 H1, H3 and the sweep) ──────────────────
+// ── P183 round 7 (H3 and the sweep) ──────────────────
 
-/// P183 round 7 (sweep): a layer that writes both the compact lists and `[[permission.rules]]` keeps both; before, the verbose
+/// A layer that writes both the compact lists and `[[permission.rules]]` keeps both; before, the verbose
 /// rules were ignored next to `deny = [...]`.
 #[test]
 fn toml_permission_compact_and_rules_both_kept_p183r7() {
@@ -3866,7 +3866,7 @@ fn toml_permission_compact_and_rules_both_kept_p183r7() {
     assert!(rules.iter().any(|r| r.tool == ToolFilter::WebFetch));
 }
 
-/// P183 round 7: fuigo-config's `[permission]` shape check (the startup refusal) agrees with what this crate decodes: every
+/// Fuigo-config's `[permission]` shape check (the startup refusal) agrees with what this crate decodes: every
 /// name it accepts decodes, and a corpus of rules is accepted there exactly when it decodes here.
 #[test]
 fn config_permission_shape_matches_decode_p183r7() {
@@ -4562,7 +4562,7 @@ fn block_writes_outside_and_additional_directories_resolve_by_tier() {
     assert!(resolve_with(project.path(), &none).is_none_or(|r| !r.config.block_writes_outside));
 }
 
-/// R-115(1): the switch's extra roots drop what the strict check ignores (`/`, a first-level folder, `$HOME`) and keep
+/// The switch's extra roots drop what the strict check ignores (`/`, a first-level folder, `$HOME`) and keep
 /// a deeper folder, canonicalized.
 #[test]
 fn switch_roots_drop_broad_folders() {
@@ -4581,7 +4581,7 @@ fn switch_roots_drop_broad_folders() {
     assert_eq!(roots, vec![dunce::canonicalize(&shared).unwrap()]);
 }
 
-/// R-304: the overlay's denies are one more layer. They win over every allow, and one that cannot be applied is named by
+/// The overlay's denies are one more layer. They win over every allow, and one that cannot be applied is named by
 /// its place, never by its text, in the one note that names every loss.
 #[tokio::test]
 async fn overlay_denies_are_a_layer_that_only_tightens() {

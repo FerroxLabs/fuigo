@@ -276,7 +276,7 @@ mod p70_redacted_debug {
         }
     }
 
-    /// P70 (Astra r1): upload destinations carry the user token, deployment key and inline cloud credentials.
+    /// P70: upload destinations carry the user token, deployment key and inline cloud credentials.
     #[test]
     fn upload_method_and_export_config_debug_redact() {
         let proxy = UploadMethod::Proxy {

@@ -1151,7 +1151,7 @@ impl ScrollbackState {
             &self.expanded_groups,
         );
 
-        // R-102: a run that opened on its own (a member failed) shows rows its fold had set to 1 and 0
+        // A run that opened on its own (a member failed) shows rows its fold had set to 1 and 0
         // Re-estimate them and leave them unmeasured, so the viewport pass measures them as a full rebuild would
         let show_thinking = crate::appearance::cache::load_show_thinking_blocks();
         let theme = (!folded_before.is_empty()).then(Theme::current);

@@ -364,7 +364,7 @@ pub(super) fn child_may_nest(
 ) -> bool {
     child_depth < max_depth && !owner.is_internal()
 }
-/// F1/E (R-3): spawns charged to each nested spawner. Keyed on `spawned_by`, since the coordinator reparents a nested
+/// F1/E: spawns charged to each nested spawner. Keyed on `spawned_by`, since the coordinator reparents a nested
 /// spawn to the root. shortcut: entries live until the process exits (one short id per nested spawner, and only under
 /// `max_depth >= 2`); move the count onto the spawner's session state if long-lived nested sessions ever matter.
 static NESTED_SPAWNS: std::sync::LazyLock<
@@ -782,9 +782,9 @@ pub(crate) async fn run_shell_child(
     } else {
         None
     };
-    // R-18 (d): set only when this request's builder ran against a destination that did not exist yet.
+    // Set only when this request's builder ran against a destination that did not exist yet.
     let mut created_into_absent_dest = false;
-    // R-92(A): when a worktree is copied for this child below, the copy time its project files are judged from.
+    // When a worktree is copied for this child below, the copy time its project files are judged from.
     let mut worktree_copied_at: Option<std::time::SystemTime> = None;
     let isolated = effective_runtime.isolation != fuigo_tool_types::SubagentIsolationMode::None;
     let wanted_worktree = isolated
@@ -1067,7 +1067,7 @@ pub(crate) async fn run_shell_child(
         && let Some(root) = worktree_path.as_deref()
         && let Some(msg) = isolation_root_overlap(root, &[&sources[0], &sources[1]])
     {
-        // R-18 (d): remove only a worktree this request just made, and never one that holds a source tree.
+        // Remove only a worktree this request just made, and never one that holds a source tree.
         let canon = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         if created_into_absent_dest
             && !hook_owned
@@ -1165,7 +1165,7 @@ pub(crate) async fn run_shell_child(
     {
         effective_runtime.model = Some(ctx.model_id.0.to_string());
     }
-    // R-259: the model the user set for this child. A copy of the parent and a resumed child keep the one they have.
+    // The model the user set for this child. A copy of the parent and a resumed child keep the one they have.
     let asked_model = (resume_source.is_none() && !fork_pins_parent_model(&request))
         .then(|| {
             let pinned = ctx.subagent_model_overrides.get(&request.subagent_type);
@@ -1300,7 +1300,7 @@ pub(crate) async fn run_shell_child(
         id: child_session_id.clone(),
         cwd: effective_cwd,
     };
-    // R-92(A): the child's cutoffs, decided once here from its live parent's and recorded on its summary. A child resumed
+    // The child's cutoffs, decided once here from its live parent's and recorded on its summary. A child resumed
     // from a stored copy keeps what that copy recorded.
     let child_cutoffs = (resume_source.is_none()).then(|| {
         child_rule_cutoffs(
@@ -1321,7 +1321,7 @@ pub(crate) async fn run_shell_child(
         id: acp::SessionId::new(ctx.parent_session_id.clone()),
         cwd: fuigo_paths::path_key(&ctx.parent_cwd),
     });
-    // F5 (design §5.5, Fable M3): the records in the parent's folder go through the parent's writer from the envelope
+    // F5 (design §5.5): the records in the parent's folder go through the parent's writer from the envelope
     // when it is that session's, else to the parent actor; never by path. The clone drops after the last record write.
     let subagent_records = super::SubagentRecords::new(
         &parent_session_dir,
@@ -1971,7 +1971,7 @@ pub(crate) async fn run_shell_child(
     });
     let subagent_session_default_agent_profile = Some(definition.name.clone());
     if hook_agent {
-        // Titled before its first prompt, and no title is asked for with the hook's input (R-217).
+        // Titled before its first prompt, and no title is asked for with the hook's input.
         use crate::session::persistence::PersistenceMsg;
         let _ = persistence.tx.send(PersistenceMsg::SkipTitleRequest);
         let title = PersistenceMsg::GeneratedTitle(request.description.clone());
@@ -2939,8 +2939,8 @@ pub(crate) async fn dispose_worktree_after_completion(
     }
 }
 
-/// A new child's recorded cutoffs (R-92(A)): its live parent's, with the copy time of a worktree made for it for project
-/// files (rooted at the child's own project, R-103(3)), and the parent's project cutoff when it works in the parent's
+/// A new child's recorded cutoffs: its live parent's, with the copy time of a worktree made for it for project
+/// files (rooted at the child's own project), and the parent's project cutoff when it works in the parent's
 /// own folder.
 fn child_rule_cutoffs(
     parent_session_id: &str,
@@ -2965,7 +2965,7 @@ mod f1e_tests;
 mod r98_tests {
     use crate::session::agent_rebuild::{SessionCutoffs, session_cutoffs};
 
-    /// R-98: the wiring `handle_request` uses for a child made in a harness worktree: home rules from its live parent's
+    /// The wiring `handle_request` uses for a child made in a harness worktree: home rules from its live parent's
     /// cutoff, project files from the copy time; in the parent's own folder, the parent's project cutoff.
     #[test]
     fn a_worktree_child_gets_its_parents_rules_and_the_copy_time() {

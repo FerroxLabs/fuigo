@@ -495,7 +495,7 @@ async fn w_sec_14_gh_release_refuses_a_wrong_version_binary() {
 
 // ── R-91 ────────────────────────────────────────────────────────────────────
 
-/// R-91 (2): a `--force` reinstall of the running version whose download fails the smoke test leaves the
+/// A `--force` reinstall of the running version whose download fails the smoke test leaves the
 /// binary `bin/fuigo` points at exactly as it was, and runnable.
 #[tokio::test]
 #[serial]

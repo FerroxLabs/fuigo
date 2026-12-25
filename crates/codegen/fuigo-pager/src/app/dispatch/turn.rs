@@ -101,7 +101,7 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
 }
 
 /// Cancel the turn of top-level session `id` itself, whatever child view or subagent is focused. With `ask` and no
-/// saved preference, running subagents open the stop-subagents picker; without `ask` (the phone, R-441 (2)) the picker
+/// saved preference, running subagents open the stop-subagents picker; without `ask` (the phone) the picker
 /// never opens: the saved preference decides, and without one the subagents stop too.
 pub(super) fn cancel_top_level_turn(app: &mut AppView, id: AgentId, ask: bool) -> Vec<Effect> {
     let ui_pref = effective_cancel_subagents_preference(None, &app.current_ui);
@@ -527,7 +527,7 @@ pub(crate) enum StaleKind {
 
 /// Identity of one overdue request: the handler, the pane (and subagent pane) and the instant the request was last
 /// (re)issued (`sent_at` of the cancel, `received_at` of the turn-end broadcast). A manual cancel resets `sent_at`, so
-/// a new request always has a new key (P196 round 4: the backlog fence is keyed to the request it guards).
+/// a new request always has a new key (the backlog fence is keyed to the request it guards).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct StaleRequestKey {
     pub kind: StaleKind,

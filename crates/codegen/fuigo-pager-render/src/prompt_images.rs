@@ -14,9 +14,9 @@ use fuigo_ratatui_textarea::ElementId;
 /// Filter with `RUST_LOG=prompt_images=debug` to see logs from `insert_image`, `sync_images_with_textarea`, and `try_read_dropped_paths`.
 pub const PROMPT_IMAGES_TRACING_TARGET: &str = "prompt_images";
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Scrollable image viewer state
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// State for a modal image viewer.
 ///
@@ -212,9 +212,9 @@ pub fn load_image_data(path: &std::path::Path) -> ImageLoadResult {
     })
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Video viewer state
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Target frames per second for terminal video playback.
 const VIDEO_FPS: f64 = 10.0;
@@ -395,7 +395,7 @@ impl VideoViewerState {
     }
 }
 
-/// Wall-clock budget for one ffmpeg or ffprobe call that runs on the draw path (audit S9-F2).
+/// Wall-clock budget for one ffmpeg or ffprobe call that runs on the draw path.
 const MEDIA_HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Wall-clock budget for extracting every frame of a video for the viewer.
@@ -535,9 +535,9 @@ fn parse_fraction(s: &str) -> Option<f64> {
     }
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Inline media info (for scrollback inline rendering)
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Metadata for inline media rendering in the scrollback.
 /// Returned by blocks that want to display media inline.
@@ -797,9 +797,9 @@ impl PromptImagePreviewPreparation {
     }
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Display helpers
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Build the buffer text for an image chip.
 ///
@@ -812,9 +812,9 @@ pub fn extension_for_mime(mime: &str) -> &'static str {
     mime_to_extension(mime)
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Reconciliation
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Remove entries from `images` whose `element_id` is not present in `live_ids`.
 ///
@@ -863,9 +863,9 @@ pub fn cleanup_temp_file(img: &PastedImage) {
     }
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Construction from file path
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Image file extensions recognized when a pasted path is checked.
 ///
@@ -1254,9 +1254,9 @@ pub fn try_read_image_from_path(text: &str) -> Option<PastedImage> {
     }
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Construction from clipboard data
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Build a `PastedImage` from raw clipboard [`ImageData`].
 ///
@@ -1276,9 +1276,9 @@ pub fn from_clipboard_data(data: &crate::clipboard::ImageData) -> PastedImage {
     }
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Session image persistence
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Persist image bytes into the session `images/` directory.
 ///
@@ -1391,9 +1391,9 @@ pub fn session_mermaid_dir(
     Some(fuigo_shared::session::session_dir(&info).join("mermaid"))
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Image loading for send
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Largest encoded image a prompt will carry; a bigger one is refused when it is pasted, not silently dropped at send.
 pub const MAX_SEND_BYTES: usize = 50_000_000; // 50 MB
@@ -1443,9 +1443,9 @@ pub fn load_for_send(img: &PastedImage) -> Option<(Vec<u8>, String)> {
     Some((raw_bytes, img.mime_type.clone()))
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // ACP content block construction
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Wire blocks plus the display numbers of attached images whose bytes could not be loaded
 /// (`load_for_send` returned `None`). Their `[Image #N]` text stays in the text block.
@@ -1800,9 +1800,9 @@ fn collapse_strip_seam(text: &mut String, start: usize, end: usize) {
     }
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Scrollback image references
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// An image file referenced in scrollback content via `![alt](path)` markdown or a bare absolute path.
 /// Validated on construction: the path must exist, have a recognized image extension, and decode successfully.
@@ -2286,9 +2286,9 @@ mod local_preview_tests {
     }
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Scrollback video references
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mov", "avi", "mkv"];
 

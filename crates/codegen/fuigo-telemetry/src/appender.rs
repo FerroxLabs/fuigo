@@ -22,7 +22,7 @@ pub(crate) fn scrubbed_non_blocking<W: std::io::Write + Send + 'static>(
     ))
 }
 
-/// Create `dir` and any missing parents, each with mode 0700 on Unix (audit S11-F3). A directory that already exists
+/// Create `dir` and any missing parents, each with mode 0700 on Unix. A directory that already exists
 /// is left as it is. Elsewhere this is `create_dir_all`.
 pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -40,7 +40,7 @@ pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Open `path` for append, creating it owner-only (0600 on Unix, an owner-only ACL on Windows) and tightening a file
-/// that already exists with a looser mode (audit S11-F3). The tightening is best effort: a filesystem without Unix
+/// that already exists with a looser mode. The tightening is best effort: a filesystem without Unix
 /// modes must not stop logging.
 pub(crate) fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();

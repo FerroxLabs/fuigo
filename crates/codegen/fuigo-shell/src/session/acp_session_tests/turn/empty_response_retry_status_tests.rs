@@ -1543,7 +1543,7 @@ fn a_think_only_chain_reports_one_basis_in_the_prompt_response_meta() {
 }
 
 /// The provider's count is compared with our estimate only for a request that was answered on its first attempt: a
-/// resend may have lost its images or gained a nudge, so it would be the count of another request (Astra R3).
+/// resend may have lost its images or gained a nudge, so it would be the count of another request.
 #[test]
 fn fluxfit_the_density_is_learned_only_from_a_first_attempt() {
     on_session_stack(|| {

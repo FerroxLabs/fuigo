@@ -1233,7 +1233,7 @@ mod tests {
         assert_eq!(mismatched_profile_names(&global, &project), vec!["dev"]);
     }
 
-    /// Fable r4 Medium: the project `sandbox.toml` linked outside the workspace is not loaded; linked inside it is.
+    /// The project `sandbox.toml` linked outside the workspace is not loaded; linked inside it is.
     #[cfg(unix)]
     #[test]
     fn m5_project_sandbox_toml_linked_outside_workspace_is_not_loaded() {

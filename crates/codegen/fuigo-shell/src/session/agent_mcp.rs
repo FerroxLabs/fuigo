@@ -205,10 +205,10 @@ pub(crate) fn overlay_agent_mcp_servers(
 
 /// A subagent's servers: materialized against the parent's merge `parent`, then each one that replaces a parent server
 /// takes that server's approval key with its own digest. They go to the child session as they are (no overlay), so a
-/// changed replacement is held before the child spawns (design 3.4, review Fable M1, Astra H2).
+/// changed replacement is held before the child spawns (design 3.4).
 ///
 /// `parent` is the parent's admitted (execution) list. A parent server held right now is not in it, so its covered
-/// identity comes from the parent session's held record (review Astra/Fable confirm H2). A parent server switched off
+/// identity comes from the parent session's held record. A parent server switched off
 /// needs nothing here: the kill switch drops the child's same-named server.
 pub(crate) fn materialize_subagent_mcp_servers(
     definition: &AgentDefinition,

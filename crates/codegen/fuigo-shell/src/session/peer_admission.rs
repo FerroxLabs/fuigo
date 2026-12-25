@@ -2066,7 +2066,7 @@ impl PeerAdmissionState {
         }
     }
 
-    /// R-443: the row that just passed [`Self::recheck_queued`] is a remote message delivered without asking (not one a
+    /// The row that just passed [`Self::recheck_queued`] is a remote message delivered without asking (not one a
     /// human released).
     pub(crate) fn delivered_without_asking(&self, key: &MsgKey) -> bool {
         lock(&self.inner).in_flight.iter().any(|(k, p)| {

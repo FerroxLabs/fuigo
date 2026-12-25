@@ -77,7 +77,7 @@ pub(crate) async fn read_tool_source(
         fs.read_file(path).await
     }
 }
-/// The refusal for a write or edit whose pre-read hit the source cap (audit S4-F7), else `None`. A FIFO or device is
+/// The refusal for a write or edit whose pre-read hit the source cap, else `None`. A FIFO or device is
 /// not refused here: writing one is allowed, and the read only fails to snapshot it.
 pub(crate) fn source_too_large_message(
     error: &crate::computer::types::ComputerError,
@@ -98,7 +98,7 @@ pub(crate) fn source_too_large_message(
 }
 /// P166/S7: whether `.gitignore` refuses a path, judged on BOTH the logical path the model named (before any symlink in
 /// it resolves) and its physical target. Every read and edit tool that honours `.gitignore` goes through this one
-/// check (Grok r4 MEDIUM 5: `search_replace`, the codex and OpenCode reads had the physical check or none).
+/// check (`search_replace`, the codex and OpenCode reads had the physical check or none).
 /// A dead policy worker fails closed.
 pub(crate) async fn gitignore_refuses(
     filter: GitignoreFilter,
@@ -120,7 +120,7 @@ pub(crate) async fn read_gitignore_filter(resources: &SharedResources) -> Option
         None
     }
 }
-/// P166 Grok r5 MEDIUM 3: whether `.gitignore` refuses a path a tool is about to read, judged on the logical path and
+/// Whether `.gitignore` refuses a path a tool is about to read, judged on the logical path and
 /// its canonical target (the target itself when it does not exist yet). `edit` picks the edit default (on unless
 /// `RespectGitignore` turns it off, as `search_replace` does) over the read default (off unless turned on).
 pub(crate) async fn tool_path_refused_by_gitignore(
@@ -2509,7 +2509,7 @@ mod tests {
         resources.insert(RespectGitignore(true));
         p166_assert_ignored(p166_read(resources, "secret/key.txt").await, "aliased cwd");
     }
-    /// P166/S7, Astra r1 MEDIUM: `build/../README.md` names an unignored file; the ignored `build/` on the way does not deny it.
+    /// `build/../README.md` names an unignored file; the ignored `build/` on the way does not deny it.
     #[tokio::test]
     async fn read_file_allows_unignored_file_spelled_through_ignored_dir() {
         let repo = TempDir::new().unwrap();

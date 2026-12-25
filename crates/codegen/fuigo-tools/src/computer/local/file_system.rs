@@ -57,7 +57,7 @@ fn is_test_transient_write_lock_error(e: &io::Error) -> bool {
 /// Replace the file's contents without ever exposing a truncated one: the new bytes go to a temp file beside it, which
 /// is renamed over the target only once written. A write that fails (disk full, size limit, permission) leaves the previous
 /// file exactly as it was. Symlinks are written through and the existing mode is kept (see `fuigo_config::write_through`).
-/// Returns what the write left at the path (R-45 (c)), taken from the write itself: the temp renamed into place, looked
+/// Returns what the write left at the path, taken from the write itself: the temp renamed into place, looked
 /// at before the rename, so a command that swaps the path after the write can never match it.
 #[allow(
     clippy::disallowed_methods,
@@ -82,7 +82,7 @@ async fn replace_file(path: &Path, data: &[u8]) -> io::Result<Option<FileIdentit
             let identity = staged.temp_path().and_then(|tmp| temp_identity(tmp, link));
             staged.commit()?;
             // A FIFO or device is written in place (no staged file), so the write cannot tell what it left: unavailable,
-            // and a rewind restores it as 1.0.50 did (R-65 (3)), never from a look at the path after the write.
+            // and a rewind restores it as 1.0.50 did, never from a look at the path after the write.
             Ok(Some(identity.unwrap_or(FileIdentity::Unavailable)))
         })
     })
@@ -112,7 +112,7 @@ fn temp_identity(_tmp: &Path, _link: bool) -> Option<FileIdentity> {
 
 #[cfg(test)]
 type AfterWrite = (std::path::PathBuf, fn(&Path));
-/// Test hook (R-45 (c)): run right after a write to its path lands, as a command racing the file tool would.
+/// Test hook: run right after a write to its path lands, as a command racing the file tool would.
 #[cfg(test)]
 pub(crate) static AFTER_WRITE: std::sync::Mutex<Vec<AfterWrite>> =
     std::sync::Mutex::new(Vec::new());
@@ -320,7 +320,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    /// R-45 (c): with no swap, what the write reports is what the path holds after it (a rewind compares the two): a
+    /// With no swap, what the write reports is what the path holds after it (a rewind compares the two): a
     /// new file, a replaced one, and one written through a link (first creating its target, then replacing it).
     #[cfg(unix)]
     #[tokio::test]
@@ -335,7 +335,7 @@ mod tests {
         }
     }
 
-    /// R-65 (3), Fable R4 L1: a FIFO or device is written in place, with no staged file to look at, so its identity is
+    /// A FIFO or device is written in place, with no staged file to look at, so its identity is
     /// unavailable (restored as 1.0.50, listed as not checked), never a look at the path after the write.
     #[cfg(unix)]
     #[tokio::test]

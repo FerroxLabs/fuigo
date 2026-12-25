@@ -983,7 +983,7 @@ fn write_leaves_the_cli_config_toml_alone() {
     );
 }
 
-/// R-82 (2): with the block-outside flag on, a hub session whose mode nobody chose runs `enforce`, and so does one
+/// With the block-outside flag on, a hub session whose mode nobody chose runs `enforce`, and so does one
 /// whose folder file says `off` (it may only tighten); an `off` the user's file chose is kept and warned.
 #[test]
 fn block_outside_flag_switches_a_default_off_to_enforce_and_keeps_an_explicit_off() {
@@ -1025,8 +1025,8 @@ fn block_outside_flag_switches_a_default_off_to_enforce_and_keeps_an_explicit_of
     );
 }
 
-/// R-108 (2): with the flag on and no hub backend (Linux), the hub warns once that its commands are not sandboxed and
-/// runs on (R-70(a)); it never refuses.
+/// With the flag on and no hub backend (Linux), the hub warns once that its commands are not sandboxed and
+/// runs on; it never refuses.
 #[test]
 fn r108_switch_without_a_hub_backend_warns_once_and_runs_on() {
     let tmp = tempfile::tempdir().unwrap();

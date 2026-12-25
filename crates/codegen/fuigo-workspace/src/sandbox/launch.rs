@@ -84,7 +84,7 @@ impl WorkspaceSandbox {
         grants: &[Grant],
         side: Option<&Arc<NetworkSide>>,
     ) -> Result<SandboxPolicy, WorkspaceSandboxError> {
-        // R-100 (3): a mode the block-outside switch produced also writes the folder's git root (R-70(a)), decided
+        // A mode the block-outside switch produced also writes the folder's git root, decided
         // per spawn: the profile is built once, and the mode may change under it
         let switched =
             crate::sandbox_mode::is_block_outside_switch(&self.resolved_mode()).then(|| {
@@ -112,7 +112,7 @@ impl WorkspaceSandbox {
             user_home: self.user_home.as_deref(),
             git_env: &self.git_env,
         };
-        // R-108 (1): the switch fences writes only; an explicit `enforce` keeps the full policy
+        // The switch fences writes only; an explicit `enforce` keeps the full policy
         let mut policy = if switched.is_some() {
             SandboxPolicy::build_switched(inputs)?
         } else {
@@ -143,7 +143,7 @@ impl WorkspaceSandbox {
         let CallKind::Tool = call.kind() else {
             return Ok(None);
         };
-        // Writes-only (R-108 (1)) leaves the network as it is: no proxy, so no pointer and no credential
+        // Writes-only leaves the network as it is: no proxy, so no pointer and no credential
         if !mode.is_wrapped() || policy.network == NetworkPolicy::Unrestricted {
             return Ok(None);
         }

@@ -4191,7 +4191,7 @@ mod m4_read_time_tests {
         );
     }
 
-    /// Astra r4 High: the WHOLE plugin folder is replaced with a link to an outside tree after discovery. The read is
+    /// The WHOLE plugin folder is replaced with a link to an outside tree after discovery. The read is
     /// held to the folder resolved at discovery (pinned), not to wherever the plugin path points now.
     #[tokio::test]
     async fn m5_plugin_root_replaced_by_link_after_discovery_is_refused_at_read() {

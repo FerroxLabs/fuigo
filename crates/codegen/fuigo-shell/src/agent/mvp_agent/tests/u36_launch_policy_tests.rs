@@ -302,7 +302,7 @@ fn installed_vs_bound(agent: &super::MvpAgentHandle, sid: &acp::SessionId) -> (O
     (resident, launch_policy::session_binding(sid.0.as_ref()))
 }
 
-/// Astra r1 #1: an ungoverned (or differently governed) `session/new` naming the same `_meta.sessionId` as a governed one
+/// An ungoverned (or differently governed) `session/new` naming the same `_meta.sessionId` as a governed one
 /// can never leave an actor resident whose policy differs from the id's binding, whether it runs after the governed one
 /// or overlaps it.
 #[test]
@@ -454,7 +454,7 @@ fn u36_worktree_fork_of_governed_session_passes_the_claim() {
 const WATCHER_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r94_catalog_drop_watcher_starts_once_per_agent";
 
-/// R-94 (2): the catalog-drop watcher starts once per agent, from whichever `session_setup.rs` site runs first
+/// The catalog-drop watcher starts once per agent, from whichever `session_setup.rs` site runs first
 /// (`session/new` or a cold `session/load`), and a later agent allocated at the same address starts its own. Counted as
 /// catalog-reload subscribers: the helper rebuild watcher and the catalog-drop watcher are the only two.
 #[test]
@@ -502,8 +502,8 @@ const R101_WINDOW_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r101_auto_switch_keeps_the_sessions_effective_window";
 
 /// R-101 (3), superseded by R-116 (1): with no menu selection an automatic switch takes the new row's default through
-/// the one window function, never above the pair's known limit (R-54/R-64); a model switch is a resolution, so a
-/// runtime lowering does not carry over (R-64). Real `session/new`, real session actor.
+/// the one window function, never above the pair's known limit; a model switch is a resolution, so a
+/// runtime lowering does not carry over. Real `session/new`, real session actor.
 #[test]
 #[serial_test::serial]
 fn r101_auto_switch_keeps_the_sessions_effective_window() {
@@ -553,7 +553,7 @@ fn r101_auto_switch_keeps_the_sessions_effective_window() {
     });
 }
 
-/// R-104 (4): add a row that routes `flux-auto` (a router floor below 1M) but lists a 1M window, as a gateway may.
+/// Add a row that routes `flux-auto` (a router floor below 1M) but lists a 1M window, as a gateway may.
 fn r104_add_flux_1m_row(agent: &super::MvpAgentHandle, key: &str, agent_type: &str) {
     let mut cfg = agent.cfg.borrow().clone();
     cfg.config_models.insert(
@@ -569,7 +569,7 @@ fn r104_add_flux_1m_row(agent: &super::MvpAgentHandle, key: &str, agent_type: &s
     agent.models_manager.apply_config(cfg);
 }
 
-/// R-104 (4): an automatic switch with the watcher's `Preserve`; returns the session's window after it.
+/// An automatic switch with the watcher's `Preserve`; returns the session's window after it.
 async fn r104_auto_switch_window(agent: &super::MvpAgentHandle, sid: &acp::SessionId, target: &str) -> (u64, u64) {
     crate::agent::handlers::model_switch::apply(
         agent,
@@ -595,7 +595,7 @@ async fn r104_auto_switch_window(agent: &super::MvpAgentHandle, sid: &acp::Sessi
 const R104_SELECTION_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r104_a_1m_menu_selection_never_raises_the_auto_window";
 
-/// R-104 (4): the automatic window is final. The session runs a 1M menu selection; the automatic switch lands on a row
+/// The automatic window is final. The session runs a 1M menu selection; the automatic switch lands on a row
 /// that lists 1M but whose pair is known to be smaller. The stored selection must not raise the window above
 /// `window_for_pair`. Real `session/new`, real session actor.
 #[test]
@@ -629,7 +629,7 @@ fn r104_a_1m_menu_selection_never_raises_the_auto_window() {
 const R104_PIN_RESUME_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r104_the_pin_survives_resume";
 
-/// R-104 (6): the pin survives resume. The user picks the session's model, the session is closed, and a new agent (a
+/// The pin survives resume. The user picks the session's model, the session is closed, and a new agent (a
 /// restarted process) loads it: the model is still pinned, so a later catalog drop blocks it instead of switching it.
 #[test]
 #[serial_test::serial]
@@ -689,7 +689,7 @@ fn r104_an_override_never_raises_the_auto_window() {
 const R114_SELECTION_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r114_an_auto_switch_keeps_the_stored_window_selection";
 
-/// R-114 (1): an automatic switch changes the numeric window only; the user's stored menu selection is untouched.
+/// An automatic switch changes the numeric window only; the user's stored menu selection is untouched.
 #[test]
 #[serial_test::serial]
 fn r114_an_auto_switch_keeps_the_stored_window_selection() {
@@ -723,7 +723,7 @@ fn r114_an_auto_switch_keeps_the_stored_window_selection() {
 const R116_TURN_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r116_a_turn_after_an_auto_switch_keeps_the_capped_window";
 
-/// R-116 (1): one function computes the numeric window. An automatic switch from a 1M selection onto a pair whose known
+/// One function computes the numeric window. An automatic switch from a 1M selection onto a pair whose known
 /// limit is lower lands on the limit, and the next TURN keeps it (the turn-start reapply raised it back to the stored
 /// 1M). The fallback row is keyed by its own slug, so the reapply's lookup finds the row that lists 1M. Switching back
 /// to a row with no lower limit restores the kept selection. Real `session/new`, real actor, a real prompt.
@@ -803,7 +803,7 @@ async fn r114_pick(agent: &super::MvpAgentHandle, sid: &acp::SessionId, model: &
 
 const R114_PIN_RETRY_TEST: &str = "agent::mvp_agent::tests::u36_launch_policy_tests::r114_a_failed_pin_write_is_retried";
 
-/// R-114 (2): the pin is written on every user pick, so one lost write is repaired by the next pick of the model.
+/// The pin is written on every user pick, so one lost write is repaired by the next pick of the model.
 #[test]
 #[serial_test::serial]
 fn r114_a_failed_pin_write_is_retried() {
@@ -829,7 +829,7 @@ fn r114_a_failed_pin_write_is_retried() {
 
 const R114_LOAD_TEST: &str = "agent::mvp_agent::tests::u36_launch_policy_tests::r114_a_pinned_model_missing_at_load_session_keeps_the_pin";
 
-/// R-114 (3): the pinned-missing case through the real `session/load`, not the restore helper: the pin and the persisted
+/// The pinned-missing case through the real `session/load`, not the restore helper: the pin and the persisted
 /// model stay, and the session is blocked.
 #[test]
 #[serial_test::serial]
@@ -888,7 +888,7 @@ fn r114_a_pinned_model_missing_at_load_session_keeps_the_pin() {
 const R119_NOTIFY_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r119_the_client_is_told_the_effective_window_after_an_auto_switch";
 
-/// R-119 (1, Fable M3): after an automatic switch onto a pair whose known limit is below the stored 1M selection, the
+/// After an automatic switch onto a pair whose known limit is below the stored 1M selection, the
 /// model list's meta (and the model-changed notification, from the same function) carries the effective window, while
 /// the stored selection itself is kept.
 #[test]
@@ -933,7 +933,7 @@ fn r119_the_client_is_told_the_effective_window_after_an_auto_switch() {
 const R119_PIN_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r119_a_pin_written_before_the_summary_exists_lands_with_it";
 
-/// R-119 (2): a pin write that finds no stored summary yet (no session writer exists) is queued in the pending
+/// A pin write that finds no stored summary yet (no session writer exists) is queued in the pending
 /// mechanism and lands with the first summary write after the summary appears.
 #[test]
 #[serial_test::serial]
@@ -1020,7 +1020,7 @@ async fn r127_resume(agent: super::MvpAgentHandle, sid: &acp::SessionId, fx: &Fi
 
 const R127_PROBE_TEST: &str = "agent::mvp_agent::tests::u36_launch_policy_tests::r127_the_window_follows_the_switch_origin";
 
-/// R-127: the known-limit probe as the regression test. The `flux-fast` row is set to 1M by the user, above the pair's
+/// The known-limit probe as the regression test. The `flux-fast` row is set to 1M by the user, above the pair's
 /// known limit (`window_for_pair` the 1M row's known limit). A user pick keeps the user's 1M (and the next turn keeps it, the bbcd850e
 /// behaviour R-116 broke); an automatic switch, on a second unpinned session, is capped. Every value is the bbcd850e
 /// column, asserted at once so a failure shows the whole column.
@@ -1063,7 +1063,7 @@ fn r127_the_window_follows_the_switch_origin() {
         seen.push(("resume", r127_window(&agent, &sid2).await));
         r127_turn(&agent, &sid2).await;
         seen.push(("resume+prompt", r127_window(&agent, &sid2).await));
-        // R-478 (1): the resumed session keeps its hidden `flux-fast` row while no list is in, so the prompt after a resume
+        // The resumed session keeps its hidden `flux-fast` row while no list is in, so the prompt after a resume
         // runs on it: the user's 1M after the user pick, the capped window after the automatic switch.
         let expected: Vec<(&str, u64)> = vec![
             ("session/new", 129_024),
@@ -1083,7 +1083,7 @@ fn r127_the_window_follows_the_switch_origin() {
 const R127_UNLISTED_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r127_the_client_is_told_the_window_when_the_selection_is_unlisted";
 
-/// R-127 (a), Fable M1: after an automatic switch, a stored selection the new row does not list falls back to the row's
+/// After an automatic switch, a stored selection the new row does not list falls back to the row's
 /// window; the client is told that window, not the smaller stale selection.
 #[test]
 #[serial_test::serial]
@@ -1103,7 +1103,7 @@ fn r127_the_client_is_told_the_window_when_the_selection_is_unlisted() {
         }
         let handle = agent.resident_handle(&sid).expect("resident");
         handle.context_window_selection.store(SMALL, std::sync::atomic::Ordering::Relaxed);
-        // An automatic switch keeps the stored selection (R-114), so the client still has one to be told.
+        // An automatic switch keeps the stored selection, so the client still has one to be told.
         let (window, _) = r104_auto_switch_window(&agent, &sid, "r127-unlisted").await;
         let state = agent.session_model_state(&sid).await;
         let told = state
@@ -1120,7 +1120,7 @@ fn r127_the_client_is_told_the_window_when_the_selection_is_unlisted() {
 const R127_PIN_HELD_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r127_a_pin_whose_writer_cannot_be_claimed_is_queued";
 
-/// R-127 (b), Fable M2: a pin write that fails while claiming the session's writer (the session is held elsewhere) is
+/// A pin write that fails while claiming the session's writer (the session is held elsewhere) is
 /// queued and lands with the next summary write.
 #[allow(clippy::disallowed_methods, reason = "test code: the test stands in for another process holding the session's lock file in a test FUIGO_HOME")]
 #[test]
@@ -1175,7 +1175,7 @@ fn r132_add_row(agent: &super::MvpAgentHandle, key: &str, agent_type: &str) {
 const R132_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r132_an_auto_capped_selection_stays_capped_after_cold_resume";
 
-/// R-132 (Astra R5 High, Fable R5): an unpinned session holding a 1M selection is switched automatically onto a row that
+/// An unpinned session holding a 1M selection is switched automatically onto a row that
 /// lists 1M, so its window is capped at the pair's known limit while the selection is kept and saved. A cold resume
 /// (with no turn) and the next turn keep the cap: the switch origin is saved with the session. The row is the R-119
 /// shape (keyed apart from its model), which stays selectable in the resumed process, so the resume keeps the session on
@@ -1307,7 +1307,7 @@ fn r138_config(agent: &super::MvpAgentHandle, keys: &[&str], agent_type: &str, a
 const R138_FAILED_RESTORE_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r138_a_failed_restore_still_caps_the_next_turn";
 
-/// R-138 (1): the saved switch origin is loaded before the restore switch. Here the restore cannot run (no model is
+/// The saved switch origin is loaded before the restore switch. Here the restore cannot run (no model is
 /// selectable at load, so the saved model is kept unverified and is not in the catalog), and the catalog wait does not
 /// settle, so the 1M selection is kept for the next turn. When the catalog arrives, that turn stays capped.
 #[test]
@@ -1319,7 +1319,7 @@ fn r138_a_failed_restore_still_caps_the_next_turn() {
 const R143_FAILED_RESTORE_OVERRIDE_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r143_a_failed_restore_caps_a_debug_override_window";
 
-/// R-143 (Astra R6): the same with `FUIGO_DEBUG_CONTEXT_WINDOW=1000000`; the turn reapply skips an override, so the
+/// The same with `FUIGO_DEBUG_CONTEXT_WINDOW=1000000`; the turn reapply skips an override, so the
 /// load itself caps the current numeric window.
 #[test]
 #[serial_test::serial]
@@ -1345,7 +1345,7 @@ async fn r138_failed_restore(agent: super::MvpAgentHandle, fx: Fixture, debug_ov
         assert_eq!(r127_sampling(&agent, &sid).await.model, default_key, "precondition: the restore did not run");
         let limit = r138_limit(&agent, &sid).await;
         assert!(limit < R127_MILLION, "precondition: the pair's known limit ({limit}) is below the row's 1M");
-        // The catalog arrives and still does not name the saved model (R-234: a list that names it restores it, and the window
+        // The catalog arrives and still does not name the saved model (a list that names it restores it, and the window
         // is then the saved model's own): the restore cannot run, and the stand-in keeps the automatic cap.
         agent.models_manager.apply_config(r138_config(&agent, default_row, &agent_type, None));
         r127_turn(&agent, &sid).await;
@@ -1356,7 +1356,7 @@ async fn r138_failed_restore(agent: super::MvpAgentHandle, fx: Fixture, debug_ov
 const R138_FALLBACK_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r138_a_load_fallback_is_an_automatic_switch";
 
-/// R-138 (2): an unpinned session whose saved model left the catalog falls back at load; that is an automatic switch,
+/// An unpinned session whose saved model left the catalog falls back at load; that is an automatic switch,
 /// so a saved 1M selection is capped on the fallback row, and the cap is saved for the next resume.
 #[test]
 #[serial_test::serial]
@@ -1411,7 +1411,7 @@ fn r138_a_load_fallback_is_an_automatic_switch() {
 
 const R138_FORK_TEST: &str = "agent::mvp_agent::tests::u36_launch_policy_tests::r138_a_forked_child_keeps_the_cap";
 
-/// R-138 (4): a `session/fork` child is a copy on disk that the client then loads, so it goes through the same restore;
+/// A `session/fork` child is a copy on disk that the client then loads, so it goes through the same restore;
 /// the copy carries the flag (`fork_summary`). Pins today's behaviour (no product change).
 #[test]
 #[serial_test::serial]
@@ -1445,7 +1445,7 @@ const R143_GONE: &str = "fuigo-build-r143-gone";
 const R143_BLOCKED_TEST: &str =
     "agent::mvp_agent::tests::u36_launch_policy_tests::r143_a_blocked_restore_onto_a_fallback_row_is_saved_automatic";
 
-/// R-143 (Fable M1): a saved model that left the catalog with no same-family row restores onto the first available row
+/// A saved model that left the catalog with no same-family row restores onto the first available row
 /// (prompts are blocked); that is an automatic switch and is saved, so the second cold resume (which finds the row, so
 /// is not blocked) keeps the cap instead of applying a saved 1M.
 #[test]

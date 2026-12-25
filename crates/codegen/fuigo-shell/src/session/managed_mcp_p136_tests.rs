@@ -1,4 +1,4 @@
-//! P136 (Astra round 3 on P133): a client-forwarded MCP server never overwrites or weakens a trusted disk definition,
+//! P136: a client-forwarded MCP server never overwrites or weakens a trusted disk definition,
 //! credential inheritance fails closed, and an untrusted definition never resolves the saved API key through OAuth.
 //! Red first.
 
@@ -101,7 +101,7 @@ fn reversed(server: &acp::McpServer) -> acp::McpServer {
     serde_json::from_value(v).unwrap()
 }
 
-/// Astra r3 #3 (P133 regression): the pager loads the user's canonical config and forwards those servers in
+/// The pager loads the user's canonical config and forwards those servers in
 /// `session/new` and `session/load` (TUI `discover_mcp_servers`, headless `open_session`). The forwarded copy must not
 /// replace the trusted disk definition with a scrubbed one: the user's key reference keeps working, as in v1.0.20.
 #[test]
@@ -326,7 +326,7 @@ fn a_persisted_upsert_header_cannot_expand_into_the_exported_key() {
     assert_eq!(header(s, "X-Plain").as_deref(), Some("ok"));
 }
 
-/// Astra r3 #2: a DISABLED definition in the user's canonical `~/.cursor/mcp.json` gives no evidence of the
+/// A DISABLED definition in the user's canonical `~/.cursor/mcp.json` gives no evidence of the
 /// destination, so a same-named ACP client server pointing elsewhere must not inherit its OAuth secret.
 #[test]
 fn a_disabled_cursor_definition_lends_no_oauth_secret_to_a_client_server() {
@@ -373,7 +373,7 @@ fn a_disabled_cursor_definition_lends_no_oauth_secret_to_a_client_server() {
     );
 }
 
-/// Astra r3 #1: an upsert accepted while `SWITCH` is set (`${SWITCH:-FUIGO_API_KEY}` expands to another variable)
+/// An upsert accepted while `SWITCH` is set (`${SWITCH:-FUIGO_API_KEY}` expands to another variable)
 /// is persisted with the untrusted mark; after a restart without `SWITCH` the selector expands to the key's name.
 /// The OAuth extraction must honour the mark.
 #[test]

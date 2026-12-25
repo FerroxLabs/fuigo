@@ -177,7 +177,7 @@ pub(crate) enum Attempt {
     /// This filesystem cannot lock at all (see [`locking_unsupported`]): the session opens unlocked for good.
     Unlockable,
     /// A passing error (descriptor limit, no space, a momentary EACCES or EIO): nothing is held this time, and the
-    /// next attempt tries again (audit S12-F1).
+    /// next attempt tries again.
     Transient,
 }
 

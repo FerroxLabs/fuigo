@@ -48,7 +48,7 @@ type RelayDest = Rc<RefCell<Option<mpsc::UnboundedSender<AcpClientMessage>>>>;
 const MAX_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 const KEEPALIVE_INTERVAL_SECS: u64 = 15;
 /// Frames read from one WebSocket and not yet handed to the agent. When the agent falls behind, the socket read waits
-/// here (back-pressure to the peer) instead of queueing without limit (audit S10-F5), like the stdin reader's depth 64.
+/// here (back-pressure to the peer) instead of queueing without limit, like the stdin reader's depth 64.
 const INBOUND_QUEUE_DEPTH: usize = 64;
 /// How long a failed handshake is held before its 401 goes out, so guessing the secret costs the caller time (audit
 /// S10-F2). A legitimate client authenticates once and never sees it.

@@ -115,7 +115,7 @@ impl AgentView {
         Some(InputOutcome::Action(ask))
     }
 
-    /// R-210: after a replay, ask again for the rows that were asked back before the connection was lost: the shell may
+    /// After a replay, ask again for the rows that were asked back before the connection was lost: the shell may
     /// never have heard it, and its answer, the queue as it is now, is what settles them.
     pub(crate) fn ask_again_for_take_backs(&mut self) {
         let Some(session_id) = self.session.session_id.clone() else {

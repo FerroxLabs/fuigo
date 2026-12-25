@@ -193,7 +193,7 @@ async fn an_unauthorized_rpc_error_with_a_helper_runs_it_again_once_and_retries_
     rejection_with_a_helper_reruns_it_once(Reject::RpcUnauthorized).await;
 }
 
-/// R-120 (4): the helper runs once per connection; the protocol-version fallback reuses the value it printed.
+/// The helper runs once per connection; the protocol-version fallback reuses the value it printed.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_protocol_version_fallback_reuses_the_helper_value() {
     let dir = tempfile::tempdir().unwrap();
@@ -221,7 +221,7 @@ async fn the_protocol_version_fallback_reuses_the_helper_value() {
     );
 }
 
-/// R-120 (4): a failing helper is not run again by the protocol-version fallback either.
+/// A failing helper is not run again by the protocol-version fallback either.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_helper_runs_once_per_connection() {
     let dir = tempfile::tempdir().unwrap();
@@ -440,7 +440,7 @@ async fn a_helper_header_to_a_cleartext_remote_url_warns_once_and_still_connects
 
 #[tokio::test]
 async fn an_invalid_helper_header_never_reaches_the_log() {
-    // R-126 (4): a helper pair that is not a valid header is skipped with an output-free note. See the bearer-file
+    // A helper pair that is not a valid header is skipped with an output-free note. See the bearer-file
     // capture test for why a second dispatcher is held.
     let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let logs = super::bearer_file_tests::Everything::default();

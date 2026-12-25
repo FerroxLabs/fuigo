@@ -87,9 +87,9 @@ fn resident(agent: &MvpAgentHandle, sid: &str) -> (acp::SessionId, tokio::sync::
     (id, rx)
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // A foreign load keeps the session's MCP servers, system prompt and client hooks (M2).
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
 async fn foreign_attach_keeps_mcp_servers_system_prompt_and_hooks() {
@@ -193,9 +193,9 @@ async fn a_request_waits_for_its_own_connections_load_only() {
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // The leader stamps; the agent obeys the stamp (H1, M1).
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 /// `method`/`params` as `who` would send them, through the leader's real stamping passes. `forged`: the client's attempt to
 /// write the verdict itself, in `_meta` and at the top of the params. `who == None`: a message that skipped the leader.
@@ -462,11 +462,11 @@ async fn permissions_reset_skips_sessions_somebody_else_owns() {
     assert_eq!(drain(&mut rx_d), ["ResetPermissionState"]);
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // The relay path.
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
-/// R-158: the relay's `initialize` and attach carry its own reserved id, so it never overwrites a window's declaration.
+/// The relay's `initialize` and attach carry its own reserved id, so it never overwrites a window's declaration.
 #[test]
 fn relay_initialize_does_not_replace_a_windows_post_turn_declaration() {
     use crate::session::post_turn_display::{DisplayClients, PostTurnGate};
@@ -498,7 +498,7 @@ fn relay_initialize_does_not_replace_a_windows_post_turn_declaration() {
     assert!(!PostTurnGate::WhenDisplayed.open(&sid), "only the relay is left");
 }
 
-/// R-158: the agent files each `initialize` under its own connection, and forgets a connection the leader reports gone.
+/// The agent files each `initialize` under its own connection, and forgets a connection the leader reports gone.
 #[tokio::test(flavor = "current_thread")]
 async fn the_agent_keeps_each_connections_post_turn_declaration_until_it_is_gone() {
     use crate::leader::protocol::InternalMethod;
@@ -535,7 +535,7 @@ async fn the_agent_keeps_each_connections_post_turn_declaration_until_it_is_gone
         .await;
 }
 
-/// R-190: a connection that closes a session stops counting for it, and what the clients said ends with the actor, not
+/// A connection that closes a session stops counting for it, and what the clients said ends with the actor, not
 /// with a disconnect.
 #[tokio::test(flavor = "current_thread")]
 async fn a_close_or_an_ended_actor_forgets_a_post_turn_declaration() {
@@ -691,9 +691,9 @@ fn the_leader_stamps_exactly_the_owner_gated_methods() {
     assert!(evade["params"].get(LEADER_OWNER_STATE_KEY).is_none());
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // End-to-end rig: the real leader server.
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 struct Rig {
     _temp: tempfile::TempDir,
@@ -840,9 +840,9 @@ fn state_of(rig: &Rig, sid: &str, conn: u64) -> OwnerState {
     rig.board.owner_state(sid, Claimer::Client(ClientId(conn)))
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // Normal use still works: one window, and two windows.
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
 async fn e2e_single_and_two_window_use_keep_working() {
@@ -932,9 +932,9 @@ async fn e2e_closing_a_session_releases_its_ownership() {
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // The relay and the local clients flag each other's loads.
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
 async fn e2e_relay_and_local_loads_of_each_others_sessions_are_foreign() {
@@ -997,9 +997,9 @@ async fn e2e_relay_and_local_loads_of_each_others_sessions_are_foreign() {
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // A load racing another connection's cold load: the leader claims at request time, so the second loader is foreign.
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
 async fn e2e_load_during_another_connections_cold_load_is_foreign_and_cannot_own() {
@@ -1122,9 +1122,9 @@ async fn e2e_a_failed_relay_load_does_not_leave_the_relay_the_owner() {
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // Grace window: no handoff, only the token reclaims; then the pending claimant owns (H2a, M3).
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
 async fn e2e_driver_disconnect_has_no_handoff_and_only_the_token_reclaims_within_grace() {
@@ -1366,9 +1366,9 @@ async fn e2e_naming_a_session_in_a_message_never_grants_authority() {
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // The relay as an owner: lease, drop (H2b).
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 fn relay_load(sid: &str, id: u64) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "method": "session/load", "params": { "sessionId": sid, "cwd": "/tmp", "mcpServers": [], "_meta": {} } }).to_string()
@@ -1441,9 +1441,9 @@ async fn e2e_all_relay_claims_drop_with_the_relay_connection() {
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // L1: driver-only messages are held for the owner, not dropped.
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 fn inject(sid: &str, n: u64) -> String {
     json!({ "jsonrpc": "2.0", "method": "fuigo/scheduled_task_inject_prompt", "params": { "sessionId": sid, "prompt": format!("tick {n}") } }).to_string()
@@ -1553,9 +1553,9 @@ fn held_driver_messages_are_bounded_and_drop_the_oldest() {
     assert_eq!(&*queue[63], "m69");
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // L2 (leader side): a request pipelined behind a reconnect load is already the owner's.
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
 async fn e2e_set_model_pipelined_behind_a_reconnect_load_carries_the_owners_verdict() {
@@ -1716,14 +1716,14 @@ async fn audit_r2_grandchild_prompts_are_held_during_grace() {
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // The relay's own path to the agent's requests (r6): a relay-owned session's driver-only requests reach the relay, never a
 // local window, and never get lost when the relay's claim ends.
 //
 // How the relay is reached: `agent::app` copies EVERY line the agent writes to the relay's outbound channel
 // (`agent_to_ws_tx`) before it hands the line to the leader server's IPC path. The relay therefore gets each request
 // whatever the server decides about local windows; the server's `relay_owns` rule only keeps a local non-owner out.
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 fn permission_request(sid: &str, id: &str) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
@@ -1920,9 +1920,9 @@ async fn e2e_relay_drop_with_nobody_queued_does_not_replay_to_a_later_loader() {
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // r6: the relay's claim does not lapse while the relay is driving (a prompt in flight, or agent output for the session).
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 fn relay_prompt(sid: &str, id: u64) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "go" }] } }).to_string()
@@ -2033,11 +2033,11 @@ async fn audit_r3_a_request_the_relay_answered_before_the_loop_saw_it_is_not_han
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // r8: a prompt's `_meta.mode` is a mode change (it enters or leaves plan mode and is persisted to `plan_mode.json`), so
 // only the owner's prompt may declare it. Anybody may still prompt a shared session; a non-owner's prompt runs in the
 // session's own mode.
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 /// The leader stamps its verdict on `session/prompt` (it never refuses one): `self` for the owner, `other` otherwise, and a
 /// forged verdict is replaced.

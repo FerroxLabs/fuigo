@@ -1,4 +1,4 @@
-//! P143 (Astra r2 MEDIUM): a recovery whose marker append outlives its bound must still tell the model before the
+//! P143: a recovery whose marker append outlives its bound must still tell the model before the
 //! first continuation request. The reminder used to be queued by the deferred finisher only after the late append
 //! committed, so a prompt sent right after the load went out without it.
 //!

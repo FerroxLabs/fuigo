@@ -162,7 +162,7 @@ fn same_tools_ignores_key_order_and_sees_a_change() {
     assert!(!same_tools(&a, &[tool("search", "Search issues!")]));
 }
 
-/// R-144 (3): a FIFO in the entry's place is a miss at once; the open must not wait for a writer.
+/// A FIFO in the entry's place is a miss at once; the open must not wait for a writer.
 #[cfg(unix)]
 #[test]
 fn a_fifo_entry_is_a_miss_without_blocking() {

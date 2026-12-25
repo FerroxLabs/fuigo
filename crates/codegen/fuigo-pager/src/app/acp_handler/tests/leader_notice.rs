@@ -44,7 +44,7 @@
         assert_eq!(system_texts(&app, AgentId(0)), vec!["later".to_string()]);
     }
 
-    /// P142 (Astra r1 HIGH): on the welcome screen nothing goes into the hidden home session (it is thrown away when
+    /// P142: on the welcome screen nothing goes into the hidden home session (it is thrown away when
     /// another session opens); the notice waits, asks for a tick once a session is on screen, and shows there once.
     #[test]
     fn a_leader_notice_on_the_welcome_screen_waits_for_a_session_on_screen() {
@@ -63,7 +63,7 @@
         assert!(app.leader_notices.is_empty());
     }
 
-    /// P142 (Astra r1): a notice no session on screen showed before the TUI quit is kept for the print after the
+    /// P142: a notice no session on screen showed before the TUI quit is kept for the print after the
     /// terminal restore, once.
     #[test]
     #[serial_test::serial(p142_unshown_leader_notices)]
@@ -77,7 +77,7 @@
         assert!(!crate::app::take_unshown_leader_notices().iter().any(|n| n == "p142 at exit"), "once");
     }
 
-    /// P142 (Astra r2 HIGH): the kept notices are written only when the terminal restore joined its writer; after a
+    /// P142: the kept notices are written only when the terminal restore joined its writer; after a
     /// timed-out join nothing is written (it would block teardown).
     #[test]
     #[serial_test::serial(p142_unshown_leader_notices)]
@@ -92,7 +92,7 @@
         assert_eq!(written.iter().filter(|l| **l == text).count(), 1);
     }
 
-    /// P142 (Astra r3 MEDIUM): while a fullscreen subagent is open the parent's transcript is hidden; the notice waits
+    /// P142: while a fullscreen subagent is open the parent's transcript is hidden; the notice waits
     /// for the parent to be on screen again instead of going into its hidden scrollback.
     #[test]
     fn a_leader_notice_waits_while_a_fullscreen_subagent_hides_the_parent() {

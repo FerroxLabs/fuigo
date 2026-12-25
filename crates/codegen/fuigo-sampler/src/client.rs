@@ -1471,7 +1471,7 @@ impl SamplingClient {
                 gate.wait_open().await;
                 gate.check_open()?;
             }
-            // Grok r4 #7: the durable call debit comes AFTER the gate. A request cancelled while it waits at the gate
+            // The durable call debit comes AFTER the gate. A request cancelled while it waits at the gate
             // was never admitted, so no call slot is consumed and no attempt is left pending.
             let admitted = crate::request_accounting::admit_current()
                 .await
@@ -3259,7 +3259,7 @@ fn stream_collect_error(info: SamplingErrorInfo) -> SamplingError {
     }
 }
 
-/// The most bytes Fuigo reads from one streaming model reply (audit S1-F11). The idle and no-progress timers only
+/// The most bytes Fuigo reads from one streaming model reply. The idle and no-progress timers only
 /// bound the time between chunks, so a provider that never stops sending, or sends one enormous line, would grow
 /// memory until the process dies. The budget is on the raw SSE bytes, so it also bounds every accumulator the stream
 /// parsers keep (text, reasoning, tool-call arguments, the number of tool calls) and any single event. Ordinary replies
@@ -4388,7 +4388,7 @@ mod tests {
         }
     }
 
-    /// R-160: every purpose reaches Flux in the tag header on all three routes, another provider gets no header, and the
+    /// Every purpose reaches Flux in the tag header on all three routes, another provider gets no header, and the
     /// body is the same bytes either way.
     #[tokio::test]
     async fn purpose_reaches_flux_in_a_header_and_no_other_provider() {
@@ -4534,7 +4534,7 @@ mod tests {
         serde_json::from_slice(&body).unwrap()
     }
 
-    /// P70 (Astra r11): a `User-Agent` configured in `extra_headers` never survives construction, even when the
+    /// P70: a `User-Agent` configured in `extra_headers` never survives construction, even when the
     /// session origin does not form a header value: the agent's own string is sent instead.
     #[test]
     fn configured_user_agent_never_survives_an_invalid_origin() {
@@ -6045,7 +6045,7 @@ mod env_header_resolver_tests {
         }
     }
 
-    /// P08 (Astra r3): `env_http_headers` resolves through the installed resolver, so a header mapped to a
+    /// P08: `env_http_headers` resolves through the installed resolver, so a header mapped to a
     /// first-party key name carries the in-memory runtime key rather than an ambient env value.
     #[test]
     fn env_http_headers_resolve_through_the_installed_resolver() {

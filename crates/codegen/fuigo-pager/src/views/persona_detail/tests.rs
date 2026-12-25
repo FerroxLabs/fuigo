@@ -239,7 +239,7 @@ fn saving_into_a_deleted_persona_is_refused() {
     assert!(!path.exists());
 }
 
-/// P181 (Astra round 1): persona text holds no hidden character once wrapped.
+/// P181: persona text holds no hidden character once wrapped.
 #[test]
 fn word_wrap_lines_drops_hidden_characters() {
     assert_eq!(
@@ -248,7 +248,7 @@ fn word_wrap_lines_drops_hidden_characters() {
     );
 }
 
-/// P181 (Grok round): the window title carries the persona name from a file, so it is scrubbed as a title.
+/// P181: the window title carries the persona name from a file, so it is scrubbed as a title.
 #[test]
 fn window_title_and_name_never_paint_an_unsafe_character() {
     let _theme = crate::theme::cache::pin_theme();

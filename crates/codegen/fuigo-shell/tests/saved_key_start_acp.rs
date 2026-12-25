@@ -247,7 +247,7 @@ async fn a_fallback_without_the_list_is_not_saved() {
             !ran.contains(&LISTED.to_owned()),
             "precondition: the fallback ran: {ran:?}"
         );
-        // The answer names the model that ran (R-234).
+        // The answer names the model that ran.
         assert_eq!(ran, [lost.current.clone()], "{text}");
         drop(lost);
         assert_eq!(home.saved(&sid), [json!(LISTED), json!("high")], "{text}");
@@ -271,9 +271,9 @@ async fn a_fallback_from_a_hidden_model_is_not_saved() {
     forget_list(&home);
     let load = Some((sid.as_str(), json!({})));
     let mut lost = home.start(&[], false, List::Never, load).await;
-    // The answer names the model the session runs (R-234).
+    // The answer names the model the session runs.
     assert_eq!(lost.current, HIDDEN);
-    // `prompt` leaves the hidden model out, so an empty list means every request ran on it: the session keeps its pick (R-479).
+    // `prompt` leaves the hidden model out, so an empty list means every request ran on it: the session keeps its pick.
     let ran = lost.prompt("PROMPT-HELD").await;
     assert!(ran.is_empty(), "the load fell back and ran on {ran:?}");
     let said = lost.client.transcript();
@@ -286,7 +286,7 @@ async fn a_fallback_from_a_hidden_model_is_not_saved() {
 }
 
 /// A session already on the hidden model, loaded again by the same process while the list is still missing, stays on it
-/// (R-478 (1)).
+/// .
 #[tokio::test(flavor = "current_thread")]
 async fn a_hidden_model_loaded_again_without_the_list_is_kept() {
     let home = Home::new().await;

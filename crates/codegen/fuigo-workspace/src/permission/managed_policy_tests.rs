@@ -284,7 +284,7 @@ fn an_unreadable_policy_layer_locks_everything_down() {
     );
     assert!(ms.project_mcp.is_disabled());
     assert!(ms.non_managed_hooks.is_disabled());
-    // P183 round 9 (Grok r5 H2): and every tool call is denied (no validated copy of the file exists)
+    // And every tool call is denied (no validated copy of the file exists)
     assert!(tool_denied(&ms, ToolFilter::Bash), "Bash must be denied");
     assert!(tool_denied(&ms, ToolFilter::Edit), "Edit must be denied");
 }
@@ -308,7 +308,7 @@ fn broken_claude() -> PolicySource {
     }
 }
 
-/// P183 round 9 (Grok r5 H2), sequence "absent then broken": a Claude file that is broken with no validated copy denies
+/// P183 round 9, sequence "absent then broken": a Claude file that is broken with no validated copy denies
 /// every tool, and still locks MCP, marketplaces, hooks and project MCP.
 #[test]
 fn broken_claude_file_without_copy_denies_every_tool_p183r9() {
@@ -972,7 +972,7 @@ fn load_ids(ms: &ManagedSettings, registry: &fuigo_agent::plugins::InstallRegist
         .allowed_ids
 }
 
-/// Round 6 (Grok r5 MEDIUM): the install record is user-writable, so its recorded source cannot admit a checkout the
+/// Round 6: the install record is user-writable, so its recorded source cannot admit a checkout the
 /// user placed outside the install dir (the audit's `/tmp/evil` example).
 #[test]
 fn plugin_load_restriction_ignores_a_record_pointing_outside_the_install_dir() {
@@ -1166,7 +1166,7 @@ fn plugin_root_is_none_when_the_path_does_not_canonicalize() {
     );
 }
 
-// ---- P183 round 10 (Grok r6 H): an admin entry replaced by a non-regular object, read through the real source reader ----------
+// ---- P183 round 10: an admin entry replaced by a non-regular object, read through the real source reader ----------
 
 #[cfg(unix)]
 fn mkfifo_at(path: &Path) {
@@ -1257,7 +1257,7 @@ fn managed_settings_cache_key_changes_with_copy_existence_p183r10() {
             |_| Some(1)
         )
     );
-    // P183 round 11 (Grok r7 H1): a REPLACED copy (same existence, other text) is another key
+    // A REPLACED copy (same existence, other text) is another key
     assert_ne!(
         with,
         crate::permission::resolution::managed_settings_cache_key(
@@ -1267,7 +1267,7 @@ fn managed_settings_cache_key_changes_with_copy_existence_p183r10() {
     );
 }
 
-/// P183 round 11 (Grok r7 H1) end to end: v1 remembered, stricter v2 read and in force, the file breaks: the engine enforces
+/// P183 round 11 end to end: v1 remembered, stricter v2 read and in force, the file breaks: the engine enforces
 /// v2's rules (not v1's) and the cache is not served from v1.
 #[test]
 fn claude_file_break_after_a_newer_valid_read_enforces_the_newer_rules_p183r11() {
@@ -1311,7 +1311,7 @@ fn claude_file_break_after_a_newer_valid_read_enforces_the_newer_rules_p183r11()
     assert_ne!(k1, k2, "a replaced copy must not be served from the cache");
 }
 
-/// P183 round 12 (Grok r8) sequence 1: the validated Claude file denies Bash; it is rewritten (valid JSON, malformed
+/// P183 round 12 sequence 1: the validated Claude file denies Bash; it is rewritten (valid JSON, malformed
 /// `permissions.deny`): the engine's next read is `Err`, still denies Bash from the copy, and locks MCP and hooks down.
 /// With no validated copy every tool is denied.
 #[test]
@@ -1370,7 +1370,7 @@ fn engine_for(system_dir: Option<&Path>, claude: Option<&Path>) -> ManagedSettin
     load_managed_settings_from(policy_sources_at(system_dir, None, claude, None))
 }
 
-/// P183 round 13 (Grok r9 M1) sequence 1: a validated Claude file denies Bash; a read that catches it blank while a writer is
+/// P183 round 13 sequence 1: a validated Claude file denies Bash; a read that catches it blank while a writer is
 /// still at it (unstable) keeps the copy, so Bash stays denied; only a STABLE blank from the trusted file clears it.
 #[test]
 fn unstable_claude_blank_keeps_the_copy_stable_blank_clears_it_p183r13() {
@@ -1408,7 +1408,7 @@ fn unstable_claude_blank_keeps_the_copy_stable_blank_clears_it_p183r13() {
     assert!(!fuigo_config::admin_requirements_copy_exists(&path));
 }
 
-/// Round 13 (Grok r9 M2) sequence 2: the Claude file is deleted; this process keeps denying Bash. A process that never saw
+/// Round 13 sequence 2: the Claude file is deleted; this process keeps denying Bash. A process that never saw
 /// the file (a path with no copy) has no policy.
 #[test]
 fn deleted_claude_file_keeps_denying_bash_p183r13() {

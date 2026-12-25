@@ -108,7 +108,7 @@ impl WebFetchClient {
 
         // Make request and build output.
         let http = self.http.get_or_rebuild_for(&url)?;
-        // A URL the static allowlist pre-approves stays inside it across redirects (audit S5-F10):
+        // A URL the static allowlist pre-approves stays inside it across redirects:
         // a same-host redirect out of an allowed path prefix comes back as a redirect to approve.
         let matcher = &*self.allowed;
         let scope = matcher.check(&url).is_none().then_some(matcher);
@@ -2155,7 +2155,7 @@ mod tests {
     }
 
     /// A same-host redirect that leaves the allowlisted path prefix is handed back for approval
-    /// instead of followed (audit S5-F10); one that stays inside is still followed.
+    /// instead of followed; one that stays inside is still followed.
     #[tokio::test]
     #[allow(clippy::disallowed_methods)] // plain client: the server is a loopback test server, no TLS policy applies
     async fn same_host_redirect_out_of_a_path_scope_needs_approval() {

@@ -171,7 +171,7 @@ fn loopback_and_bypass_entries_connect_directly() {
     }
 }
 
-/// R-194: an entry with `*` is a glob over the whole host; `*.corp` also covers `corp`.
+/// An entry with `*` is a glob over the whole host; `*.corp` also covers `corp`.
 #[test]
 fn star_entries_are_globs_over_the_whole_host() {
     for (entry, host, direct) in [

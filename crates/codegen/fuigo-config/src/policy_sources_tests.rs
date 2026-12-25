@@ -310,7 +310,7 @@ fn mdm_layer_is_admin_and_first() {
     ));
 }
 
-/// Astra r1 #1: a forced MDM payload that does not decode is an error source (fail closed).
+/// A forced MDM payload that does not decode is an error source (fail closed).
 #[test]
 fn a_broken_mdm_layer_is_an_err_source() {
     let d = dirs();
@@ -372,7 +372,7 @@ fn a_writable_or_foreign_owned_admin_file_fails_closed() {
     assert_eq!(s[0].ownership, PolicyLayerOwnership::User);
 }
 
-/// Astra r1 #1: an unreadable Claude file fails closed instead of vanishing.
+/// An unreadable Claude file fails closed instead of vanishing.
 #[cfg(unix)]
 #[test]
 fn an_unreadable_vendor_file_is_an_err_source() {
@@ -387,7 +387,7 @@ fn an_unreadable_vendor_file_is_an_err_source() {
     assert!(s[0].policy.is_ok());
 }
 
-/// P183 round 9 (Grok r5 H1): an admin requirements file whose only tightening sits in a version override with a bad bound is
+/// An admin requirements file whose only tightening sits in a version override with a bad bound is
 /// an `Err` source (lock-down), not its base; a user file keeps its base (the P162 rule for user layers).
 #[test]
 fn admin_bad_version_override_is_err_user_keeps_base_p183r9() {
@@ -417,7 +417,7 @@ fn admin_bad_version_override_is_err_user_keeps_base_p183r9() {
     );
 }
 
-/// P183 round 12 (Grok r8) sequence 2: an admin TOML with a wrong-typed key is `Err` in the policy engine, the hooks-only pin
+/// P183 round 12 sequence 2: an admin TOML with a wrong-typed key is `Err` in the policy engine, the hooks-only pin
 /// is engaged (user hooks do not run), and the requirements reader gives the same verdict for the same file.
 #[test]
 fn wrong_typed_admin_toml_engages_the_hooks_pin_and_both_readers_agree_p183r12() {
@@ -445,7 +445,7 @@ fn wrong_typed_admin_toml_engages_the_hooks_pin_and_both_readers_agree_p183r12()
     }
 }
 
-/// P183 round 12: a fully valid admin file is `Ok` on both paths with the same pins; an unknown key is ignored (no
+/// A fully valid admin file is `Ok` on both paths with the same pins; an unknown key is ignored (no
 /// lock-down) on both.
 #[test]
 fn valid_and_unknown_key_admin_toml_agree_with_identical_pins_p183r12() {
@@ -617,7 +617,7 @@ fn managed_status_line_pins_and_ignores_user_line() {
 
 const ADMIN_LINE: &str = "allow_managed_status_line_only = true\n[status_line]\ntype = \"command\"\ncommand = \"echo admin\"\n";
 
-/// R-129 (1): an unreadable higher admin source ends the search; a valid lower tier never supplies the line.
+/// An unreadable higher admin source ends the search; a valid lower tier never supplies the line.
 #[test]
 fn a_bad_higher_admin_source_never_falls_through_to_a_lower_tier() {
     let d = dirs();
@@ -650,7 +650,7 @@ fn a_bad_higher_admin_source_never_falls_through_to_a_lower_tier() {
     assert_eq!(m.line.expect("lower tier line").0, admin);
 }
 
-/// R-129 (3): the MDM tier and the Claude `managed-settings.json` tier each supply the line and the pin.
+/// The MDM tier and the Claude `managed-settings.json` tier each supply the line and the pin.
 #[test]
 fn mdm_and_claude_json_tiers_supply_the_managed_status_line() {
     let d = dirs();

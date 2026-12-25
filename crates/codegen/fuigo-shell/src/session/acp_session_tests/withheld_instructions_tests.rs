@@ -315,7 +315,7 @@ async fn live_actor(dir: tempfile::TempDir, pending: bool, display: Option<&str>
 }
 
 /// `started`: the session start the rebuild spec records (default: now). A file older than it is sent, a newer one is
-/// only announced (R-68).
+/// only announced.
 async fn live_actor_started(
     dir: tempfile::TempDir,
     pending: bool,
@@ -1168,7 +1168,7 @@ fn the_checkpoint_field_is_optional_both_ways() {
     assert!(back.original_head_withheld);
 }
 
-/// R-62(3): a late grant seeds the touch tracker as a trusted start would. The model sees a `paths:` rule when it
+/// A late grant seeds the touch tracker as a trusted start would. The model sees a `paths:` rule when it
 /// touches a matching file, and the agent-fetched rule as a path-and-description line.
 #[allow(
     clippy::disallowed_methods,
@@ -1230,7 +1230,7 @@ fn a_late_grant_seeds_held_and_agent_fetched_rules() {
     });
 }
 
-/// R-68(a): the late grant judges AGENTS.md and Global rule text against the session start too: a rule file written
+/// The late grant judges AGENTS.md and Global rule text against the session start too: a rule file written
 /// after the session began, before the grant, is not delivered, while the file that predates the session is.
 #[allow(
     clippy::disallowed_methods,
@@ -1265,7 +1265,7 @@ fn a_late_grant_does_not_deliver_text_written_since_the_session_start() {
                 "{files:?}"
             );
         }
-        // R-81(1): the file the grant left out is announced by path on the next touch, never silently lost.
+        // The file the grant left out is announced by path on the next touch, never silently lost.
         use fuigo_tools::types::output::{ApplyPatchFileResult, ApplyPatchOutput, ToolOutput};
         use fuigo_tools::types::tool::Reminder as _;
         let bridge = live.actor.agent.borrow().tool_bridge().clone();
@@ -1292,7 +1292,7 @@ fn a_late_grant_does_not_deliver_text_written_since_the_session_start() {
     });
 }
 
-/// R-88(1): concise mode sends no touch reminders, so a start-up file the session-start check left out is listed by
+/// Concise mode sends no touch reminders, so a start-up file the session-start check left out is listed by
 /// path only in the first message's requestable block; its text never appears.
 #[test]
 fn concise_mode_lists_a_dropped_start_up_file_by_path_in_the_first_message() {
@@ -1328,7 +1328,7 @@ fn concise_mode_lists_a_dropped_start_up_file_by_path_in_the_first_message() {
     });
 }
 
-/// R-103(4): a trusted child in concise mode gets the requestable block in its first message, so a start-up file written
+/// A trusted child in concise mode gets the requestable block in its first message, so a start-up file written
 /// after its cutoff is listed by path (no touch reminder would list it); its text never appears.
 #[test]
 fn a_concise_childs_first_message_lists_a_dropped_file_by_path() {
@@ -1365,7 +1365,7 @@ fn a_concise_childs_first_message_lists_a_dropped_file_by_path() {
     });
 }
 
-/// R-92(D), Astra H4: concise mode sends no touch reminders, so a late grant delivers, by path only, the start-up files
+/// Concise mode sends no touch reminders, so a late grant delivers, by path only, the start-up files
 /// it left out because they were written after the session began; their text never appears.
 #[test]
 fn a_concise_late_grant_lists_the_files_it_left_out_by_path() {

@@ -67,7 +67,7 @@ pub(crate) struct RewindJournal {
     /// Length of `updates.jsonl` when the rewind started: its `RewindMarker` can only be after that.
     #[serde(default)]
     updates_len: Option<u64>,
-    /// What the rewind left at the files it wrote before this journal (R-65 (1)): an undo keeps it, since those writes
+    /// What the rewind left at the files it wrote before this journal: an undo keeps it, since those writes
     /// stay. A journal without it (an older Fuigo) undoes as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rewound: Vec<fuigo_workspace::session::file_state::RewoundIdentity>,
@@ -83,7 +83,7 @@ impl RewindJournal {
         chat_path: &Path,
         updates_path: &Path,
     ) -> io::Result<Self> {
-        // Read like the load reads its evidence: never through a link, never from a FIFO (Astra r2 #3).
+        // Read like the load reads its evidence: never through a link, never from a FIFO.
         let chat_before = match &conversation {
             Some(_) => {
                 let dir = chat_path.parent().unwrap_or(Path::new("."));
@@ -240,7 +240,7 @@ fn points_state(journal: &RewindJournal, current: Option<&[u8]>, copy: &[u8]) ->
     // Rows can be appended after either content. A truncation writes the first rows of the copy, so a file that still
     // starts with the whole copy also starts with what was written: the longer of the two decides. A rewrite that
     // changed nothing (what was written is the copy) counts as a swap that landed. A put-back that landed holds the copy
-    // with what the rewind wrote recorded on it (R-65 (1)).
+    // with what the rewind wrote recorded on it.
     let noted = fuigo_workspace::session::file_state::note_rewound_in_bytes(copy, &journal.rewound);
     let copy_len = [copy, noted.as_slice()]
         .into_iter()
@@ -337,7 +337,7 @@ pub(super) fn decide(
         },
         (Conversation::NotPartOfIt | Conversation::NotSaved, Points::Unchanged) => Decision::Undo { restore: None },
         // Putting the copy back is the one destructive undo: it needs the transcript checked, without the rewind's
-        // marker (that would be Saved) and without later activity (Astra r2 #1). Leaving a file that already holds
+        // marker (that would be Saved) and without later activity. Leaving a file that already holds
         // the copy as it is loses nothing.
         (Conversation::NotSaved, Points::Rewritten { appended }) => match transcript {
             Some(Transcript { later_history: false, .. }) => Decision::Undo { restore: Some(restored(copy, &appended)) },
@@ -682,7 +682,7 @@ fn reconcile_locked(
     tracing::warn!(session_id = %info.id, ?target, decided, "found the leftover of a rewind that did not finish");
     Some(match decision {
         Decision::Undo { restore } => {
-            // R-65 (1): the files the rewind wrote stay written, so the rows it undoes to record what it left there.
+            // The files the rewind wrote stay written, so the rows it undoes to record what it left there.
             let restore = match journal.as_ref().map(|j| j.rewound.as_slice()) {
                 Some(rewound) if !rewound.is_empty() => {
                     let rows = restore
@@ -742,7 +742,7 @@ fn reconcile_locked(
     })
 }
 
-/// Remove the copy then the journal, and say how that went, naming only what is left (Astra r2 #4).
+/// Remove the copy then the journal, and say how that went, naming only what is left.
 fn cleanup(files: &Files, info: &Info, writer: &fuigo_session_writer::SessionWriter) -> String {
     let copy = files.copy.display();
     if let Err(error) = remove_through(writer, files, &files.copy) {

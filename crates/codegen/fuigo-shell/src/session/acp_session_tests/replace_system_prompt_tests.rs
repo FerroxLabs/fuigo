@@ -395,7 +395,7 @@ async fn harness_rebuild_keeps_rules_and_memory_like_the_control() {
         .await;
 }
 
-/// R-172: the prompt-cache lifetime comes from the model switched to, and is never carried over.
+/// The prompt-cache lifetime comes from the model switched to, and is never carried over.
 #[tokio::test(flavor = "current_thread")]
 async fn a_model_switch_takes_the_new_entrys_prompt_cache_ttl() {
     use fuigo_sampling_types::PromptCacheTtl;
@@ -493,7 +493,7 @@ mod model_override_cache_ttl {
         (actor, event_rx)
     }
 
-    /// R-181: a model-name override takes the new entry's prompt-cache lifetime, or none.
+    /// A model-name override takes the new entry's prompt-cache lifetime, or none.
     #[tokio::test(flavor = "current_thread")]
     async fn a_model_name_override_takes_the_new_entrys_prompt_cache_ttl() {
         use fuigo_sampling_types::PromptCacheTtl;
@@ -547,7 +547,7 @@ mod model_override_cache_ttl {
             .await;
     }
 
-    /// R-181: a prompt suggestion on another model sends that model's lifetime, or none.
+    /// A prompt suggestion on another model sends that model's lifetime, or none.
     #[tokio::test(flavor = "current_thread")]
     async fn a_prompt_suggestion_sends_its_own_models_prompt_cache_ttl() {
         if fuigo_test_support::env::rerun_in_own_process() {

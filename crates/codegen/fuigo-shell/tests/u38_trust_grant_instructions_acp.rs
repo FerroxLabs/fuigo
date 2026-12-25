@@ -599,7 +599,7 @@ fn once(server: &MockInferenceServer, marker: &str, what: &str) {
     );
 }
 
-/// R-68/R-81(1): a file written (or put back) after the session started is never injected. It is announced by path at
+/// A file written (or put back) after the session started is never injected. It is announced by path at
 /// the next touch (`agents_md_tracker.rs` `InstructionSeed::announce`), which these turns do not make; the announce is
 /// pinned by `a_late_grant_does_not_deliver_text_written_since_the_session_start` and the `agent_rebuild` late-rule tests.
 fn not_injected(server: &MockInferenceServer, marker: &str, canary: &str, what: &str) {
@@ -841,7 +841,7 @@ fn an_empty_set_then_a_late_user_file_is_not_injected_and_keeps_the_bit() {
         let mut peer = Peer::start(&server, sandbox, Reply::Trust).await;
         peer.load(DEFAULT_MODEL, &session).await;
         peer.prompt(&session, "turn-two").await;
-        // R-81(1): the user file was written after the session started, so it is not injected.
+        // The user file was written after the session started, so it is not injected.
         not_injected(&server, "turn-two", USER_CANARY, "late user file");
         let sandbox = peer.stop().await;
         let saved = history(&sandbox, &session);
@@ -975,7 +975,7 @@ fn a_trusted_session_is_unchanged_with_no_bit_and_no_late_file() {
                 "{model}: no history, no delivery"
             );
             let sandbox = peer.stop().await;
-            // R-81(1): the session-start check leaves the late file out of the stored context.
+            // The session-start check leaves the late file out of the stored context.
             let context = std::fs::read_to_string(
                 session_dir(&sandbox, &session).join("prompt_context.json"),
             );
@@ -1572,7 +1572,7 @@ fn restore_file(file: &std::path::Path, fault: Fault) {
 }
 
 /// The grant finds nothing: the list stays incomplete, the bit stays, and the next start rediscovers. The file put back
-/// afterwards is newer than the session start, so (R-81(1)) neither the next prompt after a compaction nor a later load
+/// afterwards is newer than the session start, so neither the next prompt after a compaction nor a later load
 /// carries its text, and the bit stays.
 #[test]
 fn a_file_put_back_after_the_grant_is_not_injected_and_keeps_the_bit() {
@@ -1597,7 +1597,7 @@ fn a_file_put_back_after_the_grant_is_not_injected_and_keeps_the_bit() {
                 restore_file(&file, fault);
                 peer.compact(&session).await;
                 peer.prompt(&session, "turn-three").await;
-                // R-81(1): putting the file back stamps it after the session start, so it is not injected.
+                // Putting the file back stamps it after the session start, so it is not injected.
                 not_injected(
                     &server,
                     "turn-three",
@@ -1624,7 +1624,7 @@ fn a_file_put_back_after_the_grant_is_not_injected_and_keeps_the_bit() {
 }
 
 /// Fix 3. A zero-turn harness rebuild with no project file to render keeps the obligation (the bit), on either kind of
-/// agent. The file restored afterwards is newer than the session start, so (R-81(1)) it is never injected.
+/// agent. The file restored afterwards is newer than the session start, so it is never injected.
 #[test]
 fn a_zero_turn_rebuild_from_an_empty_set_keeps_the_obligation() {
     local(async {
@@ -1641,7 +1641,7 @@ fn a_zero_turn_rebuild_from_an_empty_set_keeps_the_obligation() {
                 peer.set_model(&session, to).await;
                 restore_file(&file, fault);
                 peer.prompt(&session, "turn-one").await;
-                // R-81(1): the file put back is stamped after the session start, so it is not injected.
+                // The file put back is stamped after the session start, so it is not injected.
                 not_injected(
                     &server,
                     "turn-one",
@@ -1697,7 +1697,7 @@ fn a_file_missing_at_a_trusted_load_survives_a_compaction() {
             restore_file(&file, Fault::Absent);
             peer.compact(&session).await;
             peer.prompt(&session, "turn-three").await;
-            // R-81(1): the file put back is stamped after the session start, so it is not injected.
+            // The file put back is stamped after the session start, so it is not injected.
             not_injected(
                 &server,
                 "turn-three",

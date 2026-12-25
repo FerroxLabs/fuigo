@@ -334,7 +334,7 @@ fn a_sealed_turn_offers_only_the_approved_definitions() {
     });
 }
 
-/// R-459 (3): a turn the user started that takes in a remote message delivered without asking keeps, from the take-in,
+/// A turn the user started that takes in a remote message delivered without asking keeps, from the take-in,
 /// the tools it had then. A server's tool that connects after it is refused; the turn's own tools still run, and the
 /// next user turn runs the new tool.
 #[test]
@@ -441,7 +441,7 @@ fn take_in_mid_user_turn(remote: bool, check: fn(&str)) {
     });
 }
 
-/// R-459 (4): after a message delivered without asking, the owner turns the choice off and a second message from the
+/// After a message delivered without asking, the owner turns the choice off and a second message from the
 /// same machine arrives. It is answered Held and sits in the hold list at that moment (idle, and while the first
 /// message's turn still runs).
 #[test]

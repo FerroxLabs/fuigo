@@ -2188,7 +2188,7 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    /// u35 t2 (Fable H1, Astra 2): the main checkout's grant trusts its linked worktree outside it, for settings
+    /// u35 t2: the main checkout's grant trusts its linked worktree outside it, for settings
     /// (`decide`) and commands (`dir_trust`, the command route), without a new question.
     #[test]
     fn t2_a_linked_worktree_of_a_granted_checkout_is_trusted() {
@@ -2206,7 +2206,7 @@ pub(crate) mod tests {
         assert!(command_trust([wt.as_path()]).is_trusted());
     }
 
-    /// u35 t2 (Fable H1): a `fuigo -w` managed worktree outside its source repository is trusted by the source's grant.
+    /// u35 t2: a `fuigo -w` managed worktree outside its source repository is trusted by the source's grant.
     #[test]
     fn t2_a_managed_worktree_of_a_granted_repository_is_trusted() {
         let Some(w) = world() else { return };
@@ -2361,7 +2361,7 @@ pub(crate) mod tests {
         run_git(dir, &["checkout", "-q", "-b", "side"]);
     }
 
-    /// u35 t3 (Astra r2 H3): with a trusted source and standalone worktrees, clean creation and `--ref` creation run
+    /// u35 t3: with a trusted source and standalone worktrees, clean creation and `--ref` creation run
     /// git in the new destination before the worktree database records it; under the real judge that git is covered by
     /// creation authority from the source, the worktree is created, it is trusted afterwards by its record, and the
     /// authority is gone. A failed creation withdraws the authority and removes the partial destination.

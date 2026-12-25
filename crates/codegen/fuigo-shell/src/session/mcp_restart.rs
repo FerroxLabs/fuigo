@@ -204,7 +204,7 @@ pub(crate) trait RestartActions {
     async fn park_deferred(&self, server: &str, cooling: bool) -> bool;
 }
 
-/// F2 A2 (R-258 (6)): `server` was parked, a call started it, and it stopped right away. Park it again with the cool-down
+/// F2 A2: `server` was parked, a call started it, and it stopped right away. Park it again with the cool-down
 /// instead of running the ladder: that failed for it before, and would spawn it three more times for every call.
 pub(crate) async fn park_again(
     actions: &dyn RestartActions,

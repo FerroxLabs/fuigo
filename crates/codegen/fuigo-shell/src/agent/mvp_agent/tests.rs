@@ -1087,7 +1087,7 @@ fn startup_hints_from_meta_prefers_session_request_over_init() {
     assert_eq!(hints.delivery_tools, vec!["srv__post"]);
     assert!(startup_hints_from_meta(None, session.as_object()).non_interactive);
 }
-/// R-112 (3): only the agent makes a session a subagent (a subagent never stores its approval mode); a client's
+/// Only the agent makes a session a subagent (a subagent never stores its approval mode); a client's
 /// `isSubagent` in its startup hints is ignored, in the session meta and in the init meta.
 #[test]
 fn startup_hints_from_meta_ignores_a_client_is_subagent() {
@@ -1577,7 +1577,7 @@ async fn p149_turn_trace_uploads_are_scrubbed_of_credentials() {
         assert!(!without_image.contains(secret), "an uploaded text artifact carries {secret}: {text}");
     }
 }
-/// P149 (S14/K16, Astra r1 #2): the memory archive the turn uploads has its members scrubbed on the way out. What the
+/// P149 (S14/K16): the memory archive the turn uploads has its members scrubbed on the way out. What the
 /// storage proxy receives, unpacked, carries `<redacted>` and no key.
 #[tokio::test]
 async fn p149_memory_archive_upload_is_scrubbed() {
@@ -8481,7 +8481,7 @@ fn user_message_echo_session_meta_outranks_the_client_that_started_the_process()
     assert!(!wanted(Some(acp::Meta::new()), says_nothing()));
     assert!(!wanted(None, says_nothing()));
 }
-/// R-449: MCP image previews are saved only for a client that says it draws them; the leader's per-session answer
+/// MCP image previews are saved only for a client that says it draws them; the leader's per-session answer
 /// outranks the client that started the process, and silence means no.
 #[test]
 fn inline_image_previews_need_a_client_that_draws_them() {
@@ -9136,7 +9136,7 @@ fn an_endpoints_edit_keeps_credentials_on_the_endpoint_in_use() {
         cfg.trusted_origins().is_configured_api_origin(&in_use),
         "FUIGO_API_KEY must still be attachable to the endpoint requests go to"
     );
-    // Astra r1: a reloaded `[model.*] base_url` can point at the edited origin; it keeps its credentials too.
+    // A reloaded `[model.*] base_url` can point at the edited origin; it keeps its credentials too.
     assert!(cfg.trusted_origins().is_fuigo_api_bearer_url(EDITED));
 }
 
@@ -9276,7 +9276,7 @@ fn a_failed_config_read_before_any_successful_read_leaves_the_config_alone() {
     assert_eq!(cfg.trusted_origins(), &before);
 }
 
-/// P90 F6 (Astra r3 #1): a settings refresh pairs the reloaded config with the campaign-free
+/// P90 F6: a settings refresh pairs the reloaded config with the campaign-free
 /// files of the same read, and the failed-read fallback with the last-good layers' own files.
 #[test]
 fn settings_refresh_pairs_helper_provenance_with_the_same_read() {
@@ -9403,7 +9403,7 @@ async fn set_session_model_runs_pre_model_switch_first_and_a_refusal_stops_it() 
     assert_eq!(agent.resident_handle(&sid).unwrap().model_id.0.as_ref(), "test-model");
 }
 
-/// R-22: a catalog entry whose key and routing slug differ, behind a resident session on `session_model`.
+/// A catalog entry whose key and routing slug differ, behind a resident session on `session_model`.
 fn switch_hooks_agent(
     sid: &str,
     session_model: &str,
@@ -9435,7 +9435,7 @@ fn set_model_request(sid: &acp::SessionId, model: &str) -> acp::SetSessionModelR
     serde_json::from_value(serde_json::json!({ "sessionId": sid.0.as_ref(), "modelId": model })).unwrap()
 }
 
-/// R-22 (Grok High): the hooks, the same-model check and the token get the catalog key (`claude-opus`), not the routing
+/// The hooks, the same-model check and the token get the catalog key (`claude-opus`), not the routing
 /// slug the sampler uses; `requestedModel` stays the raw id.
 #[tokio::test]
 async fn switch_hooks_see_the_catalog_key_not_the_routing_slug() {
@@ -9474,7 +9474,7 @@ async fn switch_hooks_see_the_catalog_key_not_the_routing_slug() {
     assert!(result.is_ok(), "{result:?}");
 }
 
-/// R-22 (b): naming the session's own model by its routing slug is not a switch, so neither hook fires.
+/// Naming the session's own model by its routing slug is not a switch, so neither hook fires.
 #[tokio::test]
 async fn naming_the_current_model_by_its_routing_slug_fires_no_switch_hooks() {
     use agent_client_protocol::Agent;
@@ -9500,7 +9500,7 @@ async fn naming_the_current_model_by_its_routing_slug_fires_no_switch_hooks() {
     assert!(rx.try_recv().is_err(), "no PostModelSwitch for a same-model request");
 }
 
-/// R-22 (a)(b) (Fable M3): Pre runs before a pending harness rebuild, then the rebuild, the model change, and Post once.
+/// Pre runs before a pending harness rebuild, then the rebuild, the model change, and Post once.
 #[tokio::test]
 async fn switch_hooks_run_pre_then_rebuild_then_set_model_then_post_once() {
     use agent_client_protocol::Agent;
@@ -9537,7 +9537,7 @@ async fn switch_hooks_run_pre_then_rebuild_then_set_model_then_post_once() {
     assert!(rx.try_recv().is_err(), "Post is sent once");
 }
 
-/// R-22 (Fable M1): a prompt that lands while the PreModelSwitch hook waits ends the zero-turn window, so a pending
+/// A prompt that lands while the PreModelSwitch hook waits ends the zero-turn window, so a pending
 /// harness rebuild is refused with the incompatible-agent error instead of rewriting a session that has history.
 #[tokio::test]
 async fn a_turn_that_lands_during_the_pre_hook_cancels_the_pending_harness_rebuild() {
@@ -9569,7 +9569,7 @@ async fn a_turn_that_lands_during_the_pre_hook_cancels_the_pending_harness_rebui
     assert!(rx.try_recv().is_err(), "no rebuild, no model change, no Post");
 }
 
-/// R-22 (Grok M): the session's config lock is free while a PreModelSwitch hook runs, so a hook that calls back into
+/// The session's config lock is free while a PreModelSwitch hook runs, so a hook that calls back into
 /// its own session (or any other config change) does not wait out the hook timeout; a model change that lands during
 /// the hook refuses the switch instead of being overwritten.
 #[tokio::test]
@@ -9621,7 +9621,7 @@ async fn the_config_lock_is_not_held_across_the_pre_hook() {
     }
 }
 
-/// R-49 (1): a preserved effort is read after the config lock is re-taken, so an effort change made while a slow Pre
+/// A preserved effort is read after the config lock is re-taken, so an effort change made while a slow Pre
 /// hook runs is kept rather than overwritten by the value read before the hook.
 #[tokio::test]
 async fn an_effort_change_made_during_the_pre_hook_is_kept() {
@@ -9697,7 +9697,7 @@ async fn an_effort_change_made_during_the_pre_hook_is_kept() {
     assert_eq!(applied, Some(ReasoningEffort::High), "the effort set during the hook must survive the switch");
 }
 
-/// R-22 (b) (Fable M3): a restore fires Post only, never Pre.
+/// A restore fires Post only, never Pre.
 #[tokio::test]
 async fn a_restore_fires_post_model_switch_but_never_pre() {
     use crate::agent::handlers::model_switch::{ConfigNotice, SwitchContextWindow, SwitchEffort, apply};
@@ -10436,7 +10436,7 @@ async fn r5_acp_clear_yields(legacy: bool) {
     assert!(poll.is_pending(), "ACP must await the held auth-file lock");
 }
 
-/// R-25 (a): a `fuigo -p` session's registry row carries its on-disk title and last-change time. `merge_roster` drops
+/// A `fuigo -p` session's registry row carries its on-disk title and last-change time. `merge_roster` drops
 /// headless summaries, so the row must not depend on it.
 #[test]
 #[serial_test::serial(FUIGO_HOME)]
@@ -10503,7 +10503,7 @@ fn registry_row_of_a_headless_session_carries_its_title_and_time() {
     });
 }
 
-/// R-28: an open permission's title reaches the registry row, escaped and capped at 200 bytes; a request with no title
+/// An open permission's title reaches the registry row, escaped and capped at 200 bytes; a request with no title
 /// shows its kind.
 #[test]
 fn a_pending_permission_title_reaches_the_registry_row() {
@@ -10855,7 +10855,7 @@ async fn catalog_change_leaves_a_session_on_an_unlisted_model_alone() {
         .await;
 }
 
-/// R-101: a user switch, as `session/set_model` makes it.
+/// A user switch, as `session/set_model` makes it.
 async fn user_switch(agent: &MvpAgent, sid: &acp::SessionId, model: &str) -> Result<acp::SetSessionModelResponse, acp::Error> {
     crate::agent::handlers::model_switch::apply(
         agent,
@@ -10868,7 +10868,7 @@ async fn user_switch(agent: &MvpAgent, sid: &acp::SessionId, model: &str) -> Res
     .await
 }
 
-/// R-101 (1): a model the user picked for the session is never auto-replaced. When it leaves the catalog the session is
+/// A model the user picked for the session is never auto-replaced. When it leaves the catalog the session is
 /// blocked with a notice; no automatic switch is tried (no automatic PreModelSwitch fires).
 #[tokio::test(flavor = "current_thread")]
 async fn r101_catalog_drop_blocks_a_pinned_session_instead_of_switching() {
@@ -10911,7 +10911,7 @@ async fn r101_catalog_drop_blocks_a_pinned_session_instead_of_switching() {
         .await;
 }
 
-/// R-101 (2): an automatic switch moves one session only. The process default (what new sessions and the picker
+/// An automatic switch moves one session only. The process default (what new sessions and the picker
 /// start on) stays the model the user chose.
 #[tokio::test(flavor = "current_thread")]
 async fn r101_auto_switch_leaves_the_process_default_alone() {
@@ -10953,7 +10953,7 @@ async fn r101_auto_switch_leaves_the_process_default_alone() {
         .await;
 }
 
-/// R-101 (4): the user moves the session off the removed model while the automatic switch's PreModelSwitch hook
+/// The user moves the session off the removed model while the automatic switch's PreModelSwitch hook
 /// runs. The stale automatic switch is dropped, and the session, now on a valid model, is neither blocked nor told
 /// its model is gone.
 #[tokio::test(flavor = "current_thread")]
@@ -11025,7 +11025,7 @@ async fn r101_user_switch_during_the_auto_hook_neither_blocks_nor_notifies() {
         .await;
 }
 
-/// R-104 (3): the pin is read again after the automatic switch's PreModelSwitch hook. While the hook runs, the removed
+/// The pin is read again after the automatic switch's PreModelSwitch hook. While the hook runs, the removed
 /// model comes back and the user picks it again (the same id, so the model-id recheck alone passes). The automatic
 /// switch is dropped, and the session, on a listed model again, is neither blocked nor told it is gone.
 #[tokio::test(flavor = "current_thread")]
@@ -11100,7 +11100,7 @@ async fn r104_the_pin_is_rechecked_after_the_auto_hook() {
         .await;
 }
 
-/// R-104 (5): an automatic switch never rewrites the process key (in Leader mode, the key of the user's last pick);
+/// An automatic switch never rewrites the process key (in Leader mode, the key of the user's last pick);
 /// only a user switch does.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
@@ -11148,7 +11148,7 @@ async fn r104_auto_switch_leaves_the_process_key_alone() {
         .await;
 }
 
-/// R-109 (2): resuming a pinned session whose model left the catalog keeps the pin (never a silent fallback, never a
+/// Resuming a pinned session whose model left the catalog keeps the pin (never a silent fallback, never a
 /// cleared pin) and blocks the first prompt with the R-101 (1) notice.
 #[tokio::test(flavor = "current_thread")]
 async fn r109_a_pinned_model_missing_at_load_keeps_the_pin_and_blocks_the_prompt() {
@@ -11201,7 +11201,7 @@ async fn r109_a_pinned_model_missing_at_load_keeps_the_pin_and_blocks_the_prompt
         .await;
 }
 
-/// R-207 (4): the last pick wins also while the earlier one is in its `PreModelSwitch` hook: the hook's answer comes too
+/// The last pick wins also while the earlier one is in its `PreModelSwitch` hook: the hook's answer comes too
 /// late, and the session is switched once.
 #[tokio::test]
 async fn a_pick_replaced_during_its_hook_never_lands() {
@@ -11249,7 +11249,7 @@ async fn a_pick_replaced_during_its_hook_never_lands() {
     assert!(rx.try_recv().is_err(), "the first pick sends nothing after its hook");
 }
 
-/// R-259: a pick replaced while the session changes its model: the session runs it until the later one lands, but it is
+/// A pick replaced while the session changes its model: the session runs it until the later one lands, but it is
 /// neither the process default nor an answer to the client.
 #[tokio::test]
 async fn a_pick_replaced_during_the_switch_is_not_the_default() {
@@ -11285,7 +11285,7 @@ async fn a_pick_replaced_during_the_switch_is_not_the_default() {
     assert_eq!(agent.models_manager.current_model_id(), default);
 }
 
-/// R-207 (5): the client that asked is gone: its pick ends, here while its hook runs. Another client leaving does not end it.
+/// The client that asked is gone: its pick ends, here while its hook runs. Another client leaving does not end it.
 #[tokio::test]
 async fn a_pick_ends_when_its_client_is_gone() {
     use crate::leader::protocol::InternalMethod;
@@ -11321,7 +11321,7 @@ async fn a_pick_ends_when_its_client_is_gone() {
     }
 }
 
-/// R-449 review (Grok note 2): the leader names the sessions no remaining client draws MCP thumbnails for; those stop
+/// R-449 review: the leader names the sessions no remaining client draws MCP thumbnails for; those stop
 /// saving previews, others keep theirs.
 #[tokio::test]
 async fn client_gone_stops_previews_where_nobody_left_draws_them() {

@@ -1822,7 +1822,7 @@ pub(super) fn apply_session_event(
             ..
         } => {
             tracing::info!("Auto-compact completed: {tokens_after} tokens after");
-            // An idle compaction sends no Started (R-428 (3)) and ends outside any turn: its line goes in now, with its
+            // An idle compaction sends no Started and ends outside any turn: its line goes in now, with its
             // own count, never held for a later turn's end, and it leaves the held prompt alone.
             let unannounced = unannounced_compaction(session);
             if !unannounced {
@@ -2119,7 +2119,7 @@ pub(super) fn detect_plan_mode_change(update: &acp::SessionUpdate, agent: &mut A
     let mode = SessionMode::from_id(cmu.current_mode_id.0.as_ref());
     let was_active = agent.plan_mode_active;
     let now_active = mode.is_plan();
-    // R-198 (5): a plan this window did not ask to leave is over, so its remembered mode is not for a later plan.
+    // A plan this window did not ask to leave is over, so its remembered mode is not for a later plan.
     if was_active && !now_active && agent.plan_mode_pending != Some(false) {
         agent.permission_before_plan = None;
     }

@@ -2779,7 +2779,7 @@ mod tests {
     use super::*;
     use fuigo_shell::agent::config::DEFAULT_AGENT_TYPE;
 
-    /// P181 (Astra round 1): a description holds no hidden character once wrapped.
+    /// P181: a description holds no hidden character once wrapped.
     #[test]
     fn word_wrap_drops_hidden_characters() {
         assert_eq!(
@@ -4027,7 +4027,7 @@ mod tests {
         buf.content.iter().map(|c| c.symbol()).collect()
     }
 
-    /// P181 (Grok round): ratatui paints U+2028/U+2029, so names and details from agent and persona files are scrubbed.
+    /// P181: ratatui paints U+2028/U+2029, so names and details from agent and persona files are scrubbed.
     #[test]
     fn persona_and_agent_labels_never_paint_an_unsafe_character() {
         let _theme = crate::theme::cache::pin_theme();

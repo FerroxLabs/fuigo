@@ -197,7 +197,7 @@ fn le_u64(d: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b)
 }
 /// A NUL-padded text field, restricted to printable ASCII: the blob is untrusted input, and a newline or escape
-/// sequence in a version or thread name would add lines to the crash notice (audit S11-F6).
+/// sequence in a version or thread name would add lines to the crash notice.
 fn padded_str(d: &[u8]) -> String {
     let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
     d[..end]

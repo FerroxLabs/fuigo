@@ -119,7 +119,7 @@ async fn feedback_slash_opens_descriptive_pane() {
         1,
         "opening the prefilled pane must not send yet"
     );
-    // A card takes no answer before its reaction time (R-319 (1))
+    // A card takes no answer before its reaction time
     harness.update(Duration::from_millis(500));
 
     harness.inject_keys(b"\r").expect("submit prefilled pane");

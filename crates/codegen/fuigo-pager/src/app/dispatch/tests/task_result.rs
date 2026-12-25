@@ -3385,7 +3385,7 @@ fn a_finished_provider_write_is_reported_in_the_agents_scrollback() {
         },
         &mut app,
     );
-    // R-221 (5): on screen already, and only then is the provider asked for its models.
+    // On screen already, and only then is the provider asked for its models.
     assert_eq!(app.agents[&AgentId(0)].scrollback.len(), before + 1);
     assert!(
         matches!(
@@ -3543,7 +3543,7 @@ async fn r5_3_logout_keeps_session_on_failure_and_exits_on_success() {
     }
 }
 
-/// R-22 (Astra M): the settings modal that started a switch must not stay open over the hook's confirm dialog (it
+/// The settings modal that started a switch must not stay open over the hook's confirm dialog (it
 /// would keep the keyboard).
 #[test]
 fn a_model_switch_ask_closes_the_modal_under_the_dialog() {

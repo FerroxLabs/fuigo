@@ -1285,7 +1285,7 @@ fn f3_result_block_lists_not_restored_and_a_moved_head() {
     );
 }
 
-/// R-55: files restored without an identity check (an older record, a client's file system, Windows) are listed.
+/// Files restored without an identity check (an older record, a client's file system, Windows) are listed.
 #[test]
 fn r55_result_block_lists_files_restored_without_an_identity_check() {
     let response: crate::views::rewind::RewindResponse =

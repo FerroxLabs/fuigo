@@ -1673,7 +1673,7 @@ fn route_bwrap_startup<T>(
         None => BwrapStartup::Continue,
     }
 }
-/// R-100 (1): run the bwrap plan that would re-exec Fuigo once, with `true` as the program. The cause when bwrap cannot
+/// Run the bwrap plan that would re-exec Fuigo once, with `true` as the program. The cause when bwrap cannot
 /// set it up (its namespaces refused, a mount that fails), `None` when it can.
 #[cfg(target_os = "linux")]
 fn bwrap_preflight_failure(plan: &std::process::Command) -> Option<String> {
@@ -1709,7 +1709,7 @@ pub(crate) fn sandbox_unavailable_stderr_line(warning: &str) -> String {
         fuigo_tty_utils::scrub_unsafe_display(warning, Some(' '))
     )
 }
-/// W-SEC-05 (R-46(4)): `permission.block_writes_outside_working_directories` stops only the writes Fuigo parses.
+/// W-SEC-05: `permission.block_writes_outside_working_directories` stops only the writes Fuigo parses.
 pub(crate) const BLOCK_OUTSIDE_WITHOUT_SANDBOX: &str = "warning: shell and file-tool writes outside the working \
      directories are blocked; other programs' writes need a sandbox profile";
 /// Set once the warning below has been given in this process.
@@ -1769,7 +1769,7 @@ pub(crate) fn select_startup_profile(
         .selected(&fuigo_sandbox::load_sandbox_config(workspace))
         .into_owned()
 }
-/// SEC/SANDBOX-SW (R-70(a)): what `permission.block_writes_outside_working_directories` does to the startup profile.
+/// SEC/SANDBOX-SW: what `permission.block_writes_outside_working_directories` does to the startup profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlockOutsideSwitch {
     /// The profile stays as resolved.
@@ -1791,7 +1791,7 @@ pub(crate) fn block_outside_switch(
         _ => BlockOutsideSwitch::Keep,
     }
 }
-/// The startup profile after the switch, and what a new session saves (SEC/SANDBOX-RS, R-90). The saved profile is
+/// The startup profile after the switch, and what a new session saves (SEC/SANDBOX-RS). The saved profile is
 /// taken BEFORE the switch: under it, the unchosen `off`, never `workspace`, so a resume runs the switch again (git-root
 /// writes, warn-not-quit), and an explicit `off` stays a choice.
 pub(crate) fn startup_profile(
@@ -1849,7 +1849,7 @@ fn gpg_signing_configured(workspace: &std::path::Path) -> bool {
 }
 
 /// A required sandbox protection is missing: refuse to start, unless the profile came from the block-outside switch,
-/// which warns on stderr and in the banner and keeps running (R-70(a): never quit).
+/// which warns on stderr and in the banner and keeps running (never quit).
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn refuse_or_warn(switched: bool, cause: &str, refusal: String) {
     if switched {
@@ -1870,7 +1870,7 @@ pub(crate) fn workflows_advisor_model() -> Option<String> {
     let model = model.trim();
     (!model.is_empty()).then(|| model.to_owned())
 }
-/// The switch's inputs: the flag, and its extra roots from SEC/PERM's resolver (R-115(1)), resolved only when it is on.
+/// The switch's inputs: the flag, and its extra roots from SEC/PERM's resolver, resolved only when it is on.
 /// shortcut: the flag reads only the Fuigo config key from the effective config (the Claude settings and managed flag
 /// reach the strict check, not the switch); upgrade it to SEC/PERM's `block_writes_outside` when a ruling asks.
 fn block_outside_switch_inputs(workspace: &std::path::Path) -> (bool, Vec<std::path::PathBuf>) {
@@ -1928,7 +1928,7 @@ pub fn apply_sandbox(
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let sandbox_profile = select_startup_profile(sandbox_profile, &workspace);
     let (block_outside, extra_roots) = block_outside_switch_inputs(&workspace);
-    // A resumed session's saved profile that nobody chose stays unchosen (R-90), so its new sessions save it that way.
+    // A resumed session's saved profile that nobody chose stays unchosen, so its new sessions save it that way.
     let profile_is_default = resolved.source == crate::agent::config::ConfigSource::Default
         || (cli_profile.is_some()
             && resolved.source != crate::agent::config::ConfigSource::Requirement
@@ -2002,7 +2002,7 @@ pub fn apply_sandbox(
             );
         };
         let mut command = fuigo_sandbox::bwrap_reexec_for_profile(&sandbox_profile, &workspace);
-        // R-100 (1): the exec replaces Fuigo, so a switch-engaged profile first probes the same plan; a host that refuses
+        // The exec replaces Fuigo, so a switch-engaged profile first probes the same plan; a host that refuses
         // bwrap its namespaces then warns and keeps running. A chosen profile keeps today's exec.
         if switched && let Some(cause) = command.as_ref().and_then(bwrap_preflight_failure) {
             refuse_unprotected(&cause);
@@ -2549,7 +2549,7 @@ pub(crate) fn post_install_plugin(repo_key: &str) -> (Vec<String>, Vec<String>) 
     };
     let names: Vec<String> = repo.plugins.keys().cloned().collect();
     let mut warnings = Vec::new();
-    // P169 (Astra r3): under strictKnownMarketplaces the auto-enable names this install's own plugin id, so a
+    // P169: under strictKnownMarketplaces the auto-enable names this install's own plugin id, so a
     // same-named plugin from another source (a project plugin, say) is not switched on by the name.
     let restricted = fuigo_workspace::permission::resolution::managed_settings()
         .marketplace_allowlist

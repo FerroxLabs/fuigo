@@ -142,7 +142,7 @@ fn unescape_kept_default(default: &str) -> String {
     default.replace("$$", "$")
 }
 
-/// `text` with every `${FUIGO_API_KEY:-default}` (odd `$`-run) replaced by its default (P147, Astra r1 #4): for the
+/// `text` with every `${FUIGO_API_KEY:-default}` (odd `$`-run) replaced by its default: for the
 /// places that never receive the saved key (an MCP server's `command`, `cwd` and `url`), where the default is what
 /// 1.0.20 used without a key and what these places always use now. Other text is unchanged.
 pub fn apply_first_party_key_defaults(text: &str) -> Cow<'_, str> {
@@ -159,7 +159,7 @@ pub fn apply_first_party_key_defaults(text: &str) -> Cow<'_, str> {
         rest = after;
         match strip_defaulted_first_party_reference(after).filter(|_| run % 2 == 1) {
             Some((default, tail)) => {
-                // The run's leading pairs are escapes for `$` (Astra r2 N2), as at a destination that reads the key.
+                // The run's leading pairs are escapes for `$`, as at a destination that reads the key.
                 out.push_str(&"$".repeat(run / 2));
                 out.push_str(&unescape_kept_default(default));
                 rest = tail;
@@ -261,7 +261,7 @@ pub fn expand_keeping_first_party_references(
             out.push('{');
             out.push_str(FIRST_PARTY_KEY_ENV_VAR);
             out.push_str(":-");
-            // Doubled, so a later load pass (MCP's `expand_strings`) does not expand it a second time (Astra r1 #3).
+            // Doubled, so a later load pass (MCP's `expand_strings`) does not expand it a second time.
             out.push_str(&expanded_default.replace('$', "$$"));
             out.push('}');
             let close = after + 1 + FIRST_PARTY_KEY_ENV_VAR.len() + 2 + default.len();

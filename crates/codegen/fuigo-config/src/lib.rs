@@ -128,7 +128,7 @@ pub use validation::{
     requirements_layers, requirements_layers_checked, validate_requirements,
     validate_requirements_for_dirs, validate_requirements_with_warnings,
 };
-// P183 round 7: the shapes other crates' policy readers decode (kept in step by tests there), and the managed-settings reader
+// The shapes other crates' policy readers decode (kept in step by tests there), and the managed-settings reader
 pub use validation::{
     ManagedSettingsJson, PERMISSION_PATTERN_MODES, PERMISSION_RULE_ACTIONS, PERMISSION_RULE_TOOLS,
     TELEMETRY_MODE_STRINGS, hook_event_shape_ok, managed_settings_json,

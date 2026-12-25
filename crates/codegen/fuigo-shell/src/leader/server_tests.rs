@@ -1577,7 +1577,7 @@ fn inject_capabilities_adds_user_message_echo_when_it_is_the_only_capability() {
     );
 }
 
-/// R-449 (a): a Ghostty pager and an IDE on one leader session. The session saves previews while the pager is on
+/// A Ghostty pager and an IDE on one leader session. The session saves previews while the pager is on
 /// it, whichever attached last; an IDE alone does not ask for them. (No client is ever sent a path: the tool output
 /// carries none, see fuigo-tools `assert_no_path_in`.)
 #[test]
@@ -1612,7 +1612,7 @@ fn a_session_saves_previews_while_any_client_on_it_draws_them() {
     assert_eq!(injected(&ide, false), None, "an IDE alone saves nothing");
 }
 
-/// R-449 review (Opus F4, Grok note 4): the predicate the select loop stamps session requests with, and the
+/// R-449 review: the predicate the select loop stamps session requests with, and the
 /// disconnect clear uses: another subscriber that draws counts; `me`, a subscriber that does not draw, and a session
 /// with no subscribers do not.
 #[test]
@@ -1633,7 +1633,7 @@ fn others_draw_previews_counts_only_other_drawing_subscribers() {
     assert!(!others_draw_previews(None, me, draws));
 }
 
-/// R-449 review (Grok notes 2 and 4), through a live leader: an IDE that attaches after a Ghostty pager is stamped to
+/// R-449 review, through a live leader: an IDE that attaches after a Ghostty pager is stamped to
 /// keep saving previews; when a drawing client leaves while another drawing client stays, nothing changes; when the
 /// last drawing client leaves an IDE behind, the agent is told the session stops saving them.
 #[tokio::test]
@@ -3897,7 +3897,7 @@ async fn high_throughput_replay_no_drops() {
     cancel.cancel();
 }
 
-/// R-158: the agent learns which connection an `initialize` came from, and that the connection is gone.
+/// The agent learns which connection an `initialize` came from, and that the connection is gone.
 #[tokio::test]
 async fn initialized_client_is_named_to_the_agent_and_reported_gone() {
     let temp = TempDir::new().unwrap();
@@ -6719,7 +6719,7 @@ async fn p125_no_refusal_means_no_notice() {
     handle.cancel.cancel();
 }
 
-/// P125 (Astra r3): a client that asks for the refusal state is told "cleared" when it registers and the leader
+/// P125: a client that asks for the refusal state is told "cleared" when it registers and the leader
 /// refuses nothing, so a reconnect cannot keep a refusal the user has since fixed; a client that did not ask is not.
 #[tokio::test]
 async fn p125_a_registering_client_that_asks_is_told_the_refusal_state() {
@@ -7216,7 +7216,7 @@ fn relay_messages_get_the_reserved_connection_id_and_forged_ids_are_dropped() {
     assert_eq!(stamp_relay_connection_identity("not json"), "not json");
 }
 
-// P1 (1.0.40, Astra HIGH): the folder-trust reopen notice is per connection. On a shared leader it reaches only the
+// P1 (1.0.40): the folder-trust reopen notice is per connection. On a shared leader it reaches only the
 // opted-in client the trust request went to (and that answered it); every other subscriber's frames are unchanged.
 
 fn reopen_notice_line(session_id: &str) -> String {
@@ -8569,7 +8569,7 @@ async fn duplicate_cancels_do_not_exhaust_the_reserve_at_the_final_cap() {
     cancel.cancel();
 }
 
-/// R-221 (3): a remote client never runs a credential helper by force. Its forced model refresh becomes the ordinary one.
+/// A remote client never runs a credential helper by force. Its forced model refresh becomes the ordinary one.
 #[test]
 fn a_relay_model_refresh_is_never_forced() {
     for method in ["fuigo/models/list", "_fuigo/models/list"] {

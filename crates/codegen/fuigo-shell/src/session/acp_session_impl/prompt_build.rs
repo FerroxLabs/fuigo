@@ -656,8 +656,8 @@ impl SessionActor {
         RenderedPrefix { text: out, marks }
     }
     /// The `<agent_requestable_workspace_rules>` block for the first message: one line per agent-fetched rule found at
-    /// start-up (R-61). In concise mode, which sends no touch reminders, it also lists by path the start-up files the
-    /// session-start check left out (R-88(1)). `None` when there are none.
+    /// start-up. In concise mode, which sends no touch reminders, it also lists by path the start-up files the
+    /// session-start check left out. `None` when there are none.
     pub(super) async fn requestable_rules_block(&self) -> Option<String> {
         let bridge = self.agent.borrow().tool_bridge().clone();
         requestable_rules_listing(
@@ -825,7 +825,7 @@ impl SessionActor {
                 config_count = state.configs.len(),
                 "gather_mcp_servers: snapshotting MCP state for user preamble render"
             );
-            // Pooled servers too (R-442 (1)): their instructions are read, nothing is sent.
+            // Pooled servers too: their instructions are read, nothing is sent.
             state.session_clients()
         };
         let mut entries: Vec<McpServerEntry> = Vec::with_capacity(clients.len());
@@ -1146,7 +1146,7 @@ pub(super) async fn requestable_rules_listing(
 }
 
 /// A child's project-instructions message: its rules reminder and, in concise mode (no touch reminders to list them
-/// later), the requestable block a session's first message carries (R-103(4)).
+/// later), the requestable block a session's first message carries.
 pub(super) async fn subagent_first_instructions(
     agent: &fuigo_agent::Agent,
     on_disk_cwd: &str,

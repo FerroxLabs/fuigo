@@ -98,7 +98,7 @@ pub(crate) fn normalise_word_marking_globs(raw: &str) -> Result<Vec<MarkedWord>,
         return literal(raw);
     }
     let (chars, empty_quote) = dequote(raw)?;
-    // u35 r3 (Astra r2 H3): an empty quote pair leaves no character behind but still makes the word quoted where it
+    // u35 r3: an empty quote pair leaves no character behind but still makes the word quoted where it
     // stands, so bash keeps `''~` and `{r''..r}` literal. The character model cannot hold that position: fail closed.
     if empty_quote && chars.iter().any(|c| !c.quoted && matches!(c.ch, '~' | '{')) {
         return Err(Unresolved::Expansion);

@@ -265,7 +265,7 @@ impl AgentView {
         };
         Self::merge_live_images_into_stash(&mut self.prompt, &mut pav.stashed_prompt);
         pav.send_abandoned();
-        // Its restore is not for this tab: the new tab asks for the mode (R-192).
+        // Its restore is not for this tab: the new tab asks for the mode.
         let _ = self.close_plan_review(pav, "clear_context");
     }
     pub(crate) fn approve_plan(&mut self) -> InputOutcome {
@@ -381,7 +381,7 @@ impl AgentView {
         })
     }
     /// A turn ended or was cancelled: dismiss the plan review it asked for, shown or parked. The restored review belongs
-    /// to no turn, so it stays with its notes and composer text until the user decides (R-451).
+    /// to no turn, so it stays with its notes and composer text until the user decides.
     pub(crate) fn dismiss_turn_plan_review(&mut self) {
         if !self
             .parked_plan_request
@@ -415,7 +415,7 @@ impl AgentView {
             None => InputOutcome::Action(Action::DrainQueue),
         }
     }
-    /// W-TUI-80: the tab leaves Plan. The mode to ask for again (it waits for its result like any loosening, R-140), or
+    /// W-TUI-80: the tab leaves Plan. The mode to ask for again (it waits for its result like any loosening), or
     /// `None` when the nudge's jump did not start this plan or the tab is no longer in Ask.
     pub(crate) fn take_permission_restore(
         &mut self,

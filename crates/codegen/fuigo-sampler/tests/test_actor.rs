@@ -28,9 +28,9 @@ use fuigo_sampling_types::{
 };
 use fuigo_test_support::{SseEvent, sse};
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Mock server harness
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 struct MockServer {
     addr: SocketAddr,
@@ -63,9 +63,9 @@ impl MockServer {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Config + request helpers
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 fn test_config(base_url: String, model: &str) -> SamplerConfig {
     SamplerConfig {
@@ -127,9 +127,9 @@ fn user_request(text: &str) -> ConversationRequest {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // SSE generators
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Render test-helper [`SseEvent`]s (optional `event:` name and `data:`) as axum SSE events for this file's router-based harness.
 fn sse_events_to_axum(events: Vec<SseEvent>) -> Vec<Event> {
@@ -160,9 +160,9 @@ fn text_chunk_event(content: &str, finish: bool) -> Event {
     Event::default().data(chunk.to_string())
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Actor lifecycle
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_then_active_count_zero_then_cancel_unknown_is_noop() {
@@ -174,9 +174,9 @@ async fn spawn_then_active_count_zero_then_cancel_unknown_is_noop() {
     assert_eq!(handle.active_count().await, 0);
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Submit + event flow
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submit_emits_started_first_token_channel_completed() {
@@ -305,9 +305,9 @@ async fn a_request_that_was_sent_and_not_refused_may_be_charged() {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // submit_and_collect
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submit_and_collect_returns_response() {
@@ -337,9 +337,9 @@ async fn submit_and_collect_returns_response() {
     assert_eq!(a.content.as_ref(), "collected response");
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Cancellation
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_in_flight_request_terminates_task() {
@@ -392,9 +392,9 @@ async fn cancel_in_flight_request_terminates_task() {
     server.shutdown();
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Concurrent requests
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_concurrent_requests_complete_with_correct_request_ids() {
@@ -450,9 +450,9 @@ async fn two_concurrent_requests_complete_with_correct_request_ids() {
     server.shutdown();
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Retry on transient transport error
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retries_on_500_then_succeeds() {
@@ -956,9 +956,9 @@ async fn connect_failure_does_not_emit_images_stripped() {
     );
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Rate limit exhausts threshold
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limit_exhausts_at_threshold_and_yields_failed() {
@@ -1140,9 +1140,9 @@ async fn u38_f6_a_failed_request_reports_every_wire_attempt() {
     assert_eq!(collected.attempts, 3);
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Auth error -> EmitToSession (immediate)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_401_emits_failed_immediately_no_retry() {
@@ -1191,9 +1191,9 @@ async fn auth_401_emits_failed_immediately_no_retry() {
     assert_eq!(counter.load(Ordering::SeqCst), 1, "no retries on 401");
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Anthropic Messages API: refusal stop_reason + mid-stream parse failure
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 fn messages_config(base_url: String) -> SamplerConfig {
     let mut cfg = test_config(base_url, "messages-compatible-model");
@@ -1353,9 +1353,9 @@ async fn messages_unparseable_event_is_fatal_without_retry() {
     assert_eq!(counter.load(Ordering::SeqCst), 1, "exactly one attempt");
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // UpdateConfig invalidates cache + applies to subsequent requests
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_config_changes_subsequent_request_model() {
@@ -1409,9 +1409,9 @@ async fn update_config_changes_subsequent_request_model() {
     );
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Responses doom-loop check signals
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 fn responses_config(base_url: String, doom_loop: Option<DoomLoopRecoveryPolicy>) -> SamplerConfig {
     let mut cfg = test_config(base_url, "test-model");
@@ -1623,9 +1623,9 @@ async fn responses_doom_loop_does_not_resample_after_output_when_retry_only_befo
     );
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Helpers for draining the event channel
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// A reasoning model that streams only reasoning (no text, no tool call) on every attempt.
 /// On the default budget this used to resend the byte-identical request 14 more times over ~5 minutes; it must now fail within seconds.
@@ -1915,9 +1915,9 @@ async fn await_event_matching(
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // P189 round 4 (M3): admission at the single dispatch point
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// A gate the test opens and closes, standing in for a session park.
 struct TestGate(tokio::sync::watch::Receiver<bool>);
@@ -2091,7 +2091,7 @@ impl fuigo_sampling_types::ExecutionAdmission for CountingAdmission {
     }
 }
 
-/// Grok r4 #7: a call held at the dispatch gate is not admitted yet, and one cancelled there never is: no call
+/// A call held at the dispatch gate is not admitted yet, and one cancelled there never is: no call
 /// slot is consumed by a cancel while parked. Admission happens once, after the gate opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_waiting_at_the_gate_is_not_admitted_until_it_dispatches() {
@@ -2192,7 +2192,7 @@ impl fuigo_sampling_types::ExecutionAdmission for SlowAdmission {
     }
 }
 
-/// Opus r1 #1: a call inside the durable admission write while the gate closes sends NOTHING until the gate
+/// A call inside the durable admission write while the gate closes sends NOTHING until the gate
 /// reopens (the gate is awaited again after `admit`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_inside_the_admission_write_when_the_gate_closes_sends_nothing() {
@@ -2266,9 +2266,9 @@ async fn a_call_cancelled_at_the_second_gate_refunds_its_slot() {
     );
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Think-only replies (ollama qwen3:8b, canary b20-12 / b20-15)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Captured from ollama: `reasoning` deltas only, then `finish_reason: "stop"`, no content, no tool calls.
 const B20_12: [&str; 3] = [
@@ -3111,9 +3111,9 @@ async fn empty_reasoning_content_does_not_hide_reasoning() {
     ));
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // FUIGO_MAX_RETRIES from the process env (Murage pins 3 on every bot turn)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 const MAX_RETRIES_ENV_CHILD: &str = "FUIGO_SAMPLER_MAX_RETRIES_ENV_CHILD";
 

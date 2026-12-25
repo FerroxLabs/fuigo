@@ -6278,7 +6278,7 @@ fn overlay_agents_modal_owns_esc_from_scrollback() {
         "closing /agents must leave the dashboard overlay attached",
     );
 }
-/// R-415: a saved side tab behind an unanswered question card must not dead-end Esc: park, then leave for the dashboard.
+/// A saved side tab behind an unanswered question card must not dead-end Esc: park, then leave for the dashboard.
 #[test]
 fn r415_saved_tab_and_question_card_esc_reaches_the_dashboard() {
     let (mut app, id) = neutral_overlay_app();
@@ -7128,9 +7128,9 @@ fn access_gate_screen_leaves_g_unbound() {
         InputOutcome::Action(Action::Logout)
     ));
 }
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 // Dashboard repaint gating: a tick requests a redraw exactly when the painted frame would change
-// ---------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------
 
 /// Paint the dashboard exactly as `AppView::draw` does (same `render_dashboard` call, same inputs) into a fresh buffer.
 /// Two consecutive paints that compare equal are what the terminal's cell diff would turn into zero bytes on the wire.
@@ -8146,7 +8146,7 @@ fn regression_r3_real_screen_changes_request_redraw() {
     }
 }
 
-/// R-321: marked repeats and presses without a reported release on a release-capable terminal never quit.
+/// Marked repeats and presses without a reported release on a release-capable terminal never quit.
 #[test]
 fn a_held_ctrl_c_never_quits() {
     use crossterm::event::{KeyEvent, KeyEventState};
@@ -8163,7 +8163,7 @@ fn a_held_ctrl_c_never_quits() {
         (KeyEventKind::Repeat, true),
         (KeyEventKind::Repeat, false),
         (KeyEventKind::Press, false),
-        // R-321: where releases are reported, a press with no release since the last one is the key still down
+        // Where releases are reported, a press with no release since the last one is the key still down
         (KeyEventKind::Press, true),
     ] {
         let mut app = test_app_with_agent();
@@ -8215,7 +8215,7 @@ fn a_held_ctrl_c_never_quits() {
     }
 }
 
-/// R-321: on an idle tab the first press asks to quit; where the terminal reports releases, the repeats of the held key
+/// On an idle tab the first press asks to quit; where the terminal reports releases, the repeats of the held key
 /// that arrive as presses (the first one after the keyboard's delay) do not confirm it, and a real second press does.
 #[test]
 fn a_held_ctrl_c_on_an_idle_tab_never_confirms_quit_where_releases_are_reported() {
@@ -8251,7 +8251,7 @@ fn a_held_ctrl_c_on_an_idle_tab_never_confirms_quit_where_releases_are_reported(
     ));
 }
 
-/// R-325: where releases are reported, a Ctrl+C that follows the last one by a second or more is a new press even if the
+/// Where releases are reported, a Ctrl+C that follows the last one by a second or more is a new press even if the
 /// release of the plain `c` never came (Ctrl lifted first). Failed before: every later Ctrl+C counted as the key still
 /// down, so Ctrl+C could never ask or confirm quit again.
 #[test]

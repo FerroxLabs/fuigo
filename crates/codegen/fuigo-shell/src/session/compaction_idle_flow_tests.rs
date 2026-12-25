@@ -510,7 +510,7 @@ async fn failed_idle_attempt_disables_idle_compaction_for_the_session() {
     .await;
 }
 
-/// R-428 (2): a failed idle pass-2 never falls into the single-pass summary; it is the failure that ends idle
+/// A failed idle pass-2 never falls into the single-pass summary; it is the failure that ends idle
 /// compaction for the session, and the NOTE₁ it paid for stays cached.
 #[tokio::test(flavor = "current_thread")]
 async fn failed_idle_pass2_makes_no_single_pass_request() {
@@ -780,7 +780,7 @@ fn shows_a_failure(updates: &[FuigoSessionUpdate]) -> bool {
     })
 }
 
-/// R-436 (1): the user's /compact (the `fuigo/compact_conversation` arm) cancels a running idle apply and waits for it,
+/// The user's /compact (the `fuigo/compact_conversation` arm) cancels a running idle apply and waits for it,
 /// then runs its own summary on the cached NOTE₁: it neither fails nor pays a single-pass summary because of idle work.
 #[tokio::test(flavor = "current_thread")]
 async fn a_user_compact_cancels_the_idle_apply_and_runs_on_note1() {
@@ -822,7 +822,7 @@ async fn a_user_compact_cancels_the_idle_apply_and_runs_on_note1() {
     .await;
 }
 
-/// R-436 (1): idle work never starts while another compaction runs.
+/// Idle work never starts while another compaction runs.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_work_never_starts_beside_a_running_compaction() {
     with_compaction_test(async {
@@ -851,7 +851,7 @@ async fn idle_work_never_starts_beside_a_running_compaction() {
     .await;
 }
 
-/// R-436 (3): the remote switch is read again when the idle timer fires and before the second pass, so turning it off
+/// The remote switch is read again when the idle timer fires and before the second pass, so turning it off
 /// reaches an open session: here while its pass-1 runs.
 #[tokio::test(flavor = "current_thread")]
 async fn the_remote_switch_off_reaches_an_open_session_before_the_second_pass() {
@@ -893,7 +893,7 @@ async fn the_remote_switch_off_reaches_an_open_session_before_the_second_pass() 
     .await;
 }
 
-/// R-436 (4): a commit the history moved on under (here a credential refresh during the apply), or a cached NOTE₁ that
+/// A commit the history moved on under (here a credential refresh during the apply), or a cached NOTE₁ that
 /// no longer matches, is Skipped: no failure line, idle compaction stays on.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_commit_or_a_stale_note1_is_skipped_not_failed() {
@@ -948,7 +948,7 @@ async fn a_stale_commit_or_a_stale_note1_is_skipped_not_failed() {
     .await;
 }
 
-/// R-436 (5): a turn start waits for a cancelled apply that does not unwind at most the bound, then goes on; the late
+/// A turn start waits for a cancelled apply that does not unwind at most the bound, then goes on; the late
 /// commit is refused and the history keeps the turn's prompt, uncompacted. The turn's own compaction gets a fresh token.
 #[tokio::test(flavor = "current_thread")]
 async fn the_turn_start_wait_is_bounded_and_a_late_commit_is_refused() {
@@ -1008,7 +1008,7 @@ async fn the_turn_start_wait_is_bounded_and_a_late_commit_is_refused() {
     .await;
 }
 
-/// R-436 (5): closing the session (the Shutdown arm calls `close_idle_compaction`) cancels a running apply, and no
+/// Closing the session (the Shutdown arm calls `close_idle_compaction`) cancels a running apply, and no
 /// attempt starts after it.
 #[tokio::test(flavor = "current_thread")]
 async fn session_close_cancels_the_idle_apply() {
@@ -1044,7 +1044,7 @@ async fn session_close_cancels_the_idle_apply() {
     .await;
 }
 
-/// R-436 (7): a turn that starts during pass-1 stops the second pass, also when it has already ended by then.
+/// A turn that starts during pass-1 stops the second pass, also when it has already ended by then.
 #[tokio::test(flavor = "current_thread")]
 async fn a_turn_that_started_and_ended_during_pass1_stops_the_second_pass() {
     with_compaction_test(async {
@@ -1078,7 +1078,7 @@ async fn a_turn_that_started_and_ended_during_pass1_stops_the_second_pass() {
     .await;
 }
 
-/// R-436 (8): the parked state is checked again before each model call and the commit: a park during pass-1 stops
+/// The parked state is checked again before each model call and the commit: a park during pass-1 stops
 /// the second pass.
 #[tokio::test(flavor = "current_thread")]
 async fn a_park_during_pass1_skips_the_second_pass() {

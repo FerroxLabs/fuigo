@@ -113,7 +113,7 @@ fn f1a_peer_messaging_and_dashboard_registry_default_on() {
     assert!(!pinned_off.value);
 }
 
-/// R-14: the dashboard key is not the cloud `[cli] session_registry` key: no `session_registry` feature row or env exists,
+/// The dashboard key is not the cloud `[cli] session_registry` key: no `session_registry` feature row or env exists,
 /// so neither key can read the other.
 #[test]
 fn r14_dashboard_registry_is_independent_of_the_cloud_session_registry_key() {
@@ -289,7 +289,7 @@ fn off_reason_names_the_setting_that_turned_it_off() {
     );
 }
 
-/// P183 round 5: fuigo-config refuses an admin requirements layer whose registry feature pin is not a bool, from its own list
+/// Fuigo-config refuses an admin requirements layer whose registry feature pin is not a bool, from its own list
 /// (it cannot depend on this crate). Every registry key must be on that list, or a mistyped pin would be silently ignored.
 #[test]
 fn every_registry_feature_is_a_requirements_bool_pin_p183r5() {

@@ -4,7 +4,7 @@ use toml::Value as TomlValue;
 /// Env override for the full crash-handler install gate.
 pub(crate) const ENV_CRASH_HANDLER: &str = "FUIGO_CRASH_HANDLER";
 
-/// The requirements tier of the gate. P183 round 8: an admin policy file that is broken with no validated copy could have
+/// The requirements tier of the gate. an admin policy file that is broken with no validated copy could have
 /// turned crash reporting off, so it is off (`false` at the highest tier); the old `.ok()` read it as "no policy" and left the default on.
 fn crash_handler_requirements_tier(v: Option<&TomlValue>) -> Option<bool> {
     if !fuigo_config::broken_admin_files().is_empty() {

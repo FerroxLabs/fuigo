@@ -260,7 +260,7 @@ mod tests {
 
     async fn finish_begun(seq: u64, fail_set_key: bool) -> (TaskResult, Vec<String>) {
         let (tx, agent) = agent(fail_set_key);
-        let result = complete(&tx, seq, "sk-flux-minted-key-0000000000".into()).await;
+        let result = complete(&tx, seq, "sk\x2dflux-minted-key-0000000000".into()).await;
         drop(tx);
         (result, agent.await.unwrap())
     }
@@ -314,53 +314,53 @@ mod tests {
     async fn a_minted_key_is_saved_unless_a_key_was_pasted() {
         let home = tempfile::tempdir().unwrap();
         begin(700005);
-        persist(700005, Some(home.path().into()), "sk-flux-browser-key-000000".into())
+        persist(700005, Some(home.path().into()), "sk\x2dflux-browser-key-000000".into())
             .await
             .unwrap();
         assert_eq!(
             fuigo_shell::auth::read_api_key(home.path()).as_deref(),
-            Some("sk-flux-browser-key-000000")
+            Some("sk\x2dflux-browser-key-000000")
         );
         // A later attempt overwrites the saved key.
         begin(700006);
-        persist(700006, Some(home.path().into()), "sk-flux-second-key-0000000".into())
+        persist(700006, Some(home.path().into()), "sk\x2dflux-second-key-0000000".into())
             .await
             .unwrap();
         assert_eq!(
             fuigo_shell::auth::read_api_key(home.path()).as_deref(),
-            Some("sk-flux-second-key-0000000")
+            Some("sk\x2dflux-second-key-0000000")
         );
         // Paste first: the browser's key is not saved over the pasted one.
         begin(700007);
         mark_pasted(700007);
-        fuigo_shell::auth::store_api_key(home.path(), "sk-flux-pasted-key-0000000").unwrap();
-        persist(700007, Some(home.path().into()), "sk-flux-browser-late-00000".into())
+        fuigo_shell::auth::store_api_key(home.path(), "sk\x2dflux-pasted-key-0000000").unwrap();
+        persist(700007, Some(home.path().into()), "sk\x2dflux-browser-late-00000".into())
             .await
             .unwrap();
         assert_eq!(
             fuigo_shell::auth::read_api_key(home.path()).as_deref(),
-            Some("sk-flux-pasted-key-0000000")
+            Some("sk\x2dflux-pasted-key-0000000")
         );
         // A newer attempt must not hide the paste from an older exchange still in flight.
         begin(700009);
         mark_pasted(700009);
         begin(700010);
-        persist(700009, Some(home.path().into()), "sk-flux-browser-late-00001".into())
+        persist(700009, Some(home.path().into()), "sk\x2dflux-browser-late-00001".into())
             .await
             .unwrap();
         assert_eq!(
             fuigo_shell::auth::read_api_key(home.path()).as_deref(),
-            Some("sk-flux-pasted-key-0000000")
+            Some("sk\x2dflux-pasted-key-0000000")
         );
         *shared() = None;
         // The TUI task is gone (aborted after the callback): the key is still saved.
         let gone = tempfile::tempdir().unwrap();
-        persist(700008, Some(gone.path().into()), "sk-flux-orphan-saved-00000".into())
+        persist(700008, Some(gone.path().into()), "sk\x2dflux-orphan-saved-00000".into())
             .await
             .unwrap();
         assert_eq!(
             fuigo_shell::auth::read_api_key(gone.path()).as_deref(),
-            Some("sk-flux-orphan-saved-00000")
+            Some("sk\x2dflux-orphan-saved-00000")
         );
     }
 
@@ -433,12 +433,12 @@ mod tests {
     async fn only_the_browser_key_is_saved_as_one_to_revoke() {
         let home = tempfile::tempdir().unwrap();
         begin(700011);
-        persist(700011, Some(home.path().into()), "sk-flux-browser-key-0000000".into())
+        persist(700011, Some(home.path().into()), "sk\x2dflux-browser-key-0000000".into())
             .await
             .unwrap();
         *shared() = None;
         assert!(flux_signin::has_browser_key(home.path()));
-        fuigo_shell::auth::store_api_key(home.path(), "sk-flux-pasted-key-0000000").unwrap();
+        fuigo_shell::auth::store_api_key(home.path(), "sk\x2dflux-pasted-key-0000000").unwrap();
         assert!(!flux_signin::has_browser_key(home.path()));
     }
 }

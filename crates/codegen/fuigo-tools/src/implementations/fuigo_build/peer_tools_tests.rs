@@ -297,7 +297,7 @@ async fn p11_unavailable_with_a_watch_says_an_older_receiver_cannot_watch() {
     assert_eq!(out, "Refused by the receiver: unavailable.");
 }
 
-/// R-14: the three peer tool descriptions cost every session, so they stay within 400 tokens (about 4 characters each),
+/// The three peer tool descriptions cost every session, so they stay within 400 tokens (about 4 characters each),
 /// and the untrusted-data rule is stated once, in `send_message`.
 #[test]
 fn r14_peer_tool_descriptions_fit_400_tokens() {

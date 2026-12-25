@@ -589,7 +589,7 @@ impl McpServerConfig {
         let label = format!("MCP server `{name}`");
         let mut refused =
             fuigo_config::key_naming::refuse_key_references_in_server_json(&mut json, &label);
-        // P136 (Astra r1 #3): text that only became the key's VALUE on expansion (a persisted `${SWITCH:-$}{FUIGO_API_KEY}`
+        // P136: text that only became the key's VALUE on expansion (a persisted `${SWITCH:-$}{FUIGO_API_KEY}`
         // loaded while the key is exported) holds no reference: remove the value too.
         refused.extend(fuigo_config::key_naming::refuse_key_values_in_server_json(
             &mut json, &label,
@@ -875,7 +875,7 @@ impl McpServerConfig {
         Ok(Some(bearer_token_file_meta(file)))
     }
 
-    /// The credential the variable `var` names, as this definition may have it (P136, Astra r3 #1). Every place a
+    /// The credential the variable `var` names, as this definition may have it. Every place a
     /// definition's own field becomes a credential (`bearer_token_env_var`, both OAuth client-secret variables) reads
     /// it through here. A definition from a source that may not name the saved API key (`untrusted_source`) never
     /// gets the key: not by its name (also after any later `$VAR` expansion of the selector, which ran before this
@@ -1336,7 +1336,7 @@ mod p70_redacted_debug {
         }
     }
 
-    /// P70a (Astra r3, r4): `bearer_token_env_var` and both OAuth client-secret variables resolve through the
+    /// P70a (r4): `bearer_token_env_var` and both OAuth client-secret variables resolve through the
     /// installed resolver, so the shell can answer `FUIGO_API_KEY` from the key it holds in memory (it is no longer
     /// copied into the environment). The variable is set nowhere in the environment, so only the resolver can supply
     /// the value.
@@ -1420,7 +1420,7 @@ mod p70_redacted_debug {
         );
     }
 
-    /// P70 (Astra r1): MCP server env values, args and headers routinely carry API keys.
+    /// P70: MCP server env values, args and headers routinely carry API keys.
     #[test]
     fn mcp_transport_debug_redacts_env_args_and_headers() {
         let stdio = McpServerTransportConfig::Stdio {

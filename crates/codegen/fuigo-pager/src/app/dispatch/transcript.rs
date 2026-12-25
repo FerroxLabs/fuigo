@@ -831,7 +831,7 @@ pub(super) fn open_held_mcp_question(
 }
 
 /// MC-03: turn on each approved held server through `fuigo/mcp/toggle` with the digest the question showed, so the shell
-/// approves exactly that definition (a later one stays held; review Astra confirm H1).
+/// approves exactly that definition.
 pub(super) fn dispatch_mcp_held_answered(
     app: &mut AppView,
     approve: Vec<(String, String)>,

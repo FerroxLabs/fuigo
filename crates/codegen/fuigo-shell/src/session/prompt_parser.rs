@@ -142,7 +142,7 @@ pub(crate) async fn parse_prompt_with_skills(
         let Some(mut file_ref) = FileReference::parse(&token) else {
             continue;
         };
-        // Unix: `HOME`, or the user database's home looked up off this task and bounded (Grok round-4 H). Windows:
+        // Unix: `HOME`, or the user database's home looked up off this task and bounded. Windows:
         // the profile home 1.0.50 used (`USERPROFILE`, round-5 L5).
         #[cfg(unix)]
         let home = fuigo_workspace::permission::tilde_home_bounded().await;

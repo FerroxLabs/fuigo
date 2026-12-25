@@ -1,7 +1,7 @@
 # 1.0.47 S2 (SL-06) design §3 E2: every call of a root producer, keyed "<file> <enclosing fn> <producer> <ordinal>".
 # Classes: writer (the path goes to a SessionWriter/EventWriter), at-rest (written through fuigo_secrets::at_rest),
 # verbatim:RewindStore | verbatim:PermissionGrants (the two verbatim reasons), read-only (resolves, lists, compares or
-# hands the path to a writer elsewhere), media (byte-exact image assets, Astra r2 N3), outside-roots.
+# hands the path to a writer elsewhere), media (byte-exact image assets), outside-roots.
 # scripts/ci/at-rest-roots.py fails on a call missing here, a listed call that no longer exists, and a raw write in a
 # classified function that is not through the layer.
 # Worktree ownership uses the existing SQLite registry, outside the session and log roots.

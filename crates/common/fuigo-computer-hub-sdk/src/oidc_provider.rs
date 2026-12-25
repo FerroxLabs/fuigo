@@ -714,7 +714,7 @@ mod tests {
         );
     }
 
-    /// CB-3 (Astra r1): an allowed token endpoint that answers 307/308 to another origin
+    /// CB-3: an allowed token endpoint that answers 307/308 to another origin
     /// must not get the refresh-token form replayed there by the SDK's default client.
     #[tokio::test]
     async fn default_client_never_follows_the_token_endpoint_off_its_origin() {

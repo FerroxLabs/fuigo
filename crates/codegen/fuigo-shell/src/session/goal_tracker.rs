@@ -343,7 +343,7 @@ fn append_reports(out: &mut impl std::io::Write, reports: Vec<((u32, u32), PathB
     for (_, report) in reports {
         let name = report.file_name().unwrap_or_default().to_string_lossy();
         let header = format!("\n\n---\n## Inlined skeptic report: {name}\n\n");
-        // One no-follow, non-blocking open decides everything (audit S12-F3): a symlink is refused (ELOOP), a FIFO
+        // One no-follow, non-blocking open decides everything: a symlink is refused (ELOOP), a FIFO
         // opens at once and fails the regular-file check, and the size comes from the opened file, not an earlier stat.
         let Some(file) = open_report_no_follow(&report) else {
             continue;

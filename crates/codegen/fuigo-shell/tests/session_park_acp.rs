@@ -749,7 +749,7 @@ fn client_terminal(msg: &Value) -> fuigo_test_support::acp_client::RawReply {
     }
 }
 
-/// Astra r1 #3/#10 (circular wait): with a client terminal running a background command, a park must not
+/// With a client terminal running a background command, a park must not
 /// wait on its own hold. Counting the running tasks asks the client (`terminal/output`); asked after the park
 /// completed, that request is held until the unpark and the park never replies. A second park reports the
 /// count recorded at the ack without asking again.

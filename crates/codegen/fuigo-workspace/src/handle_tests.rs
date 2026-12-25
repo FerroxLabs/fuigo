@@ -5759,7 +5759,7 @@ async fn a_configured_agent_id_header_is_never_forwarded() {
     third_task.abort();
     app_task.abort();
 }
-/// P91 R5 through the production start path (Astra r1 #8): a server designated
+/// P91 R5 through the production start path: a server designated
 /// first-party by NAME but addressed by a non-loopback URL never receives the
 /// agent-id header. The URL uses `0.0.0.0`, which `is_loopback_http_url` rejects
 /// but which the Linux kernel routes to the loopback listener, so a name-only
@@ -9443,7 +9443,7 @@ async fn cancel_tool_call_leaves_parallel_calls_active() {
         "another session is untouched"
     );
 }
-/// R-145(4): a hub call in a session whose backend keeps a persistent shell is judged where that shell starts it: a
+/// A hub call in a session whose backend keeps a persistent shell is judged where that shell starts it: a
 /// `cd` into another session's folder in one call, then a relative `rm` in the next, asks (always-approve on, no hub
 /// prompt here, so it is refused); the same `rm` in a project folder runs.
 #[cfg(unix)]
@@ -9545,6 +9545,15 @@ async fn a_path_under_the_root_in_another_case_is_inside_on_windows() {
         )
         .await
         .is_err()
+    );
+    // Refused by its spelling, before anything looks the server up.
+    let share = r"\\server.invalid\share\a.txt";
+    let refused = WorkspaceHandle::resolve_path_within_root(share, root.path(), &canonical_root)
+        .await
+        .expect_err("a network path is outside");
+    assert!(
+        refused.to_string().contains("escapes workspace root"),
+        "{refused}"
     );
 }
 /// An ended session stays published until its final status reached the hub, even when every send of a cycle failed.

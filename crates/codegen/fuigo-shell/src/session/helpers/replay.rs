@@ -1944,7 +1944,7 @@ mod tests {
         );
     }
 
-    /// Astra r1 (HIGH): a rewind marker that abandons a loaded checkpoint exposes the base below it again. When that
+    /// A rewind marker that abandons a loaded checkpoint exposes the base below it again. When that
     /// older checkpoint is missing the replay must fail on it, not succeed with the abandoned checkpoint's summary.
     #[test]
     fn a_marker_that_abandons_a_loaded_checkpoint_needs_the_missing_base_below_it() {
@@ -2042,7 +2042,7 @@ mod tests {
         assert_eq!(2, result.prompt_index_reached);
     }
 
-    /// Astra r2 (MEDIUM): a loaded checkpoint keeps the conversation it replaced only when a later rewind marker can
+    /// A loaded checkpoint keeps the conversation it replaced only when a later rewind marker can
     /// still abandon it, so a transcript without rewinds holds one conversation, not every checkpoint's.
     #[test]
     fn abandon_floors_are_the_lowest_later_marker_target() {

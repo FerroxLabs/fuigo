@@ -193,7 +193,7 @@ fn ik_proof_code_and_confirmation() {
     assert!(devices.devices()[0].x25519_pub == phone.public());
     let id = crate::phone::keys::key_id(&phone.public());
     assert!(devices.paired_key(sub, &id, &counters, &host) == Some(phone.public()));
-    // R-396(2): the confirmation is bound to this machine's key; another host key cannot use the row.
+    // The confirmation is bound to this machine's key; another host key cannot use the row.
     let other = StaticKey::from_bytes(seed("other-host"));
     assert!(devices.paired_key(sub, &id, &counters, &other).is_none());
 }

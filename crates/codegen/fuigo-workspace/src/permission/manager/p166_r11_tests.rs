@@ -1,4 +1,4 @@
-//! P166 round 11 (Grok r10). Fail-closed class rules: scp/rsync destinations (rule 1), tilde words (rule 2), git
+//! P166 round 11. Fail-closed class rules: scp/rsync destinations (rule 1), tilde words (rule 2), git
 //! configuration that runs commands (rule 3), variables the checker already knows (rule 4). Rows are
 //! `(command, blocked)`: `blocked` means the protected floor must fire, `false` that it stays silent.
 

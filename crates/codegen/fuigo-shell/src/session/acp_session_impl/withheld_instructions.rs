@@ -208,7 +208,7 @@ impl SessionActor {
         #[cfg(test)]
         REDISCOVERY_PROBE.with(|probe| probe.applied.set(probe.applied.get() + 1));
 
-        // R-92(D): concise mode sends no touch reminders, so the files the grant left out are listed by path now, in the
+        // Concise mode sends no touch reminders, so the files the grant left out are listed by path now, in the
         // block a trusted start puts in the first message (its agent-fetched rules too, which no touch would list).
         let bridge = self.agent.borrow().tool_bridge().clone();
         let listing = if fuigo_agent::builder::reminders_enabled(&bridge).await {
@@ -302,7 +302,7 @@ impl SessionActor {
             fuigo_agent::builder::reminders_enabled(&bridge).await,
         )
         .await;
-        // R-68, R-81(1): text written since the session began is never sent; the touch tracker announces it by path.
+        // Text written since the session began is never sent; the touch tracker announces it by path.
         let cutoffs = fuigo_agent::prompt::agents_md::rule_cutoffs(
             self.rebuild_spec.rule_cutoffs.rules,
             self.rebuild_spec
@@ -314,7 +314,7 @@ impl SessionActor {
         );
         let dropped =
             fuigo_agent::prompt::agents_md::drop_written_since(&mut startup, cutoffs.clone());
-        // Seed the touch tracker as a trusted start does (R-62): discovery root, held rules and the session start. The
+        // Seed the touch tracker as a trusted start does: discovery root, held rules and the session start. The
         // first message listed none of the agent-fetched rules, so the next touch lists them.
         let mut seed = fuigo_agent::builder::instruction_seed(
             startup.held,

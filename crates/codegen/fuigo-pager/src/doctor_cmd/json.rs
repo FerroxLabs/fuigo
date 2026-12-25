@@ -31,7 +31,7 @@ struct JsonReport<'a> {
     findings: Vec<JsonFinding<'a>>,
     probe_notes: Vec<JsonProbeNote<'a>>,
     counts: JsonCounts,
-    /// R-19: sandbox config problems; omitted when empty so the pinned contract holds for clean configs.
+    /// Sandbox config problems; omitted when empty so the pinned contract holds for clean configs.
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     sandbox_warnings: &'a [String],
 }

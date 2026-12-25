@@ -1039,7 +1039,7 @@ enum ForkFollowup {
     FailedHookNote,
 }
 
-/// R-422: a fork skill's nested Task yields a follow-up (an extracted image or a hook note). It is stored after every
+/// A fork skill's nested Task yields a follow-up (an extracted image or a hook note). It is stored after every
 /// result of the outer batch, so each call keeps its one real result directly after the assistant item, and the next
 /// request carries no synthetic "cancelled by the user" result.
 fn check_fork_followup_order(followup: ForkFollowup, parallel: bool) {

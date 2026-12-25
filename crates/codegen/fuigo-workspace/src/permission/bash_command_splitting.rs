@@ -604,7 +604,7 @@ pub(crate) fn strip_wrapper_command(cmd: &[String]) -> Option<&[String]> {
     Some(inner)
 }
 
-/// u35 r3 (Astra r2 H4): the index after a wrapper's options, recognising only the exact spellings given: a flag in
+/// u35 r3: the index after a wrapper's options, recognising only the exact spellings given: a flag in
 /// `flags`, or an option in `valued` with its value attached (`-k5`, `--signal=TERM`) or as the next word. `--` ends
 /// the options. Any other option (an abbreviation such as `--sig`, or one not modelled) is `None`, so the wrapper is
 /// not peeled and the normaliser fails closed instead of reading the option's value as the program.
@@ -848,7 +848,7 @@ pub(crate) fn normalize_command_words(words: &[String]) -> NormalizedCommandPeel
     if !ambiguous && !has_split_string && !env_options_uncertain {
         // Remaining peelable head after the budget is unmodeled, so fail closed
         let still_wrapper = is_wrapper_command(current) && strip_wrapper_command(current).is_some();
-        // u35 r3 (Astra r2 H4): a wrapper with arguments whose options are not modelled cannot be peeled, so the program
+        // u35 r3: a wrapper with arguments whose options are not modelled cannot be peeled, so the program
         // it runs is unknown (bare `env` and its options are judged by the env scan and the exec-surface check).
         let unpeelable_wrapper = is_wrapper_command(current)
             && current.len() > 1
@@ -882,7 +882,7 @@ enum TransparentStrip<'a> {
     Ambiguous,
 }
 
-/// u35 r3 (Astra r2 Critical): one peel layer for scans that must visit every wrapper in a chain: a canonical wrapper
+/// u35 r3: one peel layer for scans that must visit every wrapper in a chain: a canonical wrapper
 /// ([`strip_wrapper_command`]) or a transparent prefix (`command`, `builtin`, `exec`, `nohup`, `time`, ...). `None`
 /// when the head is neither or cannot be peeled.
 pub(crate) fn peel_one_wrapper_layer(cmd: &[String]) -> Option<&[String]> {

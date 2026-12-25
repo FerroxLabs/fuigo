@@ -47,7 +47,7 @@ impl GitInvocation {
                 fuigo_tty_utils::git_command_plugins_in(dir).map_err(|e| e.to_string())?
             }
         };
-        // Marketplace sync only ever needs the plain transports (audit S7-F6).
+        // Marketplace sync only ever needs the plain transports.
         fuigo_agent::plugins::git_install::restrict_git_protocols(&mut cmd);
         Ok(cmd)
     }
@@ -812,7 +812,7 @@ mod tests {
     use super::*;
 
     /// Marketplace sync refuses a helper-transport `remote_url` at run time for both invocation kinds
-    /// (audit S7-F6).
+    /// .
     #[test]
     fn ext_transport_remote_is_refused_end_to_end() {
         let dir = tempfile::tempdir().unwrap();

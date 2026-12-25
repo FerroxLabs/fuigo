@@ -1906,7 +1906,7 @@ fn p30_masked_or_empty_npm_root_is_not_usable() {
 // create_temp_npmrc — also env-var based (NPM_TOKEN), must run serially.
 // ──────────────────────────────────────────────────────────────────────
 
-/// P145 (Astra r1 #4): the token file is removed when its guard drops, so a cancelled npm call cannot leave it behind.
+/// P145: the token file is removed when its guard drops, so a cancelled npm call cannot leave it behind.
 #[test]
 #[serial_test::serial]
 fn p145_temp_npmrc_is_removed_when_its_guard_drops() {
@@ -2346,34 +2346,56 @@ async fn test_windows_replace_exe_no_filename_returns_err() {
     assert!(format!("{err:#}").contains("no filename"), "error: {err:#}");
 }
 
+/// A program that runs until dropped, from a copy at `path`. Windows lets a file that is merely open be replaced, so only
+/// a running program shows what an update of a running Fuigo does.
+#[cfg(windows)]
+struct Running(std::process::Child, Vec<u8>);
+
+#[cfg(windows)]
+impl Running {
+    fn start(path: &std::path::Path) -> Self {
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let ping = std::path::Path::new(&system)
+            .join("System32")
+            .join("ping.exe");
+        let image = std::fs::read(ping).unwrap();
+        std::fs::write(path, &image).unwrap();
+        #[allow(clippy::disallowed_methods)] // test-owned child, ended in Drop
+        let child = std::process::Command::new(path)
+            .args(["-n", "120", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self(child, image)
+    }
+
+    fn assert_still_at(&mut self, path: &std::path::Path) {
+        assert!(self.0.try_wait().unwrap().is_none(), "the program ended");
+        assert!(std::fs::read(path).unwrap() == self.1, "{}", path.display());
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn test_windows_replace_exe_locked_file_renames_aside() {
-    // Simulate a running .exe: blocks writes but allows rename.
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_READ: u32 = 0x00000001;
-    const FILE_SHARE_DELETE: u32 = 0x00000004;
-
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("new.exe");
     std::fs::write(&src, "updated binary").unwrap();
     let dest = dir.path().join("fuigo.exe");
-    std::fs::write(&dest, "running binary").unwrap();
-
-    let _lock = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-        .open(&dest)
-        .unwrap();
+    let mut running = Running::start(&dest);
 
     windows_replace_exe(&src, &dest).await.unwrap();
 
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "updated binary");
-
-    let old = dir.path().join("fuigo.exe.old");
-    assert!(old.exists(), ".old must exist after rename fallback");
-    drop(_lock);
-    assert_eq!(std::fs::read_to_string(&old).unwrap(), "running binary");
+    running.assert_still_at(&dir.path().join("fuigo.exe.old"));
 }
 
 #[cfg(windows)]
@@ -2450,39 +2472,18 @@ async fn test_windows_replace_exe_empty_binary() {
 async fn test_windows_replace_exe_locked_stale_old_does_not_block_update() {
     // A leftover .old can still be a running image (the session live during the previous update), which cannot be deleted
     // The rename must divert to a unique aside instead of failing on the locked name
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_READ: u32 = 0x00000001;
-    const FILE_SHARE_DELETE: u32 = 0x00000004;
-
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("new.exe");
     std::fs::write(&src, "updated binary").unwrap();
     let dest = dir.path().join("fuigo.exe");
-    std::fs::write(&dest, "running binary").unwrap();
+    let mut running = Running::start(&dest);
     let old = dir.path().join("fuigo.exe.old");
-    std::fs::write(&old, "previous binary").unwrap();
-
-    // No FILE_SHARE_DELETE: .old cannot be deleted or rename-replaced.
-    let _old_lock = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(&old)
-        .unwrap();
-    // Dest locked like a running exe: blocks writes but allows rename.
-    let _dest_lock = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-        .open(&dest)
-        .unwrap();
+    let mut previous = Running::start(&old);
 
     windows_replace_exe(&src, &dest).await.unwrap();
 
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "updated binary");
-    assert_eq!(
-        std::fs::read_to_string(&old).unwrap(),
-        "previous binary",
-        "locked .old must be left in place"
-    );
+    previous.assert_still_at(&old);
     let asides: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -2497,10 +2498,7 @@ async fn test_windows_replace_exe_locked_stale_old_does_not_block_update() {
         1,
         "dest must be renamed to a unique aside: {asides:?}"
     );
-    assert_eq!(
-        std::fs::read_to_string(&asides[0]).unwrap(),
-        "running binary"
-    );
+    running.assert_still_at(&asides[0]);
 }
 
 #[cfg(windows)]
@@ -2847,7 +2845,7 @@ async fn smoke_test_of_a_missing_binary_is_a_latching_spawn_failure() {
     assert!(err.latches_start_failure());
 }
 
-/// audit S8-F12: two builds of equal size are not "the same file".
+/// Two builds of equal size are not "the same file".
 #[test]
 fn s8_f12_same_file_content_compares_bytes_not_just_length() {
     let dir = std::env::temp_dir().join(format!("s8f12-same-{}", std::process::id()));
@@ -2872,7 +2870,7 @@ fn s8_f12_same_file_content_compares_bytes_not_just_length() {
     assert!(!missing);
 }
 
-/// audit S8-F12: a completions destination that is a symlink is not written through.
+/// A completions destination that is a symlink is not written through.
 #[cfg(unix)]
 #[tokio::test]
 async fn s8_f12_completion_write_does_not_follow_a_symlink() {
@@ -2990,7 +2988,7 @@ async fn l24_a_missing_digest_error_names_the_file_to_publish() {
     assert!(msg.contains("RELEASE.md"), "{msg}");
 }
 
-/// R-96 (1): under a group-writable umask the staging dir is still `0700`, and a group-writable parent of ours is
+/// Under a group-writable umask the staging dir is still `0700`, and a group-writable parent of ours is
 /// tightened. The check runs in a child test process so the umask never leaks into parallel tests.
 #[cfg(unix)]
 #[test]
@@ -3052,7 +3050,7 @@ fn r96_root_may_stage_under_a_parent_it_does_not_own() {
     assert!(err.to_string().contains("not owned by you"), "{err}");
 }
 
-/// R-96 (1)(2): a taken staging name (a leftover dir, a file, or a planted symlink) is skipped, never used or
+/// A taken staging name (a leftover dir, a file, or a planted symlink) is skipped, never used or
 /// deleted, and the next free name is created instead of failing the update.
 #[cfg(unix)]
 #[tokio::test]

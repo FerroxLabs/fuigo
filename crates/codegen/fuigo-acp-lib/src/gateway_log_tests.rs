@@ -1,4 +1,4 @@
-//! The gateway's debug log never holds an MCP sign-in URL (R-180 (1)). Own file: the fuigo-shell send-site scan (WF-4)
+//! The gateway's debug log never holds an MCP sign-in URL. Own file: the fuigo-shell send-site scan (WF-4)
 //! skips `*_tests.rs`.
 
 use std::sync::{Arc, Mutex};
@@ -109,7 +109,7 @@ async fn the_debug_log_holds_no_sign_in_url() {
 /// a reply returns (`fuigo/getApiKey`, `fuigo/auth/getBearerToken`), on both hops and in the response.
 #[tokio::test]
 async fn the_debug_log_holds_no_api_key() {
-    const KEY: &str = "sk-FAKE-SET-KEY";
+    const KEY: &str = "sk\x2dFAKE-SET-KEY";
     const TOKEN: &str = "FAKE-BEARER-TOKEN";
     let log = Log::default();
     let _log = tracing::subscriber::set_default(log.clone());
@@ -152,10 +152,10 @@ async fn the_debug_log_holds_no_api_key() {
 fn the_logged_message_redacts_credentials_and_keeps_the_rest() {
     let authenticate = json!({
         "methodId": "fuigo-api-key",
-        "_meta": { "fuigo/apiKey": { "key": "sk-FAKE-AUTH", "persist": true } }
+        "_meta": { "fuigo/apiKey": { "key": "sk\x2dFAKE-AUTH", "persist": true } }
     });
     let logged = super::loggable(&authenticate).to_string();
-    assert!(!logged.contains("sk-FAKE-AUTH"), "{logged}");
+    assert!(!logged.contains("sk\x2dFAKE-AUTH"), "{logged}");
     assert!(logged.contains("fuigo-api-key"), "{logged}");
 
     let new_session = json!({

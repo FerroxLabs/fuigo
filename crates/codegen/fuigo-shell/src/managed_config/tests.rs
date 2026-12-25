@@ -819,7 +819,7 @@ fn a_policy_file_fuigo_did_not_sync_is_moved_aside_not_deleted() {
         "a synced copy is Fuigo's and gets no backup"
     );
 
-    // Astra r2: a marker whose sync did not serve the file, or a corrupt one, is no record of writing it.
+    // A marker whose sync did not serve the file, or a corrupt one, is no record of writing it.
     for marker in [
         r#"{"had_managed_config":true,"had_requirements":false}"#,
         "not json",
@@ -917,7 +917,7 @@ fn the_first_sync_moves_a_users_own_file_aside_before_writing() {
     assert_eq!(kept, vec!["# hand-written p147\n".to_owned()]);
 }
 
-/// P147 (Astra r1): only a regular marker file is a record of a sync; a directory squatting at the marker path does
+/// P147: only a regular marker file is a record of a sync; a directory squatting at the marker path does
 /// not stop the backup. And the backup is a copy: when the served set withdraws the file, the apply still reports the
 /// removal as a change.
 #[test]

@@ -307,7 +307,7 @@ fn write_store_to(path: &Path, auth_store: &AuthStore) -> std::io::Result<()> {
 }
 
 /// Serialize `auth_store` to a temp file that must not exist yet: created exclusively and without following a symlink
-/// (audit S1-F7), and a failed owner-only tighten is an error, so the caller discards the file instead of publishing
+/// and a failed owner-only tighten is an error, so the caller discards the file instead of publishing
 /// token bytes that other accounts may read.
 fn write_store_to_new(path: &Path, auth_store: &AuthStore) -> std::io::Result<()> {
     write_store_impl(path, auth_store, true)
@@ -419,7 +419,7 @@ fn write_auth_json_atomic(auth_file: &Path, auth_store: &AuthStore) -> std::io::
     let mut tmp_reclaim = TmpReclaim(Some(&tmp));
 
     write_store_to_new(&tmp, auth_store)?;
-    // `std::fs::rename` replaces an existing file on every platform: never delete `auth_file` first (audit S1-F8), or a
+    // `std::fs::rename` replaces an existing file on every platform: never delete `auth_file` first, or a
     // crash between the two calls leaves no login. If Windows refuses the replace (a reader holds the file open without
     // delete sharing), fall back to the in-place writer, which keeps the old bytes until it rewrites them.
     let renamed = std::fs::rename(&tmp, auth_file);
@@ -666,7 +666,7 @@ fn clear_api_key_locked(path: &Path, _flock: &AuthFileLock) -> std::io::Result<(
         Err(e) => return Err(e),
     };
     map.remove(API_KEY_SCOPE);
-    // Written even when empty: a deleted file would read as a disk glitch and hide an earlier sign-out (R-96).
+    // Written even when empty: a deleted file would read as a disk glitch and hide an earlier sign-out.
     write_auth_json(path, &map)
 }
 
@@ -674,7 +674,7 @@ fn clear_api_key_locked(path: &Path, _flock: &AuthFileLock) -> std::io::Result<(
 /// Fuigo process is never pulled out from under it.
 const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// On logout: delete the credential copies next to `auth_file` that no other path removes (audit S1-F6): corrupt
+/// On logout: delete the credential copies next to `auth_file` that no other path removes: corrupt
 /// backups (`<name>.corrupt.*`) and temp files a crash left behind (`<stem>.json.*.tmp`, older than
 /// [`STALE_TMP_AGE`]). Best-effort: a failure is logged and never fails the logout.
 #[allow(

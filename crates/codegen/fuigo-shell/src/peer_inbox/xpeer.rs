@@ -61,7 +61,7 @@ pub(crate) struct Route {
     serving: std::sync::OnceLock<Arc<dyn Exchange>>,
     /// Set when the route lives in a leader-mode pager's serving directory: grant changes go to the leader.
     forward: std::sync::OnceLock<std::sync::Weak<Serving>>,
-    /// The pin reread from the store, set by the link (R-457 (3)): a revoke or choice-off counts at the next decision.
+    /// The pin reread from the store, set by the link: a revoke or choice-off counts at the next decision.
     recheck: std::sync::OnceLock<Recheck>,
     pub(super) listing: tokio::sync::Semaphore,
 }
@@ -311,7 +311,7 @@ impl RemoteMessage {
     }
 
     /// The grant at a decision (admission, release, queue commit): reread from the store first, so a revoke or a
-    /// choice turned off takes effect now, not at the link's next 5 s reread (R-457 (3), §2.2).
+    /// choice turned off takes effect now, not at the link's next 5 s reread (§2.2).
     pub(crate) fn current(&self) -> Option<MachineGrant> {
         self.route.rechecked(&self.origin)
     }
@@ -570,7 +570,7 @@ impl Handoff {
 }
 
 /// The leader installs (or, for an origin it already holds, refreshes) the serving pager's route with the grant it
-/// just checked (R-459 (2)); `None` ends it.
+/// just checked; `None` ends it.
 pub(crate) fn serve_route(
     dir: &super::directory::PeerDirectory,
     origin: VerifiedOrigin,
@@ -742,7 +742,7 @@ pub(super) async fn forward_inbound(
         .await
         .ok()
         .and_then(Result::ok);
-    // R-462 (a): a Send the leader took and never answered (timeout, lost connection) may have been committed there:
+    // A Send the leader took and never answered (timeout, lost connection) may have been committed there:
     // uncertain, never "not accepted". One never handed on is refused explicitly (`refuse_unsent`).
     Some(answered.or_else(|| {
         matches!(op, Op::Send { .. }).then_some(Reply::Send {
@@ -762,7 +762,7 @@ fn refuse_unsent(op: &Op, answer: tokio::sync::oneshot::Sender<Reply>) {
     }
 }
 
-/// A leader-mode pager serving its leader's inbox (R-459 (2)): a peer directory with the leader's HostId, no listener
+/// A leader-mode pager serving its leader's inbox: a peer directory with the leader's HostId, no listener
 /// and no sessions. The link's routes land in it; while a service lives, Route, Invalidate and Inbound go to the
 /// leader, and a new service first hands on every live route.
 pub struct LeaderService {
@@ -865,7 +865,7 @@ impl LeaderService {
 
 impl Drop for LeaderService {
     fn drop(&mut self) {
-        // R-464 (2): closed first, so a Send arriving during shutdown is refused at the send, not dropped unanswered
+        // Closed first, so a Send arriving during shutdown is refused at the send, not dropped unanswered
         // (which reads as uncertain). Inbound still queued here never reached the leader.
         self.forwards.close();
         // `try_recv` reports Empty (not Disconnected) while a send that already holds a permit is still writing;
@@ -963,7 +963,7 @@ pub(crate) async fn send_machine(
     super::tool_host::send_machine(dir, session, pair, to, envelope, false).await
 }
 
-/// Seams for the pager's leader-bridge test (R-462 (b)): a leader with the machine handoff on, and a route in the
+/// Seams for the pager's leader-bridge test: a leader with the machine handoff on, and a route in the
 /// serving directory as the link installs one. Built only with `test-support`.
 #[cfg(feature = "test-support")]
 pub mod test_support {
@@ -1070,7 +1070,7 @@ pub mod test_support {
         }
     }
 
-    /// R-467 (1): one terminal's own peer directory, so a test runs two machines in one process (production uses the
+    /// One terminal's own peer directory, so a test runs two machines in one process (production uses the
     /// process's inbox). Opaque: only the helpers below reach it.
     #[derive(Clone)]
     pub struct MachineDirectory(Arc<PeerDirectory>);

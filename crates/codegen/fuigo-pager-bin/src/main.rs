@@ -787,7 +787,7 @@ async fn workspace_control(
     client.cancel();
     Ok(())
 }
-/// R-470: a leader connect where losing the respawn race to an older leader is not a failure. That case is `Ok(None)` with
+/// A leader connect where losing the respawn race to an older leader is not a failure. That case is `Ok(None)` with
 /// one warning naming both versions (`then` says what the client does next); anything else is passed through.
 fn older_leader_won_race_ok<C>(
     result: Result<C, fuigo_shell::leader::ConnectionError>,
@@ -808,7 +808,7 @@ fn older_leader_won_race_ok<C>(
         Err(e) => Err(e),
     }
 }
-/// R-470: `fuigo workspace`'s leader step. `connect` connects or spawns; then `attach` reaches the leader serving the
+/// `fuigo workspace`'s leader step. `connect` connects or spawns; then `attach` reaches the leader serving the
 /// socket. The workspace cannot run without a leader, so a lost race to an older leader goes on to `attach` (it reaches
 /// that leader) after the notice; any other connect error fails before `attach`.
 async fn workspace_attach<T>(
@@ -848,7 +848,7 @@ fn leader_ignored_flag_notices(set: [bool; 7]) -> Vec<String> {
         .map(|(flag, _)| ignored_flag_notice(flag))
         .collect()
 }
-/// R-470: the stdio/headless bridge's leader step. `Some` keeps the leader, and only then are `leader_mode_notices`
+/// The stdio/headless bridge's leader step. `Some` keeps the leader, and only then are `leader_mode_notices`
 /// (flags leader mode ignores) printed through `print`. `None` is a lost race to an older leader: the caller falls
 /// through to the embedded agent, which applies those flags, so nothing says they are ignored.
 fn bridge_leader<C>(
@@ -1727,7 +1727,7 @@ async fn run_agent_command(
         .map(resolve_agent_profile_path);
     let tool_flags = cli_overrides.tools.is_some() || cli_overrides.disallowed_tools.is_some();
     agent_config.cli_agent_overrides = cli_overrides;
-    // R-106 (2), R-136: an explicit `--permission-mode` is stored by the session, ask included; only the bit, like the TUI flag.
+    // An explicit `--permission-mode` is stored by the session, ask included; only the bit, like the TUI flag.
     fuigo_pager::headless::parse_permission_mode_flag(permission_mode_flag.as_deref())?;
     agent_config.permission_mode_explicit = permission_mode_flag.is_some();
     agent_config.acp_registry = agent_args.acp_registry;
@@ -1931,7 +1931,7 @@ async fn run_agent_command(
             );
         }
         let conn = connect_or_spawn(&client_type, mode, &env_urls, capabilities.clone()).await;
-        // R-470: an older leader that won the respawn race is not joined; this bridge runs without the leader below.
+        // An older leader that won the respawn race is not joined; this bridge runs without the leader below.
         if let Some(conn) = bridge_leader(conn, &leader_mode_notices, |notice| {
             fuigo_tty_utils::cli_eprintln!("{notice}")
         })? {
@@ -2717,7 +2717,7 @@ fn main() {
         exit_nonzero_if_stdout_failed();
         return;
     }
-    // R-309: the config overlay's deny rules, as they are now, for every subcommand.
+    // The config overlay's deny rules, as they are now, for every subcommand.
     fuigo_config::overlay_denies();
     // 1.0.36 item a: the launch permission policy, read once, verified against the launcher's hash and pinned before any
     // subcommand runs (a bad file is exit 78 with one JSON line on stderr). Unset: one environment read, nothing else.
@@ -2727,7 +2727,7 @@ fn main() {
     // Create the Fuigo home (mode 0700 whatever the umask) before anything else can create it implicitly.
     let _ = fuigo_config::fuigo_home();
     fuigo_shell::agent::config::install_system_proxy();
-    // P195 (K26, Grok r1): raise the open-file limit, then refuse a start under the floor, BEFORE the subscription
+    // P195 (K26): raise the open-file limit, then refuse a start under the floor, BEFORE the subscription
     // commands (`login`, `logout`, `models`) and the requirements gate, so those never fail with a generic error or EMFILE.
     raise_fd_limit();
     refuse_start_if_open_file_limit_too_low();
@@ -3874,7 +3874,7 @@ mod tests {
             );
         }
     }
-    /// R-470 (Grok NOTES 2, 3): the stdio/headless bridge loses the race to an older leader: `bridge_leader` gives no
+    /// R-470: the stdio/headless bridge loses the race to an older leader: `bridge_leader` gives no
     /// connection (the caller falls through to the embedded run) and prints none of the "ignored in leader mode" notices,
     /// because the embedded run applies those flags. A sandbox refusal still fails it, with no notice either.
     #[test]
@@ -4023,7 +4023,7 @@ mod tests {
         }
     }
 
-    /// P181 (Grok r3, tracing): tracing-subscriber 0.3.23 escapes ESC, BEL and C1 in a field value and a message, and
+    /// P181 (tracing): tracing-subscriber 0.3.23 escapes ESC, BEL and C1 in a field value and a message, and
     /// the layer's record filter removes what it leaves (CR, LF inside the record, bidi, line separators). Asserts on
     /// the bytes written.
     #[test]
@@ -5723,7 +5723,7 @@ mod trust_record_sink_wiring {
         );
     }
 
-    /// P195 (K26, Grok r1): the open-file refusal precedes the requirements gate on BOTH paths: in `main` the raise and the
+    /// P195 (K26): the open-file refusal precedes the requirements gate on BOTH paths: in `main` the raise and the
     /// refuse come before the subscription dispatch and before `main`'s own `validate_requirements_or_exit()`; the
     /// subscription dispatch (which validates) is only called after them. A source check, like the ones around it.
     #[test]
@@ -5771,7 +5771,7 @@ mod trust_record_sink_wiring {
         assert_eq!(refusal["id"], 7);
         assert_eq!(refusal["error"]["code"], -32602);
         assert_eq!(refusal["error"]["data"]["policy_error"], "route_refused");
-        // Astra r1 #2: keys (and `_meta`, and the method) spelled with JSON escapes are the same keys once decoded.
+        // Keys (and `_meta`, and the method) spelled with JSON escapes are the same keys once decoded.
         for escaped in [
             r#"{"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":"/x","mcpServers":[],"_meta":{"fuigo\/permissionPolicyPath":"/p.toml","fuigo\/permissionPolicySha256":"ab"}}}"#,
             r#"{"jsonrpc":"2.0","id":9,"method":"session/load","params":{"sessionId":"s","_meta":{"fuigo\u002fpermissionPolicySha256":"ab"}}}"#,

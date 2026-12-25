@@ -56,7 +56,7 @@ mod permission_mode_order_tests {
         &actor.permission_mode_order
     }
 
-    /// R-112 (2): the order is per session. One session holding its order (a slow session folder) never stalls another
+    /// The order is per session. One session holding its order (a slow session folder) never stalls another
     /// session's mode change.
     #[tokio::test(flavor = "current_thread")]
     async fn one_sessions_order_never_stalls_another() {
@@ -442,7 +442,7 @@ impl StartupTasks {
         }
     }
 }
-/// F3-SNAP-14 (R-99): a change to a session's approval mode, as requested (the setter applies the pin and the Auto gate).
+/// A change to a session's approval mode, as requested (the setter applies the pin and the Auto gate).
 pub(super) enum PermissionModeChange {
     Yolo(bool),
     Auto(bool),
@@ -451,14 +451,14 @@ pub(super) enum PermissionModeChange {
     FromCli,
 }
 impl SessionActor {
-    /// F3-SNAP-14 (R-99): the one path that changes a session's effective approval mode. It applies `change` and stores
+    /// The one path that changes a session's effective approval mode. It applies `change` and stores
     /// the mode the session then runs in (after the pin and the Auto gate) when the stored marker differs. `None` changes
     /// nothing and stores the mode the session started in (a command-line flag, a headless resume, the default).
     pub(super) async fn set_permission_mode(&self, change: Option<PermissionModeChange>) {
         let at_start = change.is_none();
         let explicit = matches!(change, Some(PermissionModeChange::FromCli))
             || (at_start && self.startup_hints.explicit_permission_mode);
-        // R-106 (1): only the owner's spawn stores its start mode; a foreign load never loosens the stored one.
+        // Only the owner's spawn stores its start mode; a foreign load never loosens the stored one.
         if at_start && self.startup_hints.foreign_start {
             return;
         }
@@ -475,7 +475,7 @@ impl SessionActor {
         let mode = crate::session::persistence::effective_permission_mode(&self.permissions);
         let stored = crate::session::persistence::stored_permission_mode(&self.session_info).await;
         // No marker, and an older build's `default`, read as ask, except at the start of an explicit command-line mode
-        // (R-106 (2)), which stores even `ask` over them.
+        // which stores even `ask` over them.
         let stored_mode = if explicit {
             stored.as_deref()
         } else {
@@ -677,10 +677,10 @@ pub(super) async fn run_session(
             } else {
                 None
             };
-        // R-137 (1): `tools/list_changed` re-lists run one at a time, off the dispatcher; a weak handle so this task
+        // `tools/list_changed` re-lists run one at a time, off the dispatcher; a weak handle so this task
         // does not keep the session alive.
         let (relist_tx, mut relist_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        // R-144 (3): init queues a re-list here for a server whose `list_changed` arrived while it was still cached.
+        // Init queues a re-list here for a server whose `list_changed` arrived while it was still cached.
         session.mcp_state.lock().await.relist_tx = Some(relist_tx.clone());
         let relist_session = Arc::downgrade(&session);
         tokio::task::spawn_local(async move {
@@ -735,7 +735,7 @@ pub(super) async fn run_session(
     let mut dream_task = DreamTask(None);
     tokio::pin!(dream_check_sleep);
     let mut deferred_start = DeferredStart::new();
-    // F3-SNAP-14 (R-99): a session that spawns, resumes or loads in a mode other than its stored one stores it before
+    // A session that spawns, resumes or loads in a mode other than its stored one stores it before
     // the first command, so the marker never lags the mode the session runs in.
     session.set_permission_mode(None).await;
     // The as-you-type suggestion in flight: a newer one replaces it.
@@ -1103,7 +1103,7 @@ pub(super) async fn run_session(
                                 session.signals_handle().set_primary_model(&model_name);
                                 cfg.model = model_name.clone();
                                 session.compaction.density.take();
-                                // R-181: the lifetime belongs to the model entry, not to the session.
+                                // The lifetime belongs to the model entry, not to the session.
                                 cfg.prompt_cache_ttl = session
                                     .models_manager
                                     .catalog_entry(&model_name)
@@ -1525,7 +1525,7 @@ pub(super) async fn run_session(
                             session.apply_auto_mode(enabled).await;
                         }
                         SessionCommand::ApplyStoredPermissionMode => {
-                            // R-106 (1): a foreign load started this actor in its default without storing it; the
+                            // A foreign load started this actor in its default without storing it; the
                             // owner's load runs the stored mode. Read here, behind every mode change queued before.
                             if session.startup_hints.foreign_start
                                 && let Some(mode) = crate::session::persistence::restorable_permission_mode(
@@ -1539,7 +1539,7 @@ pub(super) async fn run_session(
                             }
                         }
                         SessionCommand::StorePermissionModeFromCli { yolo, auto } => {
-                            // R-124 (3): the flag's mode runs (each apply reports the actual state), then is stored.
+                            // The flag's mode runs (each apply reports the actual state), then is stored.
                             session.apply_yolo_mode(yolo).await;
                             session.apply_auto_mode(auto).await;
                             session.set_permission_mode(Some(PermissionModeChange::FromCli)).await;
@@ -1732,7 +1732,7 @@ pub(super) async fn run_session(
                             if let Some(reminder) = reminder {
                                 session.push_or_queue_system_reminder(&reminder);
                             }
-                            // Grok r4 #4: a DIFFERENT park holds the session now (this release is stale): its
+                            // A DIFFERENT park holds the session now (this release is stale): its
                             // owed work moves to that park and nothing is reopened, compacted or kicked.
                             let Err(owed) = crate::session::quiesce::hand_over_owed(
                                 session.session_info.id.0.as_ref(),
@@ -1844,7 +1844,7 @@ pub(super) async fn run_session(
                             // `McpClientEvent::ConfigDiff` can then fan out right after the in-memory swap
                             // The emit happens without holding the `mcp_state` lock
                             // MC-03: only admitted servers are installed; a changed one is held (its old process stops).
-                            // The gate's file I/O runs before the state lock, off the reactor (review Astra M4).
+                            // The gate's file I/O runs before the state lock, off the reactor.
                             let admission = crate::session::mcp_admission::admit_off_reactor(
                                 session.session_info.id.0.to_string(),
                                 mcp_servers,
@@ -1942,7 +1942,7 @@ pub(super) async fn run_session(
                             }
 
                             // MC-03: the toggled-on object passes the gate like any other install, on the blocking pool
-                            // before the state lock (review Astra M4). The merge turn held above keeps anything else from
+                            // before the state lock. The merge turn held above keeps anything else from
                             // rewriting `configs` between the copy above and the install below.
                             let admission = crate::session::mcp_admission::admit_off_reactor(
                                 session.session_info.id.0.to_string(),
@@ -1955,7 +1955,7 @@ pub(super) async fn run_session(
                                 // Snapshot the dispatcher sender under the lock so the emit below survives any later mutation
                                 (diff, mcp_state.client_event_tx())
                             };
-                            // Review Fable confirm 2: turned on but still held is not success.
+                            // Turned on but still held is not success.
                             let outcome: Result<(), acp::Error> =
                                 crate::session::mcp_admission::toggle_outcome(&admission, &server_name, enabled)
                                     .map_err(crate::acp_error::invalid_params);
@@ -2006,7 +2006,7 @@ pub(super) async fn run_session(
                             let session_cwd = session.session_info.cwd_path();
                             tokio::task::spawn_local(async move {
                                 session_for_mcp.ensure_mcp_tools_initialized().await;
-                                // Grok r2 A3: this delayed save never records an approval of what is on disk NOW
+                                // This delayed save never records an approval of what is on disk NOW
                                 // (it may have changed during init); turning off still withdraws one.
                                 let approval = if enabled {
                                     crate::util::config::CampaignApproval::Keep

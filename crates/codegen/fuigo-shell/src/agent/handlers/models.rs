@@ -47,7 +47,7 @@ fn named_provider(params: &serde_json::value::RawValue) -> Option<String> {
     serde_json::from_str::<Params>(params.get()).ok()?.provider
 }
 
-/// List one provider entry's models now (R-221 (3)): its credential helper runs if it must and no other provider's does,
+/// List one provider entry's models now: its credential helper runs if it must and no other provider's does,
 /// and the Flux catalog is not refetched. The catalog is then resolved again, which also takes in a list the client
 /// has just cached.
 async fn refresh_provider(agent: &MvpAgent, id: &str) {

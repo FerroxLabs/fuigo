@@ -359,7 +359,7 @@ impl SessionWriter {
                         *state = HoldState::Unlockable;
                         return Ok(());
                     }
-                    // Left unattached: the first mutating call retries (audit S12-F1).
+                    // Left unattached: the first mutating call retries.
                     Attempt::Transient => return Ok(()),
                     Attempt::Contended => {}
                 }
@@ -483,7 +483,7 @@ impl SessionWriter {
                     return Ok(());
                 }
                 // A passing error: this call goes ahead without the hold and the state stays `Unattached`, so the
-                // next mutating call tries again instead of running unlocked for good (audit S12-F1).
+                // next mutating call tries again instead of running unlocked for good.
                 Attempt::Transient => return Ok(()),
                 Attempt::Contended if std::time::Instant::now() >= retry_until => {
                     tracing::info!(dir = %dir.display(), "session is open in another process; not writing to it");
@@ -792,7 +792,7 @@ impl SessionWriter {
     }
 
     /// Copy the file `src` (anywhere; only read) to `rel`, owner-only whatever `src`'s mode. Returns the bytes read.
-    /// The bytes are streamed through the at-rest layer (S2, Astra A#4; Fable code review #5): only transformed bytes
+    /// The bytes are streamed through the at-rest layer: only transformed bytes
     /// ever land, a file is never read whole, and nothing is synced per file (as before S2; a fork copies many).
     pub fn copy_in_sync(&self, src: &Path, rel: impl AsRef<Path>) -> io::Result<u64> {
         let rel = rel.as_ref();
@@ -925,7 +925,7 @@ impl SessionWriter {
 
     /// Open `rel` (creating it owner-only, read + append) and run `f` on it between the trace marks: for an append that
     /// inspects the tail before it writes and reports where it failed (the shell's commit-aware JSONL append, F5-C4).
-    /// `f` gets an [`AtRestAppend`], never the `File` (S2, Grok r2 #2): every byte it writes goes through the at-rest
+    /// `f` gets an [`AtRestAppend`], never the `File` (S2): every byte it writes goes through the at-rest
     /// layer. The file closes when `f` returns. An open failure is the outer error; `f`'s own result is inner.
     pub fn with_append_file<T>(
         &self,
@@ -1011,7 +1011,7 @@ impl SessionWriter {
         })
     }
 
-    /// Open `rel` for appending as a held handle that owns a clone of this writer (design §5.3, Astra M3): the writer
+    /// Open `rel` for appending as a held handle that owns a clone of this writer (design §5.3): the writer
     /// cannot be free while the handle exists. For `events.jsonl`: each write is one or more whole records, transformed
     /// as such (S2).
     pub fn open_append(&self, rel: impl AsRef<Path>) -> io::Result<SessionAppend> {
@@ -1046,7 +1046,7 @@ impl SessionWriter {
     }
 
     /// Open (creating it if missing, never truncating) a lock sidecar such as `turn_owner.lock` or `snapshot.lock`, so
-    /// sidecars are made through the writer and carry trace marks (design §5.6, Fable round-2 M4). The file is opened
+    /// sidecars are made through the writer and carry trace marks. The file is opened
     /// read and write (an exclusive `flock` on a Linux NFS home needs a writable handle), but the [`SessionLock`] it
     /// returns only locks: a lock holds no content, so nothing can be written through it (S2, design §2.2).
     pub fn open_lock(&self, rel: impl AsRef<Path>) -> io::Result<SessionLock> {
@@ -1327,7 +1327,7 @@ impl SessionAppend {
             .await
     }
 
-    /// Cut the file to at most `len` bytes (a terminal log's size cap); never grows it (S2, Fable F#7). Held bytes are
+    /// Cut the file to at most `len` bytes (a terminal log's size cap); never grows it. Held bytes are
     /// released first. Later appends land at the new end (append mode).
     pub fn set_len(&self, len: u64) -> io::Result<()> {
         self.writer.ensure_dir_and_hold(false)?;
@@ -1411,7 +1411,7 @@ impl From<File> for SessionLock {
     }
 }
 
-/// The open file [`SessionWriter::with_append_file`] hands its closure (S2, Grok r2 #2, Fable r2 #3): `Read` and `Seek`
+/// The open file [`SessionWriter::with_append_file`] hands its closure (S2): `Read` and `Seek`
 /// for the torn-tail check, `metadata` and the syncs for durability, and a `Write` whose every call is transformed as
 /// one whole record by the at-rest layer. It never exposes the `File` (no `Deref`, no `AsRef`), so no raw write path
 /// exists through it.

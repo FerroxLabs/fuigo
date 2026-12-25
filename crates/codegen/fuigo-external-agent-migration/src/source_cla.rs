@@ -18,7 +18,7 @@ use super::scope::find_project_root;
 ///   (`None` skips the file) and its `hooks` block is read here.
 /// - `claude_json_servers`: the user-level MCP servers of `~/.claude.json`, stored in the global scope.
 /// - `claude_json_project_servers`: the servers `~/.claude.json` records for this project (`projects.<cwd>`),
-///   stored in the project scope: they were set up for one folder, not for every folder (audit S7-F11).
+///   stored in the project scope: they were set up for one folder, not for every folder.
 /// - `mcp_json_servers`: MCP servers from the repository's `.mcp.json` files, stored in the project scope.
 ///
 /// `~/.claude/{skills,rules}` and `<repo>/.claude/{skills,rules}` are discovered here, a project directory that

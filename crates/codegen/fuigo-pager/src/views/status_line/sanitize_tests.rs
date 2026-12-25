@@ -163,7 +163,7 @@ fn script_text_drops_hidden_characters() {
     assert_eq!(flat, "abcd");
 }
 
-/// P181 (Astra round 1): a joiner changes how wide the text measures, so link columns come from the text without it.
+/// P181: a joiner changes how wide the text measures, so link columns come from the text without it.
 #[test]
 fn link_columns_are_measured_on_the_text_that_is_painted() {
     let input = "\u{1f469}\u{200d}\u{1f52c} \x1b]8;;https://x.example\x07DOC\x1b]8;;\x07";
@@ -174,7 +174,7 @@ fn link_columns_are_measured_on_the_text_that_is_painted() {
     assert_eq!((links[0].col_start, links[0].col_end), (start, start + 3));
 }
 
-/// P181 (Astra round 1): a hidden character in a link target refuses the link; deleting it would change the address.
+/// P181: a hidden character in a link target refuses the link; deleting it would change the address.
 #[test]
 fn a_link_target_with_a_hidden_character_is_refused() {
     for hidden in ["\u{00ad}", "\u{e0041}", "\u{200d}", "\u{2028}"] {
@@ -190,7 +190,7 @@ fn a_link_target_with_a_hidden_character_is_refused() {
     }
 }
 
-/// P181 (Grok round): a C1 control (CSI is U+009B) is a control, so it must not reach the ANSI parser; SGR via ESC still does.
+/// P181: a C1 control (CSI is U+009B) is a control, so it must not reach the ANSI parser; SGR via ESC still does.
 #[test]
 fn script_text_drops_c1_and_other_controls_but_keeps_sgr() {
     let (clean, _) = extract_osc8_links("ok\u{9b}31mFAKE\u{85}\u{9d}x\ty\rz\x00w");

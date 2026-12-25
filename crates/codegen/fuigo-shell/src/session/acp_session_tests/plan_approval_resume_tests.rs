@@ -456,7 +456,7 @@ async fn resume_announces_the_end_of_a_review_only_when_no_turn_follows() {
         ("abandoned", true),
         ("approved", false),
         ("revised", false),
-        // R-451: an automatic cancel starts no turn, so the clients are told.
+        // An automatic cancel starts no turn, so the clients are told.
         ("cancelled", true),
     ] {
         let local = tokio::task::LocalSet::new();
@@ -719,7 +719,7 @@ async fn every_exit_of_a_restore_releases_the_queue() {
                         .await;
                 }
                 if case == "auto cancelled" {
-                    // R-451: no paid revise; the review stays owed, so the next load re-parks it. Checked before the
+                    // No paid revise; the review stays owed, so the next load re-parks it. Checked before the
                     // queued row's turn task runs: that row is an Agent-mode user prompt, and its turn leaves plan mode.
                     assert!(
                         actor.plan_mode.lock().is_awaiting_plan_approval(),
@@ -800,7 +800,7 @@ async fn every_exit_of_a_restore_releases_the_queue() {
     }
 }
 
-/// R-451 (1): a cancel the client sends on its own when a turn ends (`send_stale_cancel`) or a dismissal, which old
+/// A cancel the client sends on its own when a turn ends (`send_stale_cancel`) or a dismissal, which old
 /// clients send too, never starts a paid revise of a restored review: no `plan-resume-*` turn is queued, the review
 /// stays owed (the next load re-parks it) and the queue runs. Only the user's revise does (feedback or the mark).
 #[tokio::test(flavor = "current_thread")]
@@ -877,7 +877,7 @@ async fn an_automatic_cancel_of_a_restored_review_starts_no_revise_turn() {
     }
 }
 
-/// R-451 (2): a prompt queued while the plan turn a restored review's decision started is running never cancels it:
+/// A prompt queued while the plan turn a restored review's decision started is running never cancels it:
 /// not by auto send-now during a blocking wait, not by an explicit send-now. It waits behind it. The rule follows the
 /// stored origin: a client's row named `plan-resume-*` is a `User` turn and is still sent over as before.
 #[tokio::test(flavor = "current_thread")]
@@ -954,7 +954,7 @@ async fn a_queued_prompt_never_cancels_the_plan_turn() {
     }
 }
 
-/// R-451 (2), Grok note: send-now of a row already queued, with a goal active, does not steer a running plan turn
+/// Send-now of a row already queued, with a goal active, does not steer a running plan turn
 /// either. The row stays queued behind it and nothing is injected. A `User` front with the same id still takes it.
 #[tokio::test(flavor = "current_thread")]
 async fn send_now_of_a_queued_row_never_steers_the_plan_turn_under_a_goal() {
@@ -1294,8 +1294,8 @@ async fn peer_row_promoted(actor: &SessionActor, peer_id: &str) -> bool {
     !queued
 }
 
-/// R-460 (1): a peer row queued while the plan turn a restored review's decision started is running is not promoted into
-/// it (R-451: nothing steers a plan turn); it waits in the queue and the single start point runs it once the plan turn
+/// A peer row queued while the plan turn a restored review's decision started is running is not promoted into
+/// it (nothing steers a plan turn); it waits in the queue and the single start point runs it once the plan turn
 /// ends. A `User` turn with the same id still takes the row at the safe point, as before.
 #[tokio::test(flavor = "current_thread")]
 async fn a_peer_row_never_steers_the_plan_turn_and_runs_after_it() {
@@ -1331,7 +1331,7 @@ async fn a_peer_row_never_steers_the_plan_turn_and_runs_after_it() {
     }
 }
 
-/// R-460 (1): while a plan approval is parked (the turn waits in `exit_plan_mode`) no peer row is promoted into that
+/// While a plan approval is parked (the turn waits in `exit_plan_mode`) no peer row is promoted into that
 /// turn; it runs through the start point when the turn ends. A review dismissed without a decision keeps only the
 /// awaiting bit (KeepPending: owed, not parked), and ordinary turns then take peer rows as before.
 #[tokio::test(flavor = "current_thread")]

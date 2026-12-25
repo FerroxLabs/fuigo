@@ -798,7 +798,7 @@ mod best_effort_file_tests {
 mod panic_line_tests {
     use super::scrubbed_panic_line;
 
-    /// P181 (Grok r3, L8): a panic payload with terminal escapes is printed through the line filter with the message
+    /// P181 (L8): a panic payload with terminal escapes is printed through the line filter with the message
     /// and the location kept; a clean payload is left to the default hook.
     #[test]
     fn a_hostile_panic_payload_is_filtered_and_a_clean_one_is_left_alone() {

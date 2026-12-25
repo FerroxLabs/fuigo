@@ -128,7 +128,7 @@ pub(crate) fn apply_set_api_key(key: Option<&str>) {
 }
 
 /// The value of a credential variable that a user's config names for a destination OUTSIDE inference: an MCP
-/// server's `bearer_token_env_var` or OAuth client-secret variable (P70a, Astra r3, r4), and an explicit
+/// server's `bearer_token_env_var` or OAuth client-secret variable (r4), and an explicit
 /// `${FUIGO_API_KEY}` / `$FUIGO_API_KEY` in a config string or a hook's config (P70a follow-up, Sean 2026-10-03:
 /// writing the reference is the user's consent; the value goes only where it is written, never into this process's
 /// environment). `FUIGO_API_KEY` sees the env key and the stored key in the order the old env copy gave them, and,
@@ -1004,7 +1004,7 @@ mod tests {
         assert!(after_env.is_err(), "nothing was stored behind the env key");
     }
 
-    /// P70a (Astra r3): an HTTP MCP server configured with `bearer_token_env_var = "FUIGO_API_KEY"` gets the key the
+    /// P70a: an HTTP MCP server configured with `bearer_token_env_var = "FUIGO_API_KEY"` gets the key the
     /// user saved, as it did when the key sat in the environment, also when a client authenticated with another key
     /// (P148: that key only stands in when the user has none). Loading the saved key installs the resolver.
     #[test]

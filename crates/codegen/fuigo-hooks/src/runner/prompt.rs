@@ -517,7 +517,7 @@ mod tests {
         assert!(matches!(fine, HookRunnerResult::Success), "{fine:?}");
     }
 
-    /// R-29: a timeout is typed, whether the hook's own clock or the caller's ran out, and blocks with `onFailure`.
+    /// A timeout is typed, whether the hook's own clock or the caller's ran out, and blocks with `onFailure`.
     #[tokio::test]
     async fn a_timeout_is_a_typed_timeout() {
         let silent = Arc::new(FakeModel {

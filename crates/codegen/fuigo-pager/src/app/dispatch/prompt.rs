@@ -1400,7 +1400,7 @@ pub(super) fn handle_prompt_response(
                         app.pending_running_adoptions.insert(agent_id, p);
                     }
                 }
-                // P152 (Astra r2 #2): a queued prompt the leader connection lost was never delivered. Its error is the
+                // P152: a queued prompt the leader connection lost was never delivered. Its error is the
                 // bridge's transport-loss answer; say so (with the text, so it can be resent) instead of dropping it.
                 if let Err(message) = &result
                     && crate::acp::leader_bridge::is_transport_loss_error(message)
@@ -1411,7 +1411,7 @@ pub(super) fn handle_prompt_response(
                         .find(|e| e.id == response_pid)
                         .map(|e| e.text.trim().to_string())
                         .filter(|t| !t.is_empty());
-                    // "may not have": the request can have reached a leader that keeps running it (Astra r3 M3).
+                    // "may not have": the request can have reached a leader that keeps running it.
                     // `message` is the bridge's answer but `is_transport_loss_error` matches by `contains`, so it can
                     // carry outside text: filter it.
                     let message = fuigo_tty_utils::untrusted(message);
@@ -1502,7 +1502,7 @@ pub(super) fn handle_prompt_response(
                 .as_str()
                 .map(str::to_string)
         });
-        // W-TUI-14 (R-428): a user's Stop, never a send-now, a policy end or a cancel only the wire names
+        // W-TUI-14: a user's Stop, never a send-now, a policy end or a cancel only the wire names
         let user_cancel = was_cancelling
             && !send_now_cancel
             && match wire_cancel_trigger.as_deref() {
@@ -1804,7 +1804,7 @@ pub(super) fn handle_prompt_response(
         // A prior ghost would otherwise survive those paths
         agent.prompt.prompt_suggestion.clear();
 
-        // W-TUI-14 (R-428): the user stopped this turn, so a `/compact` queued behind it no longer runs; prompts still drain
+        // W-TUI-14: the user stopped this turn, so a `/compact` queued behind it no longer runs; prompts still drain
         // Any other end (completed, failed, policy) keeps the row, and it runs as before
         if user_cancel {
             let compacts: Vec<u64> = agent

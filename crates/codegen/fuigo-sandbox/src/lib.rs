@@ -244,7 +244,7 @@ pub fn requested_confinement_profile() -> Option<&'static str> {
     configured_profile_name().filter(|name| profile_confines(name))
 }
 /// Writable roots added to the `workspace` profile when `permission.block_writes_outside_working_directories` started
-/// it (SEC/SANDBOX-SW, R-70(a)): the session's git root, the filtered extra roots and `additionalDirectories`. Set once,
+/// it (SEC/SANDBOX-SW): the session's git root, the filtered extra roots and `additionalDirectories`. Set once,
 /// before the sandbox applies; the kernel ruleset cannot widen later.
 static SWITCH_WRITE_ROOTS: OnceLock<Vec<std::path::PathBuf>> = OnceLock::new();
 /// Record the switch's extra writable roots (existing directories only: a grant creates a missing one).
@@ -254,7 +254,7 @@ pub fn set_switch_write_roots(roots: Vec<std::path::PathBuf>) {
 pub(crate) fn switch_write_roots() -> &'static [std::path::PathBuf] {
     SWITCH_WRITE_ROOTS.get().map_or(&[], Vec::as_slice)
 }
-/// SEC/SANDBOX-RS (R-90): the profile a new session saves and whether someone chose it. Under the block-outside switch
+/// SEC/SANDBOX-RS: the profile a new session saves and whether someone chose it. Under the block-outside switch
 /// it is the pre-switch `off`, not chosen, so a resume takes the switch again instead of pinning `workspace`.
 static SESSION_PROFILE_STAMP: OnceLock<(String, bool)> = OnceLock::new();
 /// Record the profile new sessions save and whether it was chosen (any source but the built-in default).
@@ -657,7 +657,7 @@ fn bwrap_reexec_command_with_workspace(
     };
     cmd.arg("--ro-bind").arg(&sentinel).arg(&sentinel);
     cmd.arg("--dev-bind").arg("/dev").arg("/dev");
-    // Deliberately NO --unshare-pid (audit S5-F20): this re-exec wraps the whole fuigo process, and
+    // Deliberately NO --unshare-pid: this re-exec wraps the whole fuigo process, and
     // fuigo records its own pid for other processes to test (leader pid files, auth lock holder
     // stamps checked with kill(pid, 0) and /proc/<pid>). In a private PID namespace those pids
     // would name a different process to every reader outside it.

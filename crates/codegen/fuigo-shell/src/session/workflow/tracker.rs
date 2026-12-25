@@ -204,7 +204,7 @@ pub struct WorkflowRunState {
     /// `None` for life and its unmatched intents stay unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatched: Option<std::collections::BTreeMap<u64, String>>,
-    /// R-40: the seqs of the host call whose error failed the run (empty when none did). Kept through resume and
+    /// The seqs of the host call whose error failed the run (empty when none did). Kept through resume and
     /// restart, so every resume recomputes its recovery from it. `None`: a failure recorded before R-40, which
     /// falls back to trailing-only recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -535,7 +535,7 @@ impl WorkflowTracker {
         Some((run.state.clone(), previous))
     }
 
-    /// Puts a seq's record back after its ack failed or was stopped before dispatch (R-12(a)), so no later state
+    /// Puts a seq's record back after its ack failed or was stopped before dispatch, so no later state
     /// names a child that never started. The new revision outranks the abandoned write.
     pub(crate) fn restore_dispatched(&mut self, run_id: &str, seq: u64, previous: Option<String>) {
         let Some(run) = self.run_mut(run_id) else {
@@ -646,7 +646,7 @@ impl WorkflowTracker {
         self.apply_outcome_escaped(run_id, outcome, None)
     }
 
-    /// [`Self::apply_outcome`]; a `Failed` outcome also records `escaped`, the call that ended the run (R-40).
+    /// [`Self::apply_outcome`]; a `Failed` outcome also records `escaped`, the call that ended the run.
     pub(crate) fn apply_outcome_escaped(
         &mut self,
         run_id: &str,
@@ -1247,7 +1247,7 @@ mod tests {
         assert!(t.release_agents("missing", 1).is_none());
     }
 
-    /// R-40: the escaped range is persisted with the manifest; a record from before R-40 loads without one.
+    /// The escaped range is persisted with the manifest; a record from before R-40 loads without one.
     #[test]
     fn escaped_range_round_trips_and_is_absent_on_older_records() {
         let (mut t, id) = tracker_with_run();

@@ -198,7 +198,7 @@ fn p177_existing_entries_take_their_type() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #4: a startup name held by another kind of node (a FIFO) is protected as a file, so
+/// A startup name held by another kind of node (a FIFO) is protected as a file, so
 /// it cannot be swapped for a regular one.
 #[cfg(unix)]
 #[test]
@@ -248,7 +248,7 @@ fn p177_a_link_to_a_device_is_protected_as_a_link_node() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #2: a workspace inside a protected tree refuses (the tree stays protected, so the
+/// A workspace inside a protected tree refuses (the tree stays protected, so the
 /// workspace would be read-only); the home as workspace is not inside one.
 #[test]
 fn p177_a_workspace_inside_a_protected_tree_refuses() {
@@ -381,7 +381,7 @@ fn p177_home_env_reads_the_relocating_variables() {
 }
 
 /// A protected file with a hard link inside a writable root refuses; one whose other link lies
-/// outside every writable root does not (Astra r1 #6), whatever device the roots are on.
+/// outside every writable root does not, whatever device the roots are on.
 #[cfg(unix)]
 #[test]
 fn p177_a_hard_link_refuses_only_where_a_command_could_write_it() {
@@ -405,7 +405,7 @@ fn p177_a_hard_link_refuses_only_where_a_command_could_write_it() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1 #3: files in a secret store inside a writable root are checked too.
+/// Files in a secret store inside a writable root are checked too.
 #[cfg(unix)]
 #[test]
 fn p177_a_hard_linked_file_in_a_secret_store_refuses() {
@@ -420,7 +420,7 @@ fn p177_a_hard_linked_file_in_a_secret_store_refuses() {
 }
 
 /// Links among protected names inside a protected tree (rustup's proxies) are accounted for; a
-/// protected file entry inside a writable root with a second link refuses (Astra r1 #5: the
+/// protected file entry inside a writable root with a second link refuses (the
 /// Linux bind needs one link), and outside every root it is accounted for.
 #[cfg(unix)]
 #[test]
@@ -519,7 +519,7 @@ fn drop_file_identity() {
     );
 }
 
-/// Astra r1 #1 (Linux): a missing startup name whose directory the workspace or a grant makes
+/// A missing startup name whose directory the workspace or a grant makes
 /// writable refuses when that directory is shared (the home, `~/.config`) or above the name's own
 /// directory; under a temp root it stays an accepted limit.
 #[cfg(target_os = "linux")]
@@ -726,7 +726,7 @@ fn p177_linux_a_symlinked_entry_inside_a_root_refuses() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r2 N2: the default git config names are pinned like any other (no exemption), so a
+/// The default git config names are pinned like any other (no exemption), so a
 /// missing `~/.config/git/config` in a granted `~/.config/git` cannot be created.
 #[cfg(target_os = "linux")]
 #[test]
@@ -739,7 +739,7 @@ fn p177_linux_a_granted_git_config_dir_is_pinned() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r2 N5: a grant that is also an always-writable root ($TMPDIR inside `~/.cargo`) keeps
+/// A grant that is also an always-writable root ($TMPDIR inside `~/.cargo`) keeps
 /// its configured provenance: the missing `config` refuses (a pin would close the temp dir).
 #[cfg(target_os = "linux")]
 #[test]
@@ -763,7 +763,7 @@ fn p177_linux_a_grant_that_is_also_a_temp_root_refuses() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r2 N7: a grant the profile creates at apply (`~/.m2` not there yet) is pinned by the
+/// A grant the profile creates at apply (`~/.m2` not there yet) is pinned by the
 /// scan and made by the plan, so the scan inside the sandbox agrees.
 #[cfg(target_os = "linux")]
 #[test]
@@ -794,7 +794,7 @@ fn p177_linux_a_grant_not_yet_made_is_pinned_and_made() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r2 N1 and N6 (Linux plan): a child of a pin that holds a link on the way to a protected
+/// A child of a pin that holds a link on the way to a protected
 /// file stays read-only; a nested cargo pin under a pinned `~/.gradle` keeps its caches writable.
 #[cfg(target_os = "linux")]
 #[test]
@@ -846,7 +846,7 @@ fn p177_linux_pin_rebinds_skip_link_parents_and_survive_nesting() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r2 N3: the alias search refuses on a directory it cannot list but a command can search
+/// The alias search refuses on a directory it cannot list but a command can search
 /// (another user's mode-0711 directory): a known name beneath it stays writable. Run with an
 /// unprivileged user's permissions, also as root.
 #[cfg(target_os = "linux")]
@@ -876,7 +876,7 @@ fn p177_an_unlistable_but_searchable_dir_in_a_root_refuses_the_alias_search() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r1/r2 #3: a small secret store outside every root is listed too, so an alias of a file
+/// A small secret store outside every root is listed too, so an alias of a file
 /// in it inside the workspace refuses.
 #[cfg(unix)]
 #[test]
@@ -890,7 +890,7 @@ fn p177_a_secret_store_outside_the_roots_is_listed_for_aliases() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r3 N8: a writable root inside a protected tree (a grant of `~/.config/nvim/lua`) refuses:
+/// A writable root inside a protected tree (a grant of `~/.config/nvim/lua`) refuses:
 /// the Linux plan binds only what lies inside a root.
 #[test]
 fn p177_a_grant_inside_a_protected_tree_refuses() {
@@ -906,7 +906,7 @@ fn p177_a_grant_inside_a_protected_tree_refuses() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r3 N9 (Linux): only a temp root keeps an unpinnable missing name an accepted limit; the
+/// Only a temp root keeps an unpinnable missing name an accepted limit; the
 /// Fuigo home (`FUIGO_HOME=~/.cargo`) refuses like a grant.
 #[cfg(target_os = "linux")]
 #[test]
@@ -929,7 +929,7 @@ fn p177_linux_a_fuigo_home_holding_a_missing_name_refuses() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r3 N10: an always-listed secret store that cannot be listed refuses, even outside every
+/// An always-listed secret store that cannot be listed refuses, even outside every
 /// writable root (a known name in it stays reachable for a hard link). Run unprivileged.
 #[cfg(unix)]
 #[test]
@@ -952,7 +952,7 @@ fn p177_an_unlistable_secret_store_refuses() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r3 N11: each missing directory on the way to a protected name is a macOS node deny, so
+/// Each missing directory on the way to a protected name is a macOS node deny, so
 /// a prepared `~/.cargo` cannot be renamed into place (Linux skips the kind).
 #[test]
 fn p177_missing_ancestors_are_node_entries() {
@@ -975,7 +975,7 @@ fn p177_missing_ancestors_are_node_entries() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Astra r3 N13 (Linux): a nested pin the plan has to make (`ZDOTDIR=~/.cargo/zsh`, not there
+/// A nested pin the plan has to make (`ZDOTDIR=~/.cargo/zsh`, not there
 /// yet) is made before its parent pin's identity is taken, so the plan revalidates.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1300,7 +1300,7 @@ fn rendered(entries: &[GitProtectedPath], roots: &[&Path]) -> Vec<String> {
         .rules
 }
 
-/// Grok LOW 5 (Astra r3 N11's apply path): a missing `~/.cargo` on the way to `~/.cargo/config`
+/// Grok LOW 5: a missing `~/.cargo` on the way to `~/.cargo/config`
 /// renders as a node deny (create and unlink of that one literal), never as a write-denied tree.
 #[cfg(all(feature = "enforce", unix))]
 #[test]
@@ -1327,7 +1327,7 @@ fn p177_rendered_missing_ancestor_is_a_node_deny() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Grok LOW 5 (Astra r3 N12): `~/.cargo/config.toml -> $WS/state/disabled -> /dev/null` renders a
+/// Grok LOW 5: `~/.cargo/config.toml -> $WS/state/disabled -> /dev/null` renders a
 /// node deny for the link in the workspace and for its parent `$WS/state`, so the parent cannot be
 /// swapped for a prepared one holding another target.
 #[cfg(all(feature = "enforce", unix))]

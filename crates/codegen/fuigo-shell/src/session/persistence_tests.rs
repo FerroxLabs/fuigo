@@ -2507,7 +2507,7 @@ fn chat_texts(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// P111 (Astra r4 #3, r5 #1/#2): a compaction commits, its `chat_history.jsonl` rewrite fails, and later messages are
+/// P111 (r5 #1/#2): a compaction commits, its `chat_history.jsonl` rewrite fails, and later messages are
 /// appended. They land after the pre-compaction history, and that file used to stop matching the DI-03 witness, so a
 /// reload (or a fork) silently took the old history. Now the witness recognises the old history at the start of the
 /// file: a reload and a fork take the compacted history followed by the later messages, the flush barrier reports the
@@ -2611,7 +2611,7 @@ async fn a_failed_compaction_rewrite_followed_by_appends_resumes_compacted_with_
     actor.stop().await;
 }
 
-/// P111 (Astra r5 #3): an acknowledged replacement (a rewind's) reports `Committed` when the new history reached
+/// P111: an acknowledged replacement (a rewind's) reports `Committed` when the new history reached
 /// `chat_history.jsonl` and only a later step failed, and `NotCommitted` only while the file holds the previous history,
 /// so a caller that keeps its previous history on failure never disagrees with the file.
 #[tokio::test]
@@ -2887,7 +2887,7 @@ async fn non_disk_full_append_failure_notifies_once_per_file() {
     assert_eq!(standard_rail, 0, "no standard-rail mirror");
 }
 
-/// R-268: a process that loads the session's file sends what the live process sends, turn for turn. The file still holds
+/// A process that loads the session's file sends what the live process sends, turn for turn. The file still holds
 /// results the live process has cleared in memory (it is rewritten only after 1 MiB of them), the history is near half of
 /// the window, where counting those would decide differently, and the turns carry reminders.
 #[tokio::test]

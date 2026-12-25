@@ -390,7 +390,7 @@ mod tests {
         );
     }
 
-    /// R-25 (b): `fuigo agent headless`.
+    /// `fuigo agent headless`.
     #[test]
     fn agent_headless_arms_without_a_driver_and_serves_the_registry() {
         assert_arms_without_a_driver(
@@ -400,7 +400,7 @@ mod tests {
         );
     }
 
-    /// R-25 (c): `fuigo agent serve`.
+    /// `fuigo agent serve`.
     #[test]
     fn agent_serve_arms_without_a_driver_and_serves_the_registry() {
         assert_arms_without_a_driver(

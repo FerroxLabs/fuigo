@@ -492,7 +492,7 @@ mod tests {
         assert!(disabled.contains(&"conflict".to_string()));
     }
 
-    /// Fable r4 Medium: a project `.claude/settings.json` linked outside the repository names no marketplace.
+    /// A project `.claude/settings.json` linked outside the repository names no marketplace.
     #[cfg(unix)]
     #[test]
     fn m5_project_settings_linked_outside_repository_resolves_nothing() {

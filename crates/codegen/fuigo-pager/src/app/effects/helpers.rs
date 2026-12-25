@@ -501,7 +501,7 @@ impl SessionFlags {
                 self.auto_mode
             )),
         );
-        // F3-SNAP-14 (R-106): the shell stores a command-line mode, even `ask`, so a later resume is never looser.
+        // The shell stores a command-line mode, even `ask`, so a later resume is never looser.
         if self.permission_mode_from_cli {
             meta.insert("fuigo/permissionModeFromCli".into(), serde_json::json!(true));
         }
@@ -1511,7 +1511,7 @@ pub(crate) async fn persist_setting(
         other => Err(format!("unknown setting key for persist: `{other}`")),
     }
 }
-/// R-117: [`persist_permission_mode_and_notify`] with the tab and mode its result settles.
+/// [`persist_permission_mode_and_notify`] with the tab and mode its result settles.
 pub(crate) async fn persist_permission_mode_tracked(
     canonical: &'static str,
     session_id: Option<acp::SessionId>,
@@ -1531,9 +1531,9 @@ pub(crate) fn queue_config_write<T: Send + 'static>(
         done.await.unwrap_or_else(|_| Err(WriteFailure::unqueued("the write did not finish")))
     }
 }
-/// R-152 (Fable R7 M3): [`persist_permission_mode_tracked`] where `latest` holds the newest change asked for on the tab.
+/// [`persist_permission_mode_tracked`] where `latest` holds the newest change asked for on the tab.
 /// A change that loosens the tab and is no longer the newest is neither checked, saved nor sent (checked before the
-/// owner check and again before the save). R-154: `stale` holds the window default's newest writer, the request id
+/// owner check and again before the save). `stale` holds the window default's newest writer, the request id
 /// through which the tab's changes are void (it closed or runs another session), and the state shared with the event loop
 /// (the window default when it was tightened with no save). A later writer saves its own value, so this one never writes
 /// over it; a change that did not loosen the window default applied to it at once, so it is saved even when void, as the
@@ -1626,7 +1626,7 @@ pub(crate) async fn persist_permission_mode_and_notify(
         .await
         .into_task_result()
 }
-/// R-140: whether a refusable change loosens its tab or the window default (so that part waits), and whether it loosens
+/// Whether a refusable change loosens its tab or the window default (so that part waits), and whether it loosens
 /// the tab itself. A pre-session change is never refusable, so nothing of it waits.
 fn change_waits(
     canonical: &'static str,
@@ -1642,7 +1642,7 @@ fn change_waits(
         PermissionModePersist::BestEffort | PermissionModePersist::Restore(_) => (false, false),
     }
 }
-/// [`persist_permission_mode_and_notify`] as a [`PermissionModeResult`] (R-124 (2)).
+/// [`persist_permission_mode_and_notify`] as a [`PermissionModeResult`].
 async fn permission_mode_result(
     canonical: &'static str,
     session_id: Option<acp::SessionId>,
@@ -1654,7 +1654,7 @@ async fn permission_mode_result(
 ) -> PermissionModeResult {
     let config_str: &'static str = canonical;
     if let PermissionModePersist::Restore(written) = persist {
-        // R-152 (Fable R7 M1, Low 7): only a file still holding the unapplied value goes back; retried once.
+        // Only a file still holding the unapplied value goes back; retried once.
         let put_back = queue_config_write(async move {
             use fuigo_shell::util::config::restore_ui_permission_mode;
             if restore_ui_permission_mode(written, config_str).await.is_err() {
@@ -1696,12 +1696,12 @@ async fn permission_mode_result(
             }
         }
     }
-    // The owner check can be slow: a newer change asked for meanwhile wins before anything is sent (Fable R7 M3).
+    // The owner check can be slow: a newer change asked for meanwhile wins before anything is sent.
     if superseded() {
         return PermissionModeResult::Superseded;
     }
     let (loosening, tab_waits) = change_waits(canonical, persist, &before);
-    // R-154: a loosening is sent first and saved only once the session has it, so the file is never looser than the
+    // A loosening is sent first and saved only once the session has it, so the file is never looser than the
     // last confirmed mode on any exit (a failed send, a newer change, quit) and never needs a restore.
     if loosening
         && let Some(sid) = session_id.as_ref()
@@ -1709,14 +1709,14 @@ async fn permission_mode_result(
     {
         let mut sent = send_yolo_mode_changed(config_str, sid, &tx).await;
         if sent.is_err() && !tab_waits {
-            // R-146 (4): the tab already shows the tighter mode, so try once more before the session is left looser.
+            // The tab already shows the tighter mode, so try once more before the session is left looser.
             sent = send_yolo_mode_changed(config_str, sid, &tx).await;
         }
         if let Err(e) = sent {
             tracing::warn!("Failed to send yolo_mode_changed notification: {}", acp_error_text(&e));
             return PermissionModeResult::NotNotified { rollback, before, error: WriteFailure::unqueued(acp_error_text(&e)) };
         }
-        // R-154 (3): a newer change asked for while the session was being told, or while this save waited for the file,
+        // A newer change asked for while the session was being told, or while this save waited for the file,
         // wins; nothing of this one is saved.
         let saved = if superseded() {
             Ok(false)
@@ -1741,7 +1741,7 @@ async fn permission_mode_result(
         if let Ok(true) = saved {
             return PermissionModeResult::Saved { value: config_str };
         }
-        // R-154 (2): a tab that waited is not loosened after all, so its session goes straight back (a tightening).
+        // A tab that waited is not loosened after all, so its session goes straight back (a tightening).
         let mut back = Ok(());
         if tab_waits {
             back = send_yolo_mode_changed(rollback, sid, &tx).await;
@@ -1780,13 +1780,13 @@ async fn permission_mode_result(
         .await
         .map_err(|e| e.to_string())
     }).await;
-    // R-140: a tab that tightened stays tighter even when its save fails, so the session is told about it either way.
+    // A tab that tightened stays tighter even when its save fails, so the session is told about it either way.
     if let Some(sid) = session_id.as_ref()
         && (should_send_yolo_acp_notification(&disk_outcome, persist) || !tab_waits)
     {
         let mut sent = send_yolo_mode_changed(config_str, sid, &tx).await;
         if sent.is_err() && !tab_waits {
-            // R-146 (4): the tab already shows the tighter mode, so try once more before the session is left looser.
+            // The tab already shows the tighter mode, so try once more before the session is left looser.
             sent = send_yolo_mode_changed(config_str, sid, &tx).await;
         }
         if let Err(e) = sent {
@@ -1805,7 +1805,7 @@ async fn permission_mode_result(
     }
     permission_mode_outcome(disk_outcome, persist, config_str, before)
 }
-/// `fuigo/yolo_mode_changed` for `canonical`, sent to the agent for the tab's session `session_id` only (R-150 (3), Astra
+/// `fuigo/yolo_mode_changed` for `canonical`, sent to the agent for the tab's session `session_id` only (Astra
 /// R6 H1: a tab's change never reaches its sibling sessions in the window).
 async fn send_yolo_mode_changed(
     canonical: &'static str,
@@ -1849,7 +1849,7 @@ enum OwnerCheck {
 }
 /// Whether to fire the ACP `fuigo/yolo_mode_changed` notification.
 /// `WithRollback` and `Cycle` suppress on disk failure (the change rolls back, so the agent must not see the optimistic
-/// value; R-124 (2)); `BestEffort` always fires.
+/// value); `BestEffort` always fires.
 pub(super) fn should_send_yolo_acp_notification<E>(
     disk_outcome: &Result<(), E>,
     persist: PermissionModePersist,
@@ -1930,7 +1930,7 @@ pub(super) fn route_permission_mode_result(
     permission_mode_outcome(disk_outcome.map_err(WriteFailure::unqueued), persist, config_str, before).into_task_result()
 }
 /// [`route_permission_mode_result`] as a [`PermissionModeResult`]. A failed save of a change that can roll back
-/// (`WithRollback`, and a Shift+Tab `Cycle`, R-124 (2)) rolls it back; only a pre-session save keeps the optimistic mode.
+/// (`WithRollback`, and a Shift+Tab `Cycle`) rolls it back; only a pre-session save keeps the optimistic mode.
 fn permission_mode_outcome(
     disk_outcome: Result<(), WriteFailure>,
     persist: PermissionModePersist,

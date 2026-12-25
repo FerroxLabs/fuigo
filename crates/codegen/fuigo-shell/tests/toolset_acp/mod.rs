@@ -1,4 +1,4 @@
-//! `[toolset] disabled` (R-235): the named built-in tools leave every model request, and nothing else in it changes.
+//! `[toolset] disabled`: the named built-in tools leave every model request, and nothing else in it changes.
 //!
 //! Real path: `$FUIGO_HOME/config.toml` and `FUIGO_CONFIG` through the production config load, then `session/new`,
 //! `session/load` in a fresh agent, `spawn_subagent`, a harness rebuild and plan mode, each judged on the request the

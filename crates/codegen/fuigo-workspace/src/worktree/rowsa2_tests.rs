@@ -517,7 +517,7 @@ fn a_submodule_folder_sees_the_sessions_of_the_same_submodule_in_the_superprojec
     assert!(!plain.iter().any(|c| c.contains("libs")), "{plain:?}");
 }
 
-/// F1/G (R-250 A): the printed clean-up command names copies by record id. Whatever stands in a copy's place, no other
+/// F1/G: the printed clean-up command names copies by record id. Whatever stands in a copy's place, no other
 /// folder is removed; a copy with a `.git` folder of its own can be removed; a missing one fails alone.
 #[cfg(unix)]
 #[test]

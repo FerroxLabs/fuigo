@@ -298,7 +298,7 @@ async fn hub_read_only_tool_runs_under_default_rules() {
     );
 }
 
-// ---- Astra r1: session MCP tools and search results answer to the policy too. ----
+// Session MCP tools and search results answer to the policy too. ----
 
 /// A session MCP server's tool, as the bridge advertises it: bare tool id, server in the namespace.
 struct McpStub {
@@ -398,7 +398,7 @@ async fn hub_grep_skips_files_a_read_rule_denies() {
     );
 }
 
-/// Astra r1: the policy sees the call as the toolset parses it. A `read_file` exposed under another name with a renamed
+/// The policy sees the call as the toolset parses it. A `read_file` exposed under another name with a renamed
 /// path parameter is still a read of that path; no name-based mapping knows `fetch_text` or `location`.
 #[tokio::test]
 async fn hub_read_under_a_renamed_tool_and_parameter_still_meets_the_read_rule() {
@@ -738,7 +738,7 @@ fn assert_refused_or_hidden(
     }
 }
 
-/// Grok #1: the search root is resolved the way the tool resolves it (`~` expanded), so a tilde path under an
+/// The search root is resolved the way the tool resolves it (`~` expanded), so a tilde path under an
 /// absolute Read deny is refused.
 #[tokio::test]
 async fn hub_grep_tilde_path_under_an_absolute_read_deny_is_refused() {
@@ -773,7 +773,7 @@ async fn hub_grep_tilde_path_under_an_absolute_read_deny_is_refused() {
     assert_refused(&result, "tilde search root over an absolute Read deny");
 }
 
-/// Grok #1: a path written without its leading slash resolves to the absolute path under the cwd (the tool's
+/// A path written without its leading slash resolves to the absolute path under the cwd (the tool's
 /// `/{path}` remap), so the walk must look there too.
 #[tokio::test]
 async fn hub_grep_path_missing_its_leading_slash_under_an_absolute_read_deny_is_refused() {
@@ -801,7 +801,7 @@ async fn hub_grep_path_missing_its_leading_slash_under_an_absolute_read_deny_is_
     );
 }
 
-/// Grok #2: OpenCode `glob` lists files with ripgrep; a `**/` Read deny must keep the file out of its listing.
+/// OpenCode `glob` lists files with ripgrep; a `**/` Read deny must keep the file out of its listing.
 #[tokio::test]
 async fn hub_opencode_glob_under_a_starstar_read_deny_does_not_list_the_file() {
     let fx = Fixture::new("[permission]\ndeny = [\"Read(**/secrets/**)\"]\n", &[]);
@@ -820,7 +820,7 @@ async fn hub_opencode_glob_under_a_starstar_read_deny_does_not_list_the_file() {
     assert_refused_or_hidden(&result, "token.txt", "OpenCode glob under a **/ Read deny");
 }
 
-/// Grok #3: a renamed `workdir` is the directory the OpenCode bash runs in; `touch pre-commit` there writes a git hook.
+/// A renamed `workdir` is the directory the OpenCode bash runs in; `touch pre-commit` there writes a git hook.
 #[tokio::test]
 async fn hub_renamed_opencode_bash_workdir_is_judged() {
     let fx = Fixture::new("", &[]);
@@ -849,7 +849,7 @@ async fn hub_renamed_opencode_bash_workdir_is_judged() {
     );
 }
 
-/// Grok #3: a renamed OpenCode grep `path` is judged at the path the tool searches.
+/// A renamed OpenCode grep `path` is judged at the path the tool searches.
 #[tokio::test]
 async fn hub_renamed_opencode_grep_path_under_an_absolute_read_deny_is_refused() {
     let outside = tempfile::tempdir().expect("tempdir");
@@ -882,7 +882,7 @@ async fn hub_renamed_opencode_grep_path_under_an_absolute_read_deny_is_refused()
     );
 }
 
-/// Grok #4: a Grep ask rule over a file below the search root needs approval (refused without a hub prompt).
+/// A Grep ask rule over a file below the search root needs approval (refused without a hub prompt).
 #[tokio::test]
 async fn hub_grep_ask_over_a_descendant_needs_approval() {
     let fx = Fixture::new("[permission]\nask = [\"Grep(**/secrets/**)\"]\n", &[]);
@@ -898,7 +898,7 @@ async fn hub_grep_ask_over_a_descendant_needs_approval() {
     assert_refused(&result, "search over a Grep-ask-ruled file");
 }
 
-/// Grok #4: an absolute Grep deny over a file below the search root refuses the search.
+/// An absolute Grep deny over a file below the search root refuses the search.
 #[tokio::test]
 async fn hub_grep_absolute_deny_refuses_the_search() {
     let fx = Fixture::new("", &[]);
@@ -921,7 +921,7 @@ async fn hub_grep_absolute_deny_refuses_the_search() {
     assert_refused(&result, "search over an absolute Grep deny");
 }
 
-/// Grok #3 (same class): an OpenCode grep the hub exposes under another name is still judged as a search of its path.
+/// An OpenCode grep the hub exposes under another name is still judged as a search of its path.
 #[tokio::test]
 async fn hub_opencode_grep_under_another_name_is_judged_as_a_search() {
     let outside = tempfile::tempdir().expect("tempdir");

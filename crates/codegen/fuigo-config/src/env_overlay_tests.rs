@@ -246,7 +246,7 @@ fn an_untrusted_overlay_file_cannot_name_the_saved_key() {
     assert_eq!(headers["X-Other"].as_str(), Some("plain"));
 }
 
-/// P136 (Astra r3 #4): a shared `FUIGO_CONFIG_PATH` file (here `/opt/shared/.fuigo/config.toml`-shaped, which the old path
+/// P136: a shared `FUIGO_CONFIG_PATH` file (here `/opt/shared/.fuigo/config.toml`-shaped, which the old path
 /// heuristic took for another project's file) is refused in every session that loads it, and each is told.
 #[test]
 fn a_shared_overlay_file_refusal_reaches_every_session_that_loads_it() {
@@ -345,7 +345,7 @@ fn ignored_overlay_keys_are_named() {
     }
 }
 
-/// R-304, R-306: the deny lists of both overlays count, from an untrusted file too, and as written: no variable is
+/// The deny lists of both overlays count, from an untrusted file too, and as written: no variable is
 /// expanded. They never reach the merged overlay.
 #[test]
 fn both_deny_lists_are_read_as_written_and_stay_out_of_the_overlay() {

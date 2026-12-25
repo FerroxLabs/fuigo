@@ -301,7 +301,7 @@ pub struct ClientCapabilities {
     #[serde(default)]
     pub user_message_echo: bool,
 
-    /// R-449: whether this client draws MCP image thumbnails (`fuigo/inlineImagePreviews`). When true the leader injects
+    /// Whether this client draws MCP image thumbnails (`fuigo/inlineImagePreviews`). When true the leader injects
     /// `clientInlineImagePreviews: true` so the session saves previews only for a client that shows them.
     /// Not written when false, so the frozen unpaired wire bytes of a client that does not draw are unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

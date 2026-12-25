@@ -138,7 +138,7 @@ mod tests {
         );
     }
 
-    /// Astra r1 (P70a): `)`, `]`, `'`, `,` and `.` are legal in a URL's path and query, so none of them ends the URL:
+    /// `)`, `]`, `'`, `,` and `.` are legal in a URL's path and query, so none of them ends the URL:
     /// a path with parentheses must not leave the query that follows it unredacted. Text after a URL that carries
     /// no credential is printed back as it was, and a second pass changes nothing.
     #[test]

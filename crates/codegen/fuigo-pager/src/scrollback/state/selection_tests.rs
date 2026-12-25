@@ -3,9 +3,9 @@ use super::*;
 use pretty_assertions::assert_eq;
 use ratatui::style::Color;
 
-// -----------------------------------------------------------------------
+// --------------------------------------------------------------------
 // Group gap tests
-// -----------------------------------------------------------------------
+// --------------------------------------------------------------------
 
 /// Helper: create an expanded groupable stub block.
 fn expanded_groupable(text: &str) -> ScrollbackEntry {
@@ -239,9 +239,9 @@ fn test_is_groupable_block_types() {
     );
 }
 
-// -----------------------------------------------------------------------
+// --------------------------------------------------------------------
 // Group range tests
-// -----------------------------------------------------------------------
+// --------------------------------------------------------------------
 
 #[test]
 fn test_group_range_mode_a_all_collapsed() {
@@ -2393,9 +2393,9 @@ fn expanded_group_shows_all_entries_including_first() {
     }
 }
 
-// -----------------------------------------------------------------------
+// --------------------------------------------------------------------
 // reapply_thinking_fold_policy (minimal → fullscreen return)
-// -----------------------------------------------------------------------
+// --------------------------------------------------------------------
 
 #[test]
 fn reapply_thinking_fold_policy_refolds_minimal_expanded_thought() {
@@ -2560,7 +2560,7 @@ fn w_tui_120_failed_command_run_stays_open_and_navigable() {
     assert_eq!(heights(&state), before, "a double toggle changes nothing");
 }
 
-/// R-102: a run that opens on its own when a live member fails (a status change, not a toggle) shows every member,
+/// A run that opens on its own when a live member fails (a status change, not a toggle) shows every member,
 /// with the heights a full rebuild gives, not the zero rows its fold left behind.
 #[test]
 fn r102_run_reopened_by_a_live_failure_remeasures_its_members() {

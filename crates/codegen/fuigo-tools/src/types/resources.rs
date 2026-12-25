@@ -934,7 +934,7 @@ pub struct SessionFolder(pub PathBuf);
 /// daemon's own tree, tests), they write by path as before; that folder is then not a session folder.
 #[derive(Debug, Clone)]
 pub struct SessionFolderWriter(pub fuigo_session_writer::SessionWriter);
-/// R-449: the attached client draws MCP image thumbnails (a Fuigo pager on a Kitty-protocol terminal,
+/// The attached client draws MCP image thumbnails (a Fuigo pager on a Kitty-protocol terminal,
 /// `fuigo/inlineImagePreviews`). The session owns the flag and updates it when a client attaches; absent or false,
 /// MCP image previews are not saved.
 #[derive(Debug, Clone, Default)]

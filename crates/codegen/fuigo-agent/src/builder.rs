@@ -203,7 +203,7 @@ pub struct AgentBuilder {
     /// (a host with no session record) uses the build time.
     session_created_at: Option<std::time::SystemTime>,
     /// The recorded cutoff for a project's files when later than `session_created_at`: a worktree's copy time
-    /// (R-92(A)), with the root of the tree it copied (R-103(3)). `None` judges them by `session_created_at` too.
+    /// with the root of the tree it copied. `None` judges them by `session_created_at` too.
     project_rules_cutoff: Option<(std::time::SystemTime, PathBuf)>,
     /// Cap on the session-start skills scan; `None` uses `skill_discovery_timeout()`.
     skill_discovery_timeout: Option<std::time::Duration>,
@@ -344,12 +344,12 @@ impl AgentBuilder {
             skill_discovery_timeout: None,
         }
     }
-    /// The session's creation time, kept across a resume and a rebuild (R-62).
+    /// The session's creation time, kept across a resume and a rebuild.
     pub fn with_session_created_at(mut self, created_at: std::time::SystemTime) -> Self {
         self.session_created_at = Some(created_at);
         self
     }
-    /// The session's recorded cutoff for project files and the root it was recorded for (R-92(A), R-103(3)); see
+    /// The session's recorded cutoff for project files and the root it was recorded for; see
     /// `project_rules_cutoff`. No root judges every tree by `session_created_at`.
     pub fn with_project_rules_cutoff(
         mut self,
@@ -1310,7 +1310,7 @@ impl AgentBuilder {
         } else {
             crate::prompt::agents_md::StartupRules::default()
         };
-        // R-68, R-81(1)(2): a rebuild or resume judges start-up text and descriptions against the session start too;
+        // A rebuild or resume judges start-up text and descriptions against the session start too;
         // a file written since is left out here and the next touch announces it by path.
         let cutoffs = self.session_created_at.map(|rules| {
             crate::prompt::agents_md::rule_cutoffs(
@@ -3394,7 +3394,7 @@ mod tests {
         .await
         .expect("agent should build for backend-search test case")
     }
-    /// F1/G (R-250 B): whatever the session would add, such an agent has the three file tools, and no server adds one later.
+    /// F1/G: whatever the session would add, such an agent has the three file tools, and no server adds one later.
     #[tokio::test]
     async fn an_agent_that_only_reads_files_gets_nothing_added() {
         use fuigo_tools::computer::local::LocalTerminalBackend;
@@ -3810,7 +3810,7 @@ pub async fn reminders_enabled(tool_bridge: &ToolBridge) -> bool {
 
 /// Seed the gitignore filter and the touch tracker for `working_directory`: the start-up files already sent
 /// (`initial_paths`), the discovery root (none when untrusted) and `instructions`. Returns the git root. The build calls
-/// it, and so does a late folder-trust grant (R-62).
+/// it, and so does a late folder-trust grant.
 pub async fn seed_instruction_tracker(
     tool_bridge: &ToolBridge,
     working_directory: &std::path::Path,
@@ -3895,7 +3895,7 @@ mod nested_agents_md_trust_tests {
     }
 }
 
-/// R-61: the real `build()` path keeps a description-only `.md` rule in the first message, lists a description-only
+/// The real `build()` path keeps a description-only `.md` rule in the first message, lists a description-only
 /// `.mdc` rule for the agent to fetch, and holds a `paths:`-scoped rule for the touch tracker.
 #[cfg(test)]
 mod startup_rules_wiring_tests {
@@ -3948,7 +3948,7 @@ mod startup_rules_wiring_tests {
         assert_eq!(listed[0].description.as_deref(), Some("Use for api work"));
     }
 
-    /// R-68(a): a rebuild or resume judges AGENTS.md and Global rule text against the session start, so a file written
+    /// A rebuild or resume judges AGENTS.md and Global rule text against the session start, so a file written
     /// since is left out of the prompt; one older than the session is kept.
     #[tokio::test]
     async fn global_text_written_since_the_session_start_is_left_out() {
@@ -3984,7 +3984,7 @@ mod startup_rules_wiring_tests {
         assert!(files.iter().any(|f| f.content.contains("late-global-body")));
     }
 
-    /// R-88(2): `.fuigo/rules` linked this session to an old folder is late at start-up too: a rebuild leaves the old
+    /// `.fuigo/rules` linked this session to an old folder is late at start-up too: a rebuild leaves the old
     /// rule's text out of the prompt.
     #[cfg(unix)]
     #[tokio::test]
@@ -4019,7 +4019,7 @@ mod startup_rules_wiring_tests {
         );
     }
 
-    /// R-81(1)(2): a repo `AGENTS.md` and an `.mdc` description written since the session start stay out of the
+    /// A repo `AGENTS.md` and an `.mdc` description written since the session start stay out of the
     /// prompt and the listing, and the next touch announces each by path (no pre-marked folder hides them).
     #[tokio::test]
     async fn late_start_up_files_are_announced_on_the_next_touch() {
@@ -4075,7 +4075,7 @@ mod startup_rules_wiring_tests {
         );
     }
 
-    /// R-81(7): in a trusted folder that is not a git repository, a held `paths:` rule activates on a matching touch.
+    /// In a trusted folder that is not a git repository, a held `paths:` rule activates on a matching touch.
     #[tokio::test]
     async fn held_rule_activates_on_touch_outside_git() {
         use fuigo_tools::types::agents_md_tracker::{AgentsMdTracker, Instruction};
@@ -4112,7 +4112,7 @@ mod startup_rules_wiring_tests {
         );
     }
 
-    /// R-81(7): concise mode sends no touch reminders, so a `paths:`-scoped `.md` rule loads always, as in 1.0.50. The
+    /// Concise mode sends no touch reminders, so a `paths:`-scoped `.md` rule loads always, as in 1.0.50. The
     /// built-in concise agent loads no instruction files at all; an agent with the concise tools and instruction files
     /// on is the case that would lose the rule.
     #[tokio::test]

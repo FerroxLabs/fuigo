@@ -1159,7 +1159,7 @@ impl TraceExportSource for DynamicResolver {
         failed_bearer: Option<&str>,
         timeout: std::time::Duration,
     ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>>> {
-        // P149 (Astra r1): a refused token endpoint (TokenEndpointRefused) is a verdict that ages out and keeps the
+        // P149: a refused token endpoint (TokenEndpointRefused) is a verdict that ages out and keeps the
         // stored sign-in; the queue waits it out as it did when the refusal was transient, instead of dropping work.
         if let Some(verdict) = self.auth_manager.permanent_failure()
             && !matches!(
@@ -2170,7 +2170,7 @@ pub(crate) mod tests {
             other => panic!("expected Proxy, got {:?}", other),
         }
     }
-    /// P149 (Astra r1 regression): a refused token endpoint is now a permanent verdict, but one that keeps the stored
+    /// P149: a refused token endpoint is now a permanent verdict, but one that keeps the stored
     /// sign-in and ages out, so the upload queue still waits for recovery instead of dropping the artifact; a
     /// verdict that needs a sign-in still stops it at once.
     #[test]

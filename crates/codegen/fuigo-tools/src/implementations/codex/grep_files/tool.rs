@@ -164,7 +164,7 @@ async fn run_rg_search_filtered(
 ) -> Result<Vec<String>, String> {
     let rg_exec = rg_path().map_err(|e| e.to_string())?;
     let mut command = Command::new(rg_exec);
-    // Read rules (P198 round 4): ripgrep prints typed `--json` records and `RgJsonStream` keeps the allowed files.
+    // Read rules: ripgrep prints typed `--json` records and `RgJsonStream` keeps the allowed files.
     if cwd.is_dir() {
         command.current_dir(cwd);
     }
@@ -870,7 +870,7 @@ mod tests {
         .await;
     }
 
-    /// P198 round 4: binary notices, odd names, a failing ripgrep and "nothing denied" through the `--json` records.
+    /// Binary notices, odd names, a failing ripgrep and "nothing denied" through the `--json` records.
     #[cfg(unix)]
     #[tokio::test]
     async fn json_records_hide_denied_files() {
@@ -918,7 +918,7 @@ mod tests {
         );
     }
 
-    /// P198 round 3: results are post-filtered by the policy matcher.
+    /// Results are post-filtered by the policy matcher.
     #[cfg(unix)]
     #[tokio::test]
     async fn results_are_post_filtered_by_the_policy_matcher() {
@@ -930,7 +930,7 @@ mod tests {
         .await;
     }
 
-    /// P198 round 3 (Grok r2 finding 8): the tool prints paths only, so the refusal itself is what is asserted: with the
+    /// P198 round 3: the tool prints paths only, so the refusal itself is what is asserted: with the
     /// check removed the denied file's path would be returned as a match.
     #[cfg(unix)]
     #[tokio::test]

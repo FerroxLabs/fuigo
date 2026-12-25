@@ -257,7 +257,7 @@ fn total_prefix(rule: &str) -> Option<Total> {
     (!meta(prefix) && !prefix.ends_with('/')).then(|| Total::Under(prefix.to_string()))
 }
 
-/// Judges the files a search printed (P198 round 3). Every result path is judged by [`ReadDenyFilter`] as written
+/// Judges the files a search printed. Every result path is judged by [`ReadDenyFilter`] as written
 /// (resolved against the cwd) AND by where it really is (its directory canonicalised, cached per directory), so the
 /// outcome never depends on how ripgrep spelled the path, on a symlinked cwd, root or directory, or on ripgrep's own
 /// glob dialect. With no rules it denies nothing and does no work.
@@ -308,7 +308,7 @@ pub fn fold_store_case_for_tests() {
 #[derive(Debug, Clone, Default)]
 pub struct RemoteRoots {
     roots: Vec<PathBuf>,
-    /// R-396: compare letter case as macOS and Windows volumes do, where a case variant of a store that does not exist
+    /// Compare letter case as macOS and Windows volumes do, where a case variant of a store that does not exist
     /// yet IS the store once created ([`path_under`]).
     fold_case: bool,
 }
@@ -380,7 +380,7 @@ fn path_under(root: &Path, path: &Path, fold_case: bool) -> bool {
     })
 }
 
-/// Entries of `/proc/<pid|self|thread-self>/` that are private (R-27(2)): the secret-bearing `environ`, `mem` and
+/// Entries of `/proc/<pid|self|thread-self>/` that are private: the secret-bearing `environ`, `mem` and
 /// `cmdline`, and the `root`, `cwd`, `fd`, `exe` and `map_files` links that reach any file as that process. Everything
 /// else there (`status`, `mounts`, `net/*`, `limits`) stays readable.
 const PROCESS_SECRETS: &[&str] = &[
@@ -440,12 +440,12 @@ pub fn is_process_private(path: &Path) -> bool {
     }
 }
 
-/// R-27(2): the first process-private place ([`is_process_private`]) that opening `path` passes through, walked one
+/// The first process-private place ([`is_process_private`]) that opening `path` passes through, walked one
 /// component at a time with each symlink expanded where it stands, as `open(2)` does. Following a link only to its
 /// end loses the hop: `ws/key -> /proc/self/fd/3` ends at the descriptor's file. A link inside a private place is
 /// never read (the place is returned first). A relative `path` is never private (callers pass absolute forms).
 ///
-/// R-41: the walk is a second resolver, so it allows only what it resolved to the file the kernel opens. `.` is a no-op;
+/// The walk is a second resolver, so it allows only what it resolved to the file the kernel opens. `.` is a no-op;
 /// a component that is not found ends the walk; any other step error (`ENAMETOOLONG`, `EACCES`, `ENOTDIR`, a loop) is an
 /// error; and the walk's file must have the device and inode of `metadata(path)`, or both must be not found (a
 /// not-yet-existing Edit target). Every error is a refusal at the callers.
@@ -508,7 +508,7 @@ pub fn private_link_hop(
     same_file_as_kernel(Some(&at), path)
 }
 
-/// R-41: `Ok(None)` when the walk's file (`None`: not found) is the file `metadata(path)` resolves, by device and inode;
+/// `Ok(None)` when the walk's file (`None`: not found) is the file `metadata(path)` resolves, by device and inode;
 /// an error on a mismatch, on not found on one side only, or on any other error.
 fn same_file_as_kernel(walked: Option<&Path>, path: &Path) -> std::io::Result<Option<PathBuf>> {
     #[cfg(unix)]
@@ -723,7 +723,7 @@ mod tests {
         }
     }
 
-    /// R-396: with the case rule of macOS and Windows on, a store is refused in any letter case before it exists, as
+    /// With the case rule of macOS and Windows on, a store is refused in any letter case before it exists, as
     /// written, through a symlink in the workspace and through `..` (lexical, and physical after a link); a parent
     /// search filters a case-variant store; ordinary names and look-alike folders are not refused.
     #[cfg(unix)]
@@ -1036,7 +1036,7 @@ mod tests {
         assert!(f.denies(&cwd.join("alias/key"), false));
     }
 
-    /// W-SEC-20 (R-27(2)): the process-private predicate, lexical on absolute paths. A process's secret files and
+    /// W-SEC-20: the process-private predicate, lexical on absolute paths. A process's secret files and
     /// escape links are private for `self`, `thread-self` and a numeric pid alike; its status-style files, the
     /// directories themselves and the rest of `/proc` are readable.
     #[test]
@@ -1124,7 +1124,7 @@ mod tests {
             assert!(rf.denies(Path::new("/proc/self/environ")), "{root}");
             assert!(!rf.denies(Path::new("/proc/cpuinfo")), "{root}");
         }
-        // R-27(2): a root inside `/proc` walks private files too, so it filters; their status files pass.
+        // A root inside `/proc` walks private files too, so it filters; their status files pass.
         for root in ["/proc/self", "/proc/4242", "/proc/self/task"] {
             let mut rf = ResultFilter::new(&cwd, Path::new(root), &[]);
             assert!(rf.is_active(), "{root}");
@@ -1139,7 +1139,7 @@ mod tests {
         }
     }
 
-    /// R-27(2): a link is judged at every hop as `open(2)` walks it; `/etc/mtab` and `/proc/self/status` pass through
+    /// A link is judged at every hop as `open(2)` walks it; `/etc/mtab` and `/proc/self/status` pass through
     /// `/proc/self` and stay readable, and a loop is an error (the caller fails closed).
     #[cfg(target_os = "linux")]
     #[test]
@@ -1432,7 +1432,7 @@ mod tests {
         assert!(counts.iter().all(|&n| n >= 20), "{counts:?}");
     }
 
-    /// R-41 (Fable and Astra R2 High): a short spelling whose physical path passes PATH_MAX. The kernel resolves each
+    /// R-41: a short spelling whose physical path passes PATH_MAX. The kernel resolves each
     /// link relative to its directory and never builds the long path, so it opens the private file; the walk's `lstat`
     /// of the physical prefix gets `ENAMETOOLONG`, which is a refusal, never "not private".
     #[cfg(target_os = "linux")]
@@ -1449,7 +1449,7 @@ mod tests {
         assert!(hop_refuses(&key), "{:?}", private_link_hop(&key));
     }
 
-    /// R-41 (Grok R2 High): a link target with `.` before `..` (`/usr/./../proc/self/fd/N` of an unlinked file), and a
+    /// A link target with `.` before `..` (`/usr/./../proc/self/fd/N` of an unlinked file), and a
     /// long `.` chain. The kernel treats `.` as a no-op and opens the descriptor's file; so must the walk.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1480,7 +1480,7 @@ mod tests {
     }
 }
 
-/// P198 round 2: one fixture and one set of assertions that every walker and every search tool is run against, so the
+/// One fixture and one set of assertions that every walker and every search tool is run against, so the
 /// three `list_dir` walkers and the three grep tools are held to the same contract through their own tool entry points.
 #[allow(
     clippy::disallowed_methods,
@@ -1752,7 +1752,7 @@ pub(crate) mod fixture {
             "control: an ordinary comm file is found: {control}"
         );
         for (case, out) in &leaks[..2] {
-            // R-27(2): the child's `comm` is a readable status-style file, so a walk of `/proc` returns it.
+            // The child's `comm` is a readable status-style file, so a walk of `/proc` returns it.
             assert!(
                 out.contains(&format!("{pid_dir}comm")),
                 "{case}: the child's comm is found: {out}"
@@ -1818,7 +1818,7 @@ pub(crate) mod fixture {
         );
     }
 
-    /// P198 round 3: the post-filter contract, run through `search(cwd, path, deny globs) -> everything the tool printed`
+    /// The post-filter contract, run through `search(cwd, path, deny globs) -> everything the tool printed`
     /// (file names appear in every output mode and in the glob listing; the files all contain `FAKE`).
     pub(crate) async fn check_round3<F, Fut>(search: F)
     where
@@ -2202,7 +2202,7 @@ pub(crate) mod fixture {
         );
     }
 
-    /// P198 round 4: `**/*[0-9]` and `**/[!.]*` are not "total" under any directory, so a directory is entered and each
+    /// `**/*[0-9]` and `**/[!.]*` are not "total" under any directory, so a directory is entered and each
     /// child is judged by the matcher: `src/README.md` and `src/.env` are shown exactly when the policy allows a Read.
     /// `search(cwd, path, deny)` prints everything a tool printed for `FAKE`.
     pub(crate) async fn check_round4_rules<F, Fut>(search: F)
