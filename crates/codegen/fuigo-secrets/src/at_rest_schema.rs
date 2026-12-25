@@ -2000,6 +2000,7 @@ pub(crate) const WORDS: &[&str] = &[
     "video_gen_config",
     "viewerCtx",
     "waiting_for_model",
+    "wakeExempt",
     "wallSecs",
     "wasPreviouslyActive",
     "was_previously_active",
