@@ -119,6 +119,8 @@ fixes a long list of faults. A few behaviours change; they are listed first.
 - **Workspace server:** reading a whole file over 4 MiB is refused (ask for a range), a bad search pattern is an error,
   `--upload-queue-enabled false` works, two windows can renew a sign-in at the same moment, credentials no longer show
   in its logs, and a second daemon needs its own `--diag-socket`.
+- **The PDF reader is updated.** It finds text in more documents, reads only the visible part of a cropped page, and draws
+  very large pages at a lower resolution.
 - **Web search** waits up to 300 seconds for an answer.
 - **Hardening.** Several changes close gaps in how Fuigo treats folders it has not been told to trust, saved credentials
   and the files the sandbox protects. We recommend updating.

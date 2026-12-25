@@ -13,6 +13,8 @@ pub const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
 const PDF_AUTO_READ_THRESHOLD: usize = 10;
 const PDF_RENDER_DPI: u32 = 150;
 const PDF_RENDER_JPEG_QUALITY: u8 = 85;
+/// Larger pages are drawn at a lower resolution. A4 and Letter at 150 dpi are about 2.2 megapixels.
+const PDF_RENDER_MAX_PIXELS: u64 = 4_000_000;
 pub const PDF_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Maximum pages per read_file call when using explicit `pages` param.
@@ -60,9 +62,14 @@ where
             Ok(output)
         }
         Err(_elapsed) => Ok(ReadFileOutput::FileReadError(format!(
-            "{format_label} processing timed out after {}s: {}",
+            "{format_label} processing timed out after {}s: {}. Reading it the same way again will time out again.{}",
             timeout.as_secs(),
-            path.display()
+            path.display(),
+            if format_label == "PDF" {
+                " Use format='text', or ask for fewer pages."
+            } else {
+                ""
+            }
         ))),
         Ok(Ok(Ok(Err(e)))) => Ok(ReadFileOutput::FileReadError(e)),
         Ok(Ok(Err(_panic))) => Ok(ReadFileOutput::FileReadError(format!(
@@ -221,8 +228,9 @@ pub(crate) fn render_pdf_pages(
 ) -> Result<ReadFileOutput, String> {
     let (doc, page_count, page_indices) = open_pdf_and_resolve_pages(bytes, pages_spec)?;
 
-    let opts = pdf_oxide::rendering::RenderOptions::with_dpi(PDF_RENDER_DPI)
+    let mut opts = pdf_oxide::rendering::RenderOptions::with_dpi(PDF_RENDER_DPI)
         .as_jpeg(PDF_RENDER_JPEG_QUALITY);
+    opts.max_output_pixels = PDF_RENDER_MAX_PIXELS;
 
     let mut page_images = Vec::with_capacity(page_indices.len());
     for &page_idx in &page_indices {
@@ -538,5 +546,47 @@ mod tests {
     fn render_pdf_pages_rejects_invalid_pdf() {
         let err = render_pdf_pages(b"not a pdf".to_vec(), None, 10).unwrap_err();
         assert!(err.contains("Failed to open PDF"), "got: {err}");
+    }
+
+    #[test]
+    fn a_very_large_page_is_drawn_smaller() {
+        let pdf = String::from_utf8(make_test_pdf(&["Big"])).unwrap();
+        assert!(pdf.contains("[0 0 612 792]"), "test page box changed");
+        let pdf = pdf.replace("[0 0 612 792]", "[0 0 9999 9999]").into_bytes();
+        let size = pdf.len();
+        let ReadFileOutput::PdfPageImages(out) = render_pdf_pages(pdf, None, size).unwrap() else {
+            panic!("expected page images");
+        };
+        let jpeg = general_purpose::STANDARD
+            .decode(&out.pages[0].data)
+            .unwrap();
+        let img = image::load_from_memory(&jpeg).unwrap();
+        let pixels = u64::from(img.width()) * u64::from(img.height());
+        assert!(pixels <= PDF_RENDER_MAX_PIXELS + 10_000, "{pixels} pixels");
+        assert!(pixels > PDF_RENDER_MAX_PIXELS / 2, "{pixels} pixels");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_pdf_says_what_to_try_instead() {
+        let out = run_document_extraction(
+            Vec::new(),
+            std::path::Path::new("slow.pdf"),
+            "PDF",
+            MAX_PDF_BYTES,
+            std::time::Duration::from_millis(10),
+            |_| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Err("late".to_string())
+            },
+        )
+        .await
+        .unwrap();
+        let ReadFileOutput::FileReadError(msg) = out else {
+            panic!("expected an error");
+        };
+        assert!(
+            msg.contains("timed out") && msg.contains("format='text'"),
+            "{msg}"
+        );
     }
 }
