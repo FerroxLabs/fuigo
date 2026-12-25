@@ -63,6 +63,8 @@ fixes a long list of faults. A few behaviours change; they are listed first.
 
 - **Pictures start small and grow when you click them,** in Kitty, Ghostty and WezTerm. This covers MCP results, pasted
   images and local images that an answer links or the agent opens, also over SSH.
+- **ChatGPT models now see the image files they open.** Before, they got the raw file as unreadable text. PDFs reach them as
+  text.
 - **Text right after a picture in a tool result no longer loses its first word,** and the picture stays intact.
 
 ## Models and providers

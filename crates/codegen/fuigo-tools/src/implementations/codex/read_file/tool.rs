@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use crate::implementations::read_file;
 use crate::types::output::{FileContent, ReadFileOutput};
 use crate::types::requirements::Expr;
 #[allow(unused_imports)]
@@ -17,7 +18,7 @@ use super::{indentation, slice};
 
 /// Tool description. Started as the codex `create_read_file_tool()` wording;
 /// now states Fuigo's whole-file default, the multi-file form and the byte cap.
-const DESCRIPTION: &str = "Reads whole files by default, with 1-indexed line numbers (L{n}: content; lines longer than 500 characters are cut). Pass several paths in one call (files: [{path}, {path, offset, limit}, ...]) to read them together; use offset/limit only for very large files. A call returns at most about 40 KB across its files; past that the read is truncated at a line boundary and the result names the next offset. Indentation mode expands around an anchor line.";
+const DESCRIPTION: &str = "Reads whole files by default, with 1-indexed line numbers (L{n}: content; lines longer than 500 characters are cut). Pass several paths in one call (files: [{path}, {path, offset, limit}, ...]) to read them together; use offset/limit only for very large files. An image file is returned as a picture when it is the only path; a PDF is returned as text. A call returns at most about 40 KB across its files; past that the read is truncated at a line boundary and the result names the next offset. Indentation mode expands around an anchor line.";
 
 /// Byte cap per call (formatted `L{n}: ` lines, summed across every file in
 /// the call): ~10K tokens, the same order as a shell command's output cap, so
@@ -281,7 +282,10 @@ impl fuigo_tool_runtime::Tool for CodexReadFileTool {
                 | ReadFileOutput::FileReadError(msg)
                 | ReadFileOutput::ImageSizeError(msg) => (msg, String::new(), 0, None, 0),
                 ReadFileOutput::ImageContent(_) | ReadFileOutput::PdfPageImages(_) => (
-                    format!("[{}: not a text file]", entry.path),
+                    format!(
+                        "[{}: images are returned only by a single-file read; call again with just this path]",
+                        entry.path
+                    ),
                     String::new(),
                     0,
                     None,
@@ -425,7 +429,7 @@ async fn read_one(
         {
             fs = resources.lock().await.require::<FileSystem>()?.0.clone();
         }
-        let file_bytes = match crate::implementations::fuigo_build::read_file::read_tool_source(
+        let mut file_bytes = match crate::implementations::fuigo_build::read_file::read_tool_source(
             fs.as_ref(),
             &path,
         )
@@ -439,6 +443,51 @@ async fn read_one(
                 )));
             }
         };
+
+        // Images, PDFs and binary files take the shared path of the other read tools, never lossy text.
+        if let Ok(meta) = read_file::bytes_to_metadata(&file_bytes)
+            && meta.is_image()
+        {
+            if read_file::should_embed_as_conversation_image(&path, &file_bytes, &meta.mime_type) {
+                return Ok(read_file::image_read_output(file_bytes, meta.mime_type).await);
+            }
+            let Some(svg) = read_file::extract_svg_text(&file_bytes) else {
+                return Ok(ReadFileOutput::ImageSizeError(
+                    "Could not embed image in conversation: SVG or incomplete PNG preview cannot be sent as an image"
+                        .to_string(),
+                ));
+            };
+            file_bytes = svg.into_bytes();
+        }
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if read_file::is_pdf_file(&file_bytes, &extension) {
+            // As text, so offset/limit page through it like any other file.
+            let output = read_file::run_document_extraction(
+                file_bytes,
+                &path,
+                "PDF",
+                read_file::MAX_PDF_BYTES,
+                read_file::PDF_PROCESS_TIMEOUT,
+                |bytes| {
+                    read_file::extract_pdf_plain_text_cursor(bytes)
+                        .map(read_file::raw_text_to_file_content)
+                },
+            )
+            .await?;
+            let ReadFileOutput::FileContent(text) = output else {
+                return Ok(output);
+            };
+            file_bytes = text.raw_output.into_bytes();
+        } else if crate::util::binary::is_binary(&extension, &file_bytes) {
+            return Ok(ReadFileOutput::FileReadError(format!(
+                "Cannot read binary file: {}",
+                path.display()
+            )));
+        }
 
         // 3. Branch on mode. Out-of-range / empty-file reads return a structured
         // `FileReadError` (see note above) instead of a hard `Err`.
@@ -1290,6 +1339,50 @@ mod tests {
         assert!(
             matches!(allowed, ReadFileOutput::FileContent(_)),
             "{allowed:?}"
+        );
+    }
+
+    async fn read_bytes(name: &str, bytes: &[u8]) -> ReadFileOutput {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join(name);
+        std::fs::write(&file, bytes).unwrap();
+        let input: CodexReadFileInput =
+            serde_json::from_value(serde_json::json!({ "file_path": file })).unwrap();
+        let shared = test_resources(tmp.path()).into_shared();
+        fuigo_tool_runtime::Tool::run(&CodexReadFileTool, test_ctx(shared), input)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_image_is_returned_as_a_picture() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(64, 48, image::Rgb([200, 30, 30]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let out = read_bytes("picture.png", png.get_ref()).await;
+        let ReadFileOutput::ImageContent(image) = out else {
+            panic!("expected a picture, got {out:?}");
+        };
+        assert!(image.mime_type.starts_with("image/"));
+    }
+
+    #[tokio::test]
+    async fn a_pdf_is_returned_as_text() {
+        let out = read_bytes("a.pdf", &read_file::make_test_pdf(&["First", "Second"])).await;
+        let ReadFileOutput::FileContent(text) = out else {
+            panic!("expected text, got {out:?}");
+        };
+        assert!(text.content.starts_with("L1: "), "{}", text.content);
+        assert!(text.content.contains("First") && text.content.contains("Second"));
+    }
+
+    #[tokio::test]
+    async fn a_binary_file_is_refused() {
+        let out = read_bytes("a.bin", &[0u8, 159, 146, 150, 0, 1, 2, 3]).await;
+        assert!(
+            matches!(&out, ReadFileOutput::FileReadError(m) if m.contains("binary file")),
+            "{out:?}"
         );
     }
 }
