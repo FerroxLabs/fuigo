@@ -126,7 +126,7 @@ pub(crate) fn segment_has_exec_surface(words: &[String]) -> bool {
     }
 }
 
-/// u35 g13 (Astra r12 High): whether this segment (canonical wrappers peeled) makes a program load a configuration
+/// u35 g13: whether this segment (canonical wrappers peeled) makes a program load a configuration
 /// file whose content the command does not show and which can make it run a program: ugrep's `--config`/`---FILE` (a
 /// `.ugrep` in the working directory can set `filter=`), `cargo --config`, `bazel --bazelrc`, `wget --config`,
 /// `ssh`/`scp`/`sftp -F` and `rustc @file`. Each is also an exec surface ([`segment_has_exec_surface`]); this is the
@@ -134,7 +134,7 @@ pub(crate) fn segment_has_exec_surface(words: &[String]) -> bool {
 /// asks the user. The other exec surfaces run what the command itself shows (an inline program, a named script, an
 /// option naming a program), which the model reads.
 ///
-/// u35 g14 (Astra r13 High 4, Grok r13 High 3): also `kubectl`/`helm --kubeconfig` (a kubeconfig `users[].exec`
+/// u35 g14: also `kubectl`/`helm --kubeconfig` (a kubeconfig `users[].exec`
 /// plugin), `docker --config` (its `cli-plugins` and credential helpers), the npm family's `--userconfig`/
 /// `--globalconfig` and npm's unique abbreviations of them (an npmrc `onload-script`), and `node --env-file` (a
 /// `NODE_OPTIONS=--require`). Audit of the other sources: the rest select a script the command names (`make -f`,
@@ -223,7 +223,7 @@ pub(crate) fn split_script_text(words: &[String]) -> Vec<Vec<String>> {
     commands
 }
 
-/// u35 g14 (Grok r13 Low): [`segment_loads_config_file`] for a script the parser could not decompose: every command
+/// u35 g14: [`segment_loads_config_file`] for a script the parser could not decompose: every command
 /// [`split_script_text`] finds, from each of its words on (the program may follow a wrapper).
 pub(crate) fn text_may_load_config_file(cmd: &str) -> bool {
     split_script_text(&[cmd.to_owned()])
@@ -231,7 +231,7 @@ pub(crate) fn text_may_load_config_file(cmd: &str) -> bool {
         .any(|command| (0..command.len()).any(|at| segment_loads_config_file(&command[at..])))
 }
 
-/// u35 r3 (Astra r2 H2): whether this segment changes how bash reads the words of later commands, which the
+/// u35 r3: whether this segment changes how bash reads the words of later commands, which the
 /// classifier modelled with bash's defaults: `set` turning off brace expansion or globbing or turning on keyword
 /// assignments (`set +B`, `set -f`, `set -k`, `set -o posix`, ...), any `shopt`, an alias, a disabled builtin, or a
 /// remembered program path (`hash -p`). Common `set -euo pipefail` style options are left alone.
@@ -303,10 +303,10 @@ pub(crate) fn is_unresolved(word: &str) -> bool {
 
 /// u35 r2: a path (or an option's `=value`) that reads a process environment: one whose last component is `environ`
 /// (`/proc/self/environ`, `/proc/<pid>/task/<tid>/environ`, `./environ`), or any path into a process directory
-/// (`/proc/self`, `/proc/thread-self`, `/proc/<pid>`, lexically normalised; u35 r3 (Grok r2 M) also relative,
+/// (`/proc/self`, `/proc/thread-self`, `/proc/<pid>`, lexically normalised; u35 r3 also relative,
 /// `proc/self`, since a repository can hold a `proc` symlink), so a recursive read or a `cd` there followed by a bare
-/// `environ` is covered by the `cd` operand. u35 r3 (Astra r2 H9):
-/// a component holding a glob character is judged by what it could match (`/proc/s*/envi*`). u35 g3 (Astra r3): a
+/// `environ` is covered by the `cd` operand. u35 r3:
+/// a component holding a glob character is judged by what it could match (`/proc/s*/envi*`). u35 g3: a
 /// glob that can match a process directory counts, wildcard-only components included (`/pr?c/????/???????`,
 /// `/*/*`). Over-asks only for an ordinary file named `environ`, a directory named `proc`, or a two-level wildcard.
 pub(crate) fn names_environ_file(word: &str) -> bool {
@@ -383,7 +383,7 @@ fn component_may_be_pid(component: &str) -> bool {
     })
 }
 
-/// u35 g3 (Astra r3): the most matcher steps (pattern tokens times name positions) one component may take. Past it
+/// u35 g3: the most matcher steps (pattern tokens times name positions) one component may take. Past it
 /// the component is taken as matching, which floors the command.
 const GLOB_STEP_LIMIT: usize = 4096;
 
@@ -464,11 +464,11 @@ fn is_interpreter(name: &str) -> bool {
     })
 }
 
-/// Only a lone version or help query is vouched for as harmless; `tclsh` has neither. u35 r3 (Fable r2 M1): each
+/// Only a lone version or help query is vouched for as harmless; `tclsh` has neither. u35 r3: each
 /// interpreter's own short version flag counts too (`node -v`, `perl -v`/`-V`, `ruby -v`, `lua -v`, `php -v`,
 /// `deno -V`, `bun -v`); `python -v` is verbose mode with a REPL and does not.
 ///
-/// u35 g9 (Grok r8 High, probed on CPython 3.12): `python3 --version`, `-V`, `-VV` and `--help` exit while parsing the
+/// u35 g9 (probed on CPython 3.12): `python3 --version`, `-V`, `-VV` and `--help` exit while parsing the
 /// command line, before `site` runs: no `sitecustomize`, `usercustomize` or `.pth` file is imported, from the working
 /// directory or from `PYTHONPATH`. PyPy's entry point is itself Python code that was not probed, so its version and
 /// help forms are not vouched for.
@@ -581,7 +581,7 @@ fn shell_reads_stdin(args: &[String]) -> bool {
     let mut i = 0;
     while let Some(word) = args.get(i) {
         i += 1;
-        // u35 g3 (Astra r3): the word after the end of options is the script operand, so a stream there is stdin.
+        // u35 g3: the word after the end of options is the script operand, so a stream there is stdin.
         if word == "--" || word == "-" {
             return args.get(i).is_none_or(|script| script_is_hidden(script));
         }
@@ -617,7 +617,7 @@ fn script_is_hidden(script: &str) -> bool {
     script == "-" || names_stdin_stream(script) || is_unresolved(script)
 }
 
-/// u35 r3 (Astra r2 H8): a path naming a standard stream or an open descriptor (`/dev/stdin`, `/dev/fd/0`,
+/// u35 r3: a path naming a standard stream or an open descriptor (`/dev/stdin`, `/dev/fd/0`,
 /// `/proc/self/fd/0`, `/dev/tty`), so a "script file" there is a program read from a pipe or the terminal. Matched on the
 /// lexically normalised trailing components, so `/dev/./stdin` and `x/../dev/fd/3` count.
 pub(crate) fn names_stdin_stream(word: &str) -> bool {
@@ -858,7 +858,7 @@ fn word_has_identifier(text: &str, ident: &str) -> bool {
 /// kubectl reads that return Secret objects (`get secrets`, `get pods,secret/db`, `describe secret`), or any raw API
 /// path (`get --raw /api/v1/…/secrets`). A namespace or label value spelled `secrets` also counts (over-asks only).
 fn kubectl_reads_secrets(args: &[String]) -> bool {
-    // u35 g3 (Astra r3): `get`/`describe` with `-f`/`--filename` or `-k`/`--kustomize` take the resource kind from a
+    // u35 g3: `get`/`describe` with `-f`/`--filename` or `-k`/`--kustomize` take the resource kind from a
     // file the command does not show, which can name a Secret.
     let reads_resources = args
         .iter()
@@ -928,7 +928,7 @@ fn go_runs_program(args: &[String]) -> bool {
             _ => {}
         }
     }
-    // u35 r3 (Fable r2 L): `go -C dir run …`: the value of `-C` is not the subcommand.
+    // u35 r3: `go -C dir run …`: the value of `-C` is not the subcommand.
     let mut i = 0;
     while let Some(word) = args.get(i) {
         if word == "-C" {

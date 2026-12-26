@@ -190,7 +190,7 @@ impl SessionActor {
     /// The grant check at a turn start. The caller holds the start reservation and has seen `withheld_pending`, so a trusted
     /// session never reaches this. Everything here is best-effort: nothing fails the turn.
     pub(super) async fn apply_folder_trust_grant(&self) {
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         if self.trust_reply_wait_armed.replace(false) {
             crate::agent::folder_trust::wait_for_trust_reply(
                 cwd,
@@ -208,7 +208,7 @@ impl SessionActor {
         #[cfg(test)]
         REDISCOVERY_PROBE.with(|probe| probe.applied.set(probe.applied.get() + 1));
 
-        // R-92(D): concise mode sends no touch reminders, so the files the grant left out are listed by path now, in the
+        // Concise mode sends no touch reminders, so the files the grant left out are listed by path now, in the
         // block a trusted start puts in the first message (its agent-fetched rules too, which no touch would list).
         let bridge = self.agent.borrow().tool_bridge().clone();
         let listing = if fuigo_agent::builder::reminders_enabled(&bridge).await {
@@ -293,6 +293,7 @@ impl SessionActor {
             assert!(!panic, "rediscovery panic requested by the test");
         }
         let cwd = &self.session_info.cwd;
+        let cwd_path = self.session_info.cwd_path();
         let bridge = self.agent.borrow().tool_bridge().clone();
         let mut startup = fuigo_agent::prompt::agents_md::read_startup_rules_with_paths(
             cwd,
@@ -301,7 +302,7 @@ impl SessionActor {
             fuigo_agent::builder::reminders_enabled(&bridge).await,
         )
         .await;
-        // R-68, R-81(1): text written since the session began is never sent; the touch tracker announces it by path.
+        // Text written since the session began is never sent; the touch tracker announces it by path.
         let cutoffs = fuigo_agent::prompt::agents_md::rule_cutoffs(
             self.rebuild_spec.rule_cutoffs.rules,
             self.rebuild_spec
@@ -309,23 +310,23 @@ impl SessionActor {
                 .project_root
                 .as_deref()
                 .map(|root| (self.rebuild_spec.rule_cutoffs.project, root)),
-            std::path::Path::new(cwd),
+            &cwd_path,
         );
         let dropped =
             fuigo_agent::prompt::agents_md::drop_written_since(&mut startup, cutoffs.clone());
-        // Seed the touch tracker as a trusted start does (R-62): discovery root, held rules and the session start. The
+        // Seed the touch tracker as a trusted start does: discovery root, held rules and the session start. The
         // first message listed none of the agent-fetched rules, so the next touch lists them.
         let mut seed = fuigo_agent::builder::instruction_seed(
             startup.held,
             startup.agent_fetched,
             cutoffs,
-            std::path::PathBuf::from(cwd),
+            cwd_path.clone(),
         );
         seed.list_on_touch = true;
         seed.announce = dropped;
         fuigo_agent::builder::seed_instruction_tracker(
             &bridge,
-            std::path::Path::new(cwd),
+            &cwd_path,
             startup
                 .files
                 .iter()

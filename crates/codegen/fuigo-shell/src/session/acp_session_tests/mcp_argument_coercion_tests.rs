@@ -342,7 +342,7 @@ async fn string_tool_input_root_is_parsed_before_permission() {
         .await;
 }
 
-/// u35 g10 (Fable r9 Medium): the ACP call carries the permission check's flag to dispatch: a read-only-list
+/// u35 g10: the ACP call carries the permission check's flag to dispatch: a read-only-list
 /// approval is judged by the runner, an always-approve one is not.
 #[tokio::test(flavor = "current_thread")]
 async fn u35_g10_prepared_call_carries_the_permission_flag() {
@@ -401,9 +401,9 @@ async fn u35_g10_prepared_call_carries_the_permission_flag() {
         .await;
 }
 
-/// u35 g11 (Astra r10 High): an OpenCode bash call runs in its `workdir`, so every repository check runs there too: a
+/// u35 g11: an OpenCode bash call runs in its `workdir`, so every repository check runs there too: a
 /// nested repository whose config runs a program (`core.fsmonitor`) makes `git status` there ask, though the session
-/// directory is clean. u35 g12 (Fable r11 Low): the client answers every ask with allow and records it, so the test
+/// directory is clean. u35 g12: the client answers every ask with allow and records it, so the test
 /// proves which call asked (and what about) instead of reading a timeout; both calls are bounded.
 #[tokio::test(flavor = "current_thread")]
 async fn u35_g11_opencode_workdir_is_judged_where_the_command_runs() {

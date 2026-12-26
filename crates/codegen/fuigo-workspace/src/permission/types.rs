@@ -284,7 +284,7 @@ pub struct PermissionRequest {
     /// S6.7: the turn origin and influenced flag for the classifier request. Filled by the permission handle from the session's
     /// own flag, never by the caller; `None` (request bytes unchanged) unless influenced or a peer-origin turn.
     pub peer_note: Option<crate::permission::PeerPayloadNote>,
-    /// u35 g11 (Astra r10 High): the directory a bash tool runs its command in when the tool names one (OpenCode bash
+    /// u35 g11: the directory a bash tool runs its command in when the tool names one (OpenCode bash
     /// `workdir`, absolute or relative to the request's directory); every repository check runs there as well as in
     /// the request's directory. Build it with [`bash_exec_cwd_for`] from the same input that runs.
     pub exec_cwd: Option<std::path::PathBuf>,
@@ -362,7 +362,7 @@ pub(super) async fn observe_prompt<T>(
     prompt.await
 }
 
-/// u35 g11 (Astra r10 High): the working directory a bash tool input names (OpenCode bash `workdir`), resolved as the
+/// u35 g11: the working directory a bash tool input names (OpenCode bash `workdir`), resolved as the
 /// tool resolves it (absolute, or under `session_cwd`); `None` when the tool runs in the session directory.
 pub fn bash_exec_cwd_for(
     input: &fuigo_tools::types::ToolInput,
@@ -1549,7 +1549,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// P165 (Astra r1 MEDIUM): a workflow dry run (`validate_only` on a named, inline or on-disk script) is a read and does
+    /// P165: a workflow dry run (`validate_only` on a named, inline or on-disk script) is a read and does
     /// not prompt; a launch, a resume, a pause or a stop prompts even with `validate_only` set.
     #[test]
     fn workflow_validate_only_is_a_read_but_control_and_launch_prompt() {

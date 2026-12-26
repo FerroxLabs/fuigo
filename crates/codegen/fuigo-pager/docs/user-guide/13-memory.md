@@ -59,6 +59,8 @@ You can also toggle from inside the `/memory` modal by pressing `t`.
 
 ### Priority Order
 
+An administrator's `requirements.toml` pin of `[memory] enabled` beats everything below, except that `--no-memory` still turns memory off for one run.
+
 1. Hidden deprecated compatibility flag, when supplied
 2. `FUIGO_MEMORY` env var: `1`/`true` enables, `0`/`false` disables
 3. `[memory]` section in effective TOML

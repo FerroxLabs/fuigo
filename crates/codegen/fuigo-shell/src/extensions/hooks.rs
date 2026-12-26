@@ -337,6 +337,7 @@ fn parse_hook_group(event: HookEventName, value: &serde_json::Value) -> Option<C
 
 pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     match args.method.as_ref() {
+        // The response's `projectTrusted` is part of the host contract (documented in the agent-mode guide); a test pins it.
         "fuigo/hooks/list" => {
             let req: ListRequest = super::parse_params(args)?;
             let sid = acp::SessionId::new(req.session_id);
@@ -818,7 +819,7 @@ mod tests {
         assert_eq!(value["permissionMode"], "default");
     }
 
-    /// R-17 (d): a 1.0.50 pager decodes the hook list a new shell sends, for every handler type. Its `HookHandlerType`
+    /// A 1.0.50 pager decodes the hook list a new shell sends, for every handler type. Its `HookHandlerType`
     /// had only `command` and `http` and no fallback, so the legacy field must stay within those values.
     #[test]
     fn hook_info_decodes_with_the_1_0_50_handler_type() {

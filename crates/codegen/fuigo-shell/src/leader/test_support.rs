@@ -68,7 +68,7 @@ pub(crate) enum FakeLeaderBehavior {
     /// A current-version, `control_v1` leader that answers every `GetLeaderInfo` with `claimed_pid` in the payload (a lie or a
     /// squatter's choice), whatever process really serves the pipe. Each client is served on its own task.
     ClaimsPid { claimed_pid: u32 },
-    /// R-468 F1: a `relaunch_v1` leader reporting `binary_version` that answers every `RelaunchForUpdate` with `Relaunching`
+    /// A `relaunch_v1` leader reporting `binary_version` that answers every `RelaunchForUpdate` with `Relaunching`
     /// but keeps running, and counts the requests in `relaunches`. Each client is served on its own task.
     CountsRelaunch {
         binary_version: String,

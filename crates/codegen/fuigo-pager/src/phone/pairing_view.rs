@@ -246,7 +246,7 @@ fn draw_wrapped(area: Rect, buf: &mut Buffer, mut y: u16, lines: Vec<String>) {
     }
 }
 
-/// Each pairing's live state as the link has it at draw time (R-456 (6)): online only with a route after the tunnel's
+/// Each pairing's live state as the link has it at draw time: online only with a route after the tunnel's
 /// authenticated hellos (W-XPEER §2.3), incompatible on another wire version, else offline. No link: all offline.
 #[derive(Default)]
 pub(crate) struct MachineLive {
@@ -265,7 +265,7 @@ impl MachineLive {
         }
     }
 
-    /// R-460 (2): the update guidance under an incompatible row.
+    /// The update guidance under an incompatible row.
     pub(crate) fn guidance(&self, pair_ref: &[u8; 16]) -> Option<String> {
         self.incompatible
             .contains(pair_ref)

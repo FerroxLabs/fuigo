@@ -1327,7 +1327,7 @@ fn remote_and_rc_are_reserved_only_with_a_relay() {
         crate::phone::RELAY_URL.is_none(),
         "this test reads the default build"
     );
-    for name in ["remote", "rc"] {
+    for name in ["remote", "rc", "remote-control"] {
         assert!(!super::is_reserved_slash_name(name), "{name}");
         let skills = vec![make_scoped_skill(name, SkillScope::Local)];
         let commands = available_commands(&skills, all_gated(), &[]);

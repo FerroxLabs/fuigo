@@ -640,7 +640,9 @@ impl FileIndex {
     }
 
     pub fn contains(&self, path: impl AsRef<Path>) -> bool {
-        let segments = self.path_segments(path.as_ref());
+        let Some(segments) = self.path_segments(path.as_ref()) else {
+            return false;
+        };
         let key = PathKey::from(segments.as_slice());
         self.path_to_idx.contains_key(&key)
     }
@@ -730,13 +732,17 @@ impl FileIndex {
             .collect()
     }
 
-    fn path_segments(&self, path: &Path) -> smallvec::SmallVec<[SegmentId; INLINE_SEGMENTS]> {
+    /// `None` when any segment was never interned: such a path cannot be in the index.
+    fn path_segments(
+        &self,
+        path: &Path,
+    ) -> Option<smallvec::SmallVec<[SegmentId; INLINE_SEGMENTS]>> {
         // For lookup only: doesn't intern new segments
         // Uses O(1) get_os_id instead of O(N) iteration
         path.components()
             .map(|c| c.as_os_str())
             .filter(|s| !s.is_empty() && *s != ".")
-            .filter_map(|s| self.interner.get_os_id(s))
+            .map(|s| self.interner.get_os_id(s))
             .collect()
     }
 
@@ -875,8 +881,11 @@ impl FileIndex {
         let n_entries = u32::from_le_bytes(buf4) as usize;
 
         // Read segment table (supports non-UTF-8 bytes)
-        let mut interner = StringInterner::with_capacity(n_segs * 20, n_segs);
-        let mut seg_id_map = Vec::with_capacity(n_segs);
+        // Header counts come from a file on disk: cap what they pre-allocate, the reads below still fail on a short body
+        const MAX_PREALLOC: usize = 1 << 20;
+        let n_segs_hint = n_segs.min(MAX_PREALLOC);
+        let mut interner = StringInterner::with_capacity(n_segs_hint * 20, n_segs_hint);
+        let mut seg_id_map = Vec::with_capacity(n_segs_hint);
         for _ in 0..n_segs {
             r.read_exact(&mut buf2)?;
             let len = u16::from_le_bytes(buf2) as usize;
@@ -887,9 +896,10 @@ impl FileIndex {
         }
 
         // Read entry table
-        let mut entries = Vec::with_capacity(n_entries);
+        let n_entries_hint = n_entries.min(MAX_PREALLOC);
+        let mut entries = Vec::with_capacity(n_entries_hint);
         let mut path_to_idx =
-            FxHashMap::with_capacity_and_hasher(n_entries, FxBuildHasher::default());
+            FxHashMap::with_capacity_and_hasher(n_entries_hint, FxBuildHasher::default());
 
         for idx in 0..n_entries {
             let mut flags_buf = [0u8; 1];
@@ -1417,6 +1427,27 @@ mod tests {
         assert!(index.remove("src/utils/mod.rs"));
         assert!(!index.contains("src/utils/mod.rs"));
         assert_eq!(index.len(), 154);
+    }
+
+    /// A path with a segment the index has never seen is not in the index, even if dropping that segment leaves a known path.
+    #[test]
+    fn test_contains_rejects_path_with_unknown_middle_segment() {
+        let mut index = FileIndex::new();
+        index.insert("a/b", false);
+        assert!(index.contains("a/b"));
+        assert!(!index.contains("a/never_seen/b"));
+    }
+
+    /// A cache header that claims billions of entries must fail on the short body, not size an allocation from the claim.
+    #[test]
+    fn test_read_from_rejects_oversized_header_counts_without_allocating() {
+        let mut index = FileIndex::new();
+        index.insert("a/b", false);
+        let mut bytes = index.to_bytes();
+        // Header: magic(4) version(2) flags(2) n_segs(4) n_entries(4)
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(FileIndex::from_bytes(&bytes).is_err());
     }
 
     #[test]

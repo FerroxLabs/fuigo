@@ -689,7 +689,7 @@ impl fuigo_tool_runtime::Tool for TaskTool {
                 harness_agent_type: None,
                 completion_output_cap: None,
                 // The coordinator reparents a nested spawn to the root, so the child's depth and its spawner travel
-                // with the request (R-3).
+                // with the request.
                 spawn_depth: Some(depth + 1),
                 spawned_by: Some(parent_session_id),
                 output_token_budget: None,
@@ -1051,7 +1051,7 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(500), drain).await;
     }
 
-    /// F1/E (R-3): the coordinator reparents a nested spawn to the root and would derive its depth from the root, so the
+    /// F1/E: the coordinator reparents a nested spawn to the root and would derive its depth from the root, so the
     /// spawn carries its real depth and the session that issued it.
     #[tokio::test]
     async fn nested_spawn_carries_its_depth_and_spawner() {

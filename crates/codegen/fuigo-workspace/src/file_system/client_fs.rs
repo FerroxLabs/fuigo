@@ -35,7 +35,7 @@ const MAX_READ_BYTES: u64 = super::walk::MAX_READ_BYTES;
 const HASH_MEMO_CAPACITY: usize = 4096;
 
 // =========================================================================
-// (path, size, mtime_ms) → hash memo
+// (path, size, stamp) → hash memo
 // =========================================================================
 
 #[derive(Debug, Clone)]
@@ -45,7 +45,7 @@ struct MemoEntry {
     hash: String,
 }
 
-/// Memo of full-content SHA-256 digests keyed by absolute path and validated against `(size, mtime_ms)`.
+/// Memo of full-content SHA-256 digests keyed by absolute path and validated against `(size, stamp)`, the stamp being [`memo_stamp`] (the `mtime_ms` slot holds it).
 /// Unchanged files hash once instead of on every `client_fs_stat`; on a mismatch the caller re-hashes, so mtime never stands in for the content hash.
 #[derive(Debug, Default)]
 pub(crate) struct FileHashMemo {
@@ -103,6 +103,25 @@ async fn resolve(
     resolve_with_base(ws, session_id, path)
         .await
         .map(|(abs, _)| abs)
+}
+
+/// Memo validity stamp for a file: its mtime, plus its change time on Unix.
+/// mtime alone is set by the writer (`cp -p`, archive extraction), so a same-size replacement could keep the old stamp; ctime cannot be set from userland.
+fn memo_stamp(md: &std::fs::Metadata) -> Option<i64> {
+    let mtime_ms = system_time_ms(md.modified().ok()?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ctime_ns = md
+            .ctime()
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(md.ctime_nsec());
+        Some(mtime_ms.wrapping_mul(1_000_003) ^ ctime_ns)
+    }
+    #[cfg(not(unix))]
+    {
+        Some(mtime_ms)
+    }
 }
 
 fn system_time_ms(st: std::time::SystemTime) -> i64 {
@@ -234,7 +253,8 @@ pub(crate) async fn stat(
     }
     let size = md.len();
     let memo = &ws.shared.client_fs_hash_memo;
-    let hash = match mtime_ms.and_then(|m| memo.lookup(&abs, size, m)) {
+    let stamp = memo_stamp(&md);
+    let hash = match stamp.and_then(|m| memo.lookup(&abs, size, m)) {
         Some(hash) => hash,
         None => {
             let (hash, _, _) = crate::handle::stream_hash_and_range(&abs, 0, 0)
@@ -242,7 +262,7 @@ pub(crate) async fn stat(
                 .map_err(|e| {
                     WorkspaceError::HubError(format!("hash failed for {}: {e}", req.path))
                 })?;
-            if let Some(m) = mtime_ms {
+            if let Some(m) = stamp {
                 memo.store(&abs, size, m, hash.clone());
             }
             hash
@@ -280,13 +300,13 @@ pub(crate) async fn read_file(
         )));
     }
     let size = md.len();
-    let mtime_ms = md.modified().ok().map(system_time_ms);
     let offset = req.offset.unwrap_or(0);
     // Server-side clamp: a hostile/buggy caller cannot lift the per-chunk budget past MAX_READ_BYTES regardless of `maxBytes`
     let length = super::walk::clamp_read_length(req.length, req.max_bytes);
 
     let memo = &ws.shared.client_fs_hash_memo;
-    let (hash, chunk, size) = match mtime_ms.and_then(|m| memo.lookup(&abs, size, m)) {
+    let stamp = memo_stamp(&md);
+    let (hash, chunk, size) = match stamp.and_then(|m| memo.lookup(&abs, size, m)) {
         Some(hash) => {
             let chunk = super::walk::read_range(&abs, offset, length)
                 .await
@@ -298,7 +318,7 @@ pub(crate) async fn read_file(
                 crate::handle::stream_hash_and_range(&abs, offset, length)
                     .await
                     .map_err(read_err)?;
-            if let Some(m) = mtime_ms {
+            if let Some(m) = stamp {
                 memo.store(&abs, streamed, m, hash.clone());
             }
             (hash, chunk, streamed)
@@ -508,10 +528,10 @@ mod tests {
         // A second stat must return the sentinel, proof it did not re-hash
         let abs = root.join("data.txt");
         let md = std::fs::metadata(&abs).unwrap();
-        let mtime = system_time_ms(md.modified().unwrap());
+        let stamp = memo_stamp(&md).unwrap();
         ws.shared
             .client_fs_hash_memo
-            .store(&abs, md.len(), mtime, "sentinel".into());
+            .store(&abs, md.len(), stamp, "sentinel".into());
         let memoized = stat(&ws, None, &req).await.unwrap();
         assert_eq!(memoized.hash.as_deref(), Some("sentinel"));
 
@@ -521,6 +541,34 @@ mod tests {
         let new_hash = rehashed.hash.expect("hash for files");
         assert_ne!(new_hash, "sentinel");
         assert_ne!(new_hash, real_hash);
+    }
+
+    /// A same-size replacement whose mtime is put back (`cp -p`, archive extraction) must not be served the old hash.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stat_rehashes_same_size_replacement_with_restored_mtime() {
+        let ws = make_handle();
+        let root = ws.root_cwd().unwrap();
+        let abs = root.join("same.txt");
+        std::fs::write(&abs, b"aaaa").unwrap();
+        let old_mtime = std::fs::metadata(&abs).unwrap().modified().unwrap();
+        let req = FsStatReq {
+            path: "same.txt".into(),
+        };
+        let first = stat(&ws, None, &req).await.unwrap();
+
+        std::fs::write(&abs, b"bbbb").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&abs)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let second = stat(&ws, None, &req).await.unwrap();
+        assert_ne!(
+            first.hash, second.hash,
+            "stale hash served after replacement"
+        );
     }
 
     /// A path with a *file* as an intermediate component (`ENOTDIR`) is an existence miss, not an RPC error.

@@ -403,10 +403,10 @@ fn note_spawned_leader(conn: &LeaderConnection) {
         &FUTILE_EVICTIONS,
     );
 }
-/// R-468 F1: the pid of the first older leader that won a respawn race after this process asked its predecessor to vacate
+/// The pid of the first older leader that won a respawn race after this process asked its predecessor to vacate
 /// (an older sibling window respawned its own leader first); the pid is kept for telemetry and tests.
 static LOST_RACE_TO: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
-/// R-471(2): the one sentence naming both versions, shown while a reconnecting window loses to an older leader and then
+/// The one sentence naming both versions, shown while a reconnecting window loses to an older leader and then
 /// attaches to it. The TUI puts it on its reconnect toast (the tracing and stderr paths never reach its screen).
 pub fn older_leader_attach_text(leader_version: &str, client_version: &str) -> String {
     format!(
@@ -438,15 +438,15 @@ fn emit_attach_warning(text: &str, lost: u32, bounded: bool) {
     #[cfg(test)]
     ATTACH_WARNINGS.lock().unwrap().push(text.to_string());
 }
-/// R-471(1): once this process has lost a race to an older leader it never asks ANY older leader to vacate again (another
+/// Once this process has lost a race to an older leader it never asks ANY older leader to vacate again (another
 /// window's vacate brings up a different older leader, so a per-leader record would churn).
 fn lost_a_race() -> bool {
     LOST_RACE_TO.lock().is_ok_and(|lost| lost.is_some())
 }
-/// The error that leaves this client without the leader while an older leader serves the socket (R-468, narrowed by R-470).
+/// The error that leaves this client without the leader while an older leader serves the socket (narrowed by R-470).
 /// A window that gets it at startup runs on its embedded agent for its whole life (as `--no-leader`); there is no live
 /// embedded-to-leader handover. A window that gets it while reconnecting (TUI or bridge) joins the current leader on a later
-/// retry once one serves the socket; after 5 consecutive losses it attaches to the older leader with one warning (R-471(2)).
+/// retry once one serves the socket; after 5 consecutive losses it attaches to the older leader with one warning.
 /// The next window to start joins the current leader.
 fn stay_leaderless(conn: &LeaderConnection) -> ConnectionError {
     ConnectionError::OlderLeaderWonRace {
@@ -1255,7 +1255,7 @@ pub enum ConnectionError {
          requirement)"
     )]
     SandboxConfinement(&'static str),
-    /// R-468 F1: an older leader won the respawn race, so this client did not attach to it (see `stay_leaderless`).
+    /// An older leader won the respawn race, so this client did not attach to it (see `stay_leaderless`).
     #[error(
         "an older Fuigo leader (version {leader_version}) is serving other windows, so this one (version \
          {client_version}) runs without the leader"
@@ -1488,6 +1488,9 @@ pub struct LeaderReconnector {
     /// Starts at 1: generation 0 is the initial connection, pre-seeded by [`status_channel`](Self::status_channel).
     /// Atomic because `notify_connected` takes `&self`.
     next_generation: std::sync::atomic::AtomicU64,
+    /// Set once this client sent [`crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD`]: every later
+    /// registration says it draws MCP image previews, because a new leader connection starts from the registration.
+    inline_image_previews_on: std::sync::atomic::AtomicBool,
 }
 impl LeaderReconnector {
     /// Create a new reconnector with the given connection parameters.
@@ -1507,7 +1510,26 @@ impl LeaderReconnector {
             capabilities,
             status_tx,
             next_generation: std::sync::atomic::AtomicU64::new(1),
+            inline_image_previews_on: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    /// Note a line this client sends to the leader, so a reconnect keeps what the client said after it registered.
+    pub fn note_outbound(&self, line: &str) {
+        if line.contains(crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD)
+            && serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|json| server::is_previews_on_notification(&json))
+        {
+            self.inline_image_previews_on
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    /// The capabilities a reconnect registers with.
+    fn registration_capabilities(&self) -> ClientCapabilities {
+        let mut capabilities = self.capabilities.clone();
+        capabilities.inline_image_previews |= self
+            .inline_image_previews_on
+            .load(std::sync::atomic::Ordering::Relaxed);
+        capabilities
     }
     /// Publish `ConnectionStatus::Connected` with the next reconnect generation.
     ///
@@ -1558,12 +1580,12 @@ impl LeaderReconnector {
         policy: ReconnectPolicy,
         cancel: &CancellationToken,
     ) -> Result<LeaderConnection, ConnectionError> {
-        // R-471(2): consecutive losses to an older leader. A reconnecting window cannot fall back to its embedded agent, so
+        // Consecutive losses to an older leader. A reconnecting window cannot fall back to its embedded agent, so
         // at the 5th it attaches to that leader (the pre-F1 behaviour) with one warning naming both versions.
         let losses = std::sync::atomic::AtomicU32::new(0);
         let tries = std::sync::atomic::AtomicU32::new(0);
         let (losses, tries) = (&losses, &tries);
-        // R-470(4): the bounded bridge never exits for an older leader, so its LAST attempt attaches even when a timeout
+        // The bounded bridge never exits for an older leader, so its LAST attempt attaches even when a timeout
         // broke the run of losses.
         let last = match policy {
             ReconnectPolicy::Bounded { max_attempts } => Some(max_attempts),
@@ -1574,7 +1596,7 @@ impl LeaderReconnector {
                 &self.client_type,
                 self.mode,
                 &self.env_urls,
-                self.capabilities.clone(),
+                self.registration_capabilities(),
             )
             .await;
             self.attach_after_losses(result, losses, tries, last).await
@@ -1611,7 +1633,7 @@ impl LeaderReconnector {
                     lock.socket_path(),
                     &self.client_type,
                     self.mode,
-                    self.capabilities.clone(),
+                    self.registration_capabilities(),
                 )
                 .await;
                 set_older_leader_notice(None);
@@ -2169,7 +2191,7 @@ pub async fn connect_or_spawn(
     .await
 }
 /// [`connect_or_spawn`] with the vacate budget and the leader spawn injected, so a test can reach the bound without waiting
-/// out the real one, and can stand an older sibling's leader up where the spawned one would be (R-468 F1).
+/// out the real one, and can stand an older sibling's leader up where the spawned one would be.
 async fn connect_or_spawn_with_vacate_budget(
     client_type: &str,
     mode: ClientMode,
@@ -2225,7 +2247,7 @@ async fn connect_or_spawn_with_vacate_budget(
     let mut evict_attempts: Option<(u32, u32)> = None;
     let mut self_spawn_attempts: u32 = 0;
     let mut vacate_since: Option<std::time::Instant> = None;
-    // The leader this call asked to vacate; a DIFFERENT older leader holding the lock next is a sibling's respawn (R-468 F1).
+    // The leader this call asked to vacate; a DIFFERENT older leader holding the lock next is a sibling's respawn.
     let mut vacated_pid: Option<u32> = None;
     loop {
         match lock.try_acquire() {
@@ -2302,7 +2324,7 @@ async fn connect_or_spawn_with_vacate_budget(
                     }
                     Err(e) => return Err(e),
                 };
-                // Below the floor and not the leader this call spawned: an older sibling's leader won the race (R-468 F1).
+                // Below the floor and not the leader this call spawned: an older sibling's leader won the race.
                 // Only a leader this process spawned itself may be recorded as futile (P124/P129).
                 // shortcut: an unknown leader pid (a Windows leader that does not answer, or on any OS a lock file still empty
                 // mid-write) keeps the old adopt, upgrade if it shows up.
@@ -2506,7 +2528,7 @@ fn spawn_leader_process(mut cmd: Command) -> std::io::Result<std::process::Child
     #[allow(clippy::disallowed_methods)]
     cmd.spawn()
 }
-/// R-100 (2): the sandbox choice the leader inherits from the client that spawns it. An explicitly chosen `off`
+/// The sandbox choice the leader inherits from the client that spawns it. An explicitly chosen `off`
 /// (`--sandbox off`, a resumed explicit `off`) is passed as `FUIGO_SANDBOX=off`, a choice the leader keeps, so the
 /// block-outside switch never engages in the leader for other clients; anything else the leader resolves itself.
 fn leader_sandbox_env(stamp: (Option<&str>, bool)) -> Option<(&'static str, &'static str)> {
@@ -2611,7 +2633,85 @@ pub(crate) async fn wait_for_socket_connectable(
 )]
 #[cfg(test)]
 mod tests {
-    /// R-100 (2): a client that chose `off` explicitly hands it to the leader it spawns, so the block-outside switch
+    /// A client that turned MCP image previews on after it registered (its terminal answered XTVERSION late) registers
+    /// with them on at every reconnect; other lines, even ones naming the notice in their text, change nothing.
+    #[test]
+    fn a_reconnect_registers_previews_turned_on_after_connect() {
+        let (status_tx, _status_rx) = super::LeaderReconnector::status_channel();
+        let reconnector = super::LeaderReconnector::new(
+            "test",
+            super::ClientMode::Stdio,
+            super::LeaderEnvUrls {
+                fuigo_ws_url: String::new(),
+                fuigo_ws_origin: String::new(),
+            },
+            super::ClientCapabilities::default(),
+            status_tx,
+        );
+        let method = crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD;
+        reconnector.note_outbound(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{{"text":"{method}"}}}}"#
+        ));
+        assert!(
+            !reconnector
+                .registration_capabilities()
+                .inline_image_previews
+        );
+        reconnector.note_outbound(&format!(
+            r#"{{"jsonrpc":"2.0","method":"_{method}","params":{{}}}}"#
+        ));
+        assert!(
+            reconnector
+                .registration_capabilities()
+                .inline_image_previews
+        );
+    }
+    /// The reconnect that attaches to an older leader after repeated losses registers with those previews on too.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn a_reconnect_registers_previews_with_an_older_leader_too() {
+        let temp = TempDir::new().unwrap();
+        let (env_urls, sock_path) = f1_env("previews-older", &temp);
+        let listener = super::transport::LeaderListener::bind(&sock_path).unwrap();
+        let (status_tx, _status_rx) = LeaderReconnector::status_channel();
+        let reconnector = LeaderReconnector::new(
+            "test",
+            ClientMode::Stdio,
+            env_urls,
+            ClientCapabilities::default(),
+            status_tx,
+        );
+        reconnector.note_outbound(&format!(
+            r#"{{"jsonrpc":"2.0","method":"_{}","params":{{}}}}"#,
+            crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD
+        ));
+        let (losses, tries) = (
+            std::sync::atomic::AtomicU32::new(0),
+            std::sync::atomic::AtomicU32::new(0),
+        );
+        let lost = Err(ConnectionError::OlderLeaderWonRace {
+            leader_version: "0.0.1-previews".into(),
+            client_version: "test",
+        });
+        let (_, registered) = tokio::time::timeout(TEST_DEADLINE, async {
+            tokio::join!(
+                reconnector.attach_after_losses(lost, &losses, &tries, Some(1)),
+                async {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    super::protocol::read_message::<_, super::protocol::ClientMessage>(&mut stream)
+                        .await
+                }
+            )
+        })
+        .await
+        .unwrap();
+        unsafe { std::env::remove_var(LEADER_SOCKET_ENV) };
+        let Ok(super::protocol::ClientMessage::Register { capabilities, .. }) = registered else {
+            panic!("the reconnect registers first");
+        };
+        assert!(capabilities.inline_image_previews);
+    }
+    /// A client that chose `off` explicitly hands it to the leader it spawns, so the block-outside switch
     /// never engages in the shared leader for other clients; a default `off` or another profile is the leader's own.
     #[test]
     fn r100_leader_inherits_an_explicit_off() {
@@ -3356,7 +3456,7 @@ mod tests {
         );
         assert_eq!(*LOST_RACE_TO.lock().unwrap(), Some(F1_NOT_A_PID));
     }
-    /// R-468 F1: a window left leaderless joins a current leader on its next attempt once one serves the socket.
+    /// A window left leaderless joins a current leader on its next attempt once one serves the socket.
     #[tokio::test]
     #[serial_test::serial(FUIGO_LEADER_SOCKET)]
     async fn f1_a_leaderless_window_joins_a_current_leader_once_one_is_up() {
@@ -3464,7 +3564,7 @@ mod tests {
         assert_eq!(version, Ok(Some("0.0.1-f1e".to_string())));
         assert_eq!(relaunches, 0, "no vacate request");
     }
-    /// R-470(4): a timeout in the middle of the bounded bridge's losses must not make it exit. Attempts 1, 2, 4 and 5 lose to
+    /// A timeout in the middle of the bounded bridge's losses must not make it exit. Attempts 1, 2, 4 and 5 lose to
     /// the older leader and attempt 3 times out: only 2 losses are consecutive at the end, yet the last attempt attaches.
     #[tokio::test]
     #[serial_test::serial(FUIGO_LEADER_SOCKET)]
@@ -3581,7 +3681,7 @@ mod tests {
         assert!(matches!(other, Err(ConnectionError::Timeout)));
         assert_eq!(older_leader_notice(), None);
     }
-    /// R-471(2): a TUI (unbounded reconnect) whose leader died and whose respawn a 1.0.50 window won attaches to that older
+    /// A TUI (unbounded reconnect) whose leader died and whose respawn a 1.0.50 window won attaches to that older
     /// leader with one warning after 5 consecutive losses, instead of showing "Reconnecting" forever.
     #[tokio::test]
     #[serial_test::serial(FUIGO_LEADER_SOCKET)]
@@ -3591,7 +3691,7 @@ mod tests {
         assert_eq!(version, Ok(Some("0.0.1-r471b".to_string())));
         assert_eq!(relaunches, 0, "no vacate request");
     }
-    /// R-471(1): two reconnecting 1.0.53 windows cause no repeated vacate. This process lost a race to one older leader
+    /// Two reconnecting 1.0.53 windows cause no repeated vacate. This process lost a race to one older leader
     /// (`F1_NOT_A_PID`); the other window's vacate then let a different older leader take the socket. No attempt asks
     /// that one to vacate either: each stays leaderless at once.
     #[tokio::test]

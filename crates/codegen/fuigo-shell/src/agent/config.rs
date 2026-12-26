@@ -800,6 +800,9 @@ pub struct Requirements {
     pub sandbox_auto_allow_bash: Constrained<bool>,
     pub sandbox_profile: Constrained<String>,
     pub respect_gitignore: Constrained<bool>,
+    pub memory_enabled: Constrained<bool>,
+    pub subagents_enabled: Constrained<bool>,
+    pub managed_mcps_enabled: Constrained<bool>,
     pub remote_fetch: Constrained<bool>,
     pub title_refresh: Constrained<bool>,
     /// Fleet-pinned `[models] allowed_models` (P169): replaces the user/project list; see [`AllowlistPin`].
@@ -866,13 +869,14 @@ pub(crate) const FIRST_PARTY_CREDENTIAL_ENV_VARS: &[&str] = &[
     "FUIGO_TRACE_UPLOAD_CREDENTIALS_FILE",
     "OTEL_EXPORTER_OTLP_HEADERS",
     "FUIGO_INTERNAL_OTLP_HEADERS",
-    // P113 (Astra r1 #3): the rest of Fuigo's own secrets, which children are denied too
+    // P113: the rest of Fuigo's own secrets, which children are denied too
     // (`fuigo_tools::util::shell_env_policy::FUIGO_INTERNAL_CREDENTIAL_ENV_VARS`; a test keeps the two equal).
     "FUIGO_AGENT_SECRET",
     // 1.0.36 item a: the launch permission policy path and hash are the launcher's, never a helper's.
     "FUIGO_POLICY_PATH",
     "FUIGO_POLICY_SHA256",
     "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
     "FUIGO_TELEMETRY_EVENTS_API_KEY",
     "FUIGO_TELEMETRY_MIXPANEL_TOKEN",
@@ -2029,7 +2033,7 @@ pub struct Config {
     pub cli_agents: Vec<fuigo_agent::config::AgentDefinition>,
     #[serde(skip)]
     pub cli_agent_overrides: CliAgentOverrides,
-    /// R-136: `agent --permission-mode` was given. Only the bit: the mode itself grants nothing to the agent definition.
+    /// `agent --permission-mode` was given. Only the bit: the mode itself grants nothing to the agent definition.
     #[serde(skip)]
     pub permission_mode_explicit: bool,
     /// The stdio agent was explicitly launched from the ACP registry.
@@ -2548,7 +2552,7 @@ const NON_SERDE_CONFIG_PATHS: &[&str] = &[
     crate::agent::relay_opt_in::TRUSTED_RELAY_ORIGINS_CONFIG_PATH,
     // u35: the user's own always-approve lock, read from the user config file alone (`user_config_lock`).
     "ui.disable_bypass_permissions_mode",
-    // W-SEC-05 and W-SEC-08 (R-46(1)): fuigo-workspace reads these from the raw config layers.
+    // W-SEC-05 and W-SEC-08: fuigo-workspace reads these from the raw config layers.
     // W-NET-04: `install_system_proxy` reads it before this struct is built.
     "network.use_system_proxy",
     "flux_forwarder",
@@ -2933,6 +2937,9 @@ impl Config {
         config.prompt_suggest_model_pin = model_overrides.prompt_suggestion;
         config.explicit_helper_models = model_overrides.explicit;
         config.apply_env_overrides();
+        // `raw_config` holds a pinned value like any other config value, which the environment and flags outrank.
+        // Every config carries its pins from here on, so nothing resolves a pinned key before they are known.
+        let _ = crate::config::apply_requirements(&mut config);
         config.trusted_origins =
             crate::util::TrustedApiOrigins::new(config.trusted_origins_from_endpoints());
         config.install_trusted_api_origins();
@@ -3102,7 +3109,11 @@ impl Config {
         let sa = crate::config::SubagentsConfig::resolve(cli_flag, raw_config);
         let remote_settings = self.remote_settings.clone();
         self.resolve_subagent_limits(&sa, remote_settings.as_ref());
-        self.subagents_enabled = sa.enabled;
+        self.subagents_enabled = self
+            .requirements
+            .subagents_enabled
+            .pinned()
+            .unwrap_or(sa.enabled);
         self.subagent_model_overrides = sa.models;
         self.subagent_toggle = sa.toggle;
         self.subagent_roles = sa.roles;
@@ -3182,6 +3193,8 @@ impl Config {
     ///
     /// Note: `worktree_type` is resolved directly in `MvpAgent::new` via `resolve_worktree_type` since it's an agent-level field, not a Config field.
     pub fn resolve_runtime_fields(&mut self, ctx: &RuntimeResolutionContext<'_>) {
+        // A flag may have replaced a pinned endpoint since the parse.
+        let _ = crate::config::apply_requirements(self);
         // The authoritative path, and the only one allowed to move the
         // process-wide trust set: it publishes the origins this `Config` sends
         // to, so the credential guards always admit the endpoint in use (a set
@@ -3257,6 +3270,7 @@ impl Config {
             ctx.raw_config,
             ctx.remote_settings,
             ctx.is_headless,
+            self.requirements.managed_mcps_enabled.pinned(),
         );
         self.managed_mcps_enabled = mcps.enabled;
         self.managed_mcp_gateway_tools_enabled = mcps.gateway_tools_enabled;
@@ -3292,7 +3306,7 @@ impl Config {
     ) -> crate::config::MemoryConfig {
         let default_flush = crate::config::MemoryFlushSettings::default();
         let default_pruning = crate::config::PruningSettings::default();
-        crate::config::MemoryConfig::resolve_settings(
+        let mut memory = crate::config::MemoryConfig::resolve_settings(
             memory_enabled_override,
             &self.memory,
             self.compaction
@@ -3301,7 +3315,14 @@ impl Config {
                 .unwrap_or(&default_flush),
             self.compaction.pruning.as_ref().unwrap_or(&default_pruning),
             remote,
-        )
+        );
+        match self.requirements.memory_enabled.pinned() {
+            // `--no-memory` only leaves memory out of this run, so it works under a pin of `true` too.
+            Some(true) if memory_enabled_override == Some(false) => {}
+            Some(pinned) => memory.enabled = pinned,
+            None => {}
+        }
+        memory
     }
     /// Re-resolve eagerly-resolved runtime fields using the current `Config` state and fresh `raw_config`.
     /// Builds a [`RuntimeResolutionContext`] from the CLI flags already stored on this `Config`.
@@ -3321,11 +3342,11 @@ impl Config {
         // set was REPLACED by the re-read endpoints, so an `[endpoints]` edit followed by a settings reapply (every
         // new session) withheld the session token and `FUIGO_API_KEY` from the endpoint still in use (401 until a
         // restart); taking only the live endpoints would instead withhold them from a reloaded model's new origin
-        // (Astra r1). Both are origins the user configured; the re-read half is replaced on every reload, so it does
+        // . Both are origins the user configured; the re-read half is replaced on every reload, so it does
         // not accumulate, and `resolve_runtime_fields` records any movement in the unified log. A requirements pin
         // re-applied to `self.endpoints` (`sync_campaign_fields`) is followed too. A failed parse keeps the set
         // as it was (plus the live endpoints): it says nothing new about `[endpoints]`, and dropping the last
-        // re-read origin would strand a reloaded model already pointed at it (Astra r2).
+        // re-read origin would strand a reloaded model already pointed at it.
         let mut origins = self.trusted_origins_from_endpoints();
         match Self::new_from_toml_cfg(raw_config) {
             Ok(parsed_config) => {
@@ -3336,6 +3357,18 @@ impl Config {
                 }
                 self.memory = parsed_config.memory;
                 self.compaction = parsed_config.compaction;
+                // A home requirements file that cannot be read parses as "no pins" here, so it must not lift any; a
+                // broken admin file already comes back as its last good copy or the lock-down.
+                let home_file_broken = fuigo_config::user_fuigo_home().is_some_and(|home| {
+                    fuigo_config::load_toml_file(&home.join(fuigo_config::REQUIREMENTS_FILENAME))
+                        .is_err()
+                });
+                if !home_file_broken {
+                    let pins = parsed_config.requirements;
+                    self.requirements.memory_enabled = pins.memory_enabled;
+                    self.requirements.subagents_enabled = pins.subagents_enabled;
+                    self.requirements.managed_mcps_enabled = pins.managed_mcps_enabled;
+                }
             }
             Err(error) => {
                 tracing::warn!(%error, "config parse failed during runtime re-resolution");
@@ -3366,6 +3399,7 @@ impl Config {
             campaign_free_config,
         };
         self.resolve_runtime_fields(&ctx);
+        crate::peer_inbox::host::re_resolve_dashboard_registry(raw_config);
         crate::util::config::set_remote_campaigns_from_settings(self.remote_settings.as_ref());
     }
     /// If the TOML contains `[auth]`, copy its contents under `[fuigo_com_config]`.
@@ -4260,7 +4294,7 @@ fn fuigo_telemetry_env_enabled() -> Option<bool> {
 }
 /// The requirements layers merged (user, system, MDM; [`fuigo_config::load_merged_requirements`]), read standalone so the
 /// admin pin can beat env vars. The merged config layer can't express that: last-merge-wins loses provenance.
-/// P183 round 7 (sweep): this read only the user-home file, raw, so a system or MDM pin (`[diagnostics] error_reporting`,
+/// This read only the user-home file, raw, so a system or MDM pin (`[diagnostics] error_reporting`,
 /// the `features.mcp_*` pins) lost to an env var here, and a broken system file was not kept at its last good copy.
 pub(crate) fn read_requirements_toml() -> Option<toml::Value> {
     fuigo_config::load_merged_requirements()
@@ -4447,7 +4481,7 @@ pub fn apply_remote_settings_side_effects(settings: Option<&crate::util::config:
 /// Read `env.<key>` from Claude-compat `managed_settings.json`.
 /// `Some(true)` indicates a force-off signal from a Mac-MDM-style admin policy.
 fn managed_settings_env_flag(key: &str) -> Option<bool> {
-    // P183 round 7 (sweep): read the way startup validated it (types checked, last good copy kept); a broken file that was
+    // Read the way startup validated it (types checked, last good copy kept); a broken file that was
     // never validated counts as "disabled" (these flags only ever turn things off)
     let path = fuigo_config::claude_managed_settings_probe_path()?;
     match fuigo_config::managed_settings_json(&path) {
@@ -4571,15 +4605,15 @@ pub(crate) fn resolve_model_list(
             }
             !vendor
         });
-        // R-54(c): every row's own report, taken before any donor or sibling inheritance moves a value.
+        // Every row's own report, taken before any donor or sibling inheritance moves a value.
         // A bundled row reports for its pair only where the live catalog has no row for it, so a live pin is
-        // never held at an older bundled figure (R-39(1)).
+        // never held at an older bundled figure.
         let mut reports = reported_windows(prefetched.values());
         for (pair, w) in reported_windows(resolved.values()) {
             reports.entry(pair).or_insert(w);
         }
         catalog_reports = Some(reports);
-        // A same-key bundled row donates metadata only; its window is a report for its own pair (R-54(c)).
+        // A same-key bundled row donates metadata only; its window is a report for its own pair.
         for (key, entry) in prefetched.iter_mut() {
             let donor = resolved.get(key);
             if let Some(donor) = donor {
@@ -4621,7 +4655,7 @@ pub(crate) fn resolve_model_list(
             .collect();
         resolved = prefetched;
     }
-    // R-48: what each destination reports for its own (wire model, endpoint) pair, before any user table moves a row.
+    // What each destination reports for its own (wire model, endpoint) pair, before any user table moves a row.
     let mut reported = catalog_reports.unwrap_or_else(|| reported_windows(resolved.values()));
     // Rows whose window the user set (on the table or its `[model_providers.<id>]`): user > provider.
     let mut user_window: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -4745,7 +4779,7 @@ pub(crate) fn resolve_model_list(
         }
     }
     {
-        // Same-slug siblings share the backend. A window is never copied across endpoints (R-54(c)); only a
+        // Same-slug siblings share the backend. A window is never copied across endpoints; only a
         // user's own window for the exact pair sizes a same-pair sibling that reports nothing (user > provider).
         let donors: std::collections::HashMap<String, ApiBackend> = resolved
             .iter()
@@ -4826,7 +4860,7 @@ fn reported_windows<'a>(
             .and_modify(|v: &mut std::num::NonZeroU64| *v = (*v).min(w))
             .or_insert(w);
     };
-    // R-54(b): only the flag means "no size"; a real 256000 is a report like any other.
+    // Only the flag means "no size"; a real 256000 is a report like any other.
     for e in rows.filter(|e| !e.info.window_unknown) {
         add(
             (e.info.model.clone(), pair_endpoint(&e.info.base_url)),
@@ -4849,7 +4883,7 @@ fn reported_windows<'a>(
     out
 }
 
-/// R-54(d): the one spelling of an endpoint in a window pair: scheme, host, port, path without a trailing slash.
+/// The one spelling of an endpoint in a window pair: scheme, host, port, path without a trailing slash.
 pub(crate) fn pair_endpoint(url: &str) -> String {
     match url::Url::parse(url.trim()) {
         Ok(u) => format!(
@@ -4863,14 +4897,14 @@ pub(crate) fn pair_endpoint(url: &str) -> String {
     }
 }
 
-/// The working window of a pair nothing is known for (R-33).
+/// The working window of a pair nothing is known for.
 const UNKNOWN_WORKING_WINDOW: std::num::NonZeroU64 = std::num::NonZeroU64::new(200_000).unwrap();
 
 /// R-48 / R-54(a), the one window setter, for resolution and runtime alike: the window of a (wire model,
 /// endpoint) pair given what that destination reports, and whether anything filled it. It is the smallest
 /// known limit: the report, the endpoint cap, the bundled snapshot's input limit and the routed-lane floor.
 /// Only a destination-specific source fills (the report; the snapshot only on a subscription endpoint or
-/// the vendor's own API host, R-51); the cap, the snapshot and the floor otherwise only lower.
+/// the vendor's own API host); the cap, the snapshot and the floor otherwise only lower.
 pub(crate) fn window_for_pair(
     model: &str,
     base_url: &str,
@@ -4887,7 +4921,7 @@ pub(crate) fn window_for_pair(
         .into_iter()
         .flatten()
         .min();
-    // R-54(e): the ChatGPT cap only caps; it never sizes an id nothing else knows.
+    // The ChatGPT cap only caps; it never sizes an id nothing else knows.
     let window = [
         snapshot,
         sub.and_then(|p| p.max_context_window()),
@@ -4899,7 +4933,7 @@ pub(crate) fn window_for_pair(
     (window, fill.is_some())
 }
 
-/// R-48: every non-user row's window comes from [`window_for_pair`] at its final pair, fed only that
+/// Every non-user row's window comes from [`window_for_pair`] at its final pair, fed only that
 /// pair's own report. A user-set window wins outright.
 fn apply_known_window_limits(
     resolved: &mut IndexMap<String, ModelEntry>,
@@ -4921,7 +4955,7 @@ fn apply_known_window_limits(
     }
 }
 
-/// R-51: each vendor's official API host. models.dev's provider `api` field is not in the committed
+/// Each vendor's official API host. models.dev's provider `api` field is not in the committed
 /// snapshot (it keeps only limits), so the list is pinned. Exact scheme and host: a lookalike never matches.
 const VENDOR_API_HOSTS: [&str; 4] = [
     "api.openai.com",
@@ -4951,7 +4985,7 @@ pub(crate) static ROUTER_FLOORS: std::sync::LazyLock<
         .iter()
         .map(|e| (e.model.clone(), e.context_window))
         .collect();
-    // R-64: a variant inherits its parent row's limits (`flux-auto` -> `flux-standard`/`flux-reasoning`).
+    // A variant inherits its parent row's limits (`flux-auto` -> `flux-standard`/`flux-reasoning`).
     for e in &flux {
         for v in &e.variants {
             floors
@@ -5169,6 +5203,8 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
                 .context_window
                 .unwrap_or_else(|| NonZeroU64::new(200_000).expect("200000 is non-zero"));
             let config = ModelEntryConfig {
+                upstream_model: None,
+                upstream_provider: None,
                 id: m.id,
                 model: m.model,
                 model_family: m.model_family,
@@ -5362,6 +5398,12 @@ pub struct ModelEntryConfig {
     /// True when a remote row reported no size and the bundled snapshot has none: `context_window` is then only the 200K working size.
     #[serde(default, skip_serializing_if = "is_false")]
     pub window_unknown: bool,
+    /// The maker's own model id behind a Flux Router row (from the catalog; display and grouping only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
+    /// The maker of [`Self::upstream_model`] (display only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_provider: Option<String>,
 }
 
 /// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them.
@@ -5412,6 +5454,8 @@ impl std::fmt::Debug for ModelEntryConfig {
             reasoning_summary,
             laziness_detector,
             window_unknown,
+            upstream_model,
+            upstream_provider,
         } = self;
         f.debug_struct("ModelEntryConfig")
             .field("id", id)
@@ -5472,6 +5516,8 @@ impl std::fmt::Debug for ModelEntryConfig {
             .field("reasoning_summary", reasoning_summary)
             .field("laziness_detector", laziness_detector)
             .field("window_unknown", window_unknown)
+            .field("upstream_model", upstream_model)
+            .field("upstream_provider", upstream_provider)
             .finish()
     }
 }
@@ -5802,6 +5848,8 @@ impl ConfigModelOverride {
             entry.info.supports_reasoning_effort = v;
         } else if !entry.info.supports_reasoning_effort
             && matches!(entry.info.api_backend, ApiBackend::Messages)
+            && fuigo_sampling_types::thinking_generation(&entry.info.model)
+                != fuigo_sampling_types::ThinkingGeneration::None
         {
             entry.info.supports_reasoning_effort = true;
         }
@@ -5975,7 +6023,13 @@ pub struct ModelInfo {
     /// True when a remote row reported no size and the bundled snapshot has none: `context_window` is then only the 200K working size.
     #[serde(default, skip_serializing_if = "is_false")]
     pub window_unknown: bool,
-    /// R-48: `context_window` came from the user (`[model.x]` or its `[model_providers.*]`); no runtime report moves it.
+    /// The maker's own model id behind a Flux Router row (from the catalog; display and grouping only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
+    /// The maker of [`Self::upstream_model`] (display only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_provider: Option<String>,
+    /// `context_window` came from the user (`[model.x]` or its `[model_providers.*]`); no runtime report moves it.
     /// Set by `resolve_model_list`; never serialized.
     #[serde(skip)]
     pub window_user: bool,
@@ -6031,6 +6085,8 @@ impl std::fmt::Debug for ModelInfo {
             laziness_detector,
             window_unknown,
             window_user,
+            upstream_model,
+            upstream_provider,
         } = self;
         f.debug_struct("ModelInfo")
             .field("id", id)
@@ -6096,6 +6152,8 @@ impl std::fmt::Debug for ModelInfo {
             .field("laziness_detector", laziness_detector)
             .field("window_unknown", window_unknown)
             .field("window_user", window_user)
+            .field("upstream_model", upstream_model)
+            .field("upstream_provider", upstream_provider)
             .finish()
     }
 }
@@ -6128,6 +6186,8 @@ impl ModelInfo {
     /// Used when a configured model ID isn't found in presets or remote models.
     pub fn fallback(slug: &str) -> Self {
         ModelInfo {
+            upstream_model: None,
+            upstream_provider: None,
             user_selectable: true,
             id: None,
             model: slug.to_owned(),
@@ -6220,6 +6280,8 @@ impl ModelInfo {
             laziness_detector: entry.laziness_detector.clone(),
             window_unknown: entry.window_unknown,
             window_user: false,
+            upstream_model: entry.upstream_model.clone(),
+            upstream_provider: entry.upstream_provider.clone(),
             rate_limit_retry_threshold: entry.rate_limit_retry_threshold,
             reasoning_summary: entry.reasoning_summary,
         }
@@ -6386,6 +6448,19 @@ impl ModelEntry {
     /// Never executes a provider command.
     pub(crate) fn has_own_credentials(&self) -> bool {
         self.own_credential().is_some() || self.auth_provider.is_some()
+    }
+    /// `true` when the model pays with a credential of its own: a literal key, another variable, or a provider.
+    /// A reference to the Flux key (`env_key` or `${FUIGO_API_KEY}`) is that key, not one of the model's own.
+    pub(crate) fn keeps_own_key(&self) -> bool {
+        let flux_names = crate::agent::auth_method::FLUX_KEY_ENV_VARS;
+        let written = self.api_key.as_deref().filter(|key| !key.trim().is_empty());
+        let literal = written.is_some_and(|key| !flux_names.iter().any(|name| key.contains(name)));
+        let names_flux = written.is_some()
+            || self
+                .env_key
+                .as_ref()
+                .is_some_and(|keys| keys.names().iter().any(|name| flux_names.contains(name)));
+        self.auth_provider.is_some() || literal || (!names_flux && self.own_credential().is_some())
     }
 }
 impl std::ops::Deref for ModelEntry {
@@ -7025,6 +7100,13 @@ pub(crate) fn resolve_model_auth_facts_and_provider(
         (facts, provider)
     })
 }
+/// [`ModelEntry::keeps_own_key`] of `model_id` as the config on disk has it; `true` when the config cannot be read.
+pub(crate) fn model_keeps_own_key(model_id: &str) -> bool {
+    with_resolved_model(model_id, |lookup| match lookup {
+        ModelLookup::ConfigUnavailable => true,
+        ModelLookup::Loaded(entry) => entry.is_some_and(ModelEntry::keeps_own_key),
+    })
+}
 fn byok_from_lookup(lookup: &ModelLookup) -> ModelByok {
     match lookup {
         ModelLookup::ConfigUnavailable => ModelByok::Unknown,
@@ -7180,10 +7262,12 @@ fn resolve_aux_model_sampling_config_inner(
         let aux_model = catalog_entry
             .as_ref()
             .map_or_else(|| model_id.to_owned(), |e| e.info.model.clone());
-        // R-64: the fallback window comes from the one rule, never a bare 200000 above a known limit.
+        // The fallback window comes from the one rule, never a bare 200000 above a known limit.
         let aux_window = window_for_pair(&aux_model, &inference_base_url, None).0;
         let entry = ModelEntry {
             info: ModelInfo {
+                upstream_model: None,
+                upstream_provider: None,
                 user_selectable: true,
                 id: None,
                 model_family: None,
@@ -7525,6 +7609,7 @@ pub(crate) fn sampling_config_for_model(
         subscription: None,
         subscription_resolver: None,
         header_injector: None,
+        stated_wait_cap: None,
         dispatch_gate: None,
         mtls_cert_dir: model.mtls_cert_dir.clone(),
         prompt_cache_ttl: model.prompt_cache_ttl,
@@ -7604,6 +7689,8 @@ fn resolve_hidden_default_web_search_sampling_config(
 ) -> SamplerConfig {
     let entry = ModelEntry {
         info: ModelInfo {
+            upstream_model: None,
+            upstream_provider: None,
             id: None,
             model_family: None,
             model: model_id.to_owned(),
@@ -7730,6 +7817,10 @@ pub(crate) fn resolve_web_search_sampling_config(
         crate::tools::config::web_search_sampling_config(sampler)
     })
 }
+/// Meta on a Flux Router row: `{model, provider}` the maker's own names for it.
+pub const UPSTREAM_META_KEY: &str = "upstream";
+/// Meta on a Flux-route row whose base URL is not the configured API origin.
+pub const OFF_ORIGIN_META_KEY: &str = "offOrigin";
 pub(crate) fn to_acp_model_info(
     models: &IndexMap<String, ModelEntry>,
 ) -> IndexMap<acp::ModelId, acp::ModelInfo> {
@@ -7785,6 +7876,16 @@ pub(crate) fn to_acp_model_info(
                     ROUTE_META_KEY.to_owned(),
                     serde_json::json!({ "label": route.label, "badge": route.badge(), "kind": format!("{:?}", route.kind) }),
                     );
+                } else if !crate::util::is_configured_api_origin(&info.base_url) {
+                    // A catalog row pointing away from the configured API: it keeps its own route but never
+                    // stands in for another model's Flux entry.
+                    map.insert(OFF_ORIGIN_META_KEY.to_owned(), serde_json::Value::Bool(true));
+                } else if let Some(upstream) = &info.upstream_model {
+                    let mut value = serde_json::json!({ "model": upstream });
+                    if let Some(provider) = &info.upstream_provider {
+                        value["provider"] = serde_json::Value::String(provider.clone());
+                    }
+                    map.insert(UPSTREAM_META_KEY.to_owned(), value);
                 }
                 if map.is_empty() { None } else { Some(map) }
             };

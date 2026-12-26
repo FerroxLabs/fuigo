@@ -91,7 +91,7 @@ fn refresh_local_installs(
     {
         // A vendored marketplace plugin's source is the marketplace cache, which every marketplace sync moves to the
         // branch head. Refreshing from it would adopt unreviewed hooks/MCP definitions at session start; those installs
-        // change only through the explicit marketplace update path (audit S7-F3).
+        // change only through the explicit marketplace update path.
         if is_under_marketplace_cache(&source_path) {
             summary.skipped += 1;
             continue;
@@ -169,7 +169,7 @@ fn tree_file_set(root: &Path) -> Option<BTreeMap<PathBuf, u64>> {
 
 /// Whether the snapshot at `dest` matches the live `source`: the same `(relpath, len)` set (a stat-walk that
 /// catches add/remove/rename/resize), and then the same bytes in every file, so a same-length edit is picked up
-/// too (audit S7-F4). The byte comparison only runs when the stat-walk already agrees, and stops at the first
+/// too. The byte comparison only runs when the stat-walk already agrees, and stops at the first
 /// difference.
 fn snapshot_matches_source(source: &Path, dest: &Path) -> bool {
     match (tree_file_set(source), tree_file_set(dest)) {
@@ -495,7 +495,7 @@ mod tests {
     #[test]
     #[serial(home_env)]
     fn refresh_skips_installs_sourced_from_marketplace_cache() {
-        // audit S7-F3: a vendored marketplace plugin must not follow the cache at session start.
+        // A vendored marketplace plugin must not follow the cache at session start.
         let (_home_tmp, home, _home_guard) = home_tempdir();
         let _fuigo_home = EnvVarGuard::set("FUIGO_HOME", home.join(".fuigo"));
         let source = home
@@ -541,7 +541,7 @@ mod tests {
         assert_eq!(before, after, "unchanged snapshot must not be re-copied");
     }
 
-    /// audit S7-F4: a one-byte edit that keeps the file length is still picked up by the non-forced refresh.
+    /// A one-byte edit that keeps the file length is still picked up by the non-forced refresh.
     #[test]
     #[serial(home_env)]
     fn refresh_picks_up_a_same_length_edit() {

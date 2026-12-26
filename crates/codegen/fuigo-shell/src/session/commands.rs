@@ -396,6 +396,9 @@ pub enum SessionCommand {
         effort: fuigo_sampling_types::ReasoningEffort,
         /// The session runs a model that stands in for the saved one, which is kept.
         stands_in: bool,
+        /// The session's catalog key: where the effort routes to another id and back, the key names the row the
+        /// session runs on when several rows send one id from one endpoint.
+        catalog_key: String,
         responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
     },
     SetSessionModel {
@@ -419,10 +422,14 @@ pub enum SessionCommand {
         context_window_selection: SwitchContextWindow,
         /// The new model's default window and menu, from the entry the handler resolved.
         supported_context_windows: Vec<std::num::NonZeroU64>,
-        /// An automatic switch (R-109): the debug window override may only lower its window, never raise it.
+        /// An automatic switch: the debug window override may only lower its window, never raise it.
         auto: bool,
-        /// R-132: see [`ContextWindowSwitch::origin_auto`].
+        /// See [`ContextWindowSwitch::origin_auto`].
         origin_auto: Option<bool>,
+        /// The catalog key the switch chose, saved as the session's model. Several rows can send the same model id
+        /// from the same endpoint, so only this key says which one. `None` (an effort variant, an older caller) resolves
+        /// the key from the sampling config instead.
+        catalog_key: Option<String>,
         responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
     },
     /// F4 B4: run the `PreModelSwitch` hooks for a switch `apply` is about to make, before it touches the session (the
@@ -462,6 +469,12 @@ pub enum SessionCommand {
         /// Auto-compact and context-usage signals then use the wrong threshold.
         context_window: Option<std::num::NonZeroU64>,
     },
+    /// The process's API key was replaced. A session still sending `old` switches to `new` from its next request;
+    /// a session on any other credential (a model's own key, a sign-in) ignores this.
+    ReplaceApiKey {
+        old: String,
+        new: String,
+    },
     GetCurrentModel {
         responds_to: oneshot::Sender<String>,
     },
@@ -495,7 +508,7 @@ pub enum SessionCommand {
     FlushMemory {
         respond_to: oneshot::Sender<acp::Result<bool>>,
     },
-    /// R-138 (1): load the saved `last_switch_auto` before a resume's restore switch, which may fail.
+    /// Load the saved `last_switch_auto` before a resume's restore switch, which may fail.
     SetSwitchAuto {
         auto: bool,
     },
@@ -507,13 +520,13 @@ pub enum SessionCommand {
     SetAutoMode {
         enabled: bool,
     },
-    /// F3-SNAP-14 (R-93): the effective approval mode, answered after every mode change queued before it was stored.
+    /// The effective approval mode, answered after every mode change queued before it was stored.
     GetPermissionMode {
         respond_to: oneshot::Sender<&'static str>,
     },
-    /// F3-SNAP-14 (R-106): the owner's load of a session a foreign load started: run the stored mode.
+    /// The owner's load of a session a foreign load started: run the stored mode.
     ApplyStoredPermissionMode,
-    /// F3-SNAP-14 (R-106 (2), R-124 (3)): the owner's load of a running session with a command-line mode: run that mode
+    /// The owner's load of a running session with a command-line mode: run that mode
     /// (lowering included) and store it.
     StorePermissionModeFromCli {
         yolo: bool,
@@ -536,6 +549,11 @@ pub enum SessionCommand {
     },
     GetRewindPoints {
         respond_to: oneshot::Sender<RewindPointsResponse>,
+    },
+    /// `fuigo/rewind/undo`: put back the newest rewind's saved copies (`run`), or preview them.
+    RewindUndo {
+        run: bool,
+        respond_to: oneshot::Sender<crate::session::acp_types::RewindUndoResponse>,
     },
     /// Local file-snapshot counts keyed by `prompt_index`, read straight from the file-state tracker.
     /// The tracker is independent of the chat-state prompt index, which is empty in bridge mode.
@@ -613,7 +631,7 @@ pub enum SessionCommand {
         notice: String,
     },
     /// Write one of a subagent's records in this session's folder (`subagents/<id>/meta.json`, `output.json`) as this
-    /// session's writer (design F5 §5.5, Fable M3): the route for a spawn whose envelope carries no writer for this
+    /// session's writer (design F5 §5.5): the route for a spawn whose envelope carries no writer for this
     /// folder (a reparented nested spawn, a harness-internal spawn). `rel` is relative to the session folder.
     WriteSubagentRecord {
         rel: std::path::PathBuf,
@@ -659,7 +677,7 @@ pub enum SessionCommand {
     UpdateAttachPolicy {
         startup_hints: Box<crate::session::StartupHints>,
     },
-    /// Replace the actor's hot-reload seed (P141, Astra r1): `update_mcp_servers` and a resident `session/load` admit a
+    /// Replace the actor's hot-reload seed: `update_mcp_servers` and a resident `session/load` admit a
     /// new client set and store it on the handle; the actor's own plugin reload re-merges ITS copy, so it gets the same.
     SetClientMcpSeed {
         seed: crate::session::managed_mcp::ClientMcpSeed,
@@ -786,7 +804,7 @@ pub enum SessionCommand {
     },
     /// P189 unpark: run the work the park deferred, in order (queued wakes, then the notification drain), and the owed side work.
     QuiesceRelease {
-        /// The park op this release belongs to (Grok r4 #4). If a DIFFERENT park holds the session when the
+        /// The park op this release belongs to. If a DIFFERENT park holds the session when the
         /// actor runs it, the release must not reopen spawns, compact or kick the queue under that park.
         op: u64,
         #[allow(private_interfaces)]
@@ -1213,9 +1231,9 @@ pub struct ContextWindowSwitch {
     pub selection: SwitchContextWindow,
     /// The new model's default window and menu.
     pub supported: Vec<std::num::NonZeroU64>,
-    /// An automatic switch: the debug `context_window_override` is capped by the final window (R-109).
+    /// An automatic switch: the debug `context_window_override` is capped by the final window.
     pub auto: bool,
-    /// R-132: the session's `last_switch_auto` after this switch (the window cap follows it); `None` keeps it.
+    /// The session's `last_switch_auto` after this switch (the window cap follows it); `None` keeps it.
     pub origin_auto: Option<bool>,
 }
 impl Default for ContextWindowSwitch {
@@ -1243,7 +1261,7 @@ pub enum ModelSwitchOrigin {
     /// An automatic switch (F1/D failover, W-CLI-07 live fallback): Pre and Post fire, and `ask` is a refusal.
     Auto,
     /// Restoring a model the session had (resume, a recovered model): PostModelSwitch only, with `source: "auto"`.
-    /// R-132: `auto` is the saved `last_switch_auto` a resume loads; `None` (a recovered model) keeps the session's.
+    /// `auto` is the saved `last_switch_auto` a resume loads; `None` (a recovered model) keeps the session's.
     Restore { auto: Option<bool> },
 }
 

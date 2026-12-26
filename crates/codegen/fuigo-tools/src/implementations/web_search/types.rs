@@ -207,7 +207,7 @@ mod p70_redacted_debug {
         }
     }
 
-    /// P70 (Astra r1): the tool configs that carry the session key.
+    /// P70: the tool configs that carry the session key.
     #[test]
     fn tool_configs_debug_redact_keys_and_header_values() {
         let headers: IndexMap<String, String> = [(

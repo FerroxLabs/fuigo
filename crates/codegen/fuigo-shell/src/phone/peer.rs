@@ -345,7 +345,7 @@ impl Exchange {
         self.peer.as_ref()
     }
 
-    /// R-460 (2): the first hello met another wire version, on either side of the tunnel.
+    /// The first hello met another wire version, on either side of the tunnel.
     pub fn other_version(&self) -> bool {
         self.other_version
     }

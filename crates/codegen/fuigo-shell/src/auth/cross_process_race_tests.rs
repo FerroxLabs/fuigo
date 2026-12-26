@@ -214,7 +214,12 @@ fn race_child() {
             Role::StoreAsync => rt.block_on(super::store_api_key_async(&home, &key)),
             Role::ClearSync if role.clears_in(i) => super::clear_api_key(&home),
             Role::ClearSync => super::store_api_key(&home, &key),
-            Role::ClearAsync if role.clears_in(i) => rt.block_on(super::clear_api_key_async(&home)),
+            Role::ClearAsync if role.clears_in(i) => rt
+                .block_on(super::clear_api_key_async(
+                    &home,
+                    super::read_api_key(&home).as_deref(),
+                ))
+                .map(|_| ()),
             Role::ClearAsync => rt.block_on(super::store_api_key_async(&home, &key)),
         };
         // The peer re-takes the lock every round, so on a loaded host a writer can wait out its whole budget. That is
@@ -590,6 +595,40 @@ async fn devbox_purge_waits_for_a_held_lock_and_never_purges_unlocked() {
     assert_waited_out_and_untouched(dir.path(), &before, started, result);
 }
 
+/// The purge saves the new login as the only entry, in one write, so a store pinned by a sandboxed session keeps its
+/// inode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn devbox_purge_keeps_only_the_new_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    crate::auth::store_api_key(dir.path(), "old-key").unwrap();
+    #[cfg(target_os = "linux")]
+    let pin = {
+        let pin = std::fs::File::open(&path).unwrap();
+        pin.lock_shared().unwrap();
+        pin
+    };
+    let mgr = manager(dir.path());
+    bounded(mgr.purge_and_save(
+        manager_auth("new-000001".into()),
+        mgr.read_login_auth().as_ref(),
+    ))
+    .await
+    .unwrap();
+    let keys: Vec<_> = read_auth_json(&path)
+        .unwrap()
+        .into_values()
+        .map(|auth| auth.key)
+        .collect();
+    assert_eq!(keys, ["new-000001"]);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        std::io::read_to_string(pin).unwrap(),
+        std::fs::read_to_string(&path).unwrap(),
+        "the pinned file is still the store"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_unless_superseded_waits_for_a_held_lock_and_never_writes_unlocked() {
     let (dir, before, _held) = held_lock_home();
@@ -651,7 +690,9 @@ async fn store_api_key_async_waits_for_a_held_lock_and_never_writes_unlocked() {
 async fn clear_api_key_async_waits_for_a_held_lock_and_never_writes_unlocked() {
     let (dir, before, _held) = held_lock_home();
     let started = std::time::Instant::now();
-    let result = bounded(super::clear_api_key_async(dir.path())).await;
+    let result = bounded(super::clear_api_key_async(dir.path(), None))
+        .await
+        .map(|_| ());
     assert_waited_out_and_untouched(dir.path(), &before, started, result);
 }
 

@@ -128,7 +128,7 @@ pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder_with(
     let server_metadata: Vec<ServerMetadata> = {
         let mcp_state = mcp_state.lock().await;
         let mut metadata = Vec::new();
-        // Pooled servers ship instructions too (R-442 (1)); reading them sends nothing.
+        // Pooled servers ship instructions too; reading them sends nothing.
         for (name, client) in mcp_state.session_clients() {
             if servers_with_tools.contains(name.as_str()) {
                 metadata.push(ServerMetadata {
@@ -350,7 +350,7 @@ impl SessionActor {
             let s = self.mcp_state.lock().await;
             (
                 s.configs.is_empty(),
-                // R-144 (1): only while init runs; outside it an empty handshaking set makes the check vacuous.
+                // Only while init runs; outside it an empty handshaking set makes the check vacuous.
                 s.is_initialized()
                     || (s.is_initializing() && !s.cached.is_empty() && s.all_handshaking_cached()),
             )
@@ -383,7 +383,7 @@ impl SessionActor {
     /// Per-server `list_tools` failures are logged and skipped.
     /// Afterwards the tool metadata snapshot is refreshed so `search_tool` stays accurate.
     pub(super) async fn re_register_mcp_tools_on_rebuilt_bridge(&self) {
-        // F2-SHARE (R-442 (1)): pooled servers list again through their leases, onto the new bridge.
+        // F2-SHARE: pooled servers list again through their leases, onto the new bridge.
         // Boxed: a model switch awaits this inline on the session thread (8 MB stack).
         Box::pin(self.relist_leases()).await;
         // Snapshot server names and client Arcs to avoid holding the lock across async list_tools calls
@@ -415,7 +415,7 @@ impl SessionActor {
         > = std::collections::HashMap::new();
 
         for (server_name, client) in &clients {
-            // R-149 (2): a server still `cached` gets its cached list now instead of parking on its handshake, and a
+            // A server still `cached` gets its cached list now instead of parking on its handshake, and a
             // re-list is queued for its settle (which re-registers here when the live list differs).
             let cached_tools = {
                 let st = self.mcp_state.lock().await;

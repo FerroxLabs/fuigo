@@ -11,6 +11,7 @@ fn args<'a>(
     PromptResponseMetaArgs {
         session_id,
         tool_overrides: None,
+        project_trusted: None,
         prompt_id,
         total_tokens,
         model_id,
@@ -22,6 +23,29 @@ fn args<'a>(
         cancel_trigger: None,
         structured_output: None,
     }
+}
+
+#[test]
+fn project_trusted_is_emitted_when_set_and_absent_when_not() {
+    for trusted in [true, false] {
+        let meta = build_prompt_response_meta(PromptResponseMetaArgs {
+            project_trusted: Some(trusted),
+            ..args("s", "p", 0, "m")
+        });
+        assert_eq!(meta["projectTrusted"], trusted);
+    }
+    assert!(build_prompt_response_meta(args("s", "p", 0, "m")).get("projectTrusted").is_none());
+}
+
+#[test]
+fn a_turn_queued_while_trusted_reports_false_after_an_untrust() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::agent::folder_trust::record_for_test(dir.path(), true);
+    assert!(super::project_trusted_at_reply(true, dir.path()));
+    crate::agent::folder_trust::record_for_test(dir.path(), false);
+    assert!(!super::project_trusted_at_reply(true, dir.path()), "arrived trusted, untrusted before the reply");
+    crate::agent::folder_trust::record_for_test(dir.path(), true);
+    assert!(!super::project_trusted_at_reply(false, dir.path()), "arrived untrusted, trusted since");
 }
 
 #[test]

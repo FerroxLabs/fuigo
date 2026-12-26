@@ -797,6 +797,8 @@ pub struct EditToolCallBlock {
     /// (apply_patch emits one Diff per file; only the first becomes hunks.)
     /// Suppresses the diffstat suffix; `ScrollbackState`'s materialize policy keeps such blocks expanded.
     pub summary_untrusted: bool,
+    /// The hunks have no real line numbers (details left out for size): shown, but never copied as a patch.
+    pub no_patch: bool,
     /// Cached `(insertions, deletions)` count, computed eagerly from hunks.
     change_counts: (usize, usize),
     /// Hunk-only first paint; may upgrade to FileScoped via the edit-HL worker.
@@ -840,6 +842,7 @@ impl EditToolCallBlock {
             },
             display_name,
             summary_untrusted: false,
+            no_patch: false,
             change_counts,
             highlight: EditHighlightPhase::HunkOnly,
         }
@@ -908,6 +911,9 @@ impl EditToolCallBlock {
 
     /// Get copyable text as a unified diff patch, suitable for `git apply` or clipboard sharing.
     pub fn copy_text(&self) -> String {
+        if self.no_patch {
+            return String::new();
+        }
         diff_hunks_to_patch(&self.path, &self.hunks)
     }
 
@@ -978,29 +984,40 @@ impl EditToolCallBlock {
             surface,
             crate::render::tool_paths::ToolPathSurface::Collapsed
         );
-        let suffix_spans: Vec<Span<'static>> =
-            if collapsed && show_summary && !self.hunks.is_empty() && !self.summary_untrusted {
-                let (ins, del) = self.count_changes();
-                if ins > 0 || del > 0 {
-                    vec![
-                        Span::styled(
-                            format!(" +{ins}"),
-                            Style::default().fg(theme.diff_insert_fg),
-                        ),
-                        Span::styled("/", detail_style),
-                        Span::styled(format!("-{del}"), Style::default().fg(theme.diff_delete_fg)),
-                    ]
-                } else {
-                    Vec::new()
-                }
-            } else if collapsed && self.edit_count > 1 {
-                vec![Span::styled(
-                    format!(" ({} edits)", self.edit_count),
-                    detail_style,
-                )]
+        let suffix_spans: Vec<Span<'static>> = if let (true, Some(error)) = (collapsed, &self.error)
+        {
+            // A refused or failed edit says why on the one-liner; the path keeps at least two thirds of a narrow line.
+            let reason: String = super::read::failure_reason(error);
+            let cap = width.map_or(usize::MAX, |w| w.saturating_sub(40).max(w / 3).max(12));
+            let reason = if reason.chars().count() > cap {
+                let cut: String = reason.chars().take(cap.saturating_sub(1)).collect();
+                format!("{cut}\u{2026}")
+            } else {
+                reason
+            };
+            vec![Span::styled(format!(" (failed: {reason})"), detail_style)]
+        } else if collapsed && show_summary && !self.hunks.is_empty() && !self.summary_untrusted {
+            let (ins, del) = self.count_changes();
+            if ins > 0 || del > 0 {
+                vec![
+                    Span::styled(
+                        format!(" +{ins}"),
+                        Style::default().fg(theme.diff_insert_fg),
+                    ),
+                    Span::styled("/", detail_style),
+                    Span::styled(format!("-{del}"), Style::default().fg(theme.diff_delete_fg)),
+                ]
             } else {
                 Vec::new()
-            };
+            }
+        } else if collapsed && self.edit_count > 1 {
+            vec![Span::styled(
+                format!(" ({} edits)", self.edit_count),
+                detail_style,
+            )]
+        } else {
+            Vec::new()
+        };
         let suffix_width: usize = suffix_spans
             .iter()
             .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
@@ -1643,6 +1660,38 @@ mod tests {
 
         let block = EditToolCallBlock::new("workflows/wf_0199abc/script.rhai", vec![]);
         assert_eq!(block.display_name.as_deref(), Some("script"));
+    }
+
+    #[test]
+    fn a_failed_edit_says_why_on_the_collapsed_header_and_keeps_the_path() {
+        let _theme = crate::theme::cache::pin_theme();
+        let reason = "Rejected: this agent is read-only and may not edit any file.";
+        let block =
+            EditToolCallBlock::new("/Users/me/project/src/foo.rs", vec![]).with_error(reason);
+        let theme = Theme::current();
+        let text = |width| -> String {
+            block
+                .header_line(
+                    &theme,
+                    false,
+                    true,
+                    false,
+                    ToolPathSurface::Collapsed,
+                    None,
+                    Some(width),
+                )
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+        assert_eq!(text(120), format!("Edit foo.rs (failed: {reason})"));
+        let narrow = text(40);
+        assert!(
+            narrow.starts_with("Edit foo.rs (failed: Rejected"),
+            "{narrow}"
+        );
+        assert!(narrow.chars().count() <= 40, "{narrow}");
     }
 
     #[test]

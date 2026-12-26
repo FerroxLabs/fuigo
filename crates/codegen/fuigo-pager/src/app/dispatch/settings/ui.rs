@@ -995,7 +995,7 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
         ("auto_dark_theme", SettingValue::Enum(s)) => set_auto_dark_theme_inner(app, s),
         ("auto_light_theme", SettingValue::Enum(s)) => set_auto_light_theme_inner(app, s),
         // permission_mode never rolls back here: a refused or unsaved change goes through
-        // `modes::roll_back_permission_mode` with its snapshot (R-112), never re-deriving the window default from a tab.
+        // `modes::roll_back_permission_mode` with its snapshot, never re-deriving the window default from a tab.
         // default_model: best-effort rollback. If the prior model no longer resolves, leave the optimistic value and log.
         ("default_model", SettingValue::String(s)) => {
             if s.is_empty() {

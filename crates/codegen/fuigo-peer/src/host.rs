@@ -254,7 +254,7 @@ pub fn resolve_to(to: &str, rows: &[PeerRow]) -> Result<Address, ResolveError> {
     let to = to.trim();
     let local = || rows.iter().filter(|row| row.remote.is_none());
     if let Some(inner) = to.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
-        && !matches!(target, Ok(Target::Address(_)))
+        && !matches!(target, Ok(Target::Address(_) | Target::NameRef(_)))
     {
         return pick(local().filter(|r| r.session_ref == inner).collect());
     }
@@ -522,6 +522,15 @@ mod host_tests {
         assert_eq!(
             resolve_to("beta [aaaaaaaa]", &rows),
             Err(ResolveError::Unknown)
+        );
+    }
+
+    #[test]
+    fn bracketed_name_with_ref_resolves_as_name_and_ref() {
+        let rows = vec![row("s1", 1, "[tag] bob", "rrrrrrrr", Relation::Peer)];
+        assert_eq!(
+            resolve_to("[tag] bob [rrrrrrrr]", &rows).unwrap(),
+            rows[0].address
         );
     }
 

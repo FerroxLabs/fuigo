@@ -128,7 +128,16 @@ pub(crate) fn split_conversation_for_two_pass(
     let weights: Vec<u64> = conversation.iter().map(estimate_item_tokens).collect();
     let mut split_idx = split_index_by_token_fraction(&weights, split_fraction);
     split_idx = snap_split_idx_to_tool_boundaries(conversation, split_idx);
-    let split_idx = split_idx.min(conversation.len());
+    let mut split_idx = split_idx.min(conversation.len());
+    // A prefix must not end on reasoning or a backend tool call: the item it belongs to would start the tail.
+    while split_idx > 1
+        && matches!(
+            conversation[split_idx - 1],
+            ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_)
+        )
+    {
+        split_idx -= 1;
+    }
     TwoPassSplit {
         prefix: &conversation[..split_idx],
         tail: &conversation[split_idx..],
@@ -269,6 +278,24 @@ pub(crate) fn build_two_pass_pass2_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_never_ends_on_dangling_reasoning() {
+        let conversation = vec![
+            ConversationItem::user("q"),
+            ConversationItem::Reasoning(fuigo_sampling_types::synthesized_reasoning_item(
+                "think ".repeat(2000),
+            )),
+            ConversationItem::assistant("answer"),
+        ];
+        let split = split_conversation_for_two_pass(&conversation, 0.95);
+        assert!(
+            !matches!(split.prefix.last(), Some(ConversationItem::Reasoning(_))),
+            "split_idx {}",
+            split.split_idx
+        );
+        assert_eq!(split.prefix.len() + split.tail.len(), conversation.len());
+    }
 
     #[test]
     fn split_leaves_tail_when_possible() {

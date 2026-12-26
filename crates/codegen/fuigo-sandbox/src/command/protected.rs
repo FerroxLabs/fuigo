@@ -1214,7 +1214,7 @@ pub fn session_command_dir_is_writable(inputs: &ProtectedInputs<'_>) -> bool {
 fn own_session_dir_as_named(inputs: &ProtectedInputs<'_>) -> PathBuf {
     fuigo_config::sessions_cwd_dir_in(
         inputs.fuigo_home,
-        &inputs.workspace_root.spelled().to_string_lossy(),
+        &fuigo_paths::path_key(inputs.workspace_root.spelled()),
     )
 }
 

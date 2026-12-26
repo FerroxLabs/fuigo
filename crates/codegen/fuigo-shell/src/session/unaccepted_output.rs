@@ -7,16 +7,22 @@
 //! carries `discardEmitted: true` (see [`crate::extensions::notification::RetryState::Retrying`]), which clears
 //! the note. Committing the response to history (`record_response_items`) or starting a turn clears it too.
 
+use fuigo_sampling_types::AttemptAccounting;
+
 /// Unaccepted visible output of the current model response. Shared by the sampler-event drainer (which notes
 /// chunks) and the turn loop (which accepts responses and sends retries), both on the session's `LocalSet`.
 #[derive(Debug, Default)]
 pub(crate) struct UnacceptedOutput {
     inner: parking_lot::Mutex<State>,
+    /// Latest accounting of the main request in flight, until its usage is recorded. Whoever takes it records it.
+    request: parking_lot::Mutex<Option<(fuigo_sampler::RequestId, AttemptAccounting)>>,
 }
 
 #[derive(Debug, Default)]
 struct State {
     emitted: bool,
+    /// The request in flight showed output; unlike `emitted`, a discard does not clear it.
+    request_output: bool,
     message_id: Option<String>,
     /// `_meta.streamStartMs` of the attempt now streaming (`SamplingEvent::StreamStarted`).
     stream_start_ms: Option<i64>,
@@ -32,9 +38,34 @@ pub(crate) struct Discard {
 }
 
 impl UnacceptedOutput {
+    pub(crate) fn begin_request(&self, id: fuigo_sampler::RequestId) {
+        *self.request.lock() = Some((id, AttemptAccounting::default()));
+        self.inner.lock().request_output = false;
+    }
+
+    /// Ignored once the request was taken, so a late event cannot be recorded twice.
+    pub(crate) fn note_accounting(&self, id: &fuigo_sampler::RequestId, latest: AttemptAccounting) {
+        if let Some((current, accounting)) = self.request.lock().as_mut()
+            && current == id
+        {
+            *accounting = latest;
+        }
+    }
+
+    pub(crate) fn take_request(&self) -> Option<AttemptAccounting> {
+        self.request.lock().take().map(|(_, accounting)| accounting)
+    }
+
     /// A visible chunk of the current response went to clients.
     pub(crate) fn note_emitted(&self) {
-        self.inner.lock().emitted = true;
+        let mut state = self.inner.lock();
+        state.emitted = true;
+        state.request_output = true;
+    }
+
+    /// Whether the last request, over all its attempts, showed output.
+    pub(crate) fn request_had_output(&self) -> bool {
+        self.inner.lock().request_output
     }
 
     /// A new attempt began streaming at wall-clock `stream_start_ms`. Returns the attempt's id, which its updates
@@ -54,6 +85,7 @@ impl UnacceptedOutput {
     pub(crate) fn note_hosted_started(&self, call_id: &str, name: &str) {
         let mut state = self.inner.lock();
         state.emitted = true;
+        state.request_output = true;
         if !state.open_hosted.iter().any(|(id, _)| id == call_id) {
             state
                 .open_hosted

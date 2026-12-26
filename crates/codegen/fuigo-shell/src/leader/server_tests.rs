@@ -1577,7 +1577,7 @@ fn inject_capabilities_adds_user_message_echo_when_it_is_the_only_capability() {
     );
 }
 
-/// R-449 (a): a Ghostty pager and an IDE on one leader session. The session saves previews while the pager is on
+/// A Ghostty pager and an IDE on one leader session. The session saves previews while the pager is on
 /// it, whichever attached last; an IDE alone does not ask for them. (No client is ever sent a path: the tool output
 /// carries none, see fuigo-tools `assert_no_path_in`.)
 #[test]
@@ -1612,7 +1612,7 @@ fn a_session_saves_previews_while_any_client_on_it_draws_them() {
     assert_eq!(injected(&ide, false), None, "an IDE alone saves nothing");
 }
 
-/// R-449 review (Opus F4, Grok note 4): the predicate the select loop stamps session requests with, and the
+/// R-449 review: the predicate the select loop stamps session requests with, and the
 /// disconnect clear uses: another subscriber that draws counts; `me`, a subscriber that does not draw, and a session
 /// with no subscribers do not.
 #[test]
@@ -1633,7 +1633,7 @@ fn others_draw_previews_counts_only_other_drawing_subscribers() {
     assert!(!others_draw_previews(None, me, draws));
 }
 
-/// R-449 review (Grok notes 2 and 4), through a live leader: an IDE that attaches after a Ghostty pager is stamped to
+/// R-449 review, through a live leader: an IDE that attaches after a Ghostty pager is stamped to
 /// keep saving previews; when a drawing client leaves while another drawing client stays, nothing changes; when the
 /// last drawing client leaves an IDE behind, the agent is told the session stops saving them.
 #[tokio::test]
@@ -1738,6 +1738,209 @@ async fn the_last_drawing_client_leaving_stops_the_sessions_previews() {
         drop((reader, writer));
         let gone = next_method(client_gone).await;
         assert_eq!(gone["params"]["previewsOff"], previews_off, "{gone}");
+    }
+    cancel.cancel();
+}
+
+/// A pager that learned only after connecting that it draws MCP thumbnails (Ghostty over SSH) says so with one notice:
+/// the leader tells the agent which sessions that client views, and stamps the client's later requests.
+#[tokio::test]
+async fn a_late_previews_notice_names_the_clients_sessions_to_the_agent() {
+    let temp = TempDir::new().unwrap();
+    let sock_path = temp.path().join("test.sock");
+    let (acp_tx, mut acp_rx) = mpsc::unbounded_channel();
+    let (_response_tx, response_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let control_state = default_test_control_state(&sock_path);
+    let sock_clone = sock_path.clone();
+    let cancel_clone = cancel.clone();
+    tokio::spawn(async move {
+        let _ = run_leader_server(
+            sock_clone,
+            acp_tx,
+            response_rx,
+            cancel_clone,
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            AgentActivity::default(),
+            watch::channel(true).1,
+            watch::channel(false).0,
+            watch::channel(super::super::protocol::ShutdownReason::Manual).0,
+            None,
+            control_state,
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut next_method = async |method: &str| loop {
+        let line = tokio::time::timeout(Duration::from_secs(5), acp_rx.recv())
+            .await
+            .expect("the agent should be told")
+            .expect("channel should not be closed");
+        let json: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        if json["method"].as_str().map(|m| m.trim_start_matches('_')) == Some(method) {
+            return json;
+        }
+    };
+    let key = crate::session::notifications::CLIENT_INLINE_IMAGE_PREVIEWS_META;
+    let stream = LeaderStream::connect(&sock_path).await.unwrap();
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    write_message(
+        &mut writer,
+        &ClientMessage::Register {
+            client_type: "test-client".into(),
+            mode: ClientMode::Stdio,
+            capabilities: ClientCapabilities::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let _: ServerMessage = read_message(&mut reader).await.unwrap();
+    let load = |id: u32| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"{}","id":{id},"params":{{"cwd":"/tmp","sessionId":"s1","mcpServers":[]}}}}"#,
+            AGENT_METHOD_NAMES.session_load
+        )
+    };
+    for payload in [
+        r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":1}}"#
+            .to_owned(),
+        load(2),
+    ] {
+        write_message(&mut writer, &ClientMessage::Acp { payload })
+            .await
+            .unwrap();
+    }
+    next_method("initialize").await;
+    let first = next_method(AGENT_METHOD_NAMES.session_load).await;
+    assert!(
+        first["params"]["_meta"][key].is_null(),
+        "not drawing at connect: {first}"
+    );
+    let notice = format!(
+        r#"{{"jsonrpc":"2.0","method":"_{}","params":{{}}}}"#,
+        crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD
+    );
+    write_message(&mut writer, &ClientMessage::Acp { payload: notice })
+        .await
+        .unwrap();
+    let told = next_method(InternalMethod::PreviewsOn.name()).await;
+    assert_eq!(
+        told["params"]["sessions"],
+        serde_json::json!(["s1"]),
+        "{told}"
+    );
+    write_message(&mut writer, &ClientMessage::Acp { payload: load(3) })
+        .await
+        .unwrap();
+    let stamped = next_method(AGENT_METHOD_NAMES.session_load).await;
+    assert_eq!(
+        stamped["params"]["_meta"][key], true,
+        "later requests are stamped: {stamped}"
+    );
+    cancel.cancel();
+}
+
+/// M1: the notice can arrive while a `session/new` or `session/load` stamped "off" is still with the agent. The agent
+/// writes that stamp when it attaches, so the leader tells it again once the request has succeeded.
+#[tokio::test]
+async fn a_previews_notice_during_an_attach_is_told_again_after_the_response() {
+    let temp = TempDir::new().unwrap();
+    let sock_path = temp.path().join("test.sock");
+    let (acp_tx, mut acp_rx) = mpsc::unbounded_channel();
+    let (response_tx, response_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let control_state = default_test_control_state(&sock_path);
+    let sock_clone = sock_path.clone();
+    let cancel_clone = cancel.clone();
+    tokio::spawn(async move {
+        let _ = run_leader_server(
+            sock_clone,
+            acp_tx,
+            response_rx,
+            cancel_clone,
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            AgentActivity::default(),
+            watch::channel(true).1,
+            watch::channel(false).0,
+            watch::channel(super::super::protocol::ShutdownReason::Manual).0,
+            None,
+            control_state,
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut next_method = async |method: &str| loop {
+        let line = tokio::time::timeout(Duration::from_secs(5), acp_rx.recv())
+            .await
+            .expect("the agent should be told")
+            .expect("channel should not be closed");
+        let json: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        if json["method"].as_str().map(|m| m.trim_start_matches('_')) == Some(method) {
+            return json;
+        }
+    };
+    for (method, result, session) in [
+        (
+            AGENT_METHOD_NAMES.session_new,
+            serde_json::json!({ "sessionId": "s-new" }),
+            "s-new",
+        ),
+        (
+            AGENT_METHOD_NAMES.session_load,
+            serde_json::json!({}),
+            "s-load",
+        ),
+    ] {
+        // A new client each time: its previews flag is off at the request
+        let stream = LeaderStream::connect(&sock_path).await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        write_message(
+            &mut writer,
+            &ClientMessage::Register {
+                client_type: "test-client".into(),
+                mode: ClientMode::Stdio,
+                capabilities: ClientCapabilities::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let _: ServerMessage = read_message(&mut reader).await.unwrap();
+        let params = if method == AGENT_METHOD_NAMES.session_load {
+            serde_json::json!({ "cwd": "/tmp", "sessionId": session, "mcpServers": [] })
+        } else {
+            serde_json::json!({ "cwd": "/tmp", "mcpServers": [] })
+        };
+        let request =
+            serde_json::json!({ "jsonrpc": "2.0", "method": method, "id": 2, "params": params });
+        let notice = format!(
+            r#"{{"jsonrpc":"2.0","method":"_{}","params":{{}}}}"#,
+            crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD
+        );
+        for payload in [
+            r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":1}}"#
+                .to_owned(),
+            request.to_string(),
+            notice,
+        ] {
+            write_message(&mut writer, &ClientMessage::Acp { payload })
+                .await
+                .unwrap();
+        }
+        let forwarded = next_method(method).await;
+        next_method(InternalMethod::PreviewsOn.name()).await;
+        let response =
+            serde_json::json!({ "jsonrpc": "2.0", "id": forwarded["id"], "result": result });
+        response_tx.send(response.to_string()).unwrap();
+        let told = next_method(InternalMethod::PreviewsOn.name()).await;
+        assert_eq!(
+            told["params"]["sessions"],
+            serde_json::json!([session]),
+            "{told}"
+        );
     }
     cancel.cancel();
 }
@@ -3694,7 +3897,7 @@ async fn high_throughput_replay_no_drops() {
     cancel.cancel();
 }
 
-/// R-158: the agent learns which connection an `initialize` came from, and that the connection is gone.
+/// The agent learns which connection an `initialize` came from, and that the connection is gone.
 #[tokio::test]
 async fn initialized_client_is_named_to_the_agent_and_reported_gone() {
     let temp = TempDir::new().unwrap();
@@ -5191,6 +5394,45 @@ fn relay_answers_count_only_for_requests_the_relay_was_given() {
     );
 }
 
+/// A line that is not a JSON-RPC object, and the leader's own `fuigo/internal/*` channel, never reach the agent from a client or
+/// the relay; a batch keeps its other elements.
+#[test]
+fn non_object_lines_and_internal_methods_are_dropped_before_the_agent() {
+    let board = super::super::drivers::OwnerBoard::default();
+    for line in [
+        r#"[1,"x"]"#,
+        r#"[]"#,
+        r#"5"#,
+        r#""text""#,
+        r#"{"jsonrpc":"2.0","method":"fuigo/internal/evict_sessions","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"_fuigo/internal/auth_cleared","params":{}}"#,
+    ] {
+        assert!(filter_relay_answers(line, &board).is_none(), "{line}");
+        let mut json: serde_json::Value = serde_json::from_str(line).unwrap();
+        let verdict = drop_unadmitted_answers(
+            &mut json,
+            &board,
+            super::super::drivers::Claimer::Client(ClientId(1)),
+        );
+        assert!(matches!(verdict, AnswerFilter::DropAll), "{line}");
+    }
+    let positional = r#"["2.0",1,"session/prompt",{"sessionId":"s"}]"#;
+    assert!(filter_relay_answers(positional, &board).is_none());
+    let mixed = r#"[7,{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}]"#;
+    assert!(filter_relay_answers(mixed, &board).is_none());
+    // The one internal method a client sends is kept.
+    let reload = r#"{"jsonrpc":"2.0","id":2,"method":"_fuigo/internal/reload_models","params":{}}"#;
+    assert_eq!(
+        filter_relay_answers(reload, &board).as_deref(),
+        Some(reload)
+    );
+    let prompt = r#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s"}}"#;
+    assert_eq!(
+        filter_relay_answers(prompt, &board).as_deref(),
+        Some(prompt)
+    );
+}
+
 /// An interaction raised while the session has NO subscriber must still be cached, so the FIRST client to attach gets the modal replayed.
 /// That happens when a dashboard-started session hits `ask_user_question` before anyone enters it.
 /// It also happens when a reverse-request races ahead of the `session/new`/`session/load` response that registers the subscriber.
@@ -6477,7 +6719,7 @@ async fn p125_no_refusal_means_no_notice() {
     handle.cancel.cancel();
 }
 
-/// P125 (Astra r3): a client that asks for the refusal state is told "cleared" when it registers and the leader
+/// P125: a client that asks for the refusal state is told "cleared" when it registers and the leader
 /// refuses nothing, so a reconnect cannot keep a refusal the user has since fixed; a client that did not ask is not.
 #[tokio::test]
 async fn p125_a_registering_client_that_asks_is_told_the_refusal_state() {
@@ -6780,6 +7022,68 @@ async fn p161_inbound_frame_survives_an_outbound_write_winning_the_session_selec
     handle.cancel.cancel();
 }
 
+/// A client that stops reading (a stopped terminal) while its sessions stream is disconnected once its queue passes the
+/// byte limit, instead of growing the leader without bound; until then every send is accepted.
+#[tokio::test]
+async fn a_client_that_stops_reading_is_dropped_at_the_queue_limit() {
+    let temp = TempDir::new().unwrap();
+    let sock_path = temp.path().join("stalled.sock");
+    let listener = LeaderListener::bind(&sock_path).unwrap();
+    let (client, accepted) = tokio::join!(LeaderStream::connect(&sock_path), listener.accept());
+    let (server_stream, _) = accepted.unwrap();
+    let (mut reader, mut writer) = tokio::io::split(client.unwrap());
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let (tx, server_rx) = client_channel(LIMIT);
+    let (event_tx, mut event_rx) = mpsc::channel::<ServerEvent>(CLIENT_EVENT_QUEUE_DEPTH);
+    let (_ready_tx, ready_rx) = watch::channel(true);
+    let session = tokio::spawn(run_client_session(
+        ClientId(1),
+        server_stream,
+        server_rx,
+        event_tx,
+        CancellationToken::new(),
+        ready_rx,
+        default_test_control_state(&sock_path),
+    ));
+    write_message(
+        &mut writer,
+        &ClientMessage::Register {
+            client_type: "test".into(),
+            mode: ClientMode::Stdio,
+            capabilities: ClientCapabilities::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let registered: ServerMessage = read_message(&mut reader).await.unwrap();
+    assert!(matches!(registered, ServerMessage::Registered { .. }));
+    assert!(matches!(
+        event_rx.recv().await,
+        Some(ServerEvent::Registered(..))
+    ));
+    // From here the client reads nothing. One shared 256 KiB payload, sent over and over, as a streaming session does.
+    let payload: Arc<str> = Arc::from("x".repeat(256 * 1024));
+    let mut accepted = 0usize;
+    for _ in 0..(4 * LIMIT / payload.len()) {
+        if tx.send(ClientOutbound::Acp(Arc::clone(&payload))).is_err() {
+            break;
+        }
+        accepted += 1;
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        accepted >= LIMIT / payload.len() - 1,
+        "dropped early: {accepted}"
+    );
+    assert!(
+        accepted <= 2 * LIMIT / payload.len(),
+        "never dropped: {accepted}"
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(10), session).await;
+    assert!(ended.is_ok(), "the stalled client's session did not end");
+    drop(reader);
+}
+
 /// P161: the session `select!` must not lose an outbound message that is queued in the same tick its cancel fires.
 /// `drain_client_outbound_on_cancel` exists to deliver such messages (shutdown notices). Before P161, with kanal, a send handed
 /// straight to the parked `recv()` future is dropped together with that future when the cancel branch wins (kanal
@@ -6793,7 +7097,7 @@ async fn p161_outbound_queued_as_cancel_fires_is_drained_not_lost() {
     let (client, accepted) = tokio::join!(LeaderStream::connect(&sock_path), listener.accept());
     let (server_stream, _) = accepted.unwrap();
     let (mut reader, mut writer) = tokio::io::split(client.unwrap());
-    let (tx, server_rx) = mpsc::unbounded_channel::<ClientOutbound>();
+    let (tx, server_rx) = client_channel(CLIENT_QUEUE_MAX_BYTES);
     let (event_tx, mut event_rx) = mpsc::channel::<ServerEvent>(CLIENT_EVENT_QUEUE_DEPTH);
     let cancel = CancellationToken::new();
     let (_ready_tx, ready_rx) = watch::channel(true);
@@ -6912,7 +7216,7 @@ fn relay_messages_get_the_reserved_connection_id_and_forged_ids_are_dropped() {
     assert_eq!(stamp_relay_connection_identity("not json"), "not json");
 }
 
-// P1 (1.0.40, Astra HIGH): the folder-trust reopen notice is per connection. On a shared leader it reaches only the
+// P1 (1.0.40): the folder-trust reopen notice is per connection. On a shared leader it reaches only the
 // opted-in client the trust request went to (and that answered it); every other subscriber's frames are unchanged.
 
 fn reopen_notice_line(session_id: &str) -> String {
@@ -8265,7 +8569,7 @@ async fn duplicate_cancels_do_not_exhaust_the_reserve_at_the_final_cap() {
     cancel.cancel();
 }
 
-/// R-221 (3): a remote client never runs a credential helper by force. Its forced model refresh becomes the ordinary one.
+/// A remote client never runs a credential helper by force. Its forced model refresh becomes the ordinary one.
 #[test]
 fn a_relay_model_refresh_is_never_forced() {
     for method in ["fuigo/models/list", "_fuigo/models/list"] {

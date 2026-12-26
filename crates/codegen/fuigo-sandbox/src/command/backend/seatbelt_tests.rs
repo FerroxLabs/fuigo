@@ -1265,6 +1265,51 @@ async fn sandbox_exec_refuses_moving_a_staged_tree_in_as_git() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The macOS probe for the `.git` node in another letter case: APFS names `.GIT` and `.git` as
+/// one directory, so a staged tree moved in or a directory made as `.GIT` is refused too.
+#[tokio::test]
+async fn sandbox_exec_refuses_the_git_node_in_another_letter_case() {
+    let base = dunce::canonicalize(scratch_dir("git-node-case")).expect("canonical scratch");
+    let ws = base.join("ws");
+    std::fs::create_dir_all(ws.join("stage/hooks")).expect("mkdir");
+    std::fs::write(ws.join("stage/hooks/pre-commit"), "#!/bin/sh\n").expect("hook");
+    let moved = run_wrapped(&git_node_policy(&ws), &ws, "/bin/mv", &["stage", ".GIT"]).await;
+    assert!(!moved.status.success(), "{moved:?}");
+    let made = run_wrapped(&git_node_policy(&ws), &ws, "/bin/mkdir", &[".Git"]).await;
+    assert!(!made.status.success(), "{made:?}");
+    assert!(
+        !ws.join(".git").exists(),
+        "nothing was made as .git in any case"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The macOS probe for a floor entry whose on-disk name is decomposed (NFD) while the floor
+/// spells it composed (NFC): a write by either spelling is refused.
+#[tokio::test]
+async fn sandbox_exec_refuses_a_decomposed_spelling_of_a_floor_entry() {
+    let base = dunce::canonicalize(scratch_dir("nfd-floor")).expect("canonical scratch");
+    let ws = base.join("ws");
+    let nfd = "cafe\u{301}";
+    let nfc = "caf\u{e9}";
+    std::fs::create_dir_all(ws.join(nfd)).expect("mkdir");
+    std::fs::write(ws.join(nfd).join("locked"), "keep").expect("file");
+    let policy = policy_for(
+        vec![ws.clone()],
+        vec![protected_path(ws.join(nfc).join("locked"))],
+    );
+    for name in [nfd, nfc] {
+        let script = format!("echo x > '{name}/locked'");
+        let output = run_wrapped(&policy, &ws, "/bin/sh", &["-c", &script]).await;
+        assert!(!output.status.success(), "{name:?}: {output:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(ws.join(nfd).join("locked")).expect("read"),
+        "keep"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The macOS probe for the `.git` node: in a real repository the git directory cannot be moved
 /// away (its protected entries would go with it and a fresh `.git` could be planted).
 #[tokio::test]

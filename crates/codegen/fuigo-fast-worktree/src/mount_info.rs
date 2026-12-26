@@ -285,10 +285,11 @@ pub(crate) fn extract_option(options: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Unescape octal escapes in mountinfo fields (e.g., `\040` → space).
+/// Unescape octal escapes in mountinfo fields (e.g., `\040` → space). Works on bytes and decodes once at the end,
+/// so a UTF-8 path survives (decoding byte by byte would turn each byte of `é` into its own character).
 fn unescape_mountinfo(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
     let bytes = s.as_bytes();
+    let mut result = Vec::with_capacity(bytes.len());
     let mut i = 0;
 
     while i < bytes.len() {
@@ -296,18 +297,18 @@ fn unescape_mountinfo(s: &str) -> String {
             let o1 = bytes[i + 1];
             let o2 = bytes[i + 2];
             let o3 = bytes[i + 3];
-            if o1.is_ascii_digit() && o2.is_ascii_digit() && o3.is_ascii_digit() {
-                let val = (o1 - b'0') * 64 + (o2 - b'0') * 8 + (o3 - b'0');
-                result.push(val as char);
+            if [o1, o2, o3].iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let val = ((o1 - b'0') << 6) | ((o2 - b'0') << 3) | (o3 - b'0');
+                result.push(val);
                 i += 4;
                 continue;
             }
         }
-        result.push(bytes[i] as char);
+        result.push(bytes[i]);
         i += 1;
     }
 
-    result
+    String::from_utf8_lossy(&result).into_owned()
 }
 
 #[cfg(test)]
@@ -320,6 +321,17 @@ mod tests {
 42 22 0:38 / /workspace/repo rw,relatime shared:2 - overlay overlay rw,lowerdir=/var/lib/repo-fuse/instance/fuse-lower,upperdir=/var/lib/repo-fuse/instance/upper,workdir=/var/lib/repo-fuse/instance/work,index=on
 55 22 259:1 /btrfs-img /var/lib/repo-fuse/instance rw,relatime - btrfs /dev/loop0 rw,space_cache=v2,subvolid=256
 ";
+
+    #[test]
+    fn unescape_mountinfo_keeps_non_ascii_paths() {
+        assert_eq!(unescape_mountinfo("/mnt/caf\u{e9}"), "/mnt/caf\u{e9}");
+        assert_eq!(
+            unescape_mountinfo("/mnt/a\\040b/caf\u{e9}"),
+            "/mnt/a b/caf\u{e9}"
+        );
+        // An escaped UTF-8 byte pair (`é` = 0xC3 0xA9 = \303\251) decodes to the character.
+        assert_eq!(unescape_mountinfo("/mnt/caf\\303\\251"), "/mnt/caf\u{e9}");
+    }
 
     #[test]
     fn test_parse_mountinfo_entry_count() {

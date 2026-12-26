@@ -1,8 +1,6 @@
 //! ConversationRequest assembly — image compaction, pruning, repair, memory injection.
 
-use fuigo_sampling_types::{
-    ContentPart, ConversationItem, ConversationRequest, ToolSpec, TraceContext,
-};
+use fuigo_sampling_types::{ConversationItem, ConversationRequest, ToolSpec, TraceContext};
 
 use super::ChatStateActor;
 use crate::events::ChatStateEvent;
@@ -60,8 +58,15 @@ impl ChatStateActor {
             }
             self.rebase_turn_capture_offset();
         }
+        // The tool definitions travel in the same body as the conversation, so they come off the budget.
+        let tool_bytes: usize = tool_definitions
+            .iter()
+            .map(|tool| serde_json::to_vec(tool).map_or(0, |bytes| bytes.len() + 1))
+            .sum();
         let (trigger_bytes, reclaim_target_bytes) =
             image_budget_limits(self.state.sampling_config.max_request_bytes);
+        let trigger_bytes = trigger_bytes.saturating_sub(tool_bytes);
+        let reclaim_target_bytes = reclaim_target_bytes.saturating_sub(tool_bytes);
         let budgeted = apply_image_budget_with_limits(
             self.state.conversation.clone(),
             trigger_bytes,
@@ -89,10 +94,11 @@ impl ChatStateActor {
         // Decided from the untrimmed request alone: the size a reply reports is that of the trimmed one, which fits again,
         // so going by it switched trimming off and on between requests. Nothing is stored, so a session resumed in a new
         // process decides the same, and compaction, a rewind or a larger window end it by themselves.
-        if should_prune(
-            super::state::estimate_request_tokens(&self.state.conversation, &tool_definitions),
-            self.state.sampling_config.context_window,
-        ) {
+        let request_tokens =
+            super::state::estimate_request_tokens(&self.state.conversation, &tool_definitions);
+        if should_prune(request_tokens, self.state.sampling_config.context_window)
+            || should_prune_for_bytes(request_tokens, self.state.sampling_config.max_request_bytes)
+        {
             let limits = stepped_limits(&self.pruning_config, &items);
             prune_conversation(&mut items, &limits);
         }
@@ -121,6 +127,8 @@ impl ChatStateActor {
             x_fuigo_session_id: None,
             x_fuigo_turn_idx: None,
             x_fuigo_transient_retry: None,
+            prior_sends: 0,
+            first_send_at: None,
             x_fuigo_agent_id: None,
             x_fuigo_deployment_id: None,
             x_fuigo_user_id: None,
@@ -148,10 +156,7 @@ const PRUNE_STEP_TURNS: usize = 5;
 
 /// `config` with the turns since the trimming edge last moved added to every age limit. The only edge there is: requests,
 /// the retained history and a restored session all clear at it, so none of them moves the prefix of another.
-pub(super) fn stepped_limits(
-    config: &PruningConfig,
-    conversation: &[ConversationItem],
-) -> PruningConfig {
+pub fn stepped_limits(config: &PruningConfig, conversation: &[ConversationItem]) -> PruningConfig {
     let shift = conversation
         .iter()
         .filter(|item| starts_prune_turn(item))
@@ -167,30 +172,35 @@ pub(super) fn stepped_limits(
 /// Check whether pruning should run based on context utilization.
 ///
 /// Returns `true` when `total_tokens` (of the untrimmed request) exceeds 50% of `context_window`.
-pub(crate) fn should_prune(total_tokens: u64, context_window: std::num::NonZeroU64) -> bool {
+pub fn should_prune(total_tokens: u64, context_window: std::num::NonZeroU64) -> bool {
     total_tokens > context_window.get() / 2
 }
 
-/// Whether an item starts a prompt turn.
+/// Check whether pruning should run because the request nears the host's body cap.
 ///
-/// The runtime pushes `User` items in the middle of a turn too (a reminder per tool batch, hook feedback, a recovery or
-/// length continuation, a message from a parent or a peer, held wake-ups, ...). Counting them would age a turn's own tool
-/// results within a single prompt; that rewrites the cached prefix and takes away what the model still needs. The reason
-/// alone cannot tell: a parent's message or a finished task may open a turn or land in one. Only the turn pipeline sets
-/// [`UserItem::prompt_index`], so a runtime item counts when it carries that. One from before the field existed does not.
-///
-/// [`UserItem::prompt_index`]: fuigo_sampling_types::UserItem::prompt_index
-fn starts_prune_turn(item: &ConversationItem) -> bool {
-    let ConversationItem::User(user) = item else {
-        return false;
-    };
-    // Reminders persisted before `synthetic_reason` existed carry only the tag
-    let tagged = || {
-        user.content.iter().any(|part| {
-            matches!(part, ContentPart::Text { text } if text.trim_start().starts_with("<system-reminder>"))
-        })
-    };
-    user.prompt_index.is_some() || (user.synthetic_reason.is_none() && !tagged())
+/// The same half-way rule as [`should_prune`], on the bytes the token estimate stands for (text, tool results and tool
+/// definitions; images count by [`crate::image_budget`]). Without a cap there is nothing to trim for.
+pub fn should_prune_for_bytes(
+    total_tokens: u64,
+    max_request_bytes: Option<std::num::NonZeroU64>,
+) -> bool {
+    max_request_bytes
+        .is_some_and(|cap| fuigo_token_estimation::estimate_chars(total_tokens) > cap.get() / 2)
+}
+
+/// Bytes of a request that compaction can shrink (messages, tool results) plus the fixed parts (system prompt, tool
+/// definitions), on the same estimate as [`should_prune_for_bytes`]. Pictures are left out: the picture budget handles them.
+pub fn estimate_text_request_bytes(items: &[ConversationItem], tools: &[ToolSpec]) -> u64 {
+    let images = crate::image_budget::inline_image_count(items) as u64;
+    fuigo_token_estimation::estimate_chars(
+        super::state::estimate_request_tokens(items, tools)
+            .saturating_sub(fuigo_token_estimation::estimate_image_tokens(images)),
+    )
+}
+
+/// See [`ConversationItem::starts_prompt_turn`].
+pub fn starts_prune_turn(item: &ConversationItem) -> bool {
+    item.starts_prompt_turn()
 }
 
 /// Prune old, large tool results from the conversation in place.
@@ -329,6 +339,15 @@ fn safe_char_slice_tail(s: &str, count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_prune_for_bytes_gating() {
+        use std::num::NonZeroU64;
+        let cap = NonZeroU64::new(200_000);
+        assert!(!should_prune_for_bytes(1_000_000, None));
+        assert!(!should_prune_for_bytes(20_000, cap)); // 80 KB of 200 KB
+        assert!(should_prune_for_bytes(30_000, cap)); // 120 KB
+    }
 
     #[test]
     fn should_prune_gating() {

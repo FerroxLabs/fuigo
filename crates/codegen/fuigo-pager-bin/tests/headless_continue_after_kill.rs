@@ -19,7 +19,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use fuigo_test_support::{MockInferenceServer, TestSandbox};
+use fuigo_test_support::{
+    InferenceEndpoint, InferenceRequestMatcher, MockInferenceServer, ScriptedResponse, TestSandbox,
+    sse,
+};
 
 /// `InterruptedTurn::model_reminder`: what the next request must carry once the lost turn is recovered.
 const REMINDER: &str = "The previous turn was interrupted";
@@ -367,7 +370,7 @@ async fn a_live_recoverer_elsewhere_bounds_the_load_then_releases_it() {
     .unwrap();
 }
 
-/// Astra r1 HIGH: a session whose log holds a background task with no completion (its process died with the
+/// A session whose log holds a background task with no completion (its process died with the
 /// session) gets a synthetic `task_completed` on load. The no-replay load must not wait for the headless client to
 /// handle it, or `--continue -p` hangs exactly as the marker did. Present in 1.0.20 too.
 /// Mutant discriminated: awaiting the reconciliation completions under `no_replay`.
@@ -415,6 +418,90 @@ async fn continue_with_a_stale_background_task_runs() {
             "stdout:\n{}\nstderr:\n{}",
             out.stdout,
             out.stderr
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// A command that was running when its process was killed did start, so the model must not be told that the user
+/// cancelled it or that it never ran.
+/// Mutant discriminated: repairing the loaded history only inside the chat state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_lost_with_its_process_is_not_reported_as_cancelled() {
+    let server = MockInferenceServer::start()
+        .await
+        .expect("start the mock inference server");
+    server.preset_allow_access();
+    let sandbox = TestSandbox::builder().git().mock_url(server.url()).build();
+    tokio::task::spawn_blocking(move || {
+        let args = serde_json::json!({
+            "command": "touch started; sleep 600",
+            "description": "a long command",
+        })
+        .to_string();
+        let _calls = [
+            (
+                InferenceEndpoint::Responses,
+                sse::responses_api_reasoning_then_tool_call_events(
+                    "",
+                    "call-lost",
+                    "run_terminal_command",
+                    &args,
+                    "test-model",
+                ),
+            ),
+            (
+                InferenceEndpoint::ChatCompletions,
+                sse::chat_completions_reasoning_then_tool_call_events(
+                    "",
+                    "call-lost",
+                    "run_terminal_command",
+                    &args,
+                    "test-model",
+                ),
+            ),
+        ]
+        .map(|(endpoint, events)| {
+            server.expect_response(
+                format!("{endpoint:?}"),
+                InferenceRequestMatcher::foreground(endpoint),
+                ScriptedResponse::sse(events),
+            )
+        });
+        let mut guard = GroupGuard(spawn(
+            &sandbox,
+            &[
+                "-p",
+                "first",
+                "--trust",
+                "--yolo",
+                "--output-format",
+                "json",
+            ],
+        ));
+        let started = sandbox.workspace().join("started");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "the command never started");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        kill_group(&mut guard.0);
+
+        let before = server.request_bodies().len();
+        let out = run(&sandbox, &CONTINUE, Duration::from_secs(45));
+        assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+        let sent: String = server.request_bodies()[before..]
+            .iter()
+            .map(|body| body.to_string())
+            .collect();
+        assert!(
+            sent.contains("No result was recorded for tool `run_terminal_command`"),
+            "the model is told the outcome is unknown:\n{sent}"
+        );
+        assert!(
+            !sent.contains("Tool execution was cancelled by the user"),
+            "nobody cancelled it:\n{sent}"
         );
     })
     .await

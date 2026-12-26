@@ -93,10 +93,11 @@ pub mod repo_exec;
 pub mod runtime;
 pub use repo_exec::{
     RepoExecJudge, RepoUntrusted, WorktreeCreation, begin_worktree_creation, direnv_command_in,
-    git_command_at_in, git_command_for_worktree, git_command_global, git_command_in,
-    git_command_locking_for_worktree, git_command_locking_in, git_command_locking_user_invoked,
-    git_command_user_invoked, install_repo_exec_judge, jj_command_in, repo_exec_allowed,
-    repo_exec_judge_installed, worktree_creation_source,
+    git_command_at_in, git_command_delete_refs_in, git_command_for_worktree, git_command_global,
+    git_command_in, git_command_locking_for_worktree, git_command_locking_in,
+    git_command_locking_user_invoked, git_command_plugins_in, git_command_user_invoked,
+    install_repo_exec_judge, jj_command_in, repo_exec_allowed, repo_exec_judge_installed,
+    worktree_creation_source,
 };
 
 /// Win32 `CreateProcess` creation-flag values, spelled out so a spawn policy can
@@ -1238,19 +1239,19 @@ pub fn remove_fuigo_owned_secrets_tokio(cmd: &mut tokio::process::Command) {
 /// are still taken. Prefer this for readers (`status`, `cat-file`, `rev-parse`).
 #[cfg(any(test, feature = "unjudged-repo-exec"))]
 pub fn git_command() -> std::process::Command {
-    git_command_reader_unjudged()
+    repo_exec::limited(git_command_reader_unjudged())
 }
 
 /// Like [`git_command`], but omits `--no-optional-locks` (test builds only; see [`git_command_locking_in`]).
 #[cfg(any(test, feature = "unjudged-repo-exec"))]
 pub fn git_command_locking() -> std::process::Command {
-    git_command_locking_unjudged()
+    repo_exec::limited(git_command_locking_unjudged())
 }
 
 /// Like [`git_command`], but runs the git at `program` (test builds only; see [`git_command_at_in`]).
 #[cfg(any(test, feature = "unjudged-repo-exec"))]
 pub fn git_command_at(program: &std::path::Path) -> std::process::Command {
-    git_command_at_unjudged(program)
+    repo_exec::limited(git_command_at_unjudged(program))
 }
 
 /// The reader git command every builder starts from (`--no-optional-locks`); never handed out unjudged in production.

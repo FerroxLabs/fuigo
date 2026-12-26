@@ -28,9 +28,9 @@ use fuigo_sampling_types::{
 };
 use fuigo_test_support::{SseEvent, sse};
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Mock server harness
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 struct MockServer {
     addr: SocketAddr,
@@ -63,9 +63,9 @@ impl MockServer {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Config + request helpers
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 fn test_config(base_url: String, model: &str) -> SamplerConfig {
     SamplerConfig {
@@ -106,6 +106,7 @@ fn test_config(base_url: String, model: &str) -> SamplerConfig {
         subscription_resolver: None,
         header_injector: None,
         dispatch_gate: None,
+        stated_wait_cap: None,
         mtls_cert_dir: None,
         prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
@@ -126,9 +127,9 @@ fn user_request(text: &str) -> ConversationRequest {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // SSE generators
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Render test-helper [`SseEvent`]s (optional `event:` name and `data:`) as axum SSE events for this file's router-based harness.
 fn sse_events_to_axum(events: Vec<SseEvent>) -> Vec<Event> {
@@ -159,9 +160,9 @@ fn text_chunk_event(content: &str, finish: bool) -> Event {
     Event::default().data(chunk.to_string())
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Actor lifecycle
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_then_active_count_zero_then_cancel_unknown_is_noop() {
@@ -173,9 +174,9 @@ async fn spawn_then_active_count_zero_then_cancel_unknown_is_noop() {
     assert_eq!(handle.active_count().await, 0);
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Submit + event flow
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submit_emits_started_first_token_channel_completed() {
@@ -199,10 +200,16 @@ async fn submit_emits_started_first_token_channel_completed() {
     let events = drain_until_terminal(&mut event_rx, Duration::from_secs(5)).await;
     server.shutdown();
 
+    // The marker leaves with the request, before any reply; the next event opens the reply
     assert!(
-        matches!(events[0], SamplingEvent::StreamStarted { .. }),
-        "a submit's first event must be StreamStarted, got {:?}",
+        matches!(&events[0], SamplingEvent::AttemptAccounting { accounting, .. } if accounting.unknown_liability),
+        "the first event must mark the sent request, got {:?}",
         events[0]
+    );
+    assert!(
+        matches!(events[1], SamplingEvent::StreamStarted { .. }),
+        "the reply must open with StreamStarted, got {:?}",
+        events[1]
     );
     assert!(
         events
@@ -240,9 +247,67 @@ async fn submit_emits_started_first_token_channel_completed() {
     }
 }
 
-// ---------------------------------------------------------------------------
+/// Whether the last accounting of a single attempt against `base_url` says it may have been charged.
+async fn may_be_charged(base_url: String, cancel_when: Option<oneshot::Receiver<()>>) -> bool {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut cfg = test_config(base_url, "test-model");
+    cfg.max_retries = Some(0);
+    let handle = SamplerActor::spawn(cfg, RetryPolicy::default(), event_tx);
+    let rid = RequestId::from("req-1");
+    handle.submit(rid.clone(), user_request("hi"));
+    if let Some(reached) = cancel_when {
+        reached.await.unwrap();
+        handle.cancel(rid);
+    }
+    let events = drain_until_terminal(&mut event_rx, Duration::from_secs(10)).await;
+    assert!(
+        matches!(events.last(), Some(SamplingEvent::Failed { .. })),
+        "{events:?}"
+    );
+    let accounting = events.iter().rev().find_map(|e| match e {
+        SamplingEvent::AttemptAccounting { accounting, .. } => Some(accounting),
+        _ => None,
+    });
+    accounting.expect("accounting").unknown_liability
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_was_sent_and_not_refused_may_be_charged() {
+    for status in [401, 403, 429, 503] {
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move { (status, "{}") }),
+        );
+        let server = MockServer::spawn(app).await;
+        assert!(!may_be_charged(server.base_url(), None).await, "{status}");
+        server.shutdown();
+    }
+    let nobody = fuigo_test_support::refused_loopback_url();
+    assert!(!may_be_charged(nobody, None).await, "no connection");
+
+    // Reads the request, then closes without an answer; or holds the connection until the request is cancelled
+    for cancel in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (reached_tx, reached) = oneshot::channel();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
+            let _ = reached_tx.send(());
+            if cancel {
+                std::future::pending::<()>().await;
+            }
+        });
+        let charged = may_be_charged(url, cancel.then_some(reached)).await;
+        assert!(charged, "no answer, cancelled: {cancel}");
+    }
+}
+
+// ------------------------------------------------------------------------
 // submit_and_collect
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submit_and_collect_returns_response() {
@@ -272,9 +337,9 @@ async fn submit_and_collect_returns_response() {
     assert_eq!(a.content.as_ref(), "collected response");
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Cancellation
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_in_flight_request_terminates_task() {
@@ -327,9 +392,9 @@ async fn cancel_in_flight_request_terminates_task() {
     server.shutdown();
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Concurrent requests
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_concurrent_requests_complete_with_correct_request_ids() {
@@ -385,9 +450,9 @@ async fn two_concurrent_requests_complete_with_correct_request_ids() {
     server.shutdown();
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Retry on transient transport error
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retries_on_500_then_succeeds() {
@@ -521,6 +586,73 @@ async fn invalid_image_code_strips_and_retries() {
     assert!(
         !bodies[1].contains(IMAGE_URI),
         "strip-retry must not resend the image"
+    );
+}
+
+/// A 413 leaves out the oldest picture only, as many as needed, and the newer ones are sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_large_413_strips_only_the_oldest_images_needed() {
+    let uri = |c: char| format!("data:image/png;base64,{}", c.to_string().repeat(2000));
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let bodies_handler = Arc::clone(&bodies);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let bodies = Arc::clone(&bodies_handler);
+            async move {
+                let n = {
+                    let mut b = bodies.lock().unwrap();
+                    b.push(body);
+                    b.len()
+                };
+                if n == 1 {
+                    Err::<Sse<_>, (StatusCode, String)>((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        json!({"error": "request entity too large"}).to_string(),
+                    ))
+                } else {
+                    let events = sse::chat_completion_events("recovered", "test-model");
+                    Ok(Sse::new(stream::iter(
+                        events.into_iter().map(Ok::<_, std::convert::Infallible>),
+                    )))
+                }
+            }
+        }),
+    );
+    let server = MockServer::spawn(app).await;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut config = test_config(server.base_url(), "test-model");
+    config.max_request_bytes = std::num::NonZeroU64::new(5_000);
+    let handle = SamplerActor::spawn(config, RetryPolicy::default(), event_tx);
+
+    let mut request = user_request("first");
+    for c in ['a', 'b', 'c'] {
+        let mut user = ConversationItem::user("look");
+        user.add_image(uri(c));
+        request.items.push(user);
+    }
+    handle.submit(RequestId::from("req-413-oldest"), request);
+
+    let events = drain_until_terminal(&mut event_rx, Duration::from_secs(15)).await;
+    server.shutdown();
+
+    assert!(
+        events.iter().any(|e| matches!(e,
+            SamplingEvent::ImagesStripped { stripped_urls, .. }
+                if stripped_urls.len() == 1 && stripped_urls[0].as_ref() == uri('a'))),
+        "expected only the oldest image stripped, got {events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(SamplingEvent::Completed { .. })
+    ));
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(!bodies[1].contains(&uri('a')));
+    assert!(bodies[1].contains(&uri('b')) && bodies[1].contains(&uri('c')));
+    assert!(
+        bodies[1].contains("image removed"),
+        "the model is told a picture was left out"
     );
 }
 
@@ -891,9 +1023,9 @@ async fn connect_failure_does_not_emit_images_stripped() {
     );
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Rate limit exhausts threshold
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limit_exhausts_at_threshold_and_yields_failed() {
@@ -1075,9 +1207,9 @@ async fn u38_f6_a_failed_request_reports_every_wire_attempt() {
     assert_eq!(collected.attempts, 3);
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Auth error -> EmitToSession (immediate)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_401_emits_failed_immediately_no_retry() {
@@ -1126,9 +1258,9 @@ async fn auth_401_emits_failed_immediately_no_retry() {
     assert_eq!(counter.load(Ordering::SeqCst), 1, "no retries on 401");
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Anthropic Messages API: refusal stop_reason + mid-stream parse failure
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 fn messages_config(base_url: String) -> SamplerConfig {
     let mut cfg = test_config(base_url, "messages-compatible-model");
@@ -1288,9 +1420,9 @@ async fn messages_unparseable_event_is_fatal_without_retry() {
     assert_eq!(counter.load(Ordering::SeqCst), 1, "exactly one attempt");
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // UpdateConfig invalidates cache + applies to subsequent requests
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_config_changes_subsequent_request_model() {
@@ -1344,9 +1476,9 @@ async fn update_config_changes_subsequent_request_model() {
     );
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Responses doom-loop check signals
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 fn responses_config(base_url: String, doom_loop: Option<DoomLoopRecoveryPolicy>) -> SamplerConfig {
     let mut cfg = test_config(base_url, "test-model");
@@ -1558,9 +1690,9 @@ async fn responses_doom_loop_does_not_resample_after_output_when_retry_only_befo
     );
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Helpers for draining the event channel
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// A reasoning model that streams only reasoning (no text, no tool call) on every attempt.
 /// On the default budget this used to resend the byte-identical request 14 more times over ~5 minutes; it must now fail within seconds.
@@ -1850,9 +1982,9 @@ async fn await_event_matching(
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // P189 round 4 (M3): admission at the single dispatch point
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// A gate the test opens and closes, standing in for a session park.
 struct TestGate(tokio::sync::watch::Receiver<bool>);
@@ -2026,7 +2158,7 @@ impl fuigo_sampling_types::ExecutionAdmission for CountingAdmission {
     }
 }
 
-/// Grok r4 #7: a call held at the dispatch gate is not admitted yet, and one cancelled there never is: no call
+/// A call held at the dispatch gate is not admitted yet, and one cancelled there never is: no call
 /// slot is consumed by a cancel while parked. Admission happens once, after the gate opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_waiting_at_the_gate_is_not_admitted_until_it_dispatches() {
@@ -2127,7 +2259,7 @@ impl fuigo_sampling_types::ExecutionAdmission for SlowAdmission {
     }
 }
 
-/// Opus r1 #1: a call inside the durable admission write while the gate closes sends NOTHING until the gate
+/// A call inside the durable admission write while the gate closes sends NOTHING until the gate
 /// reopens (the gate is awaited again after `admit`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_inside_the_admission_write_when_the_gate_closes_sends_nothing() {
@@ -2201,9 +2333,9 @@ async fn a_call_cancelled_at_the_second_gate_refunds_its_slot() {
     );
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Think-only replies (ollama qwen3:8b, canary b20-12 / b20-15)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Captured from ollama: `reasoning` deltas only, then `finish_reason: "stop"`, no content, no tool calls.
 const B20_12: [&str; 3] = [
@@ -3046,9 +3178,9 @@ async fn empty_reasoning_content_does_not_hide_reasoning() {
     ));
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // FUIGO_MAX_RETRIES from the process env (Murage pins 3 on every bot turn)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 const MAX_RETRIES_ENV_CHILD: &str = "FUIGO_SAMPLER_MAX_RETRIES_ENV_CHILD";
 
@@ -3281,5 +3413,44 @@ async fn a_fixed_seed_backend_gets_a_different_request_on_every_think_only_resen
             assert_eq!(response.assistant().expect("assistant").tool_calls.len(), 2);
         }
         other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+/// Sends an earlier submission of the same model call already made count against `max_retries`: the turn loop's resubmits
+/// cannot multiply the budget. With a budget of 3, a call that already sent 2 gets one more send; one that sent 1 gets two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn earlier_sends_of_the_same_model_call_count_against_the_budget() {
+    for (prior_sends, expected) in [(2u32, 1u32), (1, 2)] {
+        let counter = Arc::new(AtomicU32::new(0));
+        let counter_handler = Arc::clone(&counter);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = Arc::clone(&counter_handler);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": { "message": "router down" } }).to_string(),
+                    )
+                }
+            }),
+        );
+        let server = MockServer::spawn(app).await;
+        let mut config = think_only_config(server.base_url());
+        config.max_retries = Some(3);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let handle = SamplerActor::spawn(config, RetryPolicy::default(), event_tx);
+        let mut request = user_request("hi");
+        request.prior_sends = prior_sends;
+        handle.submit(RequestId::from("req-prior-sends"), request);
+        let events = drain_until_terminal(&mut event_rx, Duration::from_secs(30)).await;
+        server.shutdown();
+        assert!(matches!(events.last(), Some(SamplingEvent::Failed { .. })));
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            expected,
+            "prior_sends={prior_sends}"
+        );
     }
 }

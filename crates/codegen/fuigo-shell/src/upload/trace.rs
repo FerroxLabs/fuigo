@@ -279,7 +279,7 @@ pub(crate) fn strip_url_credentials(url_str: &str) -> String {
 pub(crate) async fn resolve_git_repo_info(cwd: &str) -> (Option<String>, Option<String>) {
     let cwd = cwd.to_owned();
     tokio::task::spawn_blocking(move || {
-        let repo = git2::Repository::discover(&cwd).ok()?;
+        let repo = git2::Repository::discover(fuigo_paths::path_from_key(&cwd)).ok()?;
         let repo_root = repo.workdir().map(|p| p.to_string_lossy().to_string());
         let remote_url = repo
             .find_remote("origin")
@@ -293,7 +293,7 @@ pub(crate) async fn resolve_git_repo_info(cwd: &str) -> (Option<String>, Option<
     .unwrap_or((None, None))
 }
 fn classify_workspace(cwd: &str) -> String {
-    let path = std::path::Path::new(cwd);
+    let path: &std::path::Path = &fuigo_paths::path_from_key(cwd);
     if path.ancestors().any(|p| p.join(".git").exists()) {
         "git".to_owned()
     } else if fuigo_file_utils::workspace_classifier::is_project_dir(path) {
@@ -1159,7 +1159,7 @@ impl TraceExportSource for DynamicResolver {
         failed_bearer: Option<&str>,
         timeout: std::time::Duration,
     ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>>> {
-        // P149 (Astra r1): a refused token endpoint (TokenEndpointRefused) is a verdict that ages out and keeps the
+        // P149: a refused token endpoint (TokenEndpointRefused) is a verdict that ages out and keeps the
         // stored sign-in; the queue waits it out as it did when the refusal was transient, instead of dropping work.
         if let Some(verdict) = self.auth_manager.permanent_failure()
             && !matches!(
@@ -2170,7 +2170,7 @@ pub(crate) mod tests {
             other => panic!("expected Proxy, got {:?}", other),
         }
     }
-    /// P149 (Astra r1 regression): a refused token endpoint is now a permanent verdict, but one that keeps the stored
+    /// P149: a refused token endpoint is now a permanent verdict, but one that keeps the stored
     /// sign-in and ages out, so the upload queue still waits for recovery instead of dropping the artifact; a
     /// verdict that needs a sign-in still stops it at once.
     #[test]

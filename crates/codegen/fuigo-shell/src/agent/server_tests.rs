@@ -6,7 +6,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::{AgentSlot, BootSlotGuard, fail_boot, reclaim_abandoned_boot};
+use super::{
+    AgentConfig, AgentSlot, BootSlotGuard, ServerState, ensure_persistent_agent, fail_boot,
+    persistent_agent_thread, reclaim_abandoned_boot,
+};
 
 fn booting(boot_id: u64) -> (tokio::sync::watch::Sender<()>, AgentSlot) {
     let (boot_tx, boot_rx) = tokio::sync::watch::channel(());
@@ -295,4 +298,46 @@ fn connection_handler_uses_a_bounded_inbound_queue() {
     );
     assert!(body.contains("mpsc::channel::<String>(INBOUND_QUEUE_DEPTH)"));
     assert!(!body.contains("to_agent_tx.send(trimmed.to_string()).is_err()"));
+}
+
+/// A client that leaves during the boot, or a server that stops, ends the agent thread: it neither panics nor hangs.
+#[test]
+fn a_cancelled_boot_ends_the_agent_thread() {
+    let server = tokio::runtime::Runtime::new().unwrap();
+    let handle = server.handle().clone();
+    let boot = || {
+        let (_conn_tx, conn_rx) = mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        drop(ready_rx);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = handle.clone();
+        std::thread::spawn(move || {
+            let ended = persistent_agent_thread(AgentConfig::default(), conn_rx, ready_tx, server);
+            let _ = done_tx.send(ended.map_err(|e| e.kind()));
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the agent thread must end without a panic")
+    };
+    assert_eq!(boot(), Ok(()));
+    drop(server);
+    assert_eq!(boot(), Err(std::io::ErrorKind::Interrupted));
+}
+
+/// A start that never runs (the server stops first, or the OS refuses the thread) is dropped on an async thread.
+#[tokio::test]
+async fn a_start_that_never_runs_fails_the_boot() {
+    let (starts, mut to_start) = mpsc::unbounded_channel();
+    let state = ServerState {
+        agent_config: AgentConfig::default(),
+        secret: String::new(),
+        agent_slot: tokio::sync::Mutex::new(AgentSlot::Down),
+        boot_gen: Default::default(),
+        starts,
+    };
+    let (agent, ()) = tokio::join!(ensure_persistent_agent(&state), async {
+        drop(to_start.recv().await.expect("a queued start"));
+    });
+    assert!(agent.is_none());
+    assert!(matches!(*state.agent_slot.lock().await, AgentSlot::Down));
 }

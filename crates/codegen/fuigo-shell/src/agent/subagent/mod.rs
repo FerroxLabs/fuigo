@@ -58,7 +58,9 @@ pub(crate) use child_runtime::{
     ShellChildRuntime, UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT, UnpromotedResourceFate,
     await_session_thread_exit,
 };
-pub(crate) use handle_request::{HOOK_AGENT_TYPE, run_shell_child};
+pub(crate) use handle_request::{
+    HOOK_AGENT_TYPE, expect_start_context, run_shell_child, take_start_context,
+};
 pub(crate) use prompt_turn_receipt::PromptTurnReceipt;
 /// Clamp for a resolved sampling-limit override; `Semaphore::new` panics past `Semaphore::MAX_PERMITS`.
 /// See [`SubagentsConfig::resolve_sampling_limit`].
@@ -780,6 +782,7 @@ async fn read_parent_sampling_config(
                 subscription: None,
                 subscription_resolver: None,
                 header_injector: ctx.sampling_config.header_injector.clone(),
+                stated_wait_cap: None,
                 dispatch_gate: None,
                 mtls_cert_dir: cfg.mtls_cert_dir,
                 prompt_cache_ttl: cfg.prompt_cache_ttl,
@@ -1270,7 +1273,7 @@ async fn bootstrap_initial_context(
         };
         return match copy_result {
             Ok(result) => {
-                let conversation =
+                let mut conversation =
                     match storage.load_chat_history_from_dir(child_session_dir, child_writer) {
                         Ok(items) if !items.is_empty() => items,
                         Ok(_) => {
@@ -1286,6 +1289,11 @@ async fn bootstrap_initial_context(
                             ));
                         }
                     };
+                // A resumed child's calls without a result were lost with the process that ended; nobody knows whether they ran.
+                fuigo_sampling_types::repair_dangling_tool_calls(
+                    &mut conversation,
+                    fuigo_sampling_types::DanglingToolCallReason::ProcessEnded,
+                );
                 let estimated_tokens =
                     fuigo_chat_state::estimate_conversation_tokens(&conversation);
                 let context_window = window.context_window;
@@ -1487,10 +1495,7 @@ fn resolve_task_cwd(cwd: &str, parent_cwd: &Path) -> String {
         return cwd.to_owned();
     }
     let joined = parent_cwd.join(path);
-    dunce::canonicalize(&joined)
-        .unwrap_or(joined)
-        .to_string_lossy()
-        .into_owned()
+    fuigo_paths::path_key(&dunce::canonicalize(&joined).unwrap_or(joined))
 }
 
 /// Resolve the effective working directory for a child session.
@@ -1504,7 +1509,11 @@ fn resolve_child_cwd(
 ) -> PathBuf {
     worktree_path
         .map(Path::to_path_buf)
-        .or_else(|| override_cwd.filter(|s| !s.is_empty()).map(PathBuf::from))
+        .or_else(|| {
+            override_cwd
+                .filter(|s| !s.is_empty())
+                .map(fuigo_paths::path_from_key)
+        })
         .unwrap_or_else(|| parent_cwd.to_path_buf())
 }
 /// The cwd a resumed child inherits from its source subagent, or `None` when there is nothing to inherit (the caller falls back to the parent cwd).
@@ -1517,7 +1526,7 @@ fn resume_inherited_cwd(source: Option<&ResumeSourceData>) -> Option<&str> {
     if source.worktree_path.is_some() || source.child_cwd.is_empty() {
         return None;
     }
-    if !Path::new(&source.child_cwd).is_dir() {
+    if !fuigo_paths::path_from_key(&source.child_cwd).is_dir() {
         tracing::warn!(
             source_subagent_id = %source.subagent_id,
             child_cwd = %source.child_cwd,
@@ -1545,7 +1554,7 @@ fn durable_resume_source_for(
 ) -> Option<(SubagentResumeSource, bool)> {
     let parent_info = SessionInfo {
         id: acp::SessionId::new(parent_session_id),
-        cwd: parent_cwd.to_string_lossy().into_owned(),
+        cwd: fuigo_paths::path_key(parent_cwd),
     };
     let meta_path = session::persistence::session_dir(&parent_info)
         .join("subagents")
@@ -1691,7 +1700,7 @@ pub(crate) async fn list_parent_skills(
     parent_plugin_registry: Option<&fuigo_agent::plugins::PluginRegistry>,
     parent_compat: fuigo_tools::types::compat::CompatConfig,
 ) -> Vec<fuigo_tools::implementations::skills::types::SkillInfo> {
-    let parent_cwd_str = parent_cwd.to_string_lossy().to_string();
+    let parent_cwd_str = fuigo_paths::path_key(parent_cwd);
     fuigo_agent::prompt::skills::list_skills_with_plugins(
         Some(&parent_cwd_str),
         parent_skills_config,
@@ -1895,8 +1904,10 @@ fn resolve_subagent_max_turns(
     }
 }
 /// A missing meta field cannot give the snapshotter or either deleter authority.
-fn keep_hook_worktree(path: &Path) -> bool {
-    match crate::session::worktree::open_db().and_then(|db| db.hook_path(path)) {
+async fn keep_hook_worktree(path: &Path) -> bool {
+    use crate::session::worktree::{on_agent_pool, open_db};
+    let path = path.to_path_buf();
+    match on_agent_pool(move || open_db()?.hook_path(&path)).await {
         Ok(owner) => owner.is_some(),
         Err(error) => {
             tracing::warn!(%error, "could not check worktree ownership; keeping folder");
@@ -1930,7 +1941,7 @@ fn resume_worktree_action(dir_exists: bool, snapshot_ref: Option<&str>) -> Resum
 fn parent_source_cwd(ctx: &SubagentSpawnContext) -> std::path::PathBuf {
     ctx.parent_session_info
         .as_ref()
-        .map(|i| std::path::PathBuf::from(&i.cwd))
+        .map(|i| i.cwd_path())
         .unwrap_or_else(|| std::path::PathBuf::from(&ctx.parent_cwd))
 }
 /// Effective permission mode for a spawned subagent.
@@ -1951,7 +1962,7 @@ fn resolve_subagent_permission_mode(
     requested
 }
 /// The notice shown when a subagent definition runs with always-approve while the parent session still asks
-/// (audit S7-F8). The definition's `permissionMode: bypassPermissions` is honoured, as agent files of this format
+/// . The definition's `permissionMode: bypassPermissions` is honoured, as agent files of this format
 /// expect, so this only tells the user; `None` when the parent already approves everything or the child does not
 /// bypass.
 fn subagent_bypass_notice(
@@ -2215,7 +2226,7 @@ async fn cancel_pending_shell_child(
     workspace_ops.end_local_session(child_session_id.0.as_ref());
     if worktree_freshly_created
         && let Some(wt_path) = worktree_path
-        && !keep_hook_worktree(wt_path)
+        && !keep_hook_worktree(wt_path).await
         && let Err(e) = crate::session::worktree::remove_subagent_worktree(wt_path).await
     {
         tracing::warn!(
@@ -2538,7 +2549,7 @@ impl SubagentSessionMetadata {
     }
 }
 /// Where a subagent's records in its parent's folder (`<parent>/subagents/<id>/`: `meta.json`, `output.json`) are
-/// written (design F5 §5.5, Fable M3). Never by path:
+/// written (design F5 §5.5). Never by path:
 ///
 /// - through the parent session's own writer, carried on the spawn envelope, when its id is the request's parent session
 ///   id (the clone drops with the last record write of the run);
@@ -3206,7 +3217,7 @@ fn c3_parent(
     writer.append_sync("updates.jsonl", b"").unwrap();
     (tmp, dir, id, writer)
 }
-/// F5-C3 (design F5 §5.5, Fable M3): a record goes through the parent's writer, never by path. A writer that has let
+/// F5-C3 (design F5 §5.5): a record goes through the parent's writer, never by path. A writer that has let
 /// go of the folder for a delete writes nothing, where 1.0.40's by-path write recreated the deleted folder.
 #[test]
 fn c3_records_write_through_the_parent_writer_never_by_path() {

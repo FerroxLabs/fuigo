@@ -189,6 +189,12 @@ pub enum ChatStateCommand {
         cost_usd_ticks: Option<i64>,
     },
 
+    /// A main-loop model call that was cut (see `UsageLedger::record_cut_call`).
+    RecordCutModelCall {
+        model_id: Option<String>,
+        unrecorded: Option<fuigo_sampling_types::AttemptAccounting>,
+    },
+
     /// Subagent usage into session (and prompt when attributable). Replies when applied.
     RecordSubagentUsage {
         by_model: Vec<(String, crate::usage::UsageTotals)>,

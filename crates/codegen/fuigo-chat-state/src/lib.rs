@@ -38,6 +38,11 @@ pub mod usage;
 
 // Re-export main types for convenience
 pub use actor::ChatStateActor;
+/// The tool-result pruner's own rules, for callers that must know what the next request still carries.
+pub use actor::request_builder::{
+    estimate_text_request_bytes, should_prune, should_prune_for_bytes, starts_prune_turn,
+    stepped_limits,
+};
 pub use actor::state::{
     estimate_conversation_tokens, estimate_item_tokens, estimate_messages_tokens,
     estimate_request_tokens, estimate_system_message_tokens, estimate_tool_definition_tokens,

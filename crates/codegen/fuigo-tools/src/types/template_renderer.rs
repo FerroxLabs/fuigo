@@ -385,7 +385,39 @@ impl TemplateRenderer {
         if !template.contains("${{") && !template.contains("${%") {
             return Ok(template.to_string());
         }
-        // Merge: start with renderer context, overlay caller placeholders.
+        let env = make_desc_env();
+        env.render_str(template, self.merged_context(placeholders))
+            .map_err(|source| TemplateRenderError {
+                template: template.to_string(),
+                source,
+            })
+    }
+
+    /// [`Self::render_with_extra`] for user-written text, which may hold another tool's `${{ }}` (GitHub Actions).
+    /// `None` when it fails to render or names a variable neither side defines: use the text as written.
+    pub fn render_user_text(
+        &self,
+        template: &str,
+        placeholders: &serde_json::Value,
+    ) -> Option<String> {
+        let rendered = self.render_with_extra(template, placeholders).ok()?;
+        if !template.contains("${{") && !template.contains("${%") {
+            return Some(rendered);
+        }
+        let context = self.merged_context(placeholders);
+        let env = make_desc_env();
+        let names = env
+            .template_from_str(template)
+            .ok()?
+            .undeclared_variables(false);
+        names
+            .iter()
+            .all(|name| context.get(name).is_some())
+            .then_some(rendered)
+    }
+
+    /// The renderer context with the caller's placeholders laid over it.
+    fn merged_context(&self, placeholders: &serde_json::Value) -> serde_json::Value {
         let mut base = serde_json::to_value(&self.ctx).unwrap_or_default();
         if let (Some(base_obj), Some(extra_obj)) = (base.as_object_mut(), placeholders.as_object())
         {
@@ -393,12 +425,7 @@ impl TemplateRenderer {
                 base_obj.insert(k.clone(), v.clone());
             }
         }
-        let env = make_desc_env();
-        env.render_str(template, base)
-            .map_err(|source| TemplateRenderError {
-                template: template.to_string(),
-                source,
-            })
+        base
     }
 }
 

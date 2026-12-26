@@ -359,7 +359,7 @@ impl fuigo_tool_runtime::Tool for SearchTool {
         });
 
         let result_count = snapshot.results.len();
-        let content = serde_json::to_string_pretty(&response).unwrap();
+        let content = serde_json::to_string(&response).unwrap();
         Ok(ToolOutput::SearchTool(SearchToolOutput {
             result_count,
             content,
@@ -370,6 +370,39 @@ impl fuigo_tool_runtime::Tool for SearchTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn search_tool_output_is_compact_json() {
+        let resources = crate::types::resources::Resources::default().into_shared();
+        resources
+            .lock()
+            .await
+            .insert(ToolIndex(std::sync::Arc::new(StaticToolIndex {
+                snapshot: SearchSnapshot {
+                    results: vec![],
+                    total_hidden_tools: 0,
+                    is_ready: true,
+                },
+            })));
+        let mut ctx =
+            fuigo_tool_runtime::ToolCallContext::new(fuigo_tool_protocol::ToolCallId::new_v7());
+        ctx.extensions.insert(resources);
+        let output = SearchTool
+            .run(
+                ctx,
+                SearchToolInput {
+                    query: "x".into(),
+                    scope: Default::default(),
+                    limit: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        let ToolOutput::SearchTool(output) = output else {
+            panic!("expected search tool output");
+        };
+        assert!(!output.content.contains('\n'), "{}", output.content);
+    }
 
     /// P181: a server description must drop hidden characters, controls and complete ANSI sequences.
     #[test]

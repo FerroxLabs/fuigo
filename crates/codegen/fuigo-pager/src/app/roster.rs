@@ -278,8 +278,9 @@ pub(crate) fn remote_tail(home: &std::path::Path, id: &str, cwd: &str) -> Vec<St
         ReplayPathHint, ReplayedUpdate, stream_replay_updates_at_hinted,
     };
     let mut tail = std::collections::VecDeque::with_capacity(40);
+    let child_cwd = fuigo_paths::path_from_key(cwd);
     let hint = ReplayPathHint {
-        child_cwd: Some(std::path::Path::new(cwd)),
+        child_cwd: Some(&child_cwd),
         ..Default::default()
     };
     let result = stream_replay_updates_at_hinted(id, home, hint, |update| {

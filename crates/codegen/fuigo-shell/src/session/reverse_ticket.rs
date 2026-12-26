@@ -125,7 +125,7 @@ impl Ticket {
                     return Err(Cancelled);
                 }
                 if !parked || state.in_load_window {
-                    // Grok r4 #6: a call created while its tree was parked (outside a load window) belongs to
+                    // A call created while its tree was parked (outside a load window) belongs to
                     // the park even if an unpark won before the first check here: it goes out marked released.
                     return Ok(
                         state.released || (state.generation.is_some() && !state.in_load_window)

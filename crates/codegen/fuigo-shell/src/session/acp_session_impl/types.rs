@@ -60,6 +60,8 @@ pub(crate) enum SamplerFailureRecovery {
         upstream: fuigo_sampling_types::error::UpstreamError,
         kind: fuigo_sampler::SamplingErrorKind,
         status_code: Option<u16>,
+        /// Sends this model call has made so far, the sampler's own resends included.
+        sends: u32,
     },
 }
 
@@ -87,6 +89,8 @@ pub(crate) enum SamplerTurnOutcome {
         upstream: fuigo_sampling_types::error::UpstreamError,
         kind: fuigo_sampler::SamplingErrorKind,
         status_code: Option<u16>,
+        /// Sends this model call has made so far, the sampler's own resends included.
+        sends: u32,
     },
 }
 

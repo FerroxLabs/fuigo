@@ -119,7 +119,7 @@ fn switch_preflight_child() {
     println!("STARTED-AFTER-SWITCH");
 }
 
-/// R-100 (1): with the block-outside switch engaged, a bwrap that is installed but cannot set up its namespaces (an
+/// With the block-outside switch engaged, a bwrap that is installed but cannot set up its namespaces (an
 /// unprivileged container, AppArmor's userns rule) never quits Fuigo: the preflight probe fails, Fuigo warns and
 /// keeps running.
 #[test]

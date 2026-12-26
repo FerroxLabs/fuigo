@@ -208,7 +208,7 @@ async fn baseline_reminder_lists_workflows_under_skills() {
                 commit_at < workflows_at,
                 "workflows must sit under skills:\n{reminder}"
             );
-            // R-211 (1): byte for byte what it was before `/second-opinion` and `/best-of-n` became built-ins.
+            // Byte for byte what it was before `/second-opinion` and `/best-of-n` became built-ins.
             assert_eq!(reminder, include_str!("baseline_reminder.golden.txt"));
         })
         .await;

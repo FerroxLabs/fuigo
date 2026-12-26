@@ -63,12 +63,13 @@ pub(crate) mod p113_probe {
         "FUIGO_INTERNAL_OTLP_HEADERS",
         "OTEL_EXPORTER_OTLP_HEADERS",
         "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
         "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
         "FUIGO_TELEMETRY_EVENTS_API_KEY",
         "FUIGO_TELEMETRY_MIXPANEL_TOKEN",
         // A name a config registered (an MCP `bearer_token_env_var`); the child registers it before spawning.
         "P113_MCP_BEARER",
-        // Astra r3 #1: a built-in provider name a config registered the same way is Fuigo's too.
+        // A built-in provider name a config registered the same way is Fuigo's too.
         "GROQ_API_KEY",
     ];
 

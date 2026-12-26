@@ -301,7 +301,7 @@ pub struct ClientCapabilities {
     #[serde(default)]
     pub user_message_echo: bool,
 
-    /// R-449: whether this client draws MCP image thumbnails (`fuigo/inlineImagePreviews`). When true the leader injects
+    /// Whether this client draws MCP image thumbnails (`fuigo/inlineImagePreviews`). When true the leader injects
     /// `clientInlineImagePreviews: true` so the session saves previews only for a client that shows them.
     /// Not written when false, so the frozen unpaired wire bytes of a client that does not draw are unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -661,6 +661,7 @@ pub(crate) enum InternalMethod {
     AuthCleared,
     ClientGone,
     EvictSessions,
+    PreviewsOn,
     ReloadAllMcpServers,
     ReloadModels,
     ReloadModelsCache,
@@ -674,6 +675,7 @@ impl InternalMethod {
         match self {
             Self::AuthCleared => "fuigo/internal/auth_cleared",
             Self::ClientGone => "fuigo/internal/client_gone",
+            Self::PreviewsOn => "fuigo/internal/previews_on",
             Self::EvictSessions => "fuigo/internal/evict_sessions",
             Self::ReloadAllMcpServers => "fuigo/internal/reload_all_mcp_servers",
             Self::ReloadModels => "fuigo/internal/reload_models",

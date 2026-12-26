@@ -111,18 +111,43 @@ impl fuigo_tool_runtime::Tool for MemoryGetImpl {
                     format!("memory get failed: {e}"),
                 )
             })?;
+        let (content, capped) = cap_get_content(content);
         let total_lines = content.lines().count();
         let first_line_num = from_zero_based.unwrap_or(0) + 1;
         let numbered = format_with_line_numbers(&content, first_line_num);
-        let output = format_get_output(
+        let mut output = format_get_output(
             &input.path,
             total_lines,
             &input.from.map_or("start".to_string(), |f| f.to_string()),
             &input.lines.map_or("all".to_string(), |l| l.to_string()),
             &numbered,
         );
+        if capped {
+            output.push_str(&format!(
+                "\n\n[Output cut at {} KB. Narrow the call with `from` and `lines`.]",
+                MAX_GET_BYTES / 1024
+            ));
+        }
         Ok(ToolOutput::Text(output.into()))
     }
+}
+
+/// Largest file slice one `memory_get` call returns.
+const MAX_GET_BYTES: usize = 40 * 1024;
+
+/// Cut `content` to [`MAX_GET_BYTES`] at a line break (or a char boundary when one line is that long).
+fn cap_get_content(content: String) -> (String, bool) {
+    if content.len() <= MAX_GET_BYTES {
+        return (content, false);
+    }
+    let mut end = MAX_GET_BYTES;
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(newline) = content[..end].rfind('\n') {
+        end = newline;
+    }
+    (content[..end].to_string(), true)
 }
 
 /// The text a `memory_get` call returns, with the untrusted-data notice before the file content.
@@ -142,6 +167,19 @@ pub(crate) fn format_get_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_content_is_capped_at_a_line_break() {
+        let small = "line\n".repeat(10);
+        assert_eq!(cap_get_content(small.clone()), (small, false));
+        let big = "0123456789\n".repeat(10_000);
+        let (cut, capped) = cap_get_content(big);
+        assert!(capped);
+        assert!(cut.len() <= MAX_GET_BYTES);
+        assert!(!cut.ends_with('\n') && cut.ends_with("0123456789"));
+        let (one_line, capped) = cap_get_content("é".repeat(MAX_GET_BYTES));
+        assert!(capped && one_line.len() <= MAX_GET_BYTES);
+    }
 
     #[test]
     fn get_output_carries_the_untrusted_notice_before_the_content() {

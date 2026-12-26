@@ -400,6 +400,7 @@ pub(crate) async fn create_test_actor_with_terminal(
             auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
             overflow_compactions_since_response: std::cell::Cell::new(0),
             ineffective: Default::default(),
+            size_floor: Default::default(),
             size_refused: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode: fuigo_chat_state::CompactionMode::Transcript,
@@ -542,7 +543,7 @@ pub(crate) async fn create_test_actor_with_terminal(
         hook_load_errors: std::cell::RefCell::new(Vec::new()),
         plugin_registry: std::cell::RefCell::new(None),
         plugin_registry_handle: None,
-        events: crate::session::events::EventTracker::new_at(std::path::Path::new("/tmp")),
+        events: crate::session::events::EventTracker::new_at(tempfile::tempdir().unwrap().path()),
         _turn_owner_lock: None,
         observability_bridge: noop_observability_bridge(),
         current_turn_number: std::cell::Cell::new(0),
@@ -1145,6 +1146,9 @@ pub(crate) fn transient_state(step_attempts: u32, enabled: bool) -> TransientRet
         prompt_attempts: 0,
         episode_start: None,
         enabled,
+        sends_used: 0,
+        send_cap: u32::MAX,
+        first_send_at: None,
     }
 }
 

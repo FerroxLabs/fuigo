@@ -488,8 +488,8 @@ async fn enqueue_bytes_blocking_returns_enqueued_on_happy_path() {
     names.sort();
     assert_eq!(
         names.len(),
-        2,
-        "temp + sidecar written to queue dir: {names:?}"
+        3,
+        "temp + sidecar + lock file written to queue dir: {names:?}"
     );
     assert_eq!(
         names.iter().filter(|n| n.ends_with(SIDECAR_SUFFIX)).count(),
@@ -556,7 +556,7 @@ async fn enqueue_dedups_identical_gcs_path_until_item_settles() {
     let temp_files = std::fs::read_dir(&queue_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.ends_with(SIDECAR_SUFFIX))
+        .filter(|n| !n.ends_with(SIDECAR_SUFFIX) && !n.ends_with(PAIR_LOCK_SUFFIX))
         .count();
     assert_eq!(temp_files, 2, "duplicate must not spill a second copy");
 
@@ -622,7 +622,7 @@ async fn non_content_addressed_path_is_never_deduped() {
     let temp_files = std::fs::read_dir(&queue_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.ends_with(SIDECAR_SUFFIX))
+        .filter(|n| !n.ends_with(SIDECAR_SUFFIX) && !n.ends_with(PAIR_LOCK_SUFFIX))
         .count();
     assert_eq!(temp_files, 2, "both uploads must be queued (no path dedup)");
 
@@ -924,8 +924,8 @@ async fn enqueue_bytes_blocking_writes_sidecar_manifest_alongside_tmp() {
     names.sort();
     assert_eq!(
         names.len(),
-        2,
-        "temp + sidecar written as a pair: {names:?}"
+        3,
+        "temp + sidecar + lock file written as a pair: {names:?}"
     );
     let sidecar_name = names
         .iter()
@@ -934,7 +934,7 @@ async fn enqueue_bytes_blocking_writes_sidecar_manifest_alongside_tmp() {
         .clone();
     let temp_name = names
         .iter()
-        .find(|n| !n.ends_with(SIDECAR_SUFFIX))
+        .find(|n| !n.ends_with(SIDECAR_SUFFIX) && !n.ends_with(PAIR_LOCK_SUFFIX))
         .expect("the archive temp file was written")
         .clone();
     assert_eq!(sidecar_name, format!("{temp_name}{SIDECAR_SUFFIX}"));
@@ -1897,8 +1897,11 @@ async fn upload_with_retries_resolves_credentials_each_attempt() {
         auth_park_probe_interval: DEFAULT_AUTH_PARK_PROBE_INTERVAL,
     };
 
+    let temp = tempfile::TempDir::new().unwrap();
+    let file_path = temp.path().join("test.json");
+    std::fs::write(&file_path, b"test data").unwrap();
     let mut item = UploadQueueItem {
-        source: UploadSource::OwnedTemp(PathBuf::from("/nonexistent/upload_queue_test_file")),
+        source: UploadSource::OwnedTemp(file_path),
         gcs_path: "test/path".to_string(),
         content_type: "application/json".to_string(),
         artifact_name: "test".to_string(),
@@ -1910,6 +1913,7 @@ async fn upload_with_retries_resolves_credentials_each_attempt() {
         compress: false,
         parent_span: tracing::Span::none(),
         _in_flight: None,
+        _pair_lock: None,
     };
 
     let result = run_upload_with_retries(&mut item, &resolver, &policy).await;
@@ -1920,6 +1924,59 @@ async fn upload_with_retries_resolves_credentials_each_attempt() {
         3,
         "resolver.resolve() called each attempt"
     );
+}
+
+/// An item whose own file is gone (another process uploaded and removed it) ends after one attempt and frees its slot,
+/// instead of retrying until the attempts run out.
+#[tokio::test]
+async fn an_item_whose_file_is_gone_ends_after_one_attempt() {
+    let count = Arc::new(AtomicU32::new(0));
+    let resolver: Arc<dyn TraceExportSource> = Arc::new(CountingResolver {
+        count: count.clone(),
+        proxy_base_url: "http://127.0.0.1:1".to_string(),
+    });
+    let policy = UploadRetryPolicy {
+        max_attempts: 5,
+        initial_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(1),
+        multiplier: 1.0,
+        max_age: DEFAULT_MAX_AGE,
+        auth_park_probe_interval: DEFAULT_AUTH_PARK_PROBE_INTERVAL,
+    };
+    let temp = tempfile::TempDir::new().unwrap();
+    let item = UploadQueueItem {
+        source: UploadSource::OwnedTemp(temp.path().join("gone.json")),
+        gcs_path: "test/path".to_string(),
+        content_type: "application/json".to_string(),
+        artifact_name: "test".to_string(),
+        attempts: 0,
+        enqueued_at: Instant::now(),
+        sidecar_path: None,
+        completion_tx: None,
+        client_version: None,
+        compress: false,
+        parent_span: tracing::Span::none(),
+        _in_flight: None,
+        _pair_lock: None,
+    };
+    let stats = Arc::new(UploadQueueStats::new());
+    process_item(
+        item,
+        &resolver,
+        &policy,
+        &stats,
+        &Arc::new(AtomicU32::new(0)),
+        &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
+    )
+    .await;
+    assert_eq!(count.load(Ordering::SeqCst), 1, "one attempt");
+    assert_eq!(
+        stats.inflight.load(Ordering::Relaxed),
+        0,
+        "the slot is free"
+    );
+    assert_eq!(stats.failed.load(Ordering::Relaxed), 1);
 }
 
 /// P47, end to end through the queue: a static SESSION `user_token` aimed at a cleartext loopback proxy is refused
@@ -1986,6 +2043,7 @@ async fn p47_session_upload_refusal_is_terminal_in_the_queue() {
         compress: false,
         parent_span: tracing::Span::none(),
         _in_flight: None,
+        _pair_lock: None,
     };
     let err = tokio::time::timeout(
         Duration::from_secs(20),
@@ -2071,6 +2129,7 @@ async fn upload_with_retries_aborts_on_persistent_auth_error() {
         compress: false,
         parent_span: tracing::Span::none(),
         _in_flight: None,
+        _pair_lock: None,
     };
 
     let result = run_upload_with_retries(&mut item, &resolver, &policy).await;
@@ -2253,6 +2312,7 @@ fn park_test_item(
             compress: false,
             parent_span: tracing::Span::none(),
             _in_flight: None,
+            _pair_lock: None,
         },
         rx,
     )
@@ -2669,6 +2729,176 @@ async fn parked_item_bails_out_on_drain() {
     );
 }
 
+/// A durable item (one with a sidecar) that a drain interrupts while parked on auth keeps its temp file and sidecar.
+#[tokio::test]
+async fn drain_while_parked_keeps_the_durable_files() {
+    let (state, url) = spawn_flippable_server(true).await;
+    let resolver: Arc<dyn TraceExportSource> = Arc::new(ParkingResolver::new(url));
+    let stats = Arc::new(UploadQueueStats::new());
+    let consecutive = Arc::new(AtomicU32::new(0));
+    let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let (mut item, _completion_rx) = park_test_item(&temp);
+    let owned = temp.path().join("test.json");
+    let sidecar = sidecar_path_for(&owned);
+    std::fs::write(&sidecar, br#"{"schema_version":1}"#).unwrap();
+    item.sidecar_path = Some(sidecar.clone());
+    let policy = UploadRetryPolicy {
+        initial_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let task = {
+        let (resolver, stats, consecutive, draining) = (
+            resolver.clone(),
+            stats.clone(),
+            consecutive.clone(),
+            draining.clone(),
+        );
+        tokio::spawn(async move {
+            process_item(
+                item,
+                &resolver,
+                &policy,
+                &stats,
+                &consecutive,
+                &draining,
+                None,
+            )
+            .await;
+        })
+    };
+    while stats.auth_parked.load(Ordering::Relaxed) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    draining.store(true, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("parked item bails out promptly when draining")
+        .expect("task join");
+    assert!(
+        owned.exists(),
+        "the durable temp file must survive the drain"
+    );
+    assert!(sidecar.exists(), "the sidecar must survive the drain");
+    assert_eq!(stats.failed.load(Ordering::Relaxed), 0);
+    let _ = state;
+}
+
+/// Queue files are owner-only: the directory 0700, the temp file and the sidecar 0600.
+#[cfg(unix)]
+#[tokio::test]
+async fn queue_dir_and_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = tempfile::TempDir::new().unwrap();
+    let resolver: Arc<dyn TraceExportSource> = Arc::new(MockResolver);
+    let queue = UploadQueue::spawn(home.path(), resolver, UploadRetryPolicy::default());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&home.path().join("upload_queue")), 0o700);
+    let temp_path = queue
+        .write_temp_file(b"payload", "a.json", "sess", 1)
+        .unwrap();
+    let sidecar = queue
+        .write_sidecar_file(
+            &temp_path,
+            b"payload",
+            "sess/turn_1/a.json",
+            "application/json",
+            "a.json",
+            "sess",
+            1,
+        )
+        .unwrap();
+    assert_eq!(mode(&temp_path), 0o600);
+    assert_eq!(mode(&sidecar), 0o600);
+}
+
+#[test]
+fn temp_file_name_survives_a_multibyte_session_id() {
+    // 10 bytes, 9 characters: the last-8-bytes cut would land inside the 2-byte character.
+    let name = temp_file_name("art", "x\u{e9}aaaaaaa", 1);
+    assert!(name.starts_with("\u{e9}aaaaaaa_turn1_art_"), "{name}");
+}
+
+/// The inline-fallback copy is taken only once its byte budget is, so a full budget drops the upload instead of
+/// parking another copy of the bytes.
+#[tokio::test]
+async fn inline_fallback_with_a_full_budget_does_not_copy_the_bytes() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let (resolver, _count) = spawn_ok_server().await;
+    let queue = UploadQueue::spawn(temp.path(), resolver, UploadRetryPolicy::default());
+    let all = queue.inline_fallback_semaphore.available_permits() as u32;
+    let _held = queue
+        .inline_fallback_semaphore
+        .clone()
+        .try_acquire_many_owned(all)
+        .unwrap();
+    assert!(
+        !queue.spawn_inline_upload(&[0u8; 16], "p/full.bin", "application/octet-stream"),
+        "no permit free: nothing may be spawned"
+    );
+}
+
+/// Ownership of a spilled pair excludes every other holder until it is dropped, and a recovered pair another
+/// holder owns is skipped without touching its files.
+#[tokio::test]
+async fn a_pair_owned_elsewhere_is_not_re_enqueued() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let resolver: Arc<dyn TraceExportSource> = Arc::new(MockResolver);
+    let queue = UploadQueue::spawn(temp.path(), resolver, UploadRetryPolicy::default());
+    let file = temp.path().join("pair.bin");
+    std::fs::write(&file, b"abc").unwrap();
+    let sidecar_path = sidecar_path_for(&file);
+    std::fs::write(&sidecar_path, b"{}").unwrap();
+    let sidecar = QueueItemSidecar {
+        schema_version: 1,
+        session_id: "s".into(),
+        turn_number: 1,
+        gcs_path: "s/turn_1/a".into(),
+        content_type: "text/plain".into(),
+        artifact_name: "a".into(),
+        enqueued_at: "2026-01-01T00:00:00.000Z".into(),
+        sha256: crate::sha256_hex(b"abc"),
+    };
+    let owner = try_lock_pair(&file).expect("free");
+    assert!(
+        try_lock_pair(&file).is_none(),
+        "a second holder must be refused"
+    );
+    assert!(matches!(
+        queue.enqueue_recovered(&file, &sidecar_path, &sidecar),
+        EnqueueOutcome::Skipped { .. }
+    ));
+    assert!(file.exists() && sidecar_path.exists());
+    drop(owner);
+    assert!(try_lock_pair(&file).is_some(), "released on drop");
+}
+
+/// The pair lock is taken on a sibling `.lock` file, never on the temp file: on Windows a file lock is mandatory, so a
+/// locked temp file could not be read by the owner's own upload or by recovery. The lock file leaves with the pair.
+#[test]
+fn the_pair_lock_leaves_the_temp_file_readable_and_leaves_with_the_pair() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("abcdef12_turn1_a_1_0");
+    std::fs::write(&file, b"abc").unwrap();
+    let owner = try_lock_pair(&file).expect("free");
+    let other = std::fs::File::open(&file).unwrap();
+    assert!(
+        other.try_lock().is_ok(),
+        "the temp file itself must not be locked by the pair's owner"
+    );
+    drop(other);
+    assert!(try_lock_pair(&file).is_none(), "a second holder is refused");
+    assert!(pair_lock_path(&file).exists());
+    std::fs::remove_file(&file).unwrap();
+    drop(owner);
+    assert!(
+        !pair_lock_path(&file).exists(),
+        "the lock file is removed with its pair"
+    );
+}
+
 /// A parked item that outlives `max_age` is dropped (disk bound holds).
 #[tokio::test]
 async fn parked_item_expires_at_max_age() {
@@ -2754,6 +2984,7 @@ async fn assert_terminal_status_aborts_immediately(status: axum::http::StatusCod
         compress: false,
         parent_span: tracing::Span::none(),
         _in_flight: None,
+        _pair_lock: None,
     };
 
     let result = run_upload_with_retries(&mut item, &resolver, &policy).await;
@@ -2864,6 +3095,7 @@ async fn upload_with_retries_recovers_after_auth_refresh() {
         compress: false,
         parent_span: tracing::Span::none(),
         _in_flight: None,
+        _pair_lock: None,
     };
 
     let result = run_upload_with_retries(&mut item, &resolver, &policy).await;
@@ -3756,6 +3988,7 @@ fn owned_snapshot_item(
         compress: false,
         parent_span: tracing::Span::none(),
         _in_flight: None,
+        _pair_lock: None,
     }
 }
 
@@ -4441,6 +4674,7 @@ async fn process_item_owned_temp_deleted_after_success() {
         compress: false,
         parent_span: tracing::Span::none(),
         _in_flight: None,
+        _pair_lock: None,
     };
     process_item(
         item,
@@ -4486,6 +4720,7 @@ async fn process_item_deletes_sidecar_with_temp_after_success() {
         compress: false,
         parent_span: tracing::Span::none(),
         _in_flight: None,
+        _pair_lock: None,
     };
     process_item(
         item,
@@ -4899,4 +5134,82 @@ mod p71_gate {
         assert!(is_withheld(&err));
         assert!(matches!(upload_disposition(&err), Disposition::Terminal));
     }
+}
+
+#[test]
+fn default_policy_outlasts_a_half_hour_outage() {
+    let policy = UploadRetryPolicy::default();
+    let waits: Duration = (0..policy.max_attempts - 1)
+        .map(|attempt| policy.backoff_delay(attempt))
+        .sum();
+    assert!(waits >= Duration::from_secs(30 * 60), "only {waits:?}");
+}
+
+/// A queue with no worker whose inline byte budget is wholly taken, so any inline fallback is dropped.
+fn queue_with_no_inline_budget(
+    temp: &tempfile::TempDir,
+    tx: mpsc::Sender<UploadQueueItem>,
+    max_queue_bytes: u64,
+) -> (UploadQueue, tokio::sync::OwnedSemaphorePermit) {
+    let queue_dir = temp.path().join("upload_queue");
+    std::fs::create_dir_all(&queue_dir).unwrap();
+    let queue = build_test_queue(
+        queue_dir,
+        tx,
+        Arc::new(UploadQueueStats::new()),
+        max_queue_bytes,
+    );
+    let all = queue.inline_fallback_semaphore.available_permits() as u32;
+    let held = queue
+        .inline_fallback_semaphore
+        .clone()
+        .try_acquire_many_owned(all)
+        .unwrap();
+    (queue, held)
+}
+
+async fn assert_drop_is_reported(queue: &UploadQueue) {
+    let enqueued = queue
+        .enqueue(b"abc", "s/turn_1/a", "text/plain", "a", "s", 1)
+        .await;
+    assert!(
+        enqueued.is_err(),
+        "enqueue reported a dropped upload as handed over"
+    );
+    let outcome = queue
+        .enqueue_bytes_blocking(b"abc", "s/turn_1/b", "text/plain", "b", "s", 1)
+        .await;
+    assert!(
+        matches!(outcome, EnqueueOutcome::Failed { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_drop_over_the_disk_budget_is_reported_as_failed() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let (tx, _rx) = mpsc::channel(CHANNEL_CAPACITY);
+    let (queue, _held) = queue_with_no_inline_budget(&temp, tx, 0);
+    assert_drop_is_reported(&queue).await;
+}
+
+#[tokio::test]
+async fn a_drop_on_a_full_channel_is_reported_as_failed() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let (tx, _rx) = mpsc::channel(1);
+    let (queue, _held) = queue_with_no_inline_budget(&temp, tx, DEFAULT_MAX_QUEUE_BYTES);
+    queue
+        .enqueue(b"abc", "s/turn_1/fill", "text/plain", "fill", "s", 1)
+        .await
+        .expect("the first item fits the channel");
+    assert_drop_is_reported(&queue).await;
+}
+
+#[tokio::test]
+async fn a_drop_on_a_closed_channel_is_reported_as_failed() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+    drop(rx);
+    let (queue, _held) = queue_with_no_inline_budget(&temp, tx, DEFAULT_MAX_QUEUE_BYTES);
+    assert_drop_is_reported(&queue).await;
 }

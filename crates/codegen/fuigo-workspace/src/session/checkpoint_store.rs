@@ -254,7 +254,8 @@ impl CheckpointStore {
     /// Create the store dir and its `.gitignore` (idempotent).
     /// The `.gitignore` at the `rewind-checkpoints` root uses `*` so no blob is ever committed.
     async fn ensure_store_dir(&self) -> std::io::Result<()> {
-        tokio::fs::create_dir_all(&self.store_dir()).await?;
+        // Checkpoint blobs hold file contents: keep the store private to the owner
+        fuigo_config::create_dir_all_owner_only(self.store_dir())?;
         if let Some(root) = self.store_dir().parent() {
             let gitignore = root.join(".gitignore");
             // `Path::exists` is a blocking `stat` on the async runtime thread
@@ -283,7 +284,11 @@ impl CheckpointStore {
         // Without this fsync the durability mechanism (a rootfs snapshot carrying these files) could capture a zero-length or short blob
         // `sync_all` fsyncs contents and metadata
         {
-            let mut f = tokio::fs::File::create(&tmp_path).await?;
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut f = opts.open(&tmp_path).await?;
             f.write_all(&json).await?;
             f.sync_all().await?;
         }
@@ -537,6 +542,19 @@ mod tests {
             .join(".gitignore");
         let body = std::fs::read_to_string(&gitignore).expect("gitignore written");
         assert_eq!(body.trim(), "*", "store .gitignore must ignore all blobs");
+    }
+
+    /// Blobs hold file contents: the store directory and each blob are owner-only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persisted_store_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(tmp.path(), "sess-1");
+        store.persist(fs_only_checkpoint(0)).await;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(store.dir()), 0o700, "store dir");
+        assert_eq!(mode(&store.checkpoint_path(0)), 0o600, "checkpoint blob");
     }
 
     #[tokio::test]

@@ -111,6 +111,46 @@ fn retry_vetoes_mirror_sampler_classifier() {
     );
 }
 
+/// A Flux 503 with a few-attempt code already spent its attempts in the sampler; the turn does not resubmit it.
+/// The same 503 with the name only in the old error field, or away from Flux, keeps the transient arm.
+#[test]
+fn bounded_flux_refusals_are_not_resubmitted() {
+    use fuigo_sampler::SamplingErrorKind as K;
+    let with = |flux_routed: bool, field: &str, code: &str| {
+        let mut error = error_of_kind(K::Api, Some(503));
+        let body =
+            serde_json::json!({"error": {"message": "Flux could not do that.", field: code}});
+        error.upstream_details = fuigo_sampling_types::error::UpstreamError {
+            flux_routed,
+            ..Default::default()
+        }
+        .with_body(503, body.to_string().as_bytes());
+        error
+    };
+    for code in [
+        "billing_system_degraded",
+        "cloud_home_gate_unavailable",
+        "cloud_home_state_lost",
+        "cloud_home_billing_gate_off",
+        "cloud_home_gate_disabled",
+    ] {
+        assert!(
+            !transient_retry_eligible(&with(true, "code", code)),
+            "{code}"
+        );
+        assert!(
+            transient_retry_eligible(&with(true, "error", code)),
+            "{code} in the old field"
+        );
+        assert!(
+            transient_retry_eligible(&with(false, "code", code)),
+            "{code} off Flux"
+        );
+    }
+    assert!(transient_retry_eligible(&with(true, "code", "503")));
+    assert!(transient_retry_eligible(&with(true, "code", "media_busy")));
+}
+
 /// The backoff ladder is indexed by attempts already used and clamps at the last rung.
 #[test]
 fn backoff_ladder_clamps_at_last_rung() {
@@ -410,6 +450,94 @@ async fn invalid_image_code_is_never_transient_retried() {
                 result.is_err(),
                 "an invalid_image 500 must stay terminal, not be resent three more times"
             );
+        })
+        .await;
+}
+
+/// One send budget covers the sampler's own resends and the turn loop's resubmits: a call that already made as many sends
+/// as `FUIGO_MAX_RETRIES` allows stays terminal even with step and prompt budget left; below the cap it resubmits and
+/// reports the sends so far.
+#[tokio::test(flavor = "current_thread")]
+async fn sends_already_made_count_against_the_one_send_budget() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _rx) = make_actor().await;
+            let capped = |sends_used| TransientRetryState {
+                sends_used,
+                send_cap: 3,
+                ..transient_state(0, true)
+            };
+            let spent = actor
+                .handle_sampling_failure(
+                    error_of_kind(fuigo_sampler::SamplingErrorKind::Api, Some(503)),
+                    3,
+                    capped(3),
+                    false,
+                    crate::session::acp_session::TurnParkState::Fresh,
+                )
+                .await;
+            assert!(
+                spent.is_err(),
+                "three sends under a cap of three leave no resubmit"
+            );
+            match actor
+                .handle_sampling_failure(
+                    error_of_kind(fuigo_sampler::SamplingErrorKind::Api, Some(503)),
+                    2,
+                    capped(2),
+                    false,
+                    crate::session::acp_session::TurnParkState::Fresh,
+                )
+                .await
+            {
+                Ok(SamplerFailureRecovery::RetryTransient { sends, .. }) => assert_eq!(sends, 2),
+                _ => panic!("two sends under a cap of three still resubmit"),
+            }
+        })
+        .await;
+}
+
+/// A provider that sent nothing for the whole resend window is resubmitted once; one that showed output as before.
+#[tokio::test(flavor = "current_thread")]
+async fn silence_past_the_resend_window_is_not_resubmitted() {
+    use fuigo_sampler::SamplingErrorKind as K;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for (kind, earlier, output, resubmits) in [
+                (K::IdleTimeout, 0, false, true),
+                (K::Http, 0, false, true),
+                (K::IdleTimeout, 1, false, false),
+                (K::Http, 1, false, false),
+                (K::IdleTimeout, 1, true, true),
+                (K::Http, 1, true, true),
+            ] {
+                let (actor, _rx) = make_actor().await;
+                if output {
+                    actor.unaccepted_output.note_emitted();
+                }
+                let transient = TransientRetryState {
+                    first_send_at: Some(
+                        tokio::time::Instant::now() - fuigo_sampler::retry::RESEND_WINDOW,
+                    ),
+                    ..transient_state(earlier, true)
+                };
+                let result = actor
+                    .handle_sampling_failure(
+                        error_of_kind(kind, None),
+                        1,
+                        transient,
+                        false,
+                        crate::session::acp_session::TurnParkState::Fresh,
+                    )
+                    .await;
+                assert_eq!(
+                    matches!(result, Ok(SamplerFailureRecovery::RetryTransient { .. })),
+                    resubmits,
+                    "{kind:?}, earlier resubmits: {earlier}, output shown: {output}"
+                );
+            }
         })
         .await;
 }

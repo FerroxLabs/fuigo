@@ -12,13 +12,30 @@ use notify::RecursiveMode;
 /// to drive the lock state machine. `crate::paths::classify_git_path` keeps
 /// them out of `GitMetaChanged`. Do not unify.
 pub(crate) fn is_git_path_for_watcher(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.contains(".git/index")
-        || s.contains(".git/HEAD")
-        || s.contains(".git/FETCH_HEAD")
-        || s.contains(".git/refs/")
-        || s.contains(".git/packed-refs")
-        || s.contains(".git/gc.pid")
+    use std::path::Component;
+    let names: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    // Component-wise, so `.git\index` (Windows) matches like `.git/index`
+    let Some(git) = names.iter().rposition(|n| *n == ".git") else {
+        return false;
+    };
+    let mut rest = &names[git + 1..];
+    // A linked worktree keeps its own `HEAD`/`index` under `.git/worktrees/<name>/`
+    if rest.first().is_some_and(|n| *n == "worktrees") && rest.len() > 2 {
+        rest = &rest[2..];
+    }
+    let Some(first) = rest.first().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    ["index", "HEAD", "FETCH_HEAD", "packed-refs", "gc.pid"]
+        .iter()
+        .any(|p| first.starts_with(p))
+        || (first == "refs" && rest.len() > 1)
 }
 
 /// Sapling analogue of [`is_git_path_for_watcher`]: lets **only** `.sl/wlock`
@@ -191,4 +208,49 @@ pub(crate) fn per_dir_git_watches(git_dir: &Path) -> Vec<(PathBuf, RecursiveMode
         }
     }
     watches
+}
+
+#[cfg(test)]
+mod git_path_tests {
+    use super::*;
+
+    #[test]
+    fn linked_worktree_git_meta_passes() {
+        for p in ["HEAD", "index", "index.lock", "refs/heads/x"] {
+            let path = PathBuf::from("/r/.git/worktrees/wt1").join(p);
+            assert!(is_git_path_for_watcher(&path), "{p}");
+        }
+        assert!(!is_git_path_for_watcher(Path::new(
+            "/r/.git/worktrees/wt1/logs/HEAD"
+        )));
+        assert!(!is_git_path_for_watcher(Path::new(
+            "/r/.git/objects/ab/cdef"
+        )));
+        assert!(!is_git_path_for_watcher(Path::new("/r/src/index.rs")));
+    }
+
+    #[test]
+    fn main_repo_git_meta_still_passes() {
+        for p in [
+            "/r/.git/index",
+            "/r/.git/index.lock",
+            "/r/.git/HEAD",
+            "/r/.git/FETCH_HEAD",
+            "/r/.git/packed-refs",
+            "/r/.git/gc.pid",
+            "/r/.git/refs/heads/main",
+        ] {
+            assert!(is_git_path_for_watcher(Path::new(p)), "{p}");
+        }
+        assert!(!is_git_path_for_watcher(Path::new("/r/.git/refs")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backslash_git_meta_passes() {
+        assert!(is_git_path_for_watcher(Path::new(r"C:\r\.git\index")));
+        assert!(is_git_path_for_watcher(Path::new(
+            r"C:\r\.git\worktrees\w\HEAD"
+        )));
+    }
 }

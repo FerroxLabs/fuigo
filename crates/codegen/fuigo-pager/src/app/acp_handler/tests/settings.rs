@@ -691,7 +691,7 @@
         // Outside the applier's output alphabet; only the applier rewrites it
         app.current_ui.permission_mode = Some("sentinel-not-a-mode".into());
 
-        // R-146 (2): a push that tightens (or keeps) the window default reaches it at once.
+        // A push that tightens (or keeps) the window default reaches it at once.
         let push = acp::ExtNotification::new(
             "fuigo/settings/update",
             serde_json::value::to_raw_value(&serde_json::json!({

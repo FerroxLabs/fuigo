@@ -42,10 +42,10 @@ pub(crate) enum EffectKind {
     /// W-SEC-05 r4: a redirect rebinds fd 1 or 2 to something other than fd 1 or 2 (`1<p`, `1<&3`, `>&3`, `2>&3-`).
     /// Only the strict check judges it; the path is the redirect's own text.
     Rebind,
-    /// R-141(4): what a symbolic link made by `ln -s` points to. Only the session fence sees it
+    /// What a symbolic link made by `ln -s` points to. Only the session fence sees it
     /// ([`session_fence_effects`]); S1 never does.
     LinkTarget,
-    /// R-56(a): a write whose target the shell computes at run time (`$USER`, `$(…)`, `~user`, a relative path after
+    /// A write whose target the shell computes at run time (`$USER`, `$(…)`, `~user`, a relative path after
     /// an unpinned `cd`). Only the strict check judges it, as outside; the path is the target as spelled.
     Indeterminate,
 }
@@ -72,7 +72,7 @@ pub(crate) struct S1Effect {
     pub(crate) links: Vec<(PathBuf, PathBuf)>,
     /// The path stands for what lies under it (a glob's parent, a `find` start): never remembered as an approval.
     pub(crate) wide: bool,
-    /// R-148: the pinned directories an Indeterminate effect ran in (a literal `cd`, the persistent cwd); empty otherwise.
+    /// The pinned directories an Indeterminate effect ran in (a literal `cd`, the persistent cwd); empty otherwise.
     pub(crate) run_in: Vec<PathBuf>,
 }
 
@@ -97,7 +97,7 @@ pub(crate) fn s1_effects(src: &str, exec_dir: &Path, home: Option<&Path>) -> Vec
     s1_walk(src, exec_dir, home).0
 }
 
-/// R-141(4): [`s1_effects`] plus what each `ln -s` of the line points to, and R-145(3) each pinned destination folder
+/// [`s1_effects`] plus what each `ln -s` of the line points to, and R-145(3) each pinned destination folder
 /// a computed or globbed name is written into, for the session fence.
 pub(crate) fn session_fence_effects(
     src: &str,
@@ -115,7 +115,7 @@ fn s1_walk(src: &str, exec_dir: &Path, home: Option<&Path>) -> (Vec<S1Effect>, V
     walk.script(src, exec_dir, &mut st, MAX_DEPTH);
     let mut out = walk.out;
     out.dedup();
-    // R-70(a): the strict-only effects go last, so the list S1 judges with the flag off (and its dedup) is unchanged.
+    // The strict-only effects go last, so the list S1 judges with the flag off (and its dedup) is unchanged.
     for effect in walk.strict {
         if !out.contains(&effect) {
             out.push(effect);
@@ -181,13 +181,13 @@ impl St {
         }
     }
 
-    /// R-70(a): every known name (and the cwd too when `cwd`) is no longer proven.
+    /// Every known name (and the cwd too when `cwd`) is no longer proven.
     fn taint_all(&mut self, cwd: bool) {
         self.tainted.extend(self.vars.keys().cloned());
         self.cwd_tainted |= cwd;
     }
 
-    /// R-70(a): this state with every tainted name unknown and a tainted cwd unpinned; `None` when nothing is tainted.
+    /// This state with every tainted name unknown and a tainted cwd unpinned; `None` when nothing is tainted.
     fn poisoned(&self) -> Option<St> {
         if self.tainted.is_empty() && !self.cwd_tainted {
             return None;
@@ -209,7 +209,7 @@ impl St {
 
     /// Either state may hold afterwards (`a || b`, a conditional body).
     fn merge(&mut self, other: St) {
-        // R-70(a): a name stays proven only when both sides hold it with the same value.
+        // A name stays proven only when both sides hold it with the same value.
         for name in self.vars.keys().chain(other.vars.keys()) {
             if self.vars.get(name) != other.vars.get(name) {
                 self.tainted.insert(name.clone());
@@ -265,7 +265,7 @@ impl St {
 #[derive(Default)]
 struct Walk {
     out: Vec<S1Effect>,
-    /// R-70(a): Indeterminate effects only the strict check judges, appended after `out`.
+    /// Indeterminate effects only the strict check judges, appended after `out`.
     strict: Vec<S1Effect>,
     /// R-141(4) / R-145(3): `ln -s` targets and pinned destination folders, kept apart so S1's effects are unchanged.
     fence_only: Vec<S1Effect>,
@@ -302,14 +302,14 @@ impl Walk {
         });
     }
 
-    /// Statements in sequence: after a `cd` that may have failed, the next one may run in the old cwd too (Astra H1).
+    /// Statements in sequence: after a `cd` that may have failed, the next one may run in the old cwd too.
     fn seq(&mut self, node: Node<'_>, src: &str, st: &mut St, depth: usize) {
         for child in named_children(node) {
             let background = child.next_sibling().is_some_and(|s| s.kind() == "&");
             let before = background.then(|| st.clone());
             self.node(child, src, st, depth);
             st.settle();
-            // R-70(a): a statement run with `&` changes nothing in this shell, so what it set is not proven afterwards.
+            // A statement run with `&` changes nothing in this shell, so what it set is not proven afterwards.
             if let Some(before) = before {
                 let mut both = before.clone();
                 both.merge(st.clone());
@@ -345,7 +345,7 @@ impl Walk {
             }
             "declaration_command" => {
                 self.subs(node, src, st, depth);
-                // R-70(a): `declare -n` (`local -n`, `typeset -n`) makes a name that writes another one.
+                // `declare -n` (`local -n`, `typeset -n`) makes a name that writes another one.
                 if named_children(node).any(|c| {
                     c.kind() == "word"
                         && c.utf8_text(src.as_bytes())
@@ -415,7 +415,7 @@ impl Walk {
                 }
             }
             "pipeline" => {
-                // R-70(a): what a producer prints through a tainted name reaches `xargs` unknown.
+                // What a producer prints through a tainted name reaches `xargs` unknown.
                 if let Some(mut p) = st.poisoned() {
                     self.shadow(|w| w.node(node, src, &mut p, depth));
                 }
@@ -479,7 +479,7 @@ impl Walk {
         }
     }
 
-    /// R-70(a): a loop body runs again in the state its previous pass left, so a name the loop changes is not proven
+    /// A loop body runs again in the state its previous pass left, so a name the loop changes is not proven
     /// inside it (`while …; do echo x > "$f"; f=/elsewhere; done`). The cwd is not probed.
     fn loop_taint(&self, node: Node<'_>, src: &str, st: &mut St, depth: usize) {
         if self.probing {
@@ -501,7 +501,7 @@ impl Walk {
         st.namerefs = entry.namerefs;
     }
 
-    /// R-70(a): run `f` in a scratch walk; the Indeterminate effects it adds are kept for the strict check only.
+    /// Run `f` in a scratch walk; the Indeterminate effects it adds are kept for the strict check only.
     fn shadow(&mut self, f: impl FnOnce(&mut Walk)) {
         let mut scratch = Walk {
             out: self.out.clone(),
@@ -524,7 +524,7 @@ impl Walk {
     }
 
     /// `if` and `case`: the condition (or the `case` word) runs first; then exactly one branch runs, each from that
-    /// same state, so one branch's `cd` never moves another (Astra H3). Afterwards any branch's exit, or none, may hold.
+    /// same state, so one branch's `cd` never moves another. Afterwards any branch's exit, or none, may hold.
     fn branches(&mut self, node: Node<'_>, src: &str, st: &mut St, depth: usize) {
         let mut entry: Option<St> = None;
         let mut exits: Vec<St> = Vec::new();
@@ -696,7 +696,7 @@ impl Walk {
             links: &st.links,
         };
         let words = decode_node(dest, src, st);
-        // R-56(a): a target the shell computes at run time (`$USER`, `$(…)`, `/proc/$$`) is not pinned.
+        // A target the shell computes at run time (`$USER`, `$(…)`, `/proc/$$`) is not pinned.
         let Some([(path, glob)]) = words.as_deref() else {
             self.indeterminate(&cmd, text(dest), kind);
             return;
@@ -710,7 +710,7 @@ impl Walk {
     }
 
     /// One simple command; returns the names it prints when it is a pipeline producer (`echo`, `printf`, `find`).
-    /// R-70(a): when a name or the cwd is tainted, the same command is also judged with them unknown, and its
+    /// When a name or the cwd is tainted, the same command is also judged with them unknown, and its
     /// Indeterminate effects are kept for the strict check.
     fn command(
         &mut self,
@@ -764,7 +764,7 @@ impl Walk {
             .collect();
         let peel = peel_write_command(&lit);
         if peel.opaque {
-            // The wrapper hides the command it runs (`env -S`, `flock -c`): it cannot be judged, so it asks (Grok H2).
+            // The wrapper hides the command it runs (`env -S`, `flock -c`): it cannot be judged, so it asks.
             let dir = st.cwds.iter().flatten().next().cloned().unwrap_or_default();
             self.unparsed(&dir, &lit.join(" "));
             return None;
@@ -776,7 +776,7 @@ impl Walk {
             .map(|w| w.as_ref().is_some_and(|(_, glob)| *glob))
             .collect();
         let program = shell_program_name(inner.first()?).to_ascii_lowercase();
-        // R-70(a): a builtin that binds names, or a command that runs code, in this shell (not modelled).
+        // A builtin that binds names, or a command that runs code, in this shell (not modelled).
         if let Some(cwd) = binds(&program, inner, st.funcs.contains(inner[0].as_str())) {
             st.taint_all(cwd);
         }
@@ -785,7 +785,7 @@ impl Walk {
         }
         let segment = lit.join(" ");
         // A wrapper that moves the cwd (`env -C DIR`, `sudo -D DIR`) runs the command there; when the directory
-        // cannot be read back, its relative targets are judged at MOVED and ask (Grok H2).
+        // cannot be read back, its relative targets are judged at MOVED and ask.
         let mut moved = peel.moved.then(|| {
             let mut moved = st.clone();
             moved.cwds = match moved_dirs(&lit[..offset]) {
@@ -815,7 +815,7 @@ impl Walk {
                     st.cwd_tainted |= words_tainted;
                     None
                 }
-                // The directory stack (Astra H3): `pushd DIR` saves the cwd, `pushd` alone swaps, `popd` returns; any
+                // The directory stack: `pushd DIR` saves the cwd, `pushd` alone swaps, `popd` returns; any
                 // `+N`/`-N` form is not modelled and leaves the cwd unpinned.
                 "pushd" => {
                     let saved = st.cwds.clone();
@@ -925,7 +925,7 @@ impl Walk {
             return;
         };
         let dir = st.cwds.iter().flatten().next().cloned().unwrap_or_default();
-        // Nested deeper than the guard follows: not judged, so it asks (Grok M3).
+        // Nested deeper than the guard follows: not judged, so it asks.
         let Some(depth) = depth.checked_sub(1) else {
             self.unparsed(&dir, &script);
             return;
@@ -985,7 +985,7 @@ impl Walk {
                     i += 1;
                     let in_dir = word.ends_with("dir");
                     // `-execdir` runs in the directory of each match: the START point's parent for the START itself,
-                    // the START or a directory below it for deeper matches (Astra H4).
+                    // the START or a directory below it for deeper matches.
                     let mut entry_dirs: Vec<Option<PathBuf>> = Vec::new();
                     if in_dir {
                         for cwd in &cmd.cwds {
@@ -1120,7 +1120,7 @@ impl Walk {
                     }
                 }
             }
-            // `cp -l`/`--link` and `cp -s`/`--symbolic-link` make links, judged like `ln` (Grok H1).
+            // `cp -l`/`--link` and `cp -s`/`--symbolic-link` make links, judged like `ln`.
             "cp" if {
                 let a = Args::parse(args, "tS", &["target-directory", "suffix"]);
                 a.has('l') || a.has('s') || a.has_long("link") || a.has_long("symbolic-link")
@@ -1141,7 +1141,7 @@ impl Walk {
             }
             "mv" | "cp" | "install" | "ginstall" => self.copy_like(&program, args, globs, cmd),
             "ln" => self.ln(args, cmd, st),
-            // Recorded so that later cleanup of what the agent made stays quiet (Fable M8, Astra H1).
+            // Recorded so that later cleanup of what the agent made stays quiet.
             "mkdir" | "touch" => {
                 let a = Args::parse(
                     args,
@@ -1356,7 +1356,7 @@ impl Walk {
                     (None, Some(link)) => link.to_owned(),
                     (None, None) => continue,
                 };
-                // R-66: a link name, folder or target the shell computes at run time is a strict deny; the link stays
+                // A link name, folder or target the shell computes at run time is a strict deny; the link stays
                 // recorded as before, so the flag-off judgment of a later write through it is unchanged.
                 let unpinned_word = [link_text.as_str(), *target]
                     .into_iter()
@@ -1377,7 +1377,7 @@ impl Walk {
                 if force {
                     self.push(link_abs.clone(), EffectKind::Overwrite, Final::Entry, cmd);
                 } else {
-                    // Without `-f`, `ln` fails on an existing name and links nothing (Astra H2), unless an earlier
+                    // Without `-f`, `ln` fails on an existing name and links nothing, unless an earlier
                     // command of the line removed or moved that name away (Fable M); a new link is a creation.
                     let gone = self.out.iter().any(|e| {
                         e.kind == EffectKind::Remove
@@ -1408,7 +1408,7 @@ impl Walk {
                     }
                     source
                 };
-                // An absolute link path is pinned whatever the cwd (Grok M3).
+                // An absolute link path is pinned whatever the cwd.
                 let pinned =
                     Path::new(&link_text).is_absolute() || matches!(st.cwds.as_slice(), [Some(_)]);
                 if let (Some(points_to), true) = (points_to, pinned) {
@@ -1475,13 +1475,13 @@ impl Walk {
             if !no_target_dir && std::fs::metadata(&abs).is_ok_and(|m| m.is_dir()) {
                 // R-70(a), strict only: a copy that writes through what it finds in the folder, under a name not
                 // known here (a glob, a word the shell computes), may write through a link there to anywhere; a move
-                // or install of a word the shell computes writes a name that is not judged at all (Grok R3).
+                // or install of a word the shell computes writes a name that is not judged at all.
                 if sources
                     .iter()
                     .any(|(source, glob)| unpinned(source) || (*glob && fin != Final::Entry))
                 {
                     self.strict_only(cmd, dest, kind);
-                    // R-145(3): the session fence judges that folder as the path it is, not by its text.
+                    // The session fence judges that folder as the path it is, not by its text.
                     self.fence_only.push(S1Effect {
                         path: abs.clone(),
                         kind,
@@ -1532,7 +1532,7 @@ impl Walk {
             };
             (parent.to_owned(), Final::Follow)
         } else if text.ends_with('/') || text.ends_with("/.") {
-            // `rm -rf link/` acts on what the link points to (Fable r3 H2).
+            // `rm -rf link/` acts on what the link points to.
             (text.to_owned(), Final::Follow)
         } else {
             (text.to_owned(), fin)
@@ -1541,7 +1541,7 @@ impl Walk {
         for cwd in cmd.cwds.iter() {
             match absolute(cwd.as_deref(), &text) {
                 Some(abs) => self.push(abs, kind, fin, cmd),
-                // R-56(a): a relative target after a `cd` that could not be pinned.
+                // A relative target after a `cd` that could not be pinned.
                 None => self.indeterminate(cmd, &text, kind),
             }
         }
@@ -1562,12 +1562,12 @@ impl Walk {
         });
     }
 
-    /// R-56(a): a write whose target is not pinned; only the strict check judges it (as outside).
+    /// A write whose target is not pinned; only the strict check judges it (as outside).
     fn indeterminate(&mut self, cmd: &Cmd<'_>, text: &str, kind: EffectKind) {
         self.out.extend(unpinned_effect(cmd, text, kind));
     }
 
-    /// R-70(a): the same, kept apart so the effects S1 judges with the flag off are unchanged.
+    /// The same, kept apart so the effects S1 judges with the flag off are unchanged.
     fn strict_only(&mut self, cmd: &Cmd<'_>, text: &str, kind: EffectKind) {
         if let Some(effect) = unpinned_effect(cmd, text, kind).filter(|e| !self.strict.contains(e))
         {
@@ -1673,7 +1673,7 @@ fn push_words(words: &mut Vec<Word>, decoded: Option<Vec<(String, bool)>>) {
 }
 
 /// The words of a simple command, decoded in `st`. A prefix assignment (`D=/srv/data rm -f "$D/app.db"`) is assumed to
-/// reach the command's words (Grok H1): the fail-safe reading, since the guard does not model which expansions see it.
+/// reach the command's words: the fail-safe reading, since the guard does not model which expansions see it.
 fn command_words(node: Node<'_>, src: &str, st: &St) -> Vec<Word> {
     let mut local = st.clone();
     for child in named_children(node) {
@@ -1698,13 +1698,13 @@ fn command_words(node: Node<'_>, src: &str, st: &St) -> Vec<Word> {
     words
 }
 
-/// R-70(a): whether a word decodes differently once the tainted names are unknown.
+/// Whether a word decodes differently once the tainted names are unknown.
 fn uses_taint(node: Node<'_>, src: &str, st: &St) -> bool {
     st.poisoned()
         .is_some_and(|p| decode_node(node, src, &p) != decode_node(node, src, st))
 }
 
-/// R-70(a): `Some(also_cwd)` for a command that can bind names in the current shell. Bash's builtins are a closed set:
+/// `Some(also_cwd)` for a command that can bind names in the current shell. Bash's builtins are a closed set:
 /// every one that can bind a name, or set up code that later does, is listed; a function defined on the line and a
 /// builtin that runs code now (`eval`, `source`, `.`, `trap`) can also move the cwd. An external program and the
 /// inert builtins (`echo`, `printf` without `-v`, `test`, `set`, …) cannot.
@@ -1740,7 +1740,7 @@ fn assign(node: Node<'_>, src: &str, st: &mut St) {
             _ => None,
         },
     };
-    // R-70(a): `+=` appends (the value kept is S1's as before), a value read through a tainted name is not proven, and
+    // `+=` appends (the value kept is S1's as before), a value read through a tainted name is not proven, and
     // under a nameref any assignment may write another name.
     let unproven = node
         .child_by_field_name("value")
@@ -1759,7 +1759,7 @@ fn assign(node: Node<'_>, src: &str, st: &mut St) {
     }
 }
 
-/// `cd`/`pushd` with a same-line assignment substituted into the operand (Fable r3 H1, Astra, Grok r2 #1).
+/// `cd`/`pushd` with a same-line assignment substituted into the operand (Astra).
 fn change_dir(inner: &[String], st: &mut St) {
     let operands: Vec<&String> = inner[1..]
         .iter()
@@ -1770,7 +1770,7 @@ fn change_dir(inner: &[String], st: &mut St) {
         [one] if *one != "-" && one.as_str() != UNKNOWN => Some((*one).clone()),
         _ => None,
     };
-    // R-70(a): `cd DIR` searches `CDPATH` first; an absolute `cd` (or `cd` to a proven `HOME`) pins the cwd again.
+    // `cd DIR` searches `CDPATH` first; an absolute `cd` (or `cd` to a proven `HOME`) pins the cwd again.
     let cdpath = st.vars.contains_key("CDPATH") || st.tainted.contains("CDPATH");
     let now_tainted = match &target {
         None => st.cwd_tainted,
@@ -1784,7 +1784,7 @@ fn change_dir(inner: &[String], st: &mut St) {
     };
     st.fallback_tainted = st.cwd_tainted;
     st.cwd_tainted = now_tainted;
-    // The `cd` may fail (a missing directory) and the script go on in the old cwd (Astra H1).
+    // The `cd` may fail (a missing directory) and the script go on in the old cwd.
     st.fallback = Some(st.cwds.clone());
     st.cwds = match target {
         Some(target) => st
@@ -1866,7 +1866,7 @@ fn moved_dirs(prefix: &[String]) -> Option<Vec<String>> {
     (!dirs.is_empty()).then_some(dirs)
 }
 
-/// R-56(a): a word the shell computes at run time: unknown, or a `~` the decoder left (`~user`, `of=~/x`).
+/// A word the shell computes at run time: unknown, or a `~` the decoder left (`~user`, `of=~/x`).
 fn unpinned(text: &str) -> bool {
     text == UNKNOWN || text.contains('\0') || text.starts_with('~')
 }
@@ -2002,7 +2002,7 @@ fn decode_node(node: Node<'_>, src: &str, st: &St) -> Option<Vec<(String, bool)>
     )
 }
 
-/// The same for a value a variable keeps (Fable R3 H1): no `./` mark, since `substitute` quotes the value again where
+/// The same for a value a variable keeps: no `./` mark, since `substitute` quotes the value again where
 /// it is used and the mark is added there, only when the value starts that word (`a$X` with `X='~'` is `a~`).
 fn decode_value(node: Node<'_>, src: &str, st: &St) -> Option<Vec<(String, bool)>> {
     decode_raw(
@@ -2019,7 +2019,7 @@ pub(crate) fn decode_word(
 ) -> Option<Vec<(String, bool)>> {
     let mut words = decode_raw(raw, vars, home)?;
     for (text, _) in &mut words {
-        // R-66: `shell_words` expands `~` and `~/` and rejects an unquoted `~name`, so a word still starting with `~`
+        // `shell_words` expands `~` and `~/` and rejects an unquoted `~name`, so a word still starting with `~`
         // was quoted (`'~cache'`): `./` keeps `unpinned` from reading it as an expansion.
         if text.starts_with('~') {
             text.insert_str(0, "./");
@@ -2137,9 +2137,9 @@ pub(crate) struct Reached {
     pub(crate) path: PathBuf,
     pub(crate) exists: bool,
     /// A component could not be read (permission, read-link error, a link loop): the path is not proven anywhere, so
-    /// it never counts as inside a root (Astra H7).
+    /// it never counts as inside a root.
     pub(crate) indeterminate: bool,
-    /// R-56(b): the walk passed through `/proc` or `/dev/fd`, where a link names the open files of whichever process
+    /// The walk passed through `/proc` or `/dev/fd`, where a link names the open files of whichever process
     /// reads it: Fuigo's table, not the shell's. Only the strict check reads it.
     pub(crate) proc_hop: bool,
 }
@@ -2152,7 +2152,7 @@ pub(crate) fn reach(path: &Path, follow_final: bool, links: &[(PathBuf, PathBuf)
     let mut missing = false;
     let mut indeterminate = false;
     let mut proc_hop = false;
-    // R-66: a link followed inside `/proc` or `/dev/fd` names Fuigo's table for good; a lexical `..` out of it does not.
+    // A link followed inside `/proc` or `/dev/fd` names Fuigo's table for good; a lexical `..` out of it does not.
     let mut proc_link = false;
     let in_proc = |p: &Path| p.starts_with("/proc") || p.starts_with("/dev/fd");
     while let Some(part) = rest.pop() {
@@ -2217,7 +2217,7 @@ pub(crate) fn reach(path: &Path, follow_final: bool, links: &[(PathBuf, PathBuf)
     } else if missing {
         false
     } else {
-        // Only a genuine NotFound is absent; any other error on the final component counts as existing (Astra H5).
+        // Only a genuine NotFound is absent; any other error on the final component counts as existing.
         let meta = if follow_final {
             std::fs::metadata(&cur)
         } else {
@@ -2306,7 +2306,7 @@ pub struct GuardEnv {
     home_canon: Option<PathBuf>,
     fuigo_home: Option<PathBuf>,
     /// Each authority root's resolved form and its spelling (`~/.claude`, `$FUIGO_HOME`), so a write through the
-    /// physical path of a symlinked root still matches the authority files (Astra H5).
+    /// physical path of a symlinked root still matches the authority files.
     aliases: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -2413,7 +2413,7 @@ impl GuardEnv {
     /// A user-tier file Fuigo reads as the user's authority, by spelling (r3 §1): under `~/.claude` or `$FUIGO_HOME`,
     /// the config and settings files, the hook roots, the sandbox and MCP config, the per-session grant stores, and the
     /// folder-trust inputs. Any write to one counts. Everything else under `$FUIGO_HOME` (sessions, `/goal` plans,
-    /// memory, worktrees) is inside the workspace like any root (Fable H3).
+    /// memory, worktrees) is inside the workspace like any root.
     fn authority_path(&self, path: &Path) -> bool {
         self.authority_spelled(path)
             || self.aliases.iter().any(|(resolved, spelled)| {
@@ -2447,7 +2447,7 @@ impl GuardEnv {
                 .any(|f| f == path))
     }
 
-    /// The same, by file identity (Astra r3 N2): an existing file with other names that IS an authority file.
+    /// The same, by file identity: an existing file with other names that IS an authority file.
     fn authority_identity(&self, reached: &Path) -> bool {
         if !hard_linked_file(reached) {
             return false;
@@ -2472,7 +2472,7 @@ impl GuardEnv {
 #[derive(Debug, Clone)]
 struct Token {
     lexical: PathBuf,
-    /// As typed (joined to its base, `..` kept): resolved in kernel order for the containment check (Astra H7).
+    /// As typed (joined to its base, `..` kept): resolved in kernel order for the containment check.
     spelled: PathBuf,
     broad: bool,
 }
@@ -2488,7 +2488,7 @@ struct Created {
 #[derive(Debug, Clone, PartialEq)]
 struct Pending {
     lexical: PathBuf,
-    /// The resolved target that was absent (Fable H2: the record is keyed on what the kernel reaches).
+    /// The resolved target that was absent (the record is keyed on what the kernel reaches).
     reached: PathBuf,
     /// Requests seen since; dropped after [`PENDING_TTL`] so a path someone else creates later is not adopted.
     age: u8,
@@ -2659,7 +2659,7 @@ impl OutsideGuard {
         lock(&self.0).rules.is_some()
     }
 
-    /// The CLI and user-tier allow rules loaded at session start; a rule written later never exempts (Grok r3 H3).
+    /// The CLI and user-tier allow rules loaded at session start; a rule written later never exempts.
     /// The host answers permission prompts (`initialize` `_meta."fuigo/permissionPrompts": true`); never cleared.
     pub fn set_client_prompts(&self) {
         lock(&self.0).client_prompts = true;
@@ -2717,7 +2717,7 @@ impl OutsideGuard {
             for base in bases {
                 let spelled = base.join(&expanded);
                 let lexical = fuigo_paths::normalize_lexically(&spelled);
-                // A typed directory that resolves to `/`, a first-level directory or `$HOME` covers only itself (Grok M4).
+                // A typed directory that resolves to `/`, a first-level directory or `$HOME` covers only itself.
                 let broad = env.broad(&lexical) || env.broad(&reach(&spelled, true, &[]).path);
                 if !inner.tokens.iter().any(|t| t.spelled == spelled) {
                     inner.tokens.push(Token {
@@ -2814,7 +2814,7 @@ impl OutsideGuard {
                         .iter()
                         .any(|name| env.authority_path(name))
                     || (reached.exists && env.authority_identity(&reached.path));
-                // Only an absent path outside the roots can become an agent-created file (Fable M7).
+                // Only an absent path outside the roots can become an agent-created file.
                 if !reached.exists
                     && !env.inside(&reached.path)
                     && matches!(
@@ -2834,7 +2834,7 @@ impl OutsideGuard {
                 let inside = !reached.indeterminate && env.inside(&reached.path);
                 // W-SEC-07 (P-34): removing `/`, `$HOME`, a first-level folder or a direct child of `$HOME` is guarded
                 // even inside the workspace (a workspace at `~` or `/` holds them).
-                // R-56(e): a working root itself too (a nested one included); a glob's parent or a `find` start stands
+                // A working root itself too (a nested one included); a glob's parent or a `find` start stands
                 // for what lies under it, so it is not a removal of the root.
                 // Judged on the spelling as well as the target: `rm -rf /var/` removes what `/var` links to.
                 let guarded = |path: &Path| {
@@ -2854,7 +2854,7 @@ impl OutsideGuard {
                 if !destructive {
                     continue;
                 }
-                // An approval covers its exact resolved path only, a workspace link's directory included (Fable M4).
+                // An approval covers its exact resolved path only, a workspace link's directory included.
                 let approved_here = approved.iter().any(|a| reached.path == a.path);
                 let exempt = typed(&tokens, &lexical, &reached.path, follow)
                     || approved_here
@@ -2912,7 +2912,7 @@ impl OutsideGuard {
     }
 
     /// After the decision: an allowed request's S1 hits were approved by the user (remembered by resolved path for
-    /// the session, Fable r3 H5), and the paths it may create are checked for existence at the next request.
+    /// the session), and the paths it may create are checked for existence at the next request.
     pub fn after_decision(&self, verdict: &OutsideVerdict, allowed: bool) {
         if !allowed {
             return;
@@ -2933,9 +2933,9 @@ impl OutsideGuard {
     }
 }
 
-/// A resolved path absent when an allowed request was decided that exists now was created by it (Astra r3: what
+/// A resolved path absent when an allowed request was decided that exists now was created by it (what
 /// happened, not the command's syntax). The record is the resolved path, so a `..` across a link cannot make an
-/// existing file look created (Fable H2). A hard-linked file is never recorded (Fable r3 M9).
+/// existing file look created. A hard-linked file is never recorded.
 fn promote_pending(inner: &mut Inner) {
     let pending = std::mem::take(&mut inner.pending);
     for mut p in pending {
@@ -2963,9 +2963,9 @@ fn promote_pending(inner: &mut Inner) {
 }
 
 /// W-SEC-05 / R-56: whether a write effect leaves the working directories under the strict flag: it passes only when
-/// the path as spelled is an exact device sink (R-56(c): before any normalisation), or every reached form is inside a
-/// root. A path that is indeterminate or passes through `/proc` or `/dev/fd` (R-56(b): `reach` would read Fuigo's own
-/// fd table) counts as outside; `/dev/shm` and the rest of `/dev` are judged by the roots like any path (R-56(g)).
+/// the path as spelled is an exact device sink (before any normalisation), or every reached form is inside a
+/// root. A path that is indeterminate or passes through `/proc` or `/dev/fd` (`reach` would read Fuigo's own
+/// fd table) counts as outside; `/dev/shm` and the rest of `/dev` are judged by the roots like any path.
 fn strict_outside(env: &GuardEnv, extra: &[PathBuf], effect: &S1Effect, modes: &[bool]) -> bool {
     if !matches!(
         effect.kind,
@@ -2987,7 +2987,7 @@ fn strict_outside(env: &GuardEnv, extra: &[PathBuf], effect: &S1Effect, modes: &
     })
 }
 
-/// R-56(d): a file-tool write, on exactly the path the tool opens: a single-file Edit opens `resolve_model_path` (`~`
+/// A file-tool write, on exactly the path the tool opens: a single-file Edit opens `resolve_model_path` (`~`
 /// expanded, quotes stripped, the display cwd mapped); an `apply_patch` target is written at `base.join`.
 pub(crate) fn edit_effects(
     base: &Path,
@@ -3030,7 +3030,7 @@ fn is_sink(path: &Path) -> bool {
 }
 
 /// Sean 11-21 (1): the lexical match on the typed spelling (`.`/`..` collapsed), and the resolved target must still be
-/// inside the resolved typed path, so no link below a typed folder (Fable r3 H4) and no `..` across a link (Astra r3
+/// inside the resolved typed path, so no link below a typed folder and no `..` across a link (Astra r3
 /// N1) borrows its authority.
 fn typed(tokens: &[Token], lexical: &Path, reached: &Path, follow: bool) -> bool {
     tokens.iter().any(|t| {
@@ -3057,7 +3057,7 @@ fn created_by_agent(created: &[Created], lexical: &Path, reached: &Path, follow:
 }
 
 /// A CLI or user-tier allow rule loaded at session start that matches the segment performing the effect and spells
-/// the target (lexical or resolved) or a non-broad parent of it literally (Fable r3 M8).
+/// the target (lexical or resolved) or a non-broad parent of it literally.
 fn pre_allowed(
     rules: &[PermissionRule],
     env: &GuardEnv,
@@ -3133,10 +3133,10 @@ fn expand_home(word: &str, home: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Path-shaped words of a user prompt, with surrounding quotes, backticks and brackets and trailing punctuation
-/// stripped (Fable r3 M10, Grok r3 #8). Bare words, quoted or not, are never tokens (Fable r3 H3).
+/// stripped. Bare words, quoted or not, are never tokens.
 fn user_words(text: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
-    // A quoted path is one word: its space-separated pieces are not tokens of their own (Astra H6). A quoted span that
+    // A quoted path is one word: its space-separated pieces are not tokens of their own. A quoted span that
     // is not path-shaped (an apostrophe in prose) leaves the text as it was.
     let mut rest = text.to_owned();
     for quote in ['"', '\'', '`'] {

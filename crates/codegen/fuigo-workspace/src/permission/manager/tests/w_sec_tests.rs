@@ -1,6 +1,6 @@
 //! SEC/PERM (W-SEC-NET): the permission rows through the manager's own entry, `PermissionHandle::request`.
 //!
-//! W-SEC-20 call site (R-43): a process's private files (R-27) are refused before every approving path, on every handle.
+//! W-SEC-20 call site: a process's private files are refused before every approving path, on every handle.
 
 use super::*;
 use crate::permission::types::{EditTargets, PermissionConfig, ReadResolution, ReadTargets};
@@ -117,7 +117,7 @@ fn edit_proc_self_mem_and_patch_target_denied() {
         for (mode, handle) in approving_handles(&cwd) {
             let d = decide(&handle, at(&cwd, AccessKind::Edit("/proc/self/mem".into()))).await;
             assert!(private_denied(&d), "{mode} edit: {d:?}");
-            // `apply_patch`: the access is a placeholder; the targets are judged (Fable R2 M2: pass `patch_targets`).
+            // `apply_patch`: the access is a placeholder; the targets are judged (pass `patch_targets`).
             let patch = |targets: Vec<String>| PermissionRequest {
                 edit_targets: Some(EditTargets::Paths(targets)),
                 ..at(&cwd, AccessKind::Edit("apply_patch".into()))
@@ -153,7 +153,7 @@ fn read_via_workspace_symlink_to_environ_denied() {
     });
 }
 
-/// Fable R3 M2: on macOS the root volume is case-insensitive and `/.nofollow/` is a kernel path prefix, so
+/// On macOS the root volume is case-insensitive and `/.nofollow/` is a kernel path prefix, so
 /// `/DEV/fd/N` and `/.nofollow/dev/fd/N` open `/dev/fd/N`. The whole call is denied (the followed spelling is
 /// judged). The macOS rows run only in the Mac integration gate; Linux runs the `/dev/fd/0` row.
 #[test]
@@ -174,7 +174,7 @@ fn dev_fd_aliases_are_denied() {
     });
 }
 
-/// Fable R3 M1: a form the tool does not open, whose own open fails the same way (here ENOTDIR: a display cwd that
+/// A form the tool does not open, whose own open fails the same way (here ENOTDIR: a display cwd that
 /// is a file), hides nothing and must not refuse the read the tool does open. The box runs as root, so EACCES cannot
 /// be produced there; ENOTDIR exercises the same rule.
 #[test]
@@ -843,7 +843,7 @@ fn r56_strict_trusted_path_is_unchanged() {
     });
 }
 
-/// R-304, R-309: the denies of a `FUIGO_CONFIG_PATH` overlay hold in always-approve, over a trusted project's allow. They
+/// The denies of a `FUIGO_CONFIG_PATH` overlay hold in always-approve, over a trusted project's allow. They
 /// stay as they were at the start, through every reload of the session's policy: a later change of the file does nothing.
 #[test]
 fn overlay_denies_hold_in_always_approve_and_after_a_reload() {

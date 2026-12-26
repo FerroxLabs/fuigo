@@ -734,6 +734,10 @@ impl IndexManager {
                 if needs_background_validation {
                     let bg_handle = bg_handle_weak;
                     let root_path = config.root_path.clone();
+                    let cache_path = config
+                        .cache_path
+                        .clone()
+                        .unwrap_or_else(|| crate::manager::get_cache_path(&config.root_path));
                     // Collect file paths and metadata for background validation
                     let cached_data: Vec<(String, FileMeta)> = manager
                         .index
@@ -748,7 +752,7 @@ impl IndexManager {
                         .name("index-bg-refresh".to_string())
                         .spawn(move || {
                             let _guard = tracing::dispatcher::set_default(&bg_dispatcher);
-                            background_index_refresh(root_path, cached_data, bg_handle);
+                            background_index_refresh(root_path, cache_path, cached_data, bg_handle);
                         })
                         .expect("Failed to spawn background refresh thread");
                 }
@@ -1102,9 +1106,16 @@ impl IndexManager {
         let stale_count = stale_files.len();
         let deleted_count = deleted_files.len();
 
-        // Remove deleted files
+        // Remove deleted files; one that came back since the scan is re-read, if the scan's walk would find it
+        let root = self.config.root_path.clone();
+        let returned = walk_only(&root, &deleted_files);
         for path in deleted_files {
-            Arc::make_mut(&mut self.index).remove_file(Path::new(&path));
+            let abs_path = root.join(&path);
+            if returned.contains(&abs_path) {
+                self.reindex_file(&abs_path);
+            } else {
+                Arc::make_mut(&mut self.index).remove_file(Path::new(&path));
+            }
         }
 
         // Reindex stale files
@@ -1302,12 +1313,11 @@ impl IndexManager {
 /// this call returns early without doing any work.
 fn background_index_refresh(
     root_path: PathBuf,
+    cache_path: PathBuf,
     cached_data: Vec<(String, FileMeta)>,
     handle: Weak<IndexManagerHandle>,
 ) {
     use crate::manager::lock::{IndexOperation, LockResult, try_lock};
-    use rayon::prelude::*;
-    use std::collections::HashSet;
 
     // Test seam: delay file keeps this bg thread alive to prove the actor
     // still exits promptly on handle-drop.
@@ -1319,7 +1329,7 @@ fn background_index_refresh(
     }
 
     // Try to acquire exclusive lock for background refresh
-    let _lock_guard = match try_lock(&root_path, IndexOperation::BackgroundRefresh) {
+    let _lock_guard = match try_lock(&root_path, &cache_path, IndexOperation::BackgroundRefresh) {
         LockResult::Acquired(guard) => guard,
         LockResult::Busy {
             operation,
@@ -1341,15 +1351,84 @@ fn background_index_refresh(
         "Starting background index validation"
     );
 
+    let (stale_files, deleted) = scan_for_changes(&root_path, &cached_data);
+
+    let total_elapsed = start.elapsed();
+    tracing::info!(
+        stale = stale_files.len(),
+        deleted = deleted.len(),
+        total_elapsed_ms = total_elapsed.as_millis() as u64,
+        "Background validation complete, sending refresh command"
+    );
+
+    // Send result only if the manager is still leased (Weak upgrades).
+    // Otherwise discard -- the actor already exited.
+    if (!stale_files.is_empty() || !deleted.is_empty())
+        && let Some(handle) = handle.upgrade()
+    {
+        let _ = handle.command_tx.send(IndexCommand::BackgroundRefresh {
+            stale_files,
+            deleted_files: deleted,
+        });
+    }
+}
+
+/// The walk that decides which files a refresh may pick up: no hidden or ignored files, links not followed.
+fn source_walker(root_path: &Path) -> ignore::WalkBuilder {
+    let mut walker = ignore::WalkBuilder::new(root_path);
+    walker
+        .hidden(true) // Skip hidden files/dirs
+        .git_ignore(true) // Respect .gitignore
+        .git_global(true)
+        .git_exclude(true);
+    walker
+}
+
+/// Those of `paths` (relative to the root) that [`source_walker`] finds as regular files, as absolute paths.
+fn walk_only(root_path: &Path, paths: &[String]) -> std::collections::HashSet<PathBuf> {
+    // Usually nothing came back: one stat each, and no walk
+    let wanted: std::collections::HashSet<PathBuf> = paths
+        .iter()
+        .map(|p| root_path.join(p))
+        .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+        .collect();
+    if wanted.is_empty() {
+        return wanted;
+    }
+    let dirs: std::collections::HashSet<PathBuf> = wanted
+        .iter()
+        .flat_map(|p| p.ancestors().map(Path::to_path_buf))
+        .collect();
+    source_walker(root_path)
+        .filter_entry(move |e| dirs.contains(e.path()))
+        .build()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()) && wanted.contains(e.path()))
+        .map(|e| e.into_path())
+        .collect()
+}
+
+/// The background refresh's file scan: cached files whose stat changed (stale) or that are gone (deleted), then the
+/// supported files the cache has never seen (new, returned with the stale ones).
+/// Stale and new paths come back absolute, since they are re-read; deleted ones as their cache keys.
+fn scan_for_changes(
+    root_path: &Path,
+    cached_data: &[(String, FileMeta)],
+) -> (Vec<String>, Vec<String>) {
+    use rayon::prelude::*;
+    use std::collections::HashSet;
+
+    let start = Instant::now();
     // Phase 1: Parallel stat check on cached files to find stale/deleted
     let (stale_from_cache, deleted): (Vec<_>, Vec<_>) = cached_data
         .par_iter()
         .filter_map(|(path, cached_meta)| {
-            let path_ref = Path::new(path);
-            if cached_meta.is_stale(path_ref) {
+            // Cache keys are relative to the root: stat them there, not against the process's working directory
+            let abs_path = root_path.join(path);
+            if cached_meta.is_stale(&abs_path) {
                 // Check if file exists or is deleted
-                if path_ref.exists() {
-                    Some((Some(path.clone()), None)) // Stale
+                if abs_path.exists() {
+                    Some((Some(abs_path.to_string_lossy().into_owned()), None)) // Stale
                 } else {
                     Some((None, Some(path.clone()))) // Deleted
                 }
@@ -1390,16 +1469,18 @@ fn background_index_refresh(
     let cached_set: HashSet<&str> = cached_data.iter().map(|(p, _)| p.as_str()).collect();
     let registry = crate::languages::LanguageRegistry::new();
 
-    let new_files: Vec<String> = ignore::WalkBuilder::new(&root_path)
-        .hidden(true) // Skip hidden files/dirs
-        .git_ignore(true) // Respect .gitignore
-        .git_global(true)
-        .git_exclude(true)
+    let new_files: Vec<String> = source_walker(root_path)
         .build()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
         .filter(|e| registry.is_supported(e.path()))
-        .filter(|e| !cached_set.contains(e.path().to_string_lossy().as_ref()))
+        .filter(|e| {
+            !cached_set.contains(
+                to_relative_path(root_path, e.path())
+                    .to_string_lossy()
+                    .as_ref(),
+            )
+        })
         .map(|e| e.path().to_string_lossy().into_owned())
         .collect();
 
@@ -1414,24 +1495,7 @@ fn background_index_refresh(
     let mut stale_files = stale_from_cache;
     stale_files.extend(new_files);
 
-    let total_elapsed = start.elapsed();
-    tracing::info!(
-        stale = stale_files.len(),
-        deleted = deleted.len(),
-        total_elapsed_ms = total_elapsed.as_millis() as u64,
-        "Background validation complete, sending refresh command"
-    );
-
-    // Send result only if the manager is still leased (Weak upgrades).
-    // Otherwise discard -- the actor already exited.
-    if (!stale_files.is_empty() || !deleted.is_empty())
-        && let Some(handle) = handle.upgrade()
-    {
-        let _ = handle.command_tx.send(IndexCommand::BackgroundRefresh {
-            stale_files,
-            deleted_files: deleted,
-        });
-    }
+    (stale_files, deleted)
 }
 
 /// Extract symbols from a parsed tree and intern them directly into the index.
@@ -2180,6 +2244,121 @@ mod tests {
         assert!(
             dropped_at.elapsed() < Duration::from_secs(3),
             "actor exited only after the bg delay elapsed — bg is still pinning the channel"
+        );
+    }
+
+    /// A file that comes back between the warm-load scan and the apply is re-read, not dropped.
+    #[test]
+    fn refresh_keeps_a_deleted_file_that_came_back() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let names = ["back", "gone", "ignored"];
+        for name in names {
+            fs::write(
+                root.join(format!("{name}.rs")),
+                format!("fn {name}_fn() {{}}"),
+            )
+            .unwrap();
+        }
+        let handle = IndexManager::spawn(
+            IndexManagerConfig::new(root.to_path_buf())
+                .without_cache_load()
+                .without_cache_save(),
+        );
+        let cached: Vec<(String, FileMeta)> = handle
+            .get_snapshot()
+            .unwrap()
+            .file_paths_with_meta()
+            .map(|(path, meta)| (path.to_string(), *meta))
+            .collect();
+
+        for name in names {
+            fs::remove_file(root.join(format!("{name}.rs"))).unwrap();
+        }
+        let (stale_files, deleted_files) = scan_for_changes(root, &cached);
+        assert_eq!(deleted_files.len(), 3);
+        fs::write(root.join("back.rs"), "fn back_fn() {}").unwrap();
+        fs::write(root.join("ignored.rs"), "fn ignored_fn() {}").unwrap();
+        fs::write(root.join(".ignore"), "ignored.rs\n").unwrap();
+        handle
+            .command_tx
+            .send(IndexCommand::BackgroundRefresh {
+                stale_files,
+                deleted_files,
+            })
+            .unwrap();
+
+        let snapshot = handle.get_snapshot().unwrap();
+        assert!(!snapshot.has_definition("gone_fn"), "a gone file stayed");
+        assert!(
+            !snapshot.has_definition("ignored_fn"),
+            "an ignored file stayed"
+        );
+        assert!(
+            snapshot.has_definition("back_fn"),
+            "the returned file was dropped"
+        );
+        handle.shutdown().unwrap();
+    }
+
+    /// Cache keys are relative to the root and the walk is absolute: a warm load of an unchanged tree reparses
+    /// nothing, whatever the process's working directory is.
+    #[test]
+    fn warm_scan_of_an_unchanged_tree_finds_nothing_to_reparse() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "fn a() {}").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/b.rs"), "fn b() {}").unwrap();
+        let index = IndexBuilder::new().build(root).unwrap();
+        let cached: Vec<(String, FileMeta)> = index
+            .file_paths_with_meta()
+            .map(|(path, meta)| (path.to_string(), *meta))
+            .collect();
+        assert_eq!(cached.len(), 2);
+
+        assert_eq!(scan_for_changes(root, &cached), (vec![], vec![]));
+
+        // Changes are still seen: stale and new files come back absolute (they are re-read), deleted ones as cache keys
+        fs::write(root.join("a.rs"), "fn a_changed() {}\n").unwrap();
+        fs::remove_file(root.join("sub/b.rs")).unwrap();
+        fs::write(root.join("c.rs"), "fn c() {}").unwrap();
+        let (mut stale, deleted) = scan_for_changes(root, &cached);
+        stale.sort();
+        let abs = |name: &str| root.join(name).to_string_lossy().into_owned();
+        assert_eq!(stale, vec![abs("a.rs"), abs("c.rs")]);
+        assert_eq!(
+            deleted,
+            vec![Path::new("sub").join("b.rs").to_string_lossy().into_owned()]
+        );
+    }
+
+    /// A repository that commits `.goto_index.lock` as a link must not get a file outside it written through that link.
+    #[cfg(unix)]
+    #[test]
+    fn background_refresh_writes_no_lock_into_the_repository() {
+        let repo = tempdir().unwrap();
+        let cache = tempdir().unwrap();
+        let victim = cache.path().join("victim");
+        fs::write(&victim, "").unwrap();
+        let planted = repo.path().join(".goto_index.lock");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+        background_index_refresh(
+            repo.path().to_path_buf(),
+            cache.path().join("index.bin"),
+            Vec::new(),
+            Weak::new(),
+        );
+
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "",
+            "the lock followed the planted link"
+        );
+        assert!(
+            planted.symlink_metadata().is_ok(),
+            "the repository's own file was removed"
         );
     }
 }

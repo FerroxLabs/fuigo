@@ -221,7 +221,7 @@ pub(crate) async fn capture_refusal<F: std::future::Future>(
 tokio::task_local! {
     /// A refusal Fuigo itself generated while running a sign-in, built only from endpoint keys (no query, no userinfo)
     /// and origins. It travels beside the error, never inside it, so provider text can never be mistaken for it
-    /// (Astra r2). Callers that show a reason to a client wrap the flow in [`capture_trusted_refusal`].
+    /// . Callers that show a reason to a client wrap the flow in [`capture_trusted_refusal`].
     static TRUSTED_REFUSAL: std::cell::RefCell<Option<String>>;
 }
 
@@ -1073,7 +1073,7 @@ mod tests {
 
     #[test]
     fn a_resource_document_cannot_admit_a_token_endpoint_for_rejected_as_metadata() {
-        // Astra r1 HIGH: R's protected-resource document carries a stray token_endpoint, and a later "custom" document
+        // R's protected-resource document carries a stray token_endpoint, and a later "custom" document
         // served from R declares A as issuer and names R/token. Neither may admit R/token.
         let checked = client_with_no_proxy();
         let resource =
@@ -1113,7 +1113,7 @@ mod tests {
 
     #[test]
     fn a_document_on_a_resource_looking_path_cannot_launder_an_endpoint_for_another_issuer() {
-        // Astra r2 HIGH: the stray endpoint is admitted from a path under /mcp, the AS document that names it for
+        // The stray endpoint is admitted from a path under /mcp, the AS document that names it for
         // issuer A sits on a path containing "oauth-protected-resource"; both are judged, so the refusal wins.
         let checked = client_with_no_proxy();
         checked.learn_token_endpoint(
@@ -1136,7 +1136,7 @@ mod tests {
 
     #[test]
     fn a_tenant_path_containing_a_well_known_word_is_not_a_false_refusal() {
-        // Astra r2 MEDIUM: legitimate AS metadata must be admitted whatever its path says.
+        // Legitimate AS metadata must be admitted whatever its path says.
         let checked = client_with_no_proxy();
         checked.learn_token_endpoint(
             &reqwest::Url::parse("https://a.example/.well-known/oauth-authorization-server/tenants/oauth-protected-resource-demo").unwrap(),
@@ -1152,7 +1152,7 @@ mod tests {
 
     #[test]
     fn a_full_table_fails_closed_and_never_suppresses_a_refusal() {
-        // Astra r2 HIGH: after saturation a refusal of an already admitted endpoint was dropped.
+        // After saturation a refusal of an already admitted endpoint was dropped.
         let checked = client_with_no_proxy();
         let served =
             reqwest::Url::parse("https://as.example.com/.well-known/oauth-authorization-server")
@@ -1194,7 +1194,7 @@ mod tests {
 
     #[test]
     fn a_protected_resource_document_with_a_stray_token_endpoint_neither_admits_nor_poisons() {
-        // Astra r3 MEDIUM: R's resource metadata (RFC 9728 allows extension fields) names AS A and carries a stray
+        // R's resource metadata (RFC 9728 allows extension fields) names AS A and carries a stray
         // token_endpoint on A; it must be ignored, not recorded as a refusal that blocks A's real metadata later.
         let checked = client_with_no_proxy();
         checked.learn_token_endpoint(
@@ -1224,7 +1224,7 @@ mod tests {
 
     #[test]
     fn dynamic_registration_json_is_not_mistaken_for_a_credential_request() {
-        // Astra r1 MEDIUM: a scope containing '&' and '=' is legal and lands inside the JSON registration body.
+        // A scope containing '&' and '=' is legal and lands inside the JSON registration body.
         let checked = client_with_no_proxy();
         let register = reqwest::Client::new()
             .post("https://as.example.com/register")
@@ -1248,7 +1248,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_denylisted_token_endpoint_still_reports_the_reason() {
-        // Astra r1 MEDIUM: check_url used to return before the refusal reason was recorded.
+        // check_url used to return before the refusal reason was recorded.
         let checked = CheckedOAuthClient::new().unwrap();
         let request = checked
             .follow

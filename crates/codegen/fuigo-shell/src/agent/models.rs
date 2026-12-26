@@ -58,7 +58,9 @@ pub(crate) enum ModelFetchAuth {
 }
 
 impl ModelFetchAuth {
-    /// Precedence: custom_endpoint, then session, then deployment, then API key.
+    /// Precedence: custom_endpoint, then session, then API key, then deployment.
+    /// The API key goes before the deployment key: the list fetch for a deployment authenticates with a login only, so
+    /// without one it sends nothing and the key's list would never load.
     pub(crate) fn resolve(endpoints: &config::EndpointsConfig, has_cached_session: bool) -> Self {
         if endpoints.has_custom_endpoint() {
             Self::CustomEndpoint
@@ -66,10 +68,10 @@ impl ModelFetchAuth {
             Self::ApiKey
         } else if has_cached_session {
             Self::Session
-        } else if endpoints.deployment_key.is_some() {
-            Self::Deployment
         } else if crate::agent::auth_method::has_fuigo_api_key_env() {
             Self::ApiKey
+        } else if endpoints.deployment_key.is_some() {
+            Self::Deployment
         } else {
             Self::Session
         }
@@ -161,7 +163,7 @@ struct CatalogState {
     allowlist_excludes_all: bool,
     /// Bumped on identity change; a fetch captured before it must not apply.
     generation: u64,
-    /// Bumped by every catalog apply. A revalidation vouches for the revision it validated only (R-101 (5)).
+    /// Bumped by every catalog apply. A revalidation vouches for the revision it validated only.
     revision: u64,
 }
 
@@ -628,7 +630,7 @@ impl ModelsManager {
     /// `Some(true)` when the user set the auto-compact threshold for it.
     ///
     /// Decided from the name on the wire. `flux-auto` is not cut, and Flux's own tiers have a far larger window there than
-    /// the floor we hold them at (R-311), so they count only when the user put `window` above it. `None` also where the
+    /// the floor we hold them at, so they count only when the user put `window` above it. `None` also where the
     /// window is a guess, because then there is no number to stay under.
     pub(crate) fn flux_trims(&self, base_url: &str, wire: &str, window: u64) -> Option<bool> {
         self.flux_trims_for_threshold(base_url, wire, window, None)
@@ -760,6 +762,12 @@ impl ModelsManager {
         self.inner.current_model_id.read().clone()
     }
 
+    /// [`ModelEntry::keeps_own_key`] of the catalog's `model` (an id or the name it is sent under).
+    pub(crate) fn keeps_own_key(&self, model: &str) -> bool {
+        crate::agent::config::find_model_by_id(&self.models(), model)
+            .is_some_and(ModelEntry::keeps_own_key)
+    }
+
     pub(crate) fn set_current_model_id(&self, id: acp::ModelId) {
         self.inner
             .user_selected_model
@@ -796,7 +804,7 @@ impl ModelsManager {
     }
 
     /// The wire model and detector config the laziness classifier uses for the session's selected catalog key
-    /// (P169 round 8): `None` when a fleet pin does not admit it.
+    /// `None` when a fleet pin does not admit it.
     pub(crate) fn laziness_target(
         &self,
         catalog_key: &str,
@@ -1203,7 +1211,7 @@ impl ModelsManager {
     /// is otherwise answered from it for the whole TTL, which is the staleness a refresh exists to skip. `revalidate`
     /// keeps it and sends its validators in the background: a 304 renews its TTL and keeps its rows. With
     /// `remote_fetch` off the catalog is not fetched and the cache is kept. The 401 throttle and the identity fence still apply.
-    /// Both also refresh the user's own `[model_providers.*]` lists (R-104 (2)), as at startup: `force` lists them now and
+    /// Both also refresh the user's own `[model_providers.*]` lists, as at startup: `force` lists them now and
     /// may run a command `auth` helper, `revalidate` uses only a token one already minted.
     /// Returns whether any forced list was refreshed, or a background refresh was requested.
     pub(crate) async fn refresh_catalog(&self, refresh: CatalogRefresh) -> bool {
@@ -1482,7 +1490,7 @@ impl ModelsManager {
             // catalog-reload watcher for nothing.
             Ok(ModelsFetchOutcome::NotModified(models)) => {
                 self.note_fetch_succeeded();
-                // R-101 (5): it vouches for the revision it validated; a catalog applied since (a `force`) is newer.
+                // It vouches for the revision it validated; a catalog applied since (a `force`) is newer.
                 if revalidate
                     .is_some_and(|validated| validated != self.inner.catalog.read().revision)
                 {
@@ -2035,7 +2043,7 @@ impl ModelsManager {
     }
 
     /// Discards a result captured before an identity change, or a revalidation of a catalog `revision` that is no
-    /// longer current (R-101 (5)); returns whether the catalog applied.
+    /// longer current; returns whether the catalog applied.
     fn apply_catalog_fenced(
         &self,
         cfg: &config::Config,

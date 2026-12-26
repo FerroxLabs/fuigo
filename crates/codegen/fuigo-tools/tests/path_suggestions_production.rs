@@ -69,7 +69,7 @@ async fn pattern1_parent_exists_wrong_leaf_suggests_similar() {
     let missing = root
         .join("features/billing/impl/src/main/kotlin/com/example/billing/BillingFeaturesImpl.kt");
 
-    let hint = path_not_found_hint(&missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
 
     assert!(hint.suggestion.is_none(), "dropped-folder should not fire");
     let names = similar_names(&hint);
@@ -86,7 +86,7 @@ async fn pattern1_pluralization_typo() {
     let cwd = root.clone();
     let missing = root.join("lib");
 
-    let hint = path_not_found_hint(&missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
 
     let names = similar_names(&hint);
     assert!(
@@ -102,7 +102,7 @@ async fn pattern1_missing_extension() {
     let cwd = root.clone();
     let missing = root.join("README");
 
-    let hint = path_not_found_hint(&missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
 
     let names = similar_names(&hint);
     assert!(
@@ -118,7 +118,7 @@ async fn pattern1_wrong_suffix() {
     let cwd = root.clone();
     let missing = root.join("src/util/helpers.rs");
 
-    let hint = path_not_found_hint(&missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
 
     let names = similar_names(&hint);
     assert!(
@@ -135,7 +135,7 @@ async fn pattern1_parent_dir_itself_missing() {
     let cwd = root.clone();
     let missing = root.join("nonexistent_dir/foo.rs");
 
-    let hint = path_not_found_hint(&missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
 
     assert!(hint.suggestion.is_none());
     assert!(hint.similar.is_empty(), "no parent dir to scan");
@@ -150,7 +150,7 @@ async fn pattern1_contributing_md_guess() {
     let cwd = root.clone();
     let missing = root.join("CONTRIBUTING.md");
 
-    let hint = path_not_found_hint(&missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
 
     assert!(hint.suggestion.is_none());
     // "CONTRIBUTING.md" doesn't substring-match "LICENSE" or "Cargo.toml"
@@ -177,7 +177,7 @@ async fn pattern2_absolute_path_completely_different_tree() {
     let cwd = root.clone();
     let unrelated = PathBuf::from("/Users/other/project/src/foo.rs");
 
-    let hint = path_not_found_hint(&unrelated, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&unrelated, &cwd, &cwd, &[]).await;
 
     assert!(hint.suggestion.is_none());
     assert!(hint.similar.is_empty());
@@ -192,7 +192,7 @@ async fn pattern2_fuigo_sessions_internal_path() {
     let internal =
         PathBuf::from("/tmp/.tool/sessions/%2Fworkspace%2Frepo/abc-123/terminal/log.txt");
 
-    let hint = path_not_found_hint(&internal, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&internal, &cwd, &cwd, &[]).await;
 
     assert!(hint.suggestion.is_none());
     assert!(hint.similar.is_empty());
@@ -219,7 +219,7 @@ async fn pattern3_dropped_folder_with_display_remap() {
     // equivalent: root/worktree/src.
     let resolved_missing = root.join("worktree/src");
 
-    let hint = path_not_found_hint(&resolved_missing, &resolved_cwd, &display_cwd).await;
+    let hint = path_not_found_hint(&resolved_missing, &resolved_cwd, &display_cwd, &[]).await;
 
     if let Some(ref suggestion) = hint.suggestion {
         // Suggestion must be in display space, not resolved space.
@@ -245,7 +245,7 @@ async fn pattern3_dropped_folder_relative_path_skipped() {
 
     let relative_missing = PathBuf::from("src/nonexistent.rs");
 
-    let hint = path_not_found_hint(&relative_missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&relative_missing, &cwd, &cwd, &[]).await;
 
     assert!(
         hint.suggestion.is_none(),
@@ -270,7 +270,7 @@ async fn pattern4_lib_vs_libs() {
     let cwd = root.clone();
     let missing = root.join("lib");
 
-    let hint = path_not_found_hint(&missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
 
     let names = similar_names(&hint);
     assert!(
@@ -286,7 +286,7 @@ async fn pattern4_src_does_not_exist_no_misleading_suggestion() {
     let cwd = root.clone();
     let missing = root.join("src");
 
-    let hint = path_not_found_hint(&missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
 
     assert!(hint.suggestion.is_none());
     let names = similar_names(&hint);
@@ -309,7 +309,7 @@ async fn pattern5_root_file_with_close_match() {
     let cwd = root.clone();
     let missing = root.join("CHANGELOG");
 
-    let hint = path_not_found_hint(&missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
 
     let names = similar_names(&hint);
     assert!(
@@ -325,7 +325,7 @@ async fn pattern5_root_file_no_match() {
     let cwd = root.clone();
     let missing = root.join("example-cli-tool");
 
-    let hint = path_not_found_hint(&missing, &cwd, &cwd).await;
+    let hint = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
 
     assert!(hint.suggestion.is_none());
     // Unrelated root query should not substring-match "crates", "scripts", etc.
@@ -354,7 +354,7 @@ async fn format_hallucinated_deep_path_with_similar() {
     let cwd = root.clone();
     let missing = root.join("src/components/Buttons.tsx");
 
-    let msg = format_not_found_error(&missing, &missing, &cwd, &cwd, true).await;
+    let msg = format_not_found_error(&missing, &missing, &cwd, &cwd, true, &[]).await;
 
     assert!(msg.contains("does not exist"), "msg: {msg}");
     assert!(
@@ -378,7 +378,7 @@ async fn format_hints_disabled_bare_error() {
     let cwd = root.clone();
     let missing = root.join("src/fake.rs");
 
-    let msg = format_not_found_error(&missing, &missing, &cwd, &cwd, false).await;
+    let msg = format_not_found_error(&missing, &missing, &cwd, &cwd, false, &[]).await;
 
     assert!(msg.contains("does not exist"), "msg: {msg}");
     assert!(!msg.contains("Note:"), "no hints when disabled, msg: {msg}");
@@ -399,7 +399,7 @@ async fn format_no_match_just_cwd_note() {
     let cwd = root.clone();
     let missing = root.join("xyz_nonexistent");
 
-    let msg = format_not_found_error(&missing, &missing, &cwd, &cwd, true).await;
+    let msg = format_not_found_error(&missing, &missing, &cwd, &cwd, true, &[]).await;
 
     assert!(msg.contains("does not exist"), "msg: {msg}");
     assert!(
@@ -418,7 +418,7 @@ async fn format_dropped_folder_shows_display_path() {
     let display_cwd = &cwd; // same for simplicity
     let bad_path = root.join("src"); // dropped "repo"
 
-    let msg = format_not_found_error(&bad_path, &bad_path, &cwd, display_cwd, true).await;
+    let msg = format_not_found_error(&bad_path, &bad_path, &cwd, display_cwd, true, &[]).await;
 
     assert!(msg.contains("does not exist"), "msg: {msg}");
     assert!(msg.contains("Did you mean"), "msg: {msg}");
@@ -426,4 +426,26 @@ async fn format_dropped_folder_shows_display_path() {
         msg.contains("Note: your current working directory"),
         "msg: {msg}"
     );
+}
+
+/// A similar name a Read rule hides is not suggested; the others still are.
+#[tokio::test]
+async fn read_denied_names_are_not_suggested() {
+    let (_tmp, cwd) = setup_fs(&[], &["config_secret.toml", "config_public.toml"]);
+    let missing = cwd.join("config");
+    let open = path_not_found_hint(&missing, &cwd, &cwd, &[]).await;
+    assert_eq!(open.similar.len(), 2, "{:?}", open.similar);
+    let denied = path_not_found_hint(&missing, &cwd, &cwd, &["**/*secret*".to_string()]).await;
+    assert_eq!(denied.similar, vec![cwd.join("config_public.toml")]);
+    let msg = format_not_found_error(
+        &missing,
+        &missing,
+        &cwd,
+        &cwd,
+        true,
+        &["**/*secret*".to_string()],
+    )
+    .await;
+    assert!(!msg.contains("config_secret"), "{msg}");
+    assert!(msg.contains("config_public"), "{msg}");
 }

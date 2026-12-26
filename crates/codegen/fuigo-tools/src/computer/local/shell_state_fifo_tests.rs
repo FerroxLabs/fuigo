@@ -360,10 +360,10 @@ async fn state_survives_a_command_longer_than_the_dump_timeout() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------
 // r1h3: a running command can write a complete frame of its own into the dump channel. The shell's dump is the LAST
 // frame, and whatever frame is installed never carries a denied variable into the next command.
-// ---------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------
 
 /// Shell text that builds a forged frame in `$frame`: it exports SUDO_ASKPASS, GPG_TTY and FORGED, and claims a
 /// directory that does not exist.
@@ -504,10 +504,10 @@ async fn r1h3_sequential_commands_are_not_slowed_and_keep_state() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------
 // u46 r2: a forged frame is installed only as data; the reader notices a killed shell that is not reaped yet, and a
 // background holder of the descriptor channel adds no per-command wait.
-// ---------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------
 
 /// One snapshot block in the dump's format.
 fn snap_block(name: &str, text: &str) -> String {
@@ -518,7 +518,7 @@ fn snap_block(name: &str, text: &str) -> String {
     )
 }
 
-/// Fable r2 H1 (item 2): a forged frame left as the LAST frame (the wrapper SIGKILLed right after it, so no real dump
+/// A forged frame left as the LAST frame (the wrapper SIGKILLed right after it, so no real dump
 /// follows) is installed, but only as data: none of its hostile env, option or alias lines runs or installs a denied
 /// variable (`eval`, `+=` appends, a nameref), while a plain export it carries does.
 #[tokio::test]
@@ -569,7 +569,7 @@ async fn u46_forged_frame_then_sigkill_installs_data_only() {
     assert!(!mark.exists(), "a command in the forged frame ran");
 }
 
-/// Fable r2 M2: on the FIFO channel a shell that was killed but is not reaped yet (a zombie, as after a command's
+/// On the FIFO channel a shell that was killed but is not reaped yet (a zombie, as after a command's
 /// timeout kill) counts as gone, so the reader ends at once instead of waiting out the actor's 5 s bound.
 #[tokio::test]
 async fn u46_fifo_reader_ends_for_a_killed_unreaped_shell() {
@@ -624,7 +624,7 @@ async fn u46_fifo_reader_ends_for_a_killed_unreaped_shell() {
     assert!(parse_dump(ShellKind::Bash, &dump).is_none());
 }
 
-/// Fable r2 L1: on the descriptor channel a background job holding the shell's saved copy of the dump pipe adds no
+/// On the descriptor channel a background job holding the shell's saved copy of the dump pipe adds no
 /// wait: once the frame is in, the reader watches for the shell's exit on the short tick, so it ends within a few
 /// milliseconds of the shell (round 1: 100-200 ms per command).
 #[tokio::test]

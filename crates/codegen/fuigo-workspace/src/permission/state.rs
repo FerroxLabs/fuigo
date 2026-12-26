@@ -199,7 +199,7 @@ pub(crate) async fn grant_dir_for(cwd: &AbsPathBuf, served_root: &std::path::Pat
     reason = "test-only helper: permission state lives in the cwd bucket sessions/<cwd>/ (permission*.toml), one level above any session folder"
 )]
 fn state_dir_for_cwd(cwd: &AbsPathBuf) -> std::path::PathBuf {
-    fuigo_config::sessions_cwd_dir(&permission_scope_root(cwd).to_string_lossy())
+    fuigo_config::sessions_cwd_dir(&fuigo_paths::path_key(&permission_scope_root(cwd)))
 }
 
 /// The store location from before repo-root keying (keyed on the exact cwd), when it differs from the resolved repo-root store `dir`.
@@ -214,7 +214,7 @@ fn legacy_state_dir_in(
     cwd: &AbsPathBuf,
     dir: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    let legacy = fuigo_config::sessions_cwd_dir_in(fuigo_home, cwd.as_str());
+    let legacy = fuigo_config::sessions_cwd_dir_in(fuigo_home, &cwd.key());
     (legacy != dir).then_some(legacy)
 }
 
@@ -243,11 +243,11 @@ async fn resolve_store_dirs_in(
     ensure: bool,
 ) -> StoreDirs {
     let cwd = cwd.clone();
-    let fallback_dir = fuigo_config::sessions_cwd_dir_in(&fuigo_home, cwd.as_str());
+    let fallback_dir = fuigo_config::sessions_cwd_dir_in(&fuigo_home, &cwd.key());
     tokio::task::spawn_blocking(move || {
         // Resolve the scope root ONCE: discovery walks the filesystem
         // The store dir, its ensure fallback, and the legacy compare all derive from this single resolution
-        let root = permission_scope_root(&cwd).to_string_lossy().into_owned();
+        let root = fuigo_paths::path_key(&permission_scope_root(&cwd));
         let dir = if ensure && !fuigo_config::session_persistence_disabled() {
             // Canonical creator: tighten the sessions root this write may create
             // Falls back to the computed path (persist_state_to_dir re-creates it owner-only) so a failed ensure still gets a write
@@ -1590,6 +1590,49 @@ allowed_mcp_servers = ["a"]
             permission_scope_root(&AbsPathBuf::new(wt_sub).unwrap()),
             wt_root
         );
+    }
+
+    /// Two folders outside any repository whose names differ only in bytes that are not UTF-8 share one lossy
+    /// spelling. They must still keep separate grant stores, so "always allow" in one never holds in the other.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn non_utf8_twin_folders_keep_separate_grant_stores() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let twin = |name: &[u8]| {
+            let dir = tmp.path().join(std::ffi::OsString::from_vec(name.to_vec()));
+            std::fs::create_dir(&dir).unwrap();
+            AbsPathBuf::new(dir).unwrap()
+        };
+        let (ff, fe) = (twin(b"a\xffb"), twin(b"a\xfeb"));
+        assert_eq!(ff.as_str(), fe.as_str(), "the twins share a lossy spelling");
+        let ff_dirs = resolve_store_dirs_in(home.clone(), &ff, false).await;
+        let fe_dirs = resolve_store_dirs_in(home.clone(), &fe, false).await;
+        assert_ne!(ff_dirs.dir, fe_dirs.dir, "twins must not share grants");
+        // Outside a repository the scope root is the folder itself, so neither twin has a legacy store to read.
+        assert_eq!(ff_dirs.legacy_dir, None);
+        assert_eq!(fe_dirs.legacy_dir, None);
+    }
+
+    /// Pin: a UTF-8 folder's grant store key is its plain spelling, exactly as before, so no store moves.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: compares the permission store's folder path and writes nothing there"
+    )]
+    #[tokio::test]
+    async fn utf8_folder_grant_store_key_is_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dir = tmp.path().join("plain dir");
+        std::fs::create_dir(&dir).unwrap();
+        let cwd = AbsPathBuf::new(dir).unwrap();
+        let dirs = resolve_store_dirs_in(home.clone(), &cwd, false).await;
+        assert_eq!(
+            dirs.dir,
+            fuigo_config::sessions_cwd_dir_in(&home, cwd.as_str())
+        );
+        assert_eq!(dirs.legacy_dir, None);
     }
 
     /// A legacy (exact-cwd) store seeds the first load, and the next persist carries the seeded grants into the scope-root store.

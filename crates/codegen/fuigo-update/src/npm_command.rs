@@ -1,6 +1,6 @@
 //! How the updater starts npm (P145).
 //!
-//! On Unix `npm` is an executable script on `PATH`, so `Command::new("npm")` works and is kept as it was.
+//! On Unix `npm` is an executable script found on the absolute `PATH` entries only.
 //!
 //! On Windows npm is not an `.exe`: Node's installer ships `npm.cmd` (plus `npm.ps1` and a shell script). `CreateProcessW`
 //! only appends `.exe` to a bare name and ignores `PATHEXT`, so `Command::new("npm")` failed with "program not found" and
@@ -29,7 +29,7 @@ const LAUNCHABLE: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
 /// `PATHEXT` when the variable is unset or empty (the Windows default, launchable part).
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
-/// The first executable called `name` in an absolute `PATH` entry (audit S8-F11). Relative and empty entries
+/// The first executable called `name` in an absolute `PATH` entry. Relative and empty entries
 /// are skipped, so a repository cannot plant `gh` or `node` in a `PATH` entry like `.` and have the updater
 /// run it. `None` when no such file exists.
 pub(crate) fn find_on_absolute_path(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
@@ -82,14 +82,6 @@ pub(crate) struct NpmInvocation {
 }
 
 impl NpmInvocation {
-    /// `npm` by bare name (Unix).
-    fn bare() -> Self {
-        Self {
-            program: PathBuf::from("npm"),
-            prefix_args: Vec::new(),
-        }
-    }
-
     pub(crate) fn tokio_command(&self) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.args(&self.prefix_args);
@@ -411,10 +403,13 @@ mod win {
     }
 }
 
-/// How this process starts npm: by bare name on Unix, resolved on Windows. An error names what was looked for.
+/// How this process starts npm: the absolute `PATH` entries only on Unix, resolved on Windows. An error names what was looked for.
 pub(crate) fn npm_invocation() -> anyhow::Result<NpmInvocation> {
     if !cfg!(windows) {
-        return Ok(NpmInvocation::bare());
+        return Ok(NpmInvocation {
+            program: trusted_program("npm")?,
+            prefix_args: Vec::new(),
+        });
     }
     let dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
@@ -674,14 +669,17 @@ mod tests {
         assert!(!looks_like_windows_absolute(Path::new(r"C:relative")));
     }
 
-    /// Off Windows the updater keeps spawning `npm` by bare name, so the PATH-based fakes in tests/ keep working.
+    /// Off Windows npm is found through the absolute `PATH` entries only, so a relative or empty entry (the current
+    /// directory) never supplies it. The PATH-based fakes in tests/ use absolute directories and keep working.
     #[cfg(not(windows))]
     #[test]
-    fn p145_unix_keeps_bare_npm() {
-        assert_eq!(npm_invocation().unwrap(), NpmInvocation::bare());
+    fn unix_npm_is_resolved_from_absolute_path_entries() {
+        if let Ok(npm) = npm_invocation() {
+            assert!(npm.program.is_absolute(), "{:?}", npm.program);
+        }
     }
 
-    /// audit S8-F11: a relative PATH entry is never searched, an absolute one is.
+    /// A relative PATH entry is never searched, an absolute one is.
     /// Review R01: with no helper on an absolute `PATH` entry the lookup is an error naming the helper, never the
     /// bare name (which would run the normal search again, relative entries included).
     #[cfg(unix)]

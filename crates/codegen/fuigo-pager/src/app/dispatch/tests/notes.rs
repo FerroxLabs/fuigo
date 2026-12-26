@@ -1981,7 +1981,7 @@ fn p152_feedback_thanks_follow_the_confirmed_send() {
     assert_eq!(thanks, 1, "one thanks once the send is confirmed");
 }
 
-/// P152 (Astra r2 #6): when the tab the report came from closed before the send finished, the outcome is still shown,
+/// P152: when the tab the report came from closed before the send finished, the outcome is still shown,
 /// as a toast on the tab the user is on.
 #[test]
 fn p152_feedback_outcome_survives_a_closed_tab() {
@@ -2854,7 +2854,7 @@ fn sends_btw(effects: &[Effect]) -> bool {
     effects.iter().any(|e| matches!(e, Effect::SendBtw { .. }))
 }
 
-/// R-415: the bridge fails lost requests BEFORE the status change, so the failure arrives with `reconnect_pending` still false.
+/// The bridge fails lost requests BEFORE the status change, so the failure arrives with `reconnect_pending` still false.
 #[test]
 fn r415_history_lost_with_the_connection_keeps_the_question_held_for_the_next_connection() {
     let (mut app, id, epoch) = held_question_app();

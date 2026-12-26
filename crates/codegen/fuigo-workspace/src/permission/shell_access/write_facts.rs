@@ -25,7 +25,7 @@ pub(super) struct ShellCwdChange {
 pub(crate) struct ShellWriteFacts {
     pub(super) targets: Vec<ShellWriteTarget>,
     pub(super) cwd_changes: Vec<ShellCwdChange>,
-    /// Literal `sh -c`/`bash -c` scripts (P166 Grok r5 sweep), judged in the cwds their invocation can run in.
+    /// Literal `sh -c`/`bash -c` scripts, judged in the cwds their invocation can run in.
     pub(super) nested: Vec<NestedWriteFacts>,
     /// A write redirect whose target is an expansion (`> "$1"`): unknown, which counts only when the script runs with
     /// names `xargs`/`find -exec` supply.

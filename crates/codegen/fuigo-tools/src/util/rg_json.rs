@@ -1,4 +1,4 @@
-//! Read-rule filtering of a ripgrep SEARCH by its typed `--json` records (P198 round 4).
+//! Read-rule filtering of a ripgrep SEARCH by its typed `--json` records.
 //!
 //! Text output cannot be parsed safely: a notice such as `X: binary file matches (...)` is a newline-terminated line
 //! that glues onto the next record, and a file name may hold `:`, `|` or a newline. With `--json` every emitted line
@@ -173,12 +173,17 @@ impl RgJsonStream {
             self.feed_count_null(&mut out);
             return out;
         }
-        while let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=i).collect();
-            if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+        let mut start = 0;
+        while let Some(rel) = self.buf[start..].iter().position(|b| *b == b'\n') {
+            let end = start + rel + 1;
+            let parsed = serde_json::from_slice::<Value>(&self.buf[start..end]);
+            start = end;
+            if let Ok(v) = parsed {
                 self.record(&v, &mut out);
             }
         }
+        // One drain for the whole chunk, not one per line.
+        self.buf.drain(..start);
         out
     }
 

@@ -72,6 +72,9 @@ pub(super) fn drain_persistence(mut rx: tokio::sync::mpsc::UnboundedReceiver<Per
                     let _ = respond_to
                         .send(crate::session::execution_state::apply(dir.path(), mutation).await);
                 }
+                PersistenceMsg::CommitCompactionAndAck { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
                 _ => {}
             }
         }

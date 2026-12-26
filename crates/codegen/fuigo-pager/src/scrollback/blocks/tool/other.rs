@@ -23,7 +23,7 @@ pub struct OtherToolCallBlock {
     image_refs: Vec<crate::prompt_images::ScrollbackImageRef>,
     /// Video references detected in the tool output.
     video_refs: Vec<crate::prompt_images::ScrollbackVideoRef>,
-    /// A direct MCP call's saved screenshot (R-449), shown as a thumbnail under the tool's own text row; the row
+    /// A direct MCP call's saved screenshot, shown as a thumbnail under the tool's own text row; the row
     /// stays out of folded runs. Set only while the inline overlay is active.
     pub mcp_preview: Option<crate::prompt_images::ScrollbackImageRef>,
     /// The direct MCP call's further saved images, shown beside the first.
@@ -386,6 +386,7 @@ impl BlockContent for OtherToolCallBlock {
                 height: h,
                 is_video: false,
                 alt_text: img.alt_text.clone(),
+                version: img.version,
             });
         }
         if let Some(vid) = self.video_refs.first() {
@@ -395,6 +396,7 @@ impl BlockContent for OtherToolCallBlock {
                 height: 720,
                 is_video: true,
                 alt_text: vid.alt_text.clone(),
+                version: None,
             });
         }
         None

@@ -287,11 +287,22 @@ fn mode_from_env(value: Option<&str>) -> EnvOverride {
 }
 
 /// Short per-host discriminator for per-host DB filenames (lowercased
-/// alphanumeric hostname, other bytes mapped to `-`, capped at 24 chars).
+/// alphanumeric hostname, other bytes mapped to `-`, capped at 24 chars; a name that was cut also gets a hash of the
+/// full name).
 /// `None` when no hostname is available. Sanitization collisions across
 /// hosts only degrade to plain shared-TRUNCATE behavior, never to WAL.
 fn host_discriminator() -> Option<String> {
-    let raw = hostname_raw()?;
+    discriminator_for(&hostname_raw()?)
+}
+
+/// [`host_discriminator`] for a given hostname. A name cut at 24 characters also gets 8 hex digits of an FNV-1a hash
+/// of the raw name, so two hosts that share a 24-character prefix still get separate files. A name that fits keeps
+/// the discriminator it always had: the per-host files on a shared home (one is the dashboard's own state) keep their
+/// names across an upgrade.
+fn discriminator_for(raw: &str) -> Option<String> {
+    let hash = raw.trim().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
     let mut s: String = raw
         .trim()
         .chars()
@@ -303,10 +314,13 @@ fn host_discriminator() -> Option<String> {
             }
         })
         .collect();
+    let cut = s.len() > 24;
     s.truncate(24);
     let s = s.trim_matches('-');
     if s.is_empty() {
         None
+    } else if cut {
+        Some(format!("{s}-{:08x}", hash >> 32))
     } else {
         Some(s.to_string())
     }
@@ -838,5 +852,30 @@ mod tests {
         // The legacy file stays WAL-stamped and unconverted.
         let conn = rusqlite::Connection::open(&legacy).unwrap();
         assert_eq!(journal_mode(&conn), "wal");
+    }
+
+    #[test]
+    fn hosts_sharing_a_long_prefix_get_separate_discriminators() {
+        let a = discriminator_for("build-runner-eu-west-1a.corp.example.com").unwrap();
+        let b = discriminator_for("build-runner-eu-west-1a.corp.example.org").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            discriminator_for("build-runner-eu-west-1a.corp.example.com").unwrap()
+        );
+    }
+
+    /// A host name that fits in 24 characters keeps the discriminator, and so the per-host file names, it had before
+    /// long names got a hash.
+    #[test]
+    fn a_short_host_name_keeps_its_discriminator() {
+        assert_eq!(
+            discriminator_for("Dev-Box.local").as_deref(),
+            Some("dev-box-local")
+        );
+        assert_eq!(
+            discriminator_for("exactly-24-chars-hostnam").as_deref(),
+            Some("exactly-24-chars-hostnam")
+        );
     }
 }

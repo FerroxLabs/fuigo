@@ -69,6 +69,17 @@ pub(crate) enum GapsUpdate<'a> {
     Preserve,
 }
 
+fn goal_token_denial(budget: i64, used: i64) -> crate::acp_error::ExecutionBudgetDenial {
+    crate::acp_error::ExecutionBudgetDenial {
+        rule: crate::acp_error::ExecutionBudgetRule::TotalTokensExhausted,
+        total_token_limit: u64::try_from(budget).ok(),
+        total_tokens_used: u64::try_from(used).unwrap_or_default(),
+        output_token_limit: None,
+        output_tokens_used: 0,
+        unknown_usage: false,
+    }
+}
+
 impl SessionActor {
     async fn evaluate_goal_round(
         &self,
@@ -985,6 +996,7 @@ impl SessionActor {
             }
         }
 
+        self.refresh_goal_spend().await;
         let current_tokens = self.chat_state_handle.get_total_tokens().await as i64;
         let (tokens_used, finished_marginal) = self.goal_tokens(current_tokens);
 
@@ -1196,6 +1208,7 @@ impl SessionActor {
     }
 
     pub(super) async fn enforce_goal_token_budget(&self, current_tokens: i64) -> bool {
+        self.refresh_goal_spend().await;
         let (tokens_used, finished_marginal) = self.goal_tokens(current_tokens);
         let Some(budget) = self.goal_tracker.lock().token_budget() else {
             return false;
@@ -1238,14 +1251,24 @@ impl SessionActor {
             return None;
         }
         let (tokens_used, _) = self.goal_tokens(current_tokens);
-        Some(crate::acp_error::ExecutionBudgetDenial {
-            rule: crate::acp_error::ExecutionBudgetRule::TotalTokensExhausted,
-            total_token_limit: u64::try_from(budget).ok(),
-            total_tokens_used: u64::try_from(tokens_used).unwrap_or_default(),
-            output_token_limit: None,
-            output_tokens_used: 0,
-            unknown_usage: false,
-        })
+        Some(goal_token_denial(budget, tokens_used))
+    }
+
+    /// The same denial for goal `goal_id` once its budget has stopped it. The caller says it was Active when the turn
+    /// opened, so this turn is the one the budget ended.
+    pub(crate) fn goal_budget_stopped_denial(
+        &self,
+        goal_id: &str,
+    ) -> Option<crate::acp_error::ExecutionBudgetDenial> {
+        let tracker = self.goal_tracker.lock();
+        let goal = tracker.snapshot().filter(|goal| {
+            goal.goal_id == goal_id
+                && goal.status == crate::session::goal_tracker::GoalStatus::BudgetLimited
+        })?;
+        Some(goal_token_denial(
+            goal.token_budget?,
+            goal.tokens_used_high_water,
+        ))
     }
 
     async fn prepare_goal_continuation(
@@ -1253,6 +1276,7 @@ impl SessionActor {
         current_tokens: i64,
         purpose: GoalContinuationPurpose,
     ) -> Option<GoalContinuationPlan> {
+        self.refresh_goal_spend().await;
         let legacy = !self.goal_runs_on_workflow_engine();
         let apply_turn_end = matches!(purpose, GoalContinuationPurpose::TurnEnd);
         if apply_turn_end && legacy {

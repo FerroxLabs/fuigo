@@ -8,12 +8,15 @@
 //! `features.peer_messaging` and `features.dashboard_registry` off nothing here creates a directory, file, socket, task or
 //! thread: every entry point returns first. The registry alone runs the host for same-user dashboards (`roster`, `stop`);
 //! sending, notices, the model tools and admission stay behind `features.peer_messaging`.
+//! A process with no terminal behind it (ACP stdio, `agent serve`, headless) serves the registry only when the key was set
+//! to true by name ([`registry_serves`]). Otherwise it opens nothing until a client opts a session in for messages.
 //! Non-unix: `PeerInbox::start` reports `UnsupportedPlatform`, so the status is `Unavailable` and nothing else happens.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use fuigo_config_types::{ConfigSource, Resolved};
 use fuigo_peer::HostId;
 
 use super::{Disabled, PeerInbox};
@@ -38,8 +41,8 @@ const SESSION_NAME: &str = "session";
 
 /// The least time between two start attempts after a retryable failure.
 pub(crate) const RETRY_GAP: std::time::Duration = std::time::Duration::from_secs(60);
-/// How long `shutdown` waits for a start that is still running.
-const SHUTDOWN_START_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long `shutdown` and an opt-in wait for a start that is still running.
+const START_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn retryable(reason: Disabled) -> bool {
     matches!(reason, Disabled::LocatorFull | Disabled::LockBusy)
@@ -291,8 +294,18 @@ impl PeerHost {
         // A start that is still running sees `Closed` when it finishes and undoes itself; give it a bounded moment.
         // If it is cut off instead (the runtime drops it), its socket guard unlinks the socket.
         if was_starting {
-            let _ = tokio::time::timeout(SHUTDOWN_START_WAIT, self.start_done.notified()).await;
+            let _ = tokio::time::timeout(START_WAIT, self.start_done.notified()).await;
         }
+    }
+
+    /// Waits, bounded, until no start is running.
+    async fn start_settled(&self) {
+        let _ = tokio::time::timeout(START_WAIT, async {
+            while matches!(self.lock().phase, Phase::Starting) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
     }
 
     pub(crate) fn status(&self) -> PeerInboxStatus {
@@ -358,10 +371,10 @@ pub(crate) fn session_ended(session_id: &str) {
     }
 }
 
-/// Host entry points with no interactive driver: `run_stdio_agent`, headless runs (F1 lane A arms every process that
-/// starts an agent, so the dashboard lists it; inbound admission stays with the pager and the leader drivers).
+/// Host entry points with no terminal behind them: `run_stdio_agent`, `agent serve`, headless runs. Armed at start only to
+/// serve the registry; a client that opts a session in arms the host itself ([`ensure_session_registered`]).
 pub fn arm_peer_host() {
-    if host_runs() {
+    if dashboard_registry_enabled() {
         global().arm(crate::util::fuigo_home::fuigo_home());
     }
 }
@@ -389,20 +402,77 @@ impl Drop for RegistryGuard {
     }
 }
 
-/// `features.dashboard_registry`: a requirements pin, then the environment, then the merged user and managed config (no
-/// project tier), then the default (on). Resolved once per process, as the pager resolves its peer flag.
+/// This process answers `roster` and `stop` (see [`registry_serves`]).
 pub(crate) fn dashboard_registry_enabled() -> bool {
+    registry_enabled_for(super::driver::terminal_armed())
+}
+
+/// `features.dashboard_registry`: a requirements pin, then the environment, then the merged user and managed config (no
+/// project tier), then the default (on). Read live: a settings refresh re-resolves it
+/// ([`re_resolve_dashboard_registry`]); until then it is the value the process started with.
+fn registry_enabled_for(terminal: bool) -> bool {
     #[cfg(test)]
     if let Some(forced) = REGISTRY_OVERRIDE.with(std::cell::Cell::get) {
         return forced;
     }
-    static RESOLVED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *RESOLVED.get_or_init(|| resolve_dashboard_registry(crate::config::load_effective_config()))
+    match &*registry_re_resolved()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+    {
+        Some(setting) => registry_serves(setting, terminal),
+        None => registry_at_startup(terminal),
+    }
 }
 
-/// [`dashboard_registry_enabled`] over one config read. A config that cannot be read or parsed resolves the registry off,
-/// so a broken or half-written file never turns it back on for this process.
-pub(crate) fn resolve_dashboard_registry(config: std::io::Result<toml::Value>) -> bool {
+/// The flag as the process started with it. The host starts once, so [`host_runs`] reads this: a later re-resolve moves
+/// the registry's answers, never the host.
+fn registry_at_startup(terminal: bool) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = REGISTRY_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static STARTUP: std::sync::OnceLock<Resolved<bool>> = std::sync::OnceLock::new();
+    let setting =
+        STARTUP.get_or_init(|| resolve_dashboard_registry(crate::config::load_effective_config()));
+    registry_serves(setting, terminal)
+}
+
+type ReResolved = std::sync::RwLock<Option<Resolved<bool>>>;
+
+/// The setting of the last settings refresh, if there was one.
+#[cfg(not(test))]
+fn registry_re_resolved() -> &'static ReResolved {
+    static RE_RESOLVED: ReResolved = ReResolved::new(None);
+    &RE_RESOLVED
+}
+
+/// Per thread in tests: tests that refresh a config run in parallel and must not move each other's flag.
+#[cfg(test)]
+fn registry_re_resolved() -> &'static ReResolved {
+    thread_local! {
+        static RE_RESOLVED: &'static ReResolved = Box::leak(Box::new(ReResolved::new(None)));
+    }
+    RE_RESOLVED.with(|r| *r)
+}
+
+/// Re-resolve `features.dashboard_registry` from the config a settings refresh just read (the same effective config
+/// the first read takes, or the last good one when the fresh read failed).
+pub(crate) fn re_resolve_dashboard_registry(config: &toml::Value) {
+    let setting = resolve_dashboard_registry(Ok(config.clone()));
+    *registry_re_resolved()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(setting);
+}
+
+/// The default covers terminals (the pager, the leader) only. An application that drives Fuigo may run several unrelated
+/// sessions in one home, so any other process serves the registry only when someone set the key to true.
+pub(crate) fn registry_serves(setting: &Resolved<bool>, terminal: bool) -> bool {
+    setting.value && (terminal || setting.source != ConfigSource::Default)
+}
+
+/// The setting over one config read. A config that cannot be read or parsed resolves the registry off, so a broken or
+/// half-written file never turns it back on for this process.
+pub(crate) fn resolve_dashboard_registry(config: std::io::Result<toml::Value>) -> Resolved<bool> {
     use fuigo_config_types::{Feature, FeatureSources};
     let feature = Feature::DashboardRegistry;
     let layer_value =
@@ -413,12 +483,17 @@ pub(crate) fn resolve_dashboard_registry(config: std::io::Result<toml::Value>) -
         Ok(config) => layer_value(Some(config)),
         Err(_) => Some(false),
     };
-    feature.resolve(sources).value
+    feature.resolve(sources)
 }
 
 /// The peer host runs (socket, locator row, session directory) when either flag is on.
 pub(crate) fn host_runs() -> bool {
-    dashboard_registry_enabled() || peer_messaging_enabled()
+    registry_at_startup(super::driver::terminal_armed()) || peer_messaging_enabled()
+}
+
+/// [`host_runs`] for a process about to arm as a terminal.
+pub(super) fn host_runs_for_terminal() -> bool {
+    registry_at_startup(true) || peer_messaging_enabled()
 }
 
 /// What a dashboard connection asks the agent that owns this process's sessions.
@@ -482,7 +557,8 @@ pub(crate) fn registry_port_for_test() -> Option<RegistryPort> {
 
 /// Packet 13: an ACP or headless client opted this session in. Arms the host if no entry point did (headless), and registers
 /// the session if the host was not armed when it started. A session already registered keeps its address (no re-register).
-pub(crate) fn ensure_session_registered(session_id: &str, handle: MessageDeliveryHandle) {
+/// Returns once the inbox has started or failed, so the client's next call finds the session's address.
+pub(crate) async fn ensure_session_registered(session_id: &str, handle: MessageDeliveryHandle) {
     if !peer_messaging_enabled() {
         return;
     }
@@ -491,6 +567,7 @@ pub(crate) fn ensure_session_registered(session_id: &str, handle: MessageDeliver
     if !host.has_session(session_id) {
         host.session_started(session_id, handle);
     }
+    host.start_settled().await;
 }
 
 /// Bounded shutdown at host exit.

@@ -41,8 +41,11 @@ const FUIGO_HOME = process.env.FUIGO_HOME ?? defaultFuigoHome();
 const CANONICAL_DIR = path.join(FUIGO_HOME, 'bin');
 const CANONICAL_PATH = path.join(CANONICAL_DIR, BIN_NAME);
 // Decided once, from where this package lives (see globalInstallKind): null for a
-// project-local or npx copy.
-const GLOBAL_KIND = globalInstallKind(__dirname);
+// project-local or npx copy. GLOBAL.manager names the manager of an 'other' global.
+const GLOBAL = {};
+const GLOBAL_KIND = globalInstallKind(__dirname, GLOBAL);
+// How to update a global another package manager installed: `npm i -g` would not reach it.
+const UPDATE_COMMANDS = { pnpm: 'pnpm add -g fuigo@latest', yarn: 'yarn global add fuigo@latest', bun: 'bun add -g fuigo@latest', volta: 'volta install fuigo@latest' };
 
 function readLocalVersion() {
     try { return require('../package.json').version; } catch { return undefined; }
@@ -98,10 +101,15 @@ function canonicalIfSameVersion(version) {
 // the stamp says it was installed from exactly this package's vendored payload
 // (version, package location, payload size and mtime). A reinstall of the same
 // version with a changed binary changes the payload stat, so it is picked up.
+// A kept install (this version's file could not be replaced with the payload) is retried at most hourly.
+const KEPT_RETRY_MS = 60 * 60 * 1000;
 function isCurrent(stamp) {
     try {
-        return fs.existsSync(CANONICAL_PATH)
-            && fs.readFileSync(path.join(CANONICAL_DIR, STAMP_NAME), 'utf8') === stamp;
+        if (!fs.existsSync(CANONICAL_PATH)) return false;
+        const text = fs.readFileSync(path.join(CANONICAL_DIR, STAMP_NAME), 'utf8');
+        if (text === stamp) return true;
+        const kept = text.startsWith(`${stamp}\nkept `) && Number(text.slice(stamp.length + 6));
+        return kept > 0 && Date.now() - kept < KEPT_RETRY_MS;
     } catch {
         return false;
     }
@@ -154,14 +162,18 @@ function resolveBinary() {
         const wouldDowngrade = !INSTALL_ONLY && linked !== null && compareVersions(linked, version) > 0;
         if (wouldDowngrade) {
             // A launch never moves ~/.fuigo/bin backwards: run this package's own binary in place.
-            if (process.env.FUIGO_BOOTSTRAP_DEBUG) {
+            if (GLOBAL_KIND === 'other' && GLOBAL.manager) {
+                // Typically `fuigo update` ran npm for a global this manager owns: say how to update it.
+                console.error(`${pkgName}: this ${GLOBAL.manager} global is fuigo ${version}, but ${CANONICAL_PATH} is at ${linked}; running ${version}.`);
+                console.error(`  Update it with: ${UPDATE_COMMANDS[GLOBAL.manager]}`);
+            } else if (process.env.FUIGO_BOOTSTRAP_DEBUG) {
                 console.error(`fuigo-bootstrap: ${CANONICAL_PATH} is at ${linked}, newer than ${version}; not downgrading`);
             }
         } else {
             // First run after an install or upgrade: do what a postinstall script used to.
             const installed = require('./fuigo-install.js').installCanonical({
                 fuigoHome: FUIGO_HOME, version, brotliPath, binaryPath, stamp,
-                pkgBinDir: __dirname, argv1: process.argv[1], installOnly: INSTALL_ONLY,
+                pkgBinDir: __dirname, argv1: process.argv[1], installOnly: INSTALL_ONLY, globalKind: GLOBAL_KIND,
             });
             if (installed) return installed;
             if (INSTALL_ONLY) failSetup('the install did not complete');
@@ -174,6 +186,9 @@ function resolveBinary() {
         && !require('./fuigo-install.js').writeVendorBinary(brotliPath, binaryPath, binaryPath)) {
         const same = canonicalIfSameVersion(version);
         if (same) return same;
+        // A read-only node_modules: decompress into a per-user cache instead.
+        const cached = version && require('./fuigo-install.js').userCacheBinary(version, brotliPath, binaryPath, __dirname);
+        if (cached) return cached;
         console.error(`${pkgName}: missing binary at ${binaryPath}`);
         process.exit(1);
     }
@@ -192,9 +207,17 @@ if (INSTALL_ONLY) {
     process.exit(0);
 }
 const childEnv = { ...process.env };
-if (GLOBAL_KIND !== null) {
+delete childEnv.FUIGO_GLOBAL_MANAGER;
+if (GLOBAL_KIND === 'npm') {
     childEnv.FUIGO_MANAGED_BY_NPM = '1';
     delete childEnv.FUIGO_NPM_LOCAL;
+} else if (GLOBAL_KIND === 'other') {
+    // Not npm's: `fuigo update` must never run `npm i -g` (the old launcher would keep running) nor record npm
+    // as the installer. Like a local copy it does not update itself; FUIGO_GLOBAL_MANAGER names the manager
+    // whose command updates it.
+    delete childEnv.FUIGO_MANAGED_BY_NPM;
+    childEnv.FUIGO_NPM_LOCAL = '1';
+    if (GLOBAL.manager) childEnv.FUIGO_GLOBAL_MANAGER = GLOBAL.manager;
 } else {
     // A local/npx copy is not the user's global install: never let it look npm-managed.
     delete childEnv.FUIGO_MANAGED_BY_NPM;

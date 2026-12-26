@@ -295,6 +295,55 @@ fn subscription_chatgpt_maps_system_to_developer_without_losing_content() {
 }
 
 #[test]
+fn plan_form_groups_own_tools_and_names_the_group_on_past_calls() {
+    let read =
+        serde_json::json!({"type":"function","name":"read_file","parameters":{"type":"object"}});
+    let patch = serde_json::json!({"type":"custom","name":"apply_patch"});
+    let search = serde_json::json!({"type":"web_search"});
+    let mut body = serde_json::json!({
+        "model": "fixture-model", "temperature": 0.5, "max_output_tokens": 9, "metadata": {}, "user": "u",
+        "tools": [read, search, patch],
+        "input": [
+            {"type":"message","role":"system","content":"policy"},
+            {"type":"function_call","call_id":"c1","name":"read_file","arguments":"{}"},
+            {"type":"function_call_output","call_id":"c1","output":"text"},
+            {"type":"custom_tool_call","call_id":"c2","name":"apply_patch","input":"x"},
+        ],
+    });
+    adapt_body(SubscriptionKind::Chatgpt, &mut body).unwrap();
+    group_tools_for_plan(&mut body);
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["type"], "namespace");
+    assert_eq!(tools[0]["tools"], serde_json::json!([read, patch]));
+    assert_eq!(tools[1], search);
+    assert_eq!(body["input"][0]["role"], "developer");
+    assert_eq!(body["input"][1]["namespace"], tools[0]["name"]);
+    assert_eq!(body["input"][1]["name"], "read_file");
+    assert!(body["input"][2].get("namespace").is_none());
+    assert_eq!(body["input"][3]["namespace"], tools[0]["name"]);
+    for refused in ["temperature", "max_output_tokens", "metadata", "user"] {
+        assert!(body.get(refused).is_none(), "{refused}");
+    }
+
+    // Without tools nothing is added; an empty group is not a tool.
+    let mut bare = serde_json::json!({"tools": [], "input": []});
+    group_tools_for_plan(&mut bare);
+    assert_eq!(bare, serde_json::json!({"tools": [], "input": []}));
+
+    // A call that comes back with the group's name is still read as a call of the plain tool.
+    let done: rs::ResponseStreamEvent = serde_json::from_value(serde_json::json!({
+        "type":"response.output_item.done","sequence_number":1,"output_index":0,
+        "item":{"type":"function_call","id":"fc","call_id":"c3","name":"read_file","namespace":"fuigo","arguments":"{}","status":"completed"}
+    }))
+    .unwrap();
+    assert!(
+        matches!(done, rs::ResponseStreamEvent::ResponseOutputItemDone(e)
+            if matches!(&e.item, rs::OutputItem::FunctionCall(c) if c.name == "read_file"))
+    );
+}
+
+#[test]
 fn subscription_codex_restores_streamed_output_without_replacing_terminal_output() {
     let item = serde_json::json!({"type":"function_call","id":"fc-1","call_id":"call-1","name":"read_file","arguments":"{}","status":"completed"});
     let mut done:rs::ResponseStreamEvent=serde_json::from_value(serde_json::json!({"type":"response.output_item.done","sequence_number":1,"output_index":0,"item":item.clone()})).unwrap();
@@ -833,4 +882,47 @@ async fn subscription_stream_times_out_when_headers_never_arrive() {
         matches!(result, Err(SamplingError::IdleTimeout { .. })),
         "expected an idle timeout"
     );
+}
+
+/// A dropped connection is a network failure the retry ladder can resend, not a settings error.
+#[tokio::test]
+async fn subscription_transport_failure_is_a_retryable_network_error() {
+    let endpoint = fuigo_test_support::refused_loopback_url() + "/responses";
+    let resolver = Arc::new(Resolver {
+        endpoint,
+        calls: AtomicUsize::new(0),
+        expired: false,
+    });
+    let charged = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = charged.clone();
+    let client = SamplingClient::new(config(SubscriptionKind::Chatgpt, resolver)).unwrap();
+    let err = crate::watch_liability(
+        move |may_be_charged| seen.lock().unwrap().push(may_be_charged),
+        client.create_response_stream(request("hello".into())),
+    )
+    .await
+    .err()
+    .expect("nothing listens");
+    // Marked when sent, cleared because no connection was made
+    assert_eq!(*charged.lock().unwrap(), [true, false]);
+    assert!(matches!(err, SamplingError::Http(_)), "{err:?}");
+    assert!(err.is_retryable(), "{err:?}");
+}
+
+/// One pooled client per recipient, so later turns reuse the open TCP+TLS connection.
+#[test]
+fn subscription_client_is_built_once_per_recipient() {
+    let first = subscription_client(Recipient::ChatGptInference).unwrap();
+    let again = subscription_client(Recipient::ChatGptInference).unwrap();
+    let other = subscription_client(Recipient::XaiInference).unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert!(!Arc::ptr_eq(&first, &other));
+    // A failed send drops the pooled client, so the resend starts on a fresh pool.
+    forget_subscription_client(Recipient::ChatGptInference);
+    let fresh = subscription_client(Recipient::ChatGptInference).unwrap();
+    assert!(!Arc::ptr_eq(&first, &fresh));
+    assert!(Arc::ptr_eq(
+        &other,
+        &subscription_client(Recipient::XaiInference).unwrap()
+    ));
 }

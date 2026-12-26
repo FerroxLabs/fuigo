@@ -288,6 +288,25 @@ async fn no_cover_when_enforce_fell_back_to_off_for_want_of_a_backend() {
     );
 }
 
+/// The writes-only block-outside switch resolves to `enforce` but leaves the network and the environment open, so
+/// it is not a cover: the asks the card would replace stay.
+#[tokio::test]
+async fn no_cover_under_the_writes_only_block_outside_switch() {
+    let folder = Folder::new();
+    std::fs::write(
+        folder.fuigo_home.join("config.toml"),
+        "[permission]\nblock_writes_outside_working_directories = true\n",
+    )
+    .unwrap();
+    let sandbox = folder.open(Some(Box::new(StubBackend))).await;
+    assert_eq!(
+        sandbox.engage_unless_off().await,
+        SandboxMode::Enforce,
+        "the switch resolves to enforce"
+    );
+    assert_eq!(cover_for(&sandbox, ToolNamespace::FuigoBuild).await, None);
+}
+
 #[tokio::test]
 async fn no_cover_when_the_mode_is_off_or_observe() {
     for mode in ["off", "observe"] {

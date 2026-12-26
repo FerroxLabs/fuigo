@@ -1,6 +1,6 @@
 use super::*;
 
-/// Writes of a program the generic word classifier does not see (P166 Grok r4 HIGH 3, r5 HIGH 1 and sweep): archive,
+/// Writes of a program the generic word classifier does not see: archive,
 /// sync, in-place, patch, copy-over-ssh, download, split, decompress and `sed w` writers. `paths` are the places
 /// written (an extraction directory, an archive file, a destination, a file edited in place, a downloaded file);
 /// `generated` are name prefixes the program appends a suffix to (`split`); `unpinned` means some write may land where
@@ -53,7 +53,7 @@ pub(crate) fn tool_writes(program: &str, inner: &[String]) -> Option<ToolWrites>
                 _ => Vec::new(),
             },
             generated: Vec::new(),
-            // Grok r5 MEDIUM 2: `ditto -x` extracts an archive whose members are not inspected.
+            // `ditto -x` extracts an archive whose members are not inspected.
             unpinned: ditto_extracts(inner),
         },
         "cpio" => cpio_writes(args),
@@ -112,7 +112,7 @@ pub(crate) fn tool_writes(program: &str, inner: &[String]) -> Option<ToolWrites>
     })
 }
 
-/// Peeled launch wrappers of a command, for the write classifiers (P166 Grok r5 sweep).
+/// Peeled launch wrappers of a command, for the write classifiers.
 pub(super) struct WritePeel<'a> {
     /// The command that actually runs.
     pub(super) words: &'a [String],
@@ -418,7 +418,7 @@ pub(super) fn short_option_value<'a>(
 
 /// `tar`: extract (`x`, `--extract`, `--get`) writes into each `-C`/`--directory` (else `.`); create/append/update
 /// (`c`, `r`, `u`, `A`, `--delete`) write the `-f`/`--file` archive (and `-g` snapshot); list/diff (`t`, `d`) write
-/// nothing. An extraction's members are not inspected, so it is unpinned (Grok r5 MEDIUM 2; `-P` would also let them
+/// nothing. An extraction's members are not inspected, so it is unpinned (`-P` would also let them
 /// land anywhere). A mode that cannot be told fails closed to `.`.
 /// The old bundled form (`tar xzf a.tar`) takes option values from the following words.
 pub(super) fn tar_writes(args: &[String]) -> ToolWrites {
@@ -565,7 +565,7 @@ pub(super) fn unzip_writes(args: &[String]) -> ToolWrites {
 
 /// `cpio`: copy-in (`-i`, `--extract`) writes into `-D DIR` (else `.`); pass-through (`-p`) writes into its directory
 /// operand; copy-out (`-o`) writes the `-O`/`-F` archive. Copy-in members and pass-through names (read from stdin) are
-/// not inspected, so both are unpinned (Grok r5 MEDIUM 2; GNU also honours absolute member names by default).
+/// not inspected, so both are unpinned (GNU also honours absolute member names by default).
 pub(super) fn cpio_writes(args: &[String]) -> ToolWrites {
     const TAKES_VALUE: &str = "CDEFHIMOR";
     let (mut copy_in, mut pass, mut copy_out) = (false, false, false);
@@ -776,7 +776,7 @@ pub(super) fn ditto_extracts(inner: &[String]) -> bool {
     })
 }
 
-/// `pax` modes and operands (P166 Grok r5 HIGH 1).
+/// `pax` modes and operands.
 pub(super) struct PaxArgs<'a> {
     pub(super) read: bool,
     pub(super) write: bool,
@@ -856,7 +856,7 @@ pub(super) fn pax_writes(inner: &[String]) -> ToolWrites {
     writes
 }
 
-/// `patch` (P166 Grok r5 HIGH 1): `-o`/`--output` is the only file written (`-` is stdout); otherwise the original-file
+/// `patch`: `-o`/`--output` is the only file written (`-` is stdout); otherwise the original-file
 /// operand; with neither, the files named inside the diff (unpinned). `-r` writes the reject file. `-d DIR` moves the
 /// cwd and `--dry-run`/`-C` writes nothing.
 pub(super) fn patch_writes(args: &[String]) -> ToolWrites {
@@ -1036,7 +1036,7 @@ pub(super) fn place_in_dir(dir: Option<&str>, name: &str) -> String {
     }
 }
 
-/// `curl` (P166 Grok r5 sweep): `-o FILE` (in `--output-dir`), `-O` names from the URLs, and the files it writes as
+/// `curl`: `-o FILE` (in `--output-dir`), `-O` names from the URLs, and the files it writes as
 /// side outputs (`-D`, `-c`, `--trace`, `--stderr`, `--libcurl`, `--etag-save`, `--hsts`, `--alt-svc`). `-J` (the
 /// server picks the name), a `-o` glob variable (`#1`), a URL glob and `-K` (a config file can set any output) are
 /// unpinned. Only the known value-taking options consume a value, so an unknown option can only add a URL name.
@@ -1212,7 +1212,7 @@ pub(super) fn curl_writes(args: &[String]) -> ToolWrites {
     writes
 }
 
-/// `wget` (P166 Grok r5 sweep): `-O FILE` (`-` is stdout), else each URL's name (`index.html` for a bare URL) in `-P DIR`;
+/// `wget`: `-O FILE` (`-` is stdout), else each URL's name (`index.html` for a bare URL) in `-P DIR`;
 /// log and cookie files. Recursive and server-named downloads (`-r`, `-m`, `-p`, `-x`, `-i`, `--content-disposition`,
 /// `--trust-server-names`) and `-e` (a `.wgetrc` command can set any output) are unpinned.
 pub(super) fn wget_writes(args: &[String]) -> ToolWrites {
@@ -1424,7 +1424,7 @@ pub(super) fn split_writes(program: &str, args: &[String]) -> ToolWrites {
     }
 }
 
-/// The gzip/bzip2/xz/lzma/zstd/lz4/brotli family (P166 Grok r5 sweep): decompressing writes each operand without its
+/// The gzip/bzip2/xz/lzma/zstd/lz4/brotli family: decompressing writes each operand without its
 /// suffix (`.tgz` -> `.tar`), or `-o FILE` (zstd, brotli) or lz4's second operand; compressing writes the operand plus
 /// the suffix. `-c`/`--stdout` writes nothing; gzip `-N` restores the name stored in the archive (unpinned).
 pub(super) fn decompress_writes(program: &str, args: &[String]) -> Option<ToolWrites> {
@@ -1669,7 +1669,7 @@ pub(crate) fn sed_runs_code(inner: &[String]) -> bool {
 }
 
 /// `sed` writes: every file operand of `-i` (as before), and the files of `w FILE`, `W FILE` and the `s///w FILE` flag
-/// in a literal script (P166 Grok r5 LOW 4). A script that cannot be parsed but holds a `w` fails closed. A `-f` script
+/// in a literal script. A script that cannot be parsed but holds a `w` fails closed. A `-f` script
 /// file is not read (interpreter-limit class).
 pub(super) fn sed_writes(inner: &[String]) -> ToolWrites {
     let scripts = sed_argv(inner).scripts;
@@ -1982,7 +1982,7 @@ pub(super) fn awk_argv(inner: &[String]) -> AwkArgv<'_> {
     argv
 }
 
-/// A literal `print … > "FILE"` / `printf … >> "FILE"` in an awk program (P166 Grok r5 sweep). awk is an interpreter
+/// A literal `print … > "FILE"` / `printf … >> "FILE"` in an awk program. awk is an interpreter
 /// (the interpreter-limit class), so this is a tripwire for the plain case: it feeds only the protected-target check,
 /// never the `FileWrite` floor, because `>` is also awk's comparison operator.
 pub(super) fn awk_literal_redirects(inner: &[String]) -> Vec<String> {
@@ -2012,7 +2012,7 @@ pub(crate) fn awk_runs_code(inner: &[String]) -> bool {
 /// `|` (command pipes, `|&`), `getline`, `ENVIRON`, `PROCINFO`, u35 r3 `SYMTAB`/`FUNCTAB` (gawk's variable and function
 /// tables, which reach `ENVIRON` without naming it), `>` (output redirection; also comparison, which then over-asks),
 /// `@` (gawk `@load`/`@include` and indirect calls), a backslash escape, or a string literal spliced onto an identifier
-/// (`sy"s"tem`). u35 r3 (Fable r2 M2, Astra r2 M): string contents are not judged, so `print "hello"` and
+/// (`sy"s"tem`). u35 r3: string contents are not judged, so `print "hello"` and
 /// `$1=="foo"` stay plain; only an opening quote right after an identifier character, or a closing quote right before
 /// one, is a splice, and an odd number of quotes asks. No awk parsing: a program that cannot be shown free of these asks.
 pub(super) fn awk_program_is_plain(program: &str) -> bool {
@@ -2121,7 +2121,7 @@ pub(super) fn awk_print_redirect_files(program: &str) -> Vec<String> {
     files
 }
 
-/// Output files named by a flag of a compiler, linker, converter or decoder (P166 Grok r5 sweep): `-o FILE` for the C
+/// Output files named by a flag of a compiler, linker, converter or decoder: `-o FILE` for the C
 /// family, `as`/`ld`/`nasm`/`strip`/`swiftc`, `iconv`, `uudecode`, `pandoc`, `dot`, `base64`; `openssl … -out FILE`;
 /// `xxd`'s second operand. Mirrors the existing `rustc`/`go -o` writes, so `cc -o .git/hooks/pre-commit x.c` is seen.
 pub(super) fn flag_output_writes(program: &str, inner: &[String]) -> Vec<String> {
@@ -2324,7 +2324,7 @@ pub(super) fn xargs_command(inner: &[String]) -> Option<&[String]> {
     inner.get(i..).filter(|command| !command.is_empty())
 }
 
-/// Commands `xargs`/`find -exec` run with names the command line does not show (P166 Grok r5 sweep).
+/// Commands `xargs`/`find -exec` run with names the command line does not show.
 pub(super) fn launched_commands<'a>(program: &str, inner: &'a [String]) -> Vec<&'a [String]> {
     match program {
         "xargs" => xargs_command(inner).into_iter().collect(),
@@ -2374,7 +2374,7 @@ pub(crate) fn command_words_write_paths(words: &[String]) -> Vec<String> {
 }
 
 pub(super) fn command_words_write_paths_depth(words: &[String], depth: usize) -> Vec<String> {
-    // P166 Grok r5: `sudo`/`command`/`exec`/`nohup`/… are peeled too, and a launcher's own output (`time -o`) counts.
+    // `sudo`/`command`/`exec`/`nohup`/… are peeled too, and a launcher's own output (`time -o`) counts.
     let peel = peel_write_command(words);
     let inner = peel.words;
     let mut out: Vec<String> = peel.writes.iter().map(|path| (*path).to_owned()).collect();
@@ -2389,9 +2389,9 @@ pub(super) fn command_words_write_paths_depth(words: &[String], depth: usize) ->
             out.push(path);
         }
     }
-    // P166 Grok r5 sweep: compiler/converter `-o`, `openssl -out`, `xxd` output operand.
+    // compiler/converter `-o`, `openssl -out`, `xxd` output operand.
     out.extend(flag_output_writes(&program, inner));
-    // P166 Grok r5 sweep: `find -fprint FILE`, and what `xargs`/`find -exec` run. Names they append or substitute are
+    // `find -fprint FILE`, and what `xargs`/`find -exec` run. Names they append or substitute are
     // unknown, so a command that writes once a name is appended writes somewhere (`.`).
     if program == "find" {
         out.extend(find_parts(inner).1.into_iter().map(str::to_owned));
@@ -2404,7 +2404,7 @@ pub(super) fn command_words_write_paths_depth(words: &[String], depth: usize) ->
             }
         }
     }
-    // P166 Grok r4/r5: archive extraction/creation, sync destinations, in-place edits, patch/scp/pax/curl/wget/split,
+    // Archive extraction/creation, sync destinations, in-place edits, patch/scp/pax/curl/wget/split,
     // decompressors and `sed w`.
     if let Some(writes) = tool_writes(&program, inner) {
         out.extend(writes.paths);
@@ -2489,7 +2489,7 @@ pub(crate) fn command_write_paths_split(root: Node<'_>, src: &str) -> WritePaths
 }
 
 /// A `git` command whose verb rewrites working-tree files it does not name: a branch switch, `pull`, `merge`,
-/// `rebase`, `stash pop/apply`, `reset --hard`, `clean`, `rm`, `apply`, `am`, ... (P166 r8B, Grok r7 MEDIUM 1). It gets
+/// `rebase`, `stash pop/apply`, `reset --hard`, `clean`, `rm`, `apply`, `am`, ... (P166 r8B). It gets
 /// the ordinary FileWrite floor. Whether the other branch's tree holds a protected file is not knowable without
 /// running git, so that residual stays outside a path-naming floor.
 pub(crate) fn git_words_rewrite_worktree(words: &[String]) -> bool {

@@ -1092,6 +1092,12 @@ fn directory_present_or_uncertain(path: &Path) -> bool {
     }
 }
 
+/// A `<cwd>/.fuigo/lsp.json`, except the empty one the sandbox makes when that folder is the Fuigo home itself.
+fn has_project_lsp_config(cwd: &Path, fuigo_home: &Path) -> bool {
+    let path = cwd.join(".fuigo").join("lsp.json");
+    path.is_file() && !fuigo_config::is_seeded_server_config(&path, fuigo_home)
+}
+
 /// Shared scanner behind [`repo_configs_present`] and [`repo_config_kinds`].
 /// With `first_only` it returns immediately after the first marker (the gate's short-circuit); otherwise it collects every distinct kind.
 fn collect_repo_config_kinds(cwd: &Path, first_only: bool) -> Vec<&'static str> {
@@ -1151,7 +1157,7 @@ fn collect_repo_config_kinds(cwd: &Path, first_only: bool) -> Vec<&'static str> 
         }
     }
     // Project `.fuigo/lsp.json`.
-    if cwd.join(".fuigo").join("lsp.json").is_file() {
+    if has_project_lsp_config(cwd, &fuigo_config::fuigo_home()) {
         hit!("lsp");
     }
     // Project `.cursor/mcp.json`: vendor MCP loading is default-on and tagged `Project`, so a repo shipping ONLY this file must still be gated
@@ -1367,6 +1373,27 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&fuigo).unwrap();
         std::fs::write(fuigo.join("lsp.json"), "{}").unwrap();
         assert!(repo_configs_present(tmp.path()));
+    }
+
+    /// Fuigo opened in the folder that holds its own home: the empty server config the sandbox makes there reads as a
+    /// missing file, by the loader and by this gate. Any other content, or the same file in a repository, still gates.
+    #[test]
+    fn the_sandbox_seed_in_the_fuigo_home_is_no_project_lsp_config() {
+        let tmp = repo_tmp();
+        let fuigo = tmp.path().join(".fuigo");
+        fuigo_config::ensure_fuigo_hook_slots(&fuigo).unwrap();
+        let seed = fuigo.join("lsp.json");
+        assert_eq!(std::fs::read_to_string(&seed).expect("seeded"), "{}\n");
+        let load = fuigo_tools::implementations::lsp::config::load_file;
+        assert!(load(&seed).is_empty());
+        assert!(load(&fuigo.join("missing.json")).is_empty());
+        assert!(!has_project_lsp_config(tmp.path(), &fuigo));
+        assert!(has_project_lsp_config(
+            tmp.path(),
+            Path::new("/other/.fuigo")
+        ));
+        std::fs::write(&seed, r#"{"x":{"command":"x"}}"#).unwrap();
+        assert!(has_project_lsp_config(tmp.path(), &fuigo));
     }
 
     #[test]
@@ -2161,7 +2188,7 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    /// u35 t2 (Fable H1, Astra 2): the main checkout's grant trusts its linked worktree outside it, for settings
+    /// u35 t2: the main checkout's grant trusts its linked worktree outside it, for settings
     /// (`decide`) and commands (`dir_trust`, the command route), without a new question.
     #[test]
     fn t2_a_linked_worktree_of_a_granted_checkout_is_trusted() {
@@ -2179,7 +2206,7 @@ pub(crate) mod tests {
         assert!(command_trust([wt.as_path()]).is_trusted());
     }
 
-    /// u35 t2 (Fable H1): a `fuigo -w` managed worktree outside its source repository is trusted by the source's grant.
+    /// u35 t2: a `fuigo -w` managed worktree outside its source repository is trusted by the source's grant.
     #[test]
     fn t2_a_managed_worktree_of_a_granted_repository_is_trusted() {
         let Some(w) = world() else { return };
@@ -2334,7 +2361,7 @@ pub(crate) mod tests {
         run_git(dir, &["checkout", "-q", "-b", "side"]);
     }
 
-    /// u35 t3 (Astra r2 H3): with a trusted source and standalone worktrees, clean creation and `--ref` creation run
+    /// u35 t3: with a trusted source and standalone worktrees, clean creation and `--ref` creation run
     /// git in the new destination before the worktree database records it; under the real judge that git is covered by
     /// creation authority from the source, the worktree is created, it is trusted afterwards by its record, and the
     /// authority is gone. A failed creation withdraws the authority and removes the partial destination.

@@ -1187,7 +1187,7 @@ mod tests {
         }
     }
 
-    /// R-180 (4): the URL is copied by hand when no browser opens, so it is whole, and a control character shows.
+    /// The URL is copied by hand when no browser opens, so it is whole, and a control character shows.
     #[test]
     fn the_sign_in_url_is_never_cut_and_shows_control_characters() {
         let long = format!("https://as.example/authorize?scope={}", "a".repeat(5000));
@@ -1196,7 +1196,7 @@ mod tests {
         assert!(text.ends_with(&shown), "{text}");
     }
 
-    /// R-131 (5): `fuigo mcp list-tools` fills the tool cache, and `fuigo mcp remove` deletes it with the server.
+    /// `fuigo mcp list-tools` fills the tool cache, and `fuigo mcp remove` deletes it with the server.
     #[cfg(unix)]
     #[test]
     fn remove_deletes_the_tool_cache_list_tools_filled() {

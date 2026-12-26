@@ -388,6 +388,14 @@ impl ModelState {
     pub(crate) fn flux_index(&self) -> FluxIndex {
         let bundled = bundled_flux_models();
         let mut index = FluxIndex::new();
+        let meta_of =
+            |info: &acp::ModelInfo, key: &str| info.meta.as_ref().and_then(|m| m.get(key)).cloned();
+        // Once Flux names the maker's model on some rows, a row without that name is a routed alias
+        // (`flux-fast`) unless its id says which model it is.
+        let catalog_names_upstream = self
+            .available
+            .values()
+            .any(|info| meta_of(info, "upstream").is_some());
         for (id, info) in &self.available {
             let plain_flux = alt_route_of(info).is_none()
                 && routes_of(info).is_empty()
@@ -396,13 +404,23 @@ impl ModelState {
                     .meta
                     .as_ref()
                     .is_some_and(|m| m.contains_key(OUTSIDE_CATALOG_META_KEY));
-            if !plain_flux {
+            // A row away from the configured API never takes another model's Flux slot.
+            if !plain_flux || meta_of(info, "offOrigin").is_some() {
                 continue;
             }
-            let model = bundled
+            let upstream = meta_of(info, "upstream")
+                .and_then(|u| u.get("model")?.as_str().map(canonical_model));
+            let bundled_model = bundled
                 .iter()
                 .find(|(bundled_id, _)| bundled_id == id.0.as_ref())
-                .map_or_else(|| canonical_model(&id.0), |(_, model)| model.clone());
+                .map(|(_, model)| model.clone());
+            let model = match (upstream, bundled_model) {
+                (Some(model), _) | (None, Some(model)) => model,
+                (None, None) if id.0.starts_with("flux-pinned-") || !catalog_names_upstream => {
+                    canonical_model(&id.0)
+                }
+                (None, None) => continue,
+            };
             index.entry(model).or_insert_with(|| id.clone());
         }
         index
@@ -1157,5 +1175,93 @@ mod tests {
         );
         state.current = Some(acp::ModelId::new(Arc::from("not-listed")));
         assert_eq!(state.current_route_label(), None);
+    }
+
+    fn catalog(rows: &[(&str, serde_json::Value)]) -> ModelState {
+        let mut state = ModelState::default();
+        for (id, meta) in rows {
+            let model = acp::ModelId::new(Arc::from(*id));
+            state.available.insert(
+                model.clone(),
+                acp::ModelInfo::new(model, (*id).to_string()).meta(meta.as_object().cloned()),
+            );
+        }
+        state
+    }
+
+    fn joined(state: &ModelState, model: &str) -> Option<String> {
+        state
+            .flux_index()
+            .get(&canonical_model(model))
+            .map(|id| id.0.to_string())
+    }
+
+    /// The shipped path while Flux names no upstream models: exactly today's name rule.
+    #[test]
+    fn a_catalog_without_upstream_names_joins_as_today() {
+        let state = catalog(&[
+            ("flux-pinned-gpt-6-2-astra", serde_json::json!({})),
+            ("flux-fast", serde_json::json!({})),
+            ("gpt-5", serde_json::json!({})),
+        ]);
+        assert_eq!(
+            joined(&state, "flux-pinned-gpt-6-2-astra").as_deref(),
+            Some("flux-pinned-gpt-6-2-astra")
+        );
+        assert_eq!(joined(&state, "flux-fast").as_deref(), Some("flux-fast"));
+        // A bundled row joins under the pinned model it names.
+        assert_eq!(
+            joined(&state, "flux-pinned-gpt-5").as_deref(),
+            Some("gpt-5")
+        );
+    }
+
+    #[test]
+    fn an_upstream_name_joins_and_routed_aliases_do_not() {
+        let state = catalog(&[
+            (
+                "flux-pinned-x",
+                serde_json::json!({"upstream": {"model": "gpt-6.2-astra", "provider": "openai"}}),
+            ),
+            ("flux-pinned-claude-opus-5", serde_json::json!({})),
+            ("flux-fast", serde_json::json!({})),
+            ("gpt-5", serde_json::json!({})),
+        ]);
+        assert_eq!(
+            joined(&state, "gpt-6.2-astra").as_deref(),
+            Some("flux-pinned-x")
+        );
+        assert_eq!(
+            joined(&state, "flux-pinned-claude-opus-5").as_deref(),
+            Some("flux-pinned-claude-opus-5"),
+            "a pinned row without the field still joins"
+        );
+        assert_eq!(
+            joined(&state, "flux-pinned-gpt-5").as_deref(),
+            Some("gpt-5"),
+            "bundled still joins"
+        );
+        assert!(
+            !state
+                .flux_index()
+                .values()
+                .any(|id| id.0.as_ref() == "flux-fast"),
+            "a routed alias joins nothing once upstream names exist"
+        );
+    }
+
+    #[test]
+    fn an_off_origin_row_never_takes_the_flux_slot() {
+        let state = catalog(&[
+            (
+                "flux-pinned-gpt-6-2-astra",
+                serde_json::json!({"offOrigin": true}),
+            ),
+            (
+                "gpt-6.2-astra-elsewhere",
+                serde_json::json!({"offOrigin": true}),
+            ),
+        ]);
+        assert!(state.flux_index().is_empty(), "{:?}", state.flux_index());
     }
 }

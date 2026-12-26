@@ -81,12 +81,13 @@ pub fn locator_owner_ok(owner: &str, ours: &str, elevated: bool) -> bool {
 }
 
 /// May this DACL guard a locator file? Every ACE is a plain allow (no deny, no object ACE, no audit or inherit-only
-/// flag; the inherited flag alone is fine) for us, SYSTEM or BUILTIN\Administrators. Anyone else makes it fail.
+/// flag; the inherited flag alone is fine, and so is object plus container inherit, which is how a directory's own
+/// owner-only ACE is written) for us, SYSTEM or BUILTIN\Administrators. Anyone else makes it fail.
 pub fn locator_dacl_ok(d: &DaclSummary, ours: &str) -> bool {
     is_sid_text(ours)
         && d.aces.iter().all(|a| {
             a.kind == "A"
-                && (a.flags.is_empty() || a.flags == "0x10")
+                && (a.flags.is_empty() || a.flags == "0x10" || a.flags == "0x3")
                 && (a.trustee == ours || a.trustee == SID_SYSTEM || a.trustee == SID_ADMINISTRATORS)
         })
 }
@@ -100,6 +101,17 @@ pub fn owner_only_sddl(user_sid: &str) -> Option<String> {
 #[cfg(test)]
 mod locator_policy_tests {
     use super::*;
+
+    #[test]
+    fn dir_object_and_container_inherit_flags_are_accepted() {
+        let d = |aces| DaclSummary {
+            flags: "P".into(),
+            aces,
+        };
+        assert!(locator_dacl_ok(&d(vec![ace("A", "0x3", ME)]), ME));
+        assert!(!locator_dacl_ok(&d(vec![ace("A", "0x3", "S-1-1-0")]), ME));
+        assert!(!locator_dacl_ok(&d(vec![ace("A", "0x8", ME)]), ME));
+    }
 
     const ME: &str = "S-1-5-21-1-2-3-1001";
 

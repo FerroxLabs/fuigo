@@ -38,8 +38,8 @@ pub fn project_root(cwd: &Path) -> PathBuf {
     dunce::canonicalize(&root).unwrap_or(root)
 }
 
-/// The cutoffs a session build judges instruction files by (R-92(A)): `rules` everywhere, and `project`, when later, for
-/// the files of the project it was recorded for (a worktree copy wrote them at that time). R-103(3): `cwd`'s project
+/// The cutoffs a session build judges instruction files by: `rules` everywhere, and `project`, when later, for
+/// the files of the project it was recorded for (a worktree copy wrote them at that time). `cwd`'s project
 /// must be that recorded root; any other tree is judged by `rules`, never by the copy time of another one.
 pub fn rule_cutoffs(
     rules: std::time::SystemTime,
@@ -58,7 +58,7 @@ pub fn rule_cutoffs(
 }
 
 /// Drop the start-up files and agent-fetched descriptions written after their cutoff (the session start): their text
-/// must not reach the model (R-68, R-81(2)). Returns their paths, which the touch tracker announces (R-81(1)).
+/// must not reach the model. Returns their paths, which the touch tracker announces.
 pub fn drop_written_since(
     rules: &mut StartupRules,
     cutoffs: impl Into<fuigo_tools::types::agents_md_tracker::RuleCutoffs>,
@@ -351,7 +351,7 @@ async fn read_agents_config_with_roots(
 
 /// Same discovery as [`read_agents_config_with_paths`], with the non-`Global` rules kept apart instead of dropped.
 /// `hold_scoped`: whether `FileGlobbed` rules are held for the touch tracker. Without touch reminders (concise mode)
-/// they could never activate, so they load like `Global` ones, as in 1.0.50 (R-81(7)).
+/// they could never activate, so they load like `Global` ones, as in 1.0.50.
 pub async fn read_startup_rules_with_paths(
     working_directory: &str,
     compat: CompatConfig,
@@ -379,7 +379,7 @@ async fn read_startup_rules_with_roots(
     project_trusted: bool,
     hold_scoped: bool,
 ) -> StartupRules {
-    let cwd = PathBuf::from(working_directory);
+    let cwd = fuigo_paths::path_from_key(working_directory);
     let project_sources = crate::repo::StartupProjectSources::with_workspace_user(
         &cwd,
         workspace_user_dir.map(Path::to_path_buf),
@@ -485,7 +485,7 @@ async fn read_startup_rules_with_roots(
         };
         if candidate.is_rule && !candidate.is_named {
             // rules dir -> vendor dir -> the folder that holds it. A user-level rule's relative patterns resolve
-            // against the workspace, not the home folder (R-81(7)).
+            // against the workspace, not the home folder.
             let scope_dir = if candidate.is_project {
                 candidate
                     .path
@@ -544,7 +544,7 @@ pub const LEGACY_AGENTS_MD_REMINDER_PREFIX: &str =
     "\n\n<system-reminder>\nAs you answer the user's questions, you can use the following context";
 
 // The one rule-text escape and the one source digest live in `fuigo-tools`, beside the touch tracker that also sends
-// rule text, so the two senders cannot drift (R-62).
+// rule text, so the two senders cannot drift.
 #[cfg(test)]
 use fuigo_tools::types::agents_md_tracker::SYSTEM_REMINDER_TAG_PATTERN;
 use fuigo_tools::types::agents_md_tracker::neutralize_reminder_tags;
@@ -1635,6 +1635,35 @@ mod tests {
         )
         .await;
         assert!(r.files.is_empty());
+    }
+
+    /// A session records its folder as key text. For a folder whose name is not UTF-8 the project's instructions are
+    /// read from the real folder that text names.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn project_instructions_load_from_a_non_utf8_folder() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp
+            .path()
+            .join(std::ffi::OsString::from_vec(b"bad\xffdir".to_vec()));
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("AGENTS.md"), "real folder rules").unwrap();
+        let r = read_startup_rules_with_roots(
+            &fuigo_paths::path_key(&repo),
+            None,
+            CompatConfig::default(),
+            tmp.path().join("fuigo-home"),
+            None,
+            true,
+            true,
+        )
+        .await;
+        assert!(
+            r.files
+                .iter()
+                .any(|f| f.content.contains("real folder rules"))
+        );
     }
 
     #[tokio::test]

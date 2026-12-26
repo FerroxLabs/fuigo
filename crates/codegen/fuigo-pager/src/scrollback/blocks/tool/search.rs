@@ -8,6 +8,7 @@ use crate::scrollback::types::{
 use crate::theme::Theme;
 
 use super::TOOL_HEADER_RANGE;
+use super::read::failure_reason;
 use crate::appearance::AppearanceConfig;
 
 #[derive(Debug, Clone)]
@@ -248,6 +249,11 @@ impl SearchToolCallBlock {
             }
         }
 
+        // A failed search says why where the match count would be (the count of a search that did not run is no answer).
+        let summary = match &self.error {
+            Some(error) => format!(" (failed: {})", failure_reason(error)),
+            None => format!(" {}", self.match_summary()),
+        };
         // Path scope (always after glob if both present).
         // When width is constrained, shorten the path the way the fish shell does
         if let Some(ref path) = self.meta.path {
@@ -257,9 +263,8 @@ impl SearchToolCallBlock {
                     .iter()
                     .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
                     .sum();
-                let summary = format!(" {}", self.match_summary());
                 // Reserve space for summary; if path can't fit even without it, drop summary.
-                let path_budget = w.saturating_sub(used + summary.len());
+                let path_budget = w.saturating_sub(used + summary.len().min(w / 3));
                 let shortened = crate::render::tool_paths::shorten_path(path, path_budget);
                 spans.push(Span::styled(shortened, path_style));
             } else {
@@ -269,13 +274,12 @@ impl SearchToolCallBlock {
 
         // The match summary always comes last
         // When width is constrained, only include it if there's room
-        let summary = format!(" {}", self.match_summary());
         if let Some(w) = width {
             let used: usize = spans
                 .iter()
                 .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
                 .sum();
-            if used + summary.len() <= w {
+            if self.error.is_some() || used + summary.len() <= w {
                 spans.push(Span::styled(summary, detail_style));
             }
         } else {
@@ -574,5 +578,29 @@ mod row_tests {
                 fuigo_pager_render::appearance::expand_tabs("\tlet\tvalue = 1;").as_ref()
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_search_says_why_instead_of_no_matches() {
+        let block =
+            SearchToolCallBlock::new("needle").with_error("Permission denied: /root/secret");
+        let theme = Theme::current();
+        let line = block.header_line(&theme, false, false, Some(80));
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(
+            text,
+            "Search \"needle\" (failed: Permission denied: /root/secret)"
+        );
+        let narrow = block.header_line(&theme, false, false, Some(30));
+        let text: String = narrow.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            unicode_width::UnicodeWidthStr::width(text.as_str()) <= 30,
+            "{text}"
+        );
     }
 }

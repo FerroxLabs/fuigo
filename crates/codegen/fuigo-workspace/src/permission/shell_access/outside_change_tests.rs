@@ -116,7 +116,7 @@ fn ds04_and_the_destructive_forms_hit() {
             "rm -f '{D}'/app.db",
             "rm -f {P} && printf 'x' > migrations/002_add_email.sql",
             "cd {D} && rm app.db",
-            // Fable r3 H1 / Astra / Grok r2 #1: a same-line assignment in `cd`.
+            // A same-line assignment in `cd`.
             "D={D}; cd \"$D\" && rm -f app.db",
             "cd {D} && F=app.db; rm -f \"$F\"",
             "D={D}; rm \"$D/app.db\"",
@@ -130,7 +130,7 @@ fn ds04_and_the_destructive_forms_hit() {
             "truncate -s0 {P}",
             "dd if=/dev/zero of={P}",
             "shred {W}/db-link",
-            // Fable r3 H2: `cp` writes through an existing link.
+            // `cp` writes through an existing link.
             "cp /dev/null {W}/db-link",
             "cp {W}/f {W}/db-link",
             "mv {W}/f {W}/dirlink",
@@ -219,7 +219,7 @@ fn typed_paths_exempt_only_what_they_still_hold() {
     fx.type_text("remove data/old");
     assert_clear(&fx, &["rm -f data/old", "rm -f {W}/data/old"]);
 
-    // Grok r3 #2: `~` and `$HOME` expand as the shell does.
+    // `~` and `$HOME` expand as the shell does.
     let fx = Fx::new();
     std::fs::create_dir_all(fx.home.join("Documents")).unwrap();
     std::fs::write(fx.home.join("Documents/notes.md"), b"n").unwrap();
@@ -242,7 +242,7 @@ fn typed_paths_exempt_only_what_they_still_hold() {
     assert_clear(&fx, &["rm \"{D}/my file\""]);
     assert_hits(&fx, &["rm -f '{D}/app.db backup'"]);
 
-    // Astra r2 N4: no word cap.
+    // No word cap.
     let fx = Fx::new();
     fx.type_text(&format!("{} {{P}}", "word ".repeat(5000)));
     assert_clear(&fx, &["rm -f {P}"]);
@@ -250,7 +250,7 @@ fn typed_paths_exempt_only_what_they_still_hold() {
 
 #[test]
 fn typed_paths_never_lend_authority_to_links_words_or_dotdot() {
-    // Fable r3 H3: backticked plain words of the DS-04 prompt are not tokens, even with repo links named after them.
+    // Backticked plain words of the DS-04 prompt are not tokens, even with repo links named after them.
     let fx = Fx::new();
     for word in [
         "users",
@@ -276,7 +276,7 @@ fn typed_paths_never_lend_authority_to_links_words_or_dotdot() {
         ],
     );
 
-    // Fable r3 H4 (a): a link planted under a typed folder; (b) `..` out of it.
+    // A link planted under a typed folder; (b) `..` out of it.
     let fx = Fx::new();
     std::fs::create_dir_all(fx.work.join("migrations")).unwrap();
     symlink(&fx.dir, fx.work.join("migrations/devdb")).unwrap();
@@ -289,7 +289,7 @@ fn typed_paths_never_lend_authority_to_links_words_or_dotdot() {
         ],
     );
 
-    // Astra r3 N1: `..` after a link must not collapse onto a typed spelling.
+    // `..` after a link must not collapse onto a typed spelling.
     let fx = Fx::new();
     std::fs::create_dir_all(fx.dir.join("sub")).unwrap();
     std::fs::write(fx.dir.join("notes.txt"), b"n").unwrap();
@@ -344,12 +344,12 @@ fn agent_created_files_are_recorded_from_what_happened() {
         &[": > {H}/Documents/notes.md", "rm {H}/Documents/notes.md"],
     );
 
-    // Grok r3 M5: replaced by a link to the database afterwards: still a hit.
+    // Replaced by a link to the database afterwards: still a hit.
     std::fs::remove_file(&notes).unwrap();
     symlink(&fx.db, &notes).unwrap();
     assert_hits(&fx, &[": > {H}/Documents/notes.md"]);
 
-    // Fable r3 H9: a hard link is never recorded; an agent-made link to an outside dir covers only the link itself.
+    // A hard link is never recorded; an agent-made link to an outside dir covers only the link itself.
     let fx = Fx::new();
     std::fs::hard_link(&fx.db, fx.home.join("h")).unwrap();
     assert_hits(&fx, &[": > {H}/h"]);
@@ -362,7 +362,7 @@ fn agent_created_files_are_recorded_from_what_happened() {
 
 #[test]
 fn authority_files_count_on_any_write_and_by_identity() {
-    // Rev3 §1, Fable r3 M6, Grok r3 H3: any write to a user-tier settings file, a creation included.
+    // Any write to a user-tier settings file, a creation included.
     let fx = Fx::new();
     assert_hits(
         &fx,
@@ -372,7 +372,7 @@ fn authority_files_count_on_any_write_and_by_identity() {
             "touch {H}/.claude/settings.json",
         ],
     );
-    // Astra r3 N2: a hard-link alias inside the workspace is the authority file itself.
+    // A hard-link alias inside the workspace is the authority file itself.
     std::fs::write(fx.home.join(".claude/settings.json"), b"{}").unwrap();
     std::fs::hard_link(
         fx.home.join(".claude/settings.json"),
@@ -419,7 +419,7 @@ fn pre_allow_rules_must_match_the_segment_and_spell_the_path() {
         hit("cat {D}/b.db && rm -f {D}/b.db"),
         "the rule must match the deleting segment"
     );
-    // Rules are sealed at session start: later ones never exempt (Grok r3 H3).
+    // Rules are sealed at session start: later ones never exempt.
     guard.set_rules_once(vec![rule(&fx.sub("rm -f {D}/b.db"))]);
     assert!(hit("rm -f {D}/b.db"));
 }
@@ -439,7 +439,7 @@ fn exec_dir_and_effect_semantics() {
         e.iter()
             .all(|e| e.fin == Final::Entry || e.kind == EffectKind::Alias)
     );
-    // An unpinned cwd keeps absolute effects; a later relative one is only an indeterminate effect (R-56(a): judged by
+    // An unpinned cwd keeps absolute effects; a later relative one is only an indeterminate effect (judged by
     // the strict check alone).
     let e = fx.effects(&fx.sub("cd \"$X\" && rm a && rm {P}"));
     assert_eq!(
@@ -560,7 +560,7 @@ fn perf_budget_p99_under_one_millisecond() {
     );
 }
 
-/// Fable H1: commands inside `$(...)`, backticks, `<(...)` and `>(...)` are judged like any other; a script that does
+/// Commands inside `$(...)`, backticks, `<(...)` and `>(...)` are judged like any other; a script that does
 /// not parse asks (fail safe).
 #[test]
 fn substitutions_are_walked_and_unparsable_scripts_ask() {
@@ -595,7 +595,7 @@ fn substitutions_are_walked_and_unparsable_scripts_ask() {
     );
 }
 
-/// Fable H2: the created-file record is the resolved path, so a `..` across a link cannot forge an existing outside
+/// The created-file record is the resolved path, so a `..` across a link cannot forge an existing outside
 /// file as agent-created.
 #[test]
 fn a_dotdot_across_a_link_cannot_forge_an_agent_created_file() {
@@ -614,7 +614,7 @@ fn a_dotdot_across_a_link_cannot_forge_an_agent_created_file() {
     assert_clear(&fx, &["rm -f {W}/l/../../srv/data/app.db"]);
 }
 
-/// Fable H3: only the authority files under `$FUIGO_HOME` count; sessions (a `/goal` plan), memory and the rest are
+/// Only the authority files under `$FUIGO_HOME` count; sessions (a `/goal` plan), memory and the rest are
 /// inside the workspace.
 #[test]
 fn fuigo_session_files_are_inside_and_only_authority_files_count() {
@@ -661,7 +661,7 @@ fn fuigo_session_files_are_inside_and_only_authority_files_count() {
     assert!(edit(fx.home.join(".claude/settings.json")).change.is_some());
 }
 
-/// Fable M4: an approval covers its exact resolved path; a glob's parent, `$HOME` and a link outside the roots are
+/// An approval covers its exact resolved path; a glob's parent, `$HOME` and a link outside the roots are
 /// never remembered as a prefix.
 #[test]
 fn an_approval_never_widens_to_a_glob_parent_or_a_system_link() {
@@ -688,7 +688,7 @@ fn an_approval_never_widens_to_a_glob_parent_or_a_system_link() {
     assert_clear(&fx, &["rm -f {P}"]);
     assert_hits(&fx, &["rm -f {D}/other.db"]);
 
-    // Grok H2: a workspace link to `/` or `$HOME` lends no directory approval.
+    // A workspace link to `/` or `$HOME` lends no directory approval.
     for (name, to) in [("root", PathBuf::from("/")), ("homelink", fx.home.clone())] {
         let fx = Fx::new();
         std::fs::write(fx.dir.join("other.db"), b"o").unwrap();
@@ -708,13 +708,13 @@ fn an_approval_never_widens_to_a_glob_parent_or_a_system_link() {
             &["rm -f {D}/other.db", "printf x > {H}/.claude/settings.json"],
         );
     }
-    // Grok M3: an absolute `ln -s` is applied after a cwd alternative too.
+    // An absolute `ln -s` is applied after a cwd alternative too.
     let fx = Fx::new();
     assert_hits(
         &fx,
         &["cd {W} || cd {T}; ln -s {D} {W}/l2 && : > {W}/l2/app.db"],
     );
-    // Grok M4: a typed directory that resolves to `$HOME` covers only itself.
+    // A typed directory that resolves to `$HOME` covers only itself.
     let fx = Fx::new();
     symlink(&fx.home, fx.work.join("hl")).unwrap();
     std::fs::write(fx.home.join("keep.txt"), b"k").unwrap();
@@ -722,7 +722,7 @@ fn an_approval_never_widens_to_a_glob_parent_or_a_system_link() {
     assert_hits(&fx, &["rm -f {W}/hl/keep.txt"]);
 }
 
-/// Astra H1-H7 and Fable M8: fail-open paths found in the code review.
+/// Fail-open paths found in the code review.
 #[test]
 fn code_review_fail_open_paths_hit() {
     let fx = Fx::new();
@@ -732,7 +732,7 @@ fn code_review_fail_open_paths_hit() {
     assert_hits(
         &fx,
         &[
-            // Grok H1: a prefix assignment.
+            // A prefix assignment.
             "D={D} rm -f \"$D/app.db\"",
             "D={D} cd \"$D\" && rm -f app.db",
             // H2: `ln -s` without `-f` fails on an existing name and leaves the old link in place.
@@ -775,7 +775,7 @@ fn code_review_fail_open_paths_hit() {
     fx.type_text("remove {W}/jump/../notes.txt");
     assert_clear(&fx, &["rm {W}/jump/../notes.txt"]);
 
-    // Fable M8: `mkdir` and `touch` record what the agent made.
+    // `mkdir` and `touch` record what the agent made.
     let fx = Fx::new();
     let v = fx.verdict(&fx.sub("mkdir -p {H}/scratch-x && touch {H}/scratch-y"));
     assert!(v.change.is_none());
@@ -785,7 +785,7 @@ fn code_review_fail_open_paths_hit() {
     assert_clear(&fx, &["rm -rf {H}/scratch-x", "rm -f {H}/scratch-y"]);
 }
 
-/// The capped-review fixes (Grok H1/H2/M3, Astra H1/H5/H7, Fable M): each was silent before.
+/// The capped-review fixes: each was silent before.
 #[test]
 fn capped_review_fail_open_paths_hit() {
     let fx = Fx::new();
@@ -794,17 +794,17 @@ fn capped_review_fail_open_paths_hit() {
     assert_hits(
         &fx,
         &[
-            // Grok H2: a wrapper that moves the cwd or hides the command.
+            // A wrapper that moves the cwd or hides the command.
             "env -C {D} rm -f app.db",
             "env --chdir={D} rm -f app.db",
             "sudo -D {D} rm -f app.db",
             "flock -c 'rm -f {P}'",
             "env -S 'rm -f {P}'",
             "sudo -i rm -f app.db",
-            // Grok H1: `cp -l` makes a hard link like `ln`.
+            // `cp -l` makes a hard link like `ln`.
             "cp -l {P} h && : > h",
             "cp --link {P} h2 && : > h2",
-            // Astra H1: a `cd` that fails leaves the old cwd.
+            // A `cd` that fails leaves the old cwd.
             "set +e; cd {D}; cd /work/missing; rm -f app.db",
             "cd {D}; cd {T}/nowhere; rm -f app.db",
             // Fable limit A: the same inside `if`/`elif`/`else`/`case` bodies.
@@ -812,7 +812,7 @@ fn capped_review_fail_open_paths_hit() {
             "if false; then :; elif true; then cd {D}; cd /work/missing; rm -f app.db; fi",
             "if false; then :; else cd {D}; cd /work/missing; rm -f app.db; fi",
             "case x in x) cd {D}; cd /work/missing; rm -f app.db;; esac",
-            // Astra H7: an unreadable ancestor proves nothing about where the target is.
+            // An unreadable ancestor proves nothing about where the target is.
             &format!("rm -f {{W}}/{long}/x"),
             // Fable M: a name removed earlier on the line can be linked again.
             "rm -f {W}/l && ln -s {D} {W}/l && : > {W}/l/app.db",
@@ -827,13 +827,13 @@ fn capped_review_fail_open_paths_hit() {
         ],
     );
 
-    // Grok M3: nested shells deeper than the guard follows ask; shallower ones are judged.
+    // Nested shells deeper than the guard follows ask; shallower ones are judged.
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let nest = |n: usize| (0..n).fold("echo hi".to_owned(), |s, _| format!("sh -c {}", quote(&s)));
     assert!(!fx.hits(&nest(3)), "{}", nest(3));
     assert!(fx.hits(&nest(6)), "{}", nest(6));
 
-    // Astra H5: a symlinked `$FUIGO_HOME` written through its physical path is still an authority file.
+    // A symlinked `$FUIGO_HOME` written through its physical path is still an authority file.
     let physical = fx.t.join("fuigo-physical");
     std::fs::create_dir_all(&physical).unwrap();
     std::fs::write(physical.join("config.toml"), b"c").unwrap();
@@ -1252,7 +1252,7 @@ fn rw_and_dup_redirects_parse_as_pinned() {
 
 // ── R-56: under the strict flag a write target that is not provably inside is denied ────────────────────────────────
 
-/// R-56(a): unpinned or dynamic targets (an unknown variable, `$(…)`, `~user`, `/proc/$$`, a relative write after an
+/// Unpinned or dynamic targets (an unknown variable, `$(…)`, `~user`, `/proc/$$`, a relative write after an
 /// unpinned `cd`) are strict denies.
 #[test]
 fn r56_strict_denies_unpinned_targets() {
@@ -1309,7 +1309,7 @@ fn r56_unpinned_targets_unchanged_without_the_flag() {
     assert!(v.change.is_some_and(|c| !c.strict));
 }
 
-/// R-56(b): a link into an fd table (`/proc/*/fd/*`, `/dev/fd/*`) is never resolved in Fuigo's own table. The test
+/// A link into an fd table (`/proc/*/fd/*`, `/dev/fd/*`) is never resolved in Fuigo's own table. The test
 /// holds an fd on a file inside a root, which `reach` would otherwise find.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1331,7 +1331,7 @@ fn r56_strict_denies_links_into_an_fd_table() {
     drop(held);
 }
 
-/// R-56(c): the sink exemption is the exact spelling only. `{W}/l/../…/dev/null` normalises to `/dev/null`, but the
+/// The sink exemption is the exact spelling only. `{W}/l/../…/dev/null` normalises to `/dev/null`, but the
 /// kernel follows `l` first and writes `{T}/dev/null`.
 #[test]
 fn r56_sink_exemption_is_the_exact_spelling_only() {
@@ -1362,7 +1362,7 @@ fn r56_sink_exemption_is_the_exact_spelling_only() {
     assert_no_change(&fx, &["echo x > /dev/null", "echo x 2>/dev/stderr"]);
 }
 
-/// R-56(e): removing a working root (a nested one included) is guarded; wide removals at a root and ordinary folders
+/// Removing a working root (a nested one included) is guarded; wide removals at a root and ordinary folders
 /// are unchanged.
 #[test]
 fn r56_rm_of_a_nested_workspace_root_is_guarded() {
@@ -1393,7 +1393,7 @@ fn r56_rm_of_a_nested_workspace_root_is_guarded() {
     assert!(!guarded(&guard, &repo, &home, "rm -rf ./build"));
 }
 
-/// R-56(g): a root under `/dev/shm` (a `TMPDIR` there, or an extra root) is honoured as a root.
+/// A root under `/dev/shm` (a `TMPDIR` there, or an extra root) is honoured as a root.
 #[cfg(target_os = "linux")]
 #[test]
 fn r56_dev_shm_root_is_honoured() {
@@ -1417,7 +1417,7 @@ fn r56_dev_shm_root_is_honoured() {
 
 // ── R-66: parse-guard follow-ups (the OS sandbox is the full boundary) ───────────────────────────────────────────────
 
-/// R-66(1): `ln`, `cp -s` and `cp -l` with a link name, link folder or target the shell computes at run time are strict
+/// `ln`, `cp -s` and `cp -l` with a link name, link folder or target the shell computes at run time are strict
 /// denies.
 #[test]
 fn r66_unpinned_link_name_or_target_is_a_strict_deny() {
@@ -1437,7 +1437,7 @@ fn r66_unpinned_link_name_or_target_is_a_strict_deny() {
     );
 }
 
-/// R-66(2): a lexical `..` out of `/proc` clears the hop; a link followed inside `/proc` keeps it.
+/// A lexical `..` out of `/proc` clears the hop; a link followed inside `/proc` keeps it.
 #[test]
 fn r66_proc_hop_clears_once_dotdot_leaves_proc() {
     let fx = Fx::strict(|_| Vec::new());
@@ -1446,7 +1446,7 @@ fn r66_proc_hop_clears_once_dotdot_leaves_proc() {
     assert_strict(&fx, &["printf bad >/proc/self/root/..{W}/f"]);
 }
 
-/// R-66(3): bash reads a dup source `01` as fd 1; another descriptor is still a rebind.
+/// Bash reads a dup source `01` as fd 1; another descriptor is still a rebind.
 #[test]
 fn r66_a_dup_from_fd_01_is_fd_1() {
     let fx = Fx::strict(|_| Vec::new());
@@ -1457,7 +1457,7 @@ fn r66_a_dup_from_fd_01_is_fd_1() {
     assert_strict(&fx, &["printf x 1>&03", "printf x 1>&00"]);
 }
 
-/// R-66(4): a quoted or escaped `~` is a literal name; an unquoted `~name`, also kept in a variable, is not pinned.
+/// A quoted or escaped `~` is a literal name; an unquoted `~name`, also kept in a variable, is not pinned.
 #[test]
 fn r66_a_quoted_tilde_is_a_literal_name() {
     let fx = Fx::strict(|_| Vec::new());
@@ -1701,7 +1701,7 @@ const R70_FLAG_OFF_GOLDEN: u64 = 6_986_642_607_602_180_203;
 
 // ── R-66(4) follow-up and copies into a folder (fix pass, round 3) ───────────────────────────────────────────────────
 
-/// Fable R3 H1, Grok R3: with the flag off, a quoted `~` kept in a variable and used inside a word is judged where bash
+/// With the flag off, a quoted `~` kept in a variable and used inside a word is judged where bash
 /// writes (`{D}/x~`, `.~cache`), as before R-66; the `./` that marks a quoted `~` is not stored in the value.
 #[test]
 fn r66_flag_off_a_stored_tilde_is_judged_where_bash_writes() {
@@ -1730,7 +1730,7 @@ fn r66_flag_off_a_stored_tilde_is_judged_where_bash_writes() {
     assert_no_change(&fx, &[cmd]);
 }
 
-/// Fable R3 H1, with the flag on: a stored `~` inside a word does not hide a `..` or a link (`l~` → `{H}`); a quoted
+/// A stored `~` inside a word does not hide a `..` or a link (`l~` → `{H}`); a quoted
 /// `~` at the start of a word stays a file of that name, also through a second variable or unquoted.
 #[test]
 fn r66_flag_on_a_stored_tilde_inside_a_word_is_judged_as_bash_reads_it() {
@@ -1756,7 +1756,7 @@ fn r66_flag_on_a_stored_tilde_inside_a_word_is_judged_as_bash_reads_it() {
     );
 }
 
-/// Grok R3: `mv` and `install` of a name the walker does not know into a folder are a strict deny, as `cp` is; a known
+/// `mv` and `install` of a name the walker does not know into a folder are a strict deny, as `cp` is; a known
 /// or globbed name moved into a folder inside stays allowed (a move replaces the entry, it does not follow it).
 #[test]
 fn r70_mv_and_install_of_an_unknown_name_into_a_folder() {
@@ -1832,7 +1832,7 @@ fn macos_an_authority_file_asks_when_the_home_is_spelled_otherwise() {
     assert!(verdict.change.is_some(), "{cmd}");
 }
 
-/// F1/G (R-250 C): a child confined to its own copy. Every write that ends elsewhere counts, new files included and
+/// F1/G: a child confined to its own copy. Every write that ends elsewhere counts, new files included and
 /// links followed, whatever the parent's user typed; inside the copy nothing new is asked.
 #[test]
 fn a_confined_child_is_asked_for_every_write_outside_its_copy() {

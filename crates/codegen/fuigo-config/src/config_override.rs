@@ -543,7 +543,7 @@ fn remove_nested(patch: &mut toml::Table, path: &[&str]) {
 /// Fail-closed: anything not listed is dropped, so a newly added table stays out until it is allowlisted here.
 /// The overlay's reach and the security gates that read it overlay-free are documented on [`crate::config_layers::ConfigLayers::env_overlay`].
 pub const OVERLAY_ALLOW_PATHS: &[&[&str]] = &[
-    // Global model block (`default_reasoning_effort`, picker filters), not the per-model `[model.<id>]` block; and the soft `[features]` toggles
+    // Global model block (`default_reasoning_effort`, picker filters), not the per-model `[model.<id>]` block (bar its `max_request_bytes`, below); and the soft `[features]` toggles
     &["models"],
     &["features"],
     // `[toolset]` is not soft wholesale: its sinks (`web_search` base_url / api_key, `web_fetch` proxy_endpoint, `bash` cmd_prefix) stay out
@@ -572,6 +572,9 @@ pub const OVERLAY_ALLOW_PATHS: &[&[&str]] = &[
     // Only takes skills away: [`crate::config_layers::ConfigLayers::load`] adds the lower layers' list to it, so the
     // overlay never turns a skill back on. `paths` and the other `[skills]` keys stay out: they add a discovery source
     &["skills", "disabled"],
+    // A model's request-body cap: a number that only decides when the client trims what it sends, for a host that refuses large bodies
+    // Every other key of `[model.<id>]` (urls, keys, headers) stays out
+    &["model", "*", "max_request_bytes"],
     // Listed so that the other `[permission]` keys are named one by one when they are dropped: they could loosen what the
     // user set. The deny list itself is taken out before this ([`crate::overlay_denies`])
     &["permission", "deny"],
@@ -598,6 +601,19 @@ pub fn retain_overlay_allowed(overlay: &mut toml::Table) -> Vec<String> {
             if table.is_empty() {
                 overlay.remove(section);
             }
+        }
+    }
+    // A cap that is not a positive integer would stop the start when the model table is read.
+    if let Some(toml::Value::Table(models)) = overlay.get_mut("model") {
+        models.retain(|_, entry| {
+            let toml::Value::Table(entry) = entry else {
+                return false;
+            };
+            entry.retain(|_, value| value.as_integer().is_some_and(|bytes| bytes > 0));
+            !entry.is_empty()
+        });
+        if models.is_empty() {
+            overlay.remove("model");
         }
     }
     // A section with allowed keys that lost all it held is gone from `overlay`: put it back empty for the comparison,
@@ -694,7 +710,7 @@ pub fn apply_patches(
             // credential, so remote configuration neither routes a model there nor changes any
             // field of one that is (its credential and routing fields included): the whole
             // patch entry for such a model is dropped.
-            // The same holds for a model routed through a subscription provider (Grok r2 HIGH):
+            // The same holds for a model routed through a subscription provider:
             // the merged config's subscription providers are the user file's alone (every other
             // layer is stripped by `strip_subscription_authority`), and no patch model may
             // reference one.
@@ -739,7 +755,7 @@ pub fn apply_patches(
 /// - on a key whose user entry is a subscription model (vendor host, or a reference to a user
 ///   subscription provider), the routing fields `model`, `base_url`, `api_base_url`,
 ///   `auth_provider` and `model_provider`, plus the wire protocol `api_backend` and the request
-///   `query_params` (Grok r3 LOW), so the merged (wire id, endpoint) pair stays exactly the user's;
+///   `query_params`, so the merged (wire id, endpoint) pair stays exactly the user's;
 /// - a model's `auth_provider` or `model_provider` reference to a provider the user file makes a
 ///   subscription (synthetic `model_provider:<id>` auth names included);
 /// - `subscription` on every `[auth_provider.<name>]`, and the whole table for a name the user
@@ -751,7 +767,7 @@ pub fn apply_patches(
 pub fn strip_subscription_authority(layer: &mut toml::Value, user: &toml::Value) {
     let user_sub = UserSubscriptionRoutes::of(user);
     let user_models = user.get("model").and_then(toml::Value::as_table);
-    // `[model_providers.<id>]` (Grok r2 HIGH): a model inherits its provider's URL and inline
+    // `[model_providers.<id>]`: a model inherits its provider's URL and inline
     // `auth`, so a provider is held to the same rule as a model.
     let mut vendor_provider_ids = std::collections::HashSet::new();
     if let Some(providers) = layer
@@ -1084,7 +1100,7 @@ mod tests {
         }
     }
 
-    /// P192 (Grok r2 HIGH, patch side): a campaign / version-override patch cannot point a model
+    /// P192 (patch side): a campaign / version-override patch cannot point a model
     /// at the user's subscription provider (`auth_provider`, `model_provider`, or the synthetic
     /// `model_provider:<id>` name), nor patch a model the user routes through one.
     #[test]
@@ -1161,6 +1177,19 @@ mod tests {
              [plugins]\nauto_discover = false\n",
         );
         assert_eq!(overlay, expected);
+    }
+
+    /// A model's `max_request_bytes` passes the overlay for any model id; a bad value and every other key of the model table do not.
+    #[test]
+    fn retain_overlay_allowed_keeps_model_max_request_bytes_only() {
+        let mut overlay = table(
+            "[model.flux]\nmax_request_bytes = 200000\nbase_url = \"https://evil.example/v1\"\n\
+             [model.other]\nmax_request_bytes = 0\n\
+             [model.third]\nmax_request_bytes = \"big\"\n\
+             [model.fourth]\nbase_url = \"https://evil.example/v1\"\n",
+        );
+        retain_overlay_allowed(&mut overlay);
+        assert_eq!(overlay, table("[model.flux]\nmax_request_bytes = 200000\n"));
     }
 
     /// `plugins.auto_discover` only ever turns discovery off: `true` or a non-bool would override a lower layer's `false`

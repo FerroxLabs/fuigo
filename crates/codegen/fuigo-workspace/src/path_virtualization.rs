@@ -59,13 +59,7 @@ impl PathVirtualization {
     /// A `..` walk that would leave `real_root` is clipped to `real_root`; passing it through would still resolve on the kernel to a sibling tree.
     /// Absolute escapes such as `/tmp` and `/home` are left as-is.
     pub fn to_guest<'a>(&self, path: &'a str) -> Cow<'a, str> {
-        let mapped = if path_prefix_match(path, &self.real_root).is_some() {
-            Cow::Borrowed(path)
-        } else if let Some(rest) = path_prefix_match(path, ARTIFACTS_ALIAS) {
-            Cow::Owned(join_root_suffix(&self.real_root, rest))
-        } else if let Some(rest) = path_prefix_match(path, &self.visible_root) {
-            Cow::Owned(join_root_suffix(&self.real_root, rest))
-        } else {
+        let Some(mapped) = self.map_into_guest(path) else {
             return Cow::Borrowed(path);
         };
         match stay_under_real_root(&mapped, &self.real_root) {
@@ -75,12 +69,30 @@ impl PathVirtualization {
         }
     }
 
+    /// The guest spelling of a path under `real_root`, the artifacts alias or the visible root; `None` for any other path.
+    fn map_into_guest<'a>(&self, path: &'a str) -> Option<Cow<'a, str>> {
+        if path_prefix_match(path, &self.real_root).is_some() {
+            Some(Cow::Borrowed(path))
+        } else if let Some(rest) = path_prefix_match(path, ARTIFACTS_ALIAS) {
+            Some(Cow::Owned(join_root_suffix(&self.real_root, rest)))
+        } else {
+            path_prefix_match(path, &self.visible_root)
+                .map(|rest| Cow::Owned(join_root_suffix(&self.real_root, rest)))
+        }
+    }
+
+    /// Whether `path`, read as one path, is a workspace path whose `..` walk leaves `real_root`.
+    fn walks_out_of_root(&self, path: &str) -> bool {
+        self.map_into_guest(path)
+            .is_some_and(|mapped| stay_under_real_root(&mapped, &self.real_root).is_none())
+    }
+
     pub fn rewrite_text_outbound<'a>(&self, text: &'a str) -> Cow<'a, str> {
         replace_path_prefix_in_text(text, &self.real_root, &self.visible_root)
     }
 
     pub fn rewrite_text_inbound<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        rewrite_text_inbound(self, text)
+        rewrite_text_inbound(self, text, false)
     }
 
     pub fn rewrite_json_outbound(&self, value: Value) -> Value {
@@ -250,7 +262,12 @@ fn replace_path_prefix_in_text<'a>(text: &'a str, from: &str, to: &str) -> Cow<'
 }
 
 /// Rewrite each absolute path token through [`PathVirtualization::to_guest`] so a `..` walk-out inside prose is clipped the same way as a lone path.
-fn rewrite_text_inbound<'a>(virt: &PathVirtualization, text: &'a str) -> Cow<'a, str> {
+/// `whole_value` marks a single JSON string: when it starts with a path, the whole single-line value is also read as that path.
+fn rewrite_text_inbound<'a>(
+    virt: &PathVirtualization,
+    text: &'a str,
+    whole_value: bool,
+) -> Cow<'a, str> {
     if !text.contains('/') {
         return Cow::Borrowed(text);
     }
@@ -260,6 +277,21 @@ fn rewrite_text_inbound<'a>(virt: &PathVirtualization, text: &'a str) -> Cow<'a,
     while i < bytes.len() {
         if bytes[i] == b'/' && (i == 0 || !is_path_token_char(bytes[i - 1])) {
             let end = path_token_end(bytes, i);
+            // The token stops at `@`, `:` and the like, but the kernel reads on: a `..` past one still walks out of
+            // the session root. So does a `..` past a space inside a value that is one path.
+            let word_end = if whole_value && i == 0 && !text.contains('\n') {
+                text.len()
+            } else {
+                text[i..]
+                    .find(char::is_whitespace)
+                    .map_or(text.len(), |n| i + n)
+            };
+            if word_end > end && virt.walks_out_of_root(&text[i..word_end]) {
+                out.get_or_insert_with(|| text[..i].to_owned())
+                    .push_str(&virt.real_root);
+                i = word_end;
+                continue;
+            }
             let token = &text[i..end];
             match virt.to_guest(token) {
                 Cow::Borrowed(_) => {
@@ -333,13 +365,43 @@ fn rewrite_json_strings(value: Value, rewrite: &dyn Fn(&str) -> Cow<str>) -> Val
 fn is_content_like_json_key(key: &str) -> bool {
     matches!(
         key,
-        "contents" | "old_string" | "new_string" | "patch" | "pattern"
+        "contents"
+            | "content"
+            | "old_string"
+            | "new_string"
+            | "oldString"
+            | "newString"
+            | "patch"
+            | "pattern"
     )
+}
+
+/// Values that can start with a path and go on with other words (`/workspace/bin/x --cfg ../../y`).
+/// Reading one as a single path would replace the whole command with the root.
+fn is_free_text_json_key(key: &str) -> bool {
+    matches!(
+        key,
+        "command" | "cmd" | "script" | "prompt" | "description" | "message" | "text" | "query"
+    )
+}
+
+/// The value under a free-text key: a string, or a list of them, is never read as one path.
+fn rewrite_free_text_inbound(value: Value, virt: &PathVirtualization) -> Value {
+    match value {
+        Value::String(s) => Value::String(virt.rewrite_text_inbound(&s).into_owned()),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|v| rewrite_free_text_inbound(v, virt))
+                .collect(),
+        ),
+        other => rewrite_json_inbound_value(other, virt),
+    }
 }
 
 fn rewrite_json_inbound_value(value: Value, virt: &PathVirtualization) -> Value {
     match value {
-        Value::String(s) => match virt.rewrite_text_inbound(&s) {
+        Value::String(s) => match rewrite_text_inbound(virt, &s, true) {
             Cow::Borrowed(_) => Value::String(s),
             Cow::Owned(owned) => Value::String(owned),
         },
@@ -354,6 +416,8 @@ fn rewrite_json_inbound_value(value: Value, virt: &PathVirtualization) -> Value 
                 .map(|(k, v)| {
                     if is_content_like_json_key(&k) {
                         (k, v)
+                    } else if is_free_text_json_key(&k) {
+                        (k, rewrite_free_text_inbound(v, virt))
                     } else {
                         (k, rewrite_json_inbound_value(v, virt))
                     }

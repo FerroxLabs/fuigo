@@ -156,7 +156,7 @@ pub fn decode_coarse(stderr: &str, cwd: &Path, policy: &SandboxPolicy) -> Option
                     Some(from)
                 }
             }
-            None => None,
+            None => protected_relative_path(line, marker_at, cwd, policy),
         };
         let Some(path) = path else {
             pathless_marker = true;
@@ -276,6 +276,33 @@ fn path_token(
         return Some(LinePath::Rename { from, to });
     }
     before.pop().or(after).map(LinePath::One)
+}
+
+/// The quoted relative path before the marker that names a protected file (git's `unable to unlink old 'scripts/x'`,
+/// relative to the top of the working tree, not to where git ran). Any other quoted word stays unread: it need not be
+/// a path.
+fn protected_relative_path(
+    line: &str,
+    marker_at: usize,
+    cwd: &Path,
+    policy: &SandboxPolicy,
+) -> Option<PathBuf> {
+    words_with_offsets(line)
+        .into_iter()
+        .rev()
+        .filter(|word| word.quoted && word.start < marker_at && !word.text.is_empty())
+        .filter(|word| {
+            !word
+                .text
+                .chars()
+                .any(fuigo_tty_utils::is_unsafe_display_char)
+        })
+        .find_map(|word| {
+            std::iter::once(cwd)
+                .chain(policy.write_roots.iter().map(PathBuf::as_path))
+                .map(|base| lexical_join(base, word.text))
+                .find(|path| policy.is_protected(path))
+        })
 }
 
 /// The two sides of `mv: rename A to B: `, as printed: relative names too (`mv stage .git`) and

@@ -641,7 +641,7 @@ async fn r2_no_session_persistence_matrix_cold_and_warm_home_by_sandbox_mode_wri
     );
 }
 
-/// R-85(1): `-p --no-session-persistence --max-turns N` stops on the turn limit exactly as the persisted run does,
+/// `-p --no-session-persistence --max-turns N` stops on the turn limit exactly as the persisted run does,
 /// instead of failing the turn with "Execution state could not be made durable". `--max-turns` opens the durable
 /// execution record; with the flag that record is kept in memory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

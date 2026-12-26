@@ -15,6 +15,10 @@ use super::{MAX_DEPTH, Mode};
 /// Atoms are arguments to commands (fraction sides, script bodies, accent targets).
 /// They always render flat; multi-row content inside them joins with `; `.
 pub(super) fn render_atom(atom: &str, depth: usize, mode: Mode) -> String {
+    if depth >= MAX_DEPTH {
+        // Too deep: the source as written, like an over-deep group.
+        return atom.to_string();
+    }
     let mut cursor = Cursor::new(atom);
     let mut out = MathBox::new(true);
     render_sequence(&mut cursor, &mut out, depth + 1, mode, None);
@@ -498,6 +502,9 @@ fn render_mapped_alphabet(
 }
 
 /// Render an accent command by appending a combining mark to each char of the argument.
+///
+/// The mark goes after the base char's existing marks, never after a mark itself: marking the marks of an inner accent
+/// doubles the output at every nesting level.
 fn render_accent(
     cursor: &mut Cursor<'_>,
     out: &mut MathBox,
@@ -509,10 +516,29 @@ fn render_accent(
         return;
     };
     let rendered = render_atom(atom, depth, mode);
+    let mut marks_pending = false;
     for c in rendered.chars() {
-        out.push(c);
-        if !c.is_whitespace() {
-            out.push(combining);
+        if !is_combining_mark(c) {
+            if marks_pending {
+                out.push(combining);
+            }
+            marks_pending = !c.is_whitespace();
         }
+        out.push(c);
     }
+    if marks_pending {
+        out.push(combining);
+    }
+}
+
+/// The combining-mark blocks: diacriticals (and their extended and supplement blocks), marks for symbols, half marks.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }

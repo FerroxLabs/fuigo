@@ -1287,7 +1287,7 @@ async fn a_mode_flip_through_the_file_stops_and_starts_the_proxy_on_the_next_syn
             .all(|(key, _)| !key.to_string_lossy().to_ascii_lowercase().contains("proxy")),
         "observe points the command at no proxy"
     );
-    assert_listener_closed(first.address, Some(&session), "observe left it closed").await;
+    // The port is not probed again: once seen closed, the kernel may give it to another test's listener.
 
     fx.set_mode("enforce");
     assert_eq!(SandboxMode::Enforce, sandbox.mode());
@@ -1424,16 +1424,7 @@ async fn a_second_start_is_refused_and_a_dropped_sandbox_takes_its_proxy_down() 
         Err(NetworkStartError::AlreadyStarted)
     ));
     drop(sandbox);
-    let refused = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if tokio::net::TcpStream::connect(address).await.is_err() {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert_eq!(Ok(true), refused, "the listener closes with the sandbox");
+    assert_listener_closed(address, None, "the listener closes with the sandbox").await;
 }
 
 /// The session owner, scripted: each card takes the next reply; every payload is kept.

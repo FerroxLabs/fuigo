@@ -716,7 +716,7 @@ impl SessionHandle {
             .user_message_echo
             .store(wanted, std::sync::atomic::Ordering::Relaxed);
     }
-    /// Record whether the clients now on this session draw MCP image thumbnails (R-449). Assigned on every attach (a
+    /// Record whether the clients now on this session draw MCP image thumbnails. Assigned on every attach (a
     /// leader ORs its subscribers), and cleared when the last client that draws them leaves a leader session.
     pub(crate) fn set_inline_image_previews_wanted(&self, wanted: bool) {
         self.client_caps

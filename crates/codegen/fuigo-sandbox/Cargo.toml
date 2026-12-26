@@ -11,6 +11,7 @@ fuigo-secrets = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 fuigo-dirs = { workspace = true }
+fuigo-paths = { path = "../fuigo-paths" }
 dunce = { workspace = true }
 # The advisory lock every writer of a grants file takes around its read-modify-write.
 fs2 = { workspace = true }
@@ -52,6 +53,8 @@ nono = { version = "=0.53.0", default-features = false }
 # feature resolution, so a `--no-default-features` Linux build pulls it unused.
 [target.'cfg(target_os = "linux")'.dependencies]
 ignore = { workspace = true }
+# The version nono uses, for the rules each command gets on top of the profile's.
+landlock = "0.4"
 
 [features]
 default = ["enforce"]

@@ -70,7 +70,7 @@ fn is_reject(opt: &agent_client_protocol::PermissionOption) -> bool {
     use agent_client_protocol::PermissionOptionKind::{RejectAlways, RejectOnce};
     matches!(opt.kind, RejectOnce | RejectAlways)
 }
-/// Move `perm`'s cursor off a broad grant onto its first `AllowOnce` row, if it has one (P152, Astra r2 #3).
+/// Move `perm`'s cursor off a broad grant onto its first `AllowOnce` row, if it has one.
 fn unfocus_broad_grant(perm: &mut crate::views::permission_view::PermissionViewState) {
     if !perm
         .options
@@ -113,7 +113,7 @@ impl AgentView {
             });
         let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
         match key.code {
-            // R-325: a reject is never held, whatever was typed before it
+            // A reject is never held, whatever was typed before it
             KeyCode::Char(c) if plain && self.digit_is_reject(c) => None,
             KeyCode::Char(c) if plain => {
                 let shortcut = self.permission_shortcut(c);
@@ -139,7 +139,7 @@ impl AgentView {
                     return None;
                 }
                 self.permission_typed_at = Some((front_id, now));
-                // P152 (Astra r2 #3): typing never leaves a broad grant focused. A message that began with a digit
+                // P152: typing never leaves a broad grant focused. A message that began with a digit
                 // may have moved the cursor onto an "allow always" / always-approve row; once it is clearly text, the
                 // cursor goes back to the narrowest allow row, so a later Enter can grant no more than once.
                 self.unfocus_broad_grant_while_typing();
@@ -156,7 +156,7 @@ impl AgentView {
                 self.show_toast(PERMISSION_TYPING_HELD_NOTICE);
                 Some(InputOutcome::Changed)
             }
-            // Editing keys are typing (Astra r2/r3 #3: `1 line`, Backspace, Enter and `1`, Backspace, Enter must not
+            // `1 line`, Backspace, Enter and `1`, Backspace, Enter must not
             // grant). They do nothing on the option rows, so they always start or extend a burst, and take the cursor
             // off a broad grant a digit put it on.
             KeyCode::Backspace | KeyCode::Delete => {
@@ -172,7 +172,7 @@ impl AgentView {
             }
             _ => {
                 // Arrow keys, Tab, PageUp/PageDown and Ctrl chords (Ctrl+J/K move rows too) are deliberate
-                // navigation: they end a burst, so the Enter the held-key notice asks for is honoured (Astra r1/r2 #5).
+                // navigation: they end a burst, so the Enter the held-key notice asks for is honoured.
                 self.permission_typed_at = None;
                 self.typed_at = None;
                 None
@@ -255,7 +255,7 @@ impl AgentView {
         })
     }
     /// Move the front permission card's cursor off a broad grant (an `AllowAlways` row or the global always-approve
-    /// row) onto its first `AllowOnce` row, if it has one (P152, Astra r2 #3).
+    /// row) onto its first `AllowOnce` row, if it has one.
     fn unfocus_broad_grant_while_typing(&mut self) {
         if let Some(perm) = self.permission_queue.front_mut() {
             unfocus_broad_grant(perm);
@@ -323,7 +323,7 @@ impl AgentView {
             _ => false,
         }
     }
-    /// R-325: what a key does to the typing window. Text typed at the composer, in a dashboard peek or at a
+    /// What a key does to the typing window. Text typed at the composer, in a dashboard peek or at a
     /// question card (not the keys of a permission card's own rows, which `permission_typing_guard` sorts) opens it; the Enter that sends a message with no card open, and Tab or Esc with one, end it. An answer stamps
     /// it too (see `check_permission_answer`), so a held key never carries on into the next card.
     pub(crate) fn note_typing(
@@ -356,7 +356,7 @@ impl AgentView {
         self.show_toast(CARD_HELD_NOTICE);
     }
     /// The one way out for an answer to a permission card, by key, digit, click or pattern editor (W-SEC-11, W-SEC-17).
-    /// R-325: agent cards and dashboard peeks share `grant_is_timely`. A grant counts only if it is a
+    /// Agent cards and dashboard peeks share `grant_is_timely`. A grant counts only if it is a
     /// fresh press (never a key repeat, no modifier but the binding's own), arrived after the card was painted while
     /// visible, after its last change of rows, and after the last answer or typing, each plus a reaction time, and if the
     /// last frame showed the row with the rule as it would be saved. Anything that rejects, Ctrl+C included, is never held.
@@ -445,7 +445,7 @@ impl AgentView {
         };
         let settled = |since: Instant| arrived >= since + CARD_REACTION_TIME;
         let quiet = |at: Instant| arrived >= at + PERMISSION_TYPING_WINDOW + CARD_REACTION_TIME;
-        // R-325 (c): while an `e` editor is still inside its window it may yet turn out to be a message
+        // While an `e` editor is still inside its window it may yet turn out to be a message
         painted.is_some_and(settled)
             && self.pattern_opened_at.is_none_or(quiet)
             && self.geometry_at.is_none_or(settled)
@@ -465,7 +465,7 @@ impl AgentView {
             unfocus_broad_grant(perm);
         }
     }
-    /// `e` opened the pattern editor, but an edit follows at once (R-319 (3), R-325 (c)): it is a message that begins with
+    /// `e` opened the pattern editor, but an edit follows at once: it is a message that begins with
     /// `e`, so all of it is feedback, and none of it reaches a pattern. The editor closes and the `e` goes to the reject
     /// row's text; where the card has no reject row the text is dropped. Returns whether the editor was closed.
     fn close_pattern_editor_for_typing(&mut self) -> bool {
@@ -601,7 +601,7 @@ impl AgentView {
                 }
                 if let KeyCode::Char(ch @ '1'..='9') = key.code {
                     let idx = (ch as u8 - b'1') as usize;
-                    // P152 (Astra r1/r2 #3): a digit never picks a broad grant (the global always-approve row or an
+                    // P152: a digit never picks a broad grant (the global always-approve row or an
                     // "allow always" row). A message that starts with `1` or `2` must not grant beyond this one call;
                     // such a row takes the arrow keys and Enter (the digit only moves the cursor there), or Ctrl+O.
                     if perm.options.get(idx).is_some_and(is_broad_grant) {
@@ -1174,7 +1174,7 @@ impl AgentView {
                     }
                     // P152 (e2e lane M #3): on the /fork and new-session worktree questions any other printable key
                     // starts the typed answer, so a typed `no` is an answer instead of being swallowed and leaving the
-                    // following Enter to take the focused "Yes". (ACP questions keep their keys: Astra r1 #4.)
+                    // following Enter to take the focused "Yes".
                     KeyCode::Char(_)
                         if !qv.no_freeform
                             && qv.is_worktree_question()
@@ -2041,7 +2041,7 @@ impl AgentView {
         if prompt_area.area() == 0 {
             return None;
         }
-        // R-319 (2): the row that was painted there in the last frame, not one worked out from what the card is now
+        // The row that was painted there in the last frame, not one worked out from what the card is now
         let y = row.checked_sub(prompt_area.y)?;
         perm.painted_rows
             .iter()
@@ -2361,7 +2361,7 @@ mod permission_mouse_tests {
             true,
         );
     }
-    /// R-319 (2): Ctrl+F opens the argument lines and a double click lands on the row the user saw, not the one now under it.
+    /// Ctrl+F opens the argument lines and a double click lands on the row the user saw, not the one now under it.
     #[test]
     fn a_double_click_after_ctrl_f_acts_on_the_row_that_was_painted() {
         let mut agent = make_agent();
@@ -2403,7 +2403,7 @@ mod permission_mouse_tests {
             "the rows did move"
         );
     }
-    /// R-325 (b), Astra H2: two clicks read on a row before Ctrl+F's redraw moved the rows, handled after it, answer nothing
+    /// Two clicks read on a row before Ctrl+F's redraw moved the rows, handled after it, answer nothing
     /// (the row under them is now Allow-always); the same two read later do. Failed before: the card's own timestamp had not
     /// changed, so the clicks were admitted onto the new geometry.
     #[test]
@@ -3650,7 +3650,7 @@ mod p152_permission_typing_guard_tests {
         }
     }
 
-    /// Astra r1 #3: a digit never picks the always-approve row (a message starting with `1` must not enable it); it
+    /// A digit never picks the always-approve row (a message starting with `1` must not enable it); it
     /// only moves the cursor there, and a deliberate Enter is still needed.
     #[test]
     fn a_digit_never_picks_the_always_approve_row() {
@@ -3677,7 +3677,7 @@ mod p152_permission_typing_guard_tests {
         }
     }
 
-    /// Astra r1 #5: arrow-key navigation ends a typing burst, so the Enter the held-key notice asks for is honoured.
+    /// Arrow-key navigation ends a typing burst, so the Enter the held-key notice asks for is honoured.
     #[test]
     fn navigation_ends_a_typing_burst() {
         let mut agent = make_agent();
@@ -3710,7 +3710,7 @@ mod p152_permission_typing_guard_tests {
         );
     }
 
-    /// Astra r2 #3: a digit never picks an "allow always" row either (a sentence starting with `2` must not grant all
+    /// A digit never picks an "allow always" row either (a sentence starting with `2` must not grant all
     /// edits for the session); it only moves the cursor.
     #[test]
     fn a_digit_never_picks_an_allow_always_row() {
@@ -3728,7 +3728,7 @@ mod p152_permission_typing_guard_tests {
         );
     }
 
-    /// Astra r2 #3: `1 line`, Backspace, Enter grants nothing. The text after the digit is feedback on the reject row
+    /// `1 line`, Backspace, Enter grants nothing. The text after the digit is feedback on the reject row
     /// (W-TUI-35), and Enter immediately rejects with the edited text.
     #[test]
     fn typed_text_after_a_digit_never_grants_broadly() {
@@ -3749,7 +3749,7 @@ mod p152_permission_typing_guard_tests {
         }
     }
 
-    /// Astra r3 H2: `1`, Backspace, Enter grants nothing broad: Backspace is typing even with no burst running, so it
+    /// `1`, Backspace, Enter grants nothing broad: Backspace is typing even with no burst running, so it
     /// takes the cursor off the always-approve row the digit focused, and the Enter right after it is held.
     #[test]
     fn a_digit_then_backspace_never_grants_broadly() {
@@ -3808,7 +3808,7 @@ mod p152_permission_typing_guard_tests {
         assert!(agent.permission_typed_at.is_none());
     }
 
-    /// Astra r2 #4: Ctrl+K moves rows, so it ends a burst like the arrow keys do.
+    /// Ctrl+K moves rows, so it ends a burst like the arrow keys do.
     #[test]
     fn ctrl_navigation_ends_a_typing_burst() {
         let mut agent = make_agent();

@@ -109,9 +109,9 @@ fn finish_transcript(app: &mut AppView, id: fuigo_pager::app::agent::AgentId, ou
         }
         return;
     }
-    let path = std::env::temp_dir().join(format!("fuigo-transcript-{}.ansi", uuid::Uuid::new_v4()));
-    match std::fs::write(&path, out) {
-        Ok(()) => {
+    let name = format!("fuigo-transcript-{}.ansi", uuid::Uuid::new_v4());
+    match fuigo_pager::clipboard::write_private_temp_file(&name, &out) {
+        Ok(path) => {
             app.pending_pager_path = Some(path);
             app.pending_pager_ansi = true;
         }
@@ -452,7 +452,7 @@ mod tests {
         );
     }
 
-    /// P181 (Grok round): the transcript view serializes a rendered cell buffer straight to ANSI text, so a hidden
+    /// P181: the transcript view serializes a rendered cell buffer straight to ANSI text, so a hidden
     /// character in a block must not survive into the bytes.
     #[test]
     fn transcript_ansi_never_carries_a_hidden_character() {

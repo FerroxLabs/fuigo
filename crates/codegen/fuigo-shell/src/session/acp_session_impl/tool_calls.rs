@@ -392,7 +392,7 @@ pub(super) enum ResumeAction {
     /// Abandoned: leave plan mode and wait for the user (no turn).
     LeaveOnly,
     /// A cancel the user did not choose (a client's turn end or dismissal, an unreadable answer): no turn, and the review
-    /// stays owed (R-451).
+    /// stays owed.
     KeepPending,
 }
 /// Only a cancel the user chose starts a paid revise: it carries feedback or the `revise` mark. A client's automatic
@@ -649,12 +649,27 @@ impl SessionActor {
         &self,
         tool_calls: Vec<crate::sampling::types::ToolCallResponse>,
     ) -> Result<ToolLoop, acp::Error> {
+        let broken_before = {
+            let mut tally = self.doom_loop_turn_tally.lock();
+            tally.parsed_tool_call = false;
+            tally.broken_tool_calls
+        };
         let result = self.execute_tool_calls_inner(tool_calls).await;
+        // At most one per model reply, so the model reads the error before the turn can end.
+        {
+            let mut tally = self.doom_loop_turn_tally.lock();
+            tally.broken_tool_calls = if tally.parsed_tool_call {
+                0
+            } else {
+                tally.broken_tool_calls.min(broken_before + 1)
+            };
+        }
         // S6.6: also on the early-return (`?`) paths of the inner function. A second pass after the in-line one is cheap
         // (a tripped state returns at once).
         self.recheck_peer_integrity().await;
         // S7: denials recorded during the batch are stored now that its results are in the history.
         self.persist_peer_state().await;
+        self.tell_sandbox_notices();
         result
     }
 
@@ -1034,8 +1049,8 @@ impl SessionActor {
             ))
             .await;
         }
-        // F3 §3.3: the prompt's start snapshot is joined before any tool runs (a no-op after the first batch).
-        self.shell_snapshot_join().await;
+        // Every earlier window's end pass is done before any tool of this batch runs.
+        self.join_shell_windows().await;
         if self.permissions.is_auto_mode() {
             let conversation = self.chat_state_handle.get_conversation_for_model().await;
             super::refresh_classifier_transcript(&self.permissions, &conversation);
@@ -1090,7 +1105,7 @@ impl SessionActor {
                 );
                 continue;
             }
-            // R-443: in a turn started by a remote message delivered without asking, only the approved tools run.
+            // In a turn started by a remote message delivered without asking, only the approved tools run.
             let gate = self.peer_admission.gate();
             if gate.turn_tools_sealed()
                 && !self
@@ -1178,9 +1193,18 @@ impl SessionActor {
                 }
             };
             match prepare_result {
-                Ok(prepared) => approved.push(prepared),
+                Ok(prepared) => {
+                    self.doom_loop_turn_tally.lock().parsed_tool_call = true;
+                    approved.push(prepared)
+                }
                 Err(tool_loop) => {
                     self.events.tool_finished();
+                    if matches!(
+                        tool_loop,
+                        ToolLoop::NonExistingTool | ToolLoop::ToolParsingError
+                    ) {
+                        self.doom_loop_turn_tally.lock().broken_tool_calls += 1;
+                    }
                     if let Some((server, tool)) =
                         crate::session::mcp_servers::parse_mcp_tool_name(&call_name)
                     {
@@ -1232,6 +1256,17 @@ impl SessionActor {
         if mcp_surface_requested {
             self.retry_unreachable_servers().await;
         }
+        // A batch that runs a command gets its own window, opened after its permission prompts and before any of its
+        // calls, and closed when the batch returns; a nested batch stays inside the open one.
+        let shell_window = self
+            .open_shell_window(approved.iter().any(|p| {
+                self.is_shell_class_call(p.dispatch_target_name.as_deref().unwrap_or(&p.tool_name))
+                    || self.command_hook_matches(
+                        fuigo_hooks::event::HookEventName::PostToolUse,
+                        p.hook_tool_name(),
+                    )
+            }))
+            .await;
         let dispatch_cwd = self.tool_context.cwd.to_path_buf();
         let lock_args: Vec<_> = {
             let toolset = self.agent.borrow().tool_bridge().toolset();
@@ -1692,6 +1727,9 @@ impl SessionActor {
             }
         }
         self.finish_read_dedupe_batch(dedupe_batch_mutates);
+        if let Some(window) = shell_window {
+            self.close_shell_window(window).await;
+        }
         match batch_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -1766,7 +1804,7 @@ impl SessionActor {
                     let (mut delivery, deferred_hook_scrollback) = self
                         .dispatch_post_tool_use_hook(&prepared, drained.output(), Some(duration_ms))
                         .await;
-                    // R-23: the tool ran, so a command PostToolUse hook that matches it has just run.
+                    // The tool ran, so a command PostToolUse hook that matches it has just run.
                     if self.command_hook_matches(
                         fuigo_hooks::event::HookEventName::PostToolUse,
                         prepared.hook_tool_name(),
@@ -1985,12 +2023,14 @@ impl SessionActor {
             let ctx = self.hook_run_ctx();
             let pre_result =
                 fuigo_hooks::dispatcher::dispatch_pre_tool_use(&registry, &envelope, &ctx).await;
-            // R-23: a command hook that ran makes the prompt's shell window count, even when it denies the tool.
+            // A command hook that ran makes the prompt's shell changes count, even when it denies the tool. It runs
+            // before the batch's window opens, so the prompt is only partly known.
             if self.ran_command_hook(
                 fuigo_hooks::event::HookEventName::PreToolUse,
                 &pre_result.results,
             ) {
                 self.note_shell_ran().await;
+                self.mark_shell_unknown().await;
             }
             self.send_hook_execution(
                 "pre_tool_use",
@@ -2572,7 +2612,7 @@ impl SessionActor {
                 "permission reverse-request must carry a non-empty sessionId (design §5.4)"
             );
             let path_context = Some(fuigo_workspace::permission::types::RequestPathContext {
-                real_cwd: std::path::PathBuf::from(self.session_info.cwd.as_str()),
+                real_cwd: self.session_info.cwd_path(),
                 display_cwd: self
                     .display_cwd
                     .get()
@@ -2603,7 +2643,7 @@ impl SessionActor {
             };
             // A `PermissionRequest` hook may answer the prompt (only built when one is configured). An allow that rewrites
             // the input is checked against the tool's schema, then the new input is judged once more without the hook.
-            // An `agent` hook's child has no one to ask: what would ask is refused at once (R-232).
+            // An `agent` hook's child has no one to ask: what would ask is refused at once.
             let hook_agent = self.is_hook_agent();
             let refused = hook_agent && self.hook_agent_would_ask(&access_kind, &tool_input).await;
             let mut permission_hook = if hook_agent {
@@ -2654,10 +2694,10 @@ impl SessionActor {
                             } else {
                                 None
                             },
-                            // u35 g11 (Astra r10 High): the directory the bash tool really runs the command in.
+                            // u35 g11: the directory the bash tool really runs the command in.
                             exec_cwd: fuigo_workspace::permission::bash_exec_cwd_for(
                                 &tool_input,
-                                std::path::Path::new(self.session_info.cwd.as_str()),
+                                &self.session_info.cwd_path(),
                             ),
                             // Audit X2-F1: a Task child is judged in its parent's launch folder too.
                             parent_run_dir: self
@@ -3252,12 +3292,17 @@ impl SessionActor {
                 vec![],
             ),
             ToolInput::SearchReplace(sr) => {
-                let display_path = self.tool_context.cwd.join(&sr.file_path).to_path_buf();
-                let meta = if !sr.old_string.is_empty() {
+                // `OpenCode:edit` shares this input but writes the plain resolved path, like `write`.
+                let display_path = self
+                    .edit_write_path(&sr.file_path, wire_name != "edit")
+                    .await;
+                let meta = if let Some(display_path) = &display_path
+                    && !sr.old_string.is_empty()
+                {
                     let _span = tracing::info_span!("tool.sr_line_lookup").entered();
                     self.tool_context
                         .fs
-                        .read_to_string(&display_path)
+                        .read_to_string(display_path)
                         .await
                         .ok()
                         .and_then(|file_content| {
@@ -3274,11 +3319,16 @@ impl SessionActor {
                     format!("Edit `{}`", sr.file_path.as_str()),
                     acp::ToolKind::Edit,
                     vec![acp::ToolCallLocation::new(sr.file_path.clone())],
-                    vec![acp::ToolCallContent::from(
-                        acp::Diff::new(display_path, sr.new_string)
-                            .old_text(Some(sr.old_string))
-                            .meta(meta),
-                    )],
+                    display_path
+                        .map(|path| {
+                            acp::ToolCallContent::from(
+                                acp::Diff::new(path, sr.new_string)
+                                    .old_text(Some(sr.old_string))
+                                    .meta(meta),
+                            )
+                        })
+                        .into_iter()
+                        .collect(),
                 )
             }
             ToolInput::Bash(bash_tool) => execute_tool_call_parts(
@@ -3482,13 +3532,15 @@ impl SessionActor {
                 format!("Write `{}`", w.file_path),
                 acp::ToolKind::Edit,
                 vec![acp::ToolCallLocation::new(w.file_path.clone())],
-                vec![acp::ToolCallContent::from(
-                    acp::Diff::new(
-                        self.tool_context.cwd.join(&w.file_path).to_path_buf(),
-                        w.content.clone(),
-                    )
-                    .old_text(Some(String::new())),
-                )],
+                self.edit_write_path(&w.file_path, false)
+                    .await
+                    .map(|path| {
+                        acp::ToolCallContent::from(
+                            acp::Diff::new(path, w.content.clone()).old_text(Some(String::new())),
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
             ),
             ToolInput::Workflow(ref w) => {
                 let script_name = |script: &str| -> Option<String> {
@@ -3593,6 +3645,33 @@ impl SessionActor {
         .meta(canonical_meta);
         self.send_tool_call_update(tool_call_update).await;
         Ok((title, kind, raw_input))
+    }
+    /// The path an edit tool will write, resolved as that tool resolves it (`canonical`: the edit tool's canonicalize and
+    /// look-alike name fallback; the write tool uses the plain resolved path). A client may approve the edit by its diff
+    /// path, so the two must be equal. `None` when the file system cannot say where the write lands: the caller then sends
+    /// no diff, and the client asks instead of approving.
+    async fn edit_write_path(
+        &self,
+        file_path: &str,
+        canonical: bool,
+    ) -> Option<std::path::PathBuf> {
+        let resolved = fuigo_tools::types::resources::resolve_model_path(
+            self.tool_context.cwd.as_path(),
+            self.display_cwd.get().map(Path::new),
+            file_path,
+        );
+        if !canonical {
+            return Some(resolved);
+        }
+        match dunce::canonicalize(&resolved) {
+            Ok(path) => Some(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(
+                fuigo_tools::util::fs::try_resolve_unicode_filename_for_edit(&resolved)
+                    .await
+                    .map_or(resolved, |m| m.resolved_path),
+            ),
+            Err(_) => None,
+        }
     }
     /// Resolves the path the way the read tool does, so `~` paths and forked sessions still match.
     async fn skill_for_read_path(
@@ -3937,6 +4016,20 @@ impl SessionActor {
                     }
                 }
             }
+            // A direct MCP call's pictures were extracted from the text `rawOutput` carries, so the client gets them as
+            // image blocks. Through `use_tool` the requested name is not the tool that ran.
+            if requested_tool_name == effective_tool_name
+                && matches!(result.output, ToolsToolOutput::MCP(_))
+                && !tool_layer_images.is_empty()
+            {
+                let images = tool_layer_images.iter().map(|img| {
+                    acp::ToolCallContent::from(acp::ContentBlock::Image(acp::ImageContent::new(
+                        img.data.clone(),
+                        img.mime_type.clone(),
+                    )))
+                });
+                tool_update.fields.content = Some(images.collect());
+            }
             tool_update.tool_call_id = tool_call_id.clone();
             self.send_tool_call_update(tool_update).await;
         } else {
@@ -4089,6 +4182,7 @@ impl SessionActor {
             let path = tool_parsed_args
                 .get("target_file")
                 .or_else(|| tool_parsed_args.get("path"))
+                .or_else(|| tool_parsed_args.get("file_path"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
             use crate::session::image_normalize::{InlineAttachVerdict, inline_attach_verdict};
@@ -4127,6 +4221,7 @@ impl SessionActor {
             let path = tool_parsed_args
                 .get("target_file")
                 .or_else(|| tool_parsed_args.get("path"))
+                .or_else(|| tool_parsed_args.get("file_path"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
             prompt_text = format!(
@@ -4134,6 +4229,10 @@ impl SessionActor {
                 pdf.pages.len(),
                 pdf.total_pages,
             );
+            if let Some(note) = pdf.missing_note() {
+                prompt_text.push(' ');
+                prompt_text.push_str(&note);
+            }
         }
         (prompt_text, inline_images, extracted_images)
     }
@@ -4768,7 +4867,7 @@ mod plan_approval_helper_tests {
             ResumeAction::StayAndRevise(text) => assert!(text.contains("tweak it")),
             other => panic!("expected StayAndRevise, got {other:?}"),
         }
-        // R-451: an empty revise the user chose still revises; a cancel with neither feedback nor the mark is automatic.
+        // An empty revise the user chose still revises; a cancel with neither feedback nor the mark is automatic.
         assert!(matches!(
             resume_action_for(PlanApprovalOutcome::Cancelled, None, true),
             ResumeAction::StayAndRevise(_)

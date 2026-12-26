@@ -25,6 +25,13 @@ fn assert_plain_prompt(effects: &[Effect], text: &str) {
 }
 
 #[test]
+fn side_starts_a_side_question_like_btw() {
+    let mut app = test_app_with_agent();
+    let effects = dispatch(Action::SendPrompt(format!("/side {QUESTION}")), &mut app);
+    assert_fullscreen_side_question(&effects, QUESTION);
+}
+
+#[test]
 fn mid_text_btw_is_plain_text() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);

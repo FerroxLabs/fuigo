@@ -704,6 +704,10 @@ impl SessionActor {
     }
 
     pub(super) async fn apply_infra_pause_after_turn_err(&self, message: String) -> bool {
+        // A spent token budget is not a fault to retry: a resume would be refused, so the goal stops budget-limited.
+        if self.goal_budget_spent_denial().await.is_some() {
+            return false;
+        }
         // P70b display sink: the pause text goes out as an agent message and into the goal snapshot. The turn error
         // was classified (infrastructure or not) by the caller; from here on the text is only shown and stored.
         let message = fuigo_telemetry::sent_credentials::scrub_owned(message);

@@ -74,7 +74,7 @@ pub(super) fn partition_session_rules(
             ]
         })
         .unwrap_or_default();
-    let on_disk_cwd = std::path::Path::new(session_cwd);
+    let on_disk_cwd: &std::path::Path = &fuigo_paths::path_from_key(session_cwd);
     let on_disk_root = git2::Repository::discover(on_disk_cwd)
         .ok()
         .and_then(|repo| repo.workdir().map(std::path::Path::to_path_buf))
@@ -594,12 +594,11 @@ impl SessionActor {
     }
     #[tracing::instrument(skip_all)]
     pub(super) async fn build_user_message_prefix(&self) -> RenderedPrefix {
-        let display_path = self
+        let cwd: &std::path::Path = &self
             .display_cwd
             .get()
-            .map(|s| s.as_str())
-            .unwrap_or(&self.session_info.cwd);
-        let cwd = std::path::Path::new(display_path);
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.session_info.cwd_path());
         use fuigo_agent::prompt::user_message::UserMessageTemplate;
         let (template, include_verification) = {
             let agent = self.agent.borrow();
@@ -657,8 +656,8 @@ impl SessionActor {
         RenderedPrefix { text: out, marks }
     }
     /// The `<agent_requestable_workspace_rules>` block for the first message: one line per agent-fetched rule found at
-    /// start-up (R-61). In concise mode, which sends no touch reminders, it also lists by path the start-up files the
-    /// session-start check left out (R-88(1)). `None` when there are none.
+    /// start-up. In concise mode, which sends no touch reminders, it also lists by path the start-up files the
+    /// session-start check left out. `None` when there are none.
     pub(super) async fn requestable_rules_block(&self) -> Option<String> {
         let bridge = self.agent.borrow().tool_bridge().clone();
         requestable_rules_listing(
@@ -826,7 +825,7 @@ impl SessionActor {
                 config_count = state.configs.len(),
                 "gather_mcp_servers: snapshotting MCP state for user preamble render"
             );
-            // Pooled servers too (R-442 (1)): their instructions are read, nothing is sent.
+            // Pooled servers too: their instructions are read, nothing is sent.
             state.session_clients()
         };
         let mut entries: Vec<McpServerEntry> = Vec::with_capacity(clients.len());
@@ -851,9 +850,8 @@ impl SessionActor {
         mcps_root: Option<&std::path::Path>,
     ) -> Vec<fuigo_agent::prompt::user_message::McpServerEntry> {
         use fuigo_agent::prompt::user_message::McpServerEntry;
-        let disabled_gateway_tools = crate::util::config::get_all_mcp_disabled_tools(
-            std::path::Path::new(&self.session_info.cwd),
-        );
+        let disabled_gateway_tools =
+            crate::util::config::get_all_mcp_disabled_tools(&self.session_info.cwd_path());
         let catalog = {
             let state = self.managed_mcp_handle.lock().await;
             if state.gateway_tools_active {
@@ -1148,7 +1146,7 @@ pub(super) async fn requestable_rules_listing(
 }
 
 /// A child's project-instructions message: its rules reminder and, in concise mode (no touch reminders to list them
-/// later), the requestable block a session's first message carries (R-103(4)).
+/// later), the requestable block a session's first message carries.
 pub(super) async fn subagent_first_instructions(
     agent: &fuigo_agent::Agent,
     on_disk_cwd: &str,

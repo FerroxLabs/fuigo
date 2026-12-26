@@ -591,7 +591,7 @@ impl PendingPair {
             return Err(NoiseError::Invalid);
         }
         let proof: Hello = serde_json::from_slice(&plain[7..]).map_err(|_| NoiseError::Invalid)?;
-        if proof.op != "hello" || !super::offer::valid_label(&proof.device_name) {
+        if proof.op != "hello" || !super::offer::valid_device_name(&proof.device_name) {
             return Err(NoiseError::Invalid);
         }
         pair.name = Some(proof.device_name);

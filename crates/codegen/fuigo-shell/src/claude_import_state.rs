@@ -240,7 +240,7 @@ fn now_rfc3339() -> String {
 pub fn mark_imported(cwd: &Path) {
     let (global_hash, _) = compute_global_hash();
     let (project_hash, _) = compute_project_hash(cwd);
-    let cwd_key = cwd.to_string_lossy().to_string();
+    let cwd_key = fuigo_paths::path_key(cwd);
     let checked = now_rfc3339();
 
     if let Err(e) = update_import_state(|state| {

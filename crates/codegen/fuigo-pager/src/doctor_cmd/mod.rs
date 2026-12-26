@@ -120,9 +120,9 @@ fn pick_zip_session(
 /// The id and redacted trace archive (`fuigo trace --local`'s) of the session [`pick_zip_session`] picks in this folder.
 fn latest_session_trace() -> Result<(String, Vec<u8>), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let cwd = cwd.to_str().ok_or("folder path is not UTF-8")?;
+    let cwd = fuigo_paths::path_key(&cwd);
     let summaries = fuigo_shell::session::persistence::local_summaries_for_cwd_sync(
-        cwd,
+        &cwd,
         fuigo_shell::session::persistence::RecentSessionSelection::Any,
     )
     .map_err(|e| e.to_string())?;
@@ -227,6 +227,7 @@ fn collect_report_with(
 ) -> DiagnosticReport {
     let mut report = compose_report(snapshot);
     crate::diagnostics::apply_voice_probe(&mut report, true);
+    crate::diagnostics::apply_config_probe(&mut report);
     report
 }
 

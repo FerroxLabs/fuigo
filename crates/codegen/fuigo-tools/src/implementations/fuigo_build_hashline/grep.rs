@@ -31,7 +31,7 @@ async fn get_or_generate<'a>(
     fs: &dyn AsyncFileSystem,
 ) -> Option<&'a [Anchor]> {
     if !cache.contains_key(path) {
-        // P166/S12 (Grok r4 MEDIUM 4): bounded like every other tool read, never an uncapped `read_file`.
+        // P166/S12: bounded like every other tool read, never an uncapped `read_file`.
         let bytes = crate::implementations::fuigo_build::read_file::read_tool_source(fs, path)
             .await
             .ok()?;
@@ -768,7 +768,7 @@ mod tests {
         assert_eq!(anchored, 10);
     }
 
-    /// P166 Grok r4 MEDIUM 4: the anchor pass reads each matched file through the bounded read, never an uncapped
+    /// The anchor pass reads each matched file through the bounded read, never an uncapped
     /// `read_file` (a multi-gigabyte or growing log would be pulled whole into memory).
     #[tokio::test]
     async fn inject_anchors_uses_the_bounded_read() {

@@ -2736,7 +2736,7 @@ fn stale_state_due_covers_an_overdue_turn_end_reconcile() {
     );
 }
 
-/// P196 round 4: re-issuing a cancel (which resets `sent_at`) changes the request's fence key.
+/// Re-issuing a cancel (which resets `sent_at`) changes the request's fence key.
 #[test]
 fn a_reissued_cancel_has_a_new_stale_request_key() {
     use crate::app::actions::CancelTrigger;

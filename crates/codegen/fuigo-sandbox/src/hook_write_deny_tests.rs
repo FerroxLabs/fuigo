@@ -212,7 +212,7 @@ fn binds_remote_slot(plan: &HookWriteDenyBwrapPlan, home: &Path) -> bool {
     plan.leaves.iter().any(|leaf| leaf.path == remote)
 }
 
-/// R-396(1): with Remote off, a setgid FUIGO_HOME gives the new slot 02700; the start must not fail.
+/// With Remote off, a setgid FUIGO_HOME gives the new slot 02700; the start must not fail.
 #[cfg(target_os = "linux")]
 #[test]
 fn remote_slot_in_a_setgid_home_is_created_owner_only() {
@@ -228,7 +228,7 @@ fn remote_slot_in_a_setgid_home_is_created_owner_only() {
     assert!(binds_remote_slot(&plan, &home));
 }
 
-/// R-396(1): a pre-existing 0755 `remote/` owned by this user is accepted and still bound read-only.
+/// A pre-existing 0755 `remote/` owned by this user is accepted and still bound read-only.
 #[cfg(target_os = "linux")]
 #[test]
 fn remote_slot_preexisting_0755_is_accepted_and_bound() {
@@ -249,7 +249,7 @@ fn remote_slot_preexisting_0755_is_accepted_and_bound() {
     assert!(binds_remote_slot(&plan, &home));
 }
 
-/// R-396(1): on a mount that cannot show 0700 the created slot is accepted and still bound read-only.
+/// On a mount that cannot show 0700 the created slot is accepted and still bound read-only.
 #[cfg(target_os = "linux")]
 #[test]
 fn remote_slot_on_a_mount_without_modes_is_accepted_and_bound() {
@@ -266,7 +266,7 @@ fn remote_slot_on_a_mount_without_modes_is_accepted_and_bound() {
     assert!(binds_remote_slot(&plan, &home));
 }
 
-/// R-396(1): with Remote off a symlinked or non-directory slot is only a warning; with Remote on it stops the plan.
+/// With Remote off a symlinked or non-directory slot is only a warning; with Remote on it stops the plan.
 #[cfg(target_os = "linux")]
 #[test]
 fn remote_slot_problems_warn_while_remote_is_off_and_stop_when_on() {
@@ -299,4 +299,35 @@ fn remote_slot_problems_warn_while_remote_is_off_and_stop_when_on() {
     }
     // SAFETY: as above.
     unsafe { std::env::remove_var("FUIGO_REMOTE") };
+}
+
+/// The server configs are made only for a profile that write-denies them, are bound from the start, and a linked one is
+/// a warning, never a refusal.
+#[cfg(target_os = "linux")]
+#[test]
+fn server_configs_are_seeded_and_bound_only_with_the_sandbox_on() {
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "hook_write_deny::tests::server_configs_are_seeded_and_bound_only_with_the_sandbox_on",
+    ) else {
+        return;
+    };
+    let lsp = home.join("lsp.json");
+    for profile in [ProfileName::Off, ProfileName::Devbox] {
+        let plan = prepare_hook_write_deny(&profile).unwrap();
+        assert!(matches!(plan, HookWriteDenyPrepare::NotRequired));
+        assert!(!lsp.exists(), "{profile}");
+    }
+    let plan = remote_slot_plan(&home).unwrap();
+    for name in fuigo_config::SPAWN_CONFIG_FILENAMES {
+        let path = home.join(name);
+        assert!(plan.leaves.iter().any(|leaf| leaf.path == path), "{name}");
+    }
+    std::fs::remove_file(&lsp).unwrap();
+    std::os::unix::fs::symlink(home.join("dotfiles.json"), &lsp).unwrap();
+    remote_slot_plan(&home).expect("a linked server config must not stop the sandbox");
+    let warnings = crate::sandbox_config_warnings();
+    assert!(
+        warnings.iter().any(|w| w.contains("lsp.json")),
+        "{warnings:?}"
+    );
 }

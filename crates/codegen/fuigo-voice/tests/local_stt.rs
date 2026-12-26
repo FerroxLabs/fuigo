@@ -86,7 +86,7 @@ async fn local_error_names_the_local_key() {
     );
 }
 
-/// R-133 (1): a `[voice]` table that fails to deserialize (`sample_rate` as a string) must not turn
+/// A `[voice]` table that fails to deserialize (`sample_rate` as a string) must not turn
 /// local dictation into cloud dictation: the key is read from the raw table, so the audio still
 /// goes to the local server and the cloud endpoint sees zero calls.
 #[tokio::test]
@@ -112,7 +112,7 @@ async fn invalid_voice_sibling_never_reaches_the_cloud() {
     assert_eq!(cloud_hits.load(Ordering::SeqCst), 0, "the cloud was called");
 }
 
-/// R-133 (1): a non-string `local_stt_url` is refused with an error naming the key, never the cloud.
+/// A non-string `local_stt_url` is refused with an error naming the key, never the cloud.
 #[test]
 fn non_string_local_stt_url_is_refused_naming_the_key() {
     let table: toml::Table = toml::from_str("[voice]\nlocal_stt_url = 8080\n").unwrap();
@@ -121,7 +121,7 @@ fn non_string_local_stt_url_is_refused_naming_the_key() {
     assert!(err.contains("local_stt_url"), "{err}");
 }
 
-/// R-133 (2): no `User-Agent` goes to the local server.
+/// No `User-Agent` goes to the local server.
 #[tokio::test]
 async fn local_request_sends_no_user_agent() {
     let server = serve("200 OK", r#"{"text":"ok"}"#);
@@ -133,14 +133,13 @@ async fn local_request_sends_no_user_agent() {
     assert!(!heads[0].contains("\nuser-agent:"), "{}", heads[0]);
 }
 
-/// R-133 (3): a refused connection names `[voice].local_stt_url`.
+/// A refused connection names `[voice].local_stt_url`.
 #[tokio::test]
 async fn local_connect_error_names_the_local_key() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Bound for the whole test but never listening: it refuses, and no other test's server can be given the port.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = reserved.local_addr().unwrap().port();
     let config = local_config(format!("http://127.0.0.1:{port}/inference"));
     let client = BatchSttClient::local().unwrap();
     let err = client

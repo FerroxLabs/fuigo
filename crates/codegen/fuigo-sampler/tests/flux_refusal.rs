@@ -754,15 +754,15 @@ async fn r1_flux_refusal_status_survives_a_truncated_http_body() {
                         );
                         error.assert_boundary_classified();
                         assert_eq!(error.upstream().http_status, Some(status));
-                    } else if streaming && status == 401 {
+                    } else if status == 401 {
                         assert!(
                             matches!(error, SamplingError::Auth { .. }),
-                            "the parent's streaming 401 handler already preserves auth status: {error}"
+                            "a 401 keeps its auth status when the body is cut: {error}"
                         );
                     } else {
                         assert!(
-                            matches!(error, SamplingError::Http(_)),
-                            "non-Flux keeps the parent's body-read error: {error}"
+                            matches!(&error, SamplingError::Api { status: s, .. } if s.as_u16() == status),
+                            "a bounded error-body read keeps the HTTP status: {error}"
                         );
                     }
                 }

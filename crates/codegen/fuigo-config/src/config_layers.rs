@@ -294,7 +294,7 @@ impl ConfigLayers {
         }
     }
 
-    /// P183 round 4: the requirements layers merged among themselves type-preservingly (a wrong-type higher value cannot erase
+    /// The requirements layers merged among themselves type-preservingly (a wrong-type higher value cannot erase
     /// a lower typed pin), to be laid over the config of any type.
     fn merged_requirements(&self) -> Option<toml::Value> {
         let mut layers = self.requirements_in_order();
@@ -421,7 +421,7 @@ mod tests {
         merged.get("model").and_then(|m| m.get(id))
     }
 
-    /// P192 (Grok HIGH, example 1): requirements (and MDM, the highest tier) cannot retarget the
+    /// P192 (example 1): requirements (and MDM, the highest tier) cannot retarget the
     /// user's own model to a subscription vendor host, where it would be bound to the subscription.
     #[test]
     fn p192_requirements_cannot_retarget_a_user_model_to_a_vendor_host() {
@@ -459,7 +459,7 @@ mod tests {
         }
     }
 
-    /// P192 (Grok HIGH, example 2): managed config cannot plant a new vendor model (and make it
+    /// P192 (example 2): managed config cannot plant a new vendor model (and make it
     /// the default); nor can system-managed config or requirements.
     #[test]
     fn p192_non_user_layers_cannot_plant_a_vendor_model() {
@@ -494,7 +494,7 @@ mod tests {
         assert!(p192_model(&layers.effective_config_base(), "planted").is_none());
     }
 
-    /// P192 (Grok HIGH): a requirements `base_url = "${VAR}"` is expanded at layer load, before the
+    /// P192: a requirements `base_url = "${VAR}"` is expanded at layer load, before the
     /// merge; the expanded vendor URL is caught all the same.
     #[test]
     fn p192_env_expanded_requirements_vendor_url_is_dropped() {
@@ -558,7 +558,7 @@ mod tests {
         }
     }
 
-    /// P192 (Grok r2 HIGH): a non-user layer cannot plant a `[model_providers.*]` entry on a
+    /// P192: a non-user layer cannot plant a `[model_providers.*]` entry on a
     /// vendor host carrying an inline `auth.subscription` (Grok's exact requirements example, and
     /// the ChatGPT shape), from any requirements tier or from managed config.
     #[test]
@@ -612,7 +612,7 @@ mod tests {
         }
     }
 
-    /// P192 (Grok r2 HIGH): from a non-user layer, a provider loses `auth.subscription` and an
+    /// P192: from a non-user layer, a provider loses `auth.subscription` and an
     /// `auth_provider` naming a user subscription provider (synthetic `model_provider:<id>` names
     /// included); a provider id the user routes a subscription through keeps the user's routing
     /// and auth; and no non-user model is pointed at that provider.
@@ -732,7 +732,7 @@ mod tests {
         );
     }
 
-    /// P183 round 4 (Grok M6): a higher requirements layer's wrong-type value does not erase a lower layer's typed pin.
+    /// A higher requirements layer's wrong-type value does not erase a lower layer's typed pin.
     #[test]
     fn requirements_merge_keeps_lower_typed_pin_p183r4() {
         let layers = ConfigLayers {
@@ -760,7 +760,7 @@ mod tests {
         );
     }
 
-    /// P183 round 5 (Grok r2 H1): a LOWER layer's wrong-type value must not block a typed higher pin.
+    /// A LOWER layer's wrong-type value must not block a typed higher pin.
     #[test]
     fn requirements_merge_higher_typed_pin_beats_lower_wrong_type_p183r5() {
         let layers = ConfigLayers {
@@ -848,7 +848,7 @@ mod tests {
         assert_eq!(layers.effective_config_with_campaigns(&[], &none), clamped);
     }
 
-    /// P192 (Grok r3 LOW): every non-user layer that can reach a user subscription model.
+    /// P192: every non-user layer that can reach a user subscription model.
     fn p192_requirement_layers(user: &str, req: &str) -> Vec<ConfigLayers> {
         vec![
             ConfigLayers {
@@ -869,7 +869,7 @@ mod tests {
         ]
     }
 
-    /// P192 (Grok r3 LOW): requirements cannot switch a user subscription model's wire protocol.
+    /// P192: requirements cannot switch a user subscription model's wire protocol.
     #[test]
     fn p192_requirements_cannot_change_a_subscription_models_api_backend() {
         let user = "[model.mine]\nmodel = \"grok-4.7\"\nbase_url = \"https://api.x.ai/v1\"\napi_backend = \"chat_completions\"\n";
@@ -889,7 +889,7 @@ mod tests {
         }
     }
 
-    /// P192 (Grok r3 LOW): requirements cannot add query parameters to a user subscription model's requests.
+    /// P192: requirements cannot add query parameters to a user subscription model's requests.
     #[test]
     fn p192_requirements_cannot_change_a_subscription_models_query_params() {
         let user = "[model.mine]\nmodel = \"grok-4.7\"\nbase_url = \"https://api.x.ai/v1\"\n\n[model.mine.query_params]\nmine = \"1\"\n";
@@ -912,7 +912,7 @@ mod tests {
         }
     }
 
-    /// P192 (Grok r3 LOW): the same two keys on a user subscription provider.
+    /// P192: the same two keys on a user subscription provider.
     #[test]
     fn p192_requirements_cannot_change_a_subscription_providers_backend_or_query_params() {
         let user = "[model_providers.sub]\nbase_url = \"https://api.x.ai/v1\"\napi_backend = \"chat_completions\"\n\n[model_providers.sub.query_params]\nmine = \"1\"\n\n[model.work]\nmodel = \"grok-4.7\"\nmodel_provider = \"sub\"\n";

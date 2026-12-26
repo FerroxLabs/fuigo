@@ -47,7 +47,7 @@ fn first_sight_is_silent_a_change_is_held_once_and_approval_admits_it() {
         first.notices
     );
 
-    // Port-only change: held once (plan test changed per Fable r2), approved, then it starts.
+    // Port-only change: held once, approved, then it starts.
     write(&config, &http_oauth("one", 4101));
     let changed = load(cwd.path());
     let held = admit_mcp_launch(changed.clone());
@@ -200,7 +200,7 @@ fn read_stamp_key(a: &AdmittedMcpLaunch) -> String {
 
 #[test]
 fn a_delayed_enable_save_keeps_the_approval_of_the_command_the_user_was_shown() {
-    // Mandatory fix 3 (Grok r2 A3): the run loop's delayed save passes Keep, so an edit made between the notice and the
+    // Mandatory fix 3: the run loop's delayed save passes Keep, so an edit made between the notice and the
     // save is not approved; a campaign server dropped before the gate is recorded, so a changed command is held later.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
@@ -248,7 +248,7 @@ fn a_delayed_enable_save_keeps_the_approval_of_the_command_the_user_was_shown() 
         "the delayed save must not approve the edited command"
     );
 
-    // Review Fable M3: --a was recorded first, but the user now turns on exactly --b (shown) in /mcp: that approves --b
+    // --a was recorded first, but the user now turns on exactly --b (shown) in /mcp: that approves --b
     // for the gate too, so it starts.
     let (shown_b, _) = campaign_approval_shown("fresh", cwd.path());
     block_on(save_mcp_server_enabled_in(
@@ -274,7 +274,7 @@ fn a_delayed_enable_save_keeps_the_approval_of_the_command_the_user_was_shown() 
 
 #[test]
 fn a_user_override_of_a_managed_server_is_covered_and_a_managed_only_server_is_not() {
-    // Fable r2 M3: provenance from the one layered read; a name the user layer touches is the user's definition.
+    // Provenance from the one layered read; a name the user layer touches is the user's definition.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
     }
@@ -380,7 +380,7 @@ fn sorted_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
 
 #[test]
 fn every_covered_source_is_stamped_unchanged_is_silent_and_a_change_is_held() {
-    // Design test 6 (review Fable M4/M5): one changed-and-held case per covered source, each with an identical-bytes
+    // Design test 6: one changed-and-held case per covered source, each with an identical-bytes
     // control, and every loaded object carries a stamp.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
@@ -471,7 +471,7 @@ fn every_covered_source_is_stamped_unchanged_is_silent_and_a_change_is_held() {
 
 #[test]
 fn agent_and_subagent_inline_servers_replacing_a_covered_one_are_held_until_approved() {
-    // Design test 9 (review Fable M1): the main-session overlay and the subagent path both re-key an inline server that
+    // Design test 9: the main-session overlay and the subagent path both re-key an inline server that
     // replaces a covered one onto that server's key; a new inline name is first seen, and held after a change.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
@@ -538,7 +538,7 @@ fn agent_and_subagent_inline_servers_replacing_a_covered_one_are_held_until_appr
 
 #[test]
 fn fuigos_own_saves_are_not_held() {
-    // Design test 15 (review Fable M6): what Fuigo saves records the digest the next read computes.
+    // Design test 15: what Fuigo saves records the digest the next read computes.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
     }
@@ -574,7 +574,7 @@ fn fuigos_own_saves_are_not_held() {
 
 #[test]
 fn the_held_registry_is_keyed_by_scope_so_one_projects_toggle_cannot_approve_anothers() {
-    // Review Fable M2: two projects hold a same-named `db`; each entry is found only by its own key.
+    // Two projects hold a same-named `db`; each entry is found only by its own key.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
     }
@@ -617,7 +617,7 @@ fn the_held_registry_is_keyed_by_scope_so_one_projects_toggle_cannot_approve_ano
 
 #[test]
 fn a_stamp_that_does_not_parse_is_held_not_treated_as_uncovered() {
-    // Review Fable M4: fail closed.
+    // Fail closed.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
     }
@@ -832,7 +832,7 @@ fn an_untrusted_folders_changed_server_is_never_recorded_and_after_trust_a_chang
 
 #[test]
 fn installed_servers_launch_from_their_admitted_snapshot_without_store_io() {
-    // Review Astra M4: init/restart/retry/OAuth rebuild re-use the snapshot admitted at install. They read and write no
+    // init/restart/retry/OAuth rebuild re-use the snapshot admitted at install. They read and write no
     // store (they run on the reactor, some under the state lock), so even an unreadable store does not stop a server
     // the gate already admitted, and the file is left untouched.
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -864,7 +864,7 @@ fn installed_servers_launch_from_their_admitted_snapshot_without_store_io() {
     assert!(admit_installed(&[bare]).is_empty());
 }
 
-/// Review Astra M4 timing: the gate work of an unchanged session start (8 approved servers: the spawn admission plus
+/// The gate work of an unchanged session start (8 approved servers: the spawn admission plus
 /// the init launch of the installed list). Run with `--ignored --nocapture`.
 #[test]
 #[ignore = "timing probe, run by hand"]
@@ -903,7 +903,7 @@ fn unchanged_start_gate_timing() {
 
 #[test]
 fn a_child_inline_server_replacing_a_held_or_disabled_parent_server_never_starts_unapproved() {
-    // Review Astra/Fable confirm H2: the parent's admitted list lacks a server it holds, so the child keys its
+    // The parent's admitted list lacks a server it holds, so the child keys its
     // same-named inline server to the parent's held identity; a parent server switched off drops the child's.
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
@@ -962,7 +962,7 @@ fn a_child_inline_server_replacing_a_held_or_disabled_parent_server_never_starts
 
 #[test]
 fn a_toggle_that_leaves_its_server_held_is_an_error_saying_why() {
-    // Review Fable confirm 2: the run loop answers a toggle with this; turned on but still held is never ok.
+    // The run loop answers a toggle with this; turned on but still held is never ok.
     let held = |store_unavailable| HeldMcpServer {
         name: "notes".to_owned(),
         key: "user\0notes".to_owned(),

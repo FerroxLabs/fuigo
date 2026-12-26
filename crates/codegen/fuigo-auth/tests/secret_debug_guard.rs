@@ -282,7 +282,7 @@ fn close_of(s: &str, open: usize, o: u8, c: u8) -> Option<usize> {
 
 /// The index just past the generic parameter list `<…>` that starts (after whitespace) at `j`, or `j` when there is
 /// none. Its bounds may hold `(` (`F: Fn() -> bool`), which must not be taken for a tuple body, and the `>` of a `->`
-/// closes nothing (Astra r6, P70a).
+/// closes nothing (P70a).
 fn skip_generics(s: &str, j: usize) -> usize {
     let b = s.as_bytes();
     let k = j + (s[j..].len() - s[j..].trim_start().len());
@@ -333,7 +333,7 @@ fn split_top(body: &str) -> Vec<String> {
     for ch in body.chars() {
         match ch {
             '<' | '(' | '[' | '{' => depth += 1,
-            // The `>` of a `->` (a function-pointer or closure type) closes nothing (Astra r5, P70a).
+            // The `>` of a `->` (a function-pointer or closure type) closes nothing (P70a).
             '>' if prev == '-' => {}
             '>' | ')' | ']' | '}' => depth -= 1,
             _ => {}
@@ -379,7 +379,7 @@ fn field_hits(
             && !rules.nonsecret_ty.is_match(&ty)
             && (!rules.carrier.is_match(&field) || rules.stringy.is_match(&ty));
         // A helper's command line in an auth-ish type (`AuthProviderConfig { command, args }`) carries whatever the
-        // user wrote, `--token …` included (Astra r2, P70a).
+        // user wrote, `--token …` included (P70a).
         let generic_in_auth_type = authy_owner
             && matches!(
                 field.as_str(),
@@ -588,7 +588,7 @@ fn no_secret_bearing_type_derives_debug() {
 /// The scanner's own control. It flags: a multi-line derive with attributes, `service_account_key` (whose name
 /// contains "count"), a tuple struct with an auth-ish name, generic key/value fields in an auth-ish type, struct and
 /// tuple enum variants, a leaking struct placed AFTER a test module, and structs whose generic bounds or `where`
-/// clause hold `Fn() -> …` (Astra r6). It passes: a hand-written Debug, benign
+/// clause hold `Fn() -> …`. It passes: a hand-written Debug, benign
 /// names, braces inside literals, and the test module's own fixtures.
 #[test]
 fn scanner_flags_secret_fields_and_passes_benign_ones() {

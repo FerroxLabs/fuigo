@@ -275,28 +275,33 @@ pub fn extract_user_guide_docs(fuigo_home: &std::path::Path) {
             tracing::debug!(error = %e, filename = doc.filename, "Failed to extract user-guide doc");
         }
     }
-    // Clean up stale managed docs (files removed from USER_GUIDE since last run).
-    // Only remove files matching the managed naming pattern (NN-*.md).
-    if let Ok(entries) = std::fs::read_dir(&docs_dir) {
-        let valid: std::collections::HashSet<&str> =
-            USER_GUIDE.iter().map(|d| d.filename).collect();
-        for dir_entry in entries.flatten() {
-            if let Some(name) = dir_entry.file_name().to_str() {
-                let is_managed = name.len() > 3
-                    && name.as_bytes()[0].is_ascii_digit()
-                    && name.as_bytes()[1].is_ascii_digit()
-                    && name.as_bytes()[2] == b'-'
-                    && name.ends_with(".md");
-                if is_managed
-                    && !valid.contains(name)
-                    && let Err(e) = std::fs::remove_file(dir_entry.path())
-                {
-                    tracing::debug!(error = %e, filename = name, "Failed to remove stale user-guide doc");
-                }
+    // Clean up stale docs: only files an earlier launch listed in the manifest as its own and that USER_GUIDE no
+    // longer has. A file the user put here is never in the manifest, so it is never removed.
+    let manifest = docs_dir.join(MANIFEST);
+    let current: Vec<&str> = USER_GUIDE.iter().map(|d| d.filename).collect();
+    if let Ok(previous) = std::fs::read_to_string(&manifest) {
+        for name in previous.lines() {
+            let ours =
+                name.ends_with(".md") && !name.contains(['/', '\\']) && !name.starts_with('.');
+            if ours
+                && !current.contains(&name)
+                && let Err(e) = std::fs::remove_file(docs_dir.join(name))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::debug!(error = %e, filename = name, "Failed to remove stale user-guide doc");
             }
         }
     }
+    let listing = current.join("\n");
+    if std::fs::read_to_string(&manifest).ok().as_deref() != Some(listing.as_str())
+        && let Err(e) = std::fs::write(&manifest, listing)
+    {
+        tracing::debug!(error = %e, "Failed to write the user-guide manifest");
+    }
 }
+
+/// The list of docs Fuigo wrote into the user-guide directory, read back on the next launch for cleanup.
+const MANIFEST: &str = ".fuigo-managed";
 
 #[cfg(test)]
 mod tests {
@@ -456,8 +461,11 @@ mod tests {
         let docs_dir = tmp.path().join("docs").join("user-guide");
 
         std::fs::create_dir_all(&docs_dir).unwrap();
+        // An earlier launch wrote 99-removed.md and listed it; the user added the others.
+        std::fs::write(docs_dir.join(MANIFEST), "01-kept.md\n99-removed.md").unwrap();
         std::fs::write(docs_dir.join("99-removed.md"), "stale").unwrap();
         std::fs::write(docs_dir.join("notes.md"), "user notes").unwrap();
+        std::fs::write(docs_dir.join("98-my-notes.md"), "user notes").unwrap();
 
         extract_user_guide_docs(tmp.path());
 
@@ -475,6 +483,12 @@ mod tests {
             docs_dir.join("notes.md").exists(),
             "User file should not be deleted"
         );
+        assert!(
+            docs_dir.join("98-my-notes.md").exists(),
+            "A user file named like a doc should not be deleted"
+        );
+        let listed = std::fs::read_to_string(docs_dir.join(MANIFEST)).unwrap();
+        assert_eq!(listed.lines().count(), USER_GUIDE.len());
     }
 
     /// F7: a second launch rewrites no doc whose content already matches, and repairs one that differs.

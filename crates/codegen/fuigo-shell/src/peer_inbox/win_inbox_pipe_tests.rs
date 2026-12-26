@@ -383,3 +383,15 @@ async fn c5_a_start_cancelled_after_the_row_was_written_leaves_no_row_and_no_pip
     }
     assert!(empty, "no row");
 }
+
+#[tokio::test]
+async fn the_os_reports_this_process_as_the_pipe_listener_without_a_seam() {
+    let _on = force_peer_messaging_for_test(true);
+    let h = test_home();
+    let a = start(&h).await;
+    assert_eq!(
+        win_pipe::listener_pid(a.host_id()).await,
+        Some(std::process::id())
+    );
+    a.shutdown().await;
+}

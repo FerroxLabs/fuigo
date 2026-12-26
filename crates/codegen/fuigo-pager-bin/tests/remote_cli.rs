@@ -49,7 +49,7 @@ fn remote_logout_when_never_signed_in_creates_nothing() {
     assert!(!home.path().join("auth-remote").exists());
 }
 
-/// R-396(2): a row planted in devices.json without this machine's confirmation is neither counted nor listed.
+/// A row planted in devices.json without this machine's confirmation is neither counted nor listed.
 #[cfg(unix)]
 #[test]
 fn remote_status_and_devices_ignore_a_planted_row() {
@@ -144,7 +144,7 @@ enum Home {
     Setgid,
 }
 
-/// R-396(6): an ordinary start with Remote off contacts nothing for Remote and creates no Remote state, except the
+/// An ordinary start with Remote off contacts nothing for Remote and creates no Remote state, except the
 /// empty owner-only slot the Linux sandbox binds read-only. Remote has no address in this build, and the queue runs
 /// this test without a network: the turn below reaches only the local mock model.
 #[tokio::test]

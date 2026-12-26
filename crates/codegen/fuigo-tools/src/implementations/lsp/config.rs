@@ -303,6 +303,10 @@ pub struct LspServerConfig {
     pub restart_on_crash: Option<bool>,
     #[serde(default, alias = "maxRestarts")]
     pub max_restarts: Option<u32>,
+    /// The session's `[shell_environment_policy]`, set by [`super::LspManager::with_env_policy`]; never read from
+    /// the server file. `None` is the default policy.
+    #[serde(skip)]
+    pub env_policy: Option<crate::util::ShellEnvironmentPolicy>,
 }
 
 /// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them. Environment values print by name only: users put API keys there.
@@ -323,6 +327,7 @@ impl std::fmt::Debug for LspServerConfig {
             shutdown_timeout,
             restart_on_crash,
             max_restarts,
+            env_policy,
         } = self;
         f.debug_struct("LspServerConfig")
             .field("command", command)
@@ -341,6 +346,7 @@ impl std::fmt::Debug for LspServerConfig {
             .field("shutdown_timeout", shutdown_timeout)
             .field("restart_on_crash", restart_on_crash)
             .field("max_restarts", max_restarts)
+            .field("env_policy", &env_policy.is_some())
             .finish()
     }
 }

@@ -155,7 +155,7 @@ fn spawn_agent_local(
     if let Some(tx) = config_watcher_path_tx {
         agent.set_config_watcher_path_tx(tx);
     }
-    // F1 lane A: same-user dashboards list this agent's sessions (after the setters, which refuse once work is bound).
+    // Answers same-user dashboards when this host serves the registry (after the setters, which refuse once work is bound).
     agent.serve_session_registry();
     let park_hold = agent.park_hold.clone();
     let (conn, handle_io) =
@@ -348,7 +348,7 @@ where
                     info!(cwd = %cwd.display(), "project MCP config change detected — reloading matching sessions");
                     (
                         InternalMethod::ReloadProjectMcpServers,
-                        serde_json::json!({ "cwd": cwd.to_string_lossy() }),
+                        serde_json::json!({ "cwd": fuigo_paths::path_key(&cwd) }),
                     )
                 }
                 ConfigUpdate::ModelsChanged => {
@@ -393,8 +393,8 @@ pub async fn run_stdio_agent(
     memory_config: Option<crate::config::MemoryConfig>,
 ) -> anyhow::Result<()> {
     register_fs_watch_runtime();
-    // Peer host (`peer_messaging` and `dashboard_registry` both off: nothing happens): the inbox starts when the first session
-    // registers. No driver: ACP sessions are listed but not opted in for inbound messages.
+    // Peer host: nothing opens unless `dashboard_registry` was turned on by name, or the client opts a session in. No driver:
+    // ACP sessions are not opted in for inbound messages.
     crate::peer_inbox::host::arm_peer_host();
     // Linux: PR_SET_PDEATHSIG. Windows: a parent-handle watcher that runs the
     // binary's parent-death hook (log line + telemetry flush, bounded), reaps
@@ -633,8 +633,8 @@ pub async fn run_headless(
                 if let Some(mc) = memory_config_for_first {
                     agent.set_memory_config(mc);
                 }
-                // F1 lane A: `fuigo agent headless` is listed and stoppable from same-user dashboards; no driver, so its
-                // sessions are never admitted for inbound messages.
+                // Same-user dashboards list `fuigo agent headless` only when `dashboard_registry` was turned on by name; no
+                // driver, so its sessions are never admitted for inbound messages.
                 crate::peer_inbox::host::arm_peer_host();
                 agent.serve_session_registry();
                 let park_hold = agent.park_hold.clone();
@@ -1531,7 +1531,7 @@ pub async fn run_leader(
                             let line = internal_reload_request_line(
                                 "config-reload-project-mcp",
                                 InternalMethod::ReloadProjectMcpServers,
-                                serde_json::json!({ "cwd": cwd.to_string_lossy() }),
+                                serde_json::json!({ "cwd": fuigo_paths::path_key(&cwd) }),
                             );
                             let mut tx = acp_tx_for_config.lock().await;
                             if let Err(e) = tx.write_all(line.as_bytes()).await {

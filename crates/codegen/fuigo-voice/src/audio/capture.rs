@@ -29,6 +29,7 @@ pub struct CaptureHandle {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     bridge: tokio::task::JoinHandle<()>,
+    shed: Arc<AtomicUsize>,
 }
 
 impl CaptureHandle {
@@ -41,6 +42,11 @@ impl CaptureHandle {
             let _ = thread.join();
         }
         // `Drop` runs next and aborts the bridge task.
+    }
+
+    /// PCM chunks dropped because the consumer was behind.
+    pub fn shed_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.shed)
     }
 }
 
@@ -77,8 +83,10 @@ pub fn spawn_pcm_capture(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), VoiceError>>(1);
+    let shed = Arc::new(AtomicUsize::new(0));
+    let shed_capture = Arc::clone(&shed);
     let thread = thread::spawn(move || {
-        run_capture_loop(sample_rate, sync_tx, stop_flag, ready_tx);
+        run_capture_loop(sample_rate, sync_tx, stop_flag, ready_tx, shed_capture);
     });
 
     // Wait briefly for the device to actually open (mirrors the STT `wait_ready` handshake)
@@ -104,6 +112,7 @@ pub fn spawn_pcm_capture(
         stop,
         thread: Some(thread),
         bridge,
+        shed,
     })
 }
 
@@ -140,7 +149,7 @@ pub fn capture_pcm_for_duration(
     let stop_flag = Arc::clone(&stop);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), VoiceError>>(1);
     let thread = thread::spawn(move || {
-        run_capture_loop(sample_rate, sync_tx, stop_flag, ready_tx);
+        run_capture_loop(sample_rate, sync_tx, stop_flag, ready_tx, Arc::default());
     });
 
     // Report device-open failures before recording instead of returning empty
@@ -189,8 +198,8 @@ fn run_capture_loop(
     sync_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     stop: Arc<AtomicBool>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), VoiceError>>,
+    dropped: Arc<AtomicUsize>,
 ) {
-    let dropped = Arc::new(AtomicUsize::new(0));
     // Open the device first and report success/failure to the caller (the capture-side equivalent of the STT `wait_ready` handshake)
     // Device/permission errors then reach the caller as a `VoiceError` instead of being logged silently here
     let (stream, device_name) = match open_capture_stream(

@@ -99,6 +99,28 @@ fn assert_same_as_uncached(idx: &MemoryIndex, chunks: &[ChunkRecord], stage: &st
 }
 
 #[test]
+fn fact_versions_follow_an_edit_that_keeps_length_and_mtime() {
+    let fx = fixture();
+    let mut idx = fx.open();
+    let file = fx.workspace.join("MEMORY.md");
+    let other = fx.workspace.join("deploy.md");
+    std::fs::write(&file, "## One\n\ndecision: runtime = use tokio\n").unwrap();
+    std::fs::write(&other, "## Two\n\ndecision: deploy = make release\n").unwrap();
+    idx.reindex_file(&file, "workspace").unwrap();
+    idx.reindex_file(&other, "workspace").unwrap();
+    assert_eq!(idx.latest_fact_versions().unwrap().len(), 2);
+
+    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, "## One\n\ndecision: runtime = use smol!\n").unwrap();
+    let handle = std::fs::File::options().write(true).open(&file).unwrap();
+    handle.set_modified(modified).unwrap();
+    assert_eq!(idx.latest_fact_versions().unwrap().len(), 1);
+
+    std::fs::remove_file(&other).unwrap();
+    assert!(idx.latest_fact_versions().unwrap().is_empty());
+}
+
+#[test]
 fn memoised_source_check_matches_the_uncached_check_through_edits() {
     let fx = fixture();
     let mut idx = fx.open();

@@ -321,7 +321,7 @@ mod tests {
         assert_eq!(calls[0].2["tool_input"]["command"], "rm -rf /");
     }
 
-    /// R-275: a hook that saves what a tool writes would overwrite the file with a text that lost its end. The tool is not
+    /// A hook that saves what a tool writes would overwrite the file with a text that lost its end. The tool is not
     /// called with a cut value; values that arrived whole still reach it.
     #[tokio::test]
     async fn a_cut_value_is_never_a_tool_argument() {

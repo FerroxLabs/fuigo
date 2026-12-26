@@ -27,6 +27,9 @@ pub fn write_secure_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     }
 
     let mut file = open_secure_file(path)?;
+    // Tighten before writing: `mode` below applies only on create, and an existing loose file must not receive the secret.
+    #[cfg(unix)]
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(contents)?;
     file.flush()?;
 

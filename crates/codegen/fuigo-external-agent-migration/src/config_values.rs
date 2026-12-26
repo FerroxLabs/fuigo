@@ -218,6 +218,11 @@ pub fn format_rule_string(rule: &ImportPermission) -> String {
                 ImportPatternMode::Domain => format!("domain:{pattern}"),
                 ImportPatternMode::Glob => pattern.to_string(),
             };
+            // The inverse of the parser's unescape: backslash first, so the escapes added next are not doubled.
+            let pattern = pattern
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
             format!("{tool_name}({pattern})")
         }
     }

@@ -245,7 +245,7 @@ async fn handle_session_summaries(
     match args.method.as_ref() {
         "fuigo/session_summaries/session_list" => {
             let req = crate::extensions::parse_params_str::<SessionListRequest>(args.params.get())?;
-            let cwd = req.workspace_directory.to_string_lossy().to_string();
+            let cwd = fuigo_paths::path_key(&req.workspace_directory);
 
             let _timer = crate::instrumentation_timer!("session.list_sessions_for_workspace");
 

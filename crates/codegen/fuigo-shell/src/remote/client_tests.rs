@@ -619,7 +619,7 @@ fn flux_max_input_tokens_is_the_window_and_max_output_tokens_is_never_an_output_
 }
 #[test]
 fn a_row_with_no_size_stays_unknown_here_and_the_snapshot_fills_it_by_host_later() {
-    // R-51: only `apply_known_window_limits` consults the snapshot, and only for hosts it describes.
+    // Only `apply_known_window_limits` consults the snapshot, and only for hosts it describes.
     let value = serde_json::json!({"id": "flux-pinned-gpt-6-2-astra"});
     let result = parse_remote_model_value(&value, "https://default.url").unwrap();
     assert_eq!(result.context_window.get(), 200_000);
@@ -1979,7 +1979,7 @@ async fn share_session_scrubs_the_body_sent_to_the_backend() {
     server.abort();
 }
 
-/// audit S7-F10: a body over the cap fails with a size error instead of being buffered.
+/// A body over the cap fails with a size error instead of being buffered.
 #[tokio::test(flavor = "current_thread")]
 async fn read_body_capped_refuses_a_body_over_the_cap() {
     let response = |body: Vec<u8>| reqwest::Response::from(axum::http::Response::new(body));

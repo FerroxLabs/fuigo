@@ -12,7 +12,9 @@ mod tool_schema;
 pub use chat_completions::{
     chat_tool_definition, conversation_item_to_chat_message, conversation_to_chat_messages,
 };
-pub use messages::{build_messages_request, messages_response_to_items};
+pub use messages::{
+    ThinkingGeneration, build_messages_request, messages_response_to_items, thinking_generation,
+};
 pub use responses::{
     custom_tool_call, extra_tool_entries, patch_reasoning_text_types,
     response_to_conversation_items, response_to_conversation_items_with_custom,
@@ -439,7 +441,7 @@ impl BackendToolCallItem {
                     .as_deref()
                     .map(|c| {
                         if c.len() > 100 {
-                            format!("{}...", &c[..100])
+                            format!("{}...", &c[..c.floor_char_boundary(100)])
                         } else {
                             c.to_string()
                         }
@@ -799,7 +801,7 @@ impl LengthPolicy {
 }
 
 /// What a model call is for. Never part of a request body; a Flux-routed request carries [`Self::wire_tag`] in a
-/// header (R-160).
+/// header.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestPurpose {
@@ -824,7 +826,7 @@ pub enum RequestPurpose {
 }
 
 impl RequestPurpose {
-    /// Comma-separated spend tags, read by the Flux gateway (R-160).
+    /// Comma-separated spend tags, read by the Flux gateway.
     pub const SPEND_TAGS_HEADER: &str = "x-litellm-tags";
 
     pub fn spend_tags(self, is_subagent: bool) -> String {
@@ -919,6 +921,12 @@ pub struct ConversationRequest {
     pub x_fuigo_turn_idx: Option<String>,
     /// Turn-level resubmit attempt (absent on first submissions); sent as `x-fuigo-transient-retry` so the proxy can count retry traffic.
     pub x_fuigo_transient_retry: Option<String>,
+    /// Sends the same model call already made in earlier submissions (the turn loop's resubmits); local, never serialized.
+    /// The sampler counts them against `FUIGO_MAX_RETRIES`, so the layers above it cannot multiply the budget.
+    pub prior_sends: u32,
+    /// When the model call made its first send (kept across the turn loop's resubmits); local, never serialized.
+    /// The sampler's resend window starts here, not anew at each repeat.
+    pub first_send_at: Option<std::time::Instant>,
     pub x_fuigo_agent_id: Option<String>,
     pub x_fuigo_deployment_id: Option<String>,
     pub x_fuigo_user_id: Option<String>,
@@ -947,6 +955,53 @@ impl ConversationRequest {
     /// Strip every image; returns the stripped URLs.
     pub fn strip_images(&mut self) -> Vec<Arc<str>> {
         let stripped = strip_images_where(&mut self.items, |_| true);
+        if !stripped.is_empty() {
+            self.input_estimate_and_window = None;
+        }
+        stripped
+    }
+
+    /// Strip the oldest images, only as many as needed, after the host refused the body as too large.
+    /// The goal is `cap` bytes when the items are over it, else half their size (the host's own limit is lower than `cap`).
+    /// Images of the newest prompt go last. Returns the stripped URLs.
+    pub fn strip_oldest_images_to_fit(&mut self, cap: usize) -> Vec<Arc<str>> {
+        let body = serde_json::to_vec(&self.items).map_or(0, |bytes| bytes.len());
+        let target = if body > cap { cap } else { body / 2 };
+        let newest = self
+            .items
+            .iter()
+            .rposition(ConversationItem::starts_prompt_turn);
+        // (url bytes, belongs to the newest prompt), in conversation order
+        let mut images = Vec::new();
+        for (index, item) in self.items.iter().enumerate() {
+            let parts = match item {
+                ConversationItem::User(user) => &user.content,
+                ConversationItem::ToolResult(result) => &result.images,
+                _ => continue,
+            };
+            for part in parts {
+                if let ContentPart::Image { url } = part {
+                    images.push((url.len(), Some(index) == newest));
+                }
+            }
+        }
+        let order = (0..images.len())
+            .filter(|&n| !images[n].1)
+            .chain((0..images.len()).filter(|&n| images[n].1));
+        let mut chosen = std::collections::HashSet::new();
+        let mut freed = 0;
+        for n in order {
+            if freed >= body.saturating_sub(target) {
+                break;
+            }
+            freed += images[n].0;
+            chosen.insert(n);
+        }
+        let mut seen = 0;
+        let stripped = strip_images_where(&mut self.items, |_| {
+            seen += 1;
+            chosen.contains(&(seen - 1))
+        });
         if !stripped.is_empty() {
             self.input_estimate_and_window = None;
         }
@@ -1135,8 +1190,9 @@ impl TokenUsage {
 
 /// Latest provider-reported accounting snapshot for one dispatched attempt.
 ///
-/// `unknown_liability` is conservative: it remains true until the attempt reaches a
-/// provider terminal with a usage report. Cancellation never implies a refund.
+/// `unknown_liability` is conservative: from the moment the request is sent it remains true
+/// until the attempt is refused (an HTTP error status), fails to connect, or reaches a provider terminal with a usage
+/// report. Cancellation never implies a refund.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AttemptAccounting {
     pub usage: Option<TokenUsage>,
@@ -1406,6 +1462,28 @@ impl ConversationItem {
             project_files_withheld: false,
             instruction_provenance: None,
         })
+    }
+
+    /// Whether an item starts a prompt turn.
+    ///
+    /// The runtime pushes `User` items in the middle of a turn too (a reminder per tool batch, hook feedback, a recovery or
+    /// length continuation, a message from a parent or a peer, held wake-ups, ...). Counting them would age a turn's own tool
+    /// results within a single prompt; that rewrites the cached prefix and takes away what the model still needs. The reason
+    /// alone cannot tell: a parent's message or a finished task may open a turn or land in one. Only the turn pipeline sets
+    /// [`UserItem::prompt_index`], so a runtime item counts when it carries that. One from before the field existed does not.
+    ///
+    /// [`UserItem::prompt_index`]: UserItem::prompt_index
+    pub fn starts_prompt_turn(&self) -> bool {
+        let ConversationItem::User(user) = self else {
+            return false;
+        };
+        // Reminders persisted before `synthetic_reason` existed carry only the tag
+        let tagged = || {
+            user.content.iter().any(|part| {
+                matches!(part, ContentPart::Text { text } if text.trim_start().starts_with("<system-reminder>"))
+            })
+        };
+        user.prompt_index.is_some() || (user.synthetic_reason.is_none() && !tagged())
     }
 
     /// Create a synthetic user message for a runtime system reminder.
@@ -1904,10 +1982,10 @@ impl ConversationItem {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Shared-compaction L1 bridge: `CompactionItem` / `CompactionItemFactory`
 // for `ConversationItem`
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 //
 // Lets the shared engine in `crates/common/fuigo-compaction` operate over fuigo-build's `ConversationItem` without depending on this crate
 // The orphan rule forces the impls to live here, next to the type
@@ -2797,6 +2875,9 @@ pub enum DanglingToolCallReason {
     /// `class` is a stable taxonomy tag used by metrics and the synthetic message.
     /// It is `&'static str` because every call site is known at compile time.
     HarnessHalted { class: &'static str },
+    /// The conversation was loaded with the call unanswered (usually the process died), so nobody knows
+    /// whether the tool ran, finished, or still runs as an orphan.
+    ProcessEnded,
 }
 
 /// Insert synthetic `ToolResult` items for any tool calls that lack a result.
@@ -2929,6 +3010,10 @@ pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason
         }
         DanglingToolCallReason::HarnessHalted { class } => format!(
             "Tool execution was halted by the harness ({class}); the tool `{name}` was not executed.",
+        ),
+        DanglingToolCallReason::ProcessEnded => format!(
+            "No result was recorded for tool `{name}` before this session was loaded. The tool may not have started, \
+             may have finished, or may still be running. Check the current state before running it again.",
         ),
     }
 }
@@ -4320,6 +4405,19 @@ mod tests {
     }
 
     #[test]
+    fn a_call_lost_with_its_process_is_not_reported_as_never_run() {
+        let text = synthetic_dangling_result_text("bash", DanglingToolCallReason::ProcessEnded);
+        assert!(
+            text.contains("`bash`") && text.contains("may still be running"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("was not executed") && !text.contains("cancelled by the user"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn repair_with_writes_the_callers_text_for_the_calls_it_knows() {
         let mut conv = vec![assistant_with_calls(&[
             ("c1", "spawn_subagent"),
@@ -4823,6 +4921,53 @@ mod tests {
             req.input_estimate_and_window, None,
             "a retry cannot restore it"
         );
+    }
+
+    #[test]
+    fn a_size_refusal_drops_the_prompts_picture_after_those_added_later_in_the_turn() {
+        let picture = |mut item: ConversationItem, byte: &str| {
+            item.add_image(format!("data:image/png;base64,{}", byte.repeat(2_000)));
+            item
+        };
+        let mut request = ConversationRequest {
+            items: vec![
+                picture(ConversationItem::user("look"), "A"),
+                picture(ConversationItem::system_reminder("extracted"), "B"),
+                ConversationItem::system_reminder("a note"),
+            ],
+            ..Default::default()
+        };
+        let total = serde_json::to_vec(&request.items).unwrap().len();
+        let stripped = request.strip_oldest_images_to_fit(total - 1000);
+        assert_eq!(stripped.len(), 1);
+        assert!(stripped[0].ends_with("BBBB"), "the prompt's picture stays");
+    }
+
+    #[test]
+    fn strip_oldest_images_leaves_the_newest_user_image_for_last() {
+        let big = |c: char| format!("data:image/png;base64,{}", c.to_string().repeat(1000));
+        let mut req = ConversationRequest::default();
+        for c in ['a', 'b', 'c'] {
+            let mut user = ConversationItem::user("look");
+            user.add_image(big(c));
+            req.items.push(user);
+        }
+        let mut result = ConversationItem::tool_result("t1", "shot");
+        if let ConversationItem::ToolResult(r) = &mut result {
+            r.images.push(ContentPart::Image {
+                url: big('d').into(),
+            });
+        }
+        req.items.push(result);
+        let total = serde_json::to_vec(&req.items).unwrap().len();
+        // Fits after one image goes: the oldest one.
+        let stripped = req.clone().strip_oldest_images_to_fit(total - 1000);
+        assert_eq!(stripped.len(), 1);
+        assert_eq!(stripped[0].as_ref(), big('a'));
+        // Needs three: the newest user image (`c`) goes after the tool result image (`d`).
+        let stripped = req.clone().strip_oldest_images_to_fit(total - 3000);
+        let urls: Vec<_> = stripped.iter().map(|u| u.as_ref().to_string()).collect();
+        assert_eq!(urls, vec![big('a'), big('b'), big('d')]);
     }
 
     #[test]

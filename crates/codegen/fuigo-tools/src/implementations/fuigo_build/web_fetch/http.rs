@@ -120,7 +120,7 @@ impl HttpClient {
             .map_err(|e| WebFetchError::ProxyConfigError(e.to_string()))?;
         let configure = |builder| configure(builder, params, proxy.clone());
         // The client's own resolver judges the addresses it connects to, so a name that answers
-        // differently the second time cannot reach a private address (audit S5-F8). That holds for
+        // differently the second time cannot reach a private address. That holds for
         // every direct connection, including requests a configured proxy does not carry
         // (`NO_PROXY`, or a scheme it does not serve; audit R03). Only the names of the configured
         // proxies are exempt: dialling a proxy resolves its name, and that name may be private. Not the
@@ -351,7 +351,7 @@ mod tests {
     }
 
     /// The client's own resolver refuses a name that answers with a blocked address, so the
-    /// address judged is the address dialled (audit S5-F8). `localhost` answers loopback without
+    /// address judged is the address dialled. `localhost` answers loopback without
     /// the network; the listener must never see a connection.
     #[tokio::test]
     async fn client_resolver_refuses_a_name_that_answers_loopback() {
@@ -425,7 +425,7 @@ mod tests {
         );
     }
 
-    /// R-174: the OS proxy's name is exempt like an environment proxy's, and only while it is the proxy in use.
+    /// The OS proxy's name is exempt like an environment proxy's, and only while it is the proxy in use.
     #[test]
     fn the_os_proxy_name_is_exempt_only_when_it_applies() {
         let system = || vec!["proxy.corp".to_owned()];

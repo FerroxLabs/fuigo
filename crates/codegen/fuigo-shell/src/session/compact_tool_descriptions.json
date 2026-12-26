@@ -34,7 +34,7 @@
   },
   {
     "name": "read_file",
-    "original": "Reads whole files by default, with 1-indexed line numbers (L{n}: content; lines longer than 500 characters are cut). Pass several paths in one call (files: [{path}, {path, offset, limit}, ...]) to read them together; use offset/limit only for very large files. A call returns at most about 40 KB across its files; past that the read is truncated at a line boundary and the result names the next offset. Indentation mode expands around an anchor line.",
+    "original": "Reads whole files by default, with 1-indexed line numbers (L{n}: content; lines longer than 500 characters are cut). Pass several paths in one call (files: [{path}, {path, offset, limit}, ...]) to read them together; use offset/limit only for very large files. An image file is returned as a picture when it is the only path; a PDF is returned as text. A call returns at most about 40 KB across its files; past that the read is truncated at a line boundary and the result names the next offset. Indentation mode expands around an anchor line.",
     "parameters": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -158,7 +158,7 @@
       "type": "object",
       "required": []
     },
-    "compact": "Read whole files by default with 1-indexed L{n}: lines (lines over 500 characters are cut); pass several paths in one call as files=[{path, offset?, limit?}] to read them together; use offset/limit only for very large files. A call returns at most about 40 KB across its files, then truncates at a line boundary and names the next offset. Indentation mode expands around an anchor line."
+    "compact": "Read whole files by default with 1-indexed L{n}: lines (lines over 500 characters are cut); pass several paths in one call as files=[{path, offset?, limit?}] to read them together; use offset/limit only for very large files. An image is returned as a picture when it is the only path, a PDF as text. A call returns at most about 40 KB across its files, then truncates at a line boundary and names the next offset. Indentation mode expands around an anchor line."
   },
   {
     "name": "list_dir",

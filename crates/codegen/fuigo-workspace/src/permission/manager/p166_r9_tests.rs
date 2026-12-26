@@ -1,4 +1,4 @@
-//! P166 round 9 (Grok r8). Rows are `(command, blocked)`: `blocked` means the protected floor must fire, `false`
+//! P166 round 9. Rows are `(command, blocked)`: `blocked` means the protected floor must fire, `false`
 //! means it must stay silent. `exec` rows assert the `ExecOrAmbientGit` finding instead.
 
 use super::ClassifierSecurityFinding;

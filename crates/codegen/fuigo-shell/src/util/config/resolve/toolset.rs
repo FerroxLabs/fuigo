@@ -51,6 +51,13 @@ pub(crate) fn resolve_shell_env_policy(
         .map_err(|_| "invalid shell_environment_policy configuration")
 }
 
+/// [`resolve_shell_env_policy`] of the effective config, for the children Fuigo starts itself (ripgrep, language
+/// servers). An unreadable or malformed policy reads as the default one here; the shell tool reports it.
+pub(crate) fn effective_shell_env_policy() -> Option<fuigo_tools::util::ShellEnvironmentPolicy> {
+    let cfg = crate::util::config::load_effective_config().ok()?;
+    resolve_shell_env_policy(Some(&cfg)).ok().flatten()
+}
+
 /// Pure precedence for [`resolve_search_tools_enabled`].
 fn resolve_search_tool_enabled(
     disable: Option<bool>,

@@ -36,17 +36,7 @@ npm install -g fuigo@latest
 fuigo update
 ```
 
-### Package managers
-
-- Homebrew, once the FerroxLabs tap is public and populated. `brew install FerroxLabs/fuigo/fuigo`
-- Scoop, once the FerroxLabs bucket is public and populated. Run
-  `scoop bucket add fuigo https://github.com/FerroxLabs/scoop-fuigo`, then `scoop install fuigo/fuigo`.
-- WinGet, once Microsoft accepts and indexes the manifest. `winget install --id FerroxLabs.Fuigo --exact`
-
-These installs update and uninstall through their package manager (`brew upgrade fuigo`, `scoop update fuigo`,
-`winget upgrade --id FerroxLabs.Fuigo --exact`), not through `fuigo update`. They are the native binary and need no
-Node.js. For the package's
-license and attribution, see `LICENSE` and `NOTICE` at its [source release tag](https://github.com/FerroxLabs/fuigo/tags).
+For Fuigo's license and attribution, see `LICENSE` and `NOTICE` at its [source release tag](https://github.com/FerroxLabs/fuigo/tags).
 
 To fetch a repository through Grove (NFS on macOS, FUSE on Linux) after
 `[clone] enabled = true` in Grove config:

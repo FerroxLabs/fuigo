@@ -39,6 +39,18 @@ pub(crate) fn messages_event_has_meaningful_content(event: &MessageStreamEvent) 
     }
 }
 
+/// How long a stream is read on after its terminal event. Reaching EOF lets an HTTP/1.1 connection return to the pool;
+/// a server that holds the body open costs at most this, instead of an idle timeout and a resend.
+const TERMINAL_DRAIN: Duration = Duration::from_secs(1);
+
+/// Read the rest of a stream whose terminal event has arrived, discarding it, for at most [`TERMINAL_DRAIN`].
+pub(crate) async fn drain_after_terminal<S: Stream + Unpin>(stream: &mut S) {
+    let _ = tokio::time::timeout(TERMINAL_DRAIN, async {
+        while stream.next().await.is_some() {}
+    })
+    .await;
+}
+
 /// The Anthropic Messages API reports content as a sequence of indexed blocks (text / thinking / tool_use), each with start / delta / stop events.
 /// We accumulate per-index and finalize each block on `ContentBlockStop`.
 struct BlockState {
@@ -135,6 +147,10 @@ pub fn stream_messages<'a>(
         let mut next_tool_index: u32 = 0;
         let mut block_to_tool_index: BTreeMap<u32, u32> = BTreeMap::new();
 
+        // Chat Completions and Responses apply the same rule: a body that ends before its terminal event is cut, not complete
+        let mut saw_event = false;
+        let mut saw_message_stop = false;
+
         let mut stream = raw_stream;
         loop {
             let event_result = match tokio::time::timeout(idle_timeout, stream.next()).await {
@@ -163,6 +179,7 @@ pub fn stream_messages<'a>(
                 }
             };
 
+            saw_event = true;
             let event_has_content = messages_event_has_meaningful_content(&event);
 
             match event {
@@ -577,8 +594,10 @@ pub fn stream_messages<'a>(
                     }
                 }
 
+                // The terminal event ends the read (see `drain_after_terminal` below)
                 MessageStreamEvent::MessageStop => {
-                    // Final message complete; the loop exits naturally when the underlying stream ends
+                    saw_message_stop = true;
+                    break;
                 }
 
                 MessageStreamEvent::Ping => {
@@ -620,6 +639,25 @@ pub fn stream_messages<'a>(
                 };
                 return;
             }
+        }
+
+        if saw_message_stop {
+            drain_after_terminal(&mut stream).await;
+        }
+
+        // A zero-event body is not a cut stream: it keeps the empty-response path, which has its own low retry cap
+        // EOF counts as complete once a stop reason was seen and no block is open: the SSE parser drops a last event with no blank line
+        // after it (a lost `message_stop`), and flushing it instead would turn a mid-event cut into a terminal parse error
+        if saw_event && (!blocks.is_empty() || (!saw_message_stop && final_stop_reason.is_none())) {
+            let err = SamplingError::EventStreamError(
+                "messages stream ended without a stop reason or with an open content block (truncated)"
+                    .into(),
+            );
+            yield SamplingEvent::Failed {
+                request_id: request_id.clone(),
+                error: SamplingErrorInfo::from(&err),
+            };
+            return;
         }
 
         // A `Length` stop is NOT failed here

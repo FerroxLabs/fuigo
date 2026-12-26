@@ -32,12 +32,12 @@ pub enum ClassifierSecurityFinding {
     /// u35 g8: the inherited environment can change which program runs or what it loads (`PATH` not clean, a
     /// steering variable set). Not a grant floor: it switches off only approval without a grant (the read-only lists,
     /// the Auto mode fast path and heuristic pre-pass; an Auto mode classifier allow is approval without a grant too,
-    /// which the shell runner checks against the call's own environment, and u35 g12 (Astra r11 High) asks the user
+    /// which the shell runner checks against the call's own environment, and u35 g12 asks the user
     /// instead); every grant the user gave still applies.
     InheritedEnvironment,
-    /// u35 g10 (Astra r9 High): a git command that is not a read-only query runs in a repository with hooks of its own
+    /// u35 g10: a git command that is not a read-only query runs in a repository with hooks of its own
     /// (`pre-commit`, `post-checkout`, ...). Like `InheritedEnvironment` not a grant floor: it switches off only approval
-    /// without a grant (the Auto mode fast path, heuristic pre-pass and, u35 g11 (Grok r10 Medium), a classifier allow,
+    /// without a grant (the Auto mode fast path, heuristic pre-pass and, u35 g11, a classifier allow,
     /// which asks the user instead); every grant the user gave still applies.
     RepositoryHook,
 }

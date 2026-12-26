@@ -46,6 +46,14 @@ impl CaptureHandle {
             CaptureHandle::InProcess(h) => h.stop(),
         }
     }
+
+    /// PCM chunks dropped because the consumer was behind.
+    pub fn shed_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        match self {
+            CaptureHandle::Child(h) => h.shed_counter(),
+            CaptureHandle::InProcess(h) => h.shed_counter(),
+        }
+    }
 }
 
 /// Whether the env escape hatch forces the in-process backend.
@@ -219,10 +227,13 @@ pub fn spawn_pcm_capture(
     );
     let stop = Arc::new(AtomicBool::new(false));
     let stop_reader = Arc::clone(&stop);
-    let reader =
-        thread::spawn(move || pipe::forward_pcm(stdout, pcm_tx, stop_reader, "mic-helper"));
+    let shed = std::sync::Arc::default();
+    let reader = thread::spawn({
+        let shed = Arc::clone(&shed);
+        move || pipe::forward_pcm(stdout, pcm_tx, stop_reader, "mic-helper", shed)
+    });
     Ok(CaptureHandle::Child(ChildCaptureHandle::new(
-        child, stop, reader,
+        child, stop, reader, shed,
     )))
 }
 

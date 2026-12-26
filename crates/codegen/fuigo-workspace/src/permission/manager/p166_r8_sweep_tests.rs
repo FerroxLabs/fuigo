@@ -1,4 +1,4 @@
-//! P166 round 8A: generated spellings. For EVERY program of the r7 writer table each unquoted-`{P}` template is also
+//! Generated spellings. For EVERY program of the r7 writer table each unquoted-`{P}` template is also
 //! run with the protected path ANSI-C quoted, brace-expanded and reached through `env -C`; every interpreter also
 //! gets an assignment-plus-use case, an ANSI-C script, a here-string and a here-document; every program with
 //! value-taking options gets a separate-value case. Each generated case must hit the protected floor.

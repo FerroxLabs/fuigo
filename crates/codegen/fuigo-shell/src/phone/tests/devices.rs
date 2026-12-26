@@ -141,7 +141,7 @@ fn restart_seeds_high_water_mark_and_ignores_rollback() {
     assert!(!counters.is_current(Uuid::from_u128(43), 8));
 }
 
-/// R-396(3): the mark is saved on its own before acknowledgement, and a restart seeds from it.
+/// The mark is saved on its own before acknowledgement, and a restart seeds from it.
 #[test]
 fn a_restart_or_a_repeated_old_value_never_revives_a_removed_phone() {
     let home = tempfile::tempdir().unwrap();
@@ -188,7 +188,7 @@ fn a_restart_or_a_repeated_old_value_never_revives_a_removed_phone() {
     }
 }
 
-/// R-396(3): a second process that still holds the old mark in memory cannot use a removed phone.
+/// A second process that still holds the old mark in memory cannot use a removed phone.
 #[test]
 fn a_second_process_with_an_old_mark_cannot_use_a_removed_phone() {
     let home = tempfile::tempdir().unwrap();
@@ -213,7 +213,7 @@ fn a_second_process_with_an_old_mark_cannot_use_a_removed_phone() {
     );
 }
 
-/// R-396(3): a host that cannot save the mark rejects the old phone but never acknowledges the unpair.
+/// A host that cannot save the mark rejects the old phone but never acknowledges the unpair.
 #[test]
 fn a_read_only_host_never_claims_to_have_processed_an_unpair() {
     let home = tempfile::tempdir().unwrap();
@@ -237,7 +237,7 @@ fn a_read_only_host_never_claims_to_have_processed_an_unpair() {
     );
 }
 
-/// R-396(2): a row written into devices.json without the local typed-code confirmation is never usable.
+/// A row written into devices.json without the local typed-code confirmation is never usable.
 #[test]
 fn a_planted_device_row_is_not_usable() {
     let home = tempfile::tempdir().unwrap();
@@ -268,7 +268,7 @@ fn a_planted_device_row_is_not_usable() {
     }
 }
 
-/// R-396(3): a pairing confirmed against an old in-memory mark is refused once another process saved a higher one.
+/// A pairing confirmed against an old in-memory mark is refused once another process saved a higher one.
 #[test]
 fn a_pairing_below_a_mark_saved_by_another_process_is_refused() {
     let home = tempfile::tempdir().unwrap();
@@ -290,7 +290,7 @@ fn a_pairing_below_a_mark_saved_by_another_process_is_refused() {
     assert!(second.devices().is_empty());
 }
 
-/// R-396(2): `remote status` and `remote devices` count and list only rows this machine's host key confirmed.
+/// `remote status` and `remote devices` count and list only rows this machine's host key confirmed.
 #[test]
 fn only_confirmed_rows_are_shown() {
     let home = tempfile::tempdir().unwrap();
@@ -883,7 +883,7 @@ fn edit_on_disk(home: &Path, change: impl FnOnce(&mut serde_json::Value)) {
     std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
-/// R-444 (1): only rows this machine's host key confirmed are paired. A planted row, a row whose choice (or any
+/// Only rows this machine's host key confirmed are paired. A planted row, a row whose choice (or any
 /// other field but last seen) was changed on disk and a row copied from another machine's file are not paired, so
 /// none can be delivered without asking.
 #[test]
@@ -1010,7 +1010,7 @@ fn peer_counters_for(sub: u128, counter: u64) -> PeerCounters {
     counters
 }
 
-/// R-444 (2): a damaged peers.json is no paired machine and nothing else. It blocks neither sign-in nor phones nor
+/// A damaged peers.json is no paired machine and nothing else. It blocks neither sign-in nor phones nor
 /// the acknowledgement of a new counter; pairing a machine names the damage; Unpair all machines and clear_subject
 /// remove it unread (REVIEW-1 note 2, note 5).
 #[test]
@@ -1231,4 +1231,22 @@ fn epoch_tagged_machine_counters_keep_every_bit() {
         assert!(reloaded.is_current(PEER_SUB, k + 1), "saved mark {k}");
         assert!(!reloaded.is_current(PEER_SUB, k), "saved mark {k}");
     }
+}
+
+/// A machine saved under a name with a bidi control (before new names were checked for one) still loads: the
+/// check is on new names only, so an existing name never invalidates the peers file.
+#[test]
+fn a_stored_machine_name_with_a_bidi_control_still_loads() {
+    let home = tempfile::tempdir().unwrap();
+    let mut row = machine(1, 7);
+    row.label = "Laptop \u{202E}1".to_owned();
+    PeerStore::new(home.path())
+        .pair_confirmed(row, PEER_SUB, &local_peer(), &peer_counters(7), &host())
+        .unwrap();
+    assert_eq!(
+        PeerStore::new(home.path())
+            .qualifying(PEER_SUB, &peer_counters(7), &host())
+            .len(),
+        1
+    );
 }

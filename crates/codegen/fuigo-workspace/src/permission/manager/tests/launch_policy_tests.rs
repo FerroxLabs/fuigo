@@ -432,7 +432,7 @@ async fn no_launch_policy_holds_nothing() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// r1 code review (Astra 5 and 7, Fable M1-M4): every former approval source, normalisation, no over-prompting
+// r1 code review: every former approval source, normalisation, no over-prompting
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// Answers every prompt with the option whose id is `answer` (offered or not, as a hostile or buggy client might) and
@@ -529,7 +529,7 @@ fn multi_read_request(cwd: &AbsPathBuf, first: &str, files: &[&str]) -> Permissi
     }
 }
 
-/// Fable M1: the `apply_patch` and multi-file Read constructors carry the launch ask in every mode, also when the
+/// The `apply_patch` and multi-file Read constructors carry the launch ask in every mode, also when the
 /// asked file is not the first one.
 #[tokio::test(flavor = "current_thread")]
 async fn launch_ask_reaches_the_client_for_apply_patch_and_multi_file_read() {
@@ -649,7 +649,7 @@ async fn launch_ask_beats_a_remembered_grant_and_another_sessions_allow_always()
         .await;
 }
 
-/// Fable M2: a PreToolUse hook `allow` adds nothing to the request (`tool_calls.rs` passes it through to the normal
+/// A PreToolUse hook `allow` adds nothing to the request (`tool_calls.rs` passes it through to the normal
 /// flow), and a hook `ask` merges with the launch ask into one prompt.
 #[tokio::test(flavor = "current_thread")]
 async fn launch_ask_beats_a_hook_allow_and_merges_with_a_hook_ask() {
@@ -825,7 +825,7 @@ async fn an_unoffered_always_answer_remembers_nothing() {
         .await;
 }
 
-/// Fable M4: a launch pattern ask binds only the commands it matches. An owner-allowed command it does not match, and
+/// A launch pattern ask binds only the commands it matches. An owner-allowed command it does not match, and
 /// a recovered script without one, get exactly the answer they get with no launch policy.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unmatched_command_keeps_its_answer_under_a_launch_pattern_ask() {

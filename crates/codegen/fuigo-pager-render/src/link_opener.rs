@@ -178,7 +178,7 @@ fn spawn_url_opener(url: &str) -> bool {
     }
 }
 
-/// Whether the platform opener would run or launch `path` rather than show it (audit S9-F3): launcher-type documents
+/// Whether the platform opener would run or launch `path` rather than show it: launcher-type documents
 /// and bundles (shell-command documents, application bundles, installer packages, terminal profiles, scripts and
 /// installers by extension) and any regular file with an execute bit. Such a file is revealed in the file manager
 /// instead of opened, so a modifier-click on a painted path never executes repo content.

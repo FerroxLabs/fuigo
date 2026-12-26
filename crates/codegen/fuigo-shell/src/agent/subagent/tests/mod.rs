@@ -452,6 +452,18 @@ async fn resolved_model_read_is_bounded_and_falls_back_to_configured() {
         .expect("the model read must be bounded under a wedged child actor");
     assert_eq!(resolved.as_deref(), Some("configured-model"));
 }
+/// Clients that do not ask for cut calls must not see a bill marked incomplete because a report of them was lost.
+#[tokio::test]
+async fn a_lost_report_of_cut_calls_alone_is_not_a_miss() {
+    let mut child = fuigo_chat_state::UsageLedger::default();
+    child.record_cut_call("m", None);
+    let rows: Vec<_> = child.by_model.clone().into_iter().collect();
+    assert!(record_subagent_usage(None, Some(rows.clone()), None, false).await);
+    assert!(!record_subagent_usage(None, Some(rows), None, true).await);
+    child.record_main_loop_call("m", &Default::default(), None, None);
+    let rows: Vec<_> = child.by_model.into_iter().collect();
+    assert!(!record_subagent_usage(None, Some(rows), None, false).await);
+}
 /// Regression: a completed child's usage fold must not park forever behind
 /// a parent actor that never services `cmd_rx`; that leaked the child's
 /// session thread, fs watchers, and fds.
@@ -701,7 +713,7 @@ fn subagent_bypass_permission_mode_gated_by_policy_pin() {
             PermissionMode::Default,
         );
 }
-/// audit S7-F8: a bypass child under an asking parent produces a notice; nothing else does.
+/// A bypass child under an asking parent produces a notice; nothing else does.
 #[test]
 fn subagent_bypass_under_asking_parent_produces_a_notice() {
     use fuigo_agent::config::PermissionMode;
@@ -895,7 +907,7 @@ pub(crate) fn commands_of_completed_run(
     present_child_completion(completion, &gateway, true);
     std::iter::from_fn(|| parent_cmd_rx.try_recv().ok()).collect()
 }
-/// R-177: a completion is presented on the worker pool, so a wake can rebind the child first. The finish notice still names
+/// A completion is presented on the worker pool, so a wake can rebind the child first. The finish notice still names
 /// the run that finished.
 #[test]
 fn a_finish_notice_sent_after_a_wake_names_the_run_that_finished() {
@@ -2602,6 +2614,8 @@ async fn startup_admission_timeout_is_failed_not_cancelled() {
 pub(super) fn test_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
     crate::agent::config::ModelEntry {
         info: crate::agent::config::ModelInfo {
+            upstream_model: None,
+            upstream_provider: None,
             user_selectable: true,
             id: None,
             model_family: None,
@@ -3025,4 +3039,71 @@ async fn subagent_of_non_interactive_parent_gets_no_default_cap() {
     let policy = resume_window::ResumeWindowPolicy::new(1_000_000, &threshold, ctx.parent_non_interactive);
     assert_eq!(policy.token_limit(), 850_000);
     assert_eq!(threshold.effective(1_000_000, false), 40);
+}
+
+/// A resumed child whose last call has no result (its process ended) is not told the user cancelled it, or that the tool
+/// was not executed: nobody knows whether it ran.
+#[allow(clippy::disallowed_methods, reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there")]
+#[tokio::test]
+async fn bootstrap_resume_reports_a_lost_call_as_process_ended() {
+    use fuigo_sampling_types::conversation::{ConversationItem, ToolCall};
+    let mut req = bootstrap_test_request(false);
+    req.id = "child-boot-lost".into();
+    req.resume_from = Some("child-boot-lost".into());
+    let ctx = ctx_with_toggle(HashMap::new());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chat_file = dir.path().join(crate::session::storage::CHAT_HISTORY_FILE);
+    let mut chat = String::new();
+    for item in [
+        ConversationItem::system("sys"),
+        ConversationItem::user("first turn"),
+        ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "call_LOST".into(),
+            name: "bash".to_string(),
+            arguments: "{}".into(),
+        }]),
+    ] {
+        chat.push_str(&serde_json::to_string(&item).expect("serialize item"));
+        chat.push('\n');
+    }
+    std::fs::write(&chat_file, &chat).expect("write chat history");
+    let child = SessionInfo {
+        id: acp::SessionId::new("child-boot-lost"),
+        cwd: "/tmp".into(),
+    };
+    let source = ResumeSourceData {
+        subagent_id: "child-boot-lost".into(),
+        subagent_type: "general-purpose".into(),
+        persona: None,
+        model_id: Some("m".into()),
+        child_cwd: "/tmp".into(),
+        worktree_path: None,
+        snapshot_ref: None,
+        child_session_id: "child-boot-lost".into(),
+        capability_mode: None,
+    };
+    let out = bootstrap_initial_context(
+        &req,
+        Some(&source),
+        &ctx,
+        &child,
+        dir.path(),
+        None,
+        "m",
+        false,
+        super::resume_window::ResumeWindowPolicy {
+            context_window: 128_000,
+            auto_compact_threshold_percent: 85,
+        },
+    )
+    .await;
+    let BootstrapInitialContext::Ready(ic) = out else {
+        panic!("a resume must not abort");
+    };
+    let Some(ConversationItem::ToolResult(result)) = ic.conversation.last() else {
+        panic!("the lost call has a result: {:?}", ic.conversation);
+    };
+    assert_eq!(result.tool_call_id, "call_LOST");
+    assert!(result.content.contains("may still be running"), "{}", result.content);
+    assert!(!result.content.contains("was not executed"), "{}", result.content);
 }

@@ -208,11 +208,13 @@ impl fuigo_tool_runtime::Tool for GlobTool {
         let resources = shared_resources(&ctx)?;
 
         let cwd = crate::types::tool_metadata::resolve_cwd(&ctx, &resources).await?;
-        let (display_cwd, deny_read_globs) = {
+        let (display_cwd, deny_read_globs, env_policy) = {
             let res = resources.lock().await;
             (
                 res.get::<DisplayCwd>().map(|d| d.0.clone()),
                 crate::types::resources::deny_read_globs_for_call(&ctx, &res),
+                res.get::<crate::types::resources::SearchEnvPolicy>()
+                    .map(|p| p.0.clone()),
             )
         };
 
@@ -223,7 +225,7 @@ impl fuigo_tool_runtime::Tool for GlobTool {
             &input.path.clone().unwrap_or_default(),
         );
 
-        // P198 round 3: ripgrep prints an explicit file it is given, so a denied explicit path is refused before it runs.
+        // Ripgrep prints an explicit file it is given, so a denied explicit path is refused before it runs.
         if input.path.as_deref().is_some_and(|p| !p.is_empty())
             && crate::util::read_deny::explicit_search_path_denied(
                 &cwd,
@@ -251,12 +253,13 @@ impl fuigo_tool_runtime::Tool for GlobTool {
         //   rg --files --glob='!.git/*' --hidden --glob=<pattern> <search_dir>
         let rg_exec = rg_path()?;
         let mut cmd = Command::new(rg_exec);
-        cmd.arg("--files")
+        cmd.arg("--no-config")
+            .arg("--files")
             .arg("--glob=!.git/*")
             .arg("--hidden")
             .arg("--glob")
             .arg(&input.pattern);
-        // P198 round 3: no excludes. With rules, `--null` records are judged below and a denied file is dropped.
+        // No excludes. With rules, `--null` records are judged below and a denied file is dropped.
         let mut result_filter = crate::util::read_deny::RgNullStream::new_files(
             crate::util::read_deny::ResultFilter::new(&cwd, &search_dir, &deny_read_globs),
         );
@@ -275,7 +278,7 @@ impl fuigo_tool_runtime::Tool for GlobTool {
             // Cached descriptor, not `Stdio::null()`: an unlinked `/dev/null`
             // must not fail the spawn.
             .stderr(fuigo_tty_utils::null_stdio());
-        crate::util::detach_search_command(&mut cmd);
+        crate::util::detach_search_command(&mut cmd, env_policy.as_ref());
 
         #[allow(clippy::disallowed_methods)] // search helper, waited on below
         let mut child = match cmd.spawn() {
@@ -438,6 +441,36 @@ mod tests {
         let mut resources = Resources::new();
         resources.insert(Cwd(cwd.to_path_buf()));
         resources
+    }
+
+    /// The user's own ripgrep configuration file does not change what the tool runs.
+    #[tokio::test]
+    async fn the_users_ripgrep_config_is_not_read() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("file.txt"), "text\n").unwrap();
+        let config = tmp.path().join("ripgreprc");
+        std::fs::write(&config, "--no-such-flag\n").unwrap();
+        let policy = crate::util::ShellEnvironmentPolicy {
+            set: [(
+                "RIPGREP_CONFIG_PATH".to_string(),
+                config.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mut resources = test_resources(tmp.path());
+        resources.insert(crate::types::resources::SearchEnvPolicy(policy));
+        let output = fuigo_tool_runtime::Tool::run(
+            &GlobTool,
+            test_ctx(resources.into_shared()),
+            GlobInput {
+                pattern: "*.txt".to_string(),
+                path: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.count, 1);
     }
 
     #[test]
@@ -1033,7 +1066,7 @@ mod tests {
         (out.tool_output_for_prompt, out.total_count)
     }
 
-    /// P198 round 4: odd names, a failing walk and "nothing denied" for the glob listing.
+    /// Odd names, a failing walk and "nothing denied" for the glob listing.
     #[cfg(unix)]
     #[tokio::test]
     async fn round4_contract() {
@@ -1043,7 +1076,7 @@ mod tests {
         .await;
     }
 
-    /// P198 round 4: the byte cap counts what the filter KEPT: a flood of denied names must not push allowed names out.
+    /// The byte cap counts what the filter KEPT: a flood of denied names must not push allowed names out.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_byte_cap_runs_after_the_filter() {
@@ -1072,7 +1105,7 @@ mod tests {
         assert_eq!(total, 3, "the total counts only allowed names: {out}");
     }
 
-    /// P198 round 3: results are post-filtered by the policy matcher, and the totals exclude denied files.
+    /// Results are post-filtered by the policy matcher, and the totals exclude denied files.
     #[cfg(unix)]
     #[tokio::test]
     async fn results_are_post_filtered_by_the_policy_matcher() {
@@ -1109,7 +1142,7 @@ mod tests {
         assert!(out.contains("public.txt"), "{out}");
     }
 
-    /// R-46(5): a glob rooted inside `/proc` drops a process's private files (the filter is built for the search
+    /// A glob rooted inside `/proc` drops a process's private files (the filter is built for the search
     /// root, not the cwd).
     #[cfg(target_os = "linux")]
     #[tokio::test]

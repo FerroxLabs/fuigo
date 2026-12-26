@@ -260,7 +260,9 @@ fn enrich_from_meta_with_home(
     parent_session_id: &str,
 ) {
     let meta_path = fuigo_config::sessions_root_in(fuigo_home)
-        .join(urlencoding::encode(&parent_cwd.to_string_lossy()).as_ref())
+        .join(fuigo_config::encode_cwd_dirname(&fuigo_paths::path_key(
+            parent_cwd,
+        )))
         .join(parent_session_id)
         .join("subagents")
         .join(info.subagent_id.as_ref())

@@ -38,6 +38,14 @@ on:
       - 'crates/codegen/fuigo-tools/src/sandbox_launch_tests.rs'
       - 'crates/codegen/fuigo-workspace/src/permission/exec_risk.rs'
       - 'crates/codegen/fuigo-workspace/src/permission/manager/u35_classify_tests.rs'
+      # The npm launcher's `npm root -g` lookup (the first step below).
+      - 'crates/codegen/fuigo-pager/npm/fuigo/bin/**'
+      - 'crates/codegen/fuigo-pager/npm/fuigo/scripts/test-windows-npm-cwd.js'
+      # 1.0.54: shell-snapshot restore on Windows (held folders, directory links, birth time).
+      - 'crates/codegen/fuigo-workspace/src/session/shell_snapshot.rs'
+      - 'crates/codegen/fuigo-workspace/src/session/shell_snapshot_tests.rs'
+      # 1.0.54: apply_patch case-only rename, proved on a case-insensitive volume.
+      - 'crates/codegen/fuigo-tools/src/implementations/codex/apply_patch/**'
       - '.github/workflows/windows-process-check.yml'
   pull_request:
     paths:
@@ -73,6 +81,14 @@ on:
       - 'crates/codegen/fuigo-tools/src/sandbox_launch_tests.rs'
       - 'crates/codegen/fuigo-workspace/src/permission/exec_risk.rs'
       - 'crates/codegen/fuigo-workspace/src/permission/manager/u35_classify_tests.rs'
+      # The npm launcher's `npm root -g` lookup (the first step below).
+      - 'crates/codegen/fuigo-pager/npm/fuigo/bin/**'
+      - 'crates/codegen/fuigo-pager/npm/fuigo/scripts/test-windows-npm-cwd.js'
+      # 1.0.54: shell-snapshot restore on Windows (held folders, directory links, birth time).
+      - 'crates/codegen/fuigo-workspace/src/session/shell_snapshot.rs'
+      - 'crates/codegen/fuigo-workspace/src/session/shell_snapshot_tests.rs'
+      # 1.0.54: apply_patch case-only rename, proved on a case-insensitive volume.
+      - 'crates/codegen/fuigo-tools/src/implementations/codex/apply_patch/**'
       - '.github/workflows/windows-process-check.yml'
   workflow_dispatch:
 permissions:
@@ -94,6 +110,11 @@ jobs:
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Node only, so it runs before the long Rust builds: the npm launcher's `npm root -g` lookup goes
+      # through cmd.exe, and must never run an npm.cmd from the folder Fuigo was launched in.
+      - name: npm launcher ignores an npm.cmd in the launch folder
+        shell: bash
+        run: node crates/codegen/fuigo-pager/npm/fuigo/scripts/test-windows-npm-cwd.js
       # rust-toolchain.toml pins the channel; this only guarantees rustup exists.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (action default toolchain: stable)
       - name: Show the pinned toolchain
@@ -196,6 +217,27 @@ jobs:
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' process-receipts/fuigo-workspace-u37.log
           grep -F 'u37_windows_path_empty_segments_do_not_steer ... ok' process-receipts/fuigo-workspace-u37.log
           grep -F 'u37_windows_path_quoted_semicolons_are_judged_as_git_bash_reads ... ok' process-receipts/fuigo-workspace-u37.log
+      # 1.0.54: shell-snapshot restore on Windows. The held-folder, directory-link and birth-time tests are
+      # cfg(windows) and run only here.
+      - name: fuigo-workspace shell-snapshot Windows restore tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p process-receipts
+          cargo test --locked -p fuigo-workspace --lib session::shell_snapshot:: 2>&1 | tee process-receipts/fuigo-workspace-shell-snapshot.log
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' process-receipts/fuigo-workspace-shell-snapshot.log
+          grep -F 't10_windows_held_ancestor_cannot_be_renamed ... ok' process-receipts/fuigo-workspace-shell-snapshot.log
+          grep -F 'a_directory_link_a_command_made_is_removed_not_followed ... ok' process-receipts/fuigo-workspace-shell-snapshot.log
+          grep -F 'a_tunnelled_birth_time_file_is_saved_before_delete ... ok' process-receipts/fuigo-workspace-shell-snapshot.log
+      # 1.0.54: an apply_patch move that only changes the case of a name renames the file.
+      - name: fuigo-tools apply_patch case-only rename
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p process-receipts
+          cargo test --locked -p fuigo-tools --lib -- apply_patch::tool::tests::case_only_move 2>&1 | tee process-receipts/fuigo-tools-apply-patch.log
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' process-receipts/fuigo-tools-apply-patch.log
+          grep -F 'case_only_move_renames_the_file_on_a_case_insensitive_volume ... ok' process-receipts/fuigo-tools-apply-patch.log
       # The FluxRouter cache opt-out, proved on Windows. Added at release-branch
       # level for 1.0.18: it belongs to no cluster, and until now the ONLY run of
       # this file was the release gate in release.yml, i.e. after the tag. The

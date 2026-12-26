@@ -1,4 +1,4 @@
-//! P166 round 8A (Grok r7 re-audit): the class tripwire judges a DECODED VIEW of the command (ANSI-C decoded, brace
+//! The class tripwire judges a DECODED VIEW of the command (ANSI-C decoded, brace
 //! and glob expanded, assignment values, `env -C`, here-strings and here-documents, undecodable words), and skips only
 //! positively identified input operands. Rows are `(command, blocked)`.
 
@@ -60,7 +60,7 @@ fn p166_r8_a1_brace_over_cap_fails_closed() {
     let many = "{a,b}".repeat(10);
     check(&[
         (&format!("touch {many}.git/hooks/pre-commit"), true),
-        // P166 r9 (Grok r8 HIGH 2): an over-cap word cannot be judged, so it takes the floor even without a protected
+        // P166 r9: an over-cap word cannot be judged, so it takes the floor even without a protected
         // name (round 8 let it through on a needle check that a split name defeats).
         (&format!("touch {many}x"), true),
     ]);

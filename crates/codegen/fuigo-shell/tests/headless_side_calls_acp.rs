@@ -221,7 +221,7 @@ fn dashboard_side_calls_need_an_interactive_client_that_displays_them() {
             (true, true),
             "a client that displays them gets both"
         );
-        // R-160: the mock is this agent's Flux host, so every call says what it is for.
+        // The mock is this agent's Flux host, so every call says what it is for.
         for request in inference_for(&requests, &declared) {
             let purpose = match req_id(request) {
                 id if id.starts_with("fuigo-turn-summary-") => "turn_summary",
@@ -232,6 +232,26 @@ fn dashboard_side_calls_need_an_interactive_client_that_displays_them() {
             let want = format!("fuigo-purpose:{purpose},fuigo-agent:main");
             assert_eq!(request.header("x-litellm-tags"), Some(want.as_str()));
         }
+        // The title refresh must share the main turn's cached prefix, which starts with the tools.
+        let calls = inference_for(&requests, &declared);
+        let title = calls
+            .iter()
+            .position(|r| req_id(r).starts_with("fuigo-title-refresh-"))
+            .expect("title refresh request");
+        let main = calls[..title]
+            .iter()
+            .rfind(|r| r.header("x-fuigo-turn-idx").is_some())
+            .expect("a main turn precedes the title refresh");
+        let tools = |r: &LogEntry| r.body.as_ref().expect("JSON body")["tools"].clone();
+        assert!(
+            tools(main).as_array().is_some_and(|t| !t.is_empty()),
+            "the main turn must send tools"
+        );
+        assert_eq!(
+            tools(calls[title]),
+            tools(main),
+            "title refresh must send the main turn's tools"
+        );
         assert_eq!(
             post_turn_calls(&requests, &undeclared),
             (true, true),

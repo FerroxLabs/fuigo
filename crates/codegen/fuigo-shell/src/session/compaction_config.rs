@@ -26,7 +26,7 @@ pub(crate) const SUPPRESS_UNTIL_SUCCESS: u8 = 3;
 /// Auth-expired auto-compact: suppress until login/token refresh, not until 200.
 /// Waiting for a sample deadlocks when context is already over the window.
 pub(crate) const SUPPRESS_AUTH: u8 = 4;
-/// An `agent` hook's child never compacts (R-232): each compaction is a model call the hook's owner did not ask for.
+/// An `agent` hook's child never compacts: each compaction is a model call the hook's owner did not ask for.
 /// Nothing clears it: the child has one turn on one model.
 pub(crate) const SUPPRESS_ALWAYS: u8 = 6;
 
@@ -214,6 +214,8 @@ pub(crate) struct CompactionConfig {
     pub(super) ineffective: RefCell<Option<(CompactionKey, u64)>>,
     /// The size refusal's settings and the unread message text it could not fit: it holds until either changes.
     pub(super) size_refused: RefCell<Option<(CompactionKey, u64)>>,
+    /// The request bytes the last compaction left, when still over the size threshold, and the settings it ran under.
+    pub(super) size_floor: RefCell<Option<(CompactionKey, u64)>>,
     /// Locks the context window when `FUIGO_DEBUG_CONTEXT_WINDOW` is set.
     pub context_window_override: Option<std::num::NonZeroU64>,
     /// Shared with `SessionHandle::context_window_selection`.

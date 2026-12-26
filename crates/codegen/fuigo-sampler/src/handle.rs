@@ -26,6 +26,8 @@ pub struct CollectedSamplingResult {
     pub doom_loop_recovery_attempts: Vec<DoomLoopRecoveryAttempt>,
     /// Calls made for this request so far, resends and doom-loop resamples included.
     pub attempts: u32,
+    /// Usage and cost of every attempt; `unknown_liability` when one was sent, not refused, and ended without a usage report.
+    pub accounting: fuigo_sampling_types::AttemptAccounting,
 }
 
 /// Cheaply-cloneable handle to the sampler actor.
@@ -184,6 +186,7 @@ impl SamplerHandle {
                 doom_loop_signals: Vec::new(),
                 doom_loop_recovery_attempts: Vec::new(),
                 attempts: 0,
+                accounting: Default::default(),
             })
     }
 }

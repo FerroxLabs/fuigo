@@ -25,7 +25,7 @@ pub enum ReadMediaKind {
     /// Image file (PNG, JPEG, etc.)
     Image,
     /// PDF rendered as page images.
-    Pdf { pages: usize },
+    Pdf { pages: usize, missing: Vec<usize> },
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +46,9 @@ pub struct ReadToolCallBlock {
     pub total_lines: Option<usize>,
     /// Inline image reference (for image file reads).
     pub image_ref: Option<ScrollbackImageRef>,
+    /// The read image as a thumbnail under the row, like an MCP screenshot: a workspace or temp-folder file only, set
+    /// only while the inline overlay is active.
+    pub preview: Option<ScrollbackImageRef>,
     /// Non-text media kind (image, PDF).
     pub media_kind: Option<ReadMediaKind>,
 }
@@ -63,6 +66,7 @@ impl ReadToolCallBlock {
             content: None,
             total_lines: None,
             image_ref: None,
+            preview: None,
             media_kind: None,
         }
     }
@@ -191,8 +195,14 @@ impl ReadToolCallBlock {
         } else if let Some(media) = &self.media_kind {
             match media {
                 ReadMediaKind::Image => " (image)".to_string(),
-                ReadMediaKind::Pdf { pages } => {
-                    format!(" ({})", crate::views::count_label(*pages, "page"))
+                ReadMediaKind::Pdf { pages, missing } => {
+                    let count = crate::views::count_label(*pages, "page");
+                    if missing.is_empty() {
+                        format!(" ({count})")
+                    } else {
+                        let list: Vec<String> = missing.iter().map(usize::to_string).collect();
+                        format!(" ({count}, no picture for page {})", list.join(", "))
+                    }
                 }
             }
         } else {
@@ -337,7 +347,7 @@ impl ReadToolCallBlock {
 }
 
 /// The first line of a read failure, shortened for the header: the card says why the read failed without being opened.
-fn failure_reason(error: &str) -> String {
+pub(super) fn failure_reason(error: &str) -> String {
     const MAX_CHARS: usize = 60;
     let first = error
         .lines()
@@ -462,6 +472,14 @@ impl BlockContent for ReadToolCallBlock {
         }
     }
 
+    /// `None` without the inline overlay, so a terminal without graphics keeps today's text-only row.
+    fn inline_media(&self) -> Option<crate::prompt_images::InlineMediaInfo> {
+        if !crate::terminal::image::scrollback_inline_overlay_active() {
+            return None;
+        }
+        self.preview.as_ref()?.inline_media_info()
+    }
+
     fn preamble(&self, ctx: &BlockContext) -> Option<Text<'static>> {
         let theme = Theme::current();
         let dim_details = ctx.appearance.scrollback.blocks.tool.dim_details;
@@ -482,10 +500,29 @@ mod tests {
     use crate::scrollback::types::{BlockContext, DisplayMode};
 
     #[test]
+    fn a_pdf_page_without_a_picture_is_named_in_the_header() {
+        let mut block = ReadToolCallBlock::new("/work/document.pdf");
+        block.media_kind = Some(ReadMediaKind::Pdf {
+            pages: 3,
+            missing: vec![2],
+        });
+        let text: String = block.output(&make_ctx()).lines[0]
+            .content
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.contains("(3 pages, no picture for page 2)"), "{text}");
+    }
+
+    #[test]
     fn regression_pdf_page_count_labels() {
         for (pages, noun) in [(1, "page"), (2, "pages")] {
             let mut block = ReadToolCallBlock::new("/work/document.pdf");
-            block.media_kind = Some(ReadMediaKind::Pdf { pages });
+            block.media_kind = Some(ReadMediaKind::Pdf {
+                pages,
+                missing: Vec::new(),
+            });
             let text: String = block.output(&make_ctx()).lines[0]
                 .content
                 .spans

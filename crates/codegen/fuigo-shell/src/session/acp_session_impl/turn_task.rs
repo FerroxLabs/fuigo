@@ -491,7 +491,7 @@ async fn run_task(
     let blocked = completed_by_peer
         && (remote || session.peer_admission.integrity_tripped())
         && !session.peer_turn_row_still_qualifies(&request);
-    // R-443: a turn started by a remote message delivered without asking keeps the tools its admission just approved.
+    // A turn started by a remote message delivered without asking keeps the tools its admission just approved.
     if remote
         && !blocked
         && let crate::session::PromptOrigin::PeerMessage { message_id, from } = origin

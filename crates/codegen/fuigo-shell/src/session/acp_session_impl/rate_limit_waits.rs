@@ -91,6 +91,9 @@ pub(crate) struct RateLimitWaitBudget {
 
 struct BudgetState {
     config: RateLimitWaitConfig,
+    /// Set for a subagent of a capped session: most of the refusals' own stated waits, in a row with no answer.
+    stated_cap: Option<Duration>,
+    stated_waited: Duration,
     attempts: u32,
     total_waited: Duration,
     outcome: WaitOutcome,
@@ -105,11 +108,21 @@ impl RateLimitWaitBudget {
         Self {
             state: (config.max_attempts > 0).then_some(BudgetState {
                 config,
+                stated_cap: None,
+                stated_waited: Duration::ZERO,
                 attempts: 0,
                 total_waited: Duration::ZERO,
                 outcome: WaitOutcome::Unresolved,
             }),
         }
+    }
+
+    /// Cap the stated waits of coded refusals (the codeless 150 s budget is untouched).
+    pub(crate) fn with_stated_cap(mut self, capped: bool) -> Self {
+        if let Some(state) = self.state.as_mut().filter(|_| capped) {
+            state.stated_cap = Some(fuigo_sampling_types::refusal::STATED_WAIT_CAP);
+        }
+        self
     }
 
     pub(crate) fn can_wait(&self) -> bool {
@@ -136,7 +149,11 @@ impl RateLimitWaitBudget {
         {
             return RateLimitWaitDecision::NotRateLimited;
         }
-        state.decide_rate_limited(error.retry_after_secs)
+        state.decide_rate_limited(
+            error.retry_after_secs,
+            fuigo_sampling_types::refusal::stated_wait(&error.upstream()),
+            fuigo_sampling_types::refusal::capped_wait(&error.upstream()).is_some(),
+        )
     }
 
     pub(crate) fn record_submission_accepted(&mut self) {
@@ -144,6 +161,10 @@ impl RateLimitWaitBudget {
             && state.attempts > 0
         {
             state.outcome = WaitOutcome::Recovered;
+        }
+        // Runs only when a call came back with its answer, never for one that ended in a refusal
+        if let Some(state) = self.state.as_mut() {
+            state.stated_waited = Duration::ZERO;
         }
     }
 
@@ -192,7 +213,12 @@ impl super::SessionActor {
             } else {
                 self.rate_limit_waits
             };
-            RateLimitWaitBudget::for_subagent(config)
+            let capped = self
+                .refusal_prompt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wait_capped;
+            RateLimitWaitBudget::for_subagent(config).with_stated_cap(capped)
         } else {
             RateLimitWaitBudget::for_main_session()
         }
@@ -200,7 +226,13 @@ impl super::SessionActor {
 }
 
 impl BudgetState {
-    fn decide_rate_limited(&mut self, retry_after_secs: Option<u64>) -> RateLimitWaitDecision {
+    /// `stated` is a coded Flux refusal's own wait: kept in full, so no resubmit lands inside it.
+    fn decide_rate_limited(
+        &mut self,
+        retry_after_secs: Option<u64>,
+        stated: Option<Duration>,
+        counted: bool,
+    ) -> RateLimitWaitDecision {
         if self.attempts >= self.config.max_attempts {
             self.outcome = WaitOutcome::BudgetSpent;
             return RateLimitWaitDecision::BudgetSpent {
@@ -209,7 +241,8 @@ impl BudgetState {
             };
         }
         let attempt = self.attempts + 1;
-        let wait = fuigo_sampler::retry_after_or_backoff(attempt, retry_after_secs);
+        let wait = stated
+            .unwrap_or_else(|| fuigo_sampler::retry_after_or_backoff(attempt, retry_after_secs));
         // An over-budget wait stops rather than truncating, which would resubmit before the server's window clears
         if self.total_waited + wait > self.config.max_total_wait {
             self.outcome = WaitOutcome::BudgetSpent;
@@ -217,6 +250,19 @@ impl BudgetState {
                 attempts: self.attempts,
                 limit: BudgetLimit::TotalWait,
             };
+        }
+        if let Some(cap) = self.stated_cap
+            && counted
+            && self.stated_waited + wait > cap
+        {
+            self.outcome = WaitOutcome::BudgetSpent;
+            return RateLimitWaitDecision::BudgetSpent {
+                attempts: self.attempts,
+                limit: BudgetLimit::TotalWait,
+            };
+        }
+        if counted {
+            self.stated_waited += wait;
         }
         self.attempts = attempt;
         self.total_waited += wait;

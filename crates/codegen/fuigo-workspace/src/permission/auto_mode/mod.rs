@@ -1065,7 +1065,7 @@ fn command_env_risk(words: &[String]) -> EnvRisk {
                 }
             }
         }
-        // u35 r3 (Astra r2 Critical): `command env PATH=./bin ls` — transparent prefixes are peeled too.
+        // u35 r3: `command env PATH=./bin ls` — transparent prefixes are peeled too.
         match crate::permission::bash_command_splitting::peel_one_wrapper_layer(current) {
             Some(inner) => current = inner,
             None => break,
@@ -1226,7 +1226,7 @@ pub fn auto_mode_fast_path(
         return AutoFastPath::Allow;
     }
     // Exact no-op commands never need the classifier (temperature-0 verdicts on `true` flap between allow and block; deciding them here is free).
-    // g4 (Astra/Grok r3): trim only the blanks bash itself skips (not `\r` or Unicode spaces, which bash keeps in the
+    // g4: trim only the blanks bash itself skips (not `\r` or Unicode spaces, which bash keeps in the
     // program word), and hold the command to the plain-text gate like every other ungranted approval.
     if matches!(access, AccessKind::Bash(cmd)
         if matches!(cmd.trim_matches([' ', '\t', '\n']), "true" | ":" | "false")
@@ -1787,7 +1787,7 @@ mod tests {
                 "compound command {cmd:?} must not ride the no-op allowlist"
             );
         }
-        // g4 (Astra/Grok r3): bash keeps `\r`, `\u{a0}` and other non-blank whitespace in the program word, so these
+        // g4: bash keeps `\r`, `\u{a0}` and other non-blank whitespace in the program word, so these
         // are not the no-op; they go to the classifier.
         for cmd in [
             "true\r",

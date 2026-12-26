@@ -620,7 +620,7 @@ mod u35_winenv {
         assert!(policy.allows_on("AP\u{131}_X_U35", EnvPlatform::Unix));
     }
 
-    /// u35-winenv r2 (Astra r2 Medium): the fold is applied to the pattern's literals too, so on
+    /// u35-winenv r2: the fold is applied to the pattern's literals too, so on
     /// Windows a non-ASCII pattern matches the ASCII name Windows equates with it, in both `exclude`
     /// and `include_only`, and an ASCII pattern matches a non-ASCII alias. b62b45bfa folded only a
     /// non-ASCII NAME, so `AP\u{131}_*` left `API_AUTH` in the child.

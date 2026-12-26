@@ -47,7 +47,7 @@ impl MvpAgent {
             warn_on_missing_parent_session_for_validate_type(parent_session_id, ps.is_some());
             (
                 ps.as_ref()
-                    .map(|h| std::path::PathBuf::from(&h.info.cwd))
+                    .map(|h| h.info.cwd_path())
                     .unwrap_or_default(),
                 ps.as_ref().and_then(|h| h.allowed_subagent_types.clone()),
                 // The parent's own registry (its Task enum's source); an evicted parent keeps the process snapshot.
@@ -98,7 +98,7 @@ impl MvpAgent {
         let parent_chat_state = ps.map(|h| h.chat_state_handle.clone());
         let parent_cmd_tx = ps.map(|h| h.cmd_tx.clone());
         let parent_cwd = ps
-            .map(|h| std::path::PathBuf::from(&h.info.cwd))
+            .map(|h| h.info.cwd_path())
             .unwrap_or_default();
         let yolo_mode = ps.map(|h| h.yolo_mode).unwrap_or(self.default_yolo_mode);
         let parent_depth = ps.map(|h| h.tool_context.subagent_depth).unwrap_or(0);

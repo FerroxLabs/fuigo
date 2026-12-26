@@ -313,7 +313,10 @@ pub async fn fetch_gateway_tool_catalog(
 /// Invalidate only the gateway tool catalog so the next gateway-aware caller refetches `/v1/mcp/tools/list`.
 pub async fn invalidate_gateway_tool_cache(handle: &ManagedMcpStateHandle) {
     let mut state = handle.lock().await;
+    // A new epoch so a fetch already in flight cannot commit its older catalog.
+    state.gateway_tool_epoch = state.gateway_tool_epoch.wrapping_add(1);
     state.gateway_tool_cache = GatewayToolCatalogCache::NotFetched;
+    state.gateway_tool_fetch_notify.notify_waiters();
 }
 
 /// Fetch-or-wait for the managed MCP gateway tool catalog.
@@ -779,5 +782,34 @@ mod tests {
         );
         assert_eq!(2, calls.load(std::sync::atomic::Ordering::SeqCst));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn invalidation_rejects_the_older_fetch_and_wakes_waiters() {
+        let handle = ManagedMcpStateHandle::default();
+        let (epoch, woken) = {
+            let mut state = handle.lock().await;
+            state.enable_gateway_tools();
+            let epoch = state.start_gateway_tool_fetch().unwrap();
+            (
+                epoch,
+                state.gateway_tool_fetch_notify.clone().notified_owned(),
+            )
+        };
+        invalidate_gateway_tool_cache(&handle).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), woken)
+            .await
+            .expect("a waiter must be woken");
+        let stale = GatewayToolCatalog {
+            tools: Vec::new(),
+            total_tools: 0,
+            connectors_needing_reauth: Vec::new(),
+        };
+        assert!(
+            !handle
+                .lock()
+                .await
+                .complete_gateway_tool_fetch(epoch, stale)
+        );
     }
 }

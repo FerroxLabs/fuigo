@@ -126,7 +126,10 @@ impl McpTransport for McpClientTransportAdapter {
 
         let mut all_tools = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        let mut pages = 0usize;
         loop {
+            pages += 1;
             let result = service
                 .list_tools(Some(
                     rmcp::model::PaginatedRequestParams::default().with_cursor(cursor.clone()),
@@ -141,7 +144,16 @@ impl McpTransport for McpClientTransportAdapter {
             }));
 
             match result.next_cursor {
-                Some(next) => cursor = Some(next),
+                Some(next) if !list_tools_must_stop(pages, &next, &mut seen_cursors) => {
+                    cursor = Some(next)
+                }
+                Some(_) => {
+                    tracing::warn!(
+                        pages,
+                        "MCP tools/list kept returning cursors; keeping the tools listed so far"
+                    );
+                    break;
+                }
                 None => break,
             }
         }
@@ -180,9 +192,10 @@ impl McpTransport for McpClientTransportAdapter {
             .await
             .map_err(|e| fuigo_computer_hub_mcp_adapter::McpError::Transport(e.to_string()))?;
         match response {
-            rmcp::model::CallToolResponse::Complete(result) => {
-                Ok(mcp_call_result_from_rmcp(result))
-            }
+            rmcp::model::CallToolResponse::Complete(result) => Ok(mcp_call_result_from_rmcp(
+                result,
+                fuigo_tools::mcp_max_output_bytes(),
+            )),
             // This client never advertises elicitation or tasks, so a conforming server cannot
             // answer with either; `CallToolResponse` is also `non_exhaustive`.
             _ => Err(fuigo_computer_hub_mcp_adapter::McpError::Transport(
@@ -199,23 +212,49 @@ impl McpTransport for McpClientTransportAdapter {
     }
 }
 
+/// Page cap for one `tools/list` walk; a server that keeps returning cursors is cut off here.
+const MAX_TOOL_LIST_PAGES: usize = 100;
+
+/// Whether a `tools/list` walk stops instead of following `next`: the page cap is reached or the cursor repeats.
+fn list_tools_must_stop(pages: usize, next: &str, seen: &mut HashSet<String>) -> bool {
+    pages >= MAX_TOOL_LIST_PAGES || !seen.insert(next.to_owned())
+}
+
 /// Maps an rmcp result to the hub transport type, keeping the result's `_meta`.
-fn mcp_call_result_from_rmcp(result: rmcp::model::CallToolResult) -> McpCallResult {
+/// The text blocks share one `max_text_bytes` budget (the agent's MCP output cap); a cut result ends with a line saying so.
+fn mcp_call_result_from_rmcp(
+    result: rmcp::model::CallToolResult,
+    max_text_bytes: usize,
+) -> McpCallResult {
+    let mut budget = max_text_bytes;
+    let (mut total, mut kept) = (0, 0);
+    let mut content: Vec<McpContent> = result
+        .content
+        .into_iter()
+        .map(|c| match c {
+            rmcp::model::ContentBlock::Text(t) => {
+                let text = fuigo_tools::util::truncate::truncate_str(&t.text, budget).to_owned();
+                budget -= text.len();
+                total += t.text.len();
+                kept += text.len();
+                McpContent::Text { text }
+            }
+            rmcp::model::ContentBlock::Image(img) => McpContent::Image {
+                mime_type: img.mime_type,
+                data: img.data,
+            },
+            _ => McpContent::Text {
+                text: "[unsupported content type]".to_string(),
+            },
+        })
+        .collect();
+    if kept < total {
+        content.push(McpContent::Text {
+            text: format!("[output truncated: {kept} of {total} bytes were kept]"),
+        });
+    }
     McpCallResult {
-        content: result
-            .content
-            .into_iter()
-            .map(|c| match c {
-                rmcp::model::ContentBlock::Text(t) => McpContent::Text { text: t.text },
-                rmcp::model::ContentBlock::Image(img) => McpContent::Image {
-                    mime_type: img.mime_type,
-                    data: img.data,
-                },
-                _ => McpContent::Text {
-                    text: "[unsupported content type]".to_string(),
-                },
-            })
-            .collect(),
+        content,
         is_error: result.is_error.unwrap_or(false),
         meta: result.meta.map(|m| m.0).unwrap_or_default(),
     }
@@ -1345,7 +1384,7 @@ mod tests {
         let mut result =
             rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text("ok")]);
         result.meta = Some(rmcp::model::MetaObject(app.clone()));
-        assert_eq!(mcp_call_result_from_rmcp(result).meta, app);
+        assert_eq!(mcp_call_result_from_rmcp(result, 20_000).meta, app);
     }
 
     #[test]
@@ -1354,8 +1393,59 @@ mod tests {
             let mut result =
                 rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text("ok")]);
             result.meta = meta;
-            assert!(mcp_call_result_from_rmcp(result).meta.is_empty());
+            assert!(mcp_call_result_from_rmcp(result, 20_000).meta.is_empty());
         }
+    }
+
+    /// Text past the output cap is cut with a marker, across blocks, and images pass through.
+    #[test]
+    fn bridged_result_text_is_capped_across_blocks() {
+        let result = rmcp::model::CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text("a".repeat(600)),
+            rmcp::model::ContentBlock::text("b".repeat(600)),
+        ]);
+        let mapped = mcp_call_result_from_rmcp(result, 1000);
+        let texts: Vec<&str> = mapped
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                McpContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts[0].len(), 600);
+        assert_eq!(texts[1], "b".repeat(400));
+        assert_eq!(texts[2], "[output truncated: 1000 of 1200 bytes were kept]");
+    }
+
+    /// A block dropped whole because the shared budget is spent is still reported.
+    #[test]
+    fn bridged_result_text_is_capped_and_says_so_when_the_budget_is_used_up() {
+        let result = rmcp::model::CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text("a".repeat(1000)),
+            rmcp::model::ContentBlock::text("b".repeat(600)),
+        ]);
+        let mapped = mcp_call_result_from_rmcp(result, 1000);
+        let last = mapped.content.last().and_then(|c| match c {
+            McpContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            last,
+            Some("[output truncated: 1000 of 1600 bytes were kept]")
+        );
+    }
+
+    #[test]
+    fn tools_list_walk_stops_at_the_page_cap_or_a_repeated_cursor() {
+        let mut seen = HashSet::new();
+        assert!(!list_tools_must_stop(1, "c1", &mut seen));
+        assert!(
+            list_tools_must_stop(2, "c1", &mut seen),
+            "a repeated cursor"
+        );
+        assert!(!list_tools_must_stop(2, "c2", &mut seen));
+        assert!(list_tools_must_stop(MAX_TOOL_LIST_PAGES, "c3", &mut seen));
     }
 
     struct TestHandler;

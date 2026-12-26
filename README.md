@@ -49,18 +49,7 @@ fuigo -p "Summarise this repo"     # same engine, one answer, no UI
 
 On first launch Fuigo asks for a key, or offers one it finds in your environment. Every model route, including ChatGPT and Grok subscriptions, local servers and gateways, is in [Connect a model](docs/connect-a-model.md). Update later with `fuigo update` or `npm install -g fuigo@latest`.
 
-### Package managers
-
-| Channel | Install command | Availability |
-|---|---|---|
-| Homebrew | `brew install FerroxLabs/fuigo/fuigo` | After the FerroxLabs tap is public and populated |
-| Scoop | `scoop bucket add fuigo https://github.com/FerroxLabs/scoop-fuigo`, then `scoop install fuigo/fuigo` | After the FerroxLabs bucket is public and populated |
-| WinGet | `winget install --id FerroxLabs.Fuigo --exact` | After Microsoft accepts and indexes the manifest |
-
-These installs update and uninstall through their package manager (`brew upgrade fuigo`, `scoop update fuigo`,
-`winget upgrade --id FerroxLabs.Fuigo --exact`), not through `fuigo update`. The matching [release
-tag](https://github.com/FerroxLabs/fuigo/tags) contains [LICENSE](LICENSE) and
-[NOTICE](NOTICE).
+Every [release tag](https://github.com/FerroxLabs/fuigo/tags) contains [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 <div align="center">
 
@@ -127,7 +116,7 @@ Protocol details, error shapes and a client skeleton: [agent mode](crates/codege
 | **Subagents** | Parallel child sessions with their own context, agent types and personas, managed from `/agents`. [Guide](crates/codegen/fuigo-pager/docs/user-guide/16-subagents.md) |
 | **MCP** | Stdio and remote servers, OAuth, elicitation; manage them from `/mcps`. [Guide](crates/codegen/fuigo-pager/docs/user-guide/07-mcp-servers.md) |
 | **Skills, plugins, hooks** | Reusable instructions, a marketplace, and hooks that run around tool calls and sessions. [Skills](crates/codegen/fuigo-pager/docs/user-guide/08-skills.md) · [Plugins](crates/codegen/fuigo-pager/docs/user-guide/09-plugins.md) · [Hooks](crates/codegen/fuigo-pager/docs/user-guide/10-hooks.md) |
-| **Sessions** | Saved automatically, resumable, forkable; a dashboard of every running session; named sessions that can message each other; an optional shared leader for multi-window use. [Sessions](crates/codegen/fuigo-pager/docs/user-guide/17-sessions.md) · [Dashboard](crates/codegen/fuigo-pager/docs/user-guide/23-dashboard.md) |
+| **Sessions** | Saved automatically, resumable, forkable; a dashboard of every running terminal session; named sessions that can message each other; an optional shared leader for multi-window use. [Sessions](crates/codegen/fuigo-pager/docs/user-guide/17-sessions.md) · [Dashboard](crates/codegen/fuigo-pager/docs/user-guide/23-dashboard.md) |
 | **Background work** | Background tasks, scheduled prompts and follow-ups that survive compaction. [Guide](crates/codegen/fuigo-pager/docs/user-guide/20-background-tasks.md) |
 | **Project rules** | Per-project instructions and agent definitions under `.fuigo/`. [Guide](crates/codegen/fuigo-pager/docs/user-guide/12-project-rules.md) |
 

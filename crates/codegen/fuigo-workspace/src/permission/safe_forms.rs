@@ -957,7 +957,7 @@ pub(crate) fn is_config_tool(word: &str) -> bool {
     CONFIG_TOOLS.contains(&crate::permission::exec_surface::program_name(word).as_str())
 }
 
-/// u35 g13 (Grok r12 High), g14 (Astra/Grok r13 High, Fable r13 Medium): whether a command of `segments` loads a
+/// u35 g13, g14: whether a command of `segments` loads a
 /// configuration file of the project that can make it run a program no command-line check sees, in the folder the
 /// command runs in or one above it (up to, not including, the home folder): the npm family's `.npmrc` (`onload-script`
 /// and the other keys naming a program), yarn's `.yarnrc.yml` (`yarnPath`, `plugins`) and classic `.yarnrc`
@@ -1327,7 +1327,7 @@ fn cargo_subcommand(args: &[String]) -> Option<&str> {
     None
 }
 
-/// u35 g14 (Fable/Astra r13 High): whether a Cargo config file in `dir` (`.cargo/config.toml` or `.cargo/config`) can
+/// u35 g14: whether a Cargo config file in `dir` (`.cargo/config.toml` or `.cargo/config`) can
 /// make cargo run a program for `sub`, a subcommand that does not build: an alias for `sub` (an `[alias]` table in any
 /// TOML key spelling, a dotted `alias.sub`, an inline `alias = { … }`), a `[build]` `rustc`, `rustc-wrapper`,
 /// `rustc-workspace-wrapper` or `rustdoc` naming anything but a bare program name (a path is relative to the config
@@ -1517,7 +1517,7 @@ fn bazel_config_runs(dir: &std::path::Path) -> bool {
         })
     };
     let names_fork = |text: &str| text.contains('/') || text.contains("URL");
-    // u35 g14 (Grok r13 Low): a `tools/bazel` that cannot be checked counts (fail closed), as an unreadable file does.
+    // u35 g14: a `tools/bazel` that cannot be checked counts (fail closed), as an unreadable file does.
     let wrapper = match std::fs::metadata(dir.join("tools").join("bazel")) {
         Ok(meta) => meta.is_file(),
         Err(e) => !matches!(

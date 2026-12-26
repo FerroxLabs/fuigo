@@ -929,7 +929,7 @@ fn output_held_gateway() -> GatewaySender {
     GatewaySender::new(tx)
 }
 
-/// Astra r2 NEW-5: a task list against a client that holds `terminal/output` answers from the log files within
+/// A task list against a client that holds `terminal/output` answers from the log files within
 /// one bound (concurrently for all tasks), instead of waiting for the unpark.
 #[tokio::test]
 async fn list_tasks_with_a_held_client_answers_from_the_log_files() {
@@ -958,7 +958,7 @@ async fn list_tasks_with_a_held_client_answers_from_the_log_files() {
     assert!(snaps.iter().any(|s| s.output == "log of a"));
 }
 
-/// Astra r3 F9: a log file that never answers (a FIFO nobody writes: `open` blocks) ends the log read at the same
+/// A log file that never answers (a FIFO nobody writes: `open` blocks) ends the log read at the same
 /// bound as the live poll; the snapshot is answered with what it has instead of stalling the caller.
 #[cfg(unix)]
 #[tokio::test]
@@ -1480,7 +1480,7 @@ async fn killed_by(
     killed
 }
 
-/// R-427: the owner kill used when a batch was ending reaches only this owner's ordinary foreground command; a batch
+/// The owner kill used when a batch was ending reaches only this owner's ordinary foreground command; a batch
 /// terminal, another session's command, and a normal Stop's kill are left as they are.
 #[tokio::test(start_paused = true)]
 async fn after_batch_kill_reaches_only_the_owners_ordinary_command() {
@@ -1549,7 +1549,7 @@ async fn after_batch_kill_reaches_only_the_owners_ordinary_command() {
     }
 }
 
-/// R-427: the kill and the release go out together, so a client that never answers the kill still gets the release.
+/// The kill and the release go out together, so a client that never answers the kill still gets the release.
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_kill_does_not_hold_back_the_release() {
     use fuigo_acp_lib::AcpClientMessage;
@@ -1577,7 +1577,7 @@ async fn an_unanswered_kill_does_not_hold_back_the_release() {
     run.abort();
 }
 
-/// R-427: a late create whose id a newer running command already holds is left alone.
+/// A late create whose id a newer running command already holds is left alone.
 #[tokio::test(start_paused = true)]
 async fn a_late_create_with_an_id_in_use_leaves_the_newer_command_alone() {
     use fuigo_acp_lib::AcpClientMessage;
@@ -1680,7 +1680,7 @@ enum Stopped {
     Nothing,
 }
 
-/// R-427 (2): without a batch ending, the late answer to an ordinary command's create sends nothing, as on main.
+/// Without a batch ending, the late answer to an ordinary command's create sends nothing, as on main.
 #[tokio::test(start_paused = true)]
 async fn an_ordinary_create_unanswered_without_a_batch_end_sends_nothing() {
     for stopped in [Stopped::Normal, Stopped::Subagent, Stopped::Nothing] {

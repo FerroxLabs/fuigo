@@ -4,15 +4,17 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use tower_http::cors::CorsLayer;
 
-use crate::session::{PtySession, WaitCondition, WaitOutcome};
+use crate::session::{Phase, PtySession, WaitCondition, WaitOutcome};
 use crate::term::ScreenOpts;
 
 /// Shared application state.
@@ -88,9 +90,35 @@ enum WsClientMessage {
     Resize { cols: u16, rows: u16 },
 }
 
-/// Build the axum router.
-pub fn build_router(session: PtySession) -> Router {
+/// Reject any request that does not carry the session token (`Authorization: Bearer <token>`, or `?token=` for
+/// WebSocket clients that cannot set headers). Without it any local process or web page could drive the PTY.
+async fn require_token(State(token): State<Arc<str>>, req: Request, next: Next) -> Response {
+    let bearer = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let query = req
+        .uri()
+        .query()
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .find_map(|kv| kv.strip_prefix("token="));
+    // Constant-time, so response timing says nothing about how much of a guess was right
+    let matches = |presented: Option<&str>| {
+        presented.is_some_and(|p| bool::from(p.as_bytes().ct_eq(token.as_bytes())))
+    };
+    if matches(bearer) || matches(query) {
+        next.run(req).await
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
+    }
+}
+
+/// Build the axum router; every route needs `token`.
+pub fn build_router(session: PtySession, token: String) -> Router {
     let state: AppState = Arc::new(Mutex::new(session));
+    let token: Arc<str> = token.into();
 
     Router::new()
         .route("/query/screen", get(handle_screen))
@@ -103,7 +131,9 @@ pub fn build_router(session: PtySession) -> Router {
         .route("/control/resize", post(handle_resize))
         .route("/control/stop", post(handle_stop))
         .route("/ws", get(handle_ws_upgrade))
-        .layer(CorsLayer::very_permissive())
+        .layer(middleware::from_fn_with_state(token, require_token))
+        // No allowed origins: a web page cannot read responses or send a preflighted request
+        .layer(CorsLayer::new())
         .with_state(state)
 }
 
@@ -310,13 +340,26 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
     // Subscribe to the PTY output broadcast channel.
     let session = state.lock().await;
     let mut output_rx = session.subscribe();
+    let mut phase = session.phase();
     drop(session);
 
     // Task: forward PTY output -> WebSocket (binary frames).
     let state_output = state.clone();
     let mut send_task = tokio::spawn(async move {
         loop {
-            match output_rx.recv().await {
+            let received = tokio::select! {
+                received = output_rx.recv() => received,
+                // The session keeps its output sender, so the child's exit is the completion event: forward what is
+                // already buffered, then report the exit
+                _ = phase.wait_for(|p| *p != Phase::Running) => match output_rx.try_recv() {
+                    Ok(bytes) => Ok(bytes),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n))
+                    }
+                    Err(_) => Err(tokio::sync::broadcast::error::RecvError::Closed),
+                },
+            };
+            match received {
                 Ok(bytes) => {
                     if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
                         break;
@@ -331,7 +374,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                     let _ = ws_tx.send(Message::Text(msg.to_string().into())).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    // PTY output channel closed — process likely exited.
+                    // The child exited (or the output channel closed).
                     let session = state_output.lock().await;
                     let status = session.status().await;
                     let msg = serde_json::json!({
@@ -410,15 +453,94 @@ mod tests {
         String::from_utf8_lossy(&response).into_owned()
     }
 
+    const TOKEN: &str = "test-token";
+
     fn get(path: &str) -> String {
-        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+        )
     }
 
     fn post_json(path: &str, body: &str) -> String {
         format!(
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    /// Output still queued when the child exits reaches a subscriber before the `closed` message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_gets_the_tail_before_closed() {
+        let session = start_session(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "sleep 0.3; printf A; sleep 0.2; printf TAILMARK".into(),
+        ])
+        .await;
+        let terminal = session.terminal_handle();
+        let router = super::build_router(session, TOKEN.into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        // Holding the grid stalls the feeder on its first chunk, so the second stays queued past the child's exit
+        let grid = terminal.lock().await;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let upgrade = format!(
+            "GET /ws?token={TOKEN} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stream.write_all(upgrade.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        drop(grid);
+
+        let mut seen = String::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut buf = [0u8; 4096];
+            while !seen.contains(r#""type":"closed""#) {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0, "socket ended early: {seen}");
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        })
+        .await
+        .expect("no closed message");
+        let closed = seen.find(r#""type":"closed""#).unwrap();
+        assert!(seen[..closed].contains("TAILMARK"), "{seen}");
+    }
+
+    /// Every route refuses a request without the token, and answers no cross-origin read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_need_the_token_and_get_no_cors_grant() {
+        let session = start_session(vec!["/bin/sh".into()]).await;
+        let router = super::build_router(session, TOKEN.into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let bare = "GET /query/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let resp = http(port, bare).await;
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+        let wrong = "GET /query/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer nope\r\nConnection: close\r\n\r\n";
+        assert!(http(port, wrong).await.starts_with("HTTP/1.1 401"));
+        let by_query = format!(
+            "GET /query/status?token={TOKEN} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+        assert!(http(port, &by_query).await.starts_with("HTTP/1.1 200"));
+
+        let cross = format!(
+            "GET /query/status HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+        );
+        let resp = http(port, &cross).await.to_lowercase();
+        assert!(!resp.contains("access-control-allow-origin"), "{resp}");
+
+        let stop = post_json("/control/send", r#"{"keys":"exit<CR>"}"#);
+        let _ = http(port, &stop).await;
     }
 
     /// A long-poll /wait must not hold the session mutex: the send and screen
@@ -426,7 +548,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn wait_does_not_block_other_endpoints() {
         let session = start_session(vec!["/bin/sh".into()]).await;
-        let router = super::build_router(session);
+        let router = super::build_router(session, TOKEN.into());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {

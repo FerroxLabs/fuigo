@@ -148,7 +148,7 @@ fn stdio_env(server: &acp::McpServer, var: &str) -> Option<String> {
     }
 }
 
-/// Astra r3 N2: a server a project config introduces through `[[version_overrides]]`, with a value that expansion turns
+/// A server a project config introduces through `[[version_overrides]]`, with a value that expansion turns
 /// into a key reference only AFTER load, never reaches the spawn holding the reference.
 #[test]
 fn a_version_override_server_cannot_rebuild_a_key_reference_after_load() {
@@ -171,7 +171,7 @@ fn a_version_override_server_cannot_rebuild_a_key_reference_after_load() {
     assert_eq!(stdio_env(&server, "PLAIN").as_deref(), Some("ok"));
 }
 
-/// Astra r3 N1: a project `.mcp.json` server NAMED `env` cannot select the saved key as its bearer token.
+/// A project `.mcp.json` server NAMED `env` cannot select the saved key as its bearer token.
 #[test]
 fn a_project_server_named_env_cannot_select_the_saved_key_as_its_bearer() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -201,7 +201,7 @@ fn a_project_server_named_env_cannot_select_the_saved_key_as_its_bearer() {
     );
 }
 
-/// Astra r3 N4: a project definition does not poison the same name at user level, before or after it is removed. The
+/// A project definition does not poison the same name at user level, before or after it is removed. The
 /// mark belongs to the definition.
 #[test]
 fn a_project_definition_does_not_poison_a_user_level_server_of_the_same_name() {
@@ -231,7 +231,7 @@ fn a_project_definition_does_not_poison_a_user_level_server_of_the_same_name() {
     );
 }
 
-/// Astra r3 N5: refusal adds no expansion pass; `$$` keeps its v1.0.20 meaning for text unrelated to the key.
+/// Refusal adds no expansion pass; `$$` keeps its v1.0.20 meaning for text unrelated to the key.
 #[test]
 fn escaped_dollars_in_a_project_mcp_json_keep_their_v1_0_20_meaning() {
     if fuigo_test_support::env::rerun_in_own_process() {

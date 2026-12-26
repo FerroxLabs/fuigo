@@ -224,7 +224,7 @@ fn read_targets_name_every_file_a_read_opens() {
         read_targets_for(&fuigo_read("t.rs", &["secrets/key"])),
         targets(&["t.rs", "secrets/key"], ReadResolution::ModelPath)
     );
-    // A single-path read is judged through the reader's resolution too (Astra r1).
+    // A single-path read is judged through the reader's resolution too.
     assert_eq!(
         read_targets_for(&codex_read("/w/a", &[" "])),
         targets(&["/w/a"], ReadResolution::Literal)
@@ -519,7 +519,7 @@ fn read_allow_on_an_image_tools_files_does_not_skip_its_prompt() {
     });
 }
 
-/// Astra r1: a single-path Fuigo read is judged as the reader resolves it (here: surrounding quotes stripped).
+/// A single-path Fuigo read is judged as the reader resolves it (here: surrounding quotes stripped).
 #[test]
 fn single_fuigo_read_is_judged_as_the_reader_resolves_it() {
     run(|tmp, cwd| async move {
@@ -537,7 +537,7 @@ fn single_fuigo_read_is_judged_as_the_reader_resolves_it() {
     });
 }
 
-/// Astra r1: the Fuigo reader falls back to a Unicode-confusable sibling of a name that does not exist (here a
+/// The Fuigo reader falls back to a Unicode-confusable sibling of a name that does not exist (here a
 /// no-break space); the judge follows the same fallback, and the symlink behind it.
 #[test]
 #[cfg(unix)]
@@ -579,7 +579,7 @@ fn deny_follows_the_readers_unicode_fallback() {
     });
 }
 
-/// Astra r1: a Unix name containing `\` is a literal filename; the judge follows that symlink as the reader does
+/// A Unix name containing `\` is a literal filename; the judge follows that symlink as the reader does
 /// (the policy alone would read `\` as a separator and look at another path).
 #[test]
 #[cfg(unix)]
@@ -616,7 +616,7 @@ fn deny_follows_a_backslash_named_symlink_like_the_reader() {
     });
 }
 
-/// Astra r1 MEDIUM: the codex reader opens absolute paths literally, so its paths are not rewritten the Fuigo way (a
+/// The codex reader opens absolute paths literally, so its paths are not rewritten the Fuigo way (a
 /// trailing quote is part of the name): a deny on another file does not refuse the call.
 #[test]
 fn codex_paths_are_judged_literally() {
@@ -639,7 +639,7 @@ fn codex_paths_are_judged_literally() {
     });
 }
 
-/// Astra r2: a `files` list of one file (and an image tool's one file) still names that file in the prompt; only a
+/// A `files` list of one file (and an image tool's one file) still names that file in the prompt; only a
 /// single-path read, whose title already names it, is left as is.
 #[test]
 fn ask_on_a_one_file_list_names_the_file() {
@@ -659,7 +659,7 @@ fn ask_on_a_one_file_list_names_the_file() {
     });
 }
 
-/// Astra r2/r3: a target the manager could not resolve in time is refused, never an approvable prompt (the reader
+/// A target the manager could not resolve in time is refused, never an approvable prompt (the reader
 /// could open a file nobody judged).
 #[test]
 fn unresolved_read_target_is_refused() {
@@ -771,7 +771,7 @@ fn remote_stores_are_denied_before_approval() {
     });
 }
 
-/// R-396: with the case rule of macOS and Windows on, every native tool that reads, lists, searches or writes is refused
+/// With the case rule of macOS and Windows on, every native tool that reads, lists, searches or writes is refused
 /// before approval, in every mode, on a case variant of a store that does not exist yet: as written, through a symlink
 /// in the workspace, and through `..` (lexical, and physical after a link). A patch that would create the store too.
 #[cfg(unix)]

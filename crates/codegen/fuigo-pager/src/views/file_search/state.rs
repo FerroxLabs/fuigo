@@ -7,6 +7,7 @@
 //! - Dropdown selection state (selected index, scroll offset)
 //! - Text replacement logic when a result is accepted
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,32 +39,66 @@ const OUTSIDE_SCAN_LIMIT: usize = 5000;
 /// It reads names, never file contents, and attaching a file still goes through the normal `@` expansion on send.
 /// Entries show the path as typed (`~/notes/a.md`), directories first, name matches that start with the typed text before other matches.
 /// Dotfiles appear only in hidden mode (`@!`) or when the typed name starts with `.`.
+#[cfg(test)]
 fn list_outside(
     root: &Path,
     home: Option<&Path>,
     query: &str,
     hidden: bool,
 ) -> Vec<FuzzyMatchResult> {
-    let split = query.rfind('/').map_or(0, |i| i + 1);
+    list_outside_cached(root, home, query, hidden, &mut None)
+}
+
+/// One outside folder's entries (name, is a directory), read once while the picker stays in that folder.
+type OutsideListing = (PathBuf, Vec<(String, bool)>);
+
+/// [`list_outside`], reading the folder only when it differs from the one in `cache`: typing a name filters the
+/// cached entries instead of reading the folder on the input thread at every keystroke.
+fn list_outside_cached(
+    root: &Path,
+    home: Option<&Path>,
+    query: &str,
+    hidden: bool,
+    cache: &mut Option<OutsideListing>,
+) -> Vec<FuzzyMatchResult> {
+    let split = query.rfind(context::is_path_separator).map_or(0, |i| i + 1);
     let (dir_part, name_part) = query.split_at(split);
-    let dir = if let Some(rest) = dir_part.strip_prefix("~/") {
+    let home_rest = dir_part
+        .strip_prefix("~/")
+        .or_else(|| dir_part.strip_prefix("~\\").filter(|_| cfg!(windows)));
+    let dir = if let Some(rest) = home_rest {
         match home {
             Some(home) => home.join(rest),
             None => return Vec::new(),
         }
-    } else if dir_part.starts_with('/') {
+    } else if dir_part.starts_with('/') || Path::new(dir_part).is_absolute() {
         PathBuf::from(dir_part)
     } else {
         root.join(dir_part)
     };
-    let Ok(read) = std::fs::read_dir(&dir) else {
+    if cache.as_ref().is_none_or(|(cached, _)| *cached != dir) {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            *cache = None;
+            return Vec::new();
+        };
+        let entries = read
+            .take(OUTSIDE_SCAN_LIMIT)
+            .flatten()
+            .map(|entry| {
+                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir())
+                    || entry.file_type().is_ok_and(|t| t.is_symlink()) && entry.path().is_dir();
+                (entry.file_name().to_string_lossy().into_owned(), is_dir)
+            })
+            .collect();
+        *cache = Some((dir, entries));
+    }
+    let Some((_, entries)) = cache.as_ref() else {
         return Vec::new();
     };
     let needle = name_part.to_lowercase();
     let show_dot = hidden || name_part.starts_with('.');
     let mut rows: Vec<(bool, bool, String, bool)> = Vec::new();
-    for entry in read.take(OUTSIDE_SCAN_LIMIT).flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for (name, is_dir) in entries {
         if name.starts_with('.') && !show_dot {
             continue;
         }
@@ -71,9 +106,7 @@ fn list_outside(
         if !lower.contains(&needle) {
             continue;
         }
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir())
-            || entry.file_type().is_ok_and(|t| t.is_symlink()) && entry.path().is_dir();
-        rows.push((!lower.starts_with(&needle), !is_dir, name, is_dir));
+        rows.push((!lower.starts_with(&needle), !is_dir, name.clone(), *is_dir));
     }
     rows.sort();
     rows.into_iter()
@@ -120,6 +153,16 @@ fn accept_text(path: &str, at_end: bool) -> String {
     text
 }
 
+/// The query as the matcher has to see it.
+fn matcher_needle(query: &str, windows: bool) -> Cow<'_, str> {
+    // Stored paths use `\` on Windows, and the matcher takes `/` literally
+    if windows {
+        Cow::Owned(query.replace('/', "\\"))
+    } else {
+        Cow::Borrowed(query)
+    }
+}
+
 /// File search state for @-completion.
 pub struct FileSearchState {
     /// Directory the matcher walks.
@@ -143,13 +186,9 @@ pub struct FileSearchState {
     hovered: Option<usize>,
     /// Scroll offset for the dropdown list.
     scroll_offset: usize,
-    /// Floor for accepted result generations: the stale-result fence.
-    ///
-    /// Rises monotonically and is never lowered.
-    /// Each new query bumps it (see `start_query`); the daemon paces its own per-tick `generation` independently.
-    /// So `poll` drops any snapshot whose `generation` predates the floor and, on accept, raises the floor to the accepted generation.
-    /// This keeps matches from a prior query from flickering in.
-    min_generation: usize,
+    /// The stale-result fence: `poll` accepts only a snapshot the daemon published after receiving every request counted
+    /// here (see `FuzzyFileMatcherDaemon::sent`).
+    min_answered: usize,
     /// The query the current `results` were computed for was replaced and the matcher has not answered yet.
     /// The old list stays drawn (no flicker) but is not accepted from.
     results_stale: bool,
@@ -161,6 +200,8 @@ pub struct FileSearchState {
     /// The current results are a direct folder listing outside the workspace, not the matcher's.
     /// While set, `poll` leaves them alone and the daemon is not queried.
     outside: bool,
+    /// The outside folder last listed, reused while the query stays in it.
+    outside_listing: Option<OutsideListing>,
 }
 
 impl FileSearchState {
@@ -176,11 +217,12 @@ impl FileSearchState {
             selected: 0,
             hovered: None,
             scroll_offset: 0,
-            min_generation: 0,
+            min_answered: 0,
             results_stale: false,
             last_query: None,
             drill_prefix: None,
             outside: false,
+            outside_listing: None,
         }
     }
 
@@ -215,14 +257,15 @@ impl FileSearchState {
     /// Point the daemon (building it if needed) at `query`, optionally restarting the directory walk, then reset dropdown selection and scroll.
     ///
     /// The matcher never filters to directories only: a trailing `/` scopes the query to a folder without hiding that folder's files.
-    fn start_query(&mut self, restart: RestartWalk, query: &str) {
+    fn start_query(&mut self, restart: RestartWalk, query: &str, windows: bool) {
+        let query = &*matcher_needle(query, windows);
         let daemon = self.ensure_daemon();
         if let RestartWalk::Restart { hidden } = restart {
             daemon.restart_walk(hidden);
         }
         daemon.set_query(query, false);
-        // Advance the stale-result fence past the prior query (see `min_generation`).
-        self.min_generation += 1;
+        // Only an answer to this query is accepted from here on (see `min_answered`).
+        self.min_answered = daemon.sent();
         // A different query (or a restarted walk) makes the list on screen the previous answer
         if self.last_query.as_deref() != Some(query)
             || matches!(restart, RestartWalk::Restart { .. })
@@ -296,6 +339,16 @@ impl FileSearchState {
 
     /// [`Self::update_context`] with the outside-workspace listing switch passed in.
     pub(crate) fn update_context_with(&mut self, text: &str, cursor: usize, outside_enabled: bool) {
+        self.update_context_for(text, cursor, outside_enabled, cfg!(windows));
+    }
+
+    fn update_context_for(
+        &mut self,
+        text: &str,
+        cursor: usize,
+        outside_enabled: bool,
+        windows: bool,
+    ) {
         let new_ctx = context::detect_with_drill(text, cursor, self.drill_prefix.as_deref());
 
         // An outside folder (`@~/`, `@/`, `@../`) is listed directly, so the workspace matcher is left alone
@@ -305,17 +358,18 @@ impl FileSearchState {
         {
             let home = fuigo_dirs::home_dir();
             self.results = FuzzyMatcherDaemonResults {
-                topk: Arc::from(list_outside(
+                topk: Arc::from(list_outside_cached(
                     &self.root,
                     home.as_deref(),
                     ctx.matcher_query(),
                     ctx.is_hidden_mode(),
+                    &mut self.outside_listing,
                 )),
                 num_items: 0,
                 status: Default::default(),
-                generation: self.min_generation,
+                generation: 0,
+                answered: 0,
             };
-            self.min_generation += 1;
             self.outside = true;
             self.results_stale = false;
             self.last_query = None;
@@ -327,6 +381,8 @@ impl FileSearchState {
         }
         // Coming back from an outside listing is a fresh entry into the workspace matcher
         let was_outside = std::mem::take(&mut self.outside);
+        // A later visit reads the folder again
+        self.outside_listing = None;
         if was_outside {
             self.context = None;
             self.results = FuzzyMatcherDaemonResults::default();
@@ -342,6 +398,7 @@ impl FileSearchState {
                         hidden: ctx.is_hidden_mode(),
                     },
                     ctx.matcher_query(),
+                    windows,
                 );
             }
             (Some(old), Some(new)) => {
@@ -363,7 +420,7 @@ impl FileSearchState {
                 } else {
                     RestartWalk::Keep
                 };
-                self.start_query(restart, new.matcher_query());
+                self.start_query(restart, new.matcher_query(), windows);
             }
             (Some(_), None) => {
                 // Leaving @-mode: clear results and the drill anchor.
@@ -390,6 +447,8 @@ impl FileSearchState {
         self.results = FuzzyMatcherDaemonResults::default();
         self.results_stale = false;
         self.last_query = None;
+        // A later visit reads the folder again
+        self.outside_listing = None;
     }
 
     // ── Tick / polling ──────────────────────────────────────────────────
@@ -407,13 +466,14 @@ impl FileSearchState {
             return false;
         };
         let results = daemon.get();
+        self.apply(results)
+    }
 
+    /// Take a daemon snapshot if it answers the current query. Returns `true` if the list changed.
+    fn apply(&mut self, results: FuzzyMatcherDaemonResults) -> bool {
         if Arc::ptr_eq(&results.topk, &self.results.topk) {
             // The matcher answered the current query with the very list already shown: it is current
-            if self.results_stale
-                && results.generation >= self.min_generation
-                && results.status.done
-            {
+            if self.results_stale && results.answered >= self.min_answered && results.status.done {
                 self.results_stale = false;
             }
             return false;
@@ -421,9 +481,8 @@ impl FileSearchState {
 
         // Avoid flickering: skip empty intermediate results unless matching is done.
         if !results.topk.is_empty() || results.status.done {
-            // Skip stale generations (e.g., from a previous @-context).
-            if results.generation >= self.min_generation {
-                self.min_generation = results.generation;
+            // Skip answers to earlier queries (e.g., from a previous @-context).
+            if results.answered >= self.min_answered {
                 self.results = results;
                 self.results_stale = false;
                 if !self.results.topk.is_empty() {
@@ -497,6 +556,10 @@ impl FileSearchState {
     /// A directory whose `/`-append matches text already present is committed (dismiss); otherwise the caller drills in and stays open.
     /// The `src` parameter is the full prompt text, needed to detect that no-op `/`-append.
     pub fn try_replace(&self, src: &str) -> Option<FileSearchReplacement> {
+        self.try_replace_for(src, cfg!(windows))
+    }
+
+    fn try_replace_for(&self, src: &str, windows: bool) -> Option<FileSearchReplacement> {
         let ctx = self.context.as_ref()?;
         if self.results_stale {
             return None;
@@ -505,7 +568,7 @@ impl FileSearchState {
 
         // Dir-only contract: this always appends `/`, so it is valid only for a directory chosen in dir mode
         // Enforce it here so a file-selection caller can never emit `some/file.rs/`
-        if !res.is_dir || !ctx.is_dir_mode() {
+        if !res.is_dir || !ctx.is_dir_mode_for(windows) {
             return None;
         }
 
@@ -516,7 +579,10 @@ impl FileSearchState {
         let at_end = range.end == src.len();
 
         // A `/`-append that matches text already present commits the dir and dismisses; otherwise it drills in and stays open
-        let no_op = src.get(range.clone()) == Some(accept_text(&path, false).as_str());
+        let no_op = src
+            .get(range.clone())
+            .and_then(|typed| typed.strip_suffix(|c| context::is_path_separator_for(c, windows)))
+            == Some(path.as_str());
         let text = accept_text(&path, no_op && at_end);
 
         // Cursor sits just past the emitted text (after the trailing `/`).
@@ -548,7 +614,7 @@ impl FileSearchState {
 
     /// Test-only: install a fake context and results snapshot so tests can drive acceptance flows without the background fuzzy daemon.
     ///
-    /// Bumps `min_generation` past the seeded generation so any in-flight real daemon poll is rejected and cannot clobber the seeded state.
+    /// Closes the fence so no in-flight real daemon poll can clobber the seeded state.
     #[cfg(test)]
     pub(crate) fn set_test_state(
         &mut self,
@@ -562,9 +628,10 @@ impl FileSearchState {
             topk: Arc::from(results),
             num_items: 0,
             status: Default::default(),
-            generation: self.min_generation,
+            generation: 0,
+            answered: 0,
         };
-        self.min_generation += 1;
+        self.min_answered = usize::MAX;
         self.results_stale = false;
         self.selected = selected;
     }
@@ -591,6 +658,105 @@ mod tests {
             path: nucleo::Utf32String::from(path),
             is_dir: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn try_replace_commits_a_backslash_directory_on_windows() {
+        let mut state = FileSearchState::new(Path::new("."));
+        let src = "@src\\";
+        let ctx = context::detect(src, src.len()).expect("context");
+        state.set_test_state(ctx, vec![dir_result("src")], 0);
+        let r = state.try_replace_for(src, true).expect("replacement");
+        assert!(r.dismiss);
+        assert_eq!(r.text, "src/ ");
+        assert!(state.try_replace_for(src, false).is_none());
+    }
+
+    #[test]
+    fn clearing_the_context_reads_an_outside_folder_again() {
+        let (root, outside) = outside_fixture();
+        let mut state = FileSearchState::new(root.path());
+        let text = format!("@{}/", outside.path().display());
+        state.update_context_with(&text, text.len(), true);
+        let before = state.result_count();
+        state.clear_context();
+        std::fs::write(outside.path().join("later.txt"), "x").unwrap();
+        state.update_context_with(&text, text.len(), true);
+        assert_eq!(state.result_count(), before + 1);
+    }
+
+    /// A snapshot the daemon published before it received the latest query is refused, however high its generation.
+    #[test]
+    fn a_snapshot_from_before_the_latest_query_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut state = FileSearchState::new(dir.path());
+        state.update_context("@alpha", 6);
+        state.update_context("@alphab", 7);
+        let sent = state.daemon.as_ref().expect("daemon").sent();
+        let snapshot = |answered, name| FuzzyMatcherDaemonResults {
+            topk: Arc::from(vec![dir_result(name)]),
+            num_items: 1,
+            status: Default::default(),
+            generation: 1000,
+            answered,
+        };
+        assert!(!state.apply(snapshot(sent - 1, "stale")));
+        assert!(state.apply(snapshot(sent, "current")));
+    }
+
+    #[test]
+    fn a_query_takes_backslashes_on_windows() {
+        assert_eq!(matcher_needle("src/foo/", true), "src\\foo\\");
+        assert_eq!(matcher_needle("src/foo/", false), "src/foo/");
+    }
+
+    /// Poll until the matcher has finished answering the current query.
+    fn settle(state: &mut FileSearchState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            state.poll();
+            if !state.results_stale && state.results.status.done {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "no answer in time");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_windows_folder_drills_in_after_either_separator() {
+        // The walker reports paths with the native separator. These names give the Windows form everywhere:
+        // nested folders on Windows, flat names holding a `\` elsewhere
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::create_dir(dir.path().join("src\\foo")).unwrap();
+        std::fs::write(dir.path().join("src\\foo\\a.rs"), "").unwrap();
+        for typed in ["@src\\", "@src/"] {
+            let mut state = FileSearchState::new(dir.path());
+            state.update_context_for(typed, typed.len(), false, true);
+            settle(&mut state);
+            state.selected = state
+                .results
+                .topk
+                .iter()
+                .position(|m| m.is_dir && m.path.to_string() == "src\\foo")
+                .unwrap_or_else(|| panic!("{typed}: folder not listed"));
+
+            let r = state.try_replace_for(typed, true).expect("replacement");
+            assert!(!r.dismiss);
+            let mut text = typed.to_owned();
+            text.replace_range(r.range.clone(), &r.text);
+            state.update_context_for(&text, r.cursor, false, true);
+            settle(&mut state);
+            assert!(
+                state
+                    .results
+                    .topk
+                    .iter()
+                    .any(|m| m.path.to_string() == "src\\foo\\a.rs"),
+                "{text}: empty folder listing"
+            );
         }
     }
 
@@ -709,6 +875,42 @@ mod tests {
         );
     }
 
+    /// Typing a name in the same folder filters the entries already read; the folder is not read again.
+    #[test]
+    fn outside_listing_reads_a_folder_once_while_the_name_is_typed() {
+        let (root, outside) = outside_fixture();
+        let q = format!("{}/", outside.path().display());
+        let mut cache = None;
+        assert_eq!(
+            list_outside_cached(root.path(), None, &q, false, &mut cache).len(),
+            2
+        );
+        std::fs::write(outside.path().join("new.md"), "x").unwrap();
+        let typed = format!("{q}n");
+        assert_eq!(
+            names(&list_outside_cached(
+                root.path(),
+                None,
+                &typed,
+                false,
+                &mut cache
+            )),
+            [format!("{q}notes.md")]
+        );
+        // Another folder is read fresh.
+        let docs = format!("{q}docs/");
+        assert_eq!(
+            names(&list_outside_cached(
+                root.path(),
+                None,
+                &docs,
+                false,
+                &mut cache
+            )),
+            [format!("{docs}a.md")]
+        );
+    }
+
     #[test]
     fn outside_listing_resolves_home_and_parent_prefixes() {
         let (root, outside) = outside_fixture();
@@ -738,6 +940,42 @@ mod tests {
         // Leaving the outside path returns to the workspace matcher
         state.update_context_with("@al", 3, true);
         assert!(state.daemon_is_built());
+    }
+
+    /// Closing the picker and opening it again reads the folder again.
+    #[test]
+    fn reopening_the_picker_reads_an_outside_folder_again() {
+        let (root, outside) = outside_fixture();
+        let mut state = FileSearchState::new(root.path());
+        let text = format!("@{}/", outside.path().display());
+        state.update_context_with(&text, text.len(), true);
+        assert_eq!(state.result_count(), 2);
+        state.clear_context();
+        std::fs::write(outside.path().join("later.md"), "x").unwrap();
+        state.update_context_with(&text, text.len(), true);
+        assert_eq!(state.result_count(), 3);
+    }
+
+    /// Browsing an outside folder must not leave the workspace picker blank when the user comes back to a bare `@`.
+    #[test]
+    fn bare_at_after_outside_browsing_still_lists_the_workspace() {
+        let (root, outside) = outside_fixture();
+        std::fs::write(root.path().join("inrepo.txt"), "r").unwrap();
+        let mut state = FileSearchState::new(root.path());
+        let text = format!("@{}/", outside.path().display());
+        for _ in 0..8 {
+            state.update_context_with(&text, text.len(), true);
+        }
+        state.update_context_with("@", 1, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.result_count() == 0 {
+            state.poll();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bare @ stayed blank after outside browsing"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// `at_picker_outside_workspace = false`: the same path is handed to the workspace matcher, exactly as before the setting existed.

@@ -744,7 +744,7 @@ fn anything_parked_in_the_overlay_keeps_an_esc_route_to_the_dashboard() {
     }
 }
 
-/// R-415: a saved side tab must not turn the parked card's Esc and Left into a dead end.
+/// A saved side tab must not turn the parked card's Esc and Left into a dead end.
 #[test]
 fn r415_a_saved_side_tab_keeps_the_parked_card_esc_route_to_the_dashboard() {
     for (label, setup) in [

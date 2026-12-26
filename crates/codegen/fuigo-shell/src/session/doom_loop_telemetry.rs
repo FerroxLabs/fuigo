@@ -33,6 +33,10 @@ pub(crate) struct DoomLoopTurnTally {
     pub(crate) attempts: u32,
     /// Whether any response this turn was accepted with confident signals.
     pub(crate) accepted_after_budget: bool,
+    /// Tool calls in a row this turn that could not run (unreadable arguments or an unknown tool); a call that parses resets it.
+    pub(crate) broken_tool_calls: u32,
+    /// The reply being run had a call that parsed.
+    pub(crate) parsed_tool_call: bool,
     /// Tightest raw trigger label observed this turn.
     pub(crate) top_trigger: Option<String>,
     recovery_attempts_by_request: HashMap<String, u32>,

@@ -2,6 +2,7 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span, Text};
 
 use super::TOOL_HEADER_RANGE;
+use super::read::failure_reason;
 use crate::appearance::AppearanceConfig;
 use crate::render::line_utils::truncate_str;
 use crate::scrollback::block::BlockContent;
@@ -112,15 +113,28 @@ impl WebFetchToolCallBlock {
         };
 
         let prefix = "Fetch ";
+        let failed = self
+            .error
+            .as_deref()
+            .map(|error| format!(" (failed: {})", failure_reason(error)));
         let display_url = match max_width {
-            Some(w) => truncate_str(&self.url, w.saturating_sub(prefix.len())),
+            Some(w) => {
+                let reserved = failed.as_ref().map_or(0, |f| f.len().min(w / 3));
+                truncate_str(&self.url, w.saturating_sub(prefix.len() + reserved))
+            }
             None => self.url.clone(),
         };
 
-        Line::from(vec![
+        let mut spans = vec![
             Span::styled(prefix, bold_style),
             Span::styled(display_url, url_style),
-        ])
+        ];
+        spans.extend(failed.map(|f| Span::styled(f, theme.muted())));
+        let line = Line::from(spans);
+        match max_width {
+            Some(w) => crate::render::line_utils::truncate_line(line, w),
+            None => line,
+        }
     }
 
     /// Header line with only the URL span selectable (exclude "Fetch " prefix).

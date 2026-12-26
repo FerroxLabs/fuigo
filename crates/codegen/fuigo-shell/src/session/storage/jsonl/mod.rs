@@ -1131,7 +1131,7 @@ impl JsonlStorageAdapter {
         if matches!(durability, AppendDurability::Durable) {
             // A durable update is a turn boundary (turn completed, activation): flush the chat history it describes
             // with it, one flush per boundary and none per message, so a power loss cannot leave a durable boundary over
-            // chat lines that never reached the disk (audit S12-F5). Best effort: the update itself is committed.
+            // chat lines that never reached the disk. Best effort: the update itself is committed.
             if let Err(error) = Self::sync_file_path_durable(w, self.chat_file(info)).await
                 && error.kind() != io::ErrorKind::NotFound
             {
@@ -1302,14 +1302,22 @@ impl JsonlStorageAdapter {
             }
             Err(error) => return Err(error),
         };
-        let mut entries: Vec<_> = std::fs::read_dir(&workflows_dir)?
+        // Only real, uncleared run folders count towards the cap. symlink_metadata never reports a link as a dir or file.
+        let mut run_dirs: Vec<_> = std::fs::read_dir(&workflows_dir)?
             .filter_map(Result::ok)
-            .take(MAX_RESTORED_WORKFLOW_RUNS.saturating_add(1))
+            .map(|entry| entry.path())
+            .filter(|run_dir| {
+                std::fs::symlink_metadata(run_dir).is_ok_and(|meta| meta.is_dir())
+                    && !std::fs::symlink_metadata(run_dir.join("cleared"))
+                        .is_ok_and(|meta| meta.is_file())
+            })
             .collect();
-        let entries_truncated = entries.len() > MAX_RESTORED_WORKFLOW_RUNS;
-        entries.sort_by_key(|entry| entry.file_name());
-        entries.truncate(MAX_RESTORED_WORKFLOW_RUNS);
-        if entries_truncated {
+        run_dirs.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
+        let truncated = run_dirs.len() > MAX_RESTORED_WORKFLOW_RUNS;
+        run_dirs.truncate(MAX_RESTORED_WORKFLOW_RUNS);
+        // Callers get the kept runs in ascending name order.
+        run_dirs.reverse();
+        if truncated {
             tracing::warn!(
                 path = %workflows_dir.display(),
                 limit = MAX_RESTORED_WORKFLOW_RUNS,
@@ -1317,19 +1325,7 @@ impl JsonlStorageAdapter {
             );
         }
         let mut restored = Vec::new();
-        for entry in entries {
-            let run_dir = entry.path();
-            let Ok(run_meta) = std::fs::symlink_metadata(&run_dir) else {
-                continue;
-            };
-            if run_meta.file_type().is_symlink() || !run_meta.is_dir() {
-                continue;
-            }
-            if std::fs::symlink_metadata(run_dir.join("cleared"))
-                .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
-            {
-                continue;
-            }
+        for run_dir in run_dirs {
             let manifest_path = run_dir.join("state.json");
             let manifest = match read_bounded_nofollow(&manifest_path, MAX_WORKFLOW_MANIFEST_BYTES)
                 .and_then(|bytes| {
@@ -1535,7 +1531,7 @@ impl JsonlStorageAdapter {
             if line.is_empty() {
                 continue;
             }
-            // S2 (Fable r2 #6): a record the at-rest layer withheld is a known placeholder, not corruption: it is
+            // S2: a record the at-rest layer withheld is a known placeholder, not corruption: it is
             // dropped without a skipped-line report or a quarantine copy.
             if line == fuigo_secrets::at_rest::WITHHELD_MARKER.as_bytes() || line == b"{}" {
                 tracing::debug!(
@@ -1630,11 +1626,11 @@ impl JsonlStorageAdapter {
         }
         Ok((items, skipped_lines))
     }
-    /// R-119 (2): queue a model pin for a session that has no summary yet; the first summary write after it appears lands it.
+    /// Queue a model pin for a session that has no summary yet; the first summary write after it appears lands it.
     pub(crate) fn hold_model_pin(&self, info: &Info, pinned: bool) {
         summary_defer::hold_pin(&self.session_dir(info), pinned);
     }
-    /// R-132: queue the session's switch origin the same way as [`Self::hold_model_pin`].
+    /// Queue the session's switch origin the same way as [`Self::hold_model_pin`].
     pub(crate) fn hold_auto_window(&self, info: &Info, auto: bool) {
         summary_defer::hold_auto_window(&self.session_dir(info), auto);
     }
@@ -2407,7 +2403,7 @@ impl StorageAdapter for JsonlStorageAdapter {
         {
             chat_history = recovered.history;
             // The same repair the normal reader applies: an invalid image appended after the compaction must not
-            // reject every request of the resumed run (audit S12-F4).
+            // reject every request of the resumed run.
             strip_invalid_images(&mut chat_history);
             skipped_chat_lines = recovered.skipped_lines;
         }
@@ -2637,7 +2633,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                             "rewind_points.jsonl was rewritten by another process since the rewind changed it",
                         ));
                     };
-                    // R-65 (1): the files the rewind wrote stay written, so the rows put back record what it left.
+                    // The files the rewind wrote stay written, so the rows put back record what it left.
                     let mut restored = fuigo_workspace::session::file_state::note_rewound_in_bytes(
                         undo.previous.as_deref().unwrap_or_default(),
                         &undo.rewound,

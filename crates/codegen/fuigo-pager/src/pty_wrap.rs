@@ -17,7 +17,7 @@ use crate::theme::system_appearance::SystemAppearance;
 use crate::wrap_filter::Osc52Filter;
 use crate::wrap_restore::ModeTracker;
 
-/// Queued PTY-input chunks before senders block (stdin) or drop (host-image frames); bounds memory (audit S9-F5).
+/// Queued PTY-input chunks before senders block (stdin) or drop (host-image frames); bounds memory.
 const WRITE_QUEUE_BOUND: usize = 64;
 
 /// Sets the OSC 52 sink markers and, when known, the local appearance (`LC_*` survives SSH).
@@ -195,7 +195,7 @@ pub(crate) fn run_wrapped_command(program: &str, args: &[String]) -> Result<i32>
             .with_wrap_image_handler(move |ticket| {
                 let tx = write_tx.clone();
                 std::thread::spawn(move || {
-                    // The ticket ends the filter's in-flight state when this worker is done (audit S9-F5)
+                    // The ticket ends the filter's in-flight state when this worker is done
                     let _ticket = ticket;
                     // No trailing newline: the frame pastes, it never submits
                     let bytes = crate::wrap_filter::host_clipboard_image_frame();
@@ -526,7 +526,7 @@ mod p120_tests {
             "control: the wrapper's own variables stay"
         );
     }
-    /// P120 (Astra r3 #4): a secret that only the builder's own base environment holds (on Windows, the registry
+    /// P120: a secret that only the builder's own base environment holds (on Windows, the registry
     /// environment `CommandBuilder::new` loads) is removed too.
     #[test]
     fn p120_wrapped_program_loses_secrets_only_the_builder_holds() {

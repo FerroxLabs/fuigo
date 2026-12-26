@@ -567,8 +567,8 @@ fn pin_exists(source: &Path, worktree_id: &str) -> Result<bool> {
 /// through this same gate instead of growing a weaker sibling of it.
 pub(super) fn delete_pin_ref_gated(source: &Path, worktree_id: &str) -> Result<()> {
     let pin = pin_ref_for(worktree_id)?;
-    let out = crate::git::checkout::git_command_judged(source)?
-        .args(["update-ref", "-d", &pin])
+    let out = fuigo_tty_utils::git_command_delete_refs_in(source, &[&pin])?
+        .args(["-d", &pin])
         .output()
         .with_context(|| format!("git update-ref -d {pin} in {}", source.display()))?;
     if !out.status.success() {

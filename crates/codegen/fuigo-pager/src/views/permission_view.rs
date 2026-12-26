@@ -158,7 +158,7 @@ pub struct PermissionViewState {
     pub auto_review: Option<String>,
 
     /// What the last frame painted: each option row on the screen, with the whole text it grants or refuses and the row it
-    /// was painted on (from the card's top). Only these can be chosen or clicked (W-SEC-17, R-319). Written by [`render_permission_view`] alone, so every screen that draws the card reports it.
+    /// was painted on (from the card's top). Only these can be chosen or clicked (W-SEC-17). Written by [`render_permission_view`] alone, so every screen that draws the card reports it.
     pub painted_rows: Vec<(usize, String, u16)>,
 
     /// The always-allow pattern in the editor, to size its rows.
@@ -3222,7 +3222,7 @@ mod tests {
         }
     }
 
-    /// P181 (Grok round): the label, title, command and description come from the tool call, and U+2028/U+2029 are
+    /// P181: the label, title, command and description come from the tool call, and U+2028/U+2029 are
     /// painted by ratatui, so every one of them goes through the shared filter before it reaches the buffer.
     #[test]
     fn permission_text_never_paints_an_unsafe_character() {

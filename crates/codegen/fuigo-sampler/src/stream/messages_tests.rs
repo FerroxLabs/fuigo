@@ -1440,3 +1440,103 @@ async fn streamed_blocks_round_trip_unchanged_into_the_next_request() {
     assert_eq!(blocks[2]["thinking"], "second");
     assert_eq!(blocks[2]["signature"], "s2");
 }
+
+fn failed_kind(evs: &[SamplingEvent]) -> crate::events::SamplingErrorKind {
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SamplingEvent::Completed { .. })),
+        "a cut stream completed: {evs:?}"
+    );
+    match evs.last().unwrap() {
+        SamplingEvent::Failed { error, .. } => error.kind,
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+/// A body that ends before its stop reason is a cut stream, not an answer; `Http` is the retryable transport kind.
+#[tokio::test]
+async fn eof_before_message_stop_is_a_retryable_failure() {
+    let raw = stream::iter(vec![
+        Ok(message_start()),
+        Ok(text_block_start(0)),
+        Ok(text_delta(0, "partial")),
+        Ok(block_stop(0)),
+    ])
+    .boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    assert_eq!(failed_kind(&evs), crate::events::SamplingErrorKind::Http);
+}
+
+/// A stop reason seen and every block closed: a missing `message_stop` (dropped by the SSE parser at EOF) is still a finished answer.
+#[tokio::test]
+async fn eof_after_stop_reason_without_message_stop_completes() {
+    let raw = stream::iter(vec![
+        Ok(message_start()),
+        Ok(text_block_start(0)),
+        Ok(text_delta(0, "done")),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+    ])
+    .boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    assert!(
+        matches!(evs.last(), Some(SamplingEvent::Completed { .. })),
+        "{evs:?}"
+    );
+}
+
+/// A tool_use block still open at EOF must never be dropped silently.
+#[tokio::test]
+async fn eof_with_an_open_block_is_a_retryable_failure() {
+    let raw = stream::iter(vec![
+        Ok(message_start()),
+        Ok(text_block_start(0)),
+        Ok(text_delta(0, "cut mid-block")),
+    ])
+    .boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    assert_eq!(failed_kind(&evs), crate::events::SamplingErrorKind::Http);
+}
+
+/// `message_stop` with a block never closed is still incomplete.
+#[tokio::test]
+async fn message_stop_with_an_open_block_is_a_retryable_failure() {
+    let raw = stream::iter(vec![
+        Ok(message_start()),
+        Ok(text_block_start(0)),
+        Ok(text_delta(0, "never closed")),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ])
+    .boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    assert_eq!(failed_kind(&evs), crate::events::SamplingErrorKind::Http);
+}
+
+/// A server that holds the body open after `message_stop` must not turn a finished answer into an idle timeout.
+#[tokio::test(start_paused = true)]
+async fn message_stop_ends_the_stream_even_if_the_body_stays_open() {
+    let raw = stream::iter(vec![
+        Ok(message_start()),
+        Ok(text_block_start(0)),
+        Ok(text_delta(0, "done")),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ])
+    .chain(stream::pending())
+    .boxed();
+    let evs = collect(stream_messages(
+        raw,
+        None,
+        rid(),
+        Duration::from_millis(100),
+    ))
+    .await;
+    match evs.last().unwrap() {
+        SamplingEvent::Completed { response, .. } => {
+            assert_eq!(response.assistant().unwrap().content.as_ref(), "done");
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}

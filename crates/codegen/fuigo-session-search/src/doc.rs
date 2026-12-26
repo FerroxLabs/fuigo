@@ -71,7 +71,7 @@ pub(crate) fn upsert_unless_unchanged(
 
 /// The title is hashed alongside the content so a rename is not deduped away by an unchanged transcript.
 pub(crate) fn build_session_doc(session: &IndexableSession, content: String) -> SessionDoc {
-    // S2 (Astra r2 N1): the index is a new file under the sessions root, and extraction joins chunks that were scrubbed
+    // S2: the index is a new file under the sessions root, and extraction joins chunks that were scrubbed
     // one by one (or comes from a legacy transcript), so the assembled text goes through the at-rest layer before it is
     // hashed and bound.
     let title = crate::fts::at_rest_text(&session.title);

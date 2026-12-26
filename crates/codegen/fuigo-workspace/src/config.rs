@@ -849,6 +849,9 @@ pub struct WorkspaceConfig {
     /// The folder's per-command shell sandbox; `None` on hosts that do not sandbox commands (the
     /// CLI, the remote sandbox server). The session factory must carry its launch hook.
     pub sandbox: Option<Arc<crate::sandbox::WorkspaceSandbox>>,
+    /// The session's `[shell_environment_policy]`, which the language servers and the content search start under, as the
+    /// shell tool's commands do. `None` is the default policy (the standalone server has no config to read it from).
+    pub env_policy: Option<fuigo_tools::util::ShellEnvironmentPolicy>,
 }
 /// Metadata a tool server announces so hub consumers can identify and route to it.
 /// Re-export of the protocol crate's single catalog of well-known registration-metadata keys; every field is optional and independently sourced.
@@ -898,6 +901,7 @@ impl WorkspaceConfig {
             confine_fs_to_workspace_root: false,
             bind_mcp: None,
             sandbox: None,
+            env_policy: None,
             status_config,
         }
     }
@@ -939,7 +943,7 @@ impl AgentSessionConfig {
     }
 }
 /// WARNING: `tool_config` is redacted from `Debug` output because `ToolServerConfig.tools[*].params` may contain credentials.
-/// `extra_env` prints by name only (P70a, Astra r4): users put API keys there.
+/// `extra_env` prints by name only: users put API keys there.
 impl std::fmt::Debug for AgentSessionConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentSessionConfig")
@@ -1260,7 +1264,7 @@ mod tests {
 
 #[cfg(test)]
 mod p70a_redacted_debug {
-    /// P70a (Astra r4): a child session's `extra_env` values never reach a `{:?}`; the names still print.
+    /// P70a: a child session's `extra_env` values never reach a `{:?}`; the names still print.
     #[test]
     fn agent_session_config_debug_prints_extra_env_names_only() {
         let mut config = super::AgentSessionConfig::new("p70a-child");

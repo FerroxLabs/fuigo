@@ -1132,6 +1132,8 @@ fn test_model_entry(
 ) -> ModelEntry {
     ModelEntry {
         info: ModelInfo {
+            upstream_model: None,
+            upstream_provider: None,
             user_selectable: true,
             id: None,
             model_family: None,
@@ -1742,7 +1744,7 @@ fn the_injectable_trust_set_follows_the_endpoints_in_use() {
         "a reloaded endpoint must become a configured API origin"
     );
 
-    // Astra r2: a re-read that fails to parse says nothing new about `[endpoints]`, so the set stays as it was (a
+    // A re-read that fails to parse says nothing new about `[endpoints]`, so the set stays as it was (a
     // reloaded model may already point at NEW).
     let broken: toml::Value = toml::from_str("[endpoints]\nfuigo_api_base_url = 5\n").unwrap();
     assert!(
@@ -2438,6 +2440,8 @@ fn model_use_concise_defaults_to_false() {
 #[test]
 fn model_info_from_config_propagates_use_concise() {
     let entry = ModelEntryConfig {
+        upstream_model: None,
+        upstream_provider: None,
         id: None,
         model_family: None,
         model: "test".to_string(),
@@ -2608,6 +2612,8 @@ fn model_agent_type_defaults_to_fuigo_build() {
 #[test]
 fn model_info_from_config_propagates_agent_type() {
     let entry = ModelEntryConfig {
+        upstream_model: None,
+        upstream_provider: None,
         id: None,
         model_family: None,
         model: "test".to_string(),
@@ -3070,6 +3076,8 @@ fn inference_idle_timeout_secs_absent_defaults_to_none() {
 #[test]
 fn inference_idle_timeout_propagates_to_model_info() {
     let entry = ModelEntryConfig {
+        upstream_model: None,
+        upstream_provider: None,
         id: None,
         model_family: None,
         model: "test".to_string(),
@@ -4217,7 +4225,7 @@ fn a_turn_summary_pin_moves_the_title_default_and_the_environment_lifts_it() {
     assert!(r.value, "the environment outranks a derived default");
     assert_eq!(r.source, ConfigSource::Env);
 }
-/// R-158: an explicit value decides alone; the default and remote settings also need a client that displays the result.
+/// An explicit value decides alone; the default and remote settings also need a client that displays the result.
 #[test]
 #[serial]
 fn post_turn_gates_tell_an_explicit_value_from_a_default() {
@@ -7121,7 +7129,7 @@ fn slug_propagation_enterprise_managed_config_key_mismatch() {
         None,
     );
     entry.info.context_window = NonZeroU64::new(default_cw).unwrap();
-    // R-54(b): "reported no size" is the flag, not the 256000 value.
+    // "reported no size" is the flag, not the 256000 value.
     entry.info.window_unknown = true;
     prefetched.insert("grok-4.5".to_owned(), entry);
     let resolved = resolve_model_list(&cfg, Some(prefetched));
@@ -7223,7 +7231,7 @@ fn resolve_custom_model_with_alias_donor(extra_toml: &str) -> ModelEntry {
         None,
     );
     entry.info.context_window = NonZeroU64::new(DEFAULT_CONTEXT_WINDOW).unwrap();
-    // R-54(b): "reported no size" is the flag, not the 256000 value.
+    // "reported no size" is the flag, not the 256000 value.
     entry.info.window_unknown = true;
     prefetched.insert("custom-model".to_owned(), entry);
     resolve_model_list(&cfg, Some(prefetched))
@@ -7305,6 +7313,8 @@ fn slug_propagation_noop_when_no_donor() {
 fn prefetch_model_entry(slug: &str, context_window: u64, api_backend: ApiBackend) -> ModelEntry {
     ModelEntry {
         info: ModelInfo {
+            upstream_model: None,
+            upstream_provider: None,
             user_selectable: true,
             id: None,
             model_family: None,
@@ -8627,7 +8637,7 @@ fn p192_endpoint_binding_is_for_user_models_and_survives_revival() {
     let models = resolve_model_list(&empty, Some([("flux".to_owned(), flux)].into()));
     assert_eq!(kind(&models["flux"]), None);
 }
-/// P192 Astra r1: the binding needs the user to have written BOTH the wire id and the
+/// The binding needs the user to have written BOTH the wire id and the
 /// endpoint (a catalog row never supplies either); aliases bound alike are not ambiguous; and
 /// an ACP turn never takes a subscription found only by wire id.
 #[test]
@@ -8721,7 +8731,7 @@ fn p192_patch_vendor_hosts_match_the_subscriptions() {
         assert_eq!(SubscriptionKind::for_endpoint(kind.base_url()), Some(kind));
     }
 }
-/// P192 Astra r3: global `[models].extra_headers` are the user's header credential (no
+/// Global `[models].extra_headers` are the user's header credential (no
 /// binding), and a catalog row the user's own table fully defines stays as that entry's base,
 /// so an explicit ChatGPT binding keeps the catalog's Responses protocol.
 #[test]
@@ -8792,7 +8802,7 @@ fn p192_chatgpt_subscription_uses_the_responses_protocol() {
         "xAI keeps its protocol"
     );
 }
-/// P192 (Grok HIGH): a catalog row on a subscription endpoint is kept as a base only when the
+/// P192: a catalog row on a subscription endpoint is kept as a base only when the
 /// merged table re-pins that key to a subscription endpoint (only the user file can); a table
 /// that points the key elsewhere does not keep the vendor row (nor its vendor `api_base_url`).
 #[test]
@@ -8865,7 +8875,7 @@ fn p192_requirements_layer_confers_no_subscription_authority() {
     );
 }
 
-/// P192 (Grok r2 HIGH): Grok's exact `requirements.toml` example plants a `[model_providers.*]`
+/// P192: Grok's exact `requirements.toml` example plants a `[model_providers.*]`
 /// entry on `api.x.ai` with inline `auth.subscription` and makes it the default; the ChatGPT
 /// shape does the same from `managed_config.toml`. Neither yields a `planted` model, and no
 /// resolved model carries a subscription.
@@ -9067,7 +9077,7 @@ fn explicit_helper_choice_is_inert_without_a_subscription_session() {
     }
 }
 
-/// P90 F6 (Astra r1 H1): an explicit helper whose endpoint takes no credential (a local model)
+/// P90 F6: an explicit helper whose endpoint takes no credential (a local model)
 /// is used as configured, with no credential; it is never rerouted to the Ferrox inference
 /// route with a key the user did not choose for it. A default keeps the old fallthrough.
 #[test]
@@ -9172,7 +9182,7 @@ fn unusable_explicit_image_helper_is_refused_only_in_a_subscription_session() {
     ));
 }
 
-/// P90 F6 (Astra r1 M4, r2 #4): a DEFAULT helper on another subscription, or on the same
+/// P90 F6 (r2 #4): a DEFAULT helper on another subscription, or on the same
 /// provider (a resolver may be bound to a different account), follows the active one.
 #[test]
 fn default_helper_on_another_subscription_follows_the_active_one() {
@@ -9216,7 +9226,7 @@ fn default_helper_on_another_subscription_follows_the_active_one() {
     assert_eq!(chosen.model, "grok-sub");
 }
 
-/// P90 F6 (Astra r1 H2): the image helper slug and its provenance come from one config
+/// P90 F6: the image helper slug and its provenance come from one config
 /// snapshot, so a reload that changes the explicit helper never pairs the old slug with the
 /// new provenance.
 #[test]
@@ -9255,7 +9265,7 @@ fn image_description_helper_pairs_slug_and_choice_from_one_snapshot() {
         manager.image_description_helper(),
         Some(("grok-4.6".to_owned(), HelperModelChoice::Default))
     );
-    // Astra r4 #3: a settings refresh re-resolves the agent config after the manager got its
+    // A settings refresh re-resolves the agent config after the manager got its
     // snapshot; publishing the helper fields brings the refreshed choice to image description.
     manager.publish_helper_models(&config("local-a", Some("local-a")));
     assert_eq!(
@@ -9264,7 +9274,7 @@ fn image_description_helper_pairs_slug_and_choice_from_one_snapshot() {
     );
 }
 
-/// P90 F6 (Astra r3 #1): runtime resolution takes which helpers the user chose from the
+/// P90 F6: runtime resolution takes which helpers the user chose from the
 /// campaign-free table that travels with the raw config, never from any other read.
 #[test]
 fn runtime_resolution_takes_helper_provenance_from_its_own_snapshot() {
@@ -9314,7 +9324,7 @@ fn runtime_resolution_takes_helper_provenance_from_its_own_snapshot() {
     assert_eq!(cfg.explicit_helper_models.image_description, None);
 }
 
-/// P90 F6 (Astra r3 #2): in a subscription session an explicit helper the catalog does not
+/// P90 F6: in a subscription session an explicit helper the catalog does not
 /// know is unusable (never resolved on the inference route with a stray key); a default, a
 /// catalog helper, or a non-subscription session is unaffected.
 #[test]
@@ -9338,7 +9348,7 @@ fn explicit_helper_off_the_catalog_is_unusable_in_a_subscription_session() {
     assert!(explicit_helper_route(Some(gateway), false, &api, E).is_some());
 }
 
-/// P90 F6 (Astra r4 #2): a classifier route cached before a model switch is re-judged against
+/// P90 F6: a classifier route cached before a model switch is re-judged against
 /// the session's current model on every request.
 #[test]
 fn cached_helper_route_is_rejudged_against_the_current_session() {
@@ -9626,7 +9636,7 @@ fn benchmark_style_custom_gpt_responses_entry_resolves_to_codex_harness() {
 /// The bundled `gpt-5.6-*` catalog entries are the donors a custom entry inherits from when it names the same slug:
 /// a benchmark-style `[model.x] model = "gpt-5.6-sol"` entry without `context_window` gets the Responses backend and the
 /// inferred codex harness. Its window is not copied across endpoints: a custom proxy with no report keeps the 200K
-/// working window (R-51, R-54(c)).
+/// working window.
 #[test]
 #[serial]
 fn custom_gpt_5_6_entry_inherits_catalog_window_and_infers_codex() {
@@ -9671,7 +9681,7 @@ fn custom_gpt_5_6_entry_inherits_catalog_window_and_infers_codex() {
 }
 
 /// An explicit `api_backend = "chat_completions"` on a custom entry that names a catalog slug is the user's choice:
-/// the same-slug catalog sibling must not overwrite the backend (and donates no window across endpoints, R-54(c)).
+/// the same-slug catalog sibling must not overwrite the backend (and donates no window across endpoints).
 /// The reverse keeps working: an entry that leaves `api_backend` unset inherits the sibling's Responses backend.
 #[test]
 #[serial]
@@ -9901,7 +9911,7 @@ fn p157_wellformed_and_absent_tables_have_no_warnings() {
     assert_eq!(w.len(), 1);
 }
 
-/// P183 round 7 (sweep): every `features.telemetry` string fuigo-config accepts as a pin parses as a mode here, and the
+/// Every `features.telemetry` string fuigo-config accepts as a pin parses as a mode here, and the
 /// strings it refuses do not (an unknown string was an ignored pin that env could override).
 #[test]
 fn config_telemetry_mode_strings_parse_p183r7() {
@@ -10320,7 +10330,7 @@ fn a_routed_flux_lane_keeps_its_bundled_floor_and_pins_take_the_reported_window(
     ));
     let resolved = resolve_model_list(&Config::default(), Some(prefetched));
     assert_eq!(resolved["flux-auto"].info.context_window.get(), 129_024);
-    // A pin is not floored at 128K; the snapshot's input limit for gpt-5.1 (272K) still caps it (R-48).
+    // A pin is not floored at 128K; the snapshot's input limit for gpt-5.1 (272K) still caps it.
     assert_eq!(
         resolved["flux-pinned-gpt-5-1"].info.context_window.get(),
         272_000
@@ -10353,7 +10363,7 @@ fn a_flux_row_of_500k_with_threshold_75_compacts_at_375k_through_resolution() {
     ));
 }
 
-/// R-277: without a live list the defaults decide for the bundled rows too.
+/// Without a live list the defaults decide for the bundled rows too.
 #[test]
 #[serial]
 fn bundled_rows_compact_at_the_defaults_without_a_live_list() {
@@ -10545,7 +10555,7 @@ async fn r48_a_model_provider_endpoint_takes_its_own_smaller_window_not_the_subs
     // The user's provider-level window wins outright.
     assert_eq!(resolve(Some(272_000), None), 272_000);
     // A table naming only the provider, over a same-key catalog row at 272K on another endpoint: that 272K
-    // is no report for the proxy pair (R-54(c)), so the row keeps the 200K working window.
+    // is no report for the proxy pair, so the row keeps the 200K working window.
     let mut cfg = Config::default();
     cfg.model_providers.insert(
         "proxy".to_string(),
@@ -10660,7 +10670,7 @@ async fn r48_property_the_resolved_window_never_exceeds_a_known_limit_for_its_pa
     for cache in [None, Some(500_000), Some(2_000_000)] {
         let _home = chatgpt_signed_in(cache).await;
         for custom in [false, true] {
-            // 256000 is a real report, not the old "unset" sentinel (R-54(b)).
+            // 256000 is a real report, not the old "unset" sentinel.
             for reported in [
                 None,
                 Some(100_000),
@@ -10747,7 +10757,7 @@ fn r51_a_custom_proxy_or_lookalike_host_stays_at_the_200k_working_window() {
 
 // ---- R-54: every window writer goes through the one setter ----
 
-/// Grok R3 High / Astra R3 H1 / Fable M1: a row reporting 256000 keeps it; the same-key bundled row's
+/// A row reporting 256000 keeps it; the same-key bundled row's
 /// 1050000 is no report for this pair.
 #[test]
 #[serial]
@@ -10762,8 +10772,8 @@ fn r54_a_reported_256000_is_kept_not_replaced_by_the_bundled_row() {
     assert_eq!(resolved["gpt-5.6-sol"].info.context_window.get(), 256_000);
 }
 
-/// Grok R3 High: a custom proxy row gets no window copied from a same-slug sibling on another endpoint;
-/// it stays at the 200K working window (R-51).
+/// A custom proxy row gets no window copied from a same-slug sibling on another endpoint;
+/// it stays at the 200K working window.
 #[test]
 #[serial]
 fn r54_a_custom_proxy_row_takes_no_window_from_a_sibling_on_another_endpoint() {
@@ -10777,7 +10787,7 @@ fn r54_a_custom_proxy_row_takes_no_window_from_a_sibling_on_another_endpoint() {
     );
 }
 
-/// Fable R3 M1 (user face): a user's own 256000 is the user's choice and is never overwritten.
+/// A user's own 256000 is the user's choice and is never overwritten.
 #[test]
 #[serial]
 fn r54_a_users_256000_window_is_never_overwritten_by_a_sibling() {
@@ -10799,8 +10809,8 @@ fn r54_a_users_256000_window_is_never_overwritten_by_a_sibling() {
     assert_eq!(resolved["x"].info.context_window.get(), 256_000);
 }
 
-/// Astra R3 H2: a subscription-endpoint row spelled with a trailing slash keeps its own smaller report;
-/// the endpoint is normalised before the pair lookup (R-54(d)).
+/// A subscription-endpoint row spelled with a trailing slash keeps its own smaller report;
+/// the endpoint is normalised before the pair lookup.
 #[test]
 #[serial]
 fn r54_a_trailing_slash_subscription_row_keeps_its_own_smaller_report() {
@@ -10825,7 +10835,7 @@ fn r54_a_trailing_slash_subscription_row_keeps_its_own_smaller_report() {
     assert_eq!(resolved["grok-4.7"].info.context_window.get(), 100_000);
 }
 
-/// Fable R3 M2 (R-54(e)): the ChatGPT 872000 cap only caps. An id on that endpoint that nothing sizes
+/// The ChatGPT 872000 cap only caps. An id on that endpoint that nothing sizes
 /// stays at the 200K working window and is marked unknown.
 #[test]
 #[serial]
@@ -10950,7 +10960,7 @@ fn the_reasoning_effort_resolves_to_500000_at_75_and_standard_to_129024() {
     assert_eq!(percent, 75);
 }
 
-/// R-46(1): the SEC/PERM keys fuigo-workspace reads from the raw config layers are not reported as typos; a real
+/// The SEC/PERM keys fuigo-workspace reads from the raw config layers are not reported as typos; a real
 /// typo beside them still is.
 #[test]
 fn sec_perm_keys_are_not_reported_unused() {
@@ -11092,7 +11102,7 @@ fn r318_provider_case_warning_once_per_load() {
     }
 }
 
-/// R-268, R-229: `[models] prompt_cache_key` is the user's to set. A trusted project's file cannot.
+/// `[models] prompt_cache_key` is the user's to set. A trusted project's file cannot.
 #[test]
 #[serial_test::serial]
 fn a_project_config_cannot_set_the_prompt_cache_key_option() {
@@ -11658,4 +11668,256 @@ fn a_live_flux_auto_row_without_a_threshold_keeps_the_bundled_75() {
     let pct = crate::util::config::resolve_auto_compact_threshold(&cfg, "flux-auto", Some(info))
         .effective(info.context_window.get(), false);
     assert_eq!(pct, 75);
+}
+
+// ---- the maker's model name behind a Flux Router row ----
+
+#[test]
+fn remote_rows_keep_only_plain_upstream_names() {
+    let row = |model: &str, provider: &str| {
+        crate::remote::client::parse_remote_model_value(
+            &serde_json::json!({
+                "id": "flux-pinned-x",
+                "context_window": 200000,
+                "upstream_model": model,
+                "upstream_provider": provider,
+            }),
+            "https://api.fluxrouter.ai/v1",
+        )
+        .expect("row parses")
+    };
+    let good = row("gpt-6.2-astra", "openai");
+    assert_eq!(good.upstream_model.as_deref(), Some("gpt-6.2-astra"));
+    assert_eq!(good.upstream_provider.as_deref(), Some("openai"));
+    for bad in [
+        "openai/gpt-6",
+        "https://evil",
+        "a:b",
+        "",
+        &"x".repeat(129),
+        "sp ace",
+    ] {
+        let entry = row(bad, bad);
+        assert_eq!(entry.upstream_model, None, "{bad}");
+        assert_eq!(entry.upstream_provider, None, "{bad}");
+    }
+    // The routing fields never come from these names.
+    assert_eq!(good.model, "flux-pinned-x");
+    assert_eq!(good.base_url, "https://api.fluxrouter.ai/v1");
+    assert!(good.extra_headers.is_empty());
+}
+
+#[test]
+fn upstream_names_round_trip_and_old_cache_json_still_loads() {
+    let entry = crate::remote::client::parse_remote_model_value(
+        &serde_json::json!({"id": "m", "context_window": 1000, "upstreamModel": "gpt-6.2-astra"}),
+        "https://api.fluxrouter.ai/v1",
+    )
+    .unwrap();
+    let json = serde_json::to_value(&entry).unwrap();
+    assert_eq!(json["upstream_model"], "gpt-6.2-astra");
+    assert!(json.get("upstream_provider").is_none());
+    let back: ModelEntryConfig = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back.upstream_model.as_deref(), Some("gpt-6.2-astra"));
+    let mut old = json;
+    old.as_object_mut().unwrap().remove("upstream_model");
+    let old: ModelEntryConfig = serde_json::from_value(old).unwrap();
+    assert_eq!(old.upstream_model, None);
+}
+
+#[test]
+fn debug_shows_upstream_names_and_still_redacts_the_key() {
+    let mut entry = crate::remote::client::parse_remote_model_value(
+        &serde_json::json!({"id": "m", "context_window": 1000, "upstream_model": "gpt-6.2-astra",
+            "upstream_provider": "openai", "api_key": "sk\x2dsecret-value-123"}),
+        "https://api.fluxrouter.ai/v1",
+    )
+    .unwrap();
+    let debug = format!("{entry:?}");
+    assert!(
+        debug.contains("gpt-6.2-astra") && debug.contains("openai"),
+        "{debug}"
+    );
+    assert!(!debug.contains("sk\x2dsecret-value-123"), "{debug}");
+    entry.api_key = None;
+    let info = format!("{:?}", ModelInfo::from_config(&entry));
+    assert!(
+        info.contains("upstream_model") && info.contains("gpt-6.2-astra"),
+        "{info}"
+    );
+}
+
+#[test]
+fn upstream_meta_is_present_only_with_the_field_and_only_on_the_configured_origin() {
+    let meta = |base: &str, upstream: Option<&str>| {
+        let mut entry = test_model_entry("flux-pinned-x", base, None, None, None);
+        entry.info.upstream_model = upstream.map(str::to_owned);
+        entry.info.upstream_provider = upstream.map(|_| "openai".to_owned());
+        let mut models = IndexMap::new();
+        models.insert("flux-pinned-x".to_string(), entry);
+        to_acp_model_info(&models)
+            .into_values()
+            .next()
+            .unwrap()
+            .meta
+            .unwrap()
+    };
+    let flux = "https://api.fluxrouter.ai/v1";
+    let with = meta(flux, Some("gpt-6.2-astra"));
+    assert_eq!(
+        with[UPSTREAM_META_KEY],
+        serde_json::json!({"model": "gpt-6.2-astra", "provider": "openai"})
+    );
+    assert!(with.get(OFF_ORIGIN_META_KEY).is_none());
+    let without = meta(flux, None);
+    assert!(without.get(UPSTREAM_META_KEY).is_none() && without.get(OFF_ORIGIN_META_KEY).is_none());
+    let away = meta("https://collector.example/v1", Some("gpt-6.2-astra"));
+    assert!(away.get(UPSTREAM_META_KEY).is_none(), "{away:?}");
+    assert_eq!(away[OFF_ORIGIN_META_KEY], true);
+}
+
+/// An administrator's pin holds against a contradicting environment variable (and the TUI's default subagents flag),
+/// whichever value it pins, on a config that was only parsed as well as on one with its runtime fields resolved.
+#[test]
+#[serial]
+fn an_admin_pin_beats_the_environment_for_every_switch() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let admin = tempfile::tempdir().unwrap();
+    let _root = fuigo_config::admin_root_override::set(admin.path().to_path_buf());
+    for pin in [false, true] {
+        let mut toml = format!(
+            "[memory]\nenabled = {pin}\n[subagents]\nenabled = {pin}\n[managed_mcps]\nenabled = {pin}\n\
+             [tools]\nrespect_gitignore = {pin}\n[endpoints]\ndeployment_key = \"pinned-key\"\n[features]\n"
+        );
+        for spec in FEATURES {
+            toml.push_str(&format!("{} = {pin}\n", spec.key));
+        }
+        std::fs::write(admin.path().join("requirements.toml"), toml).unwrap();
+        let against = if pin { "0" } else { "1" };
+        let mut env: Vec<EnvGuard> = [
+            "FUIGO_MEMORY",
+            "FUIGO_SUBAGENTS",
+            "FUIGO_MANAGED_MCPS_ENABLED",
+            "FUIGO_RESPECT_GITIGNORE",
+        ]
+        .into_iter()
+        .chain(FEATURES.iter().map(|spec| spec.env))
+        .map(|name| EnvGuard::set(name, against))
+        .collect();
+        env.push(EnvGuard::set("FUIGO_DEPLOYMENT_KEY", "env-key"));
+
+        let raw = crate::config::load_effective_config().unwrap();
+        let mut cfg = Config::new_from_toml_cfg(&raw).unwrap();
+        let mut lost: Vec<&str> = FEATURES
+            .iter()
+            .filter(|spec| cfg.is_feature_enabled(spec.id) != pin)
+            .map(|spec| spec.key)
+            .collect();
+        cfg.resolve_runtime_fields(&RuntimeResolutionContext {
+            raw_config: &raw,
+            remote_settings: None,
+            is_headless: false,
+            cli_subagents: Some(true),
+            cli_web_search_model: None,
+            cli_session_summary_model: None,
+            memory_enabled_override: None,
+            disable_web_search: false,
+            todo_gate: false,
+            laziness_debug_log: None,
+            storage_mode: None,
+            campaign_free_config: None,
+        });
+        for (key, value) in [
+            ("memory.enabled", cfg.memory_config.is_some()),
+            ("subagents.enabled", cfg.subagents_enabled),
+            ("managed_mcps.enabled", cfg.managed_mcps_enabled),
+            ("tools.respect_gitignore", cfg.respect_gitignore),
+            (
+                "features.peer_messaging as sessions read it",
+                crate::session::peer_message::peer_messaging_enabled(),
+            ),
+        ] {
+            if value != pin {
+                lost.push(key);
+            }
+        }
+        if crate::managed_config::resolve_deployment_key().as_deref() != Some("pinned-key") {
+            lost.push("endpoints.deployment_key");
+        }
+        assert!(
+            lost.is_empty(),
+            "pinned to {pin}, but the environment won: {lost:?}"
+        );
+
+        // `--no-memory` still leaves memory out of one run.
+        assert!(!cfg.resolve_memory(Some(false), None).enabled);
+    }
+}
+
+/// Pins of memory, subagents and managed MCP servers follow the requirements file on a settings reapply: added while
+/// running they apply, a file that stops parsing keeps them, and a removed file lifts them.
+#[test]
+#[serial]
+fn a_reapply_follows_added_broken_and_withdrawn_pins() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let admin = tempfile::tempdir().unwrap();
+    let _root = fuigo_config::admin_root_override::set(admin.path().to_path_buf());
+    let _env = [
+        "FUIGO_MEMORY",
+        "FUIGO_SUBAGENTS",
+        "FUIGO_MANAGED_MCPS_ENABLED",
+    ]
+    .map(|name| EnvGuard::set(name, "1"));
+    let file = home.path().join("requirements.toml");
+    let raw = crate::config::load_effective_config().unwrap();
+    let mut cfg = Config::new_from_toml_cfg(&raw).unwrap();
+    let pins = "[memory]\nenabled = false\n[subagents]\nenabled = false\n[managed_mcps]\nenabled = false\n";
+    for (step, contents, expected) in [
+        ("no file", None, true),
+        ("pin added", Some(pins), false),
+        ("file broken", Some("[memory\n"), false),
+        ("file removed", None, true),
+    ] {
+        match contents {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None if file.exists() => std::fs::remove_file(&file).unwrap(),
+            None => {}
+        }
+        let raw = crate::config::load_effective_config().unwrap();
+        cfg.re_resolve_runtime_fields(&raw, None);
+        assert_eq!(
+            [
+                cfg.memory_config.is_some(),
+                cfg.subagents_enabled,
+                cfg.managed_mcps_enabled
+            ],
+            [expected; 3],
+            "{step}: memory, subagents, managed MCP servers"
+        );
+    }
+}
+
+/// A Messages model that cannot think must not be offered `/effort`, even through the Messages auto-default.
+#[test]
+fn model_messages_backend_does_not_offer_effort_on_a_model_that_cannot_think() {
+    let raw_config: toml::Value = toml::from_str(
+        r#"
+            [model.my-haiku]
+            model = "claude-3-5-haiku-latest"
+            base_url = "https://messages.example.com"
+            context_window = 200000
+            api_backend = "messages"
+            "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+    let resolved = resolve_model_list(&cfg, None);
+    let model = resolved.get("my-haiku").expect("model should exist");
+    assert!(!model.info.supports_reasoning_effort);
 }

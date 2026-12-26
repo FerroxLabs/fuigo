@@ -34,7 +34,7 @@ pub struct ForkSessionRequest {
     /// The request's `_meta` (1.0.36 item a: the launch policy key and hash a governed source requires).
     #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Map<String, serde_json::Value>>,
-    /// R-92(A): the copy time of a worktree made for this fork (see [`CopySessionOptions::project_rules_cutoff`]). Never
+    /// The copy time of a worktree made for this fork (see [`CopySessionOptions::project_rules_cutoff`]). Never
     /// read from the wire: only the in-process caller that made the tree sets it.
     #[serde(skip)]
     pub project_rules_cutoff: Option<chrono::DateTime<chrono::Utc>>,
@@ -486,7 +486,7 @@ mod tests {
         }
     }
 
-    /// Grok r1 #1: a governed source (stored marker, or bound in this process) forks only with a claim naming its
+    /// A governed source (stored marker, or bound in this process) forks only with a claim naming its
     /// policy; a refusal comes before the copy, and an accepted fork binds the new id first.
     #[allow(
         clippy::disallowed_methods,

@@ -1674,6 +1674,101 @@ async fn messages_side_calls_strip_reasoning_without_supported_thinking_effort()
         .await;
 }
 
+/// The title request carries tools; a reply that only calls one leaves the title alone and runs nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn title_refresh_tool_call_reply_keeps_the_old_title_and_runs_nothing() {
+    use fuigo_test_support::{MockInferenceServer, ScriptedResponse};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, mut grx) =
+                tokio::sync::mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
+            let (persistence_tx, mut prx) =
+                tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            actor.title_refresh_enabled = crate::session::post_turn_display::PostTurnGate::Always;
+            *actor.agent.borrow_mut() = test_agent_with_goal_tool().await;
+            let actor = std::sync::Arc::new(actor);
+
+            let server = MockInferenceServer::start().await.unwrap();
+            server.enqueue_response(
+                "/v1/responses",
+                ScriptedResponse::sse(
+                    fuigo_test_support::sse::responses_api_reasoning_then_tool_call_events(
+                        "",
+                        "call-1",
+                        "update_goal",
+                        r#"{"completed":true}"#,
+                        "test-model",
+                    ),
+                ),
+            );
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.base_url = server.url();
+            cfg.api_backend = fuigo_sampling_types::ApiBackend::Responses;
+            actor.chat_state_handle.update_sampling_config(cfg);
+
+            actor.chat_state_handle.replace_conversation(vec![
+                ConversationItem::system("you are a coding agent"),
+                ConversationItem::user("first question"),
+                ConversationItem::assistant("first answer"),
+                ConversationItem::user("second question"),
+                ConversationItem::assistant("second answer"),
+                ConversationItem::user("third question"),
+                ConversationItem::assistant("third answer"),
+            ]);
+            let before = actor.chat_state_handle.get_conversation().await;
+
+            actor.maybe_refresh_title();
+            let task = actor.title_refresh_task.borrow_mut().take();
+            task.expect("title refresh must start").await.unwrap();
+
+            let requests = server.requests();
+            let inference: Vec<_> = requests
+                .iter()
+                .filter(|r| r.path.contains("responses"))
+                .collect();
+            assert_eq!(inference.len(), 1, "no tool-result follow-up");
+            let tools = &inference[0].body.as_ref().expect("JSON body")["tools"];
+            assert!(
+                tools
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|t| t["name"] == "update_goal")),
+                "title refresh must send the session's tools: {tools}"
+            );
+            assert!(
+                actor.next_title_refresh_idx.get() > 0,
+                "the checkpoint is consumed"
+            );
+            while let Ok(msg) = prx.try_recv() {
+                assert!(
+                    !matches!(msg, PersistenceMsg::RegenerateTitle(_)),
+                    "the old title must stay"
+                );
+            }
+            // Running a tool would show a tool call or ask the client for permission, files or a terminal.
+            while let Ok(msg) = grx.try_recv() {
+                match msg {
+                    fuigo_acp_lib::AcpClientMessage::ExtNotification(_) => {}
+                    fuigo_acp_lib::AcpClientMessage::SessionNotification(args) => assert!(
+                        !matches!(
+                            args.request.update,
+                            acp::SessionUpdate::ToolCall(_) | acp::SessionUpdate::ToolCallUpdate(_)
+                        ),
+                        "no tool may run"
+                    ),
+                    other => panic!("no tool may reach the client: {other:?}"),
+                }
+            }
+            assert_eq!(
+                serde_json::to_value(actor.chat_state_handle.get_conversation().await).unwrap(),
+                serde_json::to_value(before).unwrap(),
+            );
+        })
+        .await;
+}
+
 /// A mid-turn `/btw` must not send a reasoning item whose assistant the trim removed, or the request goes out with an unpaired prefix.
 #[tokio::test(flavor = "current_thread")]
 async fn side_question_trims_reasoning_orphaned_by_mid_turn_truncation() {

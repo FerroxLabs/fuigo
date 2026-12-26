@@ -604,7 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn reloader_skips_unchanged_auth() {
-        // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader (P180 Astra r1)
+        // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader
         if fuigo_test_support::env::rerun_in_own_process() {
             return;
         }
@@ -639,7 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn reloader_detects_new_auth_key() {
-        // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader (P180 Astra r1)
+        // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader
         if fuigo_test_support::env::rerun_in_own_process() {
             return;
         }
@@ -675,7 +675,7 @@ mod tests {
 
     #[tokio::test]
     async fn reloader_detects_auth_cleared() {
-        // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader (P180 Astra r1)
+        // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader
         if fuigo_test_support::env::rerun_in_own_process() {
             return;
         }
@@ -708,7 +708,7 @@ mod tests {
 
     #[tokio::test]
     async fn reloader_handles_malformed_auth_json() {
-        // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader (P180 Astra r1)
+        // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader
         if fuigo_test_support::env::rerun_in_own_process() {
             return;
         }
@@ -766,7 +766,7 @@ mod tests {
 
     #[tokio::test]
     async fn reloader_handles_missing_auth_json() {
-        // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader (P180 Astra r1)
+        // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader
         if fuigo_test_support::env::rerun_in_own_process() {
             return;
         }
@@ -916,7 +916,7 @@ mod tests {
         assert_ne!(created, changed, "editing content changes the hash");
     }
 
-    /// Grok r4 Low: a project `.mcp.json` linked outside the repository is hashed as refused, so editing the outside
+    /// A project `.mcp.json` linked outside the repository is hashed as refused, so editing the outside
     /// target does not look like a project edit.
     #[cfg(unix)]
     #[test]

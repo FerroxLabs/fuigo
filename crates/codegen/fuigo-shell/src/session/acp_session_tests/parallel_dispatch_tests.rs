@@ -664,3 +664,117 @@ fn test_skill_discovery_deferred_during_parallel_batch() {
         matches!(conversation[5], ConversationItem::User(ref u) if u.synthetic_reason == Some(SyntheticReason::SystemReminder))
     );
 }
+
+fn broken_call(id: &str, name: &str, arguments: &str) -> crate::sampling::types::ToolCallResponse {
+    crate::sampling::types::ToolCallResponse {
+        id: id.to_owned(),
+        kind: "function".to_owned(),
+        function: crate::sampling::types::ToolCallFunction::new(name, arguments),
+    }
+}
+
+/// Calls that name an unknown tool or carry unreadable arguments are counted in a row; a call that parses resets the count.
+#[tokio::test(flavor = "current_thread")]
+async fn broken_tool_calls_are_counted_in_a_row_and_a_good_call_resets_them() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _persistence_rx) =
+                tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor =
+                super::support::create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            *actor.agent.borrow_mut() = super::support::test_agent_with_active_message_tool().await;
+            actor
+                .workspace_ops
+                .bind_local_session(
+                    &actor.session_id_string(),
+                    actor.tool_context.cwd.as_path().to_path_buf(),
+                    actor.tool_context.hunk_tracker_handle.clone(),
+                    actor.agent.borrow().tool_bridge().toolset(),
+                    None,
+                    actor.tool_context.peer_influence.clone(),
+                )
+                .expect("bind_local_session must succeed");
+            let broken = || actor.doom_loop_turn_tally.lock().broken_tool_calls;
+            for (n, call) in [
+                broken_call("b1", "no_such_tool_a", "{}"),
+                broken_call("b2", "no_such_tool_b", r#"{"x":1}"#),
+                broken_call("b3", "todo_write", r#"{"todos": 5}"#),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                actor.execute_tool_calls(vec![call]).await.unwrap();
+                assert_eq!(broken(), n as u32 + 1);
+            }
+            actor
+                .execute_tool_calls(vec![unrelated_tool_call("good")])
+                .await
+                .unwrap();
+            assert_eq!(broken(), 0);
+        })
+        .await;
+}
+
+/// The turn ends with a message to the user once the broken calls in a row reach the limit, not before.
+#[test]
+fn a_run_of_broken_tool_calls_ends_the_turn_with_a_message() {
+    use super::turn::{MAX_CONSECUTIVE_BROKEN_TOOL_CALLS, broken_tool_calls_stop};
+    assert!(broken_tool_calls_stop(MAX_CONSECUTIVE_BROKEN_TOOL_CALLS - 1).is_none());
+    let stop = broken_tool_calls_stop(MAX_CONSECUTIVE_BROKEN_TOOL_CALLS).expect("limit reached");
+    let text = crate::sampling::error::acp_error_text(&stop);
+    assert!(
+        text.contains("replies in a row with tool calls that could not run"),
+        "{text}"
+    );
+}
+
+/// One reply with several broken calls counts once: the model gets to read the error before the turn can end.
+#[tokio::test(flavor = "current_thread")]
+async fn broken_tool_calls_are_counted_once_per_reply() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            use super::turn::{MAX_CONSECUTIVE_BROKEN_TOOL_CALLS, broken_tool_calls_stop};
+            let (gateway_tx, _gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _persistence_rx) =
+                tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor =
+                super::support::create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            *actor.agent.borrow_mut() = super::support::test_agent_with_active_message_tool().await;
+            actor
+                .workspace_ops
+                .bind_local_session(
+                    &actor.session_id_string(),
+                    actor.tool_context.cwd.as_path().to_path_buf(),
+                    actor.tool_context.hunk_tracker_handle.clone(),
+                    actor.agent.borrow().tool_bridge().toolset(),
+                    None,
+                    actor.tool_context.peer_influence.clone(),
+                )
+                .expect("bind_local_session must succeed");
+            let broken = || actor.doom_loop_turn_tally.lock().broken_tool_calls;
+            for reply in 1..=MAX_CONSECUTIVE_BROKEN_TOOL_CALLS {
+                assert!(broken_tool_calls_stop(broken()).is_none(), "reply {reply}");
+                let calls = (0..MAX_CONSECUTIVE_BROKEN_TOOL_CALLS)
+                    .map(|i| broken_call(&format!("r{reply}c{i}"), "no_such_tool", "{}"))
+                    .collect();
+                actor.execute_tool_calls(calls).await.unwrap();
+                assert_eq!(broken(), reply);
+            }
+            assert!(broken_tool_calls_stop(broken()).is_some());
+            actor
+                .execute_tool_calls(vec![
+                    unrelated_tool_call("good"),
+                    broken_call("after1", "no_such_tool", "{}"),
+                    broken_call("after2", "no_such_tool", "{}"),
+                ])
+                .await
+                .unwrap();
+            assert_eq!(broken(), 0, "one call of the reply parsed");
+        })
+        .await;
+}

@@ -607,7 +607,7 @@ pub(crate) mod text {
             )
             }
             Some(InformationalReason::ProtectedTarget) => {
-                "This target is protected and can never be allowed; the user has been told."
+                "This target is protected and can never be allowed; the user has been told. Protected files hold settings or secrets, or run code outside the sandbox: git hooks and a file that a git hook links to are among them. Do not retry it: the user can make this change outside the sandbox."
                     .to_owned()
             }
             Some(InformationalReason::ProfileDeny) => {

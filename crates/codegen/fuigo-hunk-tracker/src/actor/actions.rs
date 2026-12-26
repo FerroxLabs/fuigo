@@ -16,12 +16,67 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::diff::patch_lines;
+use crate::diff::{hunks_match_content, patch_lines, split_lines};
 use crate::events::{HunkEvent, HunkRemovalReason};
-use crate::types::{Hunk, HunkAction, HunkActionError, HunkId, HunkLineInfo, HunkSource};
+use crate::reject_writer::RejectWrite;
+use crate::types::{
+    Hunk, HunkAction, HunkActionError, HunkId, HunkLineInfo, HunkSource, RejectConflict,
+    content_hash,
+};
 
 use super::HunkTrackerActor;
-use super::state::FileContentState;
+use super::file_utils::read_file_bounded;
+use super::state::{FileContentState, FileHunkState, PreAgent};
+
+/// What a reject over several files left undone.
+#[derive(Default)]
+struct Undone {
+    conflicts: Vec<RejectConflict>,
+    unknown_base: Vec<PathBuf>,
+    failures: Vec<(PathBuf, String)>,
+}
+
+impl Undone {
+    /// Note why `path` was left alone, so the other files still go on.
+    fn add(&mut self, path: &Path, error: HunkActionError) {
+        match error {
+            HunkActionError::Refused {
+                conflicts,
+                unknown_base,
+                ..
+            } => {
+                self.conflicts.extend(conflicts);
+                self.unknown_base.extend(unknown_base);
+            }
+            other => self.failures.push((path.to_path_buf(), other.to_string())),
+        }
+    }
+
+    /// `Ok` only when every file was done.
+    fn finish(self, affected: Vec<HunkId>) -> Result<Vec<HunkId>, HunkActionError> {
+        let Undone {
+            conflicts,
+            unknown_base,
+            failures,
+        } = self;
+        if !failures.is_empty() {
+            Err(HunkActionError::Failed {
+                failures,
+                conflicts,
+                unknown_base,
+                affected,
+            })
+        } else if !conflicts.is_empty() || !unknown_base.is_empty() {
+            Err(HunkActionError::Refused {
+                conflicts,
+                unknown_base,
+                affected,
+            })
+        } else {
+            Ok(affected)
+        }
+    }
+}
 
 impl HunkTrackerActor {
     /// Update session stats when a hunk is accepted or rejected.
@@ -80,29 +135,25 @@ impl HunkTrackerActor {
             return Err(HunkActionError::HunkNotFound(hunk_id.clone()));
         };
 
-        // Update session stats before removing the hunk
         let accepted = matches!(action, HunkAction::Accept);
-        self.update_session_stats(&hunk.line_info, accepted);
-
-        // Remove from turn_index
-        self.remove_from_turn_index(hunk_id, &hunk.source);
-
         match action {
-            HunkAction::Accept => {
-                self.accept_hunk(&path, &hunk).await?;
-            }
+            HunkAction::Accept => self.accept_hunk(&path, &hunk).await?,
             HunkAction::Reject => {
-                self.reject_hunk(&path, &hunk).await?;
+                self.reject_hunks_batch(&path, std::slice::from_ref(&hunk), false)
+                    .await?
             }
         }
 
+        // Count it only once it is done: a refused reject changes nothing.
+        self.update_session_stats(&hunk.line_info, accepted);
+        self.remove_from_turn_index(hunk_id, &hunk.source);
         Ok(())
     }
 
     /// Accept a single hunk: patch baseline to include this hunk's changes.
     async fn accept_hunk(&mut self, path: &Path, hunk: &Arc<Hunk>) -> Result<(), HunkActionError> {
         // Collect data and perform mutations, then send events afterward
-        let (should_recompute, current, _source) = {
+        {
             let state = self.file_states.get_mut(path);
             let Some(state) = state else {
                 return Ok(());
@@ -115,8 +166,6 @@ impl HunkTrackerActor {
                 state.baseline = state.current_content.clone();
                 state.baseline_accepted = true;
                 state.hunks.retain(|h| h.id != hunk.id);
-                // Don't recompute for file creation (no other hunks exist)
-                (false, None, hunk.source)
             } else {
                 // Patch baseline to include ONLY this hunk's changes
                 if let FileContentState::Full(baseline) = &state.baseline {
@@ -132,13 +181,8 @@ impl HunkTrackerActor {
 
                 // Remove this hunk from the list
                 state.hunks.retain(|h| h.id != hunk.id);
-
-                // Pass FileContentState directly (R3/MF-4: preserve Binary/TooLarge, no String extraction)
-                let current = Some(state.current_content.clone());
-                let source = hunk.source;
-                (true, current, source)
             }
-        };
+        }
 
         // Send events after mutable borrow is released
         self.send_event(HunkEvent::HunkRemoved {
@@ -150,194 +194,19 @@ impl HunkTrackerActor {
             path: path.to_path_buf(),
         });
 
-        // Recompute remaining hunks (positions may have shifted)
-        if should_recompute {
-            // Use the source of the first remaining hunk if any, else External
-            let remaining_source = self
-                .file_states
-                .get(path)
-                .and_then(|state| state.hunks.first())
-                .map(|h| h.source)
-                .unwrap_or(HunkSource::External);
-
-            self.recompute_hunks(path, current, remaining_source);
-        }
-
-        Ok(())
-    }
-
-    /// Reject a single hunk: patch current content to revert this hunk's changes.
-    async fn reject_hunk(&mut self, path: &Path, hunk: &Arc<Hunk>) -> Result<(), HunkActionError> {
-        // First, determine what action to take and collect data
-        enum RejectAction {
-            RestoreDeleted {
-                baseline: String,
-            },
-            DeleteCreated,
-            RevertChange {
-                patched: String,
-            },
-            /// The file on disk changed behind the tracker's back (a saved edit it missed) and no longer holds this hunk where it was.
-            /// Leave it untouched and re-sync, rather than overwrite what the user saved.
-            Stale {
-                disk: String,
-            },
-            NoOp,
-        }
-
-        // What the file holds now; the tracker's copy can lag a save it missed.
-        let disk = tokio::fs::read_to_string(path).await.ok();
-
-        let action = {
-            let state = self.file_states.get(path);
-            let Some(state) = state else {
-                return Ok(());
-            };
-
-            if matches!(state.current_content, FileContentState::Missing)
-                && matches!(state.baseline, FileContentState::Full(_))
-            {
-                // File was deleted, rejecting restores it
-                if let FileContentState::Full(baseline) = &state.baseline {
-                    RejectAction::RestoreDeleted {
-                        baseline: baseline.clone(),
-                    }
-                } else {
-                    RejectAction::NoOp
-                }
-            } else if matches!(state.baseline, FileContentState::Missing)
-                && matches!(state.current_content, FileContentState::Full(_))
-            {
-                // File was created, rejecting deletes it
-                RejectAction::DeleteCreated
-            } else if let FileContentState::Full(current) = &state.current_content {
-                // Normal case: patch current content to revert this hunk's changes
-                let old_text = hunk.old_text.as_deref().unwrap_or("");
-                match disk.as_ref().filter(|d| *d != current) {
-                    Some(disk)
-                        if !region_matches(
-                            disk,
-                            hunk.line_info.new_start,
-                            hunk.line_info.new_count,
-                            &hunk.new_text,
-                        ) =>
-                    {
-                        RejectAction::Stale { disk: disk.clone() }
-                    }
-                    saved => {
-                        // Patch what is on disk, so edits the user saved elsewhere in the file survive.
-                        let patched = patch_lines(
-                            saved.unwrap_or(current),
-                            hunk.line_info.new_start,
-                            hunk.line_info.new_count,
-                            old_text,
-                        );
-                        RejectAction::RevertChange { patched }
-                    }
-                }
-            } else {
-                RejectAction::NoOp
-            }
-        };
-
-        // Perform file I/O based on the action
-        match &action {
-            RejectAction::RestoreDeleted { baseline } => {
-                tokio::fs::write(path, baseline).await.map_err(|e| {
-                    HunkActionError::WriteError {
-                        path: path.to_path_buf(),
-                        source: e,
-                    }
-                })?;
-            }
-            RejectAction::DeleteCreated => {
-                tokio::fs::remove_file(path)
-                    .await
-                    .map_err(|e| HunkActionError::DeleteError {
-                        path: path.to_path_buf(),
-                        source: e,
-                    })?;
-            }
-            RejectAction::RevertChange { patched } => {
-                tokio::fs::write(path, patched)
-                    .await
-                    .map_err(|e| HunkActionError::WriteError {
-                        path: path.to_path_buf(),
-                        source: e,
-                    })?;
-            }
-            RejectAction::Stale { .. } | RejectAction::NoOp => {}
-        }
-        if matches!(action, RejectAction::NoOp) {
-            return Ok(());
-        }
-        let stale = matches!(action, RejectAction::Stale { .. });
-
-        // Update state and collect data for recompute
-        let (should_recompute, current, _source) = {
-            let state = self.file_states.get_mut(path);
-            let Some(state) = state else {
-                return Ok(());
-            };
-
-            match action {
-                RejectAction::RestoreDeleted { baseline } => {
-                    state.current_content = FileContentState::Full(baseline);
-                    state.hunks.retain(|h| h.id != hunk.id);
-                    (false, None, hunk.source)
-                }
-                RejectAction::DeleteCreated => {
-                    state.current_content = FileContentState::Missing;
-                    state.hunks.retain(|h| h.id != hunk.id);
-                    (false, None, hunk.source)
-                }
-                RejectAction::RevertChange { patched } => {
-                    let patched_state = FileContentState::Full(patched);
-                    state.current_content = patched_state.clone();
-                    state.hunks.retain(|h| h.id != hunk.id);
-                    (true, Some(patched_state), hunk.source)
-                }
-                RejectAction::Stale { disk } => {
-                    // Nothing was written: re-sync to what the user saved and let the recompute decide what is left.
-                    let disk_state = FileContentState::Full(disk);
-                    state.current_content = disk_state.clone();
-                    (true, Some(disk_state), hunk.source)
-                }
-                RejectAction::NoOp => return Ok(()),
-            }
-        };
-
-        // Send event after mutable borrow is released
-        if !stale {
-            self.send_event(HunkEvent::HunkRemoved {
-                path: path.to_path_buf(),
-                hunk_id: hunk.id.clone(),
-                reason: HunkRemovalReason::Rejected,
-            });
-        }
-
-        // Recompute remaining hunks
-        if should_recompute {
-            // Use the source of the first remaining hunk if any, else External
-            let remaining_source = self
-                .file_states
-                .get(path)
-                .and_then(|state| state.hunks.first())
-                .map(|h| h.source)
-                .unwrap_or(HunkSource::External);
-
-            self.recompute_hunks(path, current, remaining_source);
-        }
+        self.shift_remaining(path, std::slice::from_ref(hunk), true);
 
         Ok(())
     }
 
     /// Apply action (accept/reject) to all hunks for a file.
-    /// Uses batched processing to avoid stale hunk IDs during recomputation.
+    ///
+    /// A reject covers the agent's hunks only, unless `all_sources` is set.
     pub(super) async fn apply_file_action(
         &mut self,
         path: &Path,
         action: HunkAction,
+        all_sources: bool,
     ) -> Result<Vec<HunkId>, HunkActionError> {
         let Some(state) = self.file_states.get(path) else {
             return Ok(vec![]);
@@ -349,15 +218,21 @@ impl HunkTrackerActor {
             return Ok(vec![]);
         }
 
-        self.apply_action_batch(&[(path.to_path_buf(), hunks_to_process)], action)
-            .await
+        self.apply_action_batch(
+            &[(path.to_path_buf(), hunks_to_process)],
+            action,
+            all_sources,
+        )
+        .await
     }
 
     /// Apply action (accept/reject) to all hunks.
-    /// Uses batched processing to avoid stale hunk IDs during recomputation.
+    ///
+    /// A reject covers the agent's hunks only, unless `all_sources` is set.
     pub(super) async fn apply_all_action(
         &mut self,
         action: HunkAction,
+        all_sources: bool,
     ) -> Result<Vec<HunkId>, HunkActionError> {
         // Collect all hunks grouped by file
         let files_with_hunks: Vec<(PathBuf, Vec<Arc<Hunk>>)> = self
@@ -371,7 +246,8 @@ impl HunkTrackerActor {
             return Ok(vec![]);
         }
 
-        self.apply_action_batch(&files_with_hunks, action).await
+        self.apply_action_batch(&files_with_hunks, action, all_sources)
+            .await
     }
 
     /// Apply action (accept/reject) to all hunks for a specific turn.
@@ -403,47 +279,71 @@ impl HunkTrackerActor {
         }
 
         let files_vec: Vec<_> = files_with_hunks.into_iter().collect();
-        self.apply_action_batch(&files_vec, action).await
+        self.apply_action_batch(&files_vec, action, false).await
     }
 
     /// Internal batched action processor.
-    /// Processes all hunks for each file atomically, then recomputes once per file.
+    /// Processes all hunks for each file atomically.
+    ///
+    /// A file that is refused or fails is left alone and the others go on; what
+    /// was left comes back in [`HunkActionError::Refused`] or, when a file
+    /// could not be read or written, [`HunkActionError::Failed`].
     async fn apply_action_batch(
         &mut self,
         files_with_hunks: &[(PathBuf, Vec<Arc<Hunk>>)],
         action: HunkAction,
+        all_sources: bool,
     ) -> Result<Vec<HunkId>, HunkActionError> {
         let mut affected_hunk_ids = Vec::new();
+        let mut undone = Undone::default();
 
         for (path, hunks) in files_with_hunks {
-            // Process all hunks for this file in one go
-            for hunk in hunks {
-                // Update session stats
-                let accepted = matches!(action, HunkAction::Accept);
-                self.update_session_stats(&hunk.line_info, accepted);
-
-                // Remove from turn_index
-                self.remove_from_turn_index(&hunk.id, &hunk.source);
-
-                affected_hunk_ids.push(hunk.id.clone());
+            let hunks: Vec<Arc<Hunk>> = match action {
+                HunkAction::Reject if !all_sources => hunks
+                    .iter()
+                    .filter(|h| h.source.is_agent_edit())
+                    .cloned()
+                    .collect(),
+                _ => hunks.clone(),
+            };
+            if hunks.is_empty() {
+                continue;
             }
 
-            // Apply all patches for this file at once
             match action {
                 HunkAction::Accept => {
-                    self.accept_hunks_batch(path, hunks).await?;
+                    self.accept_hunks_batch(path, &hunks).await?;
                 }
                 HunkAction::Reject => {
-                    self.reject_hunks_batch(path, hunks).await?;
+                    let unknown = !all_sources
+                        && self
+                            .file_states
+                            .get(path)
+                            .is_some_and(|s| s.pre_agent == PreAgent::Unknown);
+                    if unknown {
+                        undone.unknown_base.push(path.clone());
+                        continue;
+                    }
+                    if let Err(error) = self.reject_hunks_batch(path, &hunks, all_sources).await {
+                        undone.add(path, error);
+                        continue;
+                    }
                 }
+            }
+
+            let accepted = matches!(action, HunkAction::Accept);
+            for hunk in &hunks {
+                self.update_session_stats(&hunk.line_info, accepted);
+                self.remove_from_turn_index(&hunk.id, &hunk.source);
+                affected_hunk_ids.push(hunk.id.clone());
             }
         }
 
-        Ok(affected_hunk_ids)
+        undone.finish(affected_hunk_ids)
     }
 
     /// Accept multiple hunks for a file atomically.
-    /// Patches baseline incrementally, then recomputes once.
+    /// Patches baseline incrementally, then moves the remaining hunks once.
     async fn accept_hunks_batch(
         &mut self,
         path: &Path,
@@ -453,7 +353,7 @@ impl HunkTrackerActor {
             return Ok(());
         }
 
-        let (should_recompute, current) = {
+        {
             let Some(state) = self.file_states.get_mut(path) else {
                 return Ok(());
             };
@@ -500,11 +400,7 @@ impl HunkTrackerActor {
             // Remove all accepted hunks
             let hunk_ids: Vec<HunkId> = hunks.iter().map(|h| h.id.clone()).collect();
             state.hunks.retain(|h| !hunk_ids.contains(&h.id));
-
-            // Pass FileContentState directly (R3/MF-4: preserve Binary/TooLarge)
-            let current = Some(state.current_content.clone());
-            (true, current)
-        };
+        }
 
         // Send events
         for hunk in hunks {
@@ -518,176 +414,85 @@ impl HunkTrackerActor {
             path: path.to_path_buf(),
         });
 
-        // Recompute remaining hunks once
-        if should_recompute {
-            // Use the source of the first remaining hunk if any, else External
-            let remaining_source = self
-                .file_states
-                .get(path)
-                .and_then(|state| state.hunks.first())
-                .map(|h| h.source)
-                .unwrap_or(HunkSource::External);
-
-            self.recompute_hunks(path, current, remaining_source);
-        }
+        self.shift_remaining(path, hunks, true);
 
         Ok(())
     }
 
-    /// Reject multiple hunks for a file atomically.
-    /// Patches current content incrementally, then recomputes once.
+    /// Reject hunks of one file: undo exactly their lines in the bytes on disk.
+    ///
+    /// Writes nothing, and returns [`HunkActionError::Refused`], when the user
+    /// edited inside a hunk or the file on disk no longer holds the hunks where
+    /// they were: the user decides, through a forced reject.
     async fn reject_hunks_batch(
         &mut self,
         path: &Path,
         hunks: &[Arc<Hunk>],
+        all_sources: bool,
     ) -> Result<(), HunkActionError> {
         if hunks.is_empty() {
             return Ok(());
         }
-
         let Some(state) = self.file_states.get(path) else {
             return Ok(());
         };
-
-        if matches!(state.current_content, FileContentState::Missing)
-            && matches!(state.baseline, FileContentState::Full(_))
+        if matches!(state.baseline, FileContentState::Missing)
+            && state.pre_agent == PreAgent::Unknown
+            && hunks.iter().any(|h| h.source.is_agent_edit())
         {
-            // File was deleted - restore it
-            if let FileContentState::Full(baseline) = &state.baseline {
-                tokio::fs::write(path, baseline).await.map_err(|e| {
-                    HunkActionError::WriteError {
-                        path: path.to_path_buf(),
-                        source: e,
-                    }
-                })?;
-            }
-
-            let Some(state) = self.file_states.get_mut(path) else {
-                return Ok(());
-            };
-            state.current_content = state.baseline.clone();
-            let hunk_ids: Vec<HunkId> = hunks.iter().map(|h| h.id.clone()).collect();
-            state.hunks.retain(|h| !hunk_ids.contains(&h.id));
-
-            for hunk in hunks {
-                self.send_event(HunkEvent::HunkRemoved {
-                    path: path.to_path_buf(),
-                    hunk_id: hunk.id.clone(),
-                    reason: HunkRemovalReason::Rejected,
-                });
-            }
-
-            return Ok(());
-        } else if matches!(state.baseline, FileContentState::Missing)
-            && matches!(state.current_content, FileContentState::Full(_))
-        {
-            // File was created - delete it
-            tokio::fs::remove_file(path)
-                .await
-                .map_err(|e| HunkActionError::DeleteError {
-                    path: path.to_path_buf(),
-                    source: e,
-                })?;
-
-            let Some(state) = self.file_states.get_mut(path) else {
-                return Ok(());
-            };
-            state.current_content = FileContentState::Missing;
-            let hunk_ids: Vec<HunkId> = hunks.iter().map(|h| h.id.clone()).collect();
-            state.hunks.retain(|h| !hunk_ids.contains(&h.id));
-
-            for hunk in hunks {
-                self.send_event(HunkEvent::HunkRemoved {
-                    path: path.to_path_buf(),
-                    hunk_id: hunk.id.clone(),
-                    reason: HunkRemovalReason::Rejected,
-                });
-            }
-
-            return Ok(());
+            return Err(HunkActionError::Refused {
+                conflicts: vec![],
+                unknown_base: vec![path.to_path_buf()],
+                affected: vec![],
+            });
         }
 
-        // Normal case: patch current content to revert all hunks.
-        // The early returns above handle (None, Some) and (Some, None).
-        // If both are non-Full, there's nothing to patch — bail out.
-        let Some(state) = self.file_states.get_mut(path) else {
+        let disk = read_disk(path).await?;
+        // The tracker may have missed a save: record it as the user's edit first,
+        // so the hunks index exactly what is on disk.
+        self.resync_from_disk(path).await;
+        // The agent's changes were already undone by hand. No hunks on a file
+        // that differs from its base means "cannot tell", not "undone".
+        if hunks.iter().all(|h| h.source.is_agent_edit())
+            && self.file_states.get(path).is_some_and(|s| {
+                (!s.hunks.is_empty() || s.current_content == s.baseline)
+                    && !s.hunks.iter().any(|h| h.source.is_agent_edit())
+            })
+        {
             return Ok(());
-        };
-
-        let current_content = match &state.current_content {
-            FileContentState::Full(s) => s.clone(),
-            _ => return Ok(()),
-        };
-        // A save the tracker missed leaves the file ahead of its copy: patch what is on disk so the user's edits survive,
-        // and if a hunk is no longer where it was, write nothing and re-sync instead of overwriting them.
-        let disk = tokio::fs::read_to_string(path)
-            .await
-            .ok()
-            .filter(|d| *d != current_content);
-        let mut current = match disk {
-            Some(disk) => {
-                let intact = hunks.iter().all(|h| {
-                    region_matches(
-                        &disk,
-                        h.line_info.new_start,
-                        h.line_info.new_count,
-                        &h.new_text,
-                    )
-                });
-                if !intact {
-                    if let Some(state) = self.file_states.get_mut(path) {
-                        state.current_content = FileContentState::Full(disk.clone());
-                    }
-                    let remaining_source = self
-                        .file_states
-                        .get(path)
-                        .and_then(|state| state.hunks.first())
-                        .map(|h| h.source)
-                        .unwrap_or(HunkSource::External);
-                    self.recompute_hunks(
-                        path,
-                        Some(FileContentState::Full(disk)),
-                        remaining_source,
-                    );
-                    return Ok(());
-                }
-                disk
-            }
-            None => current_content,
-        };
-
-        // Apply patches in reverse order (from end of file to beginning)
-        // to avoid line number shifts
-        let mut sorted_hunks = hunks.to_vec();
-        sorted_hunks.sort_by_key(|h| std::cmp::Reverse(h.line_info.new_start));
-
-        for hunk in &sorted_hunks {
-            let old_text = hunk.old_text.as_deref().unwrap_or("");
-            current = patch_lines(
-                &current,
-                hunk.line_info.new_start,
-                hunk.line_info.new_count,
-                old_text,
-            );
         }
+        let planned = self
+            .file_states
+            .get(path)
+            .and_then(|state| plan_reject(state, hunks, disk.as_deref()));
+        let (hunks, new) = planned.map_or((vec![], None), |(h, new)| (h, Some(new)));
 
-        // Write patched content
-        tokio::fs::write(path, &current)
-            .await
-            .map_err(|e| HunkActionError::WriteError {
-                path: path.to_path_buf(),
-                source: e,
-            })?;
+        let written = match &new {
+            Some(new) => {
+                // A reject of all sources that lands on the base leaves nothing of the user's in the file; a save
+                // the tracker missed stays in it, and stays theirs.
+                let approved = all_sources
+                    && self.file_states.get(path).is_some_and(|s| {
+                        let new = new.clone();
+                        s.baseline == new.map_or(FileContentState::Missing, FileContentState::Full)
+                    });
+                self.checked_write(path, disk.clone(), new.clone(), approved)
+                    .await?
+            }
+            None => false,
+        };
+        let Some(new) = new.filter(|_| written) else {
+            return Err(self.refuse_conflict(path).await?);
+        };
 
         let Some(state) = self.file_states.get_mut(path) else {
             return Ok(());
         };
-        let current_state = FileContentState::Full(current);
-        state.current_content = current_state.clone();
+        state.current_content = new.map_or(FileContentState::Missing, FileContentState::Full);
         let hunk_ids: Vec<HunkId> = hunks.iter().map(|h| h.id.clone()).collect();
         state.hunks.retain(|h| !hunk_ids.contains(&h.id));
 
-        for hunk in hunks {
+        for hunk in &hunks {
             self.send_event(HunkEvent::HunkRemoved {
                 path: path.to_path_buf(),
                 hunk_id: hunk.id.clone(),
@@ -695,25 +500,303 @@ impl HunkTrackerActor {
             });
         }
 
-        // Recompute remaining hunks
-        let remaining_source = self
-            .file_states
-            .get(path)
-            .and_then(|state| state.hunks.first())
-            .map(|h| h.source)
-            .unwrap_or(HunkSource::External);
-
-        self.recompute_hunks(path, Some(current_state), remaining_source);
+        self.shift_remaining(path, &hunks, false);
+        self.drop_base_if_done(path).await;
 
         Ok(())
     }
+
+    /// Re-sync the tracker to the file on disk, as the user's edit.
+    async fn resync_from_disk(&mut self, path: &Path) {
+        let on_disk = read_file_bounded(path).await;
+        if let Some(state) = self.file_states.get(path)
+            && state.current_content != on_disk
+        {
+            let source = if state.is_agent_file {
+                HunkSource::ExternalEditOnAgentFile
+            } else {
+                HunkSource::External
+            };
+            self.recompute_hunks(path, Some(on_disk), source).await;
+        }
+    }
+
+    /// Once no agent hunk is left and nothing was accepted, the file's base
+    /// goes back to git HEAD, so the user's own edits show again; the next
+    /// agent write records a new base. A file git does not have keeps its base:
+    /// against HEAD the user's whole file would be a "created" hunk, and a
+    /// reject of that deletes it.
+    async fn drop_base_if_done(&mut self, path: &Path) {
+        let done = self.file_states.get(path).is_some_and(|s| {
+            s.pre_agent == PreAgent::Known
+                && !s.baseline_accepted
+                && !s.hunks.iter().any(|h| h.source.is_agent_edit())
+        });
+        if !done {
+            return;
+        }
+        let head = self.read_baseline(path).await;
+        let Some(state) = self.file_states.get_mut(path) else {
+            return;
+        };
+        if head == FileContentState::Missing && state.baseline != head {
+            return;
+        }
+        state.baseline = head;
+        state.pre_agent = PreAgent::Unset;
+        let current = state.current_content.clone();
+        self.clear_hunks(path);
+        self.recompute_hunks(path, Some(current), HunkSource::ExternalEditOnAgentFile)
+            .await;
+    }
+
+    /// Build the refusal for a file a reject did not write, after re-syncing
+    /// the tracker to what is on disk (a save it may have missed), so the hunk
+    /// the user edited shows as touched from now on.
+    async fn refuse_conflict(&mut self, path: &Path) -> Result<HunkActionError, HunkActionError> {
+        self.resync_from_disk(path).await;
+        // A forced reject needs the content from before the agent: without it, asking cannot help.
+        if self
+            .file_states
+            .get(path)
+            .is_some_and(|s| s.pre_agent != PreAgent::Known)
+        {
+            return Ok(HunkActionError::Refused {
+                conflicts: vec![],
+                unknown_base: vec![path.to_path_buf()],
+                affected: vec![],
+            });
+        }
+        let disk = read_disk(path).await?;
+        Ok(HunkActionError::Refused {
+            conflicts: vec![RejectConflict {
+                path: path.to_path_buf(),
+                hash: content_hash(disk.as_deref()),
+            }],
+            unknown_base: vec![],
+            affected: vec![],
+        })
+    }
+
+    /// Reject anyway: put back each approved file's content from before the
+    /// agent's first edit (with every accept since), whole.
+    ///
+    /// A file is written only if its bytes still hash to the approved hash,
+    /// the hash the user was shown. A mismatch is a conflict again, with the
+    /// new hash. An empty list writes nothing.
+    pub(super) async fn force_reject(
+        &mut self,
+        approved: Vec<RejectConflict>,
+    ) -> Result<Vec<HunkId>, HunkActionError> {
+        let mut affected = Vec::new();
+        let mut undone = Undone::default();
+        for approval in approved {
+            let path = approval.path.clone();
+            match self.force_reject_file(approval).await {
+                Ok(hunks) => affected.extend(hunks),
+                Err(error) => undone.add(&path, error),
+            }
+        }
+        undone.finish(affected)
+    }
+
+    async fn force_reject_file(
+        &mut self,
+        approval: RejectConflict,
+    ) -> Result<Vec<HunkId>, HunkActionError> {
+        let RejectConflict { path, hash } = approval;
+        // Nothing of the agent's is left here (a repeated answer): say so, never a silent
+        // success, and never a conflict, which would only be asked again.
+        let state = self.file_states.get(&path);
+        if !state.is_some_and(|s| s.hunks.iter().any(|h| h.source.is_agent_edit())) {
+            // "None left" is only known when the tracker still compares text: hunks are listed, or the
+            // file is back at its base. A file that is no longer text may still hold the agent's lines.
+            let known =
+                state.is_none_or(|s| !s.hunks.is_empty() || s.current_content == s.baseline);
+            let reason = if known {
+                format!(
+                    "Nothing was rejected: no agent change is left in {}",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "Nothing was rejected: {} is no longer text Fuigo can compare",
+                    path.display()
+                )
+            };
+            return Err(HunkActionError::Failed {
+                failures: vec![(path, reason)],
+                conflicts: vec![],
+                unknown_base: vec![],
+                affected: vec![],
+            });
+        }
+        let new = match state {
+            Some(state) => match (&state.pre_agent, &state.baseline) {
+                (PreAgent::Known, FileContentState::Full(text)) => Some(Some(text.clone())),
+                (PreAgent::Known, FileContentState::Missing) => Some(None),
+                _ => None,
+            },
+            None => None,
+        };
+        let Some(new) = new else {
+            return Err(HunkActionError::Refused {
+                conflicts: vec![],
+                unknown_base: vec![path],
+                affected: vec![],
+            });
+        };
+        let disk = read_disk(&path).await?;
+        let written = content_hash(disk.as_deref()) == hash
+            && self.checked_write(&path, disk, new, true).await?;
+        if !written {
+            let hash = content_hash(read_disk(&path).await?.as_deref());
+            return Err(HunkActionError::Refused {
+                conflicts: vec![RejectConflict { path, hash }],
+                unknown_base: vec![],
+                affected: vec![],
+            });
+        }
+
+        let mut affected = Vec::new();
+        let Some(state) = self.file_states.get_mut(&path) else {
+            return Ok(affected);
+        };
+        state.current_content = state.baseline.clone();
+        state.baseline_accepted = false;
+        let hunks = std::mem::take(&mut state.hunks);
+        for hunk in hunks {
+            self.update_session_stats(&hunk.line_info, false);
+            self.remove_from_turn_index(&hunk.id, &hunk.source);
+            self.send_event(HunkEvent::HunkRemoved {
+                path: path.clone(),
+                hunk_id: hunk.id.clone(),
+                reason: HunkRemovalReason::Rejected,
+            });
+            affected.push(hunk.id.clone());
+        }
+        self.drop_base_if_done(&path).await;
+        Ok(affected)
+    }
+
+    /// Hand `new` (`None` deletes) to the session's writer, which places it only
+    /// while the file still holds `expected`. False = it does not.
+    async fn checked_write(
+        &self,
+        path: &Path,
+        expected: Option<Vec<u8>>,
+        new: Option<String>,
+        approved: bool,
+    ) -> Result<bool, HunkActionError> {
+        let deletes = new.is_none();
+        let written = match &self.reject_writer {
+            Some(writer) => {
+                writer
+                    .write(RejectWrite {
+                        path: path.to_path_buf(),
+                        expected,
+                        new,
+                        approved,
+                    })
+                    .await
+            }
+            None => Err(std::io::Error::other(
+                "this session cannot change files for a reject",
+            )),
+        };
+        written.map_err(|source| {
+            let path = path.to_path_buf();
+            if deletes {
+                HunkActionError::DeleteError { path, source }
+            } else {
+                HunkActionError::WriteError { path, source }
+            }
+        })
+    }
 }
 
-/// Whether `content` holds `text` where a hunk says its new lines are (`start` is 1-based).
-fn region_matches(content: &str, start: usize, count: usize, text: &str) -> bool {
-    let lines: Vec<&str> = content.lines().collect();
-    let from = start.saturating_sub(1);
-    lines
-        .get(from..from.saturating_add(count))
-        .is_some_and(|region| region.iter().copied().eq(text.lines()))
+/// The hunks as they are in `state` now, and the file's content after undoing
+/// exactly them (no content: delete the file). `None` when that could also undo
+/// a user's edit, or when the file on disk is not what the hunks index.
+fn plan_reject(
+    state: &FileHunkState,
+    hunks: &[Arc<Hunk>],
+    disk: Option<&[u8]>,
+) -> Option<(Vec<Arc<Hunk>>, Option<String>)> {
+    let mut hunks: Vec<Arc<Hunk>> = hunks
+        .iter()
+        // A hunk that grew or changed since it was asked for keeps its id.
+        .map(|wanted| {
+            let same = |h: &&Arc<Hunk>| h.id == wanted.id && hunks_match_content(h, wanted);
+            state.hunks.iter().find(same).cloned()
+        })
+        .collect::<Option<_>>()?;
+    if hunks.iter().any(|h| h.user_touched)
+        || disk != state.current_content.as_str().map(str::as_bytes)
+    {
+        return None;
+    }
+    let new = match (&state.baseline, &state.current_content) {
+        // The file was deleted: restore it.
+        (FileContentState::Full(baseline), FileContentState::Missing) => Some(baseline.clone()),
+        // The file was created: delete it.
+        (FileContentState::Missing, FileContentState::Full(_)) => None,
+        (FileContentState::Full(_), FileContentState::Full(current)) => {
+            Some(undo_hunks(current, &mut hunks)?)
+        }
+        _ => return None,
+    };
+    Some((hunks, new))
+}
+
+/// Undo `hunks` in `current`. `None` when a hunk's lines are not there.
+fn undo_hunks(current: &str, hunks: &mut [Arc<Hunk>]) -> Option<String> {
+    let lines = split_lines(current);
+    // End to start, so earlier hunks' line numbers stay valid.
+    hunks.sort_by_key(|h| std::cmp::Reverse(h.line_info.new_start));
+    let mut text = current.to_string();
+    for hunk in hunks {
+        let info = &hunk.line_info;
+        let start = info.new_start.saturating_sub(1);
+        let here = lines.get(start..start.saturating_add(info.new_count))?;
+        if here.concat() != hunk.new_text {
+            return None;
+        }
+        text = patch_lines(
+            &text,
+            info.new_start,
+            info.new_count,
+            hunk.old_text.as_deref().unwrap_or(""),
+        );
+    }
+    Some(text)
+}
+
+/// The file's bytes, without following a link (`None` when absent).
+async fn read_disk(path: &Path) -> Result<Option<Vec<u8>>, HunkActionError> {
+    match tokio::fs::symlink_metadata(path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(HunkActionError::ReadError {
+            path: path.to_path_buf(),
+            source,
+        }),
+        Ok(meta) if meta.file_type().is_symlink() => Err(HunkActionError::WriteError {
+            path: path.to_path_buf(),
+            source: std::io::Error::other("the path is a symbolic link; not changed"),
+        }),
+        // Reading a pipe would block.
+        Ok(meta) if !meta.is_file() => Err(HunkActionError::ReadError {
+            path: path.to_path_buf(),
+            source: std::io::Error::other("not a regular file"),
+        }),
+        Ok(_) => {
+            tokio::fs::read(path)
+                .await
+                .map(Some)
+                .map_err(|source| HunkActionError::ReadError {
+                    path: path.to_path_buf(),
+                    source,
+                })
+        }
+    }
 }

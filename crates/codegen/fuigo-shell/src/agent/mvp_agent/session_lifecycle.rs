@@ -253,6 +253,44 @@ impl MvpAgent {
     pub(crate) fn for_each_resident(&self, f: impl FnMut(&acp::SessionId, &SessionHandle)) {
         self.session_registry.for_each_resident(f)
     }
+    /// The Flux key in use changed from `before` to `new`: the agent's own copy and the open sessions on it follow. A
+    /// model's own key stays. `install` puts `new` in the agent's copy even where that held no key.
+    pub(crate) fn adopt_flux_key(&self, before: Option<String>, new: &str, install: bool) {
+        let model = self.sampling_config.borrow().model.clone();
+        let held = if self.models_manager.keeps_own_key(&model) {
+            None
+        } else {
+            let mut config = self.sampling_config.borrow_mut();
+            if install || config.api_key.is_some() {
+                config.api_key.replace(new.to_owned())
+            } else {
+                None
+            }
+        };
+        // With no Flux key from any source, the agent's copy stands for it, unless it is the sign-in's token.
+        let old = before.or_else(|| {
+            held.filter(|key| {
+                self.auth_manager
+                    .current_or_expired()
+                    .is_none_or(|auth| auth.key != *key)
+            })
+        });
+        if let Some(old) = old.filter(|old| old != new) {
+            self.replace_resident_api_key(&old, new);
+        }
+    }
+
+    /// Tells every open session the process's key `old` is now `new`; a session on any other credential ignores it.
+    pub(crate) fn replace_resident_api_key(&self, old: &str, new: &str) {
+        self.for_each_resident(|_, handle| {
+            let _ = handle
+                .cmd_tx
+                .send(crate::session::SessionCommand::ReplaceApiKey {
+                    old: old.to_owned(),
+                    new: new.to_owned(),
+                });
+        });
+    }
     /// Every handle leaving residency passes through here: it SIGKILLs the child-process tree before the actor drains `Shutdown`.
     /// That runs even on idle-unload, so a wedged session's tree is still reclaimed.
     pub(super) fn take_session(&self, id: &acp::SessionId) -> Option<SessionHandle> {

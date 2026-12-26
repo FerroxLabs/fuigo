@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
-use rmcp::model::ClientJsonRpcMessage;
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest, RequestId, ServerJsonRpcMessage};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
 };
@@ -122,7 +122,50 @@ impl ThrottleState {
     }
 }
 
-/// Wraps any [`StreamableHttpClient`] and backs off `get_stream` reconnects; `post_message` / `delete_session` delegate untouched.
+/// Wordings servers use to say they do not hold the session a request named.
+const SESSION_REFUSALS: [&str; 9] = [
+    "no valid session",
+    "invalid session",
+    "invalid or missing session",
+    "unknown session",
+    "session not found",
+    "session id not found",
+    "session expired",
+    "session has expired",
+    "session terminated",
+];
+
+fn names_a_refused_session(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    SESSION_REFUSALS
+        .iter()
+        .any(|wording| lower.contains(wording))
+}
+
+/// True when a `tools/call` answer is the server refusing the session before dispatch without using HTTP 404: an
+/// HTTP 400, or an error that does not carry the request's id (absent, or a placeholder such as `"server-error"`).
+/// An error that answers the call by id may come from a tool that ran, and never matches.
+fn is_session_refusal<E: std::error::Error + Send + Sync + 'static>(
+    response: &Result<StreamableHttpPostResponse, StreamableHttpError<E>>,
+) -> bool {
+    match response {
+        Err(StreamableHttpError::UnexpectedServerResponse(m)) => {
+            m.starts_with("HTTP 400 ") && names_a_refused_session(m)
+        }
+        Ok(StreamableHttpPostResponse::Json(ServerJsonRpcMessage::Error(e), _)) => {
+            let answers_no_request = match &e.id {
+                None => true,
+                Some(RequestId::String(s)) => s.parse::<i64>().is_err(),
+                Some(RequestId::Number(_)) => false,
+            };
+            answers_no_request && names_a_refused_session(&e.error.message)
+        }
+        _ => false,
+    }
+}
+
+/// Wraps any [`StreamableHttpClient`] and backs off `get_stream` reconnects. `delete_session` delegates untouched, as
+/// does `post_message` except that a refused session on a `tools/call` is reported as [`StreamableHttpError::SessionExpired`].
 /// Clones share the throttle state (rmcp clones the client per stream task / reconnect).
 /// Backoff and episode state are per instance; the [`WarnBudget`] is the caller's, so a rebuilt client does not warn again within the cooldown.
 #[derive(Clone)]
@@ -253,9 +296,18 @@ impl<C: StreamableHttpClient + Sync> StreamableHttpClient for McpHttpClient<C> {
         crate::http_policy::check_url(&uri)
             .map_err(|reason| std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason))?;
         let auth_token = self.resolve_auth_token(auth_token).await?;
-        self.inner
+        let calls_in_session = session_id.is_some()
+            && matches!(&message, ClientJsonRpcMessage::Request(r)
+                if matches!(r.request, ClientRequest::CallToolRequest(_)));
+        let response = self
+            .inner
             .post_message(uri, message, session_id, auth_token, custom_headers)
-            .await
+            .await;
+        // rmcp then re-initializes and sends the call once more, as it does for a 404.
+        if calls_in_session && is_session_refusal(&response) {
+            return Err(StreamableHttpError::SessionExpired);
+        }
+        response
     }
 
     async fn delete_session(

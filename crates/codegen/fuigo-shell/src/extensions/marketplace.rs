@@ -251,13 +251,20 @@ async fn handle_update(
         }
         fuigo_plugin_marketplace::SourceKind::Git { url, branch } => {
             let cache_root = fuigo_plugin_marketplace::git::default_cache_root();
+            let (sync_url, sync_branch) = (url.clone(), branch.clone());
             // A plugin install the user asked for: the source fetch is not judged (a listing is; see `handle_list`).
-            match fuigo_plugin_marketplace::git::sync_source_cache_user_invoked(
-                url,
-                branch.as_deref(),
-                &cache_root,
-                fuigo_plugin_marketplace::git::SyncMode::Force,
-            ) {
+            // Blocking git work: off the Tokio worker.
+            let synced = tokio::task::spawn_blocking(move || {
+                fuigo_plugin_marketplace::git::sync_source_cache_user_invoked(
+                    &sync_url,
+                    sync_branch.as_deref(),
+                    &cache_root,
+                    fuigo_plugin_marketplace::git::SyncMode::Force,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("sync task failed: {e}")));
+            match synced {
                 Ok(lease) => {
                     let path = lease.path.clone();
                     marketplace_lease = Some(lease);
@@ -297,15 +304,27 @@ async fn handle_update(
         source_display_name: source.name.clone(),
         plugin_subdir: plugin_relative_path.to_string(),
     };
-    let mut registry = fuigo_agent::plugins::install_registry::InstallRegistry::load();
     let require_sha = crate::plugin::marketplace_require_sha();
-    let update_result = installer::update_from_marketplace_entry_transactional(
-        &marketplace_root,
-        &entry,
-        provenance,
-        &mut registry,
-        require_sha,
-    );
+    let update_root = marketplace_root.clone();
+    // Staging copies and git run blocking work while the cache lease is held: off the Tokio worker.
+    let update_result = tokio::task::spawn_blocking(move || {
+        let mut registry = fuigo_agent::plugins::install_registry::InstallRegistry::load();
+        installer::update_from_marketplace_entry_transactional(
+            &update_root,
+            &entry,
+            provenance,
+            &mut registry,
+            require_sha,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(
+            fuigo_agent::plugins::install_registry::InstallError::InstallFailed {
+                detail: format!("update task failed: {e}"),
+            },
+        )
+    });
     drop(marketplace_lease);
 
     match update_result {
@@ -2019,5 +2038,17 @@ mod conversion_tests {
             components.skills[0].description.as_deref(),
             Some("Review staged changes")
         );
+    }
+}
+
+#[cfg(test)]
+mod update_off_the_reactor_tests {
+    /// The update body does blocking git and file work: it must not run on a Tokio worker holding the cache lease.
+    #[test]
+    fn handle_update_runs_its_blocking_work_off_the_reactor() {
+        let src = include_str!("marketplace.rs");
+        let start = src.find("async fn handle_update(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        assert!(src[start..end].contains("spawn_blocking"));
     }
 }

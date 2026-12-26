@@ -22,10 +22,14 @@
 //! Freeze and cancel share one outcome policy: ledger marks only on fail-closed;
 //! sticky and background_live are report-level only.
 //!
+//! A cut model call (it was sent, not refused, and ended without a usage report,
+//! or its reply was not accepted) is kept apart in [`UsageTotals::cut`]: it does not set `incomplete`, because
+//! only clients that ask for it are told (`fuigo/partialCost`).
+//!
 //! Projection (`PromptUsage`) never invents tokens; it only ORs completeness
 //! and scrubs costs when partial or incomplete.
 
-use fuigo_sampling_types::TokenUsage;
+use fuigo_sampling_types::{AttemptAccounting, TokenUsage};
 use indexmap::IndexMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,6 +44,8 @@ pub struct UsageTotals {
     /// USD ticks (1e10 per USD). Absent when no call reported cost.
     pub cost_usd_ticks: Option<i64>,
     pub cost_missing_calls: u64,
+    /// Set once a model call was cut. Holds what cut calls reported that the fields above leave out.
+    pub cut: Option<Box<UsageTotals>>,
 }
 
 impl UsageTotals {
@@ -59,7 +65,27 @@ impl UsageTotals {
             api_duration_ms: api_duration_ms.unwrap_or(0),
             cost_usd_ticks,
             cost_missing_calls: u64::from(cost_usd_ticks.is_none()),
+            cut: None,
         }
+    }
+
+    /// Whether nothing but cut calls was recorded here.
+    pub fn is_only_cut(&self) -> bool {
+        self.cut.is_some()
+            && *self
+                == Self {
+                    cut: self.cut.clone(),
+                    ..Self::default()
+                }
+    }
+
+    /// These totals with the known usage of cut calls added.
+    pub fn with_cut(&self) -> Self {
+        let mut totals = self.clone();
+        if let Some(cut) = totals.cut.take() {
+            totals.fold_totals(&cut);
+        }
+        totals
     }
 
     pub fn total_tokens(&self) -> u64 {
@@ -81,6 +107,7 @@ impl UsageTotals {
             api_duration_ms,
             cost_usd_ticks,
             cost_missing_calls,
+            cut,
         } = other;
         self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
@@ -93,6 +120,9 @@ impl UsageTotals {
         self.api_duration_ms = self.api_duration_ms.saturating_add(*api_duration_ms);
         self.cost_missing_calls = self.cost_missing_calls.saturating_add(*cost_missing_calls);
         self.cost_usd_ticks = merge_cost_ticks(self.cost_usd_ticks, *cost_usd_ticks);
+        if let Some(cut) = cut {
+            self.cut.get_or_insert_default().fold_totals(cut);
+        }
     }
 }
 
@@ -129,6 +159,27 @@ impl UsageLedger {
         self.fold_entry(model_id, &call);
     }
 
+    /// Record one cut main-loop call. `unrecorded` is what it reported, or `None` when that is already in the totals
+    /// (a cut attempt whose retry succeeded).
+    pub fn record_cut_call(&mut self, model_id: &str, unrecorded: Option<&AttemptAccounting>) {
+        let cut = unrecorded.map_or_else(UsageTotals::default, |known| {
+            let usage = known.usage.clone().unwrap_or_default();
+            UsageTotals::from_call(&usage, None, known.cost_usd_ticks)
+        });
+        self.fold_entry(
+            model_id,
+            &UsageTotals {
+                cut: Some(Box::new(cut)),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Whether nothing but cut calls was recorded in this ledger.
+    pub fn is_only_cut(&self) -> bool {
+        !self.incomplete && self.totals.is_only_cut()
+    }
+
     /// Fold subagent usage without incrementing `main_loop_model_calls`.
     pub fn record_subagent(&mut self, by_model: &[(String, UsageTotals)], incomplete: bool) {
         for (model_id, totals) in by_model {
@@ -145,6 +196,15 @@ impl UsageLedger {
 
     fn fold_entry(&mut self, model_id: &str, totals: &UsageTotals) {
         self.totals.fold_totals(totals);
+        // A row opened by a cut call moves behind the others when its first finished call arrives: rows keep the order
+        // of finished calls.
+        if !totals.is_only_cut()
+            && let Some(row) = self.by_model.get(model_id)
+            && row.is_only_cut()
+        {
+            let row = self.by_model.shift_remove(model_id).unwrap_or_default();
+            self.by_model.insert(model_id.to_owned(), row);
+        }
         self.by_model
             .entry(model_id.to_owned())
             .or_default()
@@ -198,5 +258,35 @@ mod tests {
 
         ledger.record_subagent(&[], true);
         assert!(ledger.incomplete);
+    }
+
+    #[test]
+    fn cut_calls_stay_apart_and_keep_the_row_order() {
+        let mut ledger = UsageLedger::default();
+        ledger.record_cut_call(
+            "a",
+            Some(&AttemptAccounting {
+                usage: Some(tu(7, 3)),
+                cost_usd_ticks: Some(5),
+                unknown_liability: true,
+            }),
+        );
+        assert!(ledger.is_only_cut());
+        assert!(!ledger.incomplete);
+        ledger.record_main_loop_call("b", &tu(100, 10), None, Some(70));
+        ledger.record_main_loop_call("a", &tu(1, 1), None, Some(30));
+        assert!(!ledger.is_only_cut());
+        assert_eq!(ledger.by_model.keys().collect::<Vec<_>>(), ["b", "a"]);
+        assert_eq!(ledger.totals.input_tokens, 101);
+        assert_eq!(ledger.totals.cost_usd_ticks, Some(100));
+        let known = ledger.totals.with_cut();
+        assert_eq!((known.input_tokens, known.output_tokens), (108, 14));
+        assert_eq!(known.cost_usd_ticks, Some(105));
+
+        // A child's cut call reaches the parent through its rows.
+        let mut parent = UsageLedger::default();
+        parent.record_subagent(&ledger.by_model.into_iter().collect::<Vec<_>>(), false);
+        assert_eq!(parent.totals.with_cut().cost_usd_ticks, Some(105));
+        assert!(parent.totals.cut.is_some());
     }
 }

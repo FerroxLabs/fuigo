@@ -521,7 +521,7 @@ mod imp {
 
     /// The child is checked from its own handle to sit directly in `dir` (final paths, as P154's
     /// `hold_folders_beneath_windows`): a pinned folder turned into a junction in place (possible while it is empty)
-    /// would otherwise lead the open outside (Astra r2).
+    /// would otherwise lead the open outside.
     pub(super) fn open_child(dir: &PinnedDir, name: &OsStr) -> io::Result<PinnedDir> {
         let os_path = dir.os_path.join(name);
         let handle = open_dir_handle(&os_path, false)?;
@@ -610,7 +610,7 @@ mod imp {
     }
 
     /// A pin does not stop an EMPTY folder from being turned into a junction in place (an open for
-    /// `FILE_WRITE_ATTRIBUTES` alone is not share-checked; P154, Astra r1). So nothing is deleted by path: the entry is
+    /// `FILE_WRITE_ATTRIBUTES` alone is not share-checked). So nothing is deleted by path: the entry is
     /// opened itself (`FILE_FLAG_OPEN_REPARSE_POINT`), must really sit directly in the pinned folder (final paths of both
     /// handles), and is deleted through that handle.
     pub(super) fn remove_child_file(dir: &PinnedDir, name: &OsStr) -> io::Result<()> {
@@ -704,7 +704,7 @@ mod imp {
     }
 
     /// Every entry is removed through a handle checked to sit directly in its pinned parent, and every folder is pinned
-    /// (and checked the same way, [`open_child`]) while its entries are removed (Astra r2: no path-based
+    /// (and checked the same way, [`open_child`]) while its entries are removed (no path-based
     /// `remove_dir_all` after the check).
     fn remove_tree_at(dir: &PinnedDir, name: &OsStr, depth: usize) -> io::Result<()> {
         if child_info(dir, name)?.kind != EntryKind::Dir {
@@ -727,7 +727,7 @@ mod imp {
 
     /// The lock file is opened (or created) as the entry itself, checked to sit directly in the pinned folder BEFORE
     /// its ACL is tightened, and a file this created elsewhere (the pinned folder was turned into a junction while it
-    /// was empty) is deleted again through its own handle (Astra r3).
+    /// was empty) is deleted again through its own handle.
     pub(super) fn open_lock(dir: &PinnedDir, name: &str) -> Option<std::fs::File> {
         let name = OsStr::new(name);
         let path = dir.os_path.join(name);

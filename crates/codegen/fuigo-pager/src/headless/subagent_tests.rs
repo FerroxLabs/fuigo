@@ -1,4 +1,4 @@
-//! HEADLESS/PARENT (R-188, R-191): a subagent's output is never part of the main answer. Every test feeds the real message handler.
+//! HEADLESS/PARENT: a subagent's output is never part of the main answer. Every test feeds the real message handler.
 
 use super::*;
 use serde_json::{Value, json};

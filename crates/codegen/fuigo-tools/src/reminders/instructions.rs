@@ -132,7 +132,7 @@ mod tests {
         assert!(!out.contains("</system-reminder>"));
     }
 
-    /// R-62(2): the body goes through the one shared escape, so any-case reminder tags and memory-context frames are
+    /// The body goes through the one shared escape, so any-case reminder tags and memory-context frames are
     /// escaped here exactly as at start-up.
     #[test]
     fn body_escapes_reminder_and_memory_tags_in_any_case() {
@@ -146,7 +146,7 @@ mod tests {
         assert!(out.contains("&lt;/System_Reminder>") && out.contains("&lt;memory-context id=1>"));
     }
 
-    /// R-81(5): a body or a key path cannot close the frame with any case of its tag.
+    /// A body or a key path cannot close the frame with any case of its tag.
     #[test]
     fn frame_close_in_any_case_from_body_or_key_is_escaped() {
         let frames = |out: &str| out.to_lowercase().matches("</instruction_update").count();

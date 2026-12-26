@@ -442,7 +442,11 @@ impl AcpTerminalAdapter {
     }
 
     async fn release_foreground_terminal(&self, id: &acp::TerminalId, batch: bool) {
-        release_terminal(&self.gateway, &self.session_id, id).await;
+        let _ = tokio::time::timeout(
+            crate::acp_terminal::CLIENT_CALL_DEADLINE,
+            release_terminal(&self.gateway, &self.session_id, id),
+        )
+        .await;
         let mut terminals = self
             .batch_terminals
             .lock()
@@ -550,30 +554,39 @@ impl TerminalBackend for AcpTerminalAdapter {
                 return Err(ComputerError::io(e.to_string()));
             }
             Err(_) => {
-                let _ = self
-                    .gateway
-                    .send_request(acp::KillTerminalRequest::new(
+                let _ = tokio::time::timeout(
+                    crate::acp_terminal::CLIENT_CALL_DEADLINE,
+                    self.gateway.send_request(acp::KillTerminalRequest::new(
                         self.session_id.clone(),
                         create_res.terminal_id.clone(),
-                    ))
-                    .await;
+                    )),
+                )
+                .await;
                 true
             }
         };
 
-        let output = match self
-            .gateway
-            .send_request(acp::TerminalOutputRequest::new(
+        let output = match tokio::time::timeout(
+            crate::acp_terminal::CLIENT_CALL_DEADLINE,
+            self.gateway.send_request(acp::TerminalOutputRequest::new(
                 self.session_id.clone(),
                 create_res.terminal_id.clone(),
-            ))
-            .await
+            )),
+        )
+        .await
         {
-            Ok(output) => output,
-            Err(e) => {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => {
                 self.release_foreground_terminal(&create_res.terminal_id, batch)
                     .await;
                 return Err(ComputerError::io(e.to_string()));
+            }
+            Err(_) => {
+                self.release_foreground_terminal(&create_res.terminal_id, batch)
+                    .await;
+                return Err(ComputerError::io(
+                    "the client did not return the terminal output".to_string(),
+                ));
             }
         };
 
@@ -662,7 +675,7 @@ impl TerminalBackend for AcpTerminalAdapter {
     }
 
     async fn get_task(&self, task_id: &str) -> Option<TaskSnapshot> {
-        // Astra r2 NEW-5: a client that does not answer `terminal/output` (the connection of a parked session
+        // A client that does not answer `terminal/output` (the connection of a parked session
         // holds it until the unpark) must not stall the caller, which is the session actor for a task list:
         // after the bound the snapshot comes from the task's log file, like any failed live poll.
         let live = tokio::time::timeout(
@@ -746,7 +759,7 @@ impl TerminalBackend for AcpTerminalAdapter {
                 output_file,
                 limit,
             } => {
-                // Astra r3 F9: the log read answers under the same bound as the live poll (a log on a stalled
+                // The log read answers under the same bound as the live poll (a log on a stalled
                 // mount must not stall the session actor that lists tasks); past it the snapshot keeps what it has.
                 let tail =
                     tokio::time::timeout(LIVE_OUTPUT_BOUND, read_log_tail(&output_file, limit))

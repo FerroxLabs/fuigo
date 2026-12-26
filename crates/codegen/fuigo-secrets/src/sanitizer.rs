@@ -18,7 +18,7 @@ static GITHUB_TOKEN_REGEX: LazyLock<Regex> =
 /// GitLab (`glpat-`) and Slack (`xoxa-`/`xoxb-`/`xoxp-`/`xapp-`) tokens.
 static VENDOR_TOKEN_REGEX: LazyLock<Regex> =
     LazyLock::new(|| compile(r"\b(?:glpat-|xox[abprs]-|xapp-)[A-Za-z0-9-]{10,}"));
-/// Other vendor token families with a fixed prefix (audit S11-F2): npm, Hugging Face, SendGrid, DigitalOcean, Shopify,
+/// Other vendor token families with a fixed prefix: npm, Hugging Face, SendGrid, DigitalOcean, Shopify,
 /// Stripe live publishable/restricted keys and webhook secrets, Groq, PyPI and Google OAuth access tokens. (Stripe
 /// `sk_live_` is already covered by the `sk_` prefix pattern.) Every alternative starts with a literal, so the scan
 /// stays linear.
@@ -44,13 +44,13 @@ static PEM_PRIVATE_KEY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 /// a terminal carries these between and after its lines (P120, R113 r5 #3).
 const ANSI_ESCAPE: &str = r"\x1b\[[0-9;?]*[ -/]*[@-~]";
 
-/// A PEM private-key block with no END line (P113 r3, Astra r3 #6: a torn file, or output cut short): the BEGIN line
+/// A PEM private-key block with no END line: the BEGIN line
 /// and, when nothing but blanks and colour codes follow the marker on its line, every following line that is wholly
 /// base64 (indented or not, Astra r4 #4, with colour codes around it, P120; a line with any other text ends the body
-/// and is kept, Astra r4 #6). A marker with ordinary text after it on its line is redacted along with that line and
-/// opens no body (P120, Astra r5 #4). Runs after [`PEM_PRIVATE_KEY_REGEX`], so it only meets a block that has no end.
+/// and is kept). A marker with ordinary text after it on its line is redacted along with that line and
+/// opens no body. Runs after [`PEM_PRIVATE_KEY_REGEX`], so it only meets a block that has no end.
 /// Archive only ([`redact_credential_shapes`]): the telemetry scrub keeps an unterminated BEGIN line so Sentry's
-/// fragment check, which joins scrubbed strings, still sees the whole block (Astra r4 #2).
+/// fragment check, which joins scrubbed strings, still sees the whole block.
 static PEM_UNTERMINATED_PRIVATE_KEY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     compile(&format!(
         r"(?m)-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?:{ansi}|[ \t])*\r?$(?:\r?\n[ \t]*(?:{ansi})*[A-Za-z0-9+/=]+(?:{ansi}|[ \t])*\r?$)*|[^\n]*)",
@@ -384,7 +384,7 @@ fn redact_secret_shapes(input: &str) -> Cow<'_, str> {
 /// Whether `input` opens a PEM private-key block it does not close: its last BEGIN marker has no END after it, nothing
 /// but blanks and colour codes follows the marker on its line, and every line after that is base64 (or blank). The body
 /// may then follow in the next string or record ([`PrivateKeyJoin`]). A marker with ordinary text after it, on its
-/// line or on a line after the body, opens nothing (P113 r4 #1; P120, Astra r5 #4).
+/// line or on a line after the body, opens nothing (P113 r4 #1).
 pub fn opens_private_key_block(input: &str) -> bool {
     let rest = PEM_PRIVATE_KEY_REGEX.replace_all(input, "");
     let Some(marker) = PEM_BEGIN_MARKER_REGEX.find_iter(&rest).last() else {
@@ -571,12 +571,26 @@ fn marker_fragment(s: &str) -> Option<String> {
     plausible.then(|| tail.to_string())
 }
 
-/// The end of the first END marker of a private key in `s`, as a byte offset.
+/// The end of the first END marker of a private key in `s`, as a byte offset. The marker is one line:
+/// `-----END ` + capitals and spaces + `PRIVATE KEY-----`, so an `END CERTIFICATE` line followed by a `BEGIN ... PRIVATE KEY`
+/// line is not an end.
 fn end_marker_end(s: &str) -> Option<usize> {
+    const HEAD: &str = "-----END ";
     const TAIL: &str = "PRIVATE KEY-----";
-    let at = s.find("-----END ")?;
-    let tail = s[at..].find(TAIL)?;
-    Some(at + tail + TAIL.len())
+    let mut from = 0;
+    while let Some(found) = s[from..].find(HEAD) {
+        let start = from + found + HEAD.len();
+        let line = &s[start..][..s[start..].find('\n').unwrap_or(s.len() - start)];
+        if let Some(tail) = line.find(TAIL)
+            && line[..tail]
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b' ')
+        {
+            return Some(start + tail + TAIL.len());
+        }
+        from = start;
+    }
+    None
 }
 
 /// Replace the leading lines of `s` that are base64 by [`REDACTED`]; `true` when there were any.
@@ -1443,8 +1457,8 @@ static URL_1045_REGEX: LazyLock<Regex> =
     LazyLock::new(|| compile(r#"https?://[^\s"'<>(){}\[\],;`]+"#));
 
 /// What follows a URL that 1.0.45 re-serialised ending in `key=`: optional blanks, a quote, then an assignment value.
-static NEXT_VALUE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| compile(r#"\A\s*(["']?)([^\s"',&]{8,})"#));
+/// Any length: the key is already known to be a credential's, so a short value after it is hidden too.
+static NEXT_VALUE_REGEX: LazyLock<Regex> = LazyLock::new(|| compile(r#"\A\s*(["']?)([^\s"',&]+)"#));
 
 /// u46 spans5 (found by the 100k differential run): through 1.0.45 the URL pass re-serialised a query whose last pair
 /// has no value (`?a=1&db_password`, `?db_pass%77ord=`) as `...&db_password=`, so when that key (decoded) ends in a
@@ -1589,7 +1603,7 @@ fn authority_scan(raw: &[u8]) -> AuthorityScan<'_> {
     };
     let c: &[u8] = &cleaned;
     let n = c.len();
-    // A TAB, LF or CR sat right before `c[k]` in the original: it starts a word there (Fable r3 L3: `see\thttp:u:p@h`
+    // A TAB, LF or CR sat right before `c[k]` in the original: it starts a word there (`see\thttp:u:p@h`
     // is `http`, as well as `seehttp`).
     let break_before = |k: usize| k > 0 && !idx.is_empty() && idx[k] > idx[k - 1] + 1;
     let slash = |b: u8| matches!(b, b'/' | b'\\');
@@ -1975,6 +1989,19 @@ mod frozen_1045;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_marker_is_one_private_key_line() {
+        let crossed = "-----END CERTIFICATE-----\n-----BEGIN EC\x20PRIVATE KEY-----\nMIIBabc";
+        assert_eq!(end_marker_end(crossed), None);
+        let s = "tail\n-----END RSA PRIVATE KEY-----\nrest";
+        assert_eq!(
+            &s[..end_marker_end(s).unwrap()],
+            "tail\n-----END RSA PRIVATE KEY-----"
+        );
+        let s = "-----END CERTIFICATE-----\n-----END PRIVATE KEY-----";
+        assert_eq!(end_marker_end(s), Some(s.len()));
+    }
 
     /// `redact_secrets` with an empty credential registry. The registry is process-wide and the
     /// `sent_credentials` tests leave short values in it, so a shape test takes the registry lock and clears it
@@ -2582,7 +2609,7 @@ mod tests {
         ));
     }
 
-    /// P113 r3 (Astra r3 #6): a PEM block with no END line still loses its BEGIN line and base64 body; text after the
+    /// P113 r3: a PEM block with no END line still loses its BEGIN line and base64 body; text after the
     /// body is kept.
     #[test]
     fn p113_torn_pem_block_is_redacted() {
@@ -2592,10 +2619,10 @@ mod tests {
         );
         let out = redact_private_key_blocks(torn);
         assert_eq!(out, "log\n[REDACTED_SECRET]\n\nafter");
-        // Astra r4 #2: the telemetry scrub keeps the unterminated BEGIN line, so Sentry's joined-fragment check still
+        // The telemetry scrub keeps the unterminated BEGIN line, so Sentry's joined-fragment check still
         // sees the whole block.
         assert!(redact_secrets(torn).contains(concat!("-----BEGIN RSA PRI", "VATE KEY-----")));
-        // Astra r4 #4: an indented body; #6: a following line that is not base64 is kept whole.
+        // An indented body; #6: a following line that is not base64 is kept whole.
         let indented = concat!(
             "-----BEGIN PRI",
             "VATE KEY-----\n    MIIEp113FakeIndentedBody\n    QUJD==\nrequest failed: timeout"
@@ -2827,7 +2854,7 @@ mod tests {
         assert!(!out.contains('@'), "{out:?}");
     }
 
-    /// Review r2 (Astra H2): the rule follows the parser, so slashless special schemes, upper case, spaces and
+    /// Review r2: the rule follows the parser, so slashless special schemes, upper case, spaces and
     /// non-ASCII inside the password, and TAB/LF/CR anywhere all lose their credentials.
     #[test]
     fn userinfo_is_removed_wherever_the_parser_finds_it() {
@@ -2882,7 +2909,7 @@ mod tests {
         }
     }
 
-    /// u46 r3 (Astra r3 H3): a line break no longer ends the authority, as for the parser, which reads
+    /// u46 r3: a line break no longer ends the authority, as for the parser, which reads
     /// `example.combob` as the username of the first URL. The second line's userinfo-shaped prefix goes with it: this
     /// over-redaction (r2 kept these unchanged, under-redacting `postgres://alice:\ns3cret@db/`) is accepted, the
     /// scrub feeds telemetry and doctor output only. A backslash still ends a special authority.
@@ -4198,6 +4225,9 @@ mod tests {
                 "Swordfish987",
             ),
             ("https://h/p?a=1&db_pass%77ord Swordfish987", "Swordfish987"),
+            // A short value after the same dangling key.
+            ("https://h/p?a=1&db_password\n\nSw1", "Sw1"),
+            ("https://h/p?a=1&db_password Sw1", "Sw1"),
             ("https://h/p?db_password=\"Swordfish987\"", "Swordfish987"),
             (
                 "https://h/p?a=1&x%3D1%24TOKEN\n\nSwordfish987",

@@ -250,7 +250,31 @@ pub struct FileConflict {
     pub base: Option<String>,
     pub ours: Option<String>,
     pub theirs: Option<String>,
+    /// Some side is not UTF-8 text. Such a side is sent as `None`, so with this set a `None` side may be binary, not
+    /// absent: a client must not read `theirs: null` as a delete when `binary` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binary: bool,
 }
+/// A file apply could not write, delete or read.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApplyFailure {
+    pub path: String,
+    pub error: String,
+}
+/// What a file held in the main checkout before apply replaced or deleted it, when that differed from main's HEAD.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedFile {
+    pub path: String,
+    /// The command that prints the old content (for a symlink, its target) when run in the main checkout.
+    pub restore: String,
+}
+/// Result of `workspace.apply_worktree`, tagged by `status`. A client must treat any status other than `success` as
+/// not fully applied: `conflicts` and `failed` both leave some of the worktree's changes out of the main checkout.
+/// `overwrite` can return `conflicts` too: for a worktree with no record of what it started from, a file main edited
+/// since the fork is listed as a conflict instead of being overwritten. A conflict's `base` is also `None` when the
+/// starting content was an uncommitted copy of main's file. `merge` also returns `conflicts` for a changed file that
+/// has uncommitted changes in main. `saved` lists the uncommitted content of main's that apply
+/// was about to replace or delete, and is left out when there was none.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status")]
 pub enum ApplyWorktreeResponse {
@@ -259,11 +283,24 @@ pub enum ApplyWorktreeResponse {
         files: Vec<GitFileChange>,
         #[serde(rename = "gitRoot")]
         git_root: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        saved: Vec<SavedFile>,
     },
     #[serde(rename = "conflicts")]
     Conflicts {
         files: Vec<GitFileChange>,
         conflicts: Vec<FileConflict>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        saved: Vec<SavedFile>,
+    },
+    /// Some files could not be applied: `files` were, `failed` were not, and `conflicts` were left alone.
+    #[serde(rename = "failed")]
+    Failed {
+        files: Vec<GitFileChange>,
+        conflicts: Vec<FileConflict>,
+        failed: Vec<ApplyFailure>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        saved: Vec<SavedFile>,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

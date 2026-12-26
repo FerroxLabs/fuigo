@@ -134,6 +134,16 @@ fn resolve_mutation_caller<'a>(
         ))),
     }
 }
+/// A caller bound to one session may act only on that session; an unbound caller (no envelope session) is not restricted here.
+fn require_bound(bound_session: Option<&str>, target: &str) -> WorkspaceResult<()> {
+    match bound_session {
+        Some(bound) if bound != target => Err(WorkspaceError::Unauthorized {
+            caller: bound.to_owned(),
+            target: target.to_owned(),
+        }),
+        _ => Ok(()),
+    }
+}
 /// Audit-log and count a mutation RPC on [`WORKSPACE_RPC_MUTATION_TOTAL`].
 /// Failures log at WARN because that arm carries rejected cross-session forgeries (`Unauthorized`), the audit trail's most interesting event.
 fn record_mutation_rpc<T>(
@@ -468,6 +478,7 @@ impl WorkspaceRpcHandler {
                     .get("session_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| WorkspaceError::HubError("missing session_id".into()))?;
+                require_bound(bound_session, session_id)?;
                 let session = self
                     .workspace
                     .session(session_id)
@@ -480,6 +491,7 @@ impl WorkspaceRpcHandler {
                     .get("session_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| WorkspaceError::HubError("missing session_id".into()))?;
+                require_bound(bound_session, session_id)?;
                 let session = self
                     .workspace
                     .session(session_id)
@@ -494,6 +506,7 @@ impl WorkspaceRpcHandler {
                     .get("session_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| WorkspaceError::HubError("missing session_id".into()))?;
+                require_bound(bound_session, session_id)?;
                 let session = self
                     .workspace
                     .session(session_id)
@@ -508,6 +521,7 @@ impl WorkspaceRpcHandler {
                     .get("session_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| WorkspaceError::HubError("missing session_id".into()))?;
+                require_bound(bound_session, session_id)?;
                 let task_id = params
                     .get("task_id")
                     .and_then(Value::as_str)
@@ -528,6 +542,7 @@ impl WorkspaceRpcHandler {
                     .get("session_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| WorkspaceError::HubError("missing session_id".into()))?;
+                require_bound(bound_session, session_id)?;
                 let task_id = params
                     .get("task_id")
                     .and_then(Value::as_str)
@@ -547,6 +562,7 @@ impl WorkspaceRpcHandler {
                     .get("session_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| WorkspaceError::HubError("missing session_id".into()))?;
+                require_bound(bound_session, session_id)?;
                 let session = self
                     .workspace
                     .session(session_id)
@@ -1011,6 +1027,7 @@ impl WorkspaceRpcHandler {
                 let req: BeginPromptReq = serde_json::from_value(params).map_err(|e| {
                     WorkspaceError::HubError(format!("invalid params for begin_prompt: {e}"))
                 })?;
+                require_bound(bound_session, &req.session_id)?;
                 self.workspace
                     .session(&req.session_id)
                     .ok_or_else(|| WorkspaceError::SessionNotFound(req.session_id.clone()))?;
@@ -1026,6 +1043,7 @@ impl WorkspaceRpcHandler {
                 let req: EndPromptReq = serde_json::from_value(params).map_err(|e| {
                     WorkspaceError::HubError(format!("invalid params for end_prompt: {e}"))
                 })?;
+                require_bound(bound_session, &req.session_id)?;
                 self.workspace
                     .session(&req.session_id)
                     .ok_or_else(|| WorkspaceError::SessionNotFound(req.session_id.clone()))?;
@@ -1041,6 +1059,7 @@ impl WorkspaceRpcHandler {
                 let req: GetRewindPointsReq = serde_json::from_value(params).map_err(|e| {
                     WorkspaceError::HubError(format!("invalid params for get_rewind_points: {e}"))
                 })?;
+                require_bound(bound_session, &req.session_id)?;
                 let session = self
                     .workspace
                     .session(&req.session_id)
@@ -1068,6 +1087,7 @@ impl WorkspaceRpcHandler {
                 let req: RewindToReq = serde_json::from_value(params).map_err(|e| {
                     WorkspaceError::HubError(format!("invalid params for rewind_to: {e}"))
                 })?;
+                require_bound(bound_session, &req.session_id)?;
                 self.workspace
                     .session(&req.session_id)
                     .ok_or_else(|| WorkspaceError::SessionNotFound(req.session_id.clone()))?;
@@ -1155,7 +1175,13 @@ impl ToolServerHandler for WorkspaceRpcHandler {
         };
         let envelope =
             serde_json::to_value(envelope).expect("RpcEnvelope<Value> serialization is infallible");
-        terminal_only(Ok(TypedToolOutput::from_value(tool_id, envelope)))
+        // Only `value` crosses the wire to the client UI; a model-facing JSON dump of it would serialize the reply twice
+        terminal_only(Ok(TypedToolOutput {
+            tool_id,
+            value: envelope,
+            model_output: Vec::new(),
+            chat_completion_output: None,
+        }))
     }
     async fn handle_hook(&self, session_id: SessionId, frame: HookFrame) {
         match frame.event {

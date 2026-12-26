@@ -252,6 +252,8 @@ fn warm_lookup(origin: &str, now: Instant) -> WarmLookup {
 }
 
 pub(crate) use first_use::note_first_sampling_use;
+#[cfg(test)]
+pub(crate) use first_use::note_first_use_in;
 
 mod first_use {
     use std::collections::HashSet;
@@ -264,12 +266,6 @@ mod first_use {
 
     static FIRST_USE_NOTED: LazyLock<Mutex<HashSet<String>>> =
         LazyLock::new(|| Mutex::new(HashSet::new()));
-
-    fn first_use_noted() -> std::sync::MutexGuard<'static, HashSet<String>> {
-        FIRST_USE_NOTED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
 
     /// Warm freshness at first use, not observed pool reuse — reqwest
     /// exposes no pool-hit signal.
@@ -304,11 +300,16 @@ mod first_use {
     }
 
     pub(crate) fn note_first_sampling_use(base_url: &str) {
+        note_first_use_in(&FIRST_USE_NOTED, base_url);
+    }
+
+    /// The noted-origin set is a parameter so a test can use a private one: the process-wide set evicts an arbitrary origin at 32.
+    pub(crate) fn note_first_use_in(noted: &Mutex<HashSet<String>>, base_url: &str) {
         let Some(origin) = super::endpoint_origin(base_url) else {
             return;
         };
         {
-            let mut noted = first_use_noted();
+            let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
             if noted.contains(&origin) {
                 return;
             }

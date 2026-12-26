@@ -85,10 +85,22 @@ async fn compaction_request_body(
     backend: ApiBackend,
     reasoning_effort: Option<ReasoningEffort>,
 ) -> serde_json::Value {
+    let (result, body) = compaction_run(backend.clone(), reasoning_effort, None).await;
+    let output = result.unwrap_or_else(|_| panic!("{backend:?} compaction must succeed"));
+    assert_eq!(output.content, SUMMARY);
+    body
+}
+
+/// Runs one compaction; `messages_events` replaces the Messages stream when set.
+async fn compaction_run(
+    backend: ApiBackend,
+    reasoning_effort: Option<ReasoningEffort>,
+    messages_events: Option<fn() -> Vec<Event>>,
+) -> (Result<CompactOutput, CompactFailure>, serde_json::Value) {
     let (path, events): (&str, fn() -> Vec<Event>) = match backend {
         ApiBackend::ChatCompletions => ("/v1/chat/completions", chat_completions_stream),
         ApiBackend::Responses => ("/v1/responses", responses_stream),
-        ApiBackend::Messages => ("/v1/messages", messages_stream),
+        ApiBackend::Messages => ("/v1/messages", messages_events.unwrap_or(messages_stream)),
     };
     let captured = Arc::new(Mutex::new(None::<serde_json::Value>));
     let cap = captured.clone();
@@ -136,7 +148,7 @@ async fn compaction_request_body(
         ConversationItem::assistant("I fixed it."),
         ConversationItem::user("Summarize the conversation so far."),
     ];
-    let output = generate_session_compact(
+    let result = generate_session_compact(
         chat_history,
         0,
         vec![],
@@ -149,9 +161,7 @@ async fn compaction_request_body(
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
     )
-    .await
-    .unwrap_or_else(|_| panic!("{backend:?} compaction must succeed"));
-    assert_eq!(output.content, SUMMARY);
+    .await;
 
     let body = captured
         .lock()
@@ -159,7 +169,43 @@ async fn compaction_request_body(
         .take()
         .expect("compaction request must reach the mock server");
     let _ = shutdown_tx.send(());
-    body
+    (result, body)
+}
+
+fn messages_stream_cut_before_stop_reason() -> Vec<Event> {
+    let mut events = messages_stream();
+    events.truncate(4);
+    events
+}
+
+fn messages_stream_without_message_stop() -> Vec<Event> {
+    let mut events = messages_stream();
+    events.pop();
+    events
+}
+
+/// A Messages compaction body cut before its stop reason is a retryable failure, not a summary.
+#[tokio::test]
+async fn messages_compaction_rejects_a_stream_cut_before_its_stop_reason() {
+    let (result, _) = compaction_run(
+        ApiBackend::Messages,
+        None,
+        Some(messages_stream_cut_before_stop_reason),
+    )
+    .await;
+    assert!(matches!(result, Err(CompactFailure::Transient(_))));
+}
+
+/// A stop reason seen and every block closed is a finished summary even if `message_stop` never arrives.
+#[tokio::test]
+async fn messages_compaction_accepts_a_stream_that_lost_only_message_stop() {
+    let (result, _) = compaction_run(
+        ApiBackend::Messages,
+        None,
+        Some(messages_stream_without_message_stop),
+    )
+    .await;
+    assert_eq!(result.ok().map(|o| o.content).as_deref(), Some(SUMMARY));
 }
 
 fn absent(body: &serde_json::Value, pointer: &str) -> bool {

@@ -75,6 +75,10 @@ pub struct SessionNotification {
 /// Trust cost only when present **and** not `usageIsIncomplete` **and** not
 /// `costIsPartial`. Absence of cost means untrustworthy or unknown, not free.
 ///
+/// A client that sets [`PARTIAL_COST_CAPABILITY`] gets another form for a bill with a cut model call (it began a
+/// response and ended without a usage report): both flags, the known tokens and the known cost. Every other client
+/// gets the form without cut calls. See [`Self::cut_calls`].
+///
 /// Mixed headless shape is frozen for external-tool compatibility: snake_case
 /// on totals (`usage.input_tokens`, `total_cost_usd`) and camelCase under
 /// `modelUsage` (`inputTokens`, `costUSD`). Per-model rows are a reduced
@@ -99,6 +103,66 @@ pub struct PromptUsage {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub usage_is_incomplete: bool,
+    /// Internal: the form for a client that reads partial costs, set when a model call was cut. Each client connection
+    /// swaps it in or drops it ([`fit_partial_cost`]), so it never reaches a client, and it is never stored.
+    #[serde(
+        default,
+        rename = "fuigo/cutCalls",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cut_calls: Option<Box<CutCallsUsage>>,
+}
+
+/// See [`PromptUsage::cut_calls`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CutCallsUsage {
+    usage: PromptUsage,
+    /// There is nothing to report without the cut calls: other clients get no usage object.
+    only: bool,
+}
+
+/// The `clientCapabilities._meta` key with which a client says, on `initialize`, that it reads a partial cost.
+pub const PARTIAL_COST_CAPABILITY: &str = "fuigo/partialCost";
+
+/// Whether a client's `clientCapabilities._meta` says it reads a partial cost: only an explicit `true` does.
+pub(crate) fn partial_cost_wanted(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    meta.and_then(|m| m.get(PARTIAL_COST_CAPABILITY)) == Some(&serde_json::Value::Bool(true))
+}
+
+/// Fit the usage in one outgoing JSON-RPC line to its client (see [`PromptUsage::cut_calls`]). `None`: send the line
+/// as it is.
+pub(crate) fn fit_partial_cost(line: &str, wanted: bool) -> Option<String> {
+    // Inside a JSON string the key's quotes are escaped, so text cannot match
+    if !line.contains("\"fuigo/cutCalls\":") {
+        return None;
+    }
+    let mut json: serde_json::Value = serde_json::from_str(line).ok()?;
+    for (parent, key) in [
+        ("/result/_meta", "usage"),
+        ("/result", "usage"),
+        ("/error/data", "promptUsage"),
+        ("/params/update", "usage"),
+        ("/params/params/update", "usage"),
+    ] {
+        let Some(holder) = json.pointer_mut(parent).and_then(|v| v.as_object_mut()) else {
+            continue;
+        };
+        let Some(mut cut) = holder
+            .get_mut(key)
+            .and_then(|usage| usage.as_object_mut())
+            .and_then(|usage| usage.shift_remove("fuigo/cutCalls"))
+        else {
+            continue;
+        };
+        if wanted {
+            holder.insert(key.to_owned(), cut["usage"].take());
+        } else if cut["only"] == true {
+            holder.shift_remove(key);
+        }
+    }
+    Some(json.to_string())
 }
 
 impl PromptUsage {
@@ -108,22 +172,87 @@ impl PromptUsage {
         ledger: Option<&fuigo_chat_state::UsageLedger>,
         incomplete: bool,
     ) -> Option<Self> {
-        let mut usage = match ledger {
+        let usage = match ledger.filter(|ledger| !ledger.is_only_cut()) {
             Some(ledger) => {
-                let mut usage = Self::from(ledger);
+                let mut usage = Self::without_cut_calls(ledger);
                 if incomplete {
                     usage.usage_is_incomplete = true;
                 }
-                usage
+                usage.scrub_untrustworthy_costs();
+                Some(usage)
             }
-            None if incomplete => Self {
+            None if incomplete => Some(Self {
                 usage_is_incomplete: true,
                 ..Default::default()
-            },
-            None => return None,
+            }),
+            None => None,
+        };
+        Self::add_cut_calls(usage, ledger, incomplete)
+    }
+
+    /// The bill as if cut calls had left no trace.
+    fn without_cut_calls(ledger: &fuigo_chat_state::UsageLedger) -> Self {
+        let mut usage = Self {
+            totals: PromptUsageModel::from(&ledger.totals),
+            model_usage: ledger
+                .by_model
+                .iter()
+                .filter(|(_, v)| !v.is_only_cut())
+                .map(|(k, v)| (k.clone(), PromptUsageModel::from(v)))
+                .collect(),
+            num_turns: ledger.main_loop_model_calls,
+            usage_is_incomplete: ledger.incomplete,
+            cut_calls: None,
         };
         usage.scrub_untrustworthy_costs();
-        Some(usage)
+        usage
+    }
+
+    /// Attach the form that counts cut calls, if there are any. `incomplete`: the bill may under-count for another reason
+    /// too, and then no cost is trusted.
+    fn add_cut_calls(
+        usage: Option<Self>,
+        ledger: Option<&fuigo_chat_state::UsageLedger>,
+        incomplete: bool,
+    ) -> Option<Self> {
+        let Some(ledger) = ledger.filter(|ledger| ledger.totals.cut.is_some()) else {
+            return usage;
+        };
+        let known = |totals: &fuigo_chat_state::UsageTotals| {
+            let mut row = PromptUsageModel::from(&totals.with_cut());
+            row.cost_is_partial |= totals.cut.is_some();
+            if incomplete || ledger.incomplete {
+                row.cost_usd_ticks = None;
+            }
+            row
+        };
+        let counting = Self {
+            totals: known(&ledger.totals),
+            model_usage: ledger
+                .by_model
+                .iter()
+                .map(|(k, v)| (k.clone(), known(v)))
+                .collect(),
+            num_turns: ledger.main_loop_model_calls,
+            usage_is_incomplete: true,
+            cut_calls: None,
+        };
+        let only = usage.is_none();
+        Some(Self {
+            cut_calls: Some(Box::new(CutCallsUsage {
+                usage: counting,
+                only,
+            })),
+            ..usage.unwrap_or_default()
+        })
+    }
+
+    /// The form stored with the session: without cut calls.
+    pub(crate) fn into_stored(mut self) -> Option<Self> {
+        match self.cut_calls.take() {
+            Some(cut) if cut.only => None,
+            _ => Some(self),
+        }
     }
 
     /// On the error path any open ledger is always incomplete (it may under-count without a freeze drain).
@@ -132,11 +261,15 @@ impl PromptUsage {
         ledger: Option<&fuigo_chat_state::UsageLedger>,
         may_undercount: bool,
     ) -> Option<Self> {
-        match (ledger, may_undercount) {
+        let usage = match (
+            ledger.filter(|ledger| !ledger.is_only_cut()),
+            may_undercount,
+        ) {
             (Some(l), _) => Self::project_from_ledger(Some(l), true),
             (None, true) => Self::project_from_ledger(None, true),
             (None, false) => None,
-        }
+        };
+        Self::add_cut_calls(usage, ledger, may_undercount)
     }
 
     /// Drop cost ticks when partial or incomplete so all wire surfaces fail closed.
@@ -247,6 +380,7 @@ impl From<&fuigo_chat_state::UsageTotals> for PromptUsageModel {
             api_duration_ms,
             cost_usd_ticks,
             cost_missing_calls,
+            cut: _, // reported apart, see `PromptUsage::cut_calls`
         } = *t;
         Self {
             input_tokens,
@@ -266,18 +400,8 @@ impl From<&fuigo_chat_state::UsageTotals> for PromptUsageModel {
 
 impl From<&fuigo_chat_state::UsageLedger> for PromptUsage {
     fn from(ledger: &fuigo_chat_state::UsageLedger) -> Self {
-        let mut usage = Self {
-            totals: PromptUsageModel::from(&ledger.totals),
-            model_usage: ledger
-                .by_model
-                .iter()
-                .map(|(k, v)| (k.clone(), PromptUsageModel::from(v)))
-                .collect(),
-            num_turns: ledger.main_loop_model_calls,
-            usage_is_incomplete: ledger.incomplete,
-        };
-        usage.scrub_untrustworthy_costs();
-        usage
+        let usage = Self::without_cut_calls(ledger);
+        Self::add_cut_calls(Some(usage), Some(ledger), false).unwrap_or_default()
     }
 }
 
@@ -384,7 +508,12 @@ pub(crate) fn project_result_usage(result: &mut serde_json::Value, usage: &Promp
 /// Fail-closed attach for headless results: parse failure becomes `usage_is_incomplete` (never omit silently; absence must not look free).
 pub fn attach_result_usage_fail_closed(result: &mut serde_json::Value, usage: &serde_json::Value) {
     match serde_json::from_value::<PromptUsage>(usage.clone()) {
-        Ok(parsed) => project_result_usage(result, &parsed),
+        // The in-process agent's reply is not fitted to its client: headless output leaves cut calls out here
+        Ok(parsed) => {
+            if let Some(usage) = parsed.into_stored() {
+                project_result_usage(result, &usage);
+            }
+        }
         Err(e) => {
             tracing::warn!(
                 error = %e,
@@ -3173,6 +3302,7 @@ mod tests {
             model_usage: model_usage.clone(),
             num_turns: 2,
             usage_is_incomplete: false,
+            cut_calls: None,
         };
         let mut result = serde_json::json!({});
         project_result_usage(&mut result, &partial);
@@ -3194,6 +3324,7 @@ mod tests {
             model_usage,
             num_turns: 1,
             usage_is_incomplete: true,
+            cut_calls: None,
         };
         incomplete.scrub_untrustworthy_costs();
         assert!(incomplete.totals.cost_usd_ticks.is_none());
@@ -3217,12 +3348,92 @@ mod tests {
     }
 
     #[test]
+    fn headless_output_leaves_cut_calls_out() {
+        let mut ledger = fuigo_chat_state::UsageLedger::default();
+        ledger.record_cut_call("m", None);
+        let usage = PromptUsage::project_from_ledger(Some(&ledger), false).unwrap();
+        let mut result = serde_json::json!({"ok": true});
+        attach_result_usage_fail_closed(&mut result, &serde_json::to_value(usage).unwrap());
+        assert_eq!(result, serde_json::json!({"ok": true}));
+    }
+
+    #[test]
     fn attach_result_usage_fail_closed_on_parse_error() {
         let mut result = serde_json::json!({"ok": true});
         attach_result_usage_fail_closed(&mut result, &serde_json::json!("not-an-object"));
         assert_eq!(result["usage_is_incomplete"], true);
         assert!(result.get("usage").is_none());
         assert_eq!(result["ok"], true);
+    }
+
+    #[test]
+    fn partial_cost_is_wanted_only_with_boolean_true() {
+        for (value, wanted) in [
+            (serde_json::json!(true), true),
+            (serde_json::json!(false), false),
+            (serde_json::json!("true"), false),
+            (serde_json::json!(1), false),
+            (serde_json::Value::Null, false),
+        ] {
+            let meta = serde_json::json!({ PARTIAL_COST_CAPABILITY: value });
+            assert_eq!(partial_cost_wanted(meta.as_object()), wanted, "{meta}");
+        }
+        assert!(!partial_cost_wanted(None));
+        assert!(!partial_cost_wanted(serde_json::json!({}).as_object()));
+    }
+
+    #[test]
+    fn each_place_that_carries_usage_is_fitted_to_its_client() {
+        let mut ledger = fuigo_chat_state::UsageLedger::default();
+        ledger.record_cut_call("m", None);
+        let only_cut = PromptUsage::project_from_ledger(Some(&ledger), false).unwrap();
+        let session = PromptUsage::from(&ledger);
+        assert_eq!(only_cut.clone().into_stored(), None);
+        assert_eq!(session.clone().into_stored(), Some(PromptUsage::default()));
+        for line in [
+            serde_json::json!({"id": 1, "result": {"_meta": {"usage": only_cut, "x": 1}}}),
+            serde_json::json!({"id": 1, "error": {"data": {"promptUsage": only_cut, "x": 1}}}),
+            serde_json::json!({"params": {"update": {"usage": only_cut, "x": 1}}}),
+            serde_json::json!({"params": {"params": {"update": {"usage": only_cut, "x": 1}}}}),
+        ] {
+            let old = fit_partial_cost(&line.to_string(), false).unwrap();
+            assert!(!old.contains("sage\""), "{old}");
+            assert!(old.contains("\"x\":1"), "{old}");
+            let new = fit_partial_cost(&line.to_string(), true).unwrap();
+            assert!(new.contains("\"usageIsIncomplete\":true"), "{new}");
+            assert!(new.contains("\"costIsPartial\":true"), "{new}");
+            assert!(!new.contains("costUsdTicks"), "{new}");
+            assert!(!new.contains("cutCalls"), "{new}");
+        }
+        // Session totals are always an object
+        let line = serde_json::json!({"id": 1, "result": {"usage": session}}).to_string();
+        let old: serde_json::Value =
+            serde_json::from_str(&fit_partial_cost(&line, false).unwrap()).unwrap();
+        assert_eq!(
+            old["result"]["usage"],
+            serde_json::to_value(PromptUsage::default()).unwrap()
+        );
+        // Text that quotes the key is left alone
+        let quoted = serde_json::json!({"params": {"text": "\"fuigo/cutCalls\":"}}).to_string();
+        assert_eq!(fit_partial_cost(&quoted, false), None);
+    }
+
+    #[test]
+    fn a_cut_call_does_not_restore_a_cost_hidden_for_another_reason() {
+        let mut ledger = fuigo_chat_state::UsageLedger::default();
+        let reported = fuigo_sampling_types::AttemptAccounting {
+            cost_usd_ticks: Some(7),
+            ..Default::default()
+        };
+        ledger.record_cut_call("m", Some(&reported));
+        let cost = |ledger: &fuigo_chat_state::UsageLedger, incomplete| {
+            let usage = PromptUsage::project_from_ledger(Some(ledger), incomplete).unwrap();
+            usage.cut_calls.unwrap().usage.totals.cost_usd_ticks
+        };
+        assert_eq!(cost(&ledger, false), Some(7));
+        assert_eq!(cost(&ledger, true), None);
+        ledger.mark_incomplete();
+        assert_eq!(cost(&ledger, false), None);
     }
 
     #[test]
@@ -3253,6 +3464,7 @@ mod tests {
             model_usage: Default::default(),
             num_turns: 1,
             usage_is_incomplete: false,
+            cut_calls: None,
         };
         usage.scrub_untrustworthy_costs();
         assert!(usage.totals.cost_usd_ticks.is_none());
@@ -3287,6 +3499,7 @@ mod tests {
             model_usage,
             num_turns: 1,
             usage_is_incomplete: false,
+            cut_calls: None,
         };
         let mut result = serde_json::json!({});
         project_result_usage(&mut result, &usage);

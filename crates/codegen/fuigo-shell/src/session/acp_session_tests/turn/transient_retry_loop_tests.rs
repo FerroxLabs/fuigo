@@ -380,3 +380,136 @@ fn prompt_budget_spans_turn_loop_reentries() {
         })
     });
 }
+
+/// Moves the clock past the resend window once, when the client is sent the first notification naming `marker`.
+fn drain_and_age(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<fuigo_acp_lib::AcpClientMessage>,
+    marker: &'static str,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let aged = Arc::new(AtomicBool::new(false));
+    let flag = aged.clone();
+    tokio::task::spawn_local(async move {
+        while let Some(msg) = rx.recv().await {
+            let (text, ack) = match msg {
+                fuigo_acp_lib::AcpClientMessage::SessionNotification(args) => (
+                    serde_json::to_string(&args.request).unwrap_or_default(),
+                    Some(args.response_tx),
+                ),
+                fuigo_acp_lib::AcpClientMessage::ExtNotification(args) => {
+                    (args.request.params.get().to_owned(), None)
+                }
+                _ => continue,
+            };
+            if text.contains(marker) && !flag.swap(true, Ordering::SeqCst) {
+                tokio::time::advance(Duration::from_secs(200)).await;
+            }
+            if let Some(ack) = ack {
+                let _ = ack.send(Ok(()));
+            }
+        }
+    });
+    aged
+}
+
+/// The sampler resends a failure itself, but not once a reply showed output.
+fn resending_sampler() -> fuigo_sampler::RetryPolicy {
+    fuigo_sampler::RetryPolicy {
+        max_retries: 3,
+        retry_only_before_output: true,
+        ..Default::default()
+    }
+}
+
+async fn run_aged_turn(server: &MockInferenceServer, marker: &'static str, turn_resubmits: u32) {
+    let (actor, aged) = super::rate_limit_backoff_tests::actor_under_test_with_event_pump(
+        server,
+        SessionKind::Main,
+        resending_sampler(),
+        true,
+        move |rx| drain_and_age(rx, marker),
+    )
+    .await;
+    actor.chat_state_handle.replace_conversation(vec![
+        fuigo_sampling_types::ConversationItem::system("system".to_string()),
+        fuigo_sampling_types::ConversationItem::user("first question ".repeat(200)),
+        fuigo_sampling_types::ConversationItem::assistant("first answer ".repeat(200)),
+        fuigo_sampling_types::ConversationItem::user("second question".to_string()),
+    ]);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(900),
+        actor.process_conversation_turn_with_recovery(
+            "req-aged-window",
+            None,
+            None,
+            None,
+            &mut length_salvage::LengthSalvage::new(None),
+        ),
+    )
+    .await
+    .expect("turn must finish");
+    assert!(
+        aged.load(std::sync::atomic::Ordering::SeqCst),
+        "the clock was never moved: no notification named {marker}"
+    );
+    assert!(outcome.is_ok(), "{:?}", outcome.err());
+    assert_eq!(
+        actor.transient_retries_prompt_total.get(),
+        turn_resubmits,
+        "one 503 on the next request is resent by the sampler, not given up as over the window"
+    );
+}
+
+/// The wait that a compaction took is not held against the compacted request.
+#[test]
+fn resend_window_starts_again_after_a_compaction() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            server.enqueue_response(
+                "/v1/responses",
+                ScriptedResponse::json(
+                    400,
+                    serde_json::json!({ "error": { "code": "context_length_exceeded",
+                        "message": "This model's maximum context length was exceeded" } }),
+                ),
+            );
+            server.enqueue_response(
+                "/v1/responses",
+                ScriptedResponse::sse(fuigo_test_support::sse::responses_api_script_exact(
+                    &format!(
+                        "<summary>{}</summary>",
+                        "the earlier work went well. ".repeat(100)
+                    ),
+                    "test",
+                )),
+            );
+            server.enqueue_response("/v1/responses", overloaded_503());
+            run_aged_turn(&server, "auto_compact_started", 0).await;
+        })
+    });
+}
+
+/// A long reply that showed output and then broke off does not use up the window of the request that follows.
+#[test]
+fn resend_window_starts_again_after_a_reply_with_output() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            // Closes without `response.completed`, after its text was shown.
+            let cut = || {
+                let mut events =
+                    fuigo_test_support::sse::responses_api_script_exact("half an answer", "test");
+                events.truncate(events.len() - 2);
+                ScriptedResponse::sse(events)
+            };
+            server.enqueue_response("/v1/responses", cut());
+            server.enqueue_response("/v1/responses", overloaded_503());
+            run_aged_turn(&server, "agent_message_chunk", 1).await;
+        })
+    });
+}

@@ -540,3 +540,95 @@ fn admin_status_line_alone_reserves_a_row_and_arms_the_timer() {
     );
     TEST_ADMIN_LINE.with(|t| *t.borrow_mut() = None);
 }
+
+/// Folders under a `fuigo-status-line-trust-*` temp directory are refused by the judge these tests install while they
+/// hold an `untrusted` marker or are missing; every other folder is allowed, as with no judge. The command and dispatch
+/// status-line tests install this same rule, so whichever install lands last serves both.
+fn untrusted_root() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("fuigo-status-line-trust-{}", std::process::id()))
+}
+
+fn trust_judge(dir: &std::path::Path) -> bool {
+    let ours = dir.starts_with(std::env::temp_dir())
+        && dir.to_string_lossy().contains("fuigo-status-line-trust-");
+    !(ours && (!dir.is_dir() || dir.join("untrusted").exists()))
+}
+
+/// A folder the installed judge refuses until its `untrusted` marker is removed (the grant).
+fn untrusted_dir(case: &str) -> std::path::PathBuf {
+    fuigo_tty_utils::install_repo_exec_judge(trust_judge);
+    let dir = untrusted_root().join(case);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("untrusted"), "").unwrap();
+    dir
+}
+
+/// The app with its `command` row reporting `cwd` as the session folder.
+fn app_in(mut app: AppView, cwd: &std::path::Path) -> AppView {
+    app.agents.get_mut(&AgentId(0)).unwrap().status_context =
+        Some(test_context(cwd.to_str().unwrap()));
+    app
+}
+
+#[test]
+fn command_row_in_an_untrusted_folder_still_queues_a_run() {
+    let dir = untrusted_dir("dispatch");
+    let mut app = app_in(status_line_app(StatusLineType::Command), &dir);
+
+    app.update_status_line_at(Instant::now());
+    assert!(
+        queued_a_run(&app),
+        "an untrusted folder still runs the script"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn deleted_session_folder_runs_the_script_in_the_trusted_repo_root() {
+    let dir = untrusted_dir("fallback");
+    std::fs::remove_file(dir.join("untrusted")).unwrap();
+    let mut app = app_in(status_line_app(StatusLineType::Command), &dir.join("gone"));
+    app.current_ui.status_line = command_row(StatusLineType::Command)
+        .with_command("pwd -P")
+        .into_config();
+    let ctx = app
+        .agents
+        .get_mut(&AgentId(0))
+        .unwrap()
+        .status_context
+        .as_mut();
+    ctx.unwrap().workspace.repo_root = Some(dir.to_str().unwrap().to_string());
+
+    app.update_status_line_at(Instant::now());
+    let Some(Effect::RunStatusLineCommand(run)) = app.pending_effects.pop() else {
+        panic!("no run was queued for the fallback folder");
+    };
+    let (_, outcome) = run.execute().await;
+    let expected = dunce::canonicalize(&dir).unwrap().display().to_string();
+    assert!(
+        matches!(&outcome, RunOutcome::Output(row) if *row == expected),
+        "{outcome:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refresh_timer_in_an_untrusted_folder_does_not_tick_for_ever() {
+    let dir = untrusted_dir("refresh");
+    let mut now = Instant::now();
+    let mut app = app_in(refresh_timer_app(), &dir);
+    app.update_status_line_at(now);
+    app.pending_effects.clear();
+    app.on_status_line_command_finished_at(now, RunId(0), RunOutcome::Output("row".to_string()));
+
+    now += Duration::from_secs(300);
+    app.note_status_line_refresh_due_at(now);
+    app.pending_effects.clear();
+    app.on_status_line_command_finished_at(now, RunId(1), RunOutcome::Output("row".to_string()));
+    assert!(
+        !app.status_line.refresh_due(),
+        "the timer fire was never consumed"
+    );
+    assert_eq!(app.status_line_tick_demand_at(now), TickDemand::None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

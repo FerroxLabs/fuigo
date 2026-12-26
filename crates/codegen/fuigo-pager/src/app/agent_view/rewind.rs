@@ -12,6 +12,7 @@ impl AgentView {
             let crate::views::rewind::RewindPhase::Picker {
                 ref points,
                 selected,
+                ..
             } = rw.phase
             else {
                 return;
@@ -42,7 +43,10 @@ impl AgentView {
             | crate::views::rewind::RewindPhase::Conflicts { .. } => Some(rw.anchor_entry_idx),
             crate::views::rewind::RewindPhase::Loading
             | crate::views::rewind::RewindPhase::CancelOffer { .. }
-            | crate::views::rewind::RewindPhase::Error { .. } => None,
+            | crate::views::rewind::RewindPhase::Error { .. }
+            | crate::views::rewind::RewindPhase::UndoPreviewing
+            | crate::views::rewind::RewindPhase::UndoConfirm { .. }
+            | crate::views::rewind::RewindPhase::Undoing => None,
         }
     }
     /// Refresh the scrollback's "awaiting user input" marks.
@@ -105,10 +109,20 @@ impl AgentView {
                     return InputOutcome::Unchanged;
                 };
                 let resolved = crate::views::rewind::confirm_cursor(&state.phase);
-                Self::rewind_input_to_outcome(resolved)
+                self.rewind_outcome(resolved)
             }
-            other => Self::rewind_input_to_outcome(other),
+            other => self.rewind_outcome(other),
         }
+    }
+    /// [`Self::rewind_input_to_outcome`], toggling a conflict row in place first (it changes only the overlay).
+    fn rewind_outcome(&mut self, input: crate::views::rewind::RewindInput) -> InputOutcome {
+        if matches!(input, crate::views::rewind::RewindInput::ToggleConflict) {
+            if let Some(ref mut rw) = self.rewind_state {
+                crate::views::rewind::toggle_conflict(&mut rw.phase);
+            }
+            return InputOutcome::Changed;
+        }
+        Self::rewind_input_to_outcome(input)
     }
     /// Map a terminal `RewindInput` (one that doesn't itself move the cursor) to the corresponding `InputOutcome`.
     /// Shared by the key and mouse paths so the two can't drift.
@@ -129,9 +143,12 @@ impl AgentView {
             RewindInput::PickerSelect(prompt_index) => {
                 InputOutcome::Action(Action::RewindPickerSelect(prompt_index))
             }
+            RewindInput::UndoPreview => InputOutcome::Action(Action::RewindUndoPreview),
+            RewindInput::UndoRun => InputOutcome::Action(Action::RewindUndoRun),
             RewindInput::MoveUp
             | RewindInput::MoveDown
             | RewindInput::ConfirmCursor
+            | RewindInput::ToggleConflict
             | RewindInput::Consumed => InputOutcome::Changed,
         }
     }
@@ -179,7 +196,7 @@ impl AgentView {
                 if is_picker {
                     self.sync_rewind_anchor_to_picker();
                 }
-                Self::rewind_input_to_outcome(activated)
+                self.rewind_outcome(activated)
             }
             _ => InputOutcome::Unchanged,
         }
@@ -286,6 +303,7 @@ mod sync_rewind_anchor_to_picker_tests {
             phase: RewindPhase::Picker {
                 points,
                 selected: 0,
+                undo: false,
             },
             anchor_entry_idx: 0,
             stashed_draft: None,

@@ -202,20 +202,20 @@ fn config_has_include(repo: &git2::Repository, entries: &[(String, String)]) -> 
     named || in_files
 }
 
-/// u35 g8 (Grok r7): git runs hooks on safe verbs too (`post-index-change` when `git status` refreshes the index, in
+/// u35 g8: git runs hooks on safe verbs too (`post-index-change` when `git status` refreshes the index, in
 /// the repository and in each populated submodule). The effective hooks directory is `core.hooksPath` from any scope
 /// (a relative one taken from the work tree), else the common git directory's `hooks`, shared by linked worktrees. A
 /// hook found there is reported as a `core.hookspath` entry naming that directory, a command-valued key, so every git
 /// command there asks, grants included.
 ///
-/// u35 g9 (Fable r8 Medium): only the hooks a read-only command can fire count ([`SAFE_VERB_HOOKS`]):
+/// u35 g9: only the hooks a read-only command can fire count ([`SAFE_VERB_HOOKS`]):
 /// `post-index-change`, and `fsmonitor-watchman` (also covered by `core.fsmonitor`). The hooks `git lfs install`,
 /// `pre-commit install`, lefthook or overcommit write (`pre-commit`, `post-checkout`, `pre-push`, ...) never run on a
 /// safe verb. On unix git skips a hook without an execute bit (`find_hook`: `access(X_OK)`), so such a file does not
 /// count; Git for Windows runs one without it. A missing directory adds nothing; a directory or hook that cannot be read
 /// is `None` (fail closed).
 ///
-/// u35 g10 (Astra r9 High): a command that is not a read-only query runs the other hooks (`git commit` runs
+/// u35 g10: a command that is not a read-only query runs the other hooks (`git commit` runs
 /// `pre-commit`, `checkout` runs `post-checkout`, ...). Any other hook git would run (every file but a `*.sample`) is
 /// reported as a [`REPOSITORY_HOOK_KEY`] entry naming the directory; the ambient scan turns it into a finding only
 /// for such a command, so it switches off approval without a grant for `git commit` and leaves `git status` alone.
@@ -243,7 +243,7 @@ fn hooks_entry(repo: &git2::Repository) -> Option<Vec<(String, String)>> {
         let entry = entry.ok()?;
         let name = entry.file_name();
         let is_safe_verb_hook = names_safe_verb_hook(&name.to_string_lossy(), cfg!(windows));
-        // git looks a hook up by its name; a `*.sample` is never one (u35 g12, Fable r11 Low: in any letter case).
+        // git looks a hook up by its name; a `*.sample` is never one.
         if !is_safe_verb_hook && is_sample_hook(&name.to_string_lossy()) {
             continue;
         }
@@ -266,7 +266,7 @@ fn hooks_entry(repo: &git2::Repository) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
-/// u35 g12 (Fable r11 Low): a `*.sample` file of the hooks directory, the extension in any letter case (git finds no
+/// u35 g12: a `*.sample` file of the hooks directory, the extension in any letter case (git finds no
 /// hook by that name, so `pre-commit.SAMPLE` is not one).
 pub(crate) fn is_sample_hook(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".sample")
@@ -279,7 +279,7 @@ pub(crate) const REPOSITORY_HOOK_KEY: &str = "fuigo.repository-hook";
 /// u35 g9: the hooks git can run for a command Fuigo approves without asking ([`hooks_entry`]).
 const SAFE_VERB_HOOKS: &[&str] = &["post-index-change", "fsmonitor-watchman"];
 
-/// u35 g11 (Grok r10 High): whether a hooks-directory file named `name` is one of [`SAFE_VERB_HOOKS`] as git finds
+/// u35 g11: whether a hooks-directory file named `name` is one of [`SAFE_VERB_HOOKS`] as git finds
 /// it. `find_hook` opens the hook by name, so on a case-insensitive volume (the macOS and Windows defaults) any casing
 /// is that hook: names are compared ASCII case-insensitively everywhere (on a case-sensitive volume this only asks
 /// more). Git for Windows also runs `<name>.exe`, and runs scripts through their `#!` line; on Windows
@@ -318,7 +318,7 @@ fn hook_would_run(path: &std::path::Path) -> Option<bool> {
 /// The local and worktree entries as the git binary reads them (`config --list --show-scope
 /// --show-origin --includes -z`: `scope NUL origin NUL key LF value NUL`, a bare key without the
 /// LF), plus every entry of another scope that comes from a file inside the repository (u35 g6,
-/// Astra r5: the user's global config or an environment `include.path` that pulls in a tracked
+/// The user's global config or an environment `include.path` that pulls in a tracked
 /// file makes that file's settings the repository's). `None` when git fails or prints what cannot
 /// be parsed.
 fn git_cli_local_config_entries(
@@ -591,7 +591,7 @@ mod tests {
         assert!(!pins.iter().any(|p| p.starts_with("filter.pwn.")));
     }
 
-    /// Astra r2 N9: a dotted or spaced driver name is pinned as written, not refused.
+    /// A dotted or spaced driver name is pinned as written, not refused.
     #[test]
     fn pins_dotted_and_spaced_driver_names() {
         for section in ["pwn x", "pwn.x"] {
@@ -613,7 +613,7 @@ mod tests {
         }
     }
 
-    /// Astra r3 N14: where libgit2 and git disagree on an include, the filters git reads are
+    /// Where libgit2 and git disagree on an include, the filters git reads are
     /// still pinned.
     #[test]
     fn pins_filters_git_reads_through_an_include_libgit2_misreads() {
@@ -668,7 +668,7 @@ mod tests {
         );
     }
 
-    /// u35 g12 (Fable r11 Low): a `*.sample` file is no hook in any letter case; a hook name that merely contains
+    /// u35 g12: a `*.sample` file is no hook in any letter case; a hook name that merely contains
     /// `sample` is one.
     #[test]
     fn u35_g12_sample_hooks_are_skipped_in_any_case() {
@@ -702,7 +702,7 @@ mod tests {
         );
     }
 
-    /// u35 g12 (Fable r11 Low): on Windows, Git for Windows runs `post-index-change.exe` for `git status`, so the
+    /// u35 g12: on Windows, Git for Windows runs `post-index-change.exe` for `git status`, so the
     /// hooks directory reports it as a safe-verb hook (`core.hookspath`); a `.sample` of it is not one.
     #[cfg(windows)]
     #[test]

@@ -22,9 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{TerminalName, terminal_context};
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Graphics protocol detection
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum GraphicsProtocol {
@@ -76,13 +76,42 @@ pub fn detect_graphics_protocol() -> GraphicsProtocol {
     if let Some(p) = TEST_PROTOCOL_OVERRIDE.with(|c| c.get()) {
         return p;
     }
-    *GRAPHICS_PROTOCOL.get_or_init(|| {
+    let from_env = *GRAPHICS_PROTOCOL.get_or_init(|| {
         let ctx = terminal_context();
         if ctx.graphics_protocol_skip_reason().is_some() {
             return GraphicsProtocol::None;
         }
         protocol_for_brand(ctx.brand, cfg!(target_os = "windows"))
+    });
+    if from_env != GraphicsProtocol::None {
+        return from_env;
+    }
+    // Not cached: the self-report arrives after startup
+    graphics_brand(terminal_context()).map_or(GraphicsProtocol::None, |brand| {
+        protocol_for_brand(brand, cfg!(target_os = "windows"))
     })
+}
+
+/// The terminal brand for graphics: the environment's, or for an unknown terminal outside any multiplexer its
+/// XTVERSION self-report, so Ghostty, Kitty and WezTerm reached over SSH (where TERM_PROGRAM is gone) still draw images.
+fn graphics_brand(ctx: &super::TerminalContext) -> Option<TerminalName> {
+    graphics_brand_with(ctx, super::xtversion::reported_brand())
+}
+
+fn graphics_brand_with(
+    ctx: &super::TerminalContext,
+    reported: Option<TerminalName>,
+) -> Option<TerminalName> {
+    if ctx.brand != TerminalName::Unknown {
+        return Some(ctx.brand);
+    }
+    // A multiplexer answers for itself or passes the outer reply through without passing images
+    if ctx.multiplexer != super::MultiplexerKind::Undetected
+        || ctx.graphics_protocol_skip_reason().is_some()
+    {
+        return None;
+    }
+    reported
 }
 
 /// Whether the current terminal can safely host scrollback inline-media overlays.
@@ -100,7 +129,8 @@ pub fn scrollback_inline_overlay_active() -> bool {
     if test_protocol_override_active() {
         return protocol == GraphicsProtocol::Kitty;
     }
-    scrollback_inline_overlay_active_for_brand(protocol, terminal_context().brand)
+    graphics_brand(terminal_context())
+        .is_some_and(|brand| scrollback_inline_overlay_active_for_brand(protocol, brand))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -222,9 +252,9 @@ pub fn prompt_preview_protocol_for_brand(
     protocol_for_brand(brand, is_windows)
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Kitty graphics protocol
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Shared placement ID; every renderer must coordinate through [`super::overlay`].
 pub(super) const KITTY_PLACEMENT_ID: u32 = 1;
@@ -334,7 +364,7 @@ fn convert_via_sips(image_data: &[u8]) -> Option<Vec<u8>> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     fuigo_tty_utils::detach_std_command(&mut sips_cmd);
-    // Bounded: this runs on the draw path (audit S9-F2)
+    // Bounded: this runs on the draw path
     let status =
         crate::bounded_command::run_bounded(sips_cmd, std::time::Duration::from_secs(15), 0).ok();
 
@@ -462,9 +492,9 @@ pub fn clear_kitty_image(image_id: u32) -> String {
     format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\")
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // iTerm2 inline images protocol
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Build an iTerm2 inline image escape sequence filling exactly `cols × rows` cells.
 ///
@@ -480,9 +510,9 @@ pub fn render_iterm2_image(image_data: &[u8], cols: u16, rows: u16) -> String {
     )
 }
 
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // Shared overlay helpers
-// -------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// Kitty always deletes id 1 and frees its data (`d=I`) then transmits and displays (`a=T`).
 /// Warp ignores placement-id replace, so a later `a=p` would stack a duplicate image.

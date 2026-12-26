@@ -256,7 +256,7 @@ fn a_downgraded_recovery_keeps_its_hold_and_releases_it_when_dropped_with_a_copy
     drop(inherited);
 }
 
-/// P122 Astra r1 MEDIUM: a conversion that fails may leave the exclusive hold in place (Linux `ENOMEM` before it touches
+/// A conversion that fails may leave the exclusive hold in place (Linux `ENOMEM` before it touches
 /// the lock), so `into_shared` unlocks explicitly on that path too, even while a copy of the descriptor lives.
 /// Mutant discriminated: the failure path only closing the descriptor.
 #[test]

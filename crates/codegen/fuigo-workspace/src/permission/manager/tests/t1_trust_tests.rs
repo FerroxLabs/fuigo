@@ -686,7 +686,7 @@ fn real_trust_world() -> Option<(
     Some((home, guards, lock))
 }
 
-/// u35 t2 (Fable H1, Astra 2): in a linked worktree and a `fuigo -w` managed worktree of a granted repository, the
+/// u35 t2: in a linked worktree and a `fuigo -w` managed worktree of a granted repository, the
 /// actor routes a command as in the trusted repository itself (no new prompt).
 // The env lock serializes this process-global environment for the whole test, awaits included.
 #[allow(clippy::await_holding_lock)]
@@ -738,7 +738,7 @@ async fn t2_worktrees_of_a_granted_repository_route_commands_as_trusted() {
         .await;
 }
 
-/// u35 t2 (Fable L1, design d2 §3.5): YOLO runs every command outside a trusted folder, whatever mode was on before
+/// u35 t2 (design d2 §3.5): YOLO runs every command outside a trusted folder, whatever mode was on before
 /// it. (Auto and YOLO are exclusive: the T1 `Auto*/Yolo` rows switch Auto on after YOLO, which leaves YOLO, so those
 /// rows are Auto with no grant.)
 #[tokio::test]

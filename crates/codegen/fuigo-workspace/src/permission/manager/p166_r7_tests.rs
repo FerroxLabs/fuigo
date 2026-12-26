@@ -1,4 +1,4 @@
-//! P166 round 7 (Grok r6 re-audit): the protected-write floor closes the CLASS, not seven more programs.
+//! The protected-write floor closes the CLASS, not seven more programs.
 //!
 //! Every row is `(command, blocked)`: `blocked` means the protected floor must fire for the command, `false` means it
 //! must stay silent (a read of a protected file, an ordinary write, a routine git verb). Rows are table-driven so the

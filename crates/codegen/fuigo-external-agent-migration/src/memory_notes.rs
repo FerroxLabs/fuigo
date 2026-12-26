@@ -28,6 +28,16 @@ pub fn claude_project_slug(path: &Path) -> String {
 /// Skips the `MEMORY.md` index, non-`.md` files, symlinks, files over 64 KiB, non-UTF-8 and blank files.
 #[must_use]
 pub fn scan_memory_notes(home: &Path, cwd: &Path) -> Vec<ImportableItem> {
+    // Claude Code's config directory moves with `CLAUDE_CONFIG_DIR`; foreign-session discovery honours it too.
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"));
+    scan_memory_notes_in(&config_dir, cwd)
+}
+
+/// [`scan_memory_notes`] for an explicit Claude Code config directory.
+#[must_use]
+pub fn scan_memory_notes_in(config_dir: &Path, cwd: &Path) -> Vec<ImportableItem> {
     let mut candidates = vec![cwd.to_path_buf()];
     let root = find_project_root(cwd);
     if root != cwd {
@@ -36,8 +46,7 @@ pub fn scan_memory_notes(home: &Path, cwd: &Path) -> Vec<ImportableItem> {
     let mut seen = std::collections::HashSet::new();
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for dir in candidates {
-        let memory_dir = home
-            .join(".claude")
+        let memory_dir = config_dir
             .join("projects")
             .join(claude_project_slug(&dir))
             .join("memory");

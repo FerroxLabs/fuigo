@@ -44,7 +44,7 @@ struct Ctx {
     seq: u64,
     /// The run's stop signal (the manager fires it on pause, stop and session shutdown).
     cancel: CancellationToken,
-    /// R-43: the seqs of each host call (a `parallel()` batch: all of its jobs) whose host error reached the script.
+    /// The seqs of each host call (a `parallel()` batch: all of its jobs) whose host error reached the script.
     /// The error value carries its index + 1 as its tag, so the run's failure names the call whose error escaped.
     escapes: Vec<std::ops::Range<u64>>,
 }
@@ -225,8 +225,8 @@ pub fn run_workflow(params: WorkflowRunParams) -> WorkflowOutcome {
     run_workflow_escaped(params).0
 }
 
-/// [`run_workflow`], plus the seq range of the host call whose error ended the run (R-40), read from the escaping
-/// error itself (R-43). Empty when no host error escaped; the manager persists it with a `Failed` outcome so a
+/// [`run_workflow`], plus the seq range of the host call whose error ended the run, read from the escaping
+/// error itself. Empty when no host error escaped; the manager persists it with a `Failed` outcome so a
 /// resume recovers only that call.
 pub fn run_workflow_escaped(params: WorkflowRunParams) -> (WorkflowOutcome, std::ops::Range<u64>) {
     let WorkflowRunParams {
@@ -247,7 +247,7 @@ pub fn run_workflow_escaped(params: WorkflowRunParams) -> (WorkflowOutcome, std:
     }));
 
     let mut engine = limited_engine(max_ops);
-    // R-44(c): a value's tag is the host's provenance for the error that escaped (`escape`). Scripts may read it;
+    // A value's tag is the host's provenance for the error that escaped (`escape`). Scripts may read it;
     // lang_core's two writers are shadowed (the engine's own namespace is searched first) and ignore the write.
     engine.register_fn("set_tag", |_: &mut Dynamic, _: rhai::INT| {});
     engine.register_set("tag", |_: &mut Dynamic, _: rhai::INT| {});
@@ -494,7 +494,7 @@ const TERMINAL_BUDGET: &str = "budget_exceeded";
 const TERMINAL_CANCELLED: &str = "cancelled";
 const TERMINAL_DROPPED_REPLY: &str = "dropped_reply";
 
-/// Tags the error value that reaches the script with `seqs`, the host call it came from (R-43). The tag survives
+/// Tags the error value that reaches the script with `seqs`, the host call it came from. The tag survives
 /// `catch (e)`, `throw e` and a bare `throw;`; a value the script builds itself has none.
 fn escape(
     ctx: &Rc<RefCell<Ctx>>,
@@ -510,7 +510,7 @@ fn escape(
     error
 }
 
-/// The seqs of the host call whose error ended the run: empty for a failure the script raised itself (R-43).
+/// The seqs of the host call whose error ended the run: empty for a failure the script raised itself.
 fn escaped_range(escapes: &[std::ops::Range<u64>], err: &EvalAltResult) -> std::ops::Range<u64> {
     match err.unwrap_inner() {
         EvalAltResult::ErrorRuntime(value, _) => usize::try_from(value.tag())
@@ -850,7 +850,7 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                                     .get_or_insert_with(|| TERMINAL_DROPPED_REPLY.to_string());
                                 host_terminal_sentinel(TERMINAL_DROPPED_REPLY)
                             }
-                            // Keep the evidence: a resume prunes this entry and spawns the job fresh (R-12(f), R-24).
+                            // Keep the evidence: a resume prunes this entry and spawns the job fresh.
                             Ok(Err(HostError::NotDispatched(message))) => {
                                 let mut sentinel = host_error_sentinel(&message);
                                 sentinel[NOT_DISPATCHED_KEY] = serde_json::Value::Bool(true);
@@ -2237,7 +2237,7 @@ mod tests {
         }
     }
 
-    /// R-12(c): a reconciled agent call that names an `effort` resumes its acked child, alone and in
+    /// A reconciled agent call that names an `effort` resumes its acked child, alone and in
     /// `parallel`. The legacy (effort-less) hash is tried only on a divergent entry, never on an intent the
     /// reconcile released.
     #[test]
@@ -2297,7 +2297,7 @@ mod tests {
         }
     }
 
-    /// R-12(f): an agent whose dispatch record could not be written is journaled as not dispatched. A resume of
+    /// An agent whose dispatch record could not be written is journaled as not dispatched. A resume of
     /// the failed run prunes it and spawns the agent fresh; any other agent host failure stays recorded.
     #[test]
     fn failed_dispatch_ack_is_journaled_as_not_dispatched_and_resume_spawns_fresh() {
@@ -2357,7 +2357,7 @@ mod tests {
         }
     }
 
-    /// R-24: a `parallel()` job whose dispatch record could not be written keeps recoverable evidence. The run
+    /// A `parallel()` job whose dispatch record could not be written keeps recoverable evidence. The run
     /// fails, a resume prunes that entry, replays the finished job and spawns only the failed one fresh.
     #[test]
     fn parallel_not_dispatched_job_is_recoverable_on_resume() {
@@ -2470,7 +2470,7 @@ mod tests {
         (spawned, result, Journal::load(path).unwrap())
     }
 
-    /// R-24 (Astra R3): the failed job is not always the last one. Job 0 fails, job 1 succeeds: resume keeps job 1's
+    /// The failed job is not always the last one. Job 0 fails, job 1 succeeds: resume keeps job 1's
     /// result and spawns only job 0.
     #[test]
     fn parallel_not_dispatched_first_job_recovers_and_keeps_later_results() {
@@ -2480,7 +2480,7 @@ mod tests {
         assert_eq!(journal.len(), 3);
     }
 
-    /// R-24 (Astra R3): several jobs fail around a finished one; resume spawns exactly the failed jobs.
+    /// Several jobs fail around a finished one; resume spawns exactly the failed jobs.
     #[test]
     fn parallel_several_not_dispatched_jobs_recover_on_resume() {
         let (spawned, result, journal) = run_parallel_recovery(&["p0", "p2"]);
@@ -2544,7 +2544,7 @@ mod tests {
         (escaped, recovered, spawned, outcome)
     }
 
-    /// R-43 (Astra R5 High): a catch handler that makes a read-only host call and rethrows keeps the recovery. The
+    /// A catch handler that makes a read-only host call and rethrows keeps the recovery. The
     /// escaped range travels with the rethrown error, `budget()` past it does not block recovery, and the resumed
     /// run's next host call does not diverge from the dropped handler entry.
     #[test]
@@ -2564,10 +2564,10 @@ mod tests {
         assert_eq!(result, serde_json::json!("ok-y"));
     }
 
-    /// R-43 (Astra R5 Medium): a caught NotDispatched followed by an unrelated script throw recovers nothing.
+    /// A caught NotDispatched followed by an unrelated script throw recovers nothing.
     #[test]
     fn caught_not_dispatched_then_script_throw_recovers_nothing() {
-        // Fable R5 M1: a non-host runtime error after the caught one recovers nothing either (the 1.0.50 rule).
+        // A non-host runtime error after the caught one recovers nothing either (the 1.0.50 rule).
         for failure in [r#"throw "unrelated";"#, "let a = []; a[3];"] {
             let script = format!(
                 "let meta = #{{ name: \"t\", description: \"d\" }};\ntry {{ agent(\"x\"); }} catch (e) {{ }}\n{failure}"
@@ -2583,7 +2583,7 @@ mod tests {
         }
     }
 
-    /// R-43: the provenance survives every way a host error reaches the end of the run: uncaught, through a script
+    /// The provenance survives every way a host error reaches the end of the run: uncaught, through a script
     /// function, a bare `throw;`, a `throw e` inside a function, and a rethrow after another host call.
     #[test]
     fn escaped_range_travels_with_the_error_value() {
@@ -2608,7 +2608,7 @@ mod tests {
         }
     }
 
-    /// R-44(b) (Grok R6 High): a NotDispatched agent in the catch handler never ran, so it does not block recovery of
+    /// A NotDispatched agent in the catch handler never ran, so it does not block recovery of
     /// the error that escaped. Resume re-dispatches x exactly once and never y.
     #[test]
     fn not_dispatched_agent_in_the_handler_does_not_block_recovery() {
@@ -2627,7 +2627,7 @@ mod tests {
         assert_eq!(result, serde_json::json!("ok-z"));
     }
 
-    /// R-44(d) (Fable R6 M1, by design): a wrapped rethrow builds a new value with no provenance, so nothing is
+    /// R-44(d) (by design): a wrapped rethrow builds a new value with no provenance, so nothing is
     /// recovered and nothing runs twice (resume stays failed).
     #[test]
     fn wrapped_rethrow_recovers_nothing() {
@@ -2646,7 +2646,7 @@ mod tests {
         );
     }
 
-    /// R-44(c) (Astra R6 Medium, Fable R6 L1): provenance is host-owned. A script that clears the caught error's tag
+    /// Provenance is host-owned. A script that clears the caught error's tag
     /// still recovers it, and one that copies a tag onto its own value recovers nothing, in both the property and
     /// the function form.
     #[test]

@@ -16,6 +16,18 @@ pub(crate) fn resolve_catalog_key(
         .map(|(key, _)| acp::ModelId::new(key.clone()))
 }
 
+/// The model id a new session saves as its model: the catalog key of the row it starts on.
+pub(crate) fn session_start_key(
+    models: &IndexMap<String, ModelEntry>,
+    id: &acp::ModelId,
+    is_effort_variant: bool,
+) -> acp::ModelId {
+    if is_effort_variant || models.contains_key(id.0.as_ref()) {
+        return id.clone();
+    }
+    resolve_catalog_key(models, id).unwrap_or_else(|| id.clone())
+}
+
 /// Whether `models` has `id` as a model of its own, by key or by the id it sends.
 pub(crate) fn catalog_names_model(models: &IndexMap<String, ModelEntry>, id: &str) -> bool {
     models.contains_key(id) || models.values().any(|entry| entry.info.model == id)
@@ -189,7 +201,8 @@ pub(crate) fn resolve_default_model(
             // subscription, start on its best model instead of a Flux default nobody can reach.
             // An explicit default (`Some(pref)`) never reaches this arm.
             if let Some(implicit) =
-                crate::auth::provider_status::ProviderStatus::current(false).implicit_default_key()
+                crate::auth::provider_status::ProviderStatus::current_with(false, cfg)
+                    .implicit_default_key()
                 && let Some((key, entry)) = visible.get_key_value(&implicit)
             {
                 return (key.clone(), entry.clone(), config::ConfigSource::Default);
@@ -448,7 +461,7 @@ pub(crate) fn helper_model_admitted(
         .is_some_and(|entry| allowlist.is_selected(slug, &entry.model))
 }
 
-/// The model id a side call puts on the wire (P169 round 7). Admission alone is not enough: the request must carry
+/// The model id a side call puts on the wire. Admission alone is not enough: the request must carry
 /// the `model` of the catalog entry the pin admitted, never the slug that located it (a user `[model.<key>]` can map
 /// any key onto a pinned model id). Without a fleet pin: `preferred`, else `unpinned_default`, else the session model
 /// (behaviour unchanged). Under one: the admitted entry's model id for `preferred`, else the session model; `None`
@@ -480,7 +493,7 @@ pub(crate) fn helper_wire_model(
     })
 }
 
-/// The model id a helper puts on the wire for the session's selected catalog key (P169 round 8). Without a fleet pin the
+/// The model id a helper puts on the wire for the session's selected catalog key. Without a fleet pin the
 /// key is returned unchanged (behaviour unchanged). Under one: the `model` of the entry the pin admits, `None` otherwise.
 pub(crate) fn selected_wire_model(
     allowlist: &EffectiveAllowlist<'_>,
@@ -528,7 +541,7 @@ pub(crate) fn flush_wire_model(
     session_model: Option<&str>,
 ) -> Option<String> {
     helper_wire_model(allowlist, models, flush_model, None, session_model)
-        // No pin and nothing configured: the request goes out with an empty model, as it always did (P169 round 8).
+        // No pin and nothing configured: the request goes out with an empty model, as it always did.
         .or_else(|| (!allowlist.is_fleet()).then(String::new))
 }
 
@@ -667,7 +680,7 @@ pub(crate) fn allowlist_matches_nothing(
 
 /// Reject an `allowed_models` allowlist that leaves no selectable model, or excludes an explicitly configured default.
 /// Run only against a real catalog.
-/// Before a real catalog is fetched (P169, Astra r1 #7): a fail-closed pin refuses outright, and under a fleet pin an
+/// Before a real catalog is fetched: a fail-closed pin refuses outright, and under a fleet pin an
 /// explicit default or `-m` whose model id the pin does not allow is refused instead of falling back. A user list keeps
 /// its old behaviour (checked once the catalog arrives).
 pub(crate) fn validate_fleet_pin_pre_catalog(
@@ -727,7 +740,7 @@ pub(crate) fn validate_selectable(
         let entry = catalog
             .get(id)
             .or_else(|| catalog.values().find(|e| e.has_model_id(id)));
-        // P169 (Astra r2): under a fleet pin a choice the catalog does not know is judged by its id, not dropped.
+        // P169: under a fleet pin a choice the catalog does not know is judged by its id, not dropped.
         let refused = match entry {
             Some(entry) => !entry.info.user_selectable,
             None => allowlist.is_fleet() && !allowlist.is_selected(id, id),

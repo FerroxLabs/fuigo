@@ -127,7 +127,7 @@ mod tests {
     use super::*;
     use crate::scrollback::types::DisplayMode;
 
-    /// P181 (Grok round): a system note can carry config keys and API errors, so row breaks and hidden characters
+    /// P181: a system note can carry config keys and API errors, so row breaks and hidden characters
     /// must not reach the painted line.
     #[test]
     fn system_note_is_scrubbed_before_painting() {

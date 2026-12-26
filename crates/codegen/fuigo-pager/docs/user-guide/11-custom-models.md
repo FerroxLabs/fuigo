@@ -124,6 +124,8 @@ context_windows = [100000, 400000]       # sizes /context-window can select
 
 `max_request_bytes` is the largest request body your endpoint accepts. Fuigo evicts older inline images from the conversation to stay under it, so a session with many screenshots keeps working instead of being rejected. When you omit it, Fuigo picks the default for the `api_backend`: 30 MB for `messages`, and 50 MiB for `chat_completions` and `responses`. Set it only when your host enforces a different cap.
 
+To limit the number of images instead, set the environment variable `FUIGO_MAX_REQUEST_IMAGES`, for example to `7`. It applies to every model. The newest images are kept, the oldest are left out in batches, and Fuigo shows a note when it leaves more out.
+
 The cap is a property of the endpoint, so it also works on a shared `[model_providers.<id>]` block, where every model pointing at that provider inherits it; a `max_request_bytes` on the model itself overrides the provider's value. It must be a positive whole number of bytes. A value below 12 MiB is treated as 12 MiB, so the eviction trigger always sits above the amount it reclaims down to.
 
 ```toml
@@ -417,6 +419,8 @@ api_key = "my-api-key"
 ```
 
 When you use `[endpoints]` with partial model overrides, Fuigo inherits the `base_url` from the endpoints config, so you do not need to specify it in each `[model.*]` section.
+
+With a custom models address set, a row of its `/v1/models` list that has `api_backend: "responses"` moves that model to the Responses API (`/v1/responses`), unless your own `[model.*]` section sets `api_backend`.
 
 ### Auth Behavior
 

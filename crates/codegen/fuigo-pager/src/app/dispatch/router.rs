@@ -2,9 +2,9 @@
 use super::auth::{
     dispatch_cancel_login, dispatch_cancel_picker, dispatch_cancel_sign_in, dispatch_enter_api_key,
     dispatch_login, dispatch_logout, dispatch_open_sign_in_picker, dispatch_pick_welcome_model,
-    dispatch_provider_key_info, dispatch_sign_in_subscription, dispatch_sign_out_subscription,
-    dispatch_submit_api_key, dispatch_submit_auth_code, dispatch_switch_account,
-    dispatch_use_detected_key,
+    dispatch_provider_key_info, dispatch_sign_in_flux, dispatch_sign_in_subscription,
+    dispatch_sign_out_flux, dispatch_sign_out_subscription, dispatch_submit_api_key,
+    dispatch_submit_auth_code, dispatch_switch_account, dispatch_use_detected_key,
 };
 use super::ctx::{
     active_agent_session_id, get_active_agent_mut, navigate_clearing_selection, open_url_or_show,
@@ -54,7 +54,7 @@ use super::rewind::{
     dispatch_rewind, dispatch_rewind_cancel_offer, dispatch_rewind_confirm,
     dispatch_rewind_confirm_never_ask, dispatch_rewind_confirm_scoped, dispatch_rewind_conflict,
     dispatch_rewind_dismiss, dispatch_rewind_dismiss_error, dispatch_rewind_picker_select,
-    dispatch_rewind_show_picker,
+    dispatch_rewind_show_picker, dispatch_rewind_undo,
 };
 use super::session::foreign::dispatch_fetch_session_list;
 use super::session::fork::{
@@ -161,6 +161,8 @@ pub(crate) fn dispatch(action: Action, app: &mut AppView) -> Vec<Effect> {
                 | Action::OpenSignInPicker
                 | Action::SignInSubscription(_)
                 | Action::SignOutSubscription(_)
+                | Action::SignInFlux
+                | Action::SignOutFlux
                 | Action::EnterApiKey
                 | Action::UseDetectedKey(_)
                 | Action::SubmitApiKey(_)
@@ -189,13 +191,13 @@ pub(crate) fn dispatch(action: Action, app: &mut AppView) -> Vec<Effect> {
     let mut effects = dispatch_inner(action, app);
     app.dispatch_depth = app.dispatch_depth.saturating_sub(1);
     if app.dispatch_depth == 0 {
-        // R-140: a change on a tab that applies at once supersedes that tab's pending loosening.
+        // A change on a tab that applies at once supersedes that tab's pending loosening.
         super::modes::clear_superseded_loosening(app, &effects);
-        // R-152: a tab bound to a session by a load or a fork drops what it held unsent before it had one.
+        // A tab bound to a session by a load or a fork drops what it held unsent before it had one.
         super::modes::drop_held_loosenings_of_bound_tabs(app);
-        // R-154: a tab closed or bound to another session voids the writes of the changes it sent before.
+        // A tab closed or bound to another session voids the writes of the changes it sent before.
         super::modes::void_unbound_mode_changes(app);
-        // R-117: count the mode changes the leader can refuse; the save task's result settles each one.
+        // Count the mode changes the leader can refuse; the save task's result settles each one.
         for effect in &effects {
             if let Effect::SwitchModel { agent_id, .. } = effect
                 && let Some(agent) = app.agents.get_mut(agent_id)
@@ -212,8 +214,8 @@ pub(crate) fn dispatch(action: Action, app: &mut AppView) -> Vec<Effect> {
             {
                 app.confirmed_modes.begin(*before, mode);
             }
-            // R-150 (5): a change whose window default applies at once (it does not loosen the window) wrote it now. A
-            // restore is not a change (R-152, Fable R7 M1).
+            // A change whose window default applies at once (it does not loosen the window) wrote it now. A
+            // restore is not a change.
             if let Effect::PersistPermissionMode {
                 before,
                 canonical,
@@ -1482,6 +1484,8 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::SignInSubscription(provider) => dispatch_sign_in_subscription(app, provider),
         Action::CancelSignIn => dispatch_cancel_sign_in(app),
         Action::SignOutSubscription(provider) => dispatch_sign_out_subscription(app, provider),
+        Action::SignInFlux => dispatch_sign_in_flux(app),
+        Action::SignOutFlux => dispatch_sign_out_flux(app),
         Action::ProviderKeysPage => {
             app.invalidate_welcome_input();
             app.picker_page = crate::app::pending_menu::PickerPage::ProviderKeys;
@@ -1863,6 +1867,8 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::RewindCancelOffer => dispatch_rewind_cancel_offer(app),
         Action::RewindDismiss => dispatch_rewind_dismiss(app),
         Action::RewindDismissError => dispatch_rewind_dismiss_error(app),
+        Action::RewindUndoPreview => dispatch_rewind_undo(app, false),
+        Action::RewindUndoRun => dispatch_rewind_undo(app, true),
         Action::JumpShowPicker => dispatch_jump_show_picker(app),
         Action::JumpPickerSelect(turn_idx) => dispatch_jump_picker_select(app, turn_idx),
         Action::JumpDismiss => dispatch_jump_dismiss(app),

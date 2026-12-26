@@ -122,10 +122,14 @@ mod tests {
     async fn egress_policy_is_installed_on_production_s3_factory() {
         const CHILD: &str = "FUIGO_S3_EGRESS_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let client =
-                crate::s3::build_s3_client("us-east-1", None, None, Some("https://api.x.ai"))
-                    .await
-                    .unwrap();
+            let client = crate::s3::build_s3_client(
+                "us-east-1",
+                Some(r#"{"aws_access_key_id":"a","aws_secret_access_key":"b"}"#),
+                None,
+                Some("https://api.x.ai"),
+            )
+            .await
+            .unwrap();
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 client.head_bucket().bucket("fake-bucket").send(),

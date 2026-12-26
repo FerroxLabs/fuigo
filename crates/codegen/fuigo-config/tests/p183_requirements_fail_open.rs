@@ -21,7 +21,7 @@ fn write_requirements(home: &Path, contents: &str) {
 
 #[test]
 fn requirements_fail_open_leftovers_p183() {
-    // Hermetic (Astra r1, r2): `validate_requirements_for_dirs` checks only this test's home, never the host's /etc/fuigo or
+    // Hermetic (r2): `validate_requirements_for_dirs` checks only this test's home, never the host's /etc/fuigo or
     // MDM profile, with the live environment that the cases below set. Every refusal must also name THIS test's file.
     let home = tempfile::tempdir().unwrap();
     let ours = home.path().join("requirements.toml").display().to_string();

@@ -1163,7 +1163,7 @@ fn doctor_sandbox_reports_config_warnings() {
     );
 }
 
-/// R-19: a non-empty warning list shows in doctor JSON as `sandboxWarnings`; an empty one leaves the contract untouched.
+/// A non-empty warning list shows in doctor JSON as `sandboxWarnings`; an empty one leaves the contract untouched.
 #[test]
 fn json_sandbox_warnings_appear_only_when_non_empty() {
     let report = mixed_report();
@@ -1252,7 +1252,7 @@ fn zip_summary(
     .unwrap()
 }
 
-/// R-26: a recent headless run beats an older interactive session.
+/// A recent headless run beats an older interactive session.
 #[test]
 fn zip_session_pick_prefers_recent_headless_over_older_interactive() {
     let old = zip_summary("old", "2026-12-01T10:00:00Z", None, 4, "chat");
@@ -1261,7 +1261,7 @@ fn zip_session_pick_prefers_recent_headless_over_older_interactive() {
     assert_eq!(picked.info.id.to_string(), "run");
 }
 
-/// R-26: a newer empty husk is skipped; equal times pick the smaller id like startup.
+/// A newer empty husk is skipped; equal times pick the smaller id like startup.
 #[test]
 fn zip_session_pick_skips_unused_husk_and_breaks_ties_by_id() {
     let real = zip_summary("real", "2026-12-01T10:00:00Z", None, 4, "chat");
@@ -1286,7 +1286,7 @@ fn zip_session_pick_skips_unused_husk_and_breaks_ties_by_id() {
     );
 }
 
-/// R-26: a second `--zip` in the same second gets its own file.
+/// A second `--zip` in the same second gets its own file.
 #[test]
 fn zip_twice_in_one_second_gets_unique_names() {
     let tmp = tempfile::tempdir().unwrap();

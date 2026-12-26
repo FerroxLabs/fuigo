@@ -399,7 +399,7 @@ struct Rules {
     judged_chain: Regex,
 }
 
-const JUDGED: &str = "git_command_in|git_command_locking_in|git_command_at_in|jj_command_in|direnv_command_in|git_command_for_worktree|git_command_locking_for_worktree";
+const JUDGED: &str = "git_command_in|git_command_locking_in|git_command_delete_refs_in|git_command_plugins_in|git_command_at_in|jj_command_in|direnv_command_in|git_command_for_worktree|git_command_locking_for_worktree";
 
 static RULES: std::sync::LazyLock<Rules> = std::sync::LazyLock::new(|| {
     Rules {
@@ -513,6 +513,52 @@ fn no_production_spawn_bypasses_the_judged_builders() {
         violations.len(),
         violations.join("\n")
     );
+}
+
+/// What starts a repository's programs without a builder: the in-process status scans, which run through the sandbox's
+/// limits in the file named beside each, and `gh`, which starts git itself.
+#[test]
+fn in_process_scans_and_gh_have_the_limits_too() {
+    let scan = Regex::new(r"\.\s*status\s*\(\s*gix::").unwrap();
+    let gh = Regex::new(r#"(?:Command\s*::\s*new|trusted_program)\s*\(\s*"gh""#).unwrap();
+    let limited_in = |rel: &str| match rel.strip_prefix("crates/codegen/")? {
+        "fuigo-fast-worktree/src/git/status.rs" => Some((rel.to_owned(), "with_command_limits(")),
+        "fuigo-hunk-tracker/src/actor/git.rs" => Some((rel.to_owned(), "with_command_limits(")),
+        "fuigo-fast-worktree/src/git/safety/working_tree.rs" => Some((
+            rel.replace("safety/working_tree.rs", "safety.rs"),
+            "with_command_limits(",
+        )),
+        "fuigo-shell/src/extensions/pr.rs" => Some((rel.to_owned(), "restrict_child_files_std(")),
+        _ => None,
+    };
+    let sources = production_sources();
+    let mut wrong = Vec::new();
+    let mut seen = 0;
+    for source in &sources {
+        let code = &source.scanned.code;
+        // The updater asks `gh` about Fuigo's own releases, outside any repository
+        let gh_calls = match source.rel.starts_with("crates/codegen/fuigo-update/") {
+            true => 0,
+            false => gh.find_iter(code).count(),
+        };
+        let scans = scan.find_iter(code).count();
+        if scans + gh_calls == 0 {
+            continue;
+        }
+        seen += 1;
+        let limits = limited_in(&source.rel).map_or(0, |(file, call)| {
+            let holder = sources.iter().find(|source| source.rel == file).unwrap();
+            holder.scanned.code.matches(call).count()
+        });
+        if limits < scans + gh_calls {
+            wrong.push(&source.rel);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "without the limits of a command: {wrong:?}"
+    );
+    assert_eq!(seen, 4);
 }
 
 /// Each rule fires on a known-bad snippet and stays quiet on its allowed form (the scan could otherwise pass vacuously).

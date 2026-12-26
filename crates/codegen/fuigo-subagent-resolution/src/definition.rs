@@ -278,7 +278,7 @@ pub fn render_subagent_system_prompt(
 }
 /// Render project instructions as the child's prepended user message.
 /// `project_trusted` is the folder-trust verdict for `working_directory`; untrusted omits project instructions.
-/// `cutoffs` are the session's recorded instruction cutoffs: this goes through the same gated loader as a session build (R-88(3)),
+/// `cutoffs` are the session's recorded instruction cutoffs: this goes through the same gated loader as a session build,
 /// so text written after it is never sent, and such a file, like an agent-fetched rule, is listed by path. Nothing
 /// here sends touch reminders, so `paths:`-scoped rules load always, as in 1.0.50.
 pub async fn render_subagent_initial_user_message(
@@ -520,7 +520,7 @@ mod tests {
         .unwrap();
         assert!(message.contains("Use the project contract."));
     }
-    /// R-88(3), Fable M4: the child's project-instruction message goes through the same gated loader as a session
+    /// The child's project-instruction message goes through the same gated loader as a session
     /// build: an AGENTS.md written after the cutoff is left out and listed by path; one older than the cutoff is kept.
     #[tokio::test]
     async fn initial_user_message_leaves_out_text_written_since_the_cutoff() {

@@ -322,7 +322,7 @@ async fn an_agent_tool_call_that_times_out_is_flagged_and_cancelled_once() {
     );
 }
 
-// ---- Round 2 (Grok r1, U16): a server that stops reading its stdin must not hold the call or the connection ----
+// ---- Round 2 (U16): a server that stops reading its stdin must not hold the call or the connection ----
 
 /// A scripted server on the production stdio transport (`ResilientRwTransport`). When `stall` is set it stops
 /// reading its stdin right after it accepts the first `tools/call`, over a 32-byte pipe: the next write the

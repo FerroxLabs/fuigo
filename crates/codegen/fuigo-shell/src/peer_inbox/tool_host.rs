@@ -160,7 +160,10 @@ async fn deliver_local(
     watch: bool,
 ) -> DeliveryOutcome {
     use super::conn::InboxHost;
-    let host = super::directory::ConnHost::new(inbox.directory().clone());
+    let host = super::directory::ConnHost::new(
+        inbox.directory().clone(),
+        super::directory::Origin::InProcess,
+    );
     host.peer_hello(inbox.host_id());
     host.send_watched(to, envelope, watch).await
 }
@@ -600,7 +603,7 @@ pub(super) async fn send_machine(
     let Ok(id) = BoundedId::new(&envelope.message_id) else {
         return unavailable;
     };
-    // R-460 (3): the pin reread now, so a local revoke blocks this very send (no await from here to the Send).
+    // The pin reread now, so a local revoke blocks this very send (no await from here to the Send).
     if route.rechecked(&route.origin).is_none() {
         return unavailable;
     }
@@ -623,7 +626,7 @@ pub(super) async fn send_machine(
         {
             (outcome, None)
         }
-        // R-457 (1): a definite refusal with its (locally fixed) reason, e.g. the update guidance; never "may have
+        // A definite refusal with its (locally fixed) reason, e.g. the update guidance; never "may have
         // been delivered".
         Ok(Some(Reply::Unavailable { reason })) => (
             DeliveryOutcome::Rejected {

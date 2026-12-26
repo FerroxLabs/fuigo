@@ -268,7 +268,6 @@ fn test_auto_continue_prompt_has_no_user_query_tags() {
     );
 }
 /// Prove that the sanitizer and validator pipeline produces a valid compacted history even when the raw output has an orphaned ToolResult.
-/// This exercises the same code path as `run_compact_inner` in `acp_session.rs`: build, sanitize, validate, then fall back if needed.
 #[test]
 fn sanitize_then_validate_produces_valid_history() {
     use fuigo_chat_state::compaction_utils::{
@@ -296,17 +295,37 @@ fn sanitize_then_validate_produces_valid_history() {
         "post-sanitize validation must pass, but found: {violations:?}"
     );
 }
-/// When sanitization cannot fix the history, the fallback path should produce a minimal valid history.
-/// An example is a result-before-call that the sanitizer strips but the caller re-introduces somehow.
+/// The compacted head never holds a tool call or result, whatever the working tail held (answered calls, an orphaned
+/// result, a result ahead of its call): `for_compaction` keeps only the tail's state markers. So the sanitizer strips
+/// nothing, the head is valid as built, and the peer state markers survive.
 #[test]
-fn fallback_minimal_history_has_no_tool_results() {
-    use fuigo_chat_state::compaction_utils::validate_compacted_history;
+fn the_compacted_head_has_no_tool_items_and_keeps_the_state_markers() {
+    use fuigo_chat_state::compaction_utils::{
+        sanitize_compacted_history, validate_compacted_history,
+    };
+    let call = |id: &str| {
+        ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: id.into(),
+            name: "edit".to_string(),
+            arguments: "{}".into(),
+        }])
+    };
+    let working_tail = vec![
+        ConversationItem::user("<user_query>\nfix the bug\n</user_query>"),
+        ConversationItem::tool_result("call_ORPHAN", "owner compacted away"),
+        ConversationItem::tool_result("call_LATE", "result before its call"),
+        call("call_LATE"),
+        call("call_OK"),
+        ConversationItem::tool_result("call_OK", "done"),
+        ConversationItem::peer_influence_marker(true),
+        ConversationItem::peer_integrity_tripped_marker(),
+    ];
     let state_context = CompactionStateContext {
         images: Default::default(),
         cwd_generation: 0,
         destination_project_instructions: None,
         agent_message_anchor: None,
-        recent_messages: vec![],
+        recent_messages: working_tail,
         last_user_query: Some("fix the bug".to_string()),
         agent_edited_paths: vec!["src/main.rs".to_string()],
         running_tasks: vec![],
@@ -316,24 +335,33 @@ fn fallback_minimal_history_has_no_tool_results() {
         scheduled_loops: vec![],
         workflows: vec![],
         workflow_tool_name: None,
-    };
-    let fallback = build_compacted_history(
+    }
+    .for_compaction();
+    let head = build_compacted_history(
         "You are a helpful assistant.",
         "<user_info>OS: macos</user_info>",
         &state_context,
         "Summary of previous work.",
         &[],
     );
-    let violations = validate_compacted_history(&fallback);
     assert!(
-        violations.is_empty(),
-        "fallback history must be valid, but found: {violations:?}"
+        !head.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(_) | ConversationItem::Assistant(_)
+        )),
+        "the head carries no tool call or result: {head:?}"
+    );
+    let sanitized = sanitize_compacted_history(head.clone());
+    assert!(sanitized.stripped_tool_call_ids.is_empty());
+    assert_eq!(sanitized.items.len(), head.len());
+    assert!(validate_compacted_history(&sanitized.items).is_empty());
+    assert!(
+        fuigo_sampling_types::history_is_peer_influenced(&sanitized.items),
+        "the peer-influenced marker is kept"
     );
     assert!(
-        !fallback
-            .iter()
-            .any(|item| matches!(item, ConversationItem::ToolResult(_))),
-        "fallback history must contain no ToolResult items"
+        fuigo_sampling_types::history_has_peer_integrity_hold(&sanitized.items),
+        "the integrity hold marker is kept"
     );
 }
 /// Compaction with running subagents: the `## Running Subagents` section must appear in the `<system-reminder>` with correct content and tool names.

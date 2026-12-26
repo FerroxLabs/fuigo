@@ -414,7 +414,7 @@ mod tests {
         );
     }
 
-    /// R-449: a named save (MCP previews, `<call id>.mcp.png`) replaces its own name and counts against the same
+    /// A named save (MCP previews, `<call id>.mcp.png`) replaces its own name and counts against the same
     /// byte budget as the numbered files, including what is already on disk.
     #[tokio::test]
     async fn a_named_save_shares_the_byte_budget() {

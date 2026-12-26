@@ -26,6 +26,12 @@ fn tool_overrides_capability() -> serde_json::Value {
     serde_json::to_value(TOOL_OVERRIDES_CAPABILITY)
         .expect("ToolOverridesCapability is always serializable")
 }
+/// What a prompt may carry: pictures (the turn adds each one to the request) and embedded resources.
+pub(crate) fn prompt_capabilities() -> acp::PromptCapabilities {
+    acp::PromptCapabilities::new()
+        .image(true)
+        .embedded_context(true)
+}
 /// `agentCapabilities._meta` of the `initialize` answer.
 pub(crate) fn agent_capabilities_meta() -> serde_json::Map<String, serde_json::Value> {
     let serde_json::Value::Object(mut obj) = serde_json::json!({
@@ -700,9 +706,7 @@ impl acp::Agent for MvpAgent {
                     acp::AgentCapabilities::new()
                         .load_session(true)
                         .meta(Some(agent_capabilities_meta()))
-                        .prompt_capabilities(
-                            acp::PromptCapabilities::new().embedded_context(true),
-                        )
+                        .prompt_capabilities(prompt_capabilities())
                         .mcp_capabilities(
                             acp::McpCapabilities::new().http(true).sse(true),
                         )
@@ -837,7 +841,6 @@ impl acp::Agent for MvpAgent {
                 // The borrow ends before the persist below awaits the cross-process auth.json lock.
                 let installs_runtime_key = request.key.is_some();
                 let key_in_use = {
-                    let mut sampling_config = self.sampling_config.borrow_mut();
                     if let Some(api_key) = request.key {
                         // The client's explicit key replaces whatever this process held, for every later request.
                         // A sampler `env_http_headers` entry naming FUIGO_API_KEY must see this key too.
@@ -846,12 +849,14 @@ impl acp::Agent for MvpAgent {
                         // allowed to name the key (S16) resolves to it in this process; it is saved only with `persist`
                         // (B18).
                         fuigo_config_types::install_credential_env_resolver(auth_method::read_named_key_env_for_config);
+                        let before = auth_method::read_fuigo_api_key_env().ok();
                         let _ = auth_method::set_runtime_api_key(Some(api_key.clone()));
-                        sampling_config.api_key = Some(api_key.clone());
+                        // Open sessions hold a copy of the old key; without this they would keep sending it.
+                        self.adopt_flux_key(before, &api_key, true);
                         Some(api_key)
-                    } else if sampling_config.api_key.is_none() {
+                    } else if self.sampling_config.borrow().api_key.is_none() {
                         if let Ok(api_key) = auth_method::read_fuigo_api_key_env() {
-                            sampling_config.api_key = Some(api_key.clone());
+                            self.sampling_config.borrow_mut().api_key = Some(api_key.clone());
                             Some(api_key)
                         } else if !self
                             .models_manager
@@ -1248,7 +1253,7 @@ impl acp::Agent for MvpAgent {
         arguments: acp::LoadSessionRequest,
     ) -> Result<acp::LoadSessionResponse, acp::Error> {
         let session_id = arguments.session_id.clone();
-        // P189 (Astra r1 #6): a parked load's MCP reconnect may exchange `_fuigo/mcp/sdk_call` with the client,
+        // P189: a parked load's MCP reconnect may exchange `_fuigo/mcp/sdk_call` with the client,
         // as part of answering the client's own load; other reverse MCP calls of the parked tree wait.
         let _parked_load = crate::session::quiesce::entry(session_id.0.as_ref())
             .is_some_and(|entry| entry.phase == crate::session::quiesce::ParkPhase::Parked)
@@ -1353,7 +1358,7 @@ impl acp::Agent for MvpAgent {
             return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
         }
         let _implicit_unpark = if crate::session::quiesce::entry(arguments.session_id.0.as_ref()).is_some() {
-            // Grok r4 #3: a prompt whose session is still parked after the unpark attempt fails here.
+            // A prompt whose session is still parked after the unpark attempt fails here.
             crate::extensions::session_park::implicit_unpark(self, &handle, arguments.session_id.0.as_ref())
                 .await?
         } else {
@@ -1518,6 +1523,8 @@ impl acp::Agent for MvpAgent {
         let model = model_rx
             .await
             .unwrap_or_else(|_| self.sampling_config.borrow().model.clone());
+        let turn_cwd = std::path::PathBuf::from(&handle.info.cwd);
+        let project_trusted = crate::agent::folder_trust::project_scope_allowed(&turn_cwd);
         let mut parsed_prompt_tx: Option<oneshot::Sender<ParsedPromptInfo>> = None;
         let verbatim = arguments
             .meta
@@ -1831,6 +1838,7 @@ impl acp::Agent for MvpAgent {
                                 cancel_trigger: None,
                                 structured_output: None,
                                 tool_overrides: applied_tool_overrides.clone(),
+                                project_trusted: None,
                             })
                             .as_object()
                             .cloned(),
@@ -2125,7 +2133,7 @@ impl acp::Agent for MvpAgent {
                         async move {
                             let git_out = |args: &[&str]| -> Option<String> {
                                 // Untrusted folder: no git runs, the metadata is absent.
-                                fuigo_tty_utils::git_command_in(std::path::Path::new(&cwd_str))
+                                fuigo_tty_utils::git_command_in(&fuigo_paths::path_from_key(&cwd_str))
                                     .ok()?
                                     .args(args)
                                     .output()
@@ -2219,7 +2227,7 @@ impl acp::Agent for MvpAgent {
                         cwd: String,
                     ) {
                         // Untrusted folder: no git runs, the head is absent.
-                        let repo_head_at_end = fuigo_tty_utils::git_command_in(std::path::Path::new(&cwd))
+                        let repo_head_at_end = fuigo_tty_utils::git_command_in(&fuigo_paths::path_from_key(&cwd))
                             .ok()
                             .and_then(|mut cmd| cmd.args(["rev-parse", "HEAD"]).output().ok())
                             .filter(|o| o.status.success())
@@ -2273,11 +2281,11 @@ impl acp::Agent for MvpAgent {
                         let cmd_tx = handle.cmd_tx.clone();
                         tokio::spawn(async move {
                             let head = fuigo_workspace::session::git::get_current_commit(
-                                    std::path::Path::new(&cwd),
+                                    &fuigo_paths::path_from_key(&cwd),
                                 )
                                 .await;
                             let branch = fuigo_workspace::session::git::get_branch(
-                                    std::path::Path::new(&cwd),
+                                    &fuigo_paths::path_from_key(&cwd),
                                 )
                                 .await;
                             let _ = cmd_tx
@@ -2384,6 +2392,10 @@ impl acp::Agent for MvpAgent {
                                     cancel_trigger,
                                     structured_output,
                                     tool_overrides: applied_tool_overrides,
+                                    project_trusted: Some(project_trusted_at_reply(
+                                        project_trusted,
+                                        &turn_cwd,
+                                    )),
                                 })
                                 .as_object()
                                 .cloned(),
@@ -2693,7 +2705,7 @@ impl acp::Agent for MvpAgent {
             self.ensure_owner_ext(args.params.get(), false, args.method.as_ref())?;
             return crate::extensions::to_raw_response(&serde_json::json!({}));
         }
-        // R-259: these run on the session's model beside its turns, so they wait for the pick a prompt waits for.
+        // These run on the session's model beside its turns, so they wait for the pick a prompt waits for.
         // `fuigo/btw` waits in its handler, where it can be cancelled.
         if matches!(
             args.method.as_ref(),
@@ -3112,7 +3124,7 @@ impl acp::Agent for MvpAgent {
             } else {
                 crate::upload::turn::SenderScope::Product(sender_id)
             };
-            // R-150 (3): a notice naming a session (a pager tab's change) changes only that session, within the scope.
+            // A notice naming a session (a pager tab's change) changes only that session, within the scope.
             let target = params.get("sessionId").and_then(|v| v.as_str());
             let scope_and_target = |sid: &str, h: &crate::session::SessionHandle| -> bool {
                 target.is_none_or(|t| t == sid) && scope.matches(sid, h)
@@ -3229,7 +3241,7 @@ impl acp::Agent for MvpAgent {
         {
             self.display_clients.borrow_mut().gone(Some(connection));
             self.drop_model_picks_of(connection);
-            // R-449: the leader names the sessions no remaining client draws MCP thumbnails for; they stop saving.
+            // The leader names the sessions no remaining client draws MCP thumbnails for; they stop saving.
             for sid in params
                 .get("previewsOff")
                 .and_then(|v| v.as_array())
@@ -3239,6 +3251,31 @@ impl acp::Agent for MvpAgent {
             {
                 if let Some(handle) = self.resident_handle(&acp::SessionId::new(sid)) {
                     handle.set_inline_image_previews_wanted(false);
+                }
+            }
+        }
+        // A client that learned only after `initialize` that it draws MCP thumbnails. Without a leader there is one client:
+        // its running sessions and later ones save previews. Under a leader the leader consumes the notice and names the sessions.
+        if args.method.as_ref() == crate::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD
+            && !self.leader_mode
+        {
+            self.late_inline_previews
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.session_registry
+                .for_each_resident_mut(|_, handle| handle.set_inline_image_previews_wanted(true));
+        }
+        if args.method.as_ref() == InternalMethod::PreviewsOn.name()
+            && let Ok(params) = serde_json::from_str::<serde_json::Value>(args.params.get())
+        {
+            for sid in params
+                .get("sessions")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+            {
+                if let Some(handle) = self.resident_handle(&acp::SessionId::new(sid)) {
+                    handle.set_inline_image_previews_wanted(true);
                 }
             }
         }
@@ -4058,5 +4095,15 @@ mod ext_methods_tests {
         let unlisted: Vec<_> = written.difference(&listed).collect();
         let stale: Vec<_> = listed.difference(&written).collect();
         assert!(unlisted.is_empty() && stale.is_empty(), "ext_method and EXT_METHODS disagree: dispatched but unlisted {unlisted:?}; listed but not dispatched {stale:?}");
+    }
+}
+
+#[cfg(test)]
+mod prompt_capabilities_tests {
+    #[test]
+    fn initialize_says_prompts_accept_pictures() {
+        let caps = serde_json::to_value(super::prompt_capabilities()).unwrap();
+        assert_eq!(caps["image"], true);
+        assert_eq!(caps["embeddedContext"], true);
     }
 }

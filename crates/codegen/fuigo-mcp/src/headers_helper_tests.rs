@@ -143,7 +143,7 @@ async fn a_helper_past_its_budget_is_killed_with_its_process_group() {
 
 #[tokio::test]
 async fn one_deadline_covers_the_read_and_the_wait() {
-    // R-126 (2): stdout closes at 2 s and the shell exits at 6 s; a 3 s budget ends the run at 3 s, not at 2 + 3 s.
+    // Stdout closes at 2 s and the shell exits at 6 s; a 3 s budget ends the run at 3 s, not at 2 + 3 s.
     let started = std::time::Instant::now();
     let err = run_with_timeout(
         r#"sleep 2; printf '{}'; exec >&-; sleep 4"#,
@@ -163,7 +163,7 @@ async fn one_deadline_covers_the_read_and_the_wait() {
 
 #[tokio::test]
 async fn a_cancelled_run_kills_the_helper_process_group() {
-    // R-126 (3): the connect future dropped mid-run takes the helper's whole tree, not only the shell.
+    // The connect future dropped mid-run takes the helper's whole tree, not only the shell.
     let dir = tempfile::tempdir().expect("tempdir");
     let pid_file = dir.path().join("grandchild.pid");
     let command = format!(

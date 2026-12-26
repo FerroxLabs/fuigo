@@ -26,7 +26,7 @@ pub(crate) fn forced_requirements() -> &'static Result<Option<toml::Value>, Stri
     CACHED.get_or_init(|| managed_requirements_checked_from(read_forced_requirements))
 }
 
-/// P183 round 10: a test-only stand-in for the forced MDM payload (the real read is CoreFoundation, macOS only), so other
+/// A test-only stand-in for the forced MDM payload (the real read is CoreFoundation, macOS only), so other
 /// crates can test their reaction to a broken payload. Same guard as `admin_root_override`: exists only under the
 /// `test-seams` feature (dev-dependencies of other crates only), set by function call, never by environment.
 #[cfg(feature = "test-seams")]
@@ -69,7 +69,7 @@ fn managed_requirements_from(read: impl FnOnce() -> Option<String>) -> Option<to
 }
 
 /// [`managed_requirements_from`] that keeps the decode failure: `Ok(None)` when nothing is forced (or the table is empty), `Err` when a forced payload is undecodable.
-/// The reader is `Err` when the key is forced but its value is missing or not a string (Astra r1: a forced plist `<data>` was read as "nothing forced").
+/// The reader is `Err` when the key is forced but its value is missing or not a string (a forced plist `<data>` was read as "nothing forced").
 fn managed_requirements_checked_from(
     read: impl FnOnce() -> Result<Option<String>, String>,
 ) -> Result<Option<toml::Value>, String> {
@@ -131,7 +131,7 @@ pub(crate) fn mdm_policy_layer() -> Option<Result<toml::Value, String>> {
         .clone()
 }
 
-/// `read` yields `None` when nothing is forced, `Some(None)` when a value is forced but is not a string (Astra r2: a
+/// `read` yields `None` when nothing is forced, `Some(None)` when a value is forced but is not a string (a
 /// plist `<data>` payload must fail closed, not vanish), and `Some(Some(text))` otherwise.
 fn mdm_policy_layer_from(
     read: impl FnOnce() -> Option<Option<String>>,
@@ -145,7 +145,7 @@ fn mdm_policy_layer_from(
 }
 
 /// Decode a forced payload for the policy engine: base64, UTF-8, TOML. A valid but empty document is an empty table
-/// (no policy), never an error (Astra r2).
+/// (no policy), never an error.
 fn decode_managed_toml_value(encoded: &str) -> Result<toml::Value, String> {
     use base64::Engine as _;
     let compact: String = encoded

@@ -1341,6 +1341,18 @@ async fn prompt_and_serialize(actor: &Arc<SessionActor>, prompt_id: &str, text: 
         .expect("serialize conversation")
 }
 
+/// Waits until the loop has taken `DispatchSessionStartHook` and parked its context. The tests prompt the actor directly,
+/// past the command queue that keeps a real prompt behind that command, and the loop starts up before it reads one.
+async fn start_context_parked(actor: &Arc<SessionActor>) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while actor.session_start_context.borrow().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the loop must park the start hook's context");
+}
+
 const START_CONTEXT_HOOK: &str = r#"sleep 0.3; printf '%s' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"deploy target is staging"}}'"#;
 
 /// A SessionStart hook's `additionalContext` reaches the model on the first turn: the turn waits for the still-running
@@ -1361,7 +1373,7 @@ async fn session_start_context_reaches_the_first_turn() {
                 source: "startup".into(),
             })
             .unwrap();
-        tokio::task::yield_now().await;
+        start_context_parked(&h.actor).await;
         let serialized = prompt_and_serialize(&h.actor, "p1", "fix the bug").await;
         let context_at = serialized
             .find("deploy target is staging")
@@ -1465,7 +1477,7 @@ async fn slow_session_start_context_waits_only_the_cap_and_lands_on_the_next_tur
                 source: "startup".into(),
             })
             .unwrap();
-        tokio::task::yield_now().await;
+        start_context_parked(&h.actor).await;
         let started = std::time::Instant::now();
         let serialized = prompt_and_serialize(&h.actor, "p1", "fix the bug").await;
         let waited = started.elapsed();
@@ -1509,6 +1521,142 @@ async fn slow_session_start_context_waits_only_the_cap_and_lands_on_the_next_tur
             "delivered once: {serialized}"
         );
         drop(cmd_tx);
+    })
+    .await;
+}
+
+/// What a spawned child is handed: the serialized notes the parent's SubagentStart hooks produced, or `None` when the
+/// slot was dropped unsent. Never waits past the bound a child waits.
+async fn subagent_start_notes(
+    id: &str,
+    registry: Option<fuigo_hooks::discovery::HookRegistry>,
+) -> Option<String> {
+    let h = Harness::with_hook_workspace().await;
+    *h.actor.hook_registry.borrow_mut() = registry.map(Arc::new);
+    let slot = crate::agent::subagent::expect_start_context(&h.actor.session_info.id.0, id);
+    let update = crate::extensions::notification::SessionUpdate::SubagentSpawned {
+        subagent_id: id.into(),
+        parent_session_id: "parent".into(),
+        spawned_by: None,
+        parent_prompt_id: None,
+        child_session_id: id.into(),
+        subagent_type: "explore".into(),
+        description: "scan".into(),
+        effective_context_source: None,
+        context_normalized: false,
+        capability_mode: None,
+        persona: None,
+        role: None,
+        model: None,
+        resumed_from: None,
+        workflow_run_id: None,
+        tool_call_id: None,
+        background: false,
+        worktree_path: None,
+    };
+    h.actor
+        .handle_fuigo_session_notification(crate::extensions::notification::SessionNotification {
+            session_id: h.actor.session_info.id.clone(),
+            update,
+            meta: None,
+        })
+        .await;
+    let notes = tokio::time::timeout(std::time::Duration::from_secs(5), slot)
+        .await
+        .expect("a child is never left waiting past the bound")
+        .ok()?;
+    Some(serde_json::to_string(&notes).expect("serialize notes"))
+}
+
+/// A SubagentStart hook's `additionalContext` is handed to the child as a tagged note; a hook that exits non-zero,
+/// prints invalid JSON or times out hands it nothing, and with no registry the slot is dropped so the child proceeds.
+#[tokio::test(flavor = "current_thread")]
+async fn subagent_start_context_reaches_the_child_and_failures_never_block_it() {
+    run(async {
+        let ok = r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"use the staging db"}}'"#;
+        let notes = subagent_start_notes(
+            "ctx-ok",
+            Some(super::client_hooks_tests::file_registry_with_spec(HookEventName::SubagentStart, ok)),
+        )
+        .await
+        .expect("sent");
+        assert!(notes.contains("use the staging db"), "{notes}");
+        assert!(notes.contains("Context from SubagentStart hook '"), "{notes}");
+
+        let failing = r#"printf '%s' '{"hookSpecificOutput":{"additionalContext":"nope"}}'; exit 1"#;
+        let invalid = "printf 'not json'";
+        for (id, script) in [("ctx-exit", failing), ("ctx-json", invalid)] {
+            let notes = subagent_start_notes(
+                id,
+                Some(super::client_hooks_tests::file_registry_with_spec(HookEventName::SubagentStart, script)),
+            )
+            .await
+            .expect("sent");
+            assert_eq!(notes, "[]", "{id}");
+        }
+        let notes = subagent_start_notes(
+            "ctx-timeout",
+            Some(super::client_hooks_tests::file_registry_with_timeout(HookEventName::SubagentStart, "sleep 30", 300)),
+        )
+        .await
+        .expect("sent");
+        assert_eq!(notes, "[]", "a timed-out hook adds nothing");
+        assert!(subagent_start_notes("ctx-none", None).await.is_none());
+    })
+    .await;
+}
+
+/// Parallel children each get their own SubagentStart hook run at once: two spawns with a 2 s hook both have their note
+/// within one hook's time plus slack, not two hooks' time.
+#[tokio::test(flavor = "current_thread")]
+async fn parallel_subagent_start_hooks_run_concurrently() {
+    run(async {
+        let h = Harness::with_hook_workspace().await;
+        let slow = r#"sleep 2; printf '%s' '{"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"use the staging db"}}'"#;
+        *h.actor.hook_registry.borrow_mut() = Some(Arc::new(
+            super::client_hooks_tests::file_registry_with_spec(HookEventName::SubagentStart, slow),
+        ));
+        let mut slots = Vec::new();
+        let started = std::time::Instant::now();
+        for _ in 0..2 {
+            let id = format!("par-{}", uuid::Uuid::new_v4());
+            slots.push(crate::agent::subagent::expect_start_context(&h.actor.session_info.id.0, &id));
+            let update = crate::extensions::notification::SessionUpdate::SubagentSpawned {
+                subagent_id: id.clone(),
+                parent_session_id: "parent".into(),
+                spawned_by: None,
+                parent_prompt_id: None,
+                child_session_id: id,
+                subagent_type: "explore".into(),
+                description: "scan".into(),
+                effective_context_source: None,
+                context_normalized: false,
+                capability_mode: None,
+                persona: None,
+                role: None,
+                model: None,
+                resumed_from: None,
+                workflow_run_id: None,
+                tool_call_id: None,
+                background: false,
+                worktree_path: None,
+            };
+            h.actor
+                .handle_fuigo_session_notification(crate::extensions::notification::SessionNotification {
+                    session_id: h.actor.session_info.id.clone(),
+                    update,
+                    meta: None,
+                })
+                .await;
+        }
+        for slot in slots {
+            let notes = tokio::time::timeout(std::time::Duration::from_millis(3500), slot)
+                .await
+                .expect("both children get their note within one hook's time")
+                .expect("sent");
+            assert!(serde_json::to_string(&notes).unwrap().contains("use the staging db"));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_millis(3800), "{:?}", started.elapsed());
     })
     .await;
 }

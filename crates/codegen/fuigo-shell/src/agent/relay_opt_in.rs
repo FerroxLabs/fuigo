@@ -604,7 +604,7 @@ mod tests {
         assert!(no_origin["origin"].is_null() && no_origin.get("sessionId").is_none());
     }
 
-    /// P125 (Astra r1): the leader's notice crosses the pager's ACP decoder, which accepts an extension notification
+    /// P125: the leader's notice crosses the pager's ACP decoder, which accepts an extension notification
     /// only with the `_` prefix on the wire, and comes out as the `fuigo/relay/refused` extension the pager handles.
     #[test]
     fn the_leaders_notice_decodes_as_an_acp_extension_notification() {

@@ -1648,7 +1648,7 @@ pub(super) mod paste_key_tests {
     fn note_terminal_size_invalidates_kitty_ids_only_on_change() {
         let mut agent = make_agent();
         let path = std::path::PathBuf::from("/img.png");
-        agent.inline_media_ids.insert(path, 2);
+        agent.inline_media_ids.insert(path.into(), 2);
         agent.note_terminal_size((80, 30));
         assert_eq!(agent.last_terminal_size, (80, 30));
         assert!(!agent.inline_media_ids.is_empty());
@@ -2115,7 +2115,7 @@ pub(super) mod paste_key_tests {
         let path = std::path::PathBuf::from("/tmp/tool-media.png");
         agent
             .inline_media_cache
-            .insert(path.clone(), make_test_png(40, 20));
+            .insert(path.clone().into(), make_test_png(40, 20));
         let placement = tool_media_placement(path.clone());
         let first = agent
             .build_inline_media_escapes(&placement)
@@ -2151,9 +2151,11 @@ pub(super) mod paste_key_tests {
         let mut agent = make_agent();
         agent
             .inline_media_cache
-            .insert(path.clone(), make_test_png(40, 20));
+            .insert(path.clone().into(), make_test_png(40, 20));
         let mut child = make_agent();
-        child.inline_media_cache.insert(path, make_test_png(40, 20));
+        child
+            .inline_media_cache
+            .insert(path.into(), make_test_png(40, 20));
         agent
             .subagent_views
             .insert("child-sid".into(), Box::new(child));
@@ -2177,6 +2179,200 @@ pub(super) mod paste_key_tests {
         paint_after_clear(&mut agent);
         paint_after_clear(agent.subagent_views.get_mut("child-sid").unwrap());
     }
+    use agent_client_protocol as acp;
+
+    /// A completed Read of the image at `path`, as the shell saves and replays it.
+    fn read_image_call(id: &str, path: &std::path::Path) -> acp::ToolCall {
+        use fuigo_tools::types::output::{ImageContent, ReadFileOutput, ToolOutput};
+        let output = ToolOutput::ReadFile(ReadFileOutput::ImageContent(ImageContent {
+            data: String::new(),
+            mime_type: "image/png".into(),
+            annotations: None,
+            uri: None,
+            meta: None,
+        }));
+        acp::ToolCall::new(acp::ToolCallId::new(std::sync::Arc::from(id)), "Read")
+            .kind(acp::ToolKind::Read)
+            .status(acp::ToolCallStatus::Completed)
+            .raw_input(Some(
+                serde_json::json!({ "target_file": path.to_string_lossy() }),
+            ))
+            .raw_output(Some(serde_json::to_value(output).unwrap()))
+    }
+
+    /// A fresh tracker of a pager that draws thumbnails, given one update per call.
+    fn preview_tracker(ws: &std::path::Path) -> crate::acp::tracker::AcpUpdateTracker {
+        let mut tracker = crate::acp::tracker::AcpUpdateTracker::new();
+        tracker.set_session_cwd(ws);
+        tracker.set_mcp_preview_session(&acp::SessionId::new("s-claims"), ws);
+        tracker
+    }
+
+    fn feed(
+        tracker: &mut crate::acp::tracker::AcpUpdateTracker,
+        scrollback: &mut crate::scrollback::state::ScrollbackState,
+        update: acp::SessionUpdate,
+        is_replay: bool,
+    ) {
+        let meta = crate::acp::meta::NotificationMeta {
+            is_replay,
+            ..Default::default()
+        };
+        tracker.handle_update(update, &meta, scrollback);
+    }
+
+    fn row_media(
+        scrollback: &crate::scrollback::state::ScrollbackState,
+    ) -> Vec<crate::prompt_images::InlineMediaInfo> {
+        use crate::scrollback::block::BlockContent;
+        (0..scrollback.len())
+            .filter_map(|i| scrollback.get(i))
+            .flat_map(|e| e.block.inline_media_all())
+            .collect()
+    }
+
+    /// How many thumbnails each row holds, top to bottom.
+    fn thumbnails_per_row(scrollback: &crate::scrollback::state::ScrollbackState) -> Vec<usize> {
+        use crate::scrollback::block::BlockContent;
+        (0..scrollback.len())
+            .filter_map(|i| scrollback.get(i))
+            .map(|e| e.block.inline_media_all().len())
+            .collect()
+    }
+
+    fn answer_naming_shot() -> acp::SessionUpdate {
+        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+            acp::TextContent::new("Saved as `shot.png`."),
+        )))
+    }
+
+    /// A rebuild from saved updates (`--continue`, `--resume`, a reconnect replay) where an unchanged file is Read
+    /// twice: the last Read has the picture and the first is plain text, not "Image changed".
+    #[test]
+    fn a_replayed_history_gives_the_picture_to_the_last_row_naming_the_file() {
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        let _g = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let ws = tempfile::tempdir().unwrap();
+        let path = ws.path().join("shot.png");
+        std::fs::write(&path, make_test_png(60, 30)).unwrap();
+        let mut agent = make_agent();
+        let mut tracker = preview_tracker(ws.path());
+        for id in ["read-1", "read-2"] {
+            let call = acp::SessionUpdate::ToolCall(read_image_call(id, &path));
+            feed(&mut tracker, &mut agent.scrollback, call, true);
+        }
+        assert_eq!(thumbnails_per_row(&agent.scrollback), [0, 1]);
+    }
+
+    /// The same when the second row naming the file is the answer.
+    #[test]
+    fn a_replayed_history_shows_an_unchanged_file_once_under_the_answer_naming_it() {
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        let _g = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let ws = tempfile::tempdir().unwrap();
+        let path = ws.path().join("shot.png");
+        std::fs::write(&path, make_test_png(60, 30)).unwrap();
+        let mut agent = make_agent();
+        let mut tracker = preview_tracker(ws.path());
+        let call = acp::SessionUpdate::ToolCall(read_image_call("read-1", &path));
+        feed(&mut tracker, &mut agent.scrollback, call, true);
+        feed(
+            &mut tracker,
+            &mut agent.scrollback,
+            answer_naming_shot(),
+            true,
+        );
+        tracker.finish_turn(&mut agent.scrollback);
+        assert_eq!(thumbnails_per_row(&agent.scrollback), [0, 1]);
+    }
+
+    /// A reconnect that replays nothing attaches the rows that arrived meanwhile: they are live, so the row already
+    /// showing the file keeps the picture.
+    #[test]
+    fn a_reconnect_merge_keeps_the_picture_in_the_earlier_row() {
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        let _g = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let ws = tempfile::tempdir().unwrap();
+        let path = ws.path().join("shot.png");
+        std::fs::write(&path, make_test_png(60, 30)).unwrap();
+        let mut agent = make_agent();
+        let mut tracker = preview_tracker(ws.path());
+        let call = acp::SessionUpdate::ToolCall(read_image_call("read-1", &path));
+        feed(&mut tracker, &mut agent.scrollback, call, false);
+        let mut tail = agent.scrollback.fresh_continuation();
+        let mut tracker = preview_tracker(ws.path());
+        feed(&mut tracker, &mut tail, answer_naming_shot(), false);
+        tracker.finish_turn(&mut tail);
+        agent.scrollback.append_entries_from(tail);
+        assert_eq!(thumbnails_per_row(&agent.scrollback), [1, 0]);
+    }
+
+    /// `/clear` drops the claims with the rows: a Read of the unchanged file shows it again.
+    #[test]
+    fn a_cleared_transcript_shows_an_unchanged_file_again() {
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        let _g = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let ws = tempfile::tempdir().unwrap();
+        let path = ws.path().join("logo.png");
+        std::fs::write(&path, make_test_png(40, 20)).unwrap();
+        let mut agent = make_agent();
+        let mut tracker = preview_tracker(ws.path());
+        let call = acp::SessionUpdate::ToolCall(read_image_call("read-1", &path));
+        feed(&mut tracker, &mut agent.scrollback, call, false);
+        assert_eq!(row_media(&agent.scrollback).len(), 1);
+        agent.scrollback.clear();
+        let call = acp::SessionUpdate::ToolCall(read_image_call("read-2", &path));
+        feed(&mut tracker, &mut agent.scrollback, call, false);
+        assert_eq!(row_media(&agent.scrollback).len(), 1, "shown again");
+    }
+
+    /// A reconnect replays into fresh state: the answer, under a new row id, keeps its thumbnail.
+    #[test]
+    fn a_reconnect_replay_keeps_the_thumbnail_under_an_answer() {
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        let _g = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("shot.png"), make_test_png(40, 20)).unwrap();
+        let answer = || {
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+                acp::TextContent::new("Saved as `shot.png`."),
+            )))
+        };
+        let mut agent = make_agent();
+        let mut tracker = preview_tracker(ws.path());
+        feed(&mut tracker, &mut agent.scrollback, answer(), false);
+        tracker.finish_turn(&mut agent.scrollback);
+        assert_eq!(row_media(&agent.scrollback).len(), 1);
+        let mut replayed = agent.scrollback.fresh_continuation();
+        let mut tracker = preview_tracker(ws.path());
+        feed(&mut tracker, &mut replayed, answer(), true);
+        tracker.finish_turn(&mut replayed);
+        assert_eq!(row_media(&replayed).len(), 1, "kept after the replay");
+    }
+
+    /// A Read row not yet drawn (scrolled off) when the file is rewritten says so; it never shows the newer content.
+    #[test]
+    fn an_undrawn_read_row_never_shows_a_later_rewrite() {
+        use super::super::render::inline_media_placeholder;
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        let _g = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let ws = tempfile::tempdir().unwrap();
+        let path = ws.path().join("shot.png");
+        std::fs::write(&path, make_test_png(40, 20)).unwrap();
+        let mut agent = make_agent();
+        let mut tracker = preview_tracker(ws.path());
+        let call = acp::SessionUpdate::ToolCall(read_image_call("read-1", &path));
+        feed(&mut tracker, &mut agent.scrollback, call, false);
+        std::fs::write(&path, make_test_png(60, 30)).unwrap();
+        for _ in 0..2 {
+            let mut placement = tool_media_placement(path.clone());
+            placement.info = row_media(&agent.scrollback).remove(0);
+            assert!(agent.build_inline_media_escapes(&placement).is_none());
+        }
+        let key = row_media(&agent.scrollback).remove(0).key();
+        assert_eq!(inline_media_placeholder(&key, "*"), "Image changed");
+    }
+
     fn tool_media_placement(
         path: std::path::PathBuf,
     ) -> crate::scrollback::render::InlineMediaPlacement {
@@ -2187,6 +2383,7 @@ pub(super) mod paste_key_tests {
                 height: 20,
                 is_video: false,
                 alt_text: String::new(),
+                version: None,
             },
             screen_rect: ratatui::layout::Rect::new(0, 0, 20, 6),
             full_rows: 6,
@@ -2194,6 +2391,8 @@ pub(super) mod paste_key_tests {
             filepath_screen_rect: None,
             open_button_screen_rect: None,
             has_button_row: true,
+            entry_id: crate::scrollback::EntryId::new(0),
+            size: crate::inline_media_ffmpeg::MediaSize::Plain,
         }
     }
     /// A place-only frame after the byte cache was dropped with the id kept (subagent eviction, cap eviction) must reload the bytes from disk.
@@ -2221,8 +2420,66 @@ pub(super) mod paste_key_tests {
             "id kept → no re-transmit: {second:?}"
         );
         assert!(
-            agent.inline_media_cache.contains_key(&path),
+            agent
+                .inline_media_cache
+                .contains_key(&crate::prompt_images::MediaKey::from(path.clone())),
             "the reload must repopulate the byte cache"
+        );
+    }
+    /// A local preview rewritten and shown again in a later row is a second terminal image, and the first row's
+    /// key never loads the newer file, so the earlier row can never show the later pixels.
+    #[test]
+    fn a_rewritten_local_preview_is_a_second_image_and_the_first_row_never_shows_it() {
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        let _g = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        let claimed_now = |path: &std::path::Path| {
+            let mut placement = tool_media_placement(path.to_path_buf());
+            placement.info.version = crate::prompt_images::FileVersion::of(path);
+            placement
+        };
+        std::fs::write(&path, make_test_png(40, 20)).unwrap();
+        let first = claimed_now(&path);
+        let mut agent = make_agent();
+        let frame = agent.build_inline_media_escapes(&first).expect("v1 draws");
+        assert!(frame.contains("a=t"), "v1 uploads: {frame:?}");
+        std::fs::write(&path, make_test_png(60, 30)).unwrap();
+        let second = claimed_now(&path);
+        let frame = agent.build_inline_media_escapes(&second).expect("v2 draws");
+        assert!(
+            frame.contains("a=t"),
+            "the rewritten file uploads as its own image: {frame:?}"
+        );
+        assert_eq!(agent.inline_media_ids.len(), 2, "one image per version");
+        // The first row's bytes evicted and its image dropped (scrolled off): it must not upload the newer file
+        agent.inline_media_cache.clear();
+        agent.forget_transmitted_inline_media();
+        assert!(
+            agent.build_inline_media_escapes(&first).is_none(),
+            "the first row never shows the rewritten file"
+        );
+        assert!(agent.build_inline_media_escapes(&second).is_some());
+    }
+    /// A row whose file was rewritten or removed before its pixels were in hand says so; it never loads, so it must not spin.
+    #[test]
+    fn a_rewritten_local_preview_without_pixels_says_the_image_changed() {
+        use super::super::render::inline_media_placeholder;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        std::fs::write(&path, make_test_png(40, 20)).unwrap();
+        let mut info = tool_media_placement(path.clone()).info;
+        info.version = crate::prompt_images::FileVersion::of(&path);
+        assert_eq!(inline_media_placeholder(&info.key(), "*"), "* Loading...");
+        std::fs::write(&path, make_test_png(60, 30)).unwrap();
+        assert_eq!(inline_media_placeholder(&info.key(), "*"), "Image changed");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(inline_media_placeholder(&info.key(), "*"), "Image changed");
+        info.version = None;
+        assert_eq!(
+            inline_media_placeholder(&info.key(), "*"),
+            "* Loading...",
+            "generated media may still be on its way"
         );
     }
     /// A missing file keeps polling; generation may still be writing it.
@@ -2238,10 +2495,18 @@ pub(super) mod paste_key_tests {
         let mut agent = make_agent();
         let placement = tool_media_placement(path.clone());
         assert!(agent.build_inline_media_escapes(&placement).is_none());
-        assert!(!agent.inline_media_load_failed.contains_key(&path));
+        assert!(
+            !agent
+                .inline_media_load_failed
+                .contains_key(&crate::prompt_images::MediaKey::from(path.clone()))
+        );
         std::fs::write(&path, b"not a png").unwrap();
         assert!(agent.build_inline_media_escapes(&placement).is_none());
-        assert!(agent.inline_media_load_failed.contains_key(&path));
+        assert!(
+            agent
+                .inline_media_load_failed
+                .contains_key(&crate::prompt_images::MediaKey::from(path.clone()))
+        );
         assert!(
             agent.build_inline_media_escapes(&placement).is_none(),
             "an unchanged broken file must not be re-decoded every frame"
@@ -2252,7 +2517,9 @@ pub(super) mod paste_key_tests {
             "a changed file must retry and recover"
         );
         assert!(
-            !agent.inline_media_load_failed.contains_key(&path),
+            !agent
+                .inline_media_load_failed
+                .contains_key(&crate::prompt_images::MediaKey::from(path.clone())),
             "a successful load must drop the stale failure marker"
         );
     }
@@ -2280,10 +2547,16 @@ pub(super) mod paste_key_tests {
             "a file at the cache limit must not be loaded"
         );
         assert!(
-            agent.inline_media_load_failed.contains_key(&path),
+            agent
+                .inline_media_load_failed
+                .contains_key(&crate::prompt_images::MediaKey::from(path.clone())),
             "negative-cached"
         );
-        assert!(!agent.inline_media_cache.contains_key(&path));
+        assert!(
+            !agent
+                .inline_media_cache
+                .contains_key(&crate::prompt_images::MediaKey::from(path.clone()))
+        );
         assert!(
             agent.build_inline_media_escapes(&placement).is_none(),
             "an unchanged oversized file stays refused on the next frame"
@@ -2328,7 +2601,7 @@ pub(super) mod paste_key_tests {
         assert!(agent.build_inline_media_escapes(&placement).is_none());
         let failed = agent
             .inline_media_load_failed
-            .get(&path)
+            .get(&crate::prompt_images::MediaKey::from(path.clone()))
             .cloned()
             .expect("the placeholder must be negative-cached");
         assert!(
@@ -2340,7 +2613,7 @@ pub(super) mod paste_key_tests {
         let rewritten = MediaFileStamp::from_metadata(&std::fs::metadata(&path).unwrap())
             .expect("a rewritten file has an mtime");
         agent.inline_media_load_failed.insert(
-            path.clone(),
+            path.clone().into(),
             FailedMediaLoad {
                 stamp: rewritten,
                 proof: failed.proof,
@@ -2350,7 +2623,11 @@ pub(super) mod paste_key_tests {
             agent.build_inline_media_escapes(&placement).is_some(),
             "a same-length same-mtime rewrite must retry and recover"
         );
-        assert!(!agent.inline_media_load_failed.contains_key(&path));
+        assert!(
+            !agent
+                .inline_media_load_failed
+                .contains_key(&crate::prompt_images::MediaKey::from(path.clone()))
+        );
     }
     /// Draining an agent with live inline-media placements returns delete escapes for every placed id.
     /// That includes ids placed by subagent fullscreen views.
@@ -2361,16 +2638,16 @@ pub(super) mod paste_key_tests {
         let mut agent = make_agent();
         agent
             .inline_media_ids
-            .insert(std::path::PathBuf::from("/tmp/a.png"), 2);
+            .insert(std::path::PathBuf::from("/tmp/a.png").into(), 2);
         agent
             .inline_media_ids
-            .insert(std::path::PathBuf::from("/tmp/b.png"), 3);
+            .insert(std::path::PathBuf::from("/tmp/b.png").into(), 3);
         agent.last_placed_ids = [2, 3].into_iter().collect();
         agent.inline_media_active = true;
         let mut child = make_agent();
         child
             .inline_media_ids
-            .insert(std::path::PathBuf::from("/tmp/c.png"), 4);
+            .insert(std::path::PathBuf::from("/tmp/c.png").into(), 4);
         child.inline_media_active = true;
         agent
             .subagent_views
@@ -2409,13 +2686,13 @@ pub(super) mod paste_key_tests {
         let mut agent = make_agent();
         agent
             .inline_media_ids
-            .insert(std::path::PathBuf::from("/tmp/a.png"), 2);
+            .insert(std::path::PathBuf::from("/tmp/a.png").into(), 2);
         agent.last_placed_ids = [2].into_iter().collect();
         agent.inline_media_active = true;
         let mut child = make_agent();
         child
             .inline_media_ids
-            .insert(std::path::PathBuf::from("/tmp/c.png"), 4);
+            .insert(std::path::PathBuf::from("/tmp/c.png").into(), 4);
         child.inline_media_active = true;
         agent
             .subagent_views
@@ -2506,7 +2783,7 @@ pub(super) mod paste_key_tests {
         let mut agent = make_agent();
         agent
             .inline_media_ids
-            .insert(std::path::PathBuf::from("/tmp/a.png"), 2);
+            .insert(std::path::PathBuf::from("/tmp/a.png").into(), 2);
         agent.last_placed_ids = [2].into_iter().collect();
         agent.inline_media_active = true;
         agent
@@ -2529,7 +2806,7 @@ pub(super) mod paste_key_tests {
         let mut child = make_agent();
         child
             .inline_media_ids
-            .insert(std::path::PathBuf::from("/tmp/c.png"), 4);
+            .insert(std::path::PathBuf::from("/tmp/c.png").into(), 4);
         child.inline_media_active = true;
         agent
             .subagent_views

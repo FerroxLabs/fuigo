@@ -1,4 +1,4 @@
-//! R-120 (5): on Windows a timed-out helper's grandchild dies with it (the job object), not only `cmd`. Runs at the
+//! On Windows a timed-out helper's grandchild dies with it (the job object), not only `cmd`. Runs at the
 //! Windows gate only. The grandchild writes `<marker>.started` at once and `<marker>.survived` about 3 s later; the
 //! marker path travels as the server URL (`FUIGO_MCP_SERVER_URL`).
 

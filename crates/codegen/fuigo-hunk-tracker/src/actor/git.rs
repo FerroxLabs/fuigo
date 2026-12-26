@@ -16,6 +16,10 @@ use super::HunkTrackerActor;
 use super::file_utils::{classify_bytes, missing_content};
 use super::state::{FileContentState, GitRepoState, RepoSyncState};
 
+#[cfg(test)]
+#[path = "git_trust_tests.rs"]
+mod git_trust_tests;
+
 /// Open or discover a gix repository depending on cached state.
 ///
 /// When a `ThreadSafeRepository` is already cached (`Discovered`), this calls
@@ -110,128 +114,147 @@ impl HunkTrackerActor {
 
         let task_result = tokio::task::spawn_blocking(move || {
             // The in-process status scan can run repository-configured content filters, so it sits behind the same
-            // folder-trust judge as the git/jj/direnv subprocesses (audit S2-F2). An undiscovered repo stays `Unknown`
-            // (not cached as `NotARepo`) so the scan starts once the folder is trusted.
-            if matches!(cached_state, GitRepoState::Unknown)
-                && !fuigo_tty_utils::repo_exec_allowed(&working_dir)
-            {
+            // folder-trust judge as the git/jj/direnv subprocesses. It is asked on every scan, whatever the cached
+            // state: baseline reads cache the repo without asking (they run no filter), and trust can be revoked
+            // after a scan. Refused: no scan, caches left as they are, and an undiscovered repo stays `Unknown` (not
+            // cached as `NotARepo`) so the scan starts once the folder is trusted.
+            if !fuigo_tty_utils::repo_exec_allowed(&working_dir) {
                 tracing::debug!("folder not trusted, skipping in-process git status");
-                return GitResult {
-                    dirty_files: HashSet::new(),
-                    staged_files: HashSet::new(),
-                    discovered: None,
-                };
+                return None;
             }
-            let Some((repo, prefix, discovered)) = open_or_discover(&cached_state, &working_dir)
-            else {
-                return GitResult {
-                    dirty_files: HashSet::new(),
-                    staged_files: HashSet::new(),
-                    discovered: if matches!(cached_state, GitRepoState::Unknown) {
-                        Some(Err(()))
-                    } else {
-                        None
-                    },
+            let scan = || {
+                let Some((repo, prefix, discovered)) =
+                    open_or_discover(&cached_state, &working_dir)
+                else {
+                    return GitResult {
+                        dirty_files: HashSet::new(),
+                        staged_files: HashSet::new(),
+                        discovered: if matches!(cached_state, GitRepoState::Unknown) {
+                            Some(Err(()))
+                        } else {
+                            None
+                        },
+                    };
                 };
-            };
 
-            // Guard against empty index files — gix-index panics when the file
-            // is 0 bytes because it tries to slice the trailing hash from an
-            // empty mmap (integer underflow in the slice range).
-            let index_path = repo.git_dir().join("index");
-            if index_path.metadata().map_or(true, |m| m.len() == 0) {
-                tracing::debug!("index file is empty or missing, skipping git status");
-                return GitResult {
-                    dirty_files: HashSet::new(),
-                    staged_files: HashSet::new(),
-                    discovered,
-                };
-            }
-
-            let mut dirty_files = HashSet::new();
-            let mut staged_files = HashSet::new();
-
-            // Cap produce workers: gix-features spawn-EAGAIN aborts under panic=abort.
-            let status = match repo.status(gix::progress::Discard) {
-                Ok(s) => fuigo_gix_status::with_budgeted_thread_limit(s)
-                    .untracked_files(gix::status::UntrackedFiles::Files),
-                Err(_) => {
-                    // Git status failed - return empty but keep cache
+                // Guard against empty or truncated index files — gix-index panics when
+                // the file is shorter than its 12-byte header plus the trailing hash,
+                // because it slices that hash off without a length check.
+                let index_path = repo.git_dir().join("index");
+                let min_len = 12 + repo.object_hash().len_in_bytes() as u64;
+                if index_path.metadata().map_or(true, |m| m.len() < min_len) {
+                    tracing::debug!("index file is empty or missing, skipping git status");
                     return GitResult {
                         dirty_files: HashSet::new(),
                         staged_files: HashSet::new(),
                         discovered,
                     };
                 }
-            };
 
-            // `:(top)` anchors each pathspec to the repo root — without it gix
-            // prepends a process-cwd-derived prefix (`Repository::prefix`),
-            // which is unrelated to this actor's working_dir. `literal` stops
-            // path bytes from being interpreted as globs. `into_bstr` is
-            // byte-preserving on unix; on Windows it requires UTF-8 (a panic
-            // there aborts under panic=abort; with unwind it is a JoinError and
-            // we keep previous caches). Separators must be `/` for gix paths.
-            let pathspecs: Vec<BString> = scope
-                .map(|rels| {
-                    rels.iter()
-                        .map(|rel| {
-                            let repo_rel = gix::path::to_unix_separators_on_windows(
-                                gix::path::into_bstr(prefix.join(rel)),
-                            );
-                            let mut spec = BString::from(":(top,literal)");
-                            spec.extend_from_slice(&repo_rel);
-                            spec
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+                let mut dirty_files = HashSet::new();
+                let mut staged_files = HashSet::new();
 
-            // Use the combined iterator which yields both:
-            // - Item::IndexWorktree: index vs worktree changes (dirty/untracked)
-            // - Item::TreeIndex: HEAD vs index changes (staged)
-            let iter = match status.into_iter(pathspecs) {
-                Ok(it) => it,
-                Err(_) => {
-                    return GitResult {
-                        dirty_files: HashSet::new(),
-                        staged_files: HashSet::new(),
-                        discovered,
-                    };
-                }
-            };
-
-            for item_result in iter {
-                let Ok(item) = item_result else {
-                    continue;
+                // Cap produce workers: gix-features spawn-EAGAIN aborts under panic=abort.
+                let status = match repo.status(gix::progress::Discard) {
+                    Ok(s) => fuigo_gix_status::with_budgeted_thread_limit(s)
+                        .untracked_files(gix::status::UntrackedFiles::Files),
+                    Err(_) => {
+                        // Git status failed - return empty but keep cache
+                        return GitResult {
+                            dirty_files: HashSet::new(),
+                            staged_files: HashSet::new(),
+                            discovered,
+                        };
+                    }
                 };
 
-                let path_str = item.location().to_string();
-                let path = PathBuf::from(&path_str);
+                // `:(top)` anchors each pathspec to the repo root — without it gix
+                // prepends a process-cwd-derived prefix (`Repository::prefix`),
+                // which is unrelated to this actor's working_dir. `literal` stops
+                // path bytes from being interpreted as globs. `into_bstr` is
+                // byte-preserving on unix; on Windows it requires UTF-8 (a panic
+                // there aborts under panic=abort; with unwind it is a JoinError and
+                // we keep previous caches). Separators must be `/` for gix paths.
+                let pathspecs: Vec<BString> = scope
+                    .map(|rels| {
+                        rels.iter()
+                            .map(|rel| {
+                                let repo_rel = gix::path::to_unix_separators_on_windows(
+                                    gix::path::into_bstr(prefix.join(rel)),
+                                );
+                                let mut spec = BString::from(":(top,literal)");
+                                spec.extend_from_slice(&repo_rel);
+                                spec
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
-                // Only include files under our working_dir, and make them relative to it
-                if let Ok(relative_path) = path.strip_prefix(&prefix) {
-                    let rel = relative_path.to_path_buf();
-                    dirty_files.insert(rel.clone());
+                // Use the combined iterator which yields both:
+                // - Item::IndexWorktree: index vs worktree changes (dirty/untracked)
+                // - Item::TreeIndex: HEAD vs index changes (staged)
+                let iter = match status.into_iter(pathspecs) {
+                    Ok(it) => it,
+                    Err(_) => {
+                        return GitResult {
+                            dirty_files: HashSet::new(),
+                            staged_files: HashSet::new(),
+                            discovered,
+                        };
+                    }
+                };
 
-                    // TreeIndex items represent HEAD→index changes (staged)
-                    if matches!(&item, gix::status::Item::TreeIndex(_)) {
-                        staged_files.insert(rel);
+                for item_result in iter {
+                    let Ok(item) = item_result else {
+                        continue;
+                    };
+
+                    let path_str = item.location().to_string();
+                    let path = PathBuf::from(&path_str);
+
+                    // Only include files under our working_dir, and make them relative to it
+                    if let Ok(relative_path) = path.strip_prefix(&prefix) {
+                        let rel = relative_path.to_path_buf();
+                        dirty_files.insert(rel.clone());
+
+                        // TreeIndex items represent HEAD→index changes (staged)
+                        if matches!(&item, gix::status::Item::TreeIndex(_)) {
+                            staged_files.insert(rel);
+                        }
                     }
                 }
-            }
 
-            GitResult {
-                dirty_files,
-                staged_files,
-                discovered,
-            }
+                GitResult {
+                    dirty_files,
+                    staged_files,
+                    discovered,
+                }
+            };
+            // The scan starts the content filters the repository names
+            // Refused by the command limits counts like refused by folder trust: unknown, not clean.
+            fuigo_sandbox::with_command_limits(scan)
+                .inspect_err(|error| tracing::debug!(%error, "in-process git status refused"))
+                .ok()
         })
         .await;
 
-        let Ok(git_result) = task_result else {
+        let git_result = match task_result {
+            Ok(Some(git_result)) => git_result,
+            Ok(None) => {
+                // Refused: git state is unknown, not clean. Every cache reader takes "not dirty" as "git says clean"
+                // and would drop the file (an agent-created file would leave review), so report every tracked file
+                // as dirty. Staged state is unknown too.
+                self.git_dirty_cache = self
+                    .file_states
+                    .keys()
+                    .filter_map(|p| p.strip_prefix(&self.working_dir).ok())
+                    .map(Path::to_path_buf)
+                    .collect();
+                self.git_staged_cache.clear();
+                return;
+            }
             // spawn_blocking was cancelled or panicked
-            return;
+            Err(_) => return,
         };
 
         // Update cached repo state if we did discovery

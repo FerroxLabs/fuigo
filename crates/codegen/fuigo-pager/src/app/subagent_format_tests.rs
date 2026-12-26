@@ -375,3 +375,25 @@ fn enrichment_reads_prompt_and_paths_from_meta_json() {
         );
     }
 }
+
+/// A valid UTF-8 folder whose encoded name is over 255 bytes lives in a shortened session folder; subagent details
+/// must be found there. A short folder keeps the plain URL-encoded name it always had.
+#[test]
+fn enrich_from_meta_finds_long_utf8_folder_session_dir() {
+    let short = "/home/user/project";
+    assert_eq!(
+        fuigo_config::encode_cwd_dirname(&fuigo_paths::path_key(std::path::Path::new(short))),
+        urlencoding::encode(short).as_ref()
+    );
+    let long = format!("/work/{}", "d".repeat(300));
+    let cwd = std::path::Path::new(&long);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fuigo_config::sessions_root_in(tmp.path())
+        .join(fuigo_config::encode_cwd_dirname(&long))
+        .join("sess-long");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_meta_json(&dir, "sa-1", r#"{"prompt":"found it"}"#);
+    let mut info = make_info();
+    enrich_from_meta_with_home(&mut info, tmp.path(), cwd, "sess-long");
+    assert_eq!(info.prompt.as_deref(), Some("found it"));
+}

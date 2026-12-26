@@ -247,18 +247,18 @@ pub fn set_text(text: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Set the HTML flavour, with `alt_text` as its plain flavour, on the process clipboard lease (W-TUI-97, R-102).
+/// Set the HTML flavour, with `alt_text` as its plain flavour, on the process clipboard lease (W-TUI-97).
 ///
 /// The lease's rules hold: initialization on a worker with the display-connect deadline, the R077 kill switch, and a
 /// cached failure. The write runs on a worker under a deadline and waits only briefly for a lease another write still
-/// holds, so a stuck lease or a hung backend fails fast and the caller's text copy stands (R-107). macOS has no lease
+/// holds, so a stuck lease or a hung backend fails fast and the caller's text copy stands. macOS has no lease
 /// (pbcopy carries text only).
 #[cfg(not(target_os = "macos"))]
 pub fn set_html(html: &str, alt_text: &str) -> anyhow::Result<()> {
     platform::set_html(html, alt_text)
 }
 
-/// One clipboard write on an abandonable worker, bounded by `deadline` (R-107).
+/// One clipboard write on an abandonable worker, bounded by `deadline`.
 ///
 /// Each call bumps `generation`; `op` gets a `still_current` check and must call it right before the write lands. A
 /// worker abandoned on timeout that finishes late sees a newer call and skips its write, so it cannot overwrite a
@@ -462,9 +462,9 @@ pub fn is_containerized_without_display() -> bool {
     false
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // macOS unified attachments `osascript` stdout parsing (pure, no I/O)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[cfg(any(target_os = "macos", test))]
 mod attachments_protocol {
@@ -537,9 +537,9 @@ mod attachments_protocol {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // macOS: subprocess-based clipboard (no AppKit linkage)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 #[cfg(target_os = "macos")]
 mod platform {
     use std::process::{Command, Stdio};
@@ -1120,9 +1120,9 @@ mod platform {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Linux / Windows: arboard with CLI-tool fallback on Linux
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 #[cfg(not(target_os = "macos"))]
 mod platform {
     use super::ImageData;
@@ -1217,7 +1217,7 @@ mod platform {
     /// `var_os("WAYLAND_DISPLAY").is_some()`), NOT the non-empty test used elsewhere in this module.
     /// An empty-but-set `WAYLAND_DISPLAY` still sends arboard to Wayland, and wayland-client connects
     /// through an inherited `WAYLAND_SOCKET` before it ever reads the display name. A stricter
-    /// predicate here would let that session through the kill switch (R077, Astra r5).
+    /// predicate here would let that session through the kill switch (R077).
     #[cfg(target_os = "linux")]
     fn arboard_bypass_from(
         kill_switch_set: bool,
@@ -1241,7 +1241,7 @@ mod platform {
     /// Writes keep failing fast and the CLI legs in `set_text_with_outcome` remain the write path.
     ///
     /// The mutex is only held for the in-process arboard call, never across subprocess invocations.
-    /// Writes run on an abandonable worker (`arboard_write_with_deadline`, R-107): a compositor that hangs after init
+    /// Writes run on an abandonable worker (`arboard_write_with_deadline`): a compositor that hangs after init
     /// costs the caller one deadline, and the stuck worker keeps the lease, so later writes fail after the brief lock wait.
     /// Reads do NOT take the lease: they run on abandonable worker threads (`arboard_read_with_deadline`).
     /// Those workers' short-lived instances are cheap while the lease keeps the shared X11 context alive.
@@ -1314,7 +1314,7 @@ mod platform {
     /// Copies run on the UI thread, so a write waits only briefly for the lease (and, on Windows, an in-flight read).
     const ARBOARD_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
-    /// The caller's bound on one lease write, lock wait included: the read deadline (R-107).
+    /// The caller's bound on one lease write, lock wait included: the read deadline.
     const ARBOARD_WRITE_DEADLINE: std::time::Duration = ARBOARD_READ_WAIT;
 
     /// Run one arboard operation while no other arboard operation runs in this process, or fail after `wait`.
@@ -1412,7 +1412,7 @@ mod platform {
         arboard_write_with_deadline(move |board| board.set_html(&html, &alt_text))
     }
 
-    /// One write on the lease, bounded the way reads are (`arboard_read_with_deadline`, R-107): the lock wait and the
+    /// One write on the lease, bounded the way reads are (`arboard_read_with_deadline`): the lock wait and the
     /// backend call run on an abandonable `spawn_with_deadline` worker, and the caller waits at most
     /// [`ARBOARD_WRITE_DEADLINE`]. On failure the text copy still rides the CLI and OSC 52 legs.
     /// Unlike a read it uses the lease, not a fresh handle: on X11 the selection is served only while the handle lives.
@@ -2395,7 +2395,7 @@ mod platform {
             );
         }
 
-        /// R-107: a worker abandoned on timeout that finishes late must not overwrite a newer copy.
+        /// A worker abandoned on timeout that finishes late must not overwrite a newer copy.
         #[test]
         fn r107_a_late_abandoned_write_does_not_overwrite_a_newer_copy() {
             static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2433,7 +2433,7 @@ mod platform {
             assert_eq!(*writes.lock(), vec!["new".to_owned()]);
         }
 
-        /// R-107: a write that never returns holds the lease. The next table copy returns within the bound; the HTML
+        /// A write that never returns holds the lease. The next table copy returns within the bound; the HTML
         /// flavour is dropped and the text continues down its other legs.
         #[test]
         fn r107_table_copy_with_a_stuck_lease_returns_and_keeps_the_text() {
@@ -2459,7 +2459,7 @@ mod platform {
             assert_eq!(written_while_held, 0, "a held lease is never written");
         }
 
-        /// R-107: the compositor hangs inside the lease's write. The table copy returns within the bound, and the text
+        /// The compositor hangs inside the lease's write. The table copy returns within the bound, and the text
         /// continues down its other legs.
         #[test]
         fn r107_table_copy_with_a_hung_backend_returns_and_keeps_the_text() {
@@ -2494,7 +2494,7 @@ mod platform {
         use std::sync::mpsc::RecvTimeoutError;
         use std::time::Duration;
 
-        /// R-102: with no display the lease is unavailable, so the HTML set fails within the connect deadline.
+        /// With no display the lease is unavailable, so the HTML set fails within the connect deadline.
         #[test]
         fn r102_html_set_without_a_display_fails_within_the_deadline() {
             if std::env::var_os("DISPLAY").is_some()
@@ -2579,7 +2579,7 @@ mod platform {
             assert!(kill_switch_from(Some(OsStr::new("1")), None));
         }
 
-        /// R077 (Astra r5): the bypass tests `WAYLAND_DISPLAY` the way arboard does. Set-but-empty
+        /// R077: the bypass tests `WAYLAND_DISPLAY` the way arboard does. Set-but-empty
         /// still selects arboard's Wayland backend, so it must still be bypassed.
         #[test]
         fn arboard_bypass_matches_arboards_own_wayland_display_test() {
@@ -3106,9 +3106,9 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // wait_with_deadline (real child processes; unix `sleep`)
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     #[cfg(unix)]
     #[allow(clippy::disallowed_methods)] // test fixture; the test kills it
@@ -3147,9 +3147,9 @@ mod tests {
         assert!(child.try_wait().expect("child reaped").is_some());
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // spool_for_stdin (unlink-then-read contract)
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     /// The returned fd must stay readable after the temp file is unlinked on return.
     /// A payload well past the ~64 KiB pipe buffer (the reason the spool exists) must round-trip intact.
@@ -3163,9 +3163,9 @@ mod tests {
         assert_eq!(read_back, payload);
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // OSC 52 sequence construction (pure; base64("hi") == "aGk=")
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     #[test]
     fn osc52_sequence_plain() {
@@ -3180,9 +3180,9 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // MIME detection from magic bytes
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     #[test]
     fn mime_from_bytes_png() {
@@ -3231,9 +3231,9 @@ mod tests {
         assert_eq!(mime_from_bytes(b"\x00\x01"), "application/octet-stream");
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // MIME to extension mapping
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     #[test]
     fn mime_to_extension_known() {
@@ -3251,9 +3251,9 @@ mod tests {
         assert_eq!(mime_to_extension("text/plain"), "bin");
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // Linux RGBA-to-PNG encoding (only compiled on non-macOS)
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     #[cfg(not(target_os = "macos"))]
     mod linux_encoding {
@@ -3291,9 +3291,9 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // macOS unified attachments osascript stdout protocol (pure parsing)
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     mod attachments_protocol_tests {
         use super::super::attachments_protocol::{
@@ -3304,9 +3304,9 @@ mod tests {
             format!("{FURL_MARKER}\n{furl_body}\n{IMAGE_MARKER}\nIMAGE:{image}")
         }
 
-        // -----------------------------------------------------------
+        // --------------------------------------------------------
         // parse_osascript_furl_output: deterministic parsing surface
-        // -----------------------------------------------------------
+        // --------------------------------------------------------
 
         #[test]
         fn parse_furl_empty_inputs_are_none() {
@@ -3354,9 +3354,9 @@ mod tests {
             );
         }
 
-        // -----------------------------------------------------------
+        // --------------------------------------------------------
         // parse_attachments_output: unified osascript stdout protocol
-        // -----------------------------------------------------------
+        // --------------------------------------------------------
 
         #[test]
         fn parse_attachments_none_none() {
@@ -3453,9 +3453,9 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // macOS extension helper
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     #[cfg(target_os = "macos")]
     mod macos_helpers {
@@ -3470,9 +3470,9 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // Fast-probe type-list classification (clipboard_image_snapshot)
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     fn types<'a>(list: &'a [&'static [u8]]) -> impl Iterator<Item = &'static [u8]> + 'a {
         list.iter().copied()
@@ -3517,9 +3517,9 @@ mod tests {
         assert!(!image_pasteable_from_types(types(&[])));
     }
 
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
     // Native paste-time read type selection (native_image_type_from_types)
-    // -----------------------------------------------------------------------
+    // --------------------------------------------------------------------
 
     /// The native read requests raster types in the osascript coercion order (PNG first, TIFF, then JPEG), regardless of advertised order.
     #[test]

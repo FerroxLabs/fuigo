@@ -114,7 +114,7 @@ pub(crate) async fn start_mcp_server(
     Ok(client)
 }
 
-/// R-149 (1): the admission-stamp digest an admitted launch carries; it travels with the client built from it.
+/// The admission-stamp digest an admitted launch carries; it travels with the client built from it.
 fn launch_digest(admitted: &AdmittedMcpLaunch) -> Option<String> {
     crate::util::config::mcp_approvals::read_stamp(admitted.server()).map(|stamp| stamp.digest)
 }

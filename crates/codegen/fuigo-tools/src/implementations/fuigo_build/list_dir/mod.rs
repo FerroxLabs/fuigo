@@ -598,11 +598,12 @@ impl fuigo_tool_runtime::Tool for ListDirTool {
         let cwd = resolve_cwd(&ctx, &resources).await?;
         let is_legacy =
             ListDirVersion::from_contract(behavior_version(&ctx).as_deref()).is_legacy();
-        let (display_cwd, hints_enabled) = {
+        let (display_cwd, hints_enabled, hint_deny_globs) = {
             let res = resources.lock().await;
             (
                 res.get::<DisplayCwd>().map(|d| d.0.clone()),
                 res.get::<PathNotFoundHints>().is_some_and(|h| h.0),
+                crate::types::resources::deny_read_globs_for_call(&ctx, &res),
             )
         };
         let path = resolve_model_path(&cwd, display_cwd.as_deref(), &input.target_directory);
@@ -624,6 +625,7 @@ impl fuigo_tool_runtime::Tool for ListDirTool {
                         &cwd,
                         &display_base,
                         hints_enabled,
+                        &hint_deny_globs,
                     )
                     .await;
                     ListDirOutput::NotFound(msg)

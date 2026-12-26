@@ -553,7 +553,7 @@ mod tests {
     /// P113 (CIE-02): every variable Fuigo reads as its OWN credential (`FIRST_PARTY_CREDENTIAL_ENV_VARS`: the saved
     /// login in `FUIGO_AUTH`, the deployment and extra-auth keys, the OTLP header secrets, the `fuigo agent serve`
     /// secret) is denied to child processes too, not only to the auth-provider helper, and the other way round
-    /// (Astra r1 #3): every Fuigo secret children are denied is scrubbed from the helper. Fails when a name is added
+    /// every Fuigo secret children are denied is scrubbed from the helper. Fails when a name is added
     /// to one list and not the other.
     #[test]
     fn p113_every_first_party_credential_variable_is_denied_to_child_processes() {

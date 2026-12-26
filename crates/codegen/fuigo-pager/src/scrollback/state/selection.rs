@@ -259,6 +259,78 @@ impl ScrollbackState {
         }
     }
 
+    /// Grow the picture at `path` of entry `id` to at most `cap` rows, or shrink it back, and rebuild the layout.
+    /// `top_before` is the picture's frame top as a viewport row (negative when scrolled off the top).
+    /// The picture's top edge stays on that row, or moves to the top row when it was above it; the viewport never follows to the bottom.
+    pub fn toggle_media_expanded(
+        &mut self,
+        id: EntryId,
+        path: &std::path::Path,
+        cap: u16,
+        top_before: i32,
+    ) {
+        let Some(i) = self.entries.get_index_of(&id) else {
+            return;
+        };
+        let anchor = self.capture_fold_anchor(i);
+        let sticky_on = self.appearance().scrollback.display.sticky_headers
+            && !self.appearance().prompt.compact;
+        let header_rows = self
+            .sticky_layout()
+            .filter(|_| sticky_on)
+            .map_or(0, |s| i32::from(s.header_screen_rows()));
+        let row_of = |this: &Self| {
+            let (_, entry) = this.entries.get_index(i)?;
+            let theme = Theme::current();
+            EntryRenderer::new(entry, &theme)
+                .with_appearance_ref(&this.appearance)
+                .with_cwd(this.cwd())
+                .inline_media_row_of(this.entry_area_width(this.last_width), path)
+        };
+        let row_before = row_of(self);
+        let mut grew = false;
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.toggle_media_expanded(path, cap);
+            grew = entry.media_expanded.contains_key(path);
+        }
+        self.dirty_heights.insert(id);
+        self.rebuild_layout();
+        if self.last_width > 0 {
+            self.measure_around_entry(i, self.last_width);
+        }
+        self.dirty_heights.clear();
+        let row_after = row_of(self);
+        let vy_after = self
+            .layout_cache
+            .as_ref()
+            .and_then(|c| c.virtual_y.get(i).copied());
+        if let (Some(vy_before), Some(vy_after)) = (anchor.vy_before, vy_after) {
+            let shift = vy_after as i64 - vy_before as i64 + i64::from(row_after.unwrap_or(0))
+                - i64::from(row_before.unwrap_or(0));
+            let top = top_before.max(header_rows);
+            let want = anchor.scroll_before as i64 + shift + i64::from(top_before - top);
+            let max_offset = self
+                .total_height
+                .saturating_sub(self.viewport_height as usize);
+            self.scroll_offset = if anchor.preserve_before {
+                want.max(0) as usize
+            } else {
+                (want.max(0) as usize).min(max_offset)
+            };
+        }
+        // A click is not new content: following the bottom would snap the viewport away from the picture
+        let at_bottom = self.scroll_offset + self.viewport_height as usize >= self.total_height;
+        if grew && anchor.follow_before {
+            self.media_follow_resume = true;
+        }
+        self.follow_mode = (anchor.follow_before || self.media_follow_resume) && !grew && at_bottom;
+        if !grew && at_bottom {
+            self.media_follow_resume = false;
+        }
+        self.follow_preserve_scroll = self.follow_mode && anchor.preserve_before;
+        self.bump_generation();
+    }
+
     /// Shared implementation for fold operations with scroll anchoring.
     ///
     /// Captures virtual_y before the fold, applies the mutation, rebuilds layout, then either anchors scroll or falls back to ensure_visible.

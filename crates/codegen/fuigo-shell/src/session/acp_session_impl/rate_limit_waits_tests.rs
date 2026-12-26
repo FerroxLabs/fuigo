@@ -216,3 +216,177 @@ async fn drop_reports_a_telemetry_row_only_when_the_turn_waited() {
     assert_eq!(event.max_attempts, 4);
     assert_eq!(event.outcome, RateLimitWaitOutcome::Recovered);
 }
+
+/// A subagent never resubmits a coded Flux refusal inside the wait it states: the wait is kept in full, and one
+/// past the turn's budget ends the turn. The same refusal with no code keeps the capped wait.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_coded_flux_refusal_waits_its_stated_time_or_stops() {
+    let refusal = |field: &str, code: &str, secs: u64| SamplingErrorInfo {
+        upstream_details: fuigo_sampling_types::error::UpstreamError {
+            flux_routed: true,
+            retry_after_s: Some(secs),
+            ..Default::default()
+        }
+        .with_body(
+            429,
+            serde_json::json!({"error": {"message": "Not now.", field: code}})
+                .to_string()
+                .as_bytes(),
+        ),
+        ..rate_limited(Some(secs.min(120)))
+    };
+    let decide = |error: &SamplingErrorInfo| {
+        RateLimitWaitBudget::for_subagent(RateLimitWaitConfig::default()).decide(error)
+    };
+    for code in ["recent_stops", "too_many_home_replies"] {
+        assert_eq!(
+            decide(&refusal("code", code, 120)),
+            RateLimitWaitDecision::Wait {
+                attempt: 1,
+                backoff: Duration::from_secs(120)
+            },
+            "{code}"
+        );
+        assert_eq!(
+            decide(&refusal("code", code, 300)),
+            RateLimitWaitDecision::BudgetSpent {
+                attempts: 0,
+                limit: BudgetLimit::TotalWait
+            },
+            "{code}"
+        );
+        let RateLimitWaitDecision::Wait { backoff, .. } = decide(&refusal("error", code, 120))
+        else {
+            panic!("{code}: a plain 429 waits");
+        };
+        assert!(
+            backoff <= fuigo_sampler::MAX_RETRY_BACKOFF.mul_f32(1.2),
+            "{code}: {backoff:?}"
+        );
+    }
+}
+
+fn coded_wait(code: &str, secs: u64) -> SamplingErrorInfo {
+    SamplingErrorInfo {
+        upstream_details: fuigo_sampling_types::error::UpstreamError {
+            flux_routed: true,
+            retry_after_s: Some(secs),
+            ..Default::default()
+        }
+        .with_body(
+            429,
+            serde_json::json!({"error": {"message": "Not now.", "code": code}})
+                .to_string()
+                .as_bytes(),
+        ),
+        ..rate_limited(Some(secs.min(120)))
+    }
+}
+
+/// A subagent of a capped session: stated waits in a row with no answer between may total 90 s; the next one that would
+/// pass it ends the turn. The 150 s budget stays as it was.
+#[test]
+fn a_capped_subagent_stops_a_second_coded_wait_that_passes_90_seconds() {
+    let mut budget =
+        RateLimitWaitBudget::for_subagent(RateLimitWaitConfig::default()).with_stated_cap(true);
+    assert_eq!(
+        budget.decide(&coded_wait("recent_stops", 60)),
+        RateLimitWaitDecision::Wait {
+            attempt: 1,
+            backoff: Duration::from_secs(60)
+        }
+    );
+    assert_eq!(
+        budget.decide(&coded_wait("recent_stops", 60)),
+        RateLimitWaitDecision::BudgetSpent {
+            attempts: 1,
+            limit: BudgetLimit::TotalWait
+        }
+    );
+}
+
+#[test]
+fn an_answer_between_coded_waits_restarts_the_90_second_cap() {
+    let mut budget =
+        RateLimitWaitBudget::for_subagent(RateLimitWaitConfig::default()).with_stated_cap(true);
+    for attempt in 1..=2 {
+        assert_eq!(
+            budget.decide(&coded_wait("recent_stops", 60)),
+            RateLimitWaitDecision::Wait {
+                attempt,
+                backoff: Duration::from_secs(60)
+            },
+            "attempt {attempt}"
+        );
+        budget.record_submission_accepted();
+    }
+    // 90 exactly fits
+    let mut budget =
+        RateLimitWaitBudget::for_subagent(RateLimitWaitConfig::default()).with_stated_cap(true);
+    assert!(matches!(
+        budget.decide(&coded_wait("recent_stops", 90)),
+        RateLimitWaitDecision::Wait { .. }
+    ));
+}
+
+/// A provider's own rate-limit wait counts too, though it is the usual jittered backoff, not a stated wait.
+#[test]
+fn provider_rate_limited_waits_count_toward_the_90_seconds() {
+    let mut budget =
+        RateLimitWaitBudget::for_subagent(RateLimitWaitConfig::default()).with_stated_cap(true);
+    let mut waited = Duration::ZERO;
+    let spent = loop {
+        match budget.decide(&coded_wait("provider_rate_limited", 60)) {
+            RateLimitWaitDecision::Wait { backoff, .. } => waited += backoff,
+            other => break other,
+        }
+    };
+    assert!(waited <= Duration::from_secs(90), "{waited:?}");
+    assert!(
+        matches!(
+            spent,
+            RateLimitWaitDecision::BudgetSpent {
+                limit: BudgetLimit::TotalWait,
+                ..
+            }
+        ),
+        "{spent:?}"
+    );
+}
+
+/// With no code, or in a session that is not capped, nothing changes: waits run to the 150 s budget.
+#[test]
+fn codeless_and_uncapped_waits_keep_the_150_second_budget() {
+    let mut capped =
+        RateLimitWaitBudget::for_subagent(RateLimitWaitConfig::default()).with_stated_cap(true);
+    let mut waited = Duration::ZERO;
+    // Each is MAX_RETRY_BACKOFF (30 s) ±20%, so four total 96 to 144 s: past 90, inside 150
+    for _ in 0..4 {
+        let RateLimitWaitDecision::Wait { backoff, .. } = capped.decide(&rate_limited(Some(60)))
+        else {
+            panic!("a codeless wait inside 150 s is taken, capped session or not");
+        };
+        waited += backoff;
+    }
+    assert!(waited > Duration::from_secs(90), "{waited:?}");
+    let mut uncapped = RateLimitWaitBudget::for_subagent(RateLimitWaitConfig::default());
+    for attempt in 1..=2 {
+        assert_eq!(
+            uncapped.decide(&coded_wait("recent_stops", 60)),
+            RateLimitWaitDecision::Wait {
+                attempt,
+                backoff: Duration::from_secs(60)
+            }
+        );
+    }
+}
+
+#[test]
+fn only_our_own_terminal_screen_keeps_uncapped_waits() {
+    use super::super::sampler_turn::client_caps_stated_waits as caps;
+    use fuigo_workspace::permission::ClientType::*;
+    assert!(!caps(FuigoPager) && !caps(FuigoTUI));
+    for client in [Generic, FuigoWeb, Nebula, Extension, Desktop] {
+        assert!(caps(client), "{client:?}");
+    }
+}

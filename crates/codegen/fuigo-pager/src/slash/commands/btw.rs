@@ -10,6 +10,7 @@ pub struct BtwCommand;
 impl SlashCommand for BtwCommand {
     slash_meta! {
         name: "btw",
+        aliases: ["side"],
         description: "Ask a side question without interrupting",
         usage: "/btw <question>",
         takes_args: true,

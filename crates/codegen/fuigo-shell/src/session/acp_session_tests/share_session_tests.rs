@@ -367,7 +367,7 @@ fn an_opted_in_server_that_runs_privately_says_so_once() {
 
 /// A disabled server or a withdrawn approval refuses every new call from a session that already holds the server;
 /// nothing reaches the child. Restoring it lets calls through again (a live check, not a latch). `/untrust` leaves the
-/// user's own server running, as it does a private one (R-442 (4)).
+/// user's own server running, as it does a private one.
 #[test]
 fn a_revocation_refuses_new_calls_from_a_session_that_holds_the_server() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -383,7 +383,7 @@ fn a_revocation_refuses_new_calls_from_a_session_that_holds_the_server() {
         call(&a, "before").await.unwrap();
         let effects = count(&host, "event", "effect");
 
-        // R-442 (4): `/untrust` leaves the user's own server running, shared as private.
+        // `/untrust` leaves the user's own server running, shared as private.
         crate::agent::folder_trust::record_for_test(&host.cwd, false);
         assert!(call(&a, "untrusted").await.unwrap().contains("untrusted"));
         crate::agent::folder_trust::record_for_test(&host.cwd, true);
@@ -1067,7 +1067,7 @@ async fn lists(actor: &SessionActor) -> bool {
         .contains_key(SERVER)
 }
 
-/// R-442 (1): a rebuild of the agent's harness before the first prompt (agent or model switch) installs a new tool
+/// A rebuild of the agent's harness before the first prompt (agent or model switch) installs a new tool
 /// bridge; the shared server's tools come back on it through the lease and a call still runs on the shared child.
 #[test]
 fn a_rebuilt_harness_keeps_the_shared_tools() {
@@ -1112,7 +1112,7 @@ fn a_rebuilt_harness_keeps_the_shared_tools() {
     });
 }
 
-/// R-442 (1): what a private server gives a session, a shared one gives too: its resources (listed and read, by the
+/// What a private server gives a session, a shared one gives too: its resources (listed and read, by the
 /// model's tools and the client's read), its instructions in the tool snapshot, and direct calls from the client and
 /// from an `mcp_tool` hook. Each request goes through the gate and a counted call on the shared child.
 #[test]
@@ -1292,7 +1292,7 @@ fn the_share_path_does_not_grow_the_futures_the_turn_awaits_inline() {
     });
 }
 
-/// R-442 (1): a subagent whose only inherited server is pooled waits for its listing before its first request, as it
+/// A subagent whose only inherited server is pooled waits for its listing before its first request, as it
 /// does for an inherited private one.
 #[test]
 fn a_subagent_waits_for_its_inherited_shared_tools_before_its_first_request() {
@@ -1601,7 +1601,7 @@ fn a_failed_listing_of_an_outdated_init_does_not_lose_the_shared_server() {
     });
 }
 
-/// REVIEW-2 item 7 (Opus note 4): a watch and an init can both reserve under one generation; the loser's private
+/// REVIEW-2 item 7: a watch and an init can both reserve under one generation; the loser's private
 /// fallback then runs while the session already holds the server through the winner's lease. That fallback takes the
 /// lease's listing and starts no private copy; a restart (`respawn_stdio`) beside the lease spawns nothing either.
 #[test]
@@ -1808,7 +1808,7 @@ fn direct_hook_resource_and_subagent_calls_use_the_callers_own_timeout() {
     });
 }
 
-/// R-442 (3): with `mcp_auto_restart = false` a shared server whose child crashed stays down for the session, as a
+/// With `mcp_auto_restart = false` a shared server whose child crashed stays down for the session, as a
 /// private one does: no fresh generation, no private copy.
 #[test]
 fn with_auto_restart_off_a_crashed_shared_server_stays_down() {
@@ -2102,7 +2102,7 @@ async fn join_held(
 /// Isolation and crash gates, races with a join: a disable that arrives while two sessions wait for the handshake of
 /// the child they reserved publishes nothing, starts nothing privately, sends nothing, and the joined child ends. An
 /// `/untrust` or an account switch in the same window leaves the user's own server running for both sessions, as it
-/// leaves a private one (R-442 (4), (5)).
+/// leaves a private one ((5)).
 #[test]
 fn a_disable_during_a_join_ends_the_child_and_an_untrust_or_account_switch_does_not() {
     if fuigo_test_support::env::rerun_in_own_process() {

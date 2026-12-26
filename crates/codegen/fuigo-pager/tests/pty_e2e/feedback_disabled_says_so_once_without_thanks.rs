@@ -44,7 +44,7 @@ async fn feedback_disabled_says_so_once_without_thanks() {
     harness
         .wait_for_text(FEEDBACK_LABEL_SENTINEL, Duration::from_secs(15))
         .expect("feedback pane opens");
-    // A card takes no answer before its reaction time (R-319 (1))
+    // A card takes no answer before its reaction time
     harness.update(Duration::from_millis(500));
     harness
         .inject_keys(format!("{REPORT}\r").as_bytes())

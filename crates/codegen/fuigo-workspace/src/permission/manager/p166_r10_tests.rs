@@ -1,4 +1,4 @@
-//! P166 round 10 (Grok r9). Rows are `(command, blocked)` as in `p166_r9_tests`: `blocked` means the protected floor
+//! P166 round 10. Rows are `(command, blocked)` as in `p166_r9_tests`: `blocked` means the protected floor
 //! must fire, `false` means it must stay silent.
 
 use super::p166_r8_sweep_tests::floor;

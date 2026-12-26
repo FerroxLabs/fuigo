@@ -735,6 +735,7 @@ async fn cross_compaction_rewind_keeps_a_browser_canonical_checkpoint_head() {
                 let resp = actor
                     .handle_rewind(crate::session::RewindRequest {
                         approved_conflicts: None,
+                        keep_conflicts: vec![],
                         target_prompt_index: 6,
                         force: true,
                         mode: crate::session::RewindMode::ConversationOnly,

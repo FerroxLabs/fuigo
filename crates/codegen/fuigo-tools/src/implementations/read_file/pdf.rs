@@ -13,6 +13,8 @@ pub const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
 const PDF_AUTO_READ_THRESHOLD: usize = 10;
 const PDF_RENDER_DPI: u32 = 150;
 const PDF_RENDER_JPEG_QUALITY: u8 = 85;
+/// Larger pages are drawn at a lower resolution. A4 and Letter at 150 dpi are about 2.2 megapixels.
+const PDF_RENDER_MAX_PIXELS: u64 = 4_000_000;
 pub const PDF_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Maximum pages per read_file call when using explicit `pages` param.
@@ -60,9 +62,14 @@ where
             Ok(output)
         }
         Err(_elapsed) => Ok(ReadFileOutput::FileReadError(format!(
-            "{format_label} processing timed out after {}s: {}",
+            "{format_label} processing timed out after {}s: {}. Reading it the same way again will time out again.{}",
             timeout.as_secs(),
-            path.display()
+            path.display(),
+            if format_label == "PDF" {
+                " Use format='text', or ask for fewer pages."
+            } else {
+                ""
+            }
         ))),
         Ok(Ok(Ok(Err(e)))) => Ok(ReadFileOutput::FileReadError(e)),
         Ok(Ok(Err(_panic))) => Ok(ReadFileOutput::FileReadError(format!(
@@ -221,27 +228,52 @@ pub(crate) fn render_pdf_pages(
 ) -> Result<ReadFileOutput, String> {
     let (doc, page_count, page_indices) = open_pdf_and_resolve_pages(bytes, pages_spec)?;
 
-    let opts = pdf_oxide::rendering::RenderOptions::with_dpi(PDF_RENDER_DPI)
+    let mut opts = pdf_oxide::rendering::RenderOptions::with_dpi(PDF_RENDER_DPI)
         .as_jpeg(PDF_RENDER_JPEG_QUALITY);
+    opts.max_output_pixels = PDF_RENDER_MAX_PIXELS;
 
-    let mut page_images = Vec::with_capacity(page_indices.len());
-    for &page_idx in &page_indices {
-        let image = pdf_oxide::rendering::render_page(&doc, page_idx, &opts)
-            .map_err(|e| format!("Failed to render page {}: {e}", page_idx + 1))?;
-
-        let b64 = general_purpose::STANDARD.encode(&image.data);
-        page_images.push(PdfPageImage {
-            data: b64,
-            mime_type: "image/jpeg".to_string(),
-            page_number: page_idx + 1,
-        });
-    }
+    let (pages, missing_pages) = draw_pages(&page_indices, |page_idx| {
+        pdf_oxide::rendering::render_page(&doc, page_idx, &opts)
+            .map(|image| image.data)
+            .map_err(|e| e.to_string())
+    })?;
 
     Ok(ReadFileOutput::PdfPageImages(PdfPageImages {
-        pages: page_images,
+        pages,
         total_pages: page_count,
         file_size,
+        missing_pages,
     }))
+}
+
+/// Draws each page with `draw`. A page that cannot be drawn (an error, or no data) is listed as missing instead of
+/// coming out blank; only when no page at all could be drawn is that an error.
+fn draw_pages(
+    page_indices: &[usize],
+    mut draw: impl FnMut(usize) -> Result<Vec<u8>, String>,
+) -> Result<(Vec<PdfPageImage>, Vec<usize>), String> {
+    let mut pages = Vec::with_capacity(page_indices.len());
+    let mut missing = Vec::new();
+    let mut first_failure = None;
+    for &page_idx in page_indices {
+        match draw(page_idx) {
+            Ok(data) if !data.is_empty() => pages.push(PdfPageImage {
+                data: general_purpose::STANDARD.encode(&data),
+                mime_type: "image/jpeg".to_string(),
+                page_number: page_idx + 1,
+            }),
+            outcome => {
+                let why = outcome.err().unwrap_or_else(|| "no picture".to_string());
+                first_failure
+                    .get_or_insert(format!("Failed to render page {}: {why}", page_idx + 1));
+                missing.push(page_idx + 1);
+            }
+        }
+    }
+    match first_failure {
+        Some(failure) if pages.is_empty() => Err(failure),
+        _ => Ok((pages, missing)),
+    }
 }
 
 pub fn raw_text_to_file_content(text: String) -> ReadFileOutput {
@@ -535,8 +567,72 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_cannot_be_drawn_is_listed_not_left_blank() {
+        let (pages, missing) = draw_pages(&[0, 1, 2], |i| match i {
+            1 => Err("bad stream".to_string()),
+            _ => Ok(vec![1, 2, 3]),
+        })
+        .unwrap();
+        assert_eq!(
+            pages.iter().map(|p| p.page_number).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(missing, [2]);
+        let (_, missing) =
+            draw_pages(&[0, 1], |i| Ok(if i == 0 { Vec::new() } else { vec![9] })).unwrap();
+        assert_eq!(missing, [1], "an empty picture is a missing one");
+        let err = draw_pages(&[4], |_| Err("bad stream".to_string())).unwrap_err();
+        assert!(
+            err.contains("page 5") && err.contains("bad stream"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn render_pdf_pages_rejects_invalid_pdf() {
         let err = render_pdf_pages(b"not a pdf".to_vec(), None, 10).unwrap_err();
         assert!(err.contains("Failed to open PDF"), "got: {err}");
+    }
+
+    #[test]
+    fn a_very_large_page_is_drawn_smaller() {
+        let pdf = String::from_utf8(make_test_pdf(&["Big"])).unwrap();
+        assert!(pdf.contains("[0 0 612 792]"), "test page box changed");
+        let pdf = pdf.replace("[0 0 612 792]", "[0 0 9999 9999]").into_bytes();
+        let size = pdf.len();
+        let ReadFileOutput::PdfPageImages(out) = render_pdf_pages(pdf, None, size).unwrap() else {
+            panic!("expected page images");
+        };
+        let jpeg = general_purpose::STANDARD
+            .decode(&out.pages[0].data)
+            .unwrap();
+        let img = image::load_from_memory(&jpeg).unwrap();
+        let pixels = u64::from(img.width()) * u64::from(img.height());
+        assert!(pixels <= PDF_RENDER_MAX_PIXELS + 10_000, "{pixels} pixels");
+        assert!(pixels > PDF_RENDER_MAX_PIXELS / 2, "{pixels} pixels");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_pdf_says_what_to_try_instead() {
+        let out = run_document_extraction(
+            Vec::new(),
+            std::path::Path::new("slow.pdf"),
+            "PDF",
+            MAX_PDF_BYTES,
+            std::time::Duration::from_millis(10),
+            |_| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Err("late".to_string())
+            },
+        )
+        .await
+        .unwrap();
+        let ReadFileOutput::FileReadError(msg) = out else {
+            panic!("expected an error");
+        };
+        assert!(
+            msg.contains("timed out") && msg.contains("format='text'"),
+            "{msg}"
+        );
     }
 }

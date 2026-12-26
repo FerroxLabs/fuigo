@@ -203,30 +203,100 @@ pub fn inline_media_reserved_rows(info: &InlineMediaInfo, content_width: u16) ->
     (rows, rows + 3)
 }
 
-/// Narrowest column a thumbnail gets when several share a row (room for a useful image and its `[Open]   [Copy]`).
+/// Narrowest column a video poster gets when several share a row (room for a useful image and its `[Open]   [Copy]`).
 const MIN_THUMBNAIL_COLS: u16 = 24;
+
+/// A still picture's small size, in picture cells (the frame adds one cell on every side).
+pub const THUMBNAIL_MAX_COLS: u16 = 28;
+pub const THUMBNAIL_MAX_ROWS: u16 = 8;
+/// Columns between two small pictures sharing a row.
+const THUMBNAIL_GAP: u16 = 2;
+
+/// The pictures of one transcript entry that were clicked open: picture path to the row cap chosen at click time.
+/// Empty means every picture is small.
+pub type MediaExpanded = std::collections::HashMap<std::path::PathBuf, u16>;
+
+/// How a picture is drawn: as it always was (video), a small framed thumbnail, or grown in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaSize {
+    Plain,
+    Small,
+    Expanded,
+}
 
 /// Where one image of [`inline_media_grid`] sits, relative to the block's content area below its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineMediaCell {
-    /// Column offset of the image's slot.
+    /// Column offset of the image itself (a framed picture's frame starts one column before it).
     pub col: u16,
-    /// Slot width; `u16::MAX` for an image that has the whole width to itself.
+    /// Image width; `u16::MAX` for a video poster that has the whole width to itself.
     pub cols: u16,
     /// Rows above this image's padding row: the reserved rows of the grid rows before it.
     pub row: u16,
     /// Image rows.
     pub rows: u16,
+    pub size: MediaSize,
 }
 
-/// Lay a block's images out as many to a row as fit at [`MIN_THUMBNAIL_COLS`] each, wrapping onto further rows; one
-/// image alone (or one per row on a narrow window) keeps today's full-width geometry. Every grid row reserves its
-/// tallest image plus the padding and button rows, so its images share one button row. Returns the cells and the
-/// total rows to reserve. Shared by the height reservation and the placement, so the two cannot drift.
+/// Lay a block's images out. Videos keep the poster layout (as many to a row as fit at [`MIN_THUMBNAIL_COLS`] each).
+/// Still images are small framed thumbnails side by side by their framed width, wrapping onto further rows; an
+/// expanded one (a row cap in `expanded`) fills the content width up to that cap and takes a row of its own.
+/// Every grid row reserves its tallest image plus the frame, padding and button rows.
+/// Returns the cells and the total rows to reserve. Shared by the height reservation and the placement, so the two cannot drift.
 pub fn inline_media_grid(
     infos: &[InlineMediaInfo],
     content_width: u16,
+    expanded: &MediaExpanded,
 ) -> (Vec<InlineMediaCell>, u16) {
+    if infos.iter().any(|info| info.is_video) {
+        return poster_grid(infos, content_width);
+    }
+    use crate::terminal::image::fit_image_to_cells;
+    let room = content_width.saturating_sub(2).max(1);
+    let mut cells = Vec::with_capacity(infos.len());
+    // The grid opens with one blank row: a prompt's text runs right up to where the grid starts
+    let (mut x, mut top, mut band, mut after_expanded) = (0u16, 1u16, 0u16, false);
+    for info in infos {
+        let cap = expanded.get(&info.path).copied();
+        let (max_cols, max_rows) = match cap {
+            Some(cap) => (room, cap.max(1)),
+            None => (THUMBNAIL_MAX_COLS.min(room), THUMBNAIL_MAX_ROWS),
+        };
+        // Fitted twice: the placement fits the image into exactly this box again, and rounding must agree so the frame hugs the image
+        let (cols, rows) = fit_image_to_cells(info.width, info.height, max_cols, max_rows);
+        let (cols, rows) = fit_image_to_cells(info.width, info.height, cols, rows);
+        let framed = cols + 2;
+        let frame_x = if x == 0 { 0 } else { x + THUMBNAIL_GAP };
+        if band > 0 && (cap.is_some() || after_expanded || frame_x + framed > content_width) {
+            top = top.saturating_add(band + 3);
+            band = 0;
+            x = 0;
+        }
+        let frame_x = if x == 0 { 0 } else { x + THUMBNAIL_GAP };
+        cells.push(InlineMediaCell {
+            col: frame_x + 1,
+            cols,
+            row: top,
+            rows,
+            size: if cap.is_some() {
+                MediaSize::Expanded
+            } else {
+                MediaSize::Small
+            },
+        });
+        x = frame_x + framed;
+        band = band.max(rows);
+        after_expanded = cap.is_some();
+    }
+    let total = if band > 0 {
+        top.saturating_add(band + 3)
+    } else {
+        0
+    };
+    (cells, total)
+}
+
+fn poster_grid(infos: &[InlineMediaInfo], content_width: u16) -> (Vec<InlineMediaCell>, u16) {
     let per_row = usize::from((content_width / MIN_THUMBNAIL_COLS).max(1)).min(infos.len().max(1));
     let mut cells = Vec::with_capacity(infos.len());
     let mut top = 0u16;
@@ -238,6 +308,7 @@ pub fn inline_media_grid(
                 cols: u16::MAX,
                 row: top,
                 rows,
+                size: MediaSize::Plain,
             });
             top = top.saturating_add(total);
         }
@@ -256,6 +327,7 @@ pub fn inline_media_grid(
                 cols: slot,
                 row: top,
                 rows,
+                size: MediaSize::Plain,
             });
         }
         top = top.saturating_add(rows + 3);
@@ -352,15 +424,96 @@ mod tests {
             height: 480,
             is_video,
             alt_text: String::new(),
+            version: None,
         }
     }
 
-    /// One image keeps the full-width geometry; several share a row, each in its own slot; a narrow window stacks
-    /// them, each reserving what it would alone.
+    fn named(n: usize) -> InlineMediaInfo {
+        InlineMediaInfo {
+            path: std::path::PathBuf::from(format!("/tmp/{n}")),
+            ..media(false)
+        }
+    }
+
+    /// Rows the cells reserve: the tallest picture of each grid row plus the frame, padding and button rows.
+    fn placed_rows(cells: &[InlineMediaCell]) -> u16 {
+        cells.iter().map(|c| c.row + c.rows + 3).max().unwrap_or(0)
+    }
+
     #[test]
-    fn grid_rows_side_by_side_and_stacks_when_narrow() {
-        let one = [media(false)];
-        let (cells, total) = inline_media_grid(&one, 100);
+    fn small_picture_is_capped_left_aligned_and_framed() {
+        for width in [30u16, 80, 200] {
+            let (cells, total) = inline_media_grid(&[media(false)], width, &MediaExpanded::new());
+            let c = cells[0];
+            assert!(
+                c.cols <= THUMBNAIL_MAX_COLS && c.rows <= THUMBNAIL_MAX_ROWS,
+                "{c:?}"
+            );
+            assert_eq!((c.col, c.row, c.size), (1, 1, MediaSize::Small));
+            assert_eq!(total, c.rows + 4);
+        }
+    }
+
+    #[test]
+    fn small_pictures_sit_side_by_side_and_wrap() {
+        let five = vec![media(false); 5];
+        // 640x480 fits 21x8 small: 23 framed, two per row at 50 columns (23 + 2 + 23), then it wraps
+        let (cells, total) = inline_media_grid(&five, 50, &MediaExpanded::new());
+        assert_eq!(
+            cells.iter().map(|c| c.col).collect::<Vec<_>>(),
+            vec![1, 26, 1, 26, 1]
+        );
+        assert_eq!(
+            cells.iter().map(|c| c.row).collect::<Vec<_>>(),
+            vec![1, 1, 12, 12, 23]
+        );
+        assert_eq!(total, placed_rows(&cells));
+        // Too narrow for a pair: one per row
+        let (cells, _) = inline_media_grid(&five, 30, &MediaExpanded::new());
+        assert!(cells.iter().all(|c| c.col == 1));
+    }
+
+    #[test]
+    fn one_expanded_among_three_takes_a_row_and_only_it_grows() {
+        let three = [named(0), named(1), named(2)];
+        let expanded = MediaExpanded::from([(three[1].path.clone(), 20)]);
+        let (small, _) = inline_media_grid(&three, 100, &MediaExpanded::new());
+        let (cells, total) = inline_media_grid(&three, 100, &expanded);
+        assert_eq!(cells[0], small[0]);
+        assert_eq!(cells[1].size, MediaSize::Expanded);
+        assert!(cells[1].cols > THUMBNAIL_MAX_COLS && cells[1].rows > THUMBNAIL_MAX_ROWS);
+        assert_eq!(
+            (cells[1].col, cells[1].row),
+            (1, cells[0].row + cells[0].rows + 3)
+        );
+        // The third starts a row below the expanded one
+        assert_eq!(
+            (cells[2].col, cells[2].row),
+            (1, cells[1].row + cells[1].rows + 3)
+        );
+        assert_eq!(cells[2].size, MediaSize::Small);
+        assert_eq!(total, placed_rows(&cells));
+    }
+
+    /// Reserved rows equal placed rows for small, expanded and mixed at each width.
+    #[test]
+    fn reserved_rows_match_placed_rows() {
+        let three = [named(0), named(1), named(2)];
+        let mixed = MediaExpanded::from([(three[0].path.clone(), 12), (three[2].path.clone(), 30)]);
+        let one = MediaExpanded::from([(three[1].path.clone(), 12)]);
+        for width in [30u16, 80, 200] {
+            for expanded in [MediaExpanded::new(), one.clone(), mixed.clone()] {
+                let (cells, total) = inline_media_grid(&three, width, &expanded);
+                assert_eq!(total, placed_rows(&cells), "width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn video_keeps_the_poster_geometry() {
+        let _ffmpeg = set_ffmpeg_available_for_test(true);
+        let one = [media(true)];
+        let (cells, total) = inline_media_grid(&one, 100, &MediaExpanded::new());
         let (rows, alone) = inline_media_reserved_rows(&one[0], 100);
         assert_eq!(
             cells,
@@ -368,36 +521,14 @@ mod tests {
                 col: 0,
                 cols: u16::MAX,
                 row: 0,
-                rows
+                rows,
+                size: MediaSize::Plain
             }]
         );
         assert_eq!(total, alone);
-
-        let three = [media(false), media(false), media(false)];
-        let (cells, total) = inline_media_grid(&three, 100);
-        assert_eq!(cells.len(), 3);
+        let three = [media(true), media(true), media(true)];
+        let (cells, _) = inline_media_grid(&three, 100, &MediaExpanded::new());
         assert!(cells.iter().all(|c| c.row == 0 && c.cols == 33));
-        assert_eq!(
-            cells.iter().map(|c| c.col).collect::<Vec<_>>(),
-            vec![0, 33, 66]
-        );
-        assert_eq!(total, cells[0].rows + 3);
-
-        // Five at 100 columns: four to a row, the fifth wraps below the first row's buttons
-        let five = vec![media(false); 5];
-        let (cells, total) = inline_media_grid(&five, 100);
-        assert_eq!(cells[4].col, 0);
-        assert_eq!(cells[4].row, cells[0].rows + 3);
-        assert_eq!(total, cells[0].rows + 3 + cells[4].rows + 3);
-
-        let (cells, total) = inline_media_grid(&three, 30);
-        assert!(cells.iter().all(|c| c.col == 0 && c.cols == u16::MAX));
-        assert_eq!(cells[1].row, alone_at(30));
-        assert_eq!(total, 3 * alone_at(30));
-    }
-
-    fn alone_at(width: u16) -> u16 {
-        inline_media_reserved_rows(&media(false), width).1
     }
 
     #[test]

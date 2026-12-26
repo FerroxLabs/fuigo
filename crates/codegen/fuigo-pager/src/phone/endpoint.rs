@@ -18,7 +18,7 @@ pub(crate) type DeviceId = [u8; 16];
 
 /// The full diff a phone may approve; a longer one is shown cut and its Allow refused ("Answer in the terminal").
 pub(crate) const DIFF_CAP: usize = 256 * 1024;
-/// The longest `detail` a phone is shown; a request with more is answered in the terminal only (R-441 (3)), so a card
+/// The longest `detail` a phone is shown; a request with more is answered in the terminal only, so a card
 /// always fits one tunnel message.
 pub(crate) const DETAIL_CAP: usize = 64 * 1024;
 const PROMPT_IDS: usize = 256;
@@ -448,7 +448,7 @@ impl Endpoint {
             return Handled::reply(err("invalid"));
         };
         let fields = Fields(object);
-        // R-438 A: a plan under review belongs to the terminal. While one is open, or parked behind another dialog, in
+        // A plan under review belongs to the terminal. While one is open, or parked behind another dialog, in
         // the session a message names, the phone only reads; any other op is refused before it touches anything (an
         // idle session's prompt would start a turn whose end closes the review, drops its notes and asks for a revise).
         if !matches!(op.as_str(), "list" | "peek" | "subscribe" | "unsubscribe")
@@ -843,7 +843,7 @@ fn decode_images(
 }
 
 /// `rows`: this pager's sessions, then F1 roster rows of other processes as view-only (`connected: false`). The hidden
-/// home session nobody used is not listed (R-441 (1)).
+/// home session nobody used is not listed.
 pub(crate) fn rows(app: &AppView) -> Value {
     let mut rows = Vec::new();
     let mut local = std::collections::HashSet::new();

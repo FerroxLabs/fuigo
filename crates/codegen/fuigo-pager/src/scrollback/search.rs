@@ -561,6 +561,22 @@ impl ScrollbackSearchState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_resync_derives_text_only_for_replies_that_changed() {
+        use crate::scrollback::blocks::markdown_content::PLAIN_TEXT_BUILDS;
+        let mut state = ScrollbackState::new();
+        for i in 0..3 {
+            state.push_block(RenderBlock::agent_message(format!("**reply** {i}")));
+        }
+        let mut index = ScrollbackSearchIndex::new();
+        assert!(index.sync(&state));
+        state.push_block(RenderBlock::agent_message("a new reply"));
+        PLAIN_TEXT_BUILDS.with(|c| c.set(0));
+        assert!(index.sync(&state));
+        assert_eq!(PLAIN_TEXT_BUILDS.with(std::cell::Cell::get), 1);
+        assert_eq!(index.entries.len(), 4);
+    }
+
     use super::*;
     use crate::scrollback::block::RenderBlock;
     use crate::search::QueryKind;

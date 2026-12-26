@@ -541,7 +541,7 @@ fn a_read_only_subagent_has_no_tool_that_changes_anything() {
                 "control parent",
                 &main,
                 &[
-                    // The key is known before the first session starts (R-259), so the parent has web search as its sub-agents do.
+                    // The key is known before the first session starts, so the parent has web search as its sub-agents do.
                     READING,
                     SPAWNING,
                     NOTES,

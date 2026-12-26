@@ -44,7 +44,7 @@ fn claim_stamp(now_unix: i64, token: &str) -> String {
     format!("{now_unix}:{token}")
 }
 
-/// `text` as the index stores it: through the at-rest layer (S2, Astra r2 N1). Every bind of a stored string (title,
+/// `text` as the index stores it: through the at-rest layer (S2). Every bind of a stored string (title,
 /// content, and the `session_id` and `cwd` keys, Astra code review High 4) goes through here, whatever built the
 /// document; a lookup by `session_id` binds the same transform, so it still finds the row. The cwd filter matches
 /// [`cwd_key`] instead, which does not depend on the process's recorded set.
@@ -102,7 +102,7 @@ pub struct QueryResult {
 /// existing one, or a sibling an older version left looser, is tightened by path. Best effort and Unix only: a
 /// filesystem without modes must not stop search; Windows keeps the folder's ACL.
 ///
-/// An existing database is never opened here (Astra r3): on Unix, closing any descriptor of a file drops every POSIX
+/// An existing database is never opened here: on Unix, closing any descriptor of a file drops every POSIX
 /// lock the process holds on it, which would release the locks of a transaction another connection has open. Only
 /// `create_new` opens, and it fails without opening when the file exists.
 fn prepare_owner_only(db_path: &Path) {
@@ -574,6 +574,25 @@ impl SessionSearchIndex {
         Ok(true)
     }
 
+    /// `(session_id, cwd)` of every indexed session not in `keep`: the rows a prune would delete.
+    pub(crate) fn indexed_sessions_missing_from(
+        &self,
+        keep: &std::collections::HashSet<String>,
+    ) -> Result<Vec<(String, String)>, rusqlite::Error> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT session_id, cwd FROM session_docs")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|(id, _)| !keep.contains(id))
+            .collect())
+    }
+
     /// Every session id in the index; the reindex uses this to find and prune rows whose sessions are gone from disk.
     pub fn all_indexed_session_ids(&self) -> Result<Vec<String>, rusqlite::Error> {
         let mut stmt = self.db.prepare("SELECT session_id FROM session_docs")?;
@@ -711,22 +730,31 @@ impl SessionSearchIndex {
         };
 
         // BM25 weights: title 10.0, content 1.0
+        // Rank first: snippet() and highlight() scan the whole document, so only returned rows pay for them.
         let sql = format!(
-            "SELECT
+            "WITH top AS MATERIALIZED (
+               SELECT d.rowid AS id, bm25(session_docs_fts, 10.0, 1.0) AS score_rank
+               FROM session_docs_fts
+               JOIN session_docs d ON d.rowid = session_docs_fts.rowid
+               WHERE session_docs_fts MATCH ?1
+                 AND (?2 IS NULL OR d.cwd_key = ?2 OR (d.cwd_key IS NULL AND d.cwd = ?3))
+               ORDER BY score_rank ASC, d.updated_at DESC, d.session_id ASC
+               LIMIT ?4 OFFSET ?5
+             )
+             SELECT
                d.session_id,
                d.cwd,
                d.title,
                d.updated_at,
-               bm25(session_docs_fts, 10.0, 1.0) AS rank,
+               top.score_rank,
                {snippet_expr} AS snippet,
                highlight(session_docs_fts, 0, '\x01', '\x02') AS hl_title,
                highlight(session_docs_fts, 1, '\x01', '\x02') AS hl_content
-             FROM session_docs_fts
-             JOIN session_docs d ON d.rowid = session_docs_fts.rowid
+             FROM top
+             CROSS JOIN session_docs_fts ON session_docs_fts.rowid = top.id
+             JOIN session_docs d ON d.rowid = top.id
              WHERE session_docs_fts MATCH ?1
-               AND (?2 IS NULL OR d.cwd_key = ?2 OR (d.cwd_key IS NULL AND d.cwd = ?3))
-             ORDER BY rank ASC, d.updated_at DESC, d.session_id ASC
-             LIMIT ?4 OFFSET ?5"
+             ORDER BY top.score_rank ASC, d.updated_at DESC, d.session_id ASC"
         );
 
         let mut stmt = self.db.prepare(&sql)?;
@@ -737,7 +765,7 @@ impl SessionSearchIndex {
                 let row_cwd: String = row.get("cwd")?;
                 let title: String = row.get("title")?;
                 let updated_at_unix: i64 = row.get("updated_at")?;
-                let rank: f64 = row.get("rank")?;
+                let rank: f64 = row.get("score_rank")?;
                 let snippet: Option<String> = row.get("snippet")?;
                 let hl_title: String = row.get("hl_title")?;
                 let hl_content: String = row.get("hl_content")?;
@@ -798,6 +826,9 @@ impl SessionSearchIndex {
                 return None;
             }
             let cleaned = fallback.replace('"', "");
+            if cleaned.trim().is_empty() {
+                return None;
+            }
             let phrase = format!("\"{cleaned}\" *");
             return Some((phrase.clone(), phrase));
         }
@@ -810,8 +841,8 @@ impl SessionSearchIndex {
     /// Fragments with no alphanumeric (`-`, `->`, `_`) are dropped: they tokenize to empty phrases; an empty phrase inside an AND matches nothing.
     fn sanitize_token(token: &str) -> impl Iterator<Item = &str> {
         token
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .filter(|part| part.chars().any(|c| c.is_ascii_alphanumeric()))
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+            .filter(|part| part.chars().any(char::is_alphanumeric))
     }
 
     /// One quoted FTS5 prefix per token, stemmed on the query side only.
@@ -851,6 +882,47 @@ fn is_session_id_like(query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matched_fields_snippets_and_paging_describe_the_returned_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let index = SessionSearchIndex::open_or_create(&tmp.path().join("s.sqlite")).unwrap();
+        for (id, title, content) in [
+            ("both", "zebra", "a zebra crossed"),
+            ("title", "zebra", "nothing here"),
+            ("body", "plain", "one zebra in a longer body of text"),
+            ("none", "plain", "nothing here"),
+        ] {
+            index
+                .upsert_doc(&SessionDoc {
+                    session_id: id.into(),
+                    cwd: "/w".into(),
+                    updated_at_unix: 1,
+                    title: title.into(),
+                    content: content.into(),
+                    content_hash: id.into(),
+                })
+                .unwrap();
+        }
+        let all = index.query("zebra", None, 10, 0, true).unwrap();
+        assert_eq!(all.total_estimate, Some(3));
+        let fields = |id: &str| {
+            let row = all.results.iter().find(|r| r.session_id == id).unwrap();
+            row.matched_fields.join(",")
+        };
+        assert_eq!(fields("both"), "title,content");
+        assert_eq!(fields("title"), "title");
+        assert_eq!(fields("body"), "content");
+        assert!(all.results.windows(2).all(|w| w[0].score >= w[1].score));
+        for (offset, row) in all.results.iter().enumerate() {
+            let page = index.query("zebra", None, 1, offset, true).unwrap();
+            assert_eq!(page.results[0].session_id, row.session_id);
+            assert_eq!(page.results[0].score, row.score);
+            assert_eq!(page.results[0].snippet, row.snippet);
+            let marked = row.snippet.as_ref().unwrap().contains("[zebra]");
+            assert_eq!(marked, row.session_id != "title");
+        }
+    }
     use tempfile::TempDir;
 
     fn test_doc(id: &str, title: &str, content: &str) -> SessionDoc {
@@ -869,6 +941,18 @@ mod tests {
     }
 
     const LEASE: Duration = Duration::from_secs(300);
+
+    #[test]
+    fn match_query_keeps_non_ascii_words_whole() {
+        let (and_query, _) = SessionSearchIndex::build_match_queries("r\u{e9}sum\u{e9}").unwrap();
+        assert_eq!(and_query, "\"r\u{e9}sum\u{e9}\" *");
+    }
+
+    #[test]
+    fn match_query_of_only_quotes_is_empty_not_a_syntax_error() {
+        assert!(SessionSearchIndex::build_match_queries("\"").is_none());
+        assert!(SessionSearchIndex::build_match_queries("\"\" \"").is_none());
+    }
 
     #[test]
     fn test_bootstrap_claim_is_single_flight_until_lease_expires() {
@@ -1712,7 +1796,7 @@ fn p150_session_search_index_files_are_owner_only() {
     assert_eq!(mode(&db), 0o600, "a looser index is tightened");
 }
 
-/// P150 (Astra r3, HIGH): preparing the database must not open and close a live one. On Unix, closing any descriptor
+/// P150 (HIGH): preparing the database must not open and close a live one. On Unix, closing any descriptor
 /// of a file drops every POSIX lock the process holds on it, so a stray open/close would release the locks of an
 /// active SQLite transaction and let another process write into it. Linux open-file-description locks conflict with
 /// those POSIX locks even inside one process, which makes the release observable.

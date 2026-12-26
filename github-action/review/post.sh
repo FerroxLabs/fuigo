@@ -77,13 +77,21 @@ payload='
         | {path, line, side: "RIGHT", body: (text + code(if .whole and (.suggestion | length) <= 8000 then "suggestion" else "" end))}
           + (if .whole and .start < .line then {start_line: .start, start_side: "RIGHT"} else {} end)],
       body: (
-        ["## Fuigo review", (.summary | clip(4000) | inert)]
-        + (if $total == 0 then ["No findings."] else [] end)
-        + [$placed[] | select(.inline | not)
-            | "`\(.path | one_line | gsub("`"; "") | clip(300)):\(.line)`\n\n\(text)\(code(""))"]
-        + (if .not_checked == "" then [] else ["**Not checked:** \(.not_checked | clip(2000) | inert)"] end)
-        + (if $total > ($ok | length) then ["\($total - ($ok | length)) malformed finding(s) left out."] else [] end)
-        + (if ($ok | length) > 50 then ["\(($ok | length) - 50) more finding(s) left out."] else [] end)
+        # Whole findings go in until the body is full; the closing notes keep their room, and the omitted count is true.
+        ($placed | map(select(.inline | not)
+          | "`\(.path | one_line | gsub("`"; "") | clip(300)):\(.line)`\n\n\(text)\(code(""))")) as $blocks
+        | (["## Fuigo review", (.summary | clip(4000) | inert)]
+          + (if $total == 0 then ["No findings."] else [] end)) as $top
+        | ((if .not_checked == "" then [] else ["**Not checked:** \(.not_checked | clip(2000) | inert)"] end)
+          + (if $total > ($ok | length) then ["\($total - ($ok | length)) malformed finding(s) left out."] else [] end)
+          + (if ($ok | length) > 50 then ["\(($ok | length) - 50) more finding(s) left out."] else [] end)) as $notes
+        | (60000 - ([$top + $notes | .[] | length + 2] | add) - 200) as $room
+        | (reduce $blocks[] as $b ({used: 0, taken: [], full: false};
+            if .full or .used + ($b | length) + 2 > $room then .full = true
+            else .used += ($b | length) + 2 | .taken += [$b] end)) as $fit
+        | (($blocks | length) - ($fit.taken | length)) as $dropped
+        | $top + $fit.taken + $notes
+          + (if $dropped > 0 then ["\($dropped) more finding(s) did not fit in the review text and are left out."] else [] end)
         | join("\n\n") | clip(60000))
     }'
 post_review() {

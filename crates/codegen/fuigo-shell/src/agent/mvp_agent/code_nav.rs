@@ -194,7 +194,7 @@ impl MvpAgent {
         let target = git_root.unwrap_or_else(|| cwd.to_path_buf());
         // get_or_create returns the authoritative (handle, was_newly_started) pair.
         // Log only on actual first spawn so reuse requests are not misleadingly labelled as "starting"
-        let (handle, was_newly_started) = self.get_or_create_codebase_index(target.clone());
+        let (handle, was_newly_started) = self.get_or_create_codebase_index(target.clone())?;
         if was_newly_started {
             tracing::info!(
                 cwd = %cwd.display(),
@@ -218,12 +218,12 @@ impl MvpAgent {
         Vec::new()
     }
 
-    /// Returns `(handle, was_newly_started)`.
+    /// Returns `(handle, was_newly_started)`, or `None` when `cwd` is not a trusted folder.
     /// The bool is the authoritative "did this call spawn a new actor?" bit from `CodebaseIndexManager::get_or_create`.
     pub(super) fn get_or_create_codebase_index(
         &self,
         cwd: PathBuf,
-    ) -> (std::sync::Arc<fuigo_codebase_graph::IndexManagerHandle>, bool) {
+    ) -> Option<(std::sync::Arc<fuigo_codebase_graph::IndexManagerHandle>, bool)> {
         self.codebase_indexes.lock().get_or_create(cwd)
     }
 

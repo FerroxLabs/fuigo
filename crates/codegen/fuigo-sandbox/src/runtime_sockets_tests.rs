@@ -259,7 +259,7 @@ fn symlinked_endpoint_masks_link_and_target() {
     let paths = materialize_runtime_socket_deny_paths_from([endpoint.clone()])
         .expect("a symlinked endpoint is masked, not refused");
     let target = dunce::canonicalize(&target).unwrap();
-    // R-82: bwrap cannot mount over a link path, so Linux masks only the target; macOS masks both.
+    // Bwrap cannot mount over a link path, so Linux masks only the target; macOS masks both.
     #[cfg(target_os = "linux")]
     assert_eq!(paths, vec![target]);
     #[cfg(not(target_os = "linux"))]
@@ -576,7 +576,7 @@ fn materialized_dbus_candidates_skip_missing_keep_existing() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// Astra r1 #10: the bus addresses the environment names are parsed for their socket paths.
+/// The bus addresses the environment names are parsed for their socket paths.
 #[cfg(unix)]
 #[test]
 fn dbus_address_paths_are_parsed() {
@@ -597,7 +597,7 @@ fn dbus_address_paths_are_parsed() {
     );
 }
 
-/// Astra r2 N5: a socket path holding a glob metacharacter refuses (the deny list would read it
+/// A socket path holding a glob metacharacter refuses (the deny list would read it
 /// as a pattern and mask other paths, not the socket); a plain one passes.
 #[test]
 fn a_glob_metacharacter_in_a_socket_path_refuses() {
@@ -611,7 +611,7 @@ fn a_glob_metacharacter_in_a_socket_path_refuses() {
         .expect("a plain socket path passes");
 }
 
-/// Astra r3 N5: a parent link materialized into a socket path can bring a glob metacharacter in;
+/// A parent link materialized into a socket path can bring a glob metacharacter in;
 /// the materialized set is checked too.
 #[cfg(unix)]
 #[test]

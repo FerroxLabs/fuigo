@@ -149,7 +149,7 @@ pub(crate) fn remote_transcript(session: &str, tail: Vec<String>) -> Value {
 /// A question with several parts and a plan review are shown as `terminal` cards with no options: they are answered
 /// in the terminal only.
 pub(crate) fn open_card(session: &str, agent: &AgentView) -> Option<Card> {
-    // A request too long to show whole is answered in the terminal only, and the phone says so (R-441 (3)).
+    // A request too long to show whole is answered in the terminal only, and the phone says so.
     let shown = |card: Card| {
         if card.terminal_only() {
             terminal_card(

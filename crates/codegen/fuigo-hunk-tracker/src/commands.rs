@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
+use crate::reject_writer::RejectWriter;
 use crate::types::{
     FileContentEntry, FileHunkData, Hunk, HunkAction, HunkActionError, HunkId, HunkSourceFilter,
-    HunkTrackerSnapshot, HunkTurnDelta, SessionSummary, TrackingMode,
+    HunkTrackerSnapshot, HunkTurnDelta, RejectConflict, SessionSummary, TrackingMode,
 };
 
 /// Commands sent to the HunkTrackerActor via mpsc channel.
@@ -23,6 +24,8 @@ pub enum HunkTrackerCommand {
         /// Used as a fallback baseline when the file doesn't exist in git HEAD
         /// (e.g., in worktrees created from dirty state).
         previous_content: Option<String>,
+        /// Whether the file did not exist before this write.
+        is_new_file: bool,
     },
 
     /// fs_notify detected a file change - check if we should track/update
@@ -53,6 +56,8 @@ pub enum HunkTrackerCommand {
     HunkAction {
         hunk_id: HunkId,
         action: HunkAction,
+        /// How a reject writes the file; `None` = this session cannot.
+        writer: Option<RejectWriter>,
         reply: oneshot::Sender<Result<(), HunkActionError>>,
     },
 
@@ -60,12 +65,28 @@ pub enum HunkTrackerCommand {
     FileAction {
         path: PathBuf,
         action: HunkAction,
+        /// A reject also reverts hunks the agent did not write.
+        all_sources: bool,
+        /// How a reject writes the file; `None` = this session cannot.
+        writer: Option<RejectWriter>,
         reply: oneshot::Sender<Result<Vec<HunkId>, HunkActionError>>,
     },
 
     /// Apply action (accept/reject) to all hunks
     AllAction {
         action: HunkAction,
+        /// A reject also reverts hunks the agent did not write.
+        all_sources: bool,
+        /// How a reject writes the file; `None` = this session cannot.
+        writer: Option<RejectWriter>,
+        reply: oneshot::Sender<Result<Vec<HunkId>, HunkActionError>>,
+    },
+
+    /// Reject anyway: restore each approved file whole (see `force_reject`)
+    ForceReject {
+        approved: Vec<RejectConflict>,
+        /// How a reject writes the file; `None` = this session cannot.
+        writer: Option<RejectWriter>,
         reply: oneshot::Sender<Result<Vec<HunkId>, HunkActionError>>,
     },
 
@@ -73,6 +94,8 @@ pub enum HunkTrackerCommand {
     TurnAction {
         prompt_index: usize,
         action: HunkAction,
+        /// How a reject writes the file; `None` = this session cannot.
+        writer: Option<RejectWriter>,
         reply: oneshot::Sender<Result<Vec<HunkId>, HunkActionError>>,
     },
 

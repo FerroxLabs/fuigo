@@ -508,8 +508,10 @@ pub(crate) fn stream_responses_tracked<'a>(
                     }
                 }
 
+                // The terminal event ends the read, like Incomplete
                 ResponseStreamEvent::ResponseCompleted(completed_event) => {
                     final_response = Some(completed_event.response);
+                    should_break = true;
                 }
 
                 ResponseStreamEvent::ResponseIncomplete(incomplete_event) => {
@@ -686,6 +688,7 @@ pub(crate) fn stream_responses_tracked<'a>(
             }
 
             if should_break {
+                super::messages::drain_after_terminal(&mut stream).await;
                 break;
             }
         }
@@ -2101,5 +2104,26 @@ mod tests {
             }
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    /// A server that holds the body open after `response.completed` must not turn a finished answer into an idle timeout.
+    #[tokio::test(start_paused = true)]
+    async fn completed_ends_the_stream_even_if_the_body_stays_open() {
+        let raw = stream::iter(vec![Ok(text_delta_event("hello")), Ok(completed_event())])
+            .chain(stream::pending())
+            .boxed();
+        let events = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_millis(100),
+            None,
+            Default::default(),
+        ))
+        .await;
+        assert!(
+            matches!(events.last().unwrap(), SamplingEvent::Completed { .. }),
+            "{events:?}"
+        );
     }
 }

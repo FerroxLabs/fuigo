@@ -29,6 +29,7 @@ fn sample_agent_hunk() -> Hunk {
         patch: None,
         created_at: Utc::now(),
         selected: false,
+        user_touched: false,
     }
 }
 
@@ -48,6 +49,7 @@ fn sample_external_hunk() -> Hunk {
         patch: None,
         created_at: Utc::now(),
         selected: false,
+        user_touched: false,
     }
 }
 
@@ -67,6 +69,7 @@ fn sample_deletion_hunk() -> Hunk {
         patch: None,
         created_at: Utc::now(),
         selected: false,
+        user_touched: false,
     }
 }
 

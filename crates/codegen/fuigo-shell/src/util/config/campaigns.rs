@@ -259,7 +259,7 @@ pub fn load_effective_config_with_campaign_free() -> std::io::Result<(toml::Valu
 }
 
 /// [`load_effective_config`] plus the user's OWN layer (`~/.fuigo/config.toml` alone) from the SAME read, so MC-03 can
-/// tell which effective `[mcp_servers.*]` the user defined (Fable r2 M3: one `ConfigLayers::load`).
+/// tell which effective `[mcp_servers.*]` the user defined (one `ConfigLayers::load`).
 pub fn load_effective_config_and_user_layer() -> std::io::Result<(toml::Value, toml::Value)> {
     let layers = ConfigLayers::load()?;
     let effective = effective_config_from_layers(&layers)?;

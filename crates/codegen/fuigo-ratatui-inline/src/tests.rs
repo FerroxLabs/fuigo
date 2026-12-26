@@ -239,7 +239,7 @@ mod links {
 
     /// Each missed query blocks for the whole timeout: a resize does not ask again a terminal that missed one. One that
     /// answers is asked at every resize. A switch to an inline viewport always asks, and reports a missed reply with the
-    /// viewport unchanged, so that the caller can go back (R-206).
+    /// viewport unchanged, so that the caller can go back.
     #[test]
     fn w_tui_50_a_terminal_that_missed_the_cursor_query_is_not_asked_again() {
         for (cursor_query_times_out, queries) in [(true, 2), (false, 3)] {
@@ -545,7 +545,7 @@ mod links {
 
     #[test]
     fn url_control_chars_sanitized() {
-        // P181 (Grok round): a target holding a control is refused whole, not edited into a different link; the cells draw unlinked
+        // P181: a target holding a control is refused whole, not edited into a different link; the cells draw unlinked
         let mut t = term(20, 3);
         let out = frame(&mut t, "AB", &[span(0, 2, "https://x\x07\x1b/y", None)]);
         // The empty-target close that follows an unlinked run is a no-op; no open with a target may remain

@@ -76,7 +76,7 @@ type ClipboardSink = Box<dyn FnMut(&[u8])>;
 
 type WrapImageRequestHandler = Box<dyn FnMut(WrapImageTicket)>;
 
-/// Least time between two served host-image requests (audit S9-F5): a read can take hundreds of ms and queues up to
+/// Least time between two served host-image requests: a read can take hundreds of ms and queues up to
 /// ~27 MiB of PTY input, so a request sequence repeated in wrapped output must not start one per occurrence.
 const WRAP_IMAGE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(750);
 

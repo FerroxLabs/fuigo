@@ -231,8 +231,41 @@ For tasks that modify files, run a subagent in an isolated git worktree with `is
 - The subagent works in its own copy of the working tree.
 - Its changes stay isolated from the parent until you merge them.
 - The subagent's result includes the worktree path.
+- If the worktree can't be made (the folder is not in a git repository, or the `strict` or `minimal` sandbox is on, which can't write `~/.fuigo/worktrees`), the subagent works in the shared folder and its result starts by saying so.
 
 Fuigo manages worktrees through the `fuigo/git/worktree/*` extension methods, including an apply operation that merges changes back into the main working directory.
+
+The apply operation (`fuigo/git/worktree/apply`, mode `overwrite` or `merge`) answers with a `status`:
+
+- `success`: every change was applied; `files` lists them. Submodule pointers and changes to a file's mode alone are
+  not applied.
+- `conflicts`: main changed a file the worktree also changed. Those files are listed in `conflicts` and left as they
+  are in main. In `overwrite` mode this happens only for a worktree with no record of what it started from (one
+  made by an older version, by plain `git worktree add`, or by Fuigo from a worktree that has no record itself).
+  `merge` also reports a conflict for any file with uncommitted changes in main that the worktree changed
+  differently.
+- `failed`: some files could not be read, written or deleted. They are listed in `failed` with the error; `files`
+  were applied and `conflicts` left alone.
+
+Before apply replaces or deletes a file in main that differs from main's last commit, it saves the old content in the
+repository, under a ref in `refs/fuigo/apply-saved/`, and lists the file in `saved`: run the entry's `restore` command
+(`git cat-file blob <id>`) in the main checkout to print the old content, with `> <file>` to write it to a file. Windows
+PowerShell 5 re-encodes redirected output, so redirect in `cmd`. If it cannot be saved, the file is left alone and
+listed in `failed`. A file stored through a filter program such as Git LFS never matches what git stores, so `merge`
+reports a conflict for it and `overwrite` saves the whole file each time it replaces it.
+
+`git push --mirror` pushes the saved refs with everything else. List them with
+`git for-each-ref refs/fuigo/apply-saved` and delete one with `git update-ref -d <ref>`.
+
+A conflict side (`base`, `ours`, `theirs`) is `null` when the file is absent on that side, or when it is not text: then
+`binary` is `true`. `base` is also `null` when the worktree started from an uncommitted copy of main's file. A client must not show `failed` or `conflicts` as success, and must not read a `null` side as a
+delete when `binary` is set. Files main edited after the worktree was made, and that the worktree left alone, are never
+touched. Symlinks are applied as symlinks. A file whose path in main passes through a symlinked folder, and a
+symlink that leads outside the main checkout, are not applied: they are listed in `failed`. Each symlink is checked by
+itself, when it is applied, so two of them together can still lead outside; apply never writes through one. A folder
+that the worktree replaced with a file or a symlink is listed in `failed` too, and the files main has in it stay. A worktree applies only to the
+repository that registered it (for a standalone clone, the one Fuigo made it from); any other is refused, and so is a
+main repository that is bare.
 
 ---
 

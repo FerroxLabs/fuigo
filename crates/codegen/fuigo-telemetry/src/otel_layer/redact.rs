@@ -140,6 +140,8 @@ pub(super) static ALLOWED_STRING_KEYS: &[&str] = &[
     "terminal.term_version_source",
     "skip_reason",
     "auto_cadence_reason",
+    // auth 401 attribution: the call site label (`OaiCompatClient.<endpoint>`), no user content
+    "consumer",
 ];
 
 static ALLOWED_STRING_KEY_SET: LazyLock<HashSet<&'static str>> =
@@ -490,6 +492,7 @@ mod tests {
             "terminal.term_version_source",
             "skip_reason",
             "auto_cadence_reason",
+            "consumer",
         ];
         assert_eq!(
             ALLOWED_STRING_KEYS, expected,

@@ -352,7 +352,7 @@ mod tests {
         }
     }
 
-    /// R-90: a mirrored import saves this host's profile stamp, not the remote host's explicit marker.
+    /// A mirrored import saves this host's profile stamp, not the remote host's explicit marker.
     #[test]
     fn rs_sanitize_summary_takes_this_hosts_profile_stamp() {
         let mut summary = json!({

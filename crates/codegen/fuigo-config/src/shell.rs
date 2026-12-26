@@ -560,14 +560,14 @@ pub fn runner_windows_shell_family() -> Option<WindowsShellFamily> {
     }
 }
 
-/// u35 g8 (Astra r7): with this variable set (any value: its existence is checked),
+/// u35 g8: with this variable set (any value: its existence is checked),
 /// `NeedCurrentDirectoryForExePathW` returns FALSE, and cmd.exe, which calls it before its own
 /// program search, searches `%PATH%` instead of `.;%PATH%` (Microsoft Learn,
 /// NeedCurrentDirectoryForExePathW, Remarks).
 pub const NO_CURRENT_DIRECTORY_EXE_SEARCH: (&str, &str) =
     ("NoDefaultCurrentDirectoryInExePath", "1");
 
-/// u35 g8 (Astra r7): the variables that keep a Windows shell from running a program out of the
+/// u35 g8: the variables that keep a Windows shell from running a program out of the
 /// command's working directory (the repository) when the command names it bare (`rg`), so a
 /// no-grant command runs the program the classifier judged. Only cmd.exe needs one: PowerShell
 /// never runs a command from the current location without `.\` (about_Command_Precedence), and
@@ -793,7 +793,7 @@ fn is_executable(path: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// u35 g8 (Astra r7): cmd.exe runs with `NoDefaultCurrentDirectoryInExePath` set, so a bare
+    /// u35 g8: cmd.exe runs with `NoDefaultCurrentDirectoryInExePath` set, so a bare
     /// program name is never taken from the working directory; the other shells need nothing.
     #[test]
     fn u35_cmd_does_not_search_the_working_directory_for_programs() {

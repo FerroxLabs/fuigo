@@ -35,7 +35,10 @@ pub(crate) use safety::Safety;
 #[cfg(test)]
 pub(crate) use safety::safe_to_delete_worktree;
 pub(crate) use status::get_modified_files;
+pub use worktree::{
+    is_registered_worktree, remove_stale_worktree_registration,
+    remove_stale_worktree_registrations_under,
+};
 pub(crate) use worktree::{
     normalized_for_match, registration_worktree_path, worktree_add_no_checkout,
 };
-pub use worktree::{remove_stale_worktree_registration, remove_stale_worktree_registrations_under};

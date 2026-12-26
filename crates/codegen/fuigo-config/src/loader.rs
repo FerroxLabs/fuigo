@@ -57,7 +57,15 @@ fn read_toml_file_quiet(path: &Path, blank: BlankRead) -> Result<toml::Value, Qu
 }
 
 fn read_toml_file_as(path: &Path, blank: BlankRead) -> std::io::Result<toml::Value> {
-    match read_toml_file_quiet(path, blank) {
+    logged_read(path, read_toml_file_quiet(path, blank))
+}
+
+/// A quiet read's result with its failure logged.
+fn logged_read(
+    path: &Path,
+    read: Result<toml::Value, QuietReadError>,
+) -> std::io::Result<toml::Value> {
+    match read {
         Ok(v) => Ok(v),
         Err(QuietReadError::Syntax(detail)) => {
             tracing::error!(file = %path.display(), "config toml has syntax errors: {detail}");
@@ -106,28 +114,30 @@ const BLANK_STAMP_CACHE: bool = cfg!(unix);
 fn read_user_layer_once_confirmed(path: &Path) -> Result<toml::Value, QuietReadError> {
     let raw = std::fs::read_to_string(path);
     let blank = matches!(&raw, Ok(s) if s.trim().is_empty());
-    let mut cache = CONFIRMED_BLANK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Held only to look up or record, never across the wait: other files' reads must not queue behind it
+    let cache = || {
+        CONFIRMED_BLANK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
     if !blank {
-        cache.remove(path);
-        drop(cache);
+        cache().remove(path);
         return read_toml_file_quiet(path, BlankRead::ConfirmStable);
     }
     let stamp = FileStamp::of(path);
-    if BLANK_STAMP_CACHE && stamp.is_some() && cache.get(path) == stamp.as_ref() {
+    if BLANK_STAMP_CACHE && stamp.is_some() && cache().get(path) == stamp.as_ref() {
         return Ok(toml::Value::Table(toml::map::Map::new()));
     }
     match confirm_blank(path) {
         Ok(again) if again.trim().is_empty() => {
             match FileStamp::of(path).filter(|_| BLANK_STAMP_CACHE) {
-                Some(s) => cache.insert(path.to_path_buf(), s),
-                None => cache.remove(path),
+                Some(s) => cache().insert(path.to_path_buf(), s),
+                None => cache().remove(path),
             };
             Ok(toml::Value::Table(toml::map::Map::new()))
         }
         Ok(again) => {
-            cache.remove(path);
+            cache().remove(path);
             toml::from_str::<toml::Value>(&again)
                 .map_err(|e| QuietReadError::Syntax(toml_error_detail(&again, &e)))
         }
@@ -161,7 +171,7 @@ pub(crate) fn confirm_blank(path: &Path) -> std::io::Result<String> {
     confirm_blank_with(path, |p: &Path| std::fs::read_to_string(p))
 }
 
-/// [`confirm_blank`] with the caller's reader. P183 round 9 (Grok r5 M2): an admin file's re-reads go through the ownership
+/// [`confirm_blank`] with the caller's reader. an admin file's re-reads go through the ownership
 /// check again (a different inode swapped in during the wait must not be believed as the same blank file).
 pub(crate) fn confirm_blank_with(
     path: &Path,
@@ -379,7 +389,7 @@ fn finish_config_file(
     crate::config_override::strip_campaign_source_marker(&mut v);
     if !may_name_saved_key {
         // Refuse, and mark every server this file defines (also inside its `version_overrides`) so the mark travels
-        // with the definition to the spawn, where the final strings are refused once more (Astra r3 N2, N4).
+        // with the definition to the spawn, where the final strings are refused once more.
         let refused = crate::key_naming::refuse_toml_source(&mut v, &label);
         crate::key_naming::report_refusals(&refused);
     }
@@ -457,11 +467,13 @@ pub fn load_managed_config() -> std::io::Result<toml::Value> {
 /// With no resolvable user home, returns an empty table rather than reading a cwd-relative `.fuigo/<filename>`.
 /// The cwd fallback would silently promote an untrusted project `.fuigo` to the user tier.
 ///
-/// A blank file is re-checked before it is believed (see [`confirm_blank`]).
+/// A blank file is re-checked before it is believed, once per untouched blank file (see
+/// [`read_user_layer_once_confirmed`]).
 fn load_user_config_layer(home: Option<&Path>, filename: &str) -> std::io::Result<toml::Value> {
     match home {
         Some(g) => {
-            let mut v = read_toml_file_as(&g.join(filename), BlankRead::ConfirmStable)?;
+            let path = g.join(filename);
+            let mut v = logged_read(&path, read_user_layer_once_confirmed(&path))?;
             expand_env_vars_in_toml(&mut v);
             apply_version_overrides_with_registered(&mut v)?;
             Ok(v)
@@ -477,12 +489,12 @@ pub fn load_system_managed_config() -> std::io::Result<toml::Value> {
     }
 }
 
-/// P183 round 7 (sweep): the root-owned `managed_config.toml`, read once like the system requirements file, so a rewrite that
+/// The root-owned `managed_config.toml`, read once like the system requirements file, so a rewrite that
 /// breaks after startup validated it keeps the last validated copy ([`crate::validation::admin_requirements_source`]) instead
 /// of dropping its `[permission]` denies and pins. Absent is an empty table. A broken file this process never validated is
 /// still an error (startup refuses that case).
 pub(crate) fn load_admin_config_file(path: &Path) -> std::io::Result<toml::Value> {
-    // P183 round 8: a broken file with no validated copy (including a non-root-owned or group/other-writable one) is an
+    // A broken file with no validated copy (including a non-root-owned or group/other-writable one) is an
     // error, never a fallback to an unchecked second read of the same path
     use crate::validation::{AdminSource, admin_lockdown_managed_config, admin_source_state};
     let mut v = match admin_source_state(path, &admin_lockdown_managed_config) {
@@ -491,7 +503,7 @@ pub(crate) fn load_admin_config_file(path: &Path) -> std::io::Result<toml::Value
         AdminSource::Broken(detail) => return Err(std::io::Error::other(detail)),
         AdminSource::Text(Some(src)) => toml::from_str::<toml::Value>(&src)
             .map_err(|e| std::io::Error::other(toml_error_detail(&src, &e)))?,
-        // P183 round 9 (Grok r5 M2): absent is an empty table; the path is never opened a second time
+        // Absent is an empty table; the path is never opened a second time
         AdminSource::Text(None) => toml::Value::Table(toml::map::Map::new()),
     };
     apply_version_overrides_with_registered(&mut v)?;
@@ -524,7 +536,7 @@ pub fn managed_config_layers_at(
         let Some(path) = dir.map(|d| d.join(MANAGED_CONFIG_FILENAME)) else {
             continue;
         };
-        // P183 round 7 (sweep): the system layer keeps its last validated copy (a dangling symlink is not "absent" either)
+        // The system layer keeps its last validated copy (a dangling symlink is not "absent" either)
         let loaded = if is_system {
             match load_admin_config_file(&path) {
                 Ok(v) if v.as_table().is_some_and(|t| t.is_empty()) => continue,
@@ -541,7 +553,7 @@ pub fn managed_config_layers_at(
                 path,
                 is_system,
             }),
-            // P183 round 9 (Grok r5 H3): a broken SYSTEM managed_config.toml (no validated copy: that case is `Ok` above) is the
+            // A broken SYSTEM managed_config.toml (no validated copy: that case is `Ok` above) is the
             // lock-down, never a dropped layer: the deny-every-tool rule and the config-level keys of the one lock-down
             Err(e) if is_system => {
                 tracing::error!(path = %path.display(), error = %e, "system managed_config.toml cannot be loaded and was never validated; locking down every tool");
@@ -701,7 +713,7 @@ impl HookConfigLayer {
 /// All config-layer `hooks` blocks, highest authority first (matching [`effective_config_base`]).
 /// Read WITHOUT env-expansion and never merged (hooks combine additively downstream).
 /// Absent or unparsable layers are skipped with a warning so one bad layer can't drop the others.
-/// P183 round 7 (sweep): the macOS MDM requirements layer's `[hooks]` come first (before, MDM-forced hooks never loaded).
+/// The macOS MDM requirements layer's `[hooks]` come first (before, MDM-forced hooks never loaded).
 pub fn hook_config_layers() -> Vec<HookConfigLayer> {
     let mut layers =
         hook_config_layers_at(system_config_dir().as_deref(), user_fuigo_home().as_deref());
@@ -815,9 +827,9 @@ pub fn hook_config_layers_at(
         let Some(path) = dir.map(|d| d.join(filename)) else {
             continue;
         };
-        // P183 round 4: the system requirements file is read once, like startup, and keeps its last validated hooks when it
+        // The system requirements file is read once, like startup, and keeps its last validated hooks when it
         // breaks (dangling symlink, parse or permission error, a blank mid-rewrite); only a real removal drops them
-        // P183 round 7 (sweep): the system `managed_config.toml` too (its hooks are policy hooks, like the requirements file's)
+        // The system `managed_config.toml` too (its hooks are policy hooks, like the requirements file's)
         let admin_text = matches!(
             provenance,
             HookProvenance::Requirements | HookProvenance::SystemManaged
@@ -985,7 +997,7 @@ fn fold_fuigo_com_config_alias(layer: &mut toml::Value) {
     }
 }
 
-/// P183 round 4 (Grok M6): merge one requirements layer over a lower one, like [`deep_merge_toml`], except that a higher value
+/// Merge one requirements layer over a lower one, like [`deep_merge_toml`], except that a higher value
 /// of the wrong type for a type-checked key ([`crate::validation::security_key_type_ok`]) does not replace an acceptable lower
 /// one: the lower layer's typed pin is kept (loudly). Its reader would ignore the wrong
 /// type, so letting it win would erase the lower pin. Only for requirements layers among themselves; requirements still
@@ -1012,7 +1024,7 @@ fn merge_requirements_toml_at(
                 path.pop();
             }
         }
-        // P183 round 5: keep the lower value only when the higher one is the wrong type for this key AND the lower one is
+        // Keep the lower value only when the higher one is the wrong type for this key AND the lower one is
         // acceptable; otherwise the higher layer wins as usual (so a lower layer's wrong type can never block a typed pin)
         (base, overrides)
             if crate::validation::security_key_type_ok(path, overrides) == Some(false)
@@ -1148,6 +1160,30 @@ fn expand_env_vars_in_string_keeping(input: &str, key_default_resolves: bool) ->
 #[cfg(test)]
 mod tests {
 
+    /// A blank user-tier layer (the empty `managed_config.toml` slot the sandbox leaves) is confirmed once, not on every
+    /// load: startup and every session load read it again. Content is still read, and its syntax error still refused.
+    #[test]
+    fn a_blank_user_tier_layer_is_confirmed_once_across_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MANAGED_CONFIG_FILENAME);
+        std::fs::write(&path, "").unwrap();
+        blank_hook::set(None);
+        for _ in 0..5 {
+            let v = load_user_config_layer(Some(dir.path()), MANAGED_CONFIG_FILENAME).unwrap();
+            assert!(v.as_table().is_some_and(toml::map::Map::is_empty));
+        }
+        assert_eq!(
+            blank_hook::fired(),
+            if cfg!(unix) { 1 } else { 5 },
+            "waits for five loads of one untouched blank file"
+        );
+        std::fs::write(&path, "[cli]\ntheme = \"dark\"\n").unwrap();
+        let v = load_user_config_layer(Some(dir.path()), MANAGED_CONFIG_FILENAME).unwrap();
+        assert_eq!(v["cli"]["theme"].as_str(), Some("dark"));
+        std::fs::write(&path, "[cli\n").unwrap();
+        assert!(load_user_config_layer(Some(dir.path()), MANAGED_CONFIG_FILENAME).is_err());
+    }
+
     /// u35 r1 (Fable M): the always-approve lock re-reads the user file on every hub judgement; a blank file pays the
     /// confirm wait once, not per call, and any write to it is confirmed again.
     #[test]
@@ -1262,7 +1298,7 @@ mod tests {
         );
     }
 
-    /// P183 round 7 (sweep): MDM-forced `[hooks]` load as a managed-policy layer (before, they were never read); a non-table
+    /// MDM-forced `[hooks]` load as a managed-policy layer (before, they were never read); a non-table
     /// `hooks` or no hooks is no layer.
     #[test]
     fn mdm_hooks_are_a_policy_layer_p183r7() {
@@ -1347,7 +1383,7 @@ mod tests {
         write(home.path(), "config.toml", &format!("{hook}{bad}"));
         let layers = hook_config_layers_at(Some(sys.path()), Some(home.path()));
         let names: Vec<_> = layers.iter().map(|l| l.source_name().to_string()).collect();
-        // P183 round 9 (H1): invalid overrides in the admin file with no validated copy are broken admin policy, not the base
+        // Invalid overrides in the admin file with no validated copy are broken admin policy, not the base
         // hooks (the hook layer is skipped; non-managed hooks are locked by the hooks-only pin). Was: ["requirements/system"].
         assert!(names.is_empty(), "{names:?}");
     }
@@ -1745,7 +1781,7 @@ mod tests {
             "\n[[version_overrides]]\nminimum_version = \"not-a-version\"\n",
             "\nversion_overrides = \"not-an-array\"\n",
         ] {
-            // The bad section goes first so it is a root key, not a key inside the hook table (Astra r1)
+            // The bad section goes first so it is a root key, not a key inside the hook table
             write(
                 home.path(),
                 REQUIREMENTS_FILENAME,
@@ -1758,7 +1794,7 @@ mod tests {
         }
     }
 
-    /// P183 round 4 (Grok M4): system requirements hooks that validated survive a dangling symlink or a broken rewrite;
+    /// System requirements hooks that validated survive a dangling symlink or a broken rewrite;
     /// they go only when the file is really removed.
     #[cfg(unix)]
     #[test]

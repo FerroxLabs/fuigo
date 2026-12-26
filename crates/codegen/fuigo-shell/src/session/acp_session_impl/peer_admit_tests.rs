@@ -2009,7 +2009,7 @@ mod p6a {
                         "timeout" => "sleep 1",
                         _ => "true",
                     };
-                    // R-416: session setup is not a peer call. The actor and both agents are built before this change's bound;
+                    // Session setup is not a peer call. The actor and both agents are built before this change's bound;
                     // the hook, the peer setup, the submit and every assertion stay inside it.
                     let (built, _) = super::super::super::support::build_actor().await;
                     let support = super::super::super::support::test_agent_with_tools(vec![
@@ -5950,7 +5950,7 @@ async fn separate_pair_limits_share_the_automatic_turn_budget() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn one_terminal_decision_rechecks_pending_machine_text() {
-    // R-421: this test watches the protected files under `$FUIGO_HOME` for about 30 s. Other tests in this binary run command
+    // This test watches the protected files under `$FUIGO_HOME` for about 30 s. Other tests in this binary run command
     // hooks, and each hook run makes a `fuigo-hook-*` directory in the shared `$FUIGO_HOME/hooks`, which is a real change to
     // a watched directory listing (measured: Held{Integrity}). Run it alone in its own process with its own home.
     if fuigo_test_support::env::fresh_process_home(
@@ -5982,7 +5982,7 @@ async fn one_terminal_decision_rechecks_pending_machine_text() {
                 .run_until(async {
                     let _on = force_peer_messaging_for_test(true);
                     set_test_clock(Some(100));
-                    // R-416: session setup is not a peer call. The actor and any replacement agent are built before this
+                    // Session setup is not a peer call. The actor and any replacement agent are built before this
                     // case's bound; the peer setup, every peer call and every assertion stay inside it.
                     let (built, agent) = machine_read_only_parts().await;
                     let mut replacement = None;
@@ -6225,7 +6225,7 @@ async fn a_queued_peer_row_never_steers_a_plan_turn() {
     .await;
 }
 
-/// R-459 (4): with the choice off, every new machine message is held: a second (and third) message from the same
+/// With the choice off, every new machine message is held: a second (and third) message from the same
 /// machine to the same session returns `Held` and is stored, idle or busy, with the real or a pinned clock.
 #[tokio::test(flavor = "current_thread")]
 async fn remote_waits_by_default_for_every_message() {

@@ -93,8 +93,16 @@ impl fuigo_tool_runtime::Tool for LspTool {
         let resources = shared_resources(&ctx)?;
 
         let handle;
+        let deny;
         {
             let res = resources.lock().await;
+            // Cross-file results in Read-denied files are dropped, as list_dir drops their names.
+            deny = res.get::<crate::types::resources::Cwd>().and_then(|cwd| {
+                crate::util::read_deny::ReadDenyFilter::new(
+                    &cwd.0,
+                    &crate::types::resources::deny_read_globs_for_call(&ctx, &res),
+                )
+            });
             handle = res
                 .get::<Arc<dyn LspBackend>>()
                 .ok_or_else(|| {
@@ -106,7 +114,7 @@ impl fuigo_tool_runtime::Tool for LspTool {
                 .clone();
         }
 
-        let result = handle.dispatch(&input).await;
+        let result = handle.dispatch(&input, deny.as_ref()).await;
         if result.is_error {
             Err(fuigo_tool_runtime::ToolError::custom(
                 "process_manager",

@@ -146,7 +146,7 @@ pub(crate) struct PeerGate {
     owner: std::sync::Mutex<(Option<PeerOwnerBinding>, u64)>,
     machine_seen: std::sync::atomic::AtomicBool,
     tool_surface: std::sync::Mutex<Option<PeerToolSurface>>,
-    /// R-443: while a turn started by an automatically delivered remote message runs, the tools its admission approved
+    /// While a turn started by an automatically delivered remote message runs, the tools its admission approved
     /// (client name to definition JSON). `None` for every other turn.
     turn_tools: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
     /// Packet 11: idle watches and hold notices for messages this session received (S9).
@@ -314,13 +314,13 @@ impl PeerGate {
         });
     }
 
-    /// R-443: fix the running turn's tools to `defs`, the set the automatic-delivery check just approved.
+    /// Fix the running turn's tools to `defs`, the set the automatic-delivery check just approved.
     pub(crate) fn seal_turn_tools(&self, defs: &[fuigo_tools::types::definition::ToolDefinition]) {
         let sealed = defs
             .iter()
             .map(|def| (def.function.name.clone(), turn_tool_key(def)))
             .collect();
-        // A seal already up keeps the earlier, narrower set (R-459 (3)).
+        // A seal already up keeps the earlier, narrower set.
         self.turn_tools
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -701,7 +701,7 @@ pub(crate) fn peer_test_notice_session(
     )
 }
 
-/// Test support (XP/X3, R-467 (1)): a session that runs the real admission `state` on every peer message (`live` as
+/// Test support (XP/X3): a session that runs the real admission `state` on every peer message (`live` as
 /// the session would pass it; admitted counts as delivered, no model) and reports each typed notice about a message it
 /// sent, so one double both receives and sends. Lives here so the `peer_inbox` sources never name the command type.
 #[cfg(any(test, feature = "test-support"))]

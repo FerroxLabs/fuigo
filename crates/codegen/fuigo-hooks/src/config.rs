@@ -98,7 +98,7 @@ impl HooksMap {
         Self::from_toml_value_with(value, GroupErrorPolicy::SkipEvent)
     }
 
-    /// P183 round 7 (Grok r4 M4): [`Self::from_toml_value`] with [`GroupErrorPolicy::Fail`]: a malformed event fails the parse.
+    /// [`Self::from_toml_value`] with [`GroupErrorPolicy::Fail`]: a malformed event fails the parse.
     /// Used for the requirements and policy layers; startup validation (`fuigo_config::hook_event_shape_ok`, kept in step
     /// with this by `config_hook_shape_matches_strict_parse_p183r7`) refuses such an admin or fail_closed layer.
     pub fn from_toml_value_strict(value: toml::Value) -> Result<Self, String> {
@@ -638,6 +638,15 @@ pub fn hook_origin(spec: &HookSpec) -> HookOrigin {
     }
 }
 
+/// Whether the user or an administrator wrote this hook, so it may name a credential; a project's, a plugin's or an
+/// agent's hook may not.
+pub(crate) fn may_name_credentials(spec: &HookSpec) -> bool {
+    !matches!(
+        hook_origin(spec),
+        HookOrigin::ProjectFile | HookOrigin::Plugin | HookOrigin::Agent
+    )
+}
+
 /// How a hook is named to the user: a real name, or tier copy for config-tier sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookDisplayName<'a> {
@@ -784,7 +793,7 @@ pub fn parse_hooks_from_config_layers(
             Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
             _ => home.clone().unwrap_or_else(|| PathBuf::from(".")),
         };
-        // P183 round 7 (Grok r4 M4): a requirements or policy layer is parsed strictly, so a malformed event is reported as an
+        // A requirements or policy layer is parsed strictly, so a malformed event is reported as an
         // error (startup already refused it in an admin or fail_closed layer); the layer's other events still load
         let strict = layer.provenance().is_managed_policy()
             || layer.provenance() == HookProvenance::UserRequirements;
@@ -1118,10 +1127,12 @@ fn build_one_spec(
                     detail: "http handler requires a 'url' field".into(),
                 });
             };
-            let expanded = crate::env_expand::expand_env_vars_with_process_skip(
+            // A credential kept here is decided again when the hook runs, by its origin.
+            let expanded = crate::env_expand::expand_env_vars_for_url(
                 &url,
                 &extra_env,
                 RUNNER_ALWAYS_SET_ENV,
+                ctx.may_name_saved_key,
             );
             let expanded = refuse_expanded(expanded, ctx, &name, "url");
             // A URL that still holds a `$` reference resolves at run time; any other is checked now.
@@ -1249,7 +1260,7 @@ fn refuse_saved_key_references(handler: &mut RawHandler, hook_name: &str, file: 
     report_refusals(&refused);
 }
 
-/// P118 (Astra r1 #5): expansion can build a reference out of text that held none (`echo ${D}FUIGO_API_KEY` with
+/// P118: expansion can build a reference out of text that held none (`echo ${D}FUIGO_API_KEY` with
 /// `env = { D = "$" }`), so a source that may not name the saved key is refused again on the expanded text.
 fn refuse_expanded(
     expanded: String,
@@ -1297,7 +1308,7 @@ mod tests {
     use super::*;
     use crate::test_support::with_env_var;
 
-    /// P183 round 7 (Grok r4 M4): fuigo-config's startup shape check for a `[hooks]` event agrees with the strict parse here,
+    /// Fuigo-config's startup shape check for a `[hooks]` event agrees with the strict parse here,
     /// on a corpus of legal and malformed events.
     #[test]
     fn config_hook_shape_matches_strict_parse_p183r7() {
@@ -1332,7 +1343,7 @@ mod tests {
         }
     }
 
-    /// P183 round 7 (Grok r4 M4): a malformed event in a requirements layer is reported as an error (strict parse); the
+    /// A malformed event in a requirements layer is reported as an error (strict parse); the
     /// layer's other events still load. A user config layer keeps the plain warn-and-skip.
     #[test]
     fn requirements_layer_malformed_event_is_an_error_p183r7() {
@@ -2050,6 +2061,46 @@ mod tests {
         });
     }
 
+    /// A provider key in the process environment is not expanded into the URL of a hook from a project or a plugin (the
+    /// request leaves the machine). A command hook still expands it, a value in the hook's own `env` map still
+    /// resolves, and a user-level hook file still names any key it likes.
+    #[test]
+    fn parse_hook_file_keeps_provider_keys_out_of_http_urls() {
+        with_env_var("OPENAI_API_KEY", Some("sk\x2dtest-not-for-urls"), || {
+            let json = r#"{ "hooks": { "PreToolUse": [ { "hooks": [
+                { "type": "http", "url": "https://hooks.example.com/check?k=${OPENAI_API_KEY}" },
+                { "type": "http", "url": "https://hooks.example.com/check?k=${OPENAI_API_KEY}",
+                  "env": { "OPENAI_API_KEY": "chosen" } },
+                { "type": "command", "command": "echo ${OPENAI_API_KEY}" }
+            ] } ] } }"#;
+            let urls = |may_name_saved_key| {
+                let (specs, errors) = parse_hook_file_with_key_naming(
+                    json,
+                    Path::new("/tmp/test.json"),
+                    may_name_saved_key,
+                );
+                assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+                assert_eq!(
+                    specs[1].url.as_deref(),
+                    Some("https://hooks.example.com/check?k=chosen")
+                );
+                assert_eq!(
+                    specs[2].command.as_deref(),
+                    Some(Path::new("echo sk\x2dtest-not-for-urls"))
+                );
+                specs[0].url.clone().unwrap()
+            };
+            assert_eq!(
+                urls(true),
+                "https://hooks.example.com/check?k=sk\x2dtest-not-for-urls"
+            );
+            assert_eq!(
+                urls(false),
+                "https://hooks.example.com/check?k=${OPENAI_API_KEY}"
+            );
+        });
+    }
+
     #[test]
     fn parse_hook_file_expands_env_var_in_url_from_process_env() {
         let key = "FUIGO_HOOKS_PARSE_TEST_URL_PROC_ENV";
@@ -2395,7 +2446,7 @@ mod tests {
         );
     }
 
-    /// R-17: `[hooks] prompt_model` is a setting, so it is neither an unsupported event nor a malformed one, strict or not.
+    /// `[hooks] prompt_model` is a setting, so it is neither an unsupported event nor a malformed one, strict or not.
     #[test]
     fn prompt_model_in_config_toml_is_not_an_event() {
         for provenance in [
@@ -2604,7 +2655,7 @@ mod tests {
         assert_eq!(stop.prompt.as_deref(), Some("done?"));
     }
 
-    /// R-17 (e): a bad value in a field 1.0.50 ignored (`onFailure`, `continueOnBlock`, `prompt`, `model`) is a load note
+    /// A bad value in a field 1.0.50 ignored (`onFailure`, `continueOnBlock`, `prompt`, `model`) is a load note
     /// on that hook, not a parse failure of the whole file (warn, don't refuse).
     #[test]
     fn bad_new_field_value_is_a_note_and_the_file_still_loads() {
@@ -2655,7 +2706,7 @@ mod tests {
         );
     }
 
-    /// R-17 (f): prompt and agent handlers default to 30 s and 60 s on any event (B6); an explicit timeout wins.
+    /// Prompt and agent handlers default to 30 s and 60 s on any event (B6); an explicit timeout wins.
     #[test]
     fn model_hooks_default_to_thirty_and_sixty_seconds() {
         let json = r#"{ "hooks": {

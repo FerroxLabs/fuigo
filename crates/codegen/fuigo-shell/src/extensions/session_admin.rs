@@ -69,7 +69,7 @@ async fn handle_internal(
         InternalMethod::ReloadModelsCache => handle_reload_models_cache(agent),
         InternalMethod::AuthCleared => handle_auth_cleared(agent),
         // Both arrive as notifications, so they never reach this request path.
-        InternalMethod::EvictSessions | InternalMethod::ClientGone => {
+        InternalMethod::EvictSessions | InternalMethod::ClientGone | InternalMethod::PreviewsOn => {
             Err(crate::acp_error::method_not_found(format!(
                 "{} is a notification, not a request",
                 args.method
@@ -611,12 +611,12 @@ async fn handle_update_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequest) -> 
         let h = agent
             .resident_handle(&params.session_id)
             .ok_or_else(|| crate::acp_error::invalid_params("unknown session id"))?;
-        let cwd = std::path::PathBuf::from(&h.info.cwd);
+        let cwd = h.info.cwd_path();
         (h, cwd)
     };
 
     let compat = agent.cfg.borrow().compat_resolved;
-    // P136 (Astra r1 #4): the refusals this update records are this session's, and it is told.
+    // P136: the refusals this update records are this session's, and it is told.
     // The merge records held campaign definitions in the approvals store: blocking file I/O, off the agent thread.
     let plugins = handle.plugin_registry.get();
     let mcp_servers = params.mcp_servers;
@@ -648,7 +648,7 @@ async fn handle_update_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequest) -> 
 
     // Store the admitted (not raw) client set: hot-reloads re-merge from this seed
     // A raw list would re-spawn a previously rejected vendor server once on-disk attribution vanishes
-    // P141 (Astra r1, r2): the actor's plugin reload re-merges its own copy of the seed, so it gets the new one too, and
+    // P141 (r2): the actor's plugin reload re-merges its own copy of the seed, so it gets the new one too, and
     // BEFORE the update: the actor handles commands in order, so no plugin reload can re-merge the old seed once this
     // update is queued (MCP initialization runs asynchronously and a `ReloadPlugins` may be handled meanwhile).
     let _ = handle
@@ -748,12 +748,12 @@ async fn handle_reload_project_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequ
     }
 
     let params: Params = parse_params(args)?;
-    let target_cwd = std::path::PathBuf::from(&params.cwd);
+    let target_cwd = fuigo_paths::path_from_key(&params.cwd);
 
     // Collect (session_id, cwd) pairs once so we don't hold the `sessions` RefCell borrow across `.await` points
     let mut session_ids = Vec::new();
     agent.for_each_resident(|sid, h| {
-        session_ids.push((sid.clone(), std::path::PathBuf::from(&h.info.cwd)));
+        session_ids.push((sid.clone(), h.info.cwd_path()));
     });
     session_ids.retain(|(_, cwd)| cwd_matches(cwd, &target_cwd));
 
@@ -877,11 +877,11 @@ fn handle_auth_cleared(agent: &MvpAgent) -> ExtResult {
 
 async fn handle_plugins_reload(agent: &MvpAgent) -> ExtResult {
     // Rebuild the shared registry so future/new sessions clone the latest.
-    let session_cwd = agent.resident_ids().into_iter().next().and_then(|id| {
-        agent
-            .resident_handle(&id)
-            .map(|h| std::path::PathBuf::from(&h.info.cwd))
-    });
+    let session_cwd = agent
+        .resident_ids()
+        .into_iter()
+        .next()
+        .and_then(|id| agent.resident_handle(&id).map(|h| h.info.cwd_path()));
     let mut plugins = agent.cfg.borrow().plugins.clone();
     plugins.merge_claude_enabled_plugins(session_cwd.as_deref());
     let disk_cfg = plugins.to_discovery_config();
@@ -952,7 +952,7 @@ async fn handle_commands_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
     // In desktop-to-docker (and ssh) setups the agent's launch CWD is unrelated to the user's chosen workspace dir
     // Relying on snapshot() alone meant the post-start pull returned no project plugin skills until the user manually reloaded
     let plugin_reg = if let Some(cwd_str) = &req.cwd {
-        let cwd = Path::new(cwd_str);
+        let cwd: &Path = &fuigo_paths::path_from_key(cwd_str);
 
         // Folder-trust gates repo-local project plugins (hooks/MCP)
         // Resolve and record the verdict for this cwd (honoring the real remote) BEFORE the plugins-config read below
@@ -1020,7 +1020,7 @@ async fn handle_session_fork(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
             Some(policy_error) => policy_error.clone().into_acp_error(),
             None => crate::acp_error::internal_error(e.to_string()),
         })?;
-    // F3-SNAP-14 (R-99): the copy runs the mode its source runs now, not the source's stored marker.
+    // The copy runs the mode its source runs now, not the source's stored marker.
     let child = crate::session::info::Info {
         id: acp::SessionId::new(response.new_session_id.clone()),
         cwd: response.new_cwd.clone(),
@@ -1029,7 +1029,7 @@ async fn handle_session_fork(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
         .stamp_fork_permission_mode(&response.parent_session_id, &child)
         .await
     {
-        // R-112 (2): the child is removed (after this fork's own claim on it is released), never left with the copied marker.
+        // The child is removed (after this fork's own claim on it is released), never left with the copied marker.
         response.target_writer = None;
         return Err(agent.remove_unstamped_fork(&child, &e).await);
     }

@@ -108,7 +108,7 @@ impl WebFetchClient {
 
         // Make request and build output.
         let http = self.http.get_or_rebuild_for(&url)?;
-        // A URL the static allowlist pre-approves stays inside it across redirects (audit S5-F10):
+        // A URL the static allowlist pre-approves stays inside it across redirects:
         // a same-host redirect out of an allowed path prefix comes back as a redirect to approve.
         let matcher = &*self.allowed;
         let scope = matcher.check(&url).is_none().then_some(matcher);
@@ -258,7 +258,7 @@ impl WebFetchClient {
     ) -> ProcessedText {
         let raw_content = String::from_utf8_lossy(body);
         let content = if is_html(content_type) {
-            html_to_markdown(&self.converter, &raw_content)
+            html_to_markdown_off_thread(&self.converter, raw_content.into_owned()).await
         } else {
             raw_content.into_owned()
         };
@@ -787,6 +787,19 @@ const HTML_PARSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
 /// Input is fed to the parser in pieces this size, so a page that passes a
 /// limit (or the deadline) is abandoned within one piece.
 const HTML_PARSE_CHUNK: usize = 1024;
+
+/// [`html_to_markdown`] on a blocking thread: a large page parses for up to [`HTML_PARSE_DEADLINE`], which would stall
+/// everything else on the session's thread, a cancel included.
+async fn html_to_markdown_off_thread(
+    converter: &Arc<htmd::HtmlToMarkdown>,
+    html: String,
+) -> String {
+    let converter = Arc::clone(converter);
+    match tokio::task::spawn_blocking(move || html_to_markdown(&converter, &html)).await {
+        Ok(markdown) => markdown,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
 
 fn html_to_markdown(converter: &htmd::HtmlToMarkdown, html: &str) -> String {
     let Some(document) = parse_html_bounded(html) else {
@@ -2068,6 +2081,25 @@ mod tests {
             .build()
     }
 
+    /// Other tasks on the session's thread keep running while a page is parsed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn parsing_a_page_does_not_block_the_async_thread() {
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+        let html = "<p>paragraph of text</p>".repeat(20_000);
+        let markdown = html_to_markdown_off_thread(&Arc::new(test_converter()), html).await;
+        let ticks = ticks.load(std::sync::atomic::Ordering::Relaxed);
+        ticker.abort();
+        assert!(markdown.contains("paragraph of text"));
+        assert!(ticks > 0, "nothing else ran during the parse");
+    }
+
     /// A response that declares a body larger than the limit is refused from its headers alone, before any of the body
     /// is downloaded. The server here sends three bytes and then stops, so reading the body to the end would fail
     /// with a transport error instead of the size error.
@@ -2123,7 +2155,7 @@ mod tests {
     }
 
     /// A same-host redirect that leaves the allowlisted path prefix is handed back for approval
-    /// instead of followed (audit S5-F10); one that stays inside is still followed.
+    /// instead of followed; one that stays inside is still followed.
     #[tokio::test]
     #[allow(clippy::disallowed_methods)] // plain client: the server is a loopback test server, no TLS policy applies
     async fn same_host_redirect_out_of_a_path_scope_needs_approval() {

@@ -115,6 +115,8 @@ fn update_sandbox_plan(command: Option<&Command>, inside_bwrap: bool) -> UpdateS
         Some(Command::Update { check: true, .. }) => UpdateSandbox::Skip,
         Some(Command::Update { .. }) if inside_bwrap => UpdateSandbox::RefuseConfined,
         Some(Command::Update { .. }) => UpdateSandbox::Skip,
+        // Sign-in and sign-out write `auth.json` under the Fuigo home, which strict and minimal make read-only.
+        Some(Command::Login { .. } | Command::Logout { .. }) => UpdateSandbox::Skip,
         _ => UpdateSandbox::Apply,
     }
 }
@@ -176,6 +178,8 @@ fn apply_agent_endpoint_args(agent_args: &fuigo_pager::app::AgentArgs, config: &
     }
     if let Some(v) = &agent_args.fuigo_api_base_url {
         config.endpoints.fuigo_api_base_url = v.clone();
+        // The browser sign-in gate reads the disk config, which the flag does not touch.
+        fuigo_shell::auth::flux_signin::set_api_base_override(v);
     }
 }
 /// Resolve --agent-profile path: canonicalize and verify the file exists.
@@ -783,7 +787,7 @@ async fn workspace_control(
     client.cancel();
     Ok(())
 }
-/// R-470: a leader connect where losing the respawn race to an older leader is not a failure. That case is `Ok(None)` with
+/// A leader connect where losing the respawn race to an older leader is not a failure. That case is `Ok(None)` with
 /// one warning naming both versions (`then` says what the client does next); anything else is passed through.
 fn older_leader_won_race_ok<C>(
     result: Result<C, fuigo_shell::leader::ConnectionError>,
@@ -804,7 +808,7 @@ fn older_leader_won_race_ok<C>(
         Err(e) => Err(e),
     }
 }
-/// R-470: `fuigo workspace`'s leader step. `connect` connects or spawns; then `attach` reaches the leader serving the
+/// `fuigo workspace`'s leader step. `connect` connects or spawns; then `attach` reaches the leader serving the
 /// socket. The workspace cannot run without a leader, so a lost race to an older leader goes on to `attach` (it reaches
 /// that leader) after the notice; any other connect error fails before `attach`.
 async fn workspace_attach<T>(
@@ -844,7 +848,7 @@ fn leader_ignored_flag_notices(set: [bool; 7]) -> Vec<String> {
         .map(|(flag, _)| ignored_flag_notice(flag))
         .collect()
 }
-/// R-470: the stdio/headless bridge's leader step. `Some` keeps the leader, and only then are `leader_mode_notices`
+/// The stdio/headless bridge's leader step. `Some` keeps the leader, and only then are `leader_mode_notices`
 /// (flags leader mode ignores) printed through `print`. `None` is a lost race to an older leader: the caller falls
 /// through to the embedded agent, which applies those flags, so nothing says they are ignored.
 fn bridge_leader<C>(
@@ -1661,14 +1665,29 @@ async fn run_agent_command(
             )
         );
         if should_check_for_updates(no_auto_update) {
-            auto_update::run_update_if_available(
-                auto_update::UpdateRunMode::NonBlocking,
-                false,
-                auto_update::CliUpdateTrigger::AutoBackground,
-                update_config,
-            )
-            .await
-            .ok();
+            if auto_update::other_manager_global() {
+                // A registry GET that can wait 10 s must never hold up a headless run.
+                let update_config = update_config.clone();
+                tokio::spawn(async move {
+                    auto_update::run_update_if_available(
+                        auto_update::UpdateRunMode::NonBlocking,
+                        false,
+                        auto_update::CliUpdateTrigger::AutoBackground,
+                        &update_config,
+                    )
+                    .await
+                    .ok();
+                });
+            } else {
+                auto_update::run_update_if_available(
+                    auto_update::UpdateRunMode::NonBlocking,
+                    false,
+                    auto_update::CliUpdateTrigger::AutoBackground,
+                    update_config,
+                )
+                .await
+                .ok();
+            }
         }
     }
     let remote_settings = if had_prefetch {
@@ -1708,7 +1727,7 @@ async fn run_agent_command(
         .map(resolve_agent_profile_path);
     let tool_flags = cli_overrides.tools.is_some() || cli_overrides.disallowed_tools.is_some();
     agent_config.cli_agent_overrides = cli_overrides;
-    // R-106 (2), R-136: an explicit `--permission-mode` is stored by the session, ask included; only the bit, like the TUI flag.
+    // An explicit `--permission-mode` is stored by the session, ask included; only the bit, like the TUI flag.
     fuigo_pager::headless::parse_permission_mode_flag(permission_mode_flag.as_deref())?;
     agent_config.permission_mode_explicit = permission_mode_flag.is_some();
     agent_config.acp_registry = agent_args.acp_registry;
@@ -1912,7 +1931,7 @@ async fn run_agent_command(
             );
         }
         let conn = connect_or_spawn(&client_type, mode, &env_urls, capabilities.clone()).await;
-        // R-470: an older leader that won the respawn race is not joined; this bridge runs without the leader below.
+        // An older leader that won the respawn race is not joined; this bridge runs without the leader below.
         if let Some(conn) = bridge_leader(conn, &leader_mode_notices, |notice| {
             fuigo_tty_utils::cli_eprintln!("{notice}")
         })? {
@@ -2454,6 +2473,29 @@ fn dispatch_version_if_requested(args: &PagerArgs) -> bool {
     }
     true
 }
+/// `fuigo completions <shell>` runs from shell rc files: answer before the Fuigo home is created or any doc extracted.
+fn dispatch_completions_if_requested(args: &PagerArgs) -> bool {
+    let Some(Command::Completions { shell }) = &args.command else {
+        return false;
+    };
+    fuigo_pager::completions_cmd::run(*shell);
+    true
+}
+/// `fuigo du` only reads: it runs before the home is created, so a machine without `~/.fuigo` reports empty and stays that way.
+fn dispatch_disk_usage_if_requested(args: &PagerArgs) -> bool {
+    let Some(Command::DiskUsage(disk_usage_args)) = &args.command else {
+        return false;
+    };
+    // No tracing setup here: its debug-log sink creates `<home>/debug`.
+    if let Err(error) = fuigo_pager::disk_usage_cmd::run(disk_usage_args.clone()) {
+        fuigo_tty_utils::cli_eprintln!(
+            "error: {}",
+            fuigo_tty_utils::untrusted(format!("{error:#}"))
+        );
+        std::process::exit(1);
+    }
+    true
+}
 /// `fuigo policy check <file> [--json]` (1.0.36 item a): the same loader as `FUIGO_POLICY_PATH`, no hash, no pin.
 /// Exit 0 with the counts and sha256; else exit 78 with the error as one JSON line on stderr.
 fn dispatch_policy_if_requested(args: &PagerArgs) -> bool {
@@ -2669,11 +2711,13 @@ fn main() {
     if dispatch_version_if_requested(&args)
         || dispatch_doctor_if_requested(&args)
         || dispatch_policy_if_requested(&args)
+        || dispatch_completions_if_requested(&args)
+        || dispatch_disk_usage_if_requested(&args)
     {
         exit_nonzero_if_stdout_failed();
         return;
     }
-    // R-309: the config overlay's deny rules, as they are now, for every subcommand.
+    // The config overlay's deny rules, as they are now, for every subcommand.
     fuigo_config::overlay_denies();
     // 1.0.36 item a: the launch permission policy, read once, verified against the launcher's hash and pinned before any
     // subcommand runs (a bad file is exit 78 with one JSON line on stderr). Unset: one environment read, nothing else.
@@ -2683,7 +2727,7 @@ fn main() {
     // Create the Fuigo home (mode 0700 whatever the umask) before anything else can create it implicitly.
     let _ = fuigo_config::fuigo_home();
     fuigo_shell::agent::config::install_system_proxy();
-    // P195 (K26, Grok r1): raise the open-file limit, then refuse a start under the floor, BEFORE the subscription
+    // P195 (K26): raise the open-file limit, then refuse a start under the floor, BEFORE the subscription
     // commands (`login`, `logout`, `models`) and the requirements gate, so those never fail with a generic error or EMFILE.
     raise_fd_limit();
     refuse_start_if_open_file_limit_too_low();
@@ -2902,6 +2946,27 @@ fn headless_output(args: &PagerArgs) -> Result<(OutputFormat, Option<serde_json:
     };
     Ok((format, schema))
 }
+/// The process the user started, and signals, is the sandbox wrapper: when it ends, so does this one, as on SIGTERM. A
+/// Fuigo started by a program inside a sandbox has another parent, and may outlive it.
+#[cfg(target_os = "linux")]
+fn end_with_sandbox_wrapper() {
+    if !fuigo_sandbox::is_inside_bwrap() {
+        return;
+    }
+    let wrapper = std::os::unix::process::parent_id();
+    if !std::fs::read_to_string(format!("/proc/{wrapper}/comm"))
+        .is_ok_and(|name| name.trim_end() == "bwrap")
+    {
+        return;
+    }
+    if let Err(error) = fuigo_tty_utils::kill_current_process_on_parent_death() {
+        tracing::warn!(%error, "Fuigo will not end with its sandbox wrapper");
+    } else if std::os::unix::process::parent_id() != wrapper {
+        // It ended before the line above, which then sends nothing
+        // SAFETY: raise with a valid signal number only
+        unsafe { libc::raise(libc::SIGTERM) };
+    }
+}
 /// Returns [`HeadlessOutcome`] rather than `()` so a headless permission denial reaches the exit
 /// path as itself. Every other command finishes with `HeadlessOutcome::Finished` (via
 /// `From<()>`), which is why the conversion is one call per delegating `return` and the compiler
@@ -3035,6 +3100,8 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
             std::process::exit(1);
         }
     }
+    #[cfg(target_os = "linux")]
+    end_with_sandbox_wrapper();
     flag_dashboard_at_startup_if_requested(&mut args)?;
     let is_interactive = args.command.is_none() && !args.is_headless();
     fuigo_shell::http::set_client_name(if is_interactive {
@@ -3284,7 +3351,7 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
                 );
                 let config = fuigo_shell::config::load_agent_config_disk_only()
                     .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                fuigo_shell::auth::run_cli_logout(&config)?;
+                fuigo_shell::auth::run_cli_logout(&config).await?;
                 fuigo_shell::instrumentation::finalize_and_exit(stdout_exit_code());
             }
             Command::Wrap(ref wrap_args) => {
@@ -3377,6 +3444,8 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
                 peer,
                 memory_enabled_override,
                 no_session_persistence: args.no_session_persistence,
+                no_subagents: args.no_subagents,
+                no_plan: args.no_plan,
             },
         )
         .await;
@@ -3586,7 +3655,7 @@ async fn run_update_command(
         auto_update::print_update_status(&status, json)?;
         // P145: a check that could not check fails (exit 1), so scripts and CI see it; the one-line reason is already
         // printed (or in the JSON "error" field).
-        if status.error.is_some() {
+        if auto_update::update_check_failed_fatally(&status) {
             std::process::exit(1);
         }
         return Ok(());
@@ -3805,7 +3874,7 @@ mod tests {
             );
         }
     }
-    /// R-470 (Grok NOTES 2, 3): the stdio/headless bridge loses the race to an older leader: `bridge_leader` gives no
+    /// R-470: the stdio/headless bridge loses the race to an older leader: `bridge_leader` gives no
     /// connection (the caller falls through to the embedded run) and prints none of the "ignored in leader mode" notices,
     /// because the embedded run applies those flags. A sandbox refusal still fails it, with no notice either.
     #[test]
@@ -3954,7 +4023,7 @@ mod tests {
         }
     }
 
-    /// P181 (Grok r3, tracing): tracing-subscriber 0.3.23 escapes ESC, BEL and C1 in a field value and a message, and
+    /// P181 (tracing): tracing-subscriber 0.3.23 escapes ESC, BEL and C1 in a field value and a message, and
     /// the layer's record filter removes what it leaves (CR, LF inside the record, bidi, line separators). Asserts on
     /// the bytes written.
     #[test]
@@ -4385,6 +4454,39 @@ mod tests {
             assert_eq!(plan(&argv, false), UpdateSandbox::Apply, "{argv:?}");
             assert_eq!(plan(&argv, true), UpdateSandbox::Apply, "{argv:?}");
         }
+    }
+    /// Sign-in and sign-out write `auth.json` under the Fuigo home, which strict and minimal make read-only: they run
+    /// unconfined, like `update`.
+    #[test]
+    fn login_and_logout_run_unconfined() {
+        let plan = |argv: &[&str], inside_bwrap: bool| {
+            let args = PagerArgs::try_parse_from(argv).unwrap();
+            update_sandbox_plan(args.command.as_ref(), inside_bwrap)
+        };
+        for argv in [
+            vec!["fuigo", "login"],
+            vec!["fuigo", "login", "--status"],
+            vec!["fuigo", "logout"],
+        ] {
+            assert_eq!(plan(&argv, false), UpdateSandbox::Skip, "{argv:?}");
+            assert_eq!(plan(&argv, true), UpdateSandbox::Skip, "{argv:?}");
+        }
+    }
+    /// `fuigo completions` (run from shell rc files) answers before the Fuigo home is created or any doc is extracted.
+    #[test]
+    fn completions_dispatch_precedes_home_setup() {
+        let src = include_str!("main.rs");
+        let body = &src[src.find("\nfn main() {").expect("fn main")..];
+        let dispatch = body
+            .find("dispatch_completions_if_requested(&args)")
+            .expect("main dispatches completions early");
+        let home = body
+            .find("let _ = fuigo_config::fuigo_home();")
+            .expect("main creates the home");
+        let docs = body
+            .find("extract_user_guide_docs(")
+            .expect("main extracts docs");
+        assert!(dispatch < home && dispatch < docs);
     }
     #[test]
     fn utility_commands_skip_managed_policy_heal() {
@@ -5621,7 +5723,7 @@ mod trust_record_sink_wiring {
         );
     }
 
-    /// P195 (K26, Grok r1): the open-file refusal precedes the requirements gate on BOTH paths: in `main` the raise and the
+    /// P195 (K26): the open-file refusal precedes the requirements gate on BOTH paths: in `main` the raise and the
     /// refuse come before the subscription dispatch and before `main`'s own `validate_requirements_or_exit()`; the
     /// subscription dispatch (which validates) is only called after them. A source check, like the ones around it.
     #[test]
@@ -5669,7 +5771,7 @@ mod trust_record_sink_wiring {
         assert_eq!(refusal["id"], 7);
         assert_eq!(refusal["error"]["code"], -32602);
         assert_eq!(refusal["error"]["data"]["policy_error"], "route_refused");
-        // Astra r1 #2: keys (and `_meta`, and the method) spelled with JSON escapes are the same keys once decoded.
+        // Keys (and `_meta`, and the method) spelled with JSON escapes are the same keys once decoded.
         for escaped in [
             r#"{"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":"/x","mcpServers":[],"_meta":{"fuigo\/permissionPolicyPath":"/p.toml","fuigo\/permissionPolicySha256":"ab"}}}"#,
             r#"{"jsonrpc":"2.0","id":9,"method":"session/load","params":{"sessionId":"s","_meta":{"fuigo\u002fpermissionPolicySha256":"ab"}}}"#,

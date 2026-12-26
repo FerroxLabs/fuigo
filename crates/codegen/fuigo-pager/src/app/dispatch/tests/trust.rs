@@ -114,7 +114,7 @@ fn f11_trust_revoke_other_folder_keeps_screens_and_toasts() {
     );
 }
 
-/// Fable r1 M1: a confirm takes `y` only; `Enter` (and `Y`) cancel it, as the screen and the docs say.
+/// A confirm takes `y` only; `Enter` (and `Y`) cancel it, as the screen and the docs say.
 #[test]
 fn r1m1_enter_does_not_confirm_a_grant() {
     for key in [KeyCode::Enter, KeyCode::Char('Y')] {
@@ -140,7 +140,7 @@ fn r1m1_enter_does_not_confirm_a_grant() {
     }
 }
 
-/// Fable r1 M2: when the "no" for another folder cannot be saved, the toast says the folder is still trusted (the
+/// When the "no" for another folder cannot be saved, the toast says the folder is still trusted (the
 /// agent and new sessions decide from the store), and keeps the error.
 #[test]
 fn r1m2_an_unsaved_decline_says_the_folder_is_still_trusted() {

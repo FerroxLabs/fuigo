@@ -499,7 +499,7 @@ mod tests {
         );
     }
 
-    /// g5a (Fable r4): the static zsh replay applies the zsh guard: shadows, `TRAP*` and hook functions are disabled,
+    /// g5a: the static zsh replay applies the zsh guard: shadows, `TRAP*` and hook functions are disabled,
     /// and a restored `EQUALS` is off.
     #[tokio::test]
     async fn u35_static_replay_drops_shadows_and_hooks_zsh() {

@@ -3592,7 +3592,7 @@ fn mouse_reporting_toggle_off_sticky_persists_after_transient_toast() {
     reset_mouse_capture_enabled(true);
 }
 
-/// P152 (Astra r1 #1): with nothing configured the previous value is the effective default, allow once. A failed write
+/// P152: with nothing configured the previous value is the effective default, allow once. A failed write
 /// rolls back to it (never to always-approve), and choosing always-approve from the unset state is a real change.
 #[test]
 fn p152_default_selected_permission_rollback_is_the_safe_default() {

@@ -261,7 +261,7 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
                 agent.retire_send_now_painted_block(pid);
             }
 
-            // R-6: a send-now sent at a stale `expected_version` no-ops shell-side; the row returns still queued at a higher version
+            // A send-now sent at a stale `expected_version` no-ops shell-side; the row returns still queued at a higher version
             // Retire the painted block and say so (an edited send-now legitimately bumps the version by one)
             agent
                 .send_now_sent_versions

@@ -2955,20 +2955,23 @@ fn session_picker_entry_maps_to_dormant_roster_row() {
 #[test]
 fn rewind_execute_params_carry_the_scope_and_force() {
     use crate::views::rewind::RewindScope;
-    let params = rewind_execute_params("sess-1", 3, RewindScope::All, false, &[]);
+    let params = rewind_execute_params("sess-1", 3, RewindScope::All, false, &[], &[]);
     assert_eq!(params["sessionId"], "sess-1");
     assert_eq!(params["targetPromptIndex"], 3);
     assert_eq!(params["force"], false);
     assert_eq!(params["mode"], "all");
     assert!(params.get("approvedConflicts").is_none());
-    let params = rewind_execute_params("sess-1", 3, RewindScope::ConversationOnly, true, &[]);
+    assert!(params.get("keepConflicts").is_none());
+    let params = rewind_execute_params("sess-1", 3, RewindScope::ConversationOnly, true, &[], &[]);
     assert_eq!(params["force"], true);
     assert_eq!(params["mode"], "conversation_only");
     assert_eq!(params["approvedConflicts"], serde_json::json!([]));
     let approved = ["b.txt".to_owned()];
-    let params = rewind_execute_params("sess-1", 3, RewindScope::FilesOnly, true, &approved);
+    let keep = ["c.txt".to_owned()];
+    let params = rewind_execute_params("sess-1", 3, RewindScope::FilesOnly, true, &approved, &keep);
     assert_eq!(params["mode"], "files_only");
     assert_eq!(params["approvedConflicts"], serde_json::json!(["b.txt"]));
+    assert_eq!(params["keepConflicts"], serde_json::json!(["c.txt"]));
 }
 
 #[tokio::test]
@@ -3134,13 +3137,13 @@ fn format_acp_error_disk_full_verdict_outranks_scrubbed_text() {
 fn session_info_fields_show_the_sandbox_warning_only_when_given() {
     let info = make_session_info("auto", None, 1000, 10000);
     let warning = fuigo_sandbox::unavailable_warning_for("workspace", true).unwrap();
-    let with = session_info_fields_with_sandbox_warning(&info, None, false, Some(&warning));
+    let with = session_info_fields_with_sandbox_warning(&info, None, false, "OAuth", false, Some(&warning));
     let line = with.iter().find(|f| f.label == "Sandbox warning").expect("warning line");
     assert_eq!(line.value, warning);
-    let without = session_info_fields_with_sandbox_warning(&info, None, false, None);
+    let without = session_info_fields_with_sandbox_warning(&info, None, false, "OAuth", false, None);
     assert!(without.iter().all(|f| f.label != "Sandbox warning"));
     let off = fuigo_sandbox::unavailable_warning_for("off", true);
-    let none = session_info_fields_with_sandbox_warning(&info, None, false, off.as_deref());
+    let none = session_info_fields_with_sandbox_warning(&info, None, false, "OAuth", false, off.as_deref());
     assert!(none.iter().all(|f| f.label != "Sandbox warning"));
 }
 /// 1.0.30 P30-DIRECT: a `/resume` pick of a session that is open in another window shows the agent's refusal whole in the
@@ -3229,7 +3232,7 @@ async fn u42_p7_resume_title_reads_only_the_one_session() {
     assert_eq!(got, None, "a missing summary is no title, not an error and not a scan");
 }
 
-/// F3-SNAP-14 (R-93): a load asks the shell to restore the session's stored mode unless a permission flag was given on
+/// A load asks the shell to restore the session's stored mode unless a permission flag was given on
 /// the command line or the session is chat; the pager never reads the mode itself. It takes the mode only from what the
 /// shell reports it applied (nothing reported, as for a foreign attach: nothing taken).
 #[test]
@@ -3254,7 +3257,7 @@ fn load_asks_the_shell_for_the_stored_mode_unless_cli_flag() {
     assert_eq!(reported_permission_mode(None), None, "nothing reported: nothing taken");
 }
 
-/// R-112: the window state a test's mode change replaced (it rides through to the rollback unchanged).
+/// The window state a test's mode change replaced (it rides through to the rollback unchanged).
 const TEST_BEFORE: crate::app::actions::PermissionModeSnapshot = crate::app::actions::PermissionModeSnapshot {
     tab: crate::app::agent::AgentId(0),
     tab_restored: false,
@@ -3262,3 +3265,80 @@ const TEST_BEFORE: crate::app::actions::PermissionModeSnapshot = crate::app::act
     window_mode: Some("ask"),
     request: 0,
 };
+
+#[test]
+fn session_info_text_shows_the_command_network_setting() {
+    let info = make_session_info("auto", None, 1000, 10000);
+    let text = format_session_info(&info, None, false, false, false);
+    assert!(text.contains("Command network:"), "{text}");
+}
+
+#[test]
+fn session_info_fields_carry_login_method_and_command_network() {
+    let info = make_session_info("auto", None, 1000, 10000);
+    let value = |fields: &[SessionInfoField], label: &str| {
+        fields.iter().find(|f| f.label == label).map(|f| f.value.clone())
+    };
+    let open = session_info_fields_with_sandbox_warning(&info, None, false, "API key", false, None);
+    assert_eq!(value(&open, "Auth method").as_deref(), Some("API key"));
+    assert_eq!(value(&open, "Command network").as_deref(), Some("not restricted"));
+    let shut = session_info_fields_with_sandbox_warning(&info, None, false, "OAuth", true, None);
+    assert_eq!(value(&shut, "Command network").as_deref(), Some("restricted by sandbox"));
+}
+
+/// The rewind points request and the dry-run preview give up after their deadline when the agent never answers, so
+/// /rewind cannot spin forever.
+#[tokio::test(start_paused = true)]
+async fn rewind_points_and_preview_requests_have_a_deadline() {
+    use crate::views::rewind::RewindScope;
+    let agent_id = crate::app::agent::AgentId(0);
+    for effect in [
+        Effect::FetchRewindPoints {
+            agent_id,
+            session_id: acp::SessionId::new("s"),
+        },
+        Effect::RewindExecute {
+            agent_id,
+            session_id: acp::SessionId::new("s"),
+            target_prompt_index: 1,
+            mode: RewindScope::All,
+            force: false,
+            approved: vec![],
+            keep: vec![],
+        },
+    ] {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = JoinSet::new();
+        execute(effect, &mut tasks, &tx, Path::new("."), &SessionFlags::default(), &progress_tx);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3600), tasks.join_next())
+            .await
+            .expect("the request gives up by its deadline")
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                result,
+                TaskResult::RewindPointsFailed { .. } | TaskResult::RewindExecuteFailed { .. }
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+/// Two quick `/vim-mode` changes: the later one is what ends up on disk.
+#[tokio::test]
+async fn two_quick_vim_mode_writes_keep_the_later_value() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = setup_fuigo_home_in_tempdir();
+    let mut tasks = tokio::task::JoinSet::new();
+    for value in ["all", "off", "all", "nav"] {
+        persist_keys_vim(&mut tasks, value);
+    }
+    while tasks.join_next().await.is_some() {}
+    let saved = std::fs::read_to_string(home.path().join(fuigo_config::USER_CONFIG_FILENAME))
+        .expect("config written");
+    assert!(saved.contains(r#"vim = "nav""#), "{saved}");
+}

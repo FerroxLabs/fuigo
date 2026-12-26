@@ -12,11 +12,22 @@ fn execute_hook(
     session_id: Option<&str>,
     timeout: Duration,
 ) {
-    let mut cmd = Command::new("sh");
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(command);
+        cmd
+    };
+    // Windows: the hardened resolver, never a bare `sh` or `cmd` found on PATH.
+    #[cfg(not(unix))]
+    let mut cmd = {
+        let inv = fuigo_config::shell::shell_command_argv(command);
+        let mut cmd = Command::new(inv.program);
+        cmd.args(inv.args).envs(inv.env);
+        cmd
+    };
     fuigo_tty_utils::remove_fuigo_owned_secrets(&mut cmd);
-    cmd.arg("-c")
-        .arg(command)
-        .env("FUIGO_EVENT", event_str)
+    cmd.env("FUIGO_EVENT", event_str)
         .env("FUIGO_MESSAGE", message)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

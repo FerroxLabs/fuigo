@@ -250,6 +250,11 @@ impl PromptContext {
     pub fn render_with_renderer(&self, renderer: &TemplateRenderer) -> Option<String> {
         let placeholders = self.placeholders();
         let render = |template: &str| renderer.render_with_extra(template, &placeholders).ok();
+        let render_body = |body: &str| {
+            renderer
+                .render_user_text(body, &placeholders)
+                .unwrap_or_else(|| body.to_string())
+        };
         let prompt = match self.prompt_mode {
             PromptMode::Extend => {
                 let decrypted;
@@ -271,11 +276,11 @@ impl PromptContext {
                 let mut prompt = render(base)?;
                 if let Some(body) = &self.prompt_body {
                     prompt.push_str("\n\n");
-                    prompt.push_str(&render(body).unwrap_or_else(|| body.clone()));
+                    prompt.push_str(&render_body(body));
                 }
                 prompt
             }
-            PromptMode::Full => render(self.prompt_body.as_deref().unwrap_or(""))?,
+            PromptMode::Full => render_body(self.prompt_body.as_deref().unwrap_or("")),
         };
         Some(prompt)
     }
@@ -1011,5 +1016,25 @@ mod tests {
             !ctx.persona_summaries.is_empty(),
             "primary must keep persona summaries"
         );
+    }
+
+    #[test]
+    fn a_literal_expression_in_a_custom_body_is_kept_verbatim() {
+        let renderer = TemplateRenderer::new(Default::default(), Default::default());
+        for body in ["name: ${{ name }}", "run ${{ matrix.os }}", "${{ a && b }}"] {
+            for mode in [PromptMode::Full, PromptMode::Extend] {
+                let mut ctx = test_context();
+                ctx.prompt_mode = mode;
+                ctx.prompt_body = Some(body.to_string());
+                let prompt = ctx.render_with_renderer(&renderer).expect(body);
+                assert!(prompt.ends_with(body), "{body}");
+            }
+        }
+        // Known names still render, including a tool this session lacks.
+        let mut ctx = test_context();
+        ctx.prompt_mode = PromptMode::Full;
+        ctx.os_name = Some("plan9".to_string());
+        ctx.prompt_body = Some("on ${{ os_name }}${{ tools.by_kind.read }}".to_string());
+        assert_eq!(ctx.render_with_renderer(&renderer).unwrap(), "on plan9");
     }
 }

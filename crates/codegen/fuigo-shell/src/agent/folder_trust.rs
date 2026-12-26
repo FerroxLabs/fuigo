@@ -292,7 +292,7 @@ pub(crate) fn project_scoped_mcp_names(cwd: &Path) -> HashSet<String> {
     names
 }
 
-/// The servers of `servers` that may be installed now (R-435). A list is merged before waits (the approvals store, the
+/// The servers of `servers` that may be installed now. A list is merged before waits (the approvals store, the
 /// command queue), and an untrust can land in between: the servers the folder declares are judged again here, on the
 /// verdict of the install. A list without one reads no verdict.
 pub(crate) fn installable_mcp_servers(

@@ -46,10 +46,13 @@ use crate::util::subprocess::git_bin;
 /// Max wall-clock for git commands during evidence capture.
 const DIFF_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// Build a `tokio::process::Command` for `git` in `cwd` with `kill_on_drop(true)` so a `tokio::time::timeout` firing reaps the child instead of orphaning it.
+/// Build a `tokio::process::Command` for `git <verb>` in `cwd` with `kill_on_drop(true)` so a `tokio::time::timeout` firing reaps the child instead of orphaning it.
 /// Judged on `cwd` (u35 t1): in a folder the user has not trusted, no git starts and every capture reads as unavailable.
-fn evidence_git(cwd: &Path) -> io::Result<Command> {
-    let mut cmd = Command::from(fuigo_tty_utils::git_command_in(cwd)?);
+fn evidence_git(cwd: &Path, verb: &str) -> io::Result<Command> {
+    let mut cmd = Command::from(fuigo_workspace::file_system::git_command_pinned(
+        cwd,
+        &[verb],
+    )?);
     cmd.kill_on_drop(true);
     Ok(cmd)
 }
@@ -345,13 +348,10 @@ async fn finish_git_capture(raw: String, workspace_root: &Path) -> CapturedChang
 /// The output is NUL-separated so non-ASCII / special filenames arrive verbatim instead of octal-escaped-and-quoted.
 /// Best-effort: any failure returns an empty list (the diff itself is still usable).
 async fn git_untracked_files(workspace_root: &Path) -> Vec<String> {
-    let Ok(mut cmd) = evidence_git(workspace_root) else {
+    let Ok(mut cmd) = evidence_git(workspace_root, "ls-files") else {
         return Vec::new();
     };
-    cmd.arg("ls-files")
-        .arg("--others")
-        .arg("--exclude-standard")
-        .arg("-z");
+    cmd.arg("--others").arg("--exclude-standard").arg("-z");
     let output = match tokio::time::timeout(DIFF_COMMAND_TIMEOUT, cmd.output()).await {
         Ok(Ok(o)) if o.status.success() => o,
         Ok(Ok(o)) => {
@@ -404,11 +404,10 @@ pub(crate) async fn capture_plan_changes(
             current_path,
         ),
     };
-    let Ok(mut cmd) = evidence_git(cmd_cwd) else {
+    let Ok(mut cmd) = evidence_git(cmd_cwd, "diff") else {
         return None;
     };
-    cmd.arg("diff")
-        .arg("--no-index")
+    cmd.arg("--no-index")
         .arg("--no-prefix")
         .arg(baseline_arg)
         .arg(current_arg);
@@ -448,9 +447,9 @@ async fn run_git_diff_against_baseline(
     baseline: &str,
     workspace_root: &Path,
 ) -> Result<String, ChangesCaptureError> {
-    let mut cmd = evidence_git(workspace_root)
+    let mut cmd = evidence_git(workspace_root, "diff")
         .map_err(|e| ChangesCaptureError::DiffCommandFailed(e.to_string()))?;
-    cmd.arg("diff").arg(baseline);
+    cmd.arg(baseline);
     let output = match tokio::time::timeout(DIFF_COMMAND_TIMEOUT, cmd.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(err)) => return Err(ChangesCaptureError::DiffCommandFailed(err.to_string())),
@@ -490,13 +489,13 @@ async fn lazy_git_baseline_diff(
     // If `oldest` has a parent, diff `parent..HEAD`
     // Otherwise the oldest IS the initial commit; diff against the empty-tree SHA as a synthetic parent
     // `git diff --root HEAD` does not include the initial commit's additions
-    let mut cmd = evidence_git(workspace_root)
+    let mut cmd = evidence_git(workspace_root, "diff")
         .map_err(|e| ChangesCaptureError::DiffCommandFailed(e.to_string()))?;
     if git_has_parent(workspace_root, &oldest).await {
-        cmd.arg("diff").arg(format!("{oldest}^..{head}"));
+        cmd.arg(format!("{oldest}^..{head}"));
     } else {
         let empty_tree = derive_empty_tree_sha(workspace_root).await;
-        cmd.arg("diff").arg(format!("{empty_tree}..{head}"));
+        cmd.arg(format!("{empty_tree}..{head}"));
     }
 
     let output = match tokio::time::timeout(DIFF_COMMAND_TIMEOUT, cmd.output()).await {
@@ -541,9 +540,8 @@ async fn derive_empty_tree_sha(workspace_root: &Path) -> &'static str {
 /// Returns `None` on any failure so the caller falls back to the SHA-1 constant.
 async fn run_hash_object_tree(workspace_root: &Path) -> Option<String> {
     use std::process::Stdio;
-    let mut cmd = evidence_git(workspace_root).ok()?;
-    cmd.arg("hash-object")
-        .arg("-t")
+    let mut cmd = evidence_git(workspace_root, "hash-object").ok()?;
+    cmd.arg("-t")
         .arg("tree")
         .arg("--stdin")
         .stdin(Stdio::null());
@@ -578,8 +576,8 @@ async fn run_hash_object_tree(workspace_root: &Path) -> Option<String> {
 /// Returns `None` for any failure (workspace is not a git repo, git unavailable, timeout).
 /// Mirrors `goal_classifier::capture_git_baseline` but with a shorter budget so the lazy retry adds at most ~1s to the runner's wall clock.
 async fn git_rev_parse_head(workspace_root: &Path) -> Option<String> {
-    let mut cmd = evidence_git(workspace_root).ok()?;
-    cmd.arg("rev-parse").arg("HEAD");
+    let mut cmd = evidence_git(workspace_root, "rev-parse").ok()?;
+    cmd.arg("HEAD");
     let output = match tokio::time::timeout(Duration::from_secs(1), cmd.output()).await {
         Ok(Ok(o)) => o,
         Ok(Err(err)) => {
@@ -605,9 +603,8 @@ async fn git_rev_parse_head(workspace_root: &Path) -> Option<String> {
 
 /// `git log --since=<ts> --reverse --format=%H`; the first line if any.
 async fn git_oldest_commit_since(workspace_root: &Path, since_unix: i64) -> Option<String> {
-    let mut cmd = evidence_git(workspace_root).ok()?;
-    cmd.arg("log")
-        .arg(format!("--since={since_unix}"))
+    let mut cmd = evidence_git(workspace_root, "log").ok()?;
+    cmd.arg(format!("--since={since_unix}"))
         .arg("--reverse")
         .arg("--format=%H");
     let output = match tokio::time::timeout(DIFF_COMMAND_TIMEOUT, cmd.output()).await {
@@ -637,10 +634,10 @@ async fn git_oldest_commit_since(workspace_root: &Path, since_unix: i64) -> Opti
 }
 
 async fn git_has_parent(workspace_root: &Path, commit: &str) -> bool {
-    let Ok(mut cmd) = evidence_git(workspace_root) else {
+    let Ok(mut cmd) = evidence_git(workspace_root, "rev-parse") else {
         return false;
     };
-    cmd.arg("rev-parse").arg(format!("{commit}^"));
+    cmd.arg(format!("{commit}^"));
     match tokio::time::timeout(Duration::from_secs(1), cmd.output()).await {
         Ok(Ok(o)) => o.status.success(),
         Ok(Err(err)) => {
@@ -1009,7 +1006,7 @@ pub(crate) fn sanitize_final_response(text: &str) -> Cow<'_, str> {
     reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
 )]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fuigo_sampling_types::{AssistantItem, UserItem};
 
@@ -2009,5 +2006,78 @@ mod tests {
             captured.diff.contains("untracked file(s)"),
             "patch must carry the untracked-files note",
         );
+    }
+
+    /// Make `repo` a repository whose config names an fsmonitor, an external diff and a textconv program. Each leaves a file
+    /// in the returned folder, and plain git is shown to run all three.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: writes fixtures into a test-owned temp dir; no product session writer runs there"
+    )]
+    #[cfg(unix)]
+    pub(crate) fn repo_naming_programs(repo: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ran = repo.join(".git/ran");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("b.doc"), "one\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.doc diff=doc\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        std::fs::create_dir(&ran).unwrap();
+        for (key, name, code) in [
+            // 1: "ask me nothing", so git looks at every file itself
+            ("core.fsmonitor", "fsmonitor", 1),
+            ("diff.external", "external", 0),
+            ("diff.doc.textconv", "textconv", 0),
+        ] {
+            let program = repo.join(".git").join(name);
+            let text = format!(
+                "#!/bin/sh\ntouch '{}'\nexit {code}\n",
+                ran.join(name).display()
+            );
+            std::fs::write(&program, text).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            git(&["config", key, program.to_str().unwrap()]);
+        }
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        std::fs::write(repo.join("b.doc"), "two\n").unwrap();
+        git(&["diff"]);
+        git(&["diff", "--no-ext-diff"]);
+        for name in ["fsmonitor", "external", "textconv"] {
+            std::fs::remove_file(ran.join(name)).expect(name);
+        }
+        ran
+    }
+
+    /// The diff the evidence is made of.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn head_diff(repo: &std::path::Path) -> Option<String> {
+        run_git_diff_against_baseline("HEAD", repo).await.ok()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn evidence_starts_no_program_a_repository_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ran = repo_naming_programs(tmp.path());
+        crate::agent::folder_trust::record_for_test(tmp.path(), true);
+        let diff = run_git_diff_against_baseline("HEAD", tmp.path())
+            .await
+            .unwrap();
+        let untracked = git_untracked_files(tmp.path()).await;
+        let ran: Vec<_> = std::fs::read_dir(ran).unwrap().flatten().collect();
+        assert!(ran.is_empty(), "{ran:?}");
+        assert_eq!(diff.matches("-one\n+two").count(), 2, "{diff}");
+        assert!(untracked.is_empty(), "{untracked:?}");
     }
 }

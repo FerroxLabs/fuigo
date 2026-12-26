@@ -71,15 +71,27 @@ fn is_base64_byte(b: u8) -> bool {
 
 /// Scan a base64 payload starting at `start`, returning the exclusive end.
 ///
-/// Admits a greedy core run plus any number of `\r?\n[ \t]*<base64>+`
-/// continuation chunks, so line-wrapped output round-trips byte-equal. A
-/// chunk ending in `=` (real base64 padding) ends the scan. The scan is
-/// also bounded by `end_cap` (the next URI prefix) so adjacent data URIs
-/// do not bleed into each other.
+/// Admits a greedy core run (the first line) plus `\r?\n[ \t]*<base64>+` continuation
+/// lines, so line-wrapped output (Python `base64.encodebytes`, OpenSSL, Perl
+/// `MIME::Base64`) round-trips byte-equal. A payload only continues over a line
+/// break when it really is wrapped:
 ///
-/// Trade-off: pure base64-alphabet prose on the line after a payload IS
-/// absorbed; the downstream integrity check in
-/// `image_normalize::normalize_one` rejects the resulting corrupt image.
+/// - the first line is at most [`MIN_PAYLOAD_LEN`] chars (wrapping producers use
+///   64 to 76; an unwrapped picture is one long line and never continues);
+/// - every line that has another after it is as long as the first line; a line of
+///   another length may only be the last one, and must be shorter;
+/// - that shorter last line must end its line: a line break, the end, or a char
+///   that is neither space nor word char follows it. A word followed by a space
+///   or punctuation, like `line 00000 ...`, is text.
+///
+/// A chunk ending in `=` (real base64 padding) ends the scan. The scan is also
+/// bounded by `end_cap` (the next URI prefix) so adjacent data URIs do not bleed
+/// into each other.
+///
+/// Trade-off: a word alone on its line right after a wrapped payload whose last
+/// line was full, and that has the look of a short last line (a line break or the
+/// end follows), is still taken as the payload's tail; the downstream integrity
+/// check in `image_normalize::normalize_one` rejects the resulting corrupt image.
 fn scan_payload_end(text: &str, start: usize, end_cap: usize) -> usize {
     let bytes = text.as_bytes();
     let cap = end_cap.min(bytes.len());
@@ -87,7 +99,8 @@ fn scan_payload_end(text: &str, start: usize, end_cap: usize) -> usize {
     while i < cap && is_base64_byte(bytes[i]) {
         i += 1;
     }
-    if i > start && bytes[i - 1] == b'=' {
+    let first_len = i - start;
+    if first_len == 0 || first_len > MIN_PAYLOAD_LEN || bytes[i - 1] == b'=' {
         return i;
     }
     loop {
@@ -107,11 +120,16 @@ fn scan_payload_end(text: &str, start: usize, end_cap: usize) -> usize {
             p += 1;
         }
         let chunk_len = p - chunk_start;
-        if chunk_len == 0 {
+        if chunk_len == 0 || chunk_len > first_len {
+            break;
+        }
+        let full = chunk_len == first_len;
+        // A shorter chunk is the last line: it must end its line, or it is the start of ordinary text.
+        if !full && p < cap && (matches!(bytes[p], b' ' | b'\t' | b'_') || !bytes[p].is_ascii()) {
             break;
         }
         i = p;
-        if bytes[p - 1] == b'=' {
+        if !full || bytes[p - 1] == b'=' {
             break;
         }
     }
@@ -700,18 +718,120 @@ mod tests {
         assert!(!result.text.contains(&huge));
     }
 
-    /// Trade-off pin: pure-alphanumeric prose immediately after a `\n`
-    /// (no other terminator) IS absorbed; downstream integrity check
-    /// then rejects the resulting corrupt image.
+    /// An unwrapped payload (first line over `MIN_PAYLOAD_LEN`) never continues over a line break, so alphanumeric
+    /// prose on the next line stays text. This pinned the opposite (the prose was absorbed) before.
     #[test]
-    fn prose_after_newline_is_absorbed_then_trimmed() {
+    fn prose_after_an_unwrapped_payload_stays_text() {
         let p = payload(2000);
         let input = format!("data:image/png;base64,{p}\nComments: ok");
         let result = extract_base64_images(input);
         assert_eq!(result.images.len(), 1);
-        // 2000 + 8 ("Comments") = 2008 (mod 4 == 0). ": ok" stays in text.
-        assert_eq!(result.images[0].data.len(), 2008);
-        assert!(result.text.contains(": ok"));
+        assert_eq!(result.images[0].data.len(), 2000);
+        assert!(result.text.contains("Comments: ok"));
+    }
+
+    /// Picture-like payload: base64 alphabet without padding, `n` chars (a multiple of 4), distinct per `seed`.
+    fn picture(n: usize, seed: u32) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                A[(x >> 16) as usize % 64] as char
+            })
+            .collect()
+    }
+
+    fn wrapped(s: &str, width: usize) -> String {
+        s.as_bytes()
+            .chunks(width)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// An unwrapped picture followed by `after` on the next line: the picture is whole, the text is whole.
+    fn assert_text_after_picture_kept(after: &str) {
+        let p = picture(2000, 1);
+        let result = extract_base64_images(format!("data:image/png;base64,{p}\n{after}"));
+        assert_eq!(result.images.len(), 1);
+        assert_eq!(result.images[0].data, p, "picture must be byte-equal");
+        assert_eq!(result.text, format!("{IMAGE_CONTENT_PLACEHOLDER}\n{after}"));
+    }
+
+    #[test]
+    fn text_after_a_picture_keeps_its_first_chars() {
+        assert_text_after_picture_kept("line 0 the quick brown fox");
+    }
+
+    #[test]
+    fn a_count_after_a_picture_is_kept() {
+        assert_text_after_picture_kept("7 screenshots");
+    }
+
+    #[test]
+    fn a_bare_word_line_after_an_unwrapped_picture_is_kept() {
+        assert_text_after_picture_kept("done");
+    }
+
+    #[test]
+    fn two_pictures_with_text_between_keep_both_and_the_text() {
+        let (p1, p2) = (picture(2000, 1), picture(2400, 2));
+        let input = format!(
+            "data:image/png;base64,{p1}\nline 0 between the two\ndata:image/png;base64,{p2}\n7 shots"
+        );
+        let result = extract_base64_images(input);
+        assert_eq!(result.images.len(), 2);
+        assert_eq!(result.images[0].data, p1);
+        assert_eq!(result.images[1].data, p2);
+        let ph = IMAGE_CONTENT_PLACEHOLDER;
+        assert_eq!(
+            result.text,
+            format!("{ph}\nline 0 between the two\n{ph}\n7 shots")
+        );
+    }
+
+    #[test]
+    fn prose_after_a_wrapped_payload_is_kept() {
+        let p = picture(76 * 20, 3);
+        let input = format!(
+            "data:image/png;base64,{}\nline 00000 the quick brown fox",
+            wrapped(&p, 76)
+        );
+        let result = extract_base64_images(input);
+        assert_eq!(result.images.len(), 1);
+        assert_eq!(result.images[0].data, p);
+        assert_eq!(
+            result.text,
+            format!("{IMAGE_CONTENT_PLACEHOLDER}\nline 00000 the quick brown fox")
+        );
+    }
+
+    #[test]
+    fn text_after_a_pdf_keeps_its_first_chars() {
+        for after in ["line 0 the quick brown fox", "7 screenshots"] {
+            let p = picture(2000, 4);
+            let result = extract_base64_images(format!("data:application/pdf;base64,{p}\n{after}"));
+            assert!(result.images.is_empty());
+            assert_eq!(
+                result.text,
+                format!("[PDF attachment removed \u{2014} 1 KB]\n{after}")
+            );
+        }
+    }
+
+    #[test]
+    fn prose_after_a_wrapped_pdf_is_kept() {
+        let p = picture(76 * 20, 5);
+        let input = format!(
+            "data:application/pdf;base64,{}\nline 00000 the quick",
+            wrapped(&p, 76)
+        );
+        let result = extract_base64_images(input);
+        assert_eq!(
+            result.text,
+            "[PDF attachment removed \u{2014} 1 KB]\nline 00000 the quick"
+        );
     }
 
     #[test]

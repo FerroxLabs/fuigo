@@ -1150,7 +1150,7 @@ fn subagents_max_depth_floor_split_and_explicit_values_hold_at_every_tier() {
         );
     }
 }
-/// F1/E (R-3): the per-agent spawn budget defaults to 8; env beats TOML; a bad or negative value falls through.
+/// F1/E: the per-agent spawn budget defaults to 8; env beats TOML; a bad or negative value falls through.
 #[test]
 fn subagents_max_spawns_resolves_env_over_toml_over_default() {
     let resolve = SubagentsConfig::resolve_max_spawns;
@@ -1159,7 +1159,7 @@ fn subagents_max_spawns_resolves_env_over_toml_over_default() {
     assert_eq!(resolve(None, Some(3)), 3);
     assert_eq!(resolve(Some("5"), Some(3)), 5);
     assert_eq!(resolve(Some("nope"), Some(3)), 3);
-    // R-18 (g): a negative value is rejected with a warning and the default applies.
+    // A negative value is rejected with a warning and the default applies.
     assert_eq!(resolve(Some("-1"), None), 8);
     assert_eq!(resolve(None, Some(-3)), 8);
 }
@@ -1541,7 +1541,7 @@ fn managed_mcps_interactive_default_enabled() {
         None,
         || {
             let empty = toml::Value::Table(toml::map::Map::new());
-            let cfg = ManagedMcpsConfig::resolve(&empty, None, false);
+            let cfg = ManagedMcpsConfig::resolve(&empty, None, false, None);
             assert!(cfg.enabled);
         },
     );
@@ -1554,7 +1554,7 @@ fn managed_mcps_headless_default_disabled() {
         None,
         || {
             let empty = toml::Value::Table(toml::map::Map::new());
-            let cfg = ManagedMcpsConfig::resolve(&empty, None, true);
+            let cfg = ManagedMcpsConfig::resolve(&empty, None, true, None);
             assert!(!cfg.enabled);
         },
     );
@@ -1567,7 +1567,7 @@ fn managed_mcp_gateway_tools_default_disabled() {
         None,
         || {
             let empty = toml::Value::Table(toml::map::Map::new());
-            let cfg = ManagedMcpsConfig::resolve(&empty, None, false);
+            let cfg = ManagedMcpsConfig::resolve(&empty, None, false, None);
             assert!(!cfg.gateway_tools_enabled);
         },
     );
@@ -1590,7 +1590,7 @@ fn managed_mcp_gateway_tools_require_managed_master() {
                 managed_mcps_enabled: Some(false),
                 ..Default::default()
             };
-            let cfg = ManagedMcpsConfig::resolve(&config, Some(&remote), true);
+            let cfg = ManagedMcpsConfig::resolve(&config, Some(&remote), true, None);
             assert!(!cfg.enabled);
             assert!(!cfg.gateway_tools_enabled);
         },
@@ -1608,7 +1608,7 @@ fn managed_mcp_gateway_tools_remote_enabled() {
                 managed_mcp_gateway_tools_enabled: Some(true),
                 ..Default::default()
             };
-            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false);
+            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false, None);
             assert!(cfg.gateway_tools_enabled);
         },
     );
@@ -1625,7 +1625,7 @@ fn managed_mcp_gateway_tools_env_overrides_remote() {
                 managed_mcp_gateway_tools_enabled: Some(true),
                 ..Default::default()
             };
-            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false);
+            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false, None);
             assert!(!cfg.gateway_tools_enabled);
         },
     );
@@ -1642,7 +1642,7 @@ fn managed_mcp_gateway_tools_env_on_overrides_remote_off() {
                 managed_mcp_gateway_tools_enabled: Some(false),
                 ..Default::default()
             };
-            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false);
+            let cfg = ManagedMcpsConfig::resolve(&empty, Some(&remote), false, None);
             assert!(cfg.gateway_tools_enabled);
         },
     );
@@ -1662,7 +1662,7 @@ fn managed_mcp_gateway_tools_enabled_with_managed_master() {
                 "#,
                 )
                 .unwrap();
-            let cfg = ManagedMcpsConfig::resolve(&config, None, false);
+            let cfg = ManagedMcpsConfig::resolve(&config, None, false, None);
             assert!(cfg.enabled);
             assert!(cfg.gateway_tools_enabled);
         },
@@ -3886,7 +3886,7 @@ fn resolve_effective_plugins_config_gates_project_paths_on_folder_trust() {
         );
     fuigo_workspace::folder_trust::grant_folder_trust(cwd);
     let trusted = resolve_effective_plugins_config(cwd);
-    // m5 (Astra r4 High): merged as PROJECT paths (provenance kept, resolved against the folder owning the config),
+    // m5: merged as PROJECT paths (provenance kept, resolved against the folder owning the config),
     // never into the user's own `paths`.
     assert!(
             !trusted.paths.contains(&proj_path)
@@ -3983,7 +3983,7 @@ fn discover_plugins_excludes_untrusted_configpath_plugin_end_to_end() {
             "trusted folder must DISCOVER the merged ConfigPath plugin"
         );
 }
-/// m5 (Astra r4 High): a trusted repository's `[plugins].paths` naming a plugin OUTSIDE the repository (here under
+/// m5: a trusted repository's `[plugins].paths` naming a plugin OUTSIDE the repository (here under
 /// the user's home, where a user `[plugins].paths` entry would be auto-trusted and auto-enabled) is not loaded; one
 /// inside the repository is discovered as a PROJECT plugin: not auto-enabled.
 #[test]
@@ -4171,7 +4171,7 @@ fn model_overrides_record_which_helpers_the_user_chose() {
         );
     });
 }
-/// P90 F6 (Astra r1 H3): a helper a remote campaign patched into the effective config is not
+/// P90 F6: a helper a remote campaign patched into the effective config is not
 /// the user's choice; only the campaign-free config files decide.
 #[test]
 fn campaign_patched_helper_models_are_not_explicit() {
@@ -4291,7 +4291,7 @@ fn unreadable_requirements_file_fails_the_model_pin_closed() {
     }];
     let enforced = fail_closed_on_unreadable_requirements(&mut cfg, &sources);
     assert_eq!(enforced.len(), 1);
-    // Astra r2: a broken MDM layer fails the model pin closed too.
+    // A broken MDM layer fails the model pin closed too.
     let mut mdm_cfg = crate::agent::config::Config::new_from_toml_cfg(&toml::Value::Table(Default::default()))
         .unwrap();
     let mdm = vec![PolicySource {
@@ -4309,7 +4309,7 @@ fn unreadable_requirements_file_fails_the_model_pin_closed() {
     );
 }
 
-/// P169 (Astra r3): under a marketplace restriction the post-install auto-enable persists the install's own plugin id,
+/// P169: under a marketplace restriction the post-install auto-enable persists the install's own plugin id,
 /// so a same-named plugin from another source is not enabled by the name; unrestricted keeps the bare name.
 #[test]
 fn post_install_auto_enable_names_the_install_under_a_restriction() {
@@ -4405,7 +4405,7 @@ fn m5_project_roles_and_personas_linked_outside_the_project_are_not_loaded() {
     assert!(cfg.personas.contains_key("ok"), "in-project persona loads");
 }
 
-/// R-46(4): the flag with no sandbox warns once; with a sandbox, or without the flag, it never does.
+/// The flag with no sandbox warns once; with a sandbox, or without the flag, it never does.
 #[test]
 fn block_outside_without_a_sandbox_warns_once() {
     let warned = std::sync::atomic::AtomicBool::new(false);
@@ -4415,7 +4415,7 @@ fn block_outside_without_a_sandbox_warns_once() {
     assert_eq!(block_outside_without_sandbox_warning(true, false, &warned), None, "once per process");
 }
 
-/// R-52(c): the welcome banner is assembled before any session spawns, so it must not depend on spawn state.
+/// The welcome banner is assembled before any session spawns, so it must not depend on spawn state.
 /// Real startup order: banner condition first (the spawn-time once-flag is still unset), spawn's warning after.
 #[test]
 #[serial_test::serial]
@@ -4454,7 +4454,7 @@ fn w_sec_02_configured_profile_reads_off_for_disabled() {
     assert_eq!(on.to_string(), "workspace");
 }
 
-/// SEC/SANDBOX-SW (R-70(a)): only an `off` nobody chose is replaced; a chosen `off` is kept (with a warning) and any
+/// SEC/SANDBOX-SW: only an `off` nobody chose is replaced; a chosen `off` is kept (with a warning) and any
 /// other profile is kept as is.
 #[test]
 fn sw_switch_engages_only_for_the_default_off() {
@@ -4498,7 +4498,7 @@ fn sw_flag_on_profile_off_fences_outside_writes_at_the_os() {
         let workspace = base.join("repo").join("sub");
         apply_sandbox(None, None, Some(&workspace));
         assert_eq!(fuigo_sandbox::configured_profile_name(), Some("workspace"));
-        // R-90: new sessions save the pre-switch default off, not the switched workspace.
+        // New sessions save the pre-switch default off, not the switched workspace.
         assert_eq!(fuigo_sandbox::session_profile_stamp(), (Some("off"), false));
         assert!(fuigo_sandbox::is_active(), "the switched sandbox must be applied");
         std::fs::write(workspace.join("in-workspace"), "ok").expect("workspace writable");
@@ -4622,4 +4622,34 @@ fn sw_additional_directory_is_writable_under_the_switch() {
     assert!(stdout.contains("SW_EXTRA_OK"), "{stdout}");
     assert!(base.path().join("extra").join("in-extra").exists());
     assert!(!base.path().join("outside").join("escape").exists());
+}
+
+#[test]
+fn gpg_signing_is_detected_from_the_repository_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git2::Repository::init(dir.path()).unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let mut config = repo.config().unwrap();
+    config.set_bool("commit.gpgsign", false).unwrap();
+    config.set_bool("tag.gpgsign", false).unwrap();
+    assert!(!gpg_signing_configured(&sub));
+    config.set_bool("tag.gpgsign", true).unwrap();
+    assert!(gpg_signing_configured(&sub));
+    config.set_str("gpg.format", "ssh").unwrap();
+    assert!(!gpg_signing_configured(&sub));
+    config.set_str("gpg.format", "openpgp").unwrap();
+    config.set_bool("tag.gpgsign", false).unwrap();
+    config.set_bool("commit.gpgsign", true).unwrap();
+    assert!(gpg_signing_configured(&sub));
+    // Another signing program keeps nothing in ~/.gnupg
+    config.set_str("gpg.program", "gitsign").unwrap();
+    assert!(!gpg_signing_configured(&sub));
+    config.set_str("gpg.program", "/usr/local/bin/gpg2").unwrap();
+    assert!(gpg_signing_configured(&sub));
+    config.set_str("gpg.format", "x509").unwrap();
+    assert!(gpg_signing_configured(&sub));
+    config.set_str("gpg.x509.program", "gitsign").unwrap();
+    assert!(!gpg_signing_configured(&sub));
+    assert!(!gpg_signing_configured(&std::env::temp_dir().join("no-such-folder-for-gpg-check")));
 }

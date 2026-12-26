@@ -23,7 +23,7 @@ pub enum ProtectedEditReason {
     Sensitive,
     /// A pinned launch permission policy file (by identity): never editable by the agent, in any mode.
     LaunchPolicy,
-    /// R-134: a shell command changes another session's directory under `<fuigo home>/sessions/`.
+    /// A shell command changes another session's directory under `<fuigo home>/sessions/`.
     OtherSession,
 }
 
@@ -163,7 +163,7 @@ pub(crate) fn edit_target_protection(path: &Path) -> Option<ProtectedEditReason>
     })
 }
 
-/// R-46(2): the floor for a file-tool edit (Edit, Write, `apply_patch`): [`edit_target_protection`] plus a repository's
+/// The floor for a file-tool edit (Edit, Write, `apply_patch`): [`edit_target_protection`] plus a repository's
 /// git config files (`.git/config`, submodule configs, `config.worktree`), by spelling or after symlinks (`core.hooksPath` and `core.fsmonitor` run code). Not the shell floor,
 /// so `git config` and `git remote add` keep working under always-approve, as upstream.
 pub(crate) fn file_edit_protection(path: &Path) -> Option<ProtectedEditReason> {
@@ -386,7 +386,7 @@ pub(super) fn protected_fuigo_config_file_with_home(
 ) -> Option<ProtectedEditReason> {
     let file = components.last().copied()?;
     let n = components.len();
-    use fuigo_sandbox::command::protected::GLOBAL_GRANTS_FILENAME;
+    use fuigo_sandbox::command::protected::{DAEMON_SETTINGS_FILENAME, GLOBAL_GRANTS_FILENAME};
     // Per-session grant stores: `{home}/sessions/<scope>/permission.toml` or `permission_<client>.toml` (permission/state.rs),
     // and the session's sandbox grants. Editing one grants the agent its own approvals.
     let sandbox_grants = file == GLOBAL_GRANTS_FILENAME;
@@ -414,6 +414,12 @@ pub(super) fn protected_fuigo_config_file_with_home(
     // u35 t1: the folder-trust store and the worktree registry (whose records give a worktree its trust key) decide
     // folder trust: an edit is a trust grant. The registry's per-host variant on a network mount is
     // `worktrees.h-<host>.db`; its sidecars are `-wal`, `-shm` and `-journal`.
+    // The user's `workspaced.toml` holds their `[sandbox] mode`: an edit can switch the sandbox off. A folder's own copy
+    // may only tighten the mode, so it stays editable.
+    if file == DAEMON_SETTINGS_FILENAME {
+        return fuigo_home_matches(user_fuigo_home, |home| path.parent() == Some(home))
+            .then_some(ProtectedEditReason::FuigoSandbox);
+    }
     let worktree_registry = file.starts_with("worktrees.")
         && [".db", ".db-wal", ".db-shm", ".db-journal"]
             .iter()
@@ -464,7 +470,7 @@ pub(crate) fn other_session_write_with_home(
     session_cwd: &Path,
     user_fuigo_home: Option<&Path>,
 ) -> Option<ProtectedEditReason> {
-    // R-141(5): APFS and NTFS fold case, so `SESSIONS` is the sessions folder there.
+    // APFS and NTFS fold case, so `SESSIONS` is the sessions folder there.
     let fold = cfg!(any(target_os = "macos", windows));
     other_session_write_folded(cmd, exec_dir, session_cwd, user_fuigo_home, fold)
 }
@@ -493,7 +499,7 @@ pub(crate) fn other_session_write_folded(
     user_fuigo_home: Option<&Path>,
     fold: bool,
 ) -> Option<ProtectedEditReason> {
-    // R-141(3): no resolvable home is the default home, never no fence.
+    // No resolvable home is the default home, never no fence.
     let fuigo_home =
         user_fuigo_home.map_or_else(fuigo_config::default_fuigo_home, Path::to_path_buf);
     // Every spelling of the sessions root: under the home as spelled and resolved, and the root itself resolved.
@@ -509,7 +515,7 @@ pub(crate) fn other_session_write_folded(
         roots.extend(fuigo_tools::util::path_match::system_names(&sessions));
         roots.push(sessions);
     }
-    let own = fuigo_config::encode_cwd_dirname(&session_cwd.to_string_lossy());
+    let own = fuigo_config::encode_cwd_dirname(&fuigo_paths::path_key(session_cwd));
     let own = std::ffi::OsStr::new(&own);
     // The same `~` the S1 guard expands (`GuardEnv::for_session`). With no `HOME` here the shell still has one (Git Bash
     // sets it from the profile directory), so the user's home stands in.
@@ -518,7 +524,7 @@ pub(crate) fn other_session_write_folded(
         .map(std::path::PathBuf::from)
         .or_else(fuigo_dirs::home_dir);
     // `ancestor`: renaming or deleting the sessions tree or a folder above it moves every session with it, and a write
-    // through a glob at or above it can land in any session (R-141(2)).
+    // through a glob at or above it can land in any session.
     let hit_by = |path: &Path, ancestor: bool| {
         roots.iter().any(|root| {
             (ancestor && below(root, path, fold).is_some())
@@ -559,7 +565,7 @@ pub(crate) fn other_session_write_folded(
     };
     // S1 keeps no text for a computed word (`"$FUIGO_HOME/x"`), so the command's computed words stand in for it.
     let computed_word_names_home = || {
-        // R-147(2): a `for` list stands in for its loop variable (`for d in ~/.fuigo/sessions/*/; do rm -rf "$d"`).
+        // A `for` list stands in for its loop variable (`for d in ~/.fuigo/sessions/*/; do rm -rf "$d"`).
         // R-148 follow-up: so does a `read` loop's input, wherever it is spelled (`ls ~/.fuigo/sessions | while read d`,
         // `while read d; do ...; done < <(ls -d ~/.fuigo/sessions/*)`).
         // Only the loop's own input counts: a redirect source (`< path`, `< <(...)`) or a pipe source before the `read`.
@@ -604,7 +610,7 @@ pub(crate) fn other_session_write_folded(
                     && !text.contains(['*', '?', '['])
                     && (names_home(&text)
                         || computed_word_names_home()
-                        // R-148: a computed target in a directory under the sessions root outside the own folder.
+                        // A computed target in a directory under the sessions root outside the own folder.
                         || effect.run_in.iter().any(|dir| {
                             hit(&fuigo_paths::normalize_lexically(dir), false)
                                 || hit(&reach(dir, true, &effect.links).path, false)
@@ -616,7 +622,7 @@ pub(crate) fn other_session_write_folded(
                     Final::Follow => &[true],
                     Final::Both => &[false, true],
                 };
-                // R-141(2): a glob in a folder name is cut at its first globbed component.
+                // A glob in a folder name is cut at its first globbed component.
                 let at = effect
                     .path
                     .components()

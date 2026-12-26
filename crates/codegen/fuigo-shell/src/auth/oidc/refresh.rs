@@ -514,7 +514,7 @@ mod tests {
         }
     }
 
-    /// P99 (Astra r2): a token endpoint that redirects to itself is followed only on its own origin,
+    /// P99: a token endpoint that redirects to itself is followed only on its own origin,
     /// up to the client's hop limit, and then reported as a loop. It is not retried from the start.
     #[tokio::test]
     async fn a_same_origin_redirect_loop_is_reported_as_one() {

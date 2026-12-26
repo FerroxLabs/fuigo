@@ -379,7 +379,7 @@ pub(crate) fn begin_implicit_unpark(session_id: &str, expected_op: u64) -> Optio
                 // sees `Unparking`, not a holding park, and takes the normal path.
                 before.fires = std::mem::take(&mut entry.fires);
                 entry.phase = ParkPhase::Unparking;
-                // Astra r2 #8: the cancel generation moves in the SAME critical section as the transition, so a
+                // The cancel generation moves in the SAME critical section as the transition, so a
                 // request held under the park is cancelled exactly when the park stops holding.
                 if before.phase == ParkPhase::Parked {
                     *inner
@@ -443,7 +443,7 @@ pub(crate) fn finish_unpark_on_prompt(session_id: &str, prompt_id: &str) {
     }
 }
 
-/// Grok r4 #4: a release for park `op` reached the actor while ANOTHER park (`!= op`, not already unparking)
+/// A release for park `op` reached the actor while ANOTHER park (`!= op`, not already unparking)
 /// holds the session. The release then does not run its work under that park: the owed work moves to the
 /// current park (which runs it at its own unpark) and `Ok` is returned. Otherwise the owed work comes back
 /// in `Err` for the caller to run now. A session that is not parked takes the `Err` path untouched.
@@ -824,7 +824,7 @@ impl Drop for SessionGuard {
                 for child in lineage {
                     inner.parents.remove(&child);
                 }
-                // Astra r1 #12: the root's cancel record and load count go with it.
+                // The root's cancel record and load count go with it.
                 let pruned = inner.cancel_generation.remove(&self.session_id).is_some()
                     | inner.parked_loads.remove(&self.session_id).is_some();
                 inner.parents.len() != before || pruned
@@ -924,7 +924,7 @@ mod tests {
         assert!(!is_self_quiesced(&root));
     }
 
-    /// Astra r1 #9: a subagent's actor ending (its guard drops) must not make its held frames and requests
+    /// A subagent's actor ending (its guard drops) must not make its held frames and requests
     /// look unparked while its root is still parked.
     #[test]
     fn a_childs_teardown_keeps_it_under_its_parked_root() {
@@ -990,7 +990,7 @@ mod tests {
         assert!(entry.owed.title_refresh);
     }
 
-    /// Astra r1 #4: a park acts only on its own operation. After A is withdrawn and B begins, A can neither
+    /// A park acts only on its own operation. After A is withdrawn and B begins, A can neither
     /// complete, acknowledge nor withdraw B.
     #[test]
     fn a_stale_park_never_touches_its_replacement() {
@@ -1036,7 +1036,7 @@ mod tests {
         unpark(&root);
     }
 
-    /// Astra r1 #8: an implicit unpark lets model calls through at once but keeps the session from starting
+    /// An implicit unpark lets model calls through at once but keeps the session from starting
     /// its own turns until the prompt is queued.
     #[test]
     fn implicit_unpark_keeps_the_session_quiesced_until_the_prompt_is_queued() {
@@ -1065,7 +1065,7 @@ mod tests {
         assert!(!is_self_quiesced(&root));
     }
 
-    /// Astra r1 #12: a root's cancel record goes with the root.
+    /// A root's cancel record goes with the root.
     #[test]
     fn cancel_records_are_pruned_with_the_root() {
         let root = sid("root");
@@ -1146,7 +1146,7 @@ mod tests {
         );
     }
 
-    /// Grok r4 #4/#8: a release for park P that runs while park Q holds hands its owed work (including the
+    /// A release for park P that runs while park Q holds hands its owed work (including the
     /// family debt) to Q; with no park, or with its own park op, it runs the work itself.
     #[test]
     fn a_stale_release_hands_its_owed_work_to_the_current_park() {

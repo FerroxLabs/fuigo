@@ -595,7 +595,7 @@ fn read_settings_text(path: &Path) -> std::io::Result<Option<String>> {
 }
 
 /// A rule or error text with control characters removed: it comes from a project file and is shown to the user.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
@@ -608,9 +608,16 @@ pub(crate) const MAX_REPORTED_RULES: usize = 5;
 /// a file that is not valid JSON, cannot be read (only a missing file counts as absent) or is not a regular file, and the permission rules that do not parse. One note per file,
 /// naming the file and the reason, for the session-open notice. A warning only: the session still opens and every
 /// rule that did load still applies. After a Claude import the files are no longer read at runtime, so nothing is said
-/// of them. What the config overlay loses comes first, in one note.
+/// of them. What the config overlay loses comes first, in one note; then the interactive `--allow`/`--deny` rules and
+/// the Fuigo config files' `[permission]` rules that did not load. A Read/Edit/Grep rule whose pattern is no valid
+/// glob loads but matches nothing: one note each, from every source.
 pub fn permission_load_warnings(cwd: &Path, project_trusted: bool) -> Vec<String> {
     let mut out: Vec<String> = super::resolution::overlay_warning().into_iter().collect();
+    out.extend(super::resolution::cli_rule_warnings());
+    out.extend(super::resolution::config_permission_warnings(
+        cwd,
+        project_trusted,
+    ));
     if is_claude_import_marked() {
         return out;
     }
@@ -641,6 +648,7 @@ pub fn permission_load_warnings(cwd: &Path, project_trusted: bool) -> Vec<String
             continue;
         };
         let mut bad: Vec<String> = Vec::new();
+        let mut globs: Vec<String> = Vec::new();
         for (label, action) in [
             ("allow", RuleAction::Allow),
             ("deny", RuleAction::Deny),
@@ -653,34 +661,45 @@ pub fn permission_load_warnings(cwd: &Path, project_trusted: bool) -> Vec<String
                     .map(|p| format!("permissions.{label}: {}", printable(&p))),
             );
             for rule in entries {
-                if let Err(e) = parse_permission_rule(&rule, action) {
-                    bad.push(format!(
+                match parse_permission_rule(&rule, action) {
+                    Ok(parsed) => globs.extend(super::resolution::invalid_path_glob_note(
+                        &parsed,
+                        &format!("in {shown}"),
+                    )),
+                    Err(e) => bad.push(format!(
                         "`{}` ({})",
                         printable(&rule),
                         printable(&e.to_string())
-                    ));
+                    )),
                 }
             }
         }
-        if bad.is_empty() {
-            continue;
-        }
-        let total = bad.len();
-        let more = total.saturating_sub(MAX_REPORTED_RULES);
-        bad.truncate(MAX_REPORTED_RULES);
-        let noun = if total == 1 {
-            "permission rule"
-        } else {
-            "permission rules"
-        };
-        let mut note = format!("{total} {noun} in {shown} did not load: {}", bad.join("; "));
-        if more > 0 {
-            note.push_str(&format!("; and {more} more"));
-        }
-        note.push('.');
-        out.push(note);
+        out.extend(skipped_rules_note(bad, &format!("in {shown}")));
+        out.extend(globs);
     }
     out
+}
+
+/// One note for the rules skipped at `place` ("in <file>", "on the command line"), the first few named; `None` when
+/// none were.
+pub(crate) fn skipped_rules_note(mut bad: Vec<String>, place: &str) -> Option<String> {
+    if bad.is_empty() {
+        return None;
+    }
+    let total = bad.len();
+    let more = total.saturating_sub(MAX_REPORTED_RULES);
+    bad.truncate(MAX_REPORTED_RULES);
+    let noun = if total == 1 {
+        "permission rule"
+    } else {
+        "permission rules"
+    };
+    let mut note = format!("{total} {noun} {place} did not load: {}", bad.join("; "));
+    if more > 0 {
+        note.push_str(&format!("; and {more} more"));
+    }
+    note.push('.');
+    Some(note)
 }
 
 #[cfg(test)]

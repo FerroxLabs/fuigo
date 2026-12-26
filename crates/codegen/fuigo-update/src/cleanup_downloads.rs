@@ -56,8 +56,12 @@ pub(crate) async fn cleanup_old_downloads_with(
         if !name.starts_with(&prefix) {
             continue;
         }
-        // A fresh `.tmp` may be a concurrent updater's in-flight download.
+        // A fresh `.tmp` may be a concurrent updater's in-flight download. Only names the updater generates are swept:
+        // anything else that merely contains `.tmp` may be the user's.
         if name.contains(".tmp") {
+            if !is_updater_temp_name(&name) {
+                continue;
+            }
             let stale = match entry.metadata().await.and_then(|m| m.modified()) {
                 Ok(modified) => std::time::SystemTime::now()
                     .duration_since(modified)
@@ -123,6 +127,19 @@ pub(crate) async fn cleanup_old_downloads_with(
             tracing::warn!("failed to remove old binary {name}: {e}");
         }
     }
+}
+
+/// Whether `name` is a temp name `unique_temp_sibling` makes: `<base>.<pid>-<seq>.<ext>` ending in `.tmp`.
+pub(crate) fn is_updater_temp_name(name: &str) -> bool {
+    name.ends_with(".tmp")
+        && name.split('.').any(|seg| {
+            seg.split_once('-').is_some_and(|(pid, seq)| {
+                !pid.is_empty()
+                    && !seq.is_empty()
+                    && pid.bytes().all(|b| b.is_ascii_digit())
+                    && seq.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
 }
 
 /// On macOS, treat an unreadable process table as in-use so a live binary

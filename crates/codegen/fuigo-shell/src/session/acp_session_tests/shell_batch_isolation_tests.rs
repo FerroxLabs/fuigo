@@ -681,9 +681,9 @@ async fn hook_exports_from_session_start_reach_the_terminal_and_note_denied_name
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------
-// R-429: a user item is never stored while a call of the running batch has no result.
-// ---------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------
+// A user item is never stored while a call of the running batch has no result.
+// ------------------------------------------------------------------------------------------------------
 
 use crate::session::quiesce::{self, ParkMode};
 

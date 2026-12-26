@@ -54,6 +54,6 @@ gcloud-metadata 2
 graphlib_rust 29
 htmd 4
 mermaid-to-svg 4
-ptyctl 6
+ptyctl 5
 tiff 57
 usvg 71

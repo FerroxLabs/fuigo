@@ -68,7 +68,7 @@ pub enum HostError {
     #[error("host failure: {0}")]
     Failed(String),
     /// Failed before the agent was dispatched (its dispatch record was not durably written): nothing ran, so the
-    /// journal marks it not dispatched and a resume of the failed run may spawn it fresh (F1 §3.2, R-12(f)).
+    /// journal marks it not dispatched and a resume of the failed run may spawn it fresh (F1 §3.2).
     #[error("host failure before dispatch: {0}")]
     NotDispatched(String),
 }

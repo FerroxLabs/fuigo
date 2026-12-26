@@ -1335,7 +1335,9 @@ impl BlockViewerPane {
                 // Adjust by subtracting the prepend offset so we index diff_meta correctly
                 let copy_range = self.list_state.copy_range();
                 let path = match &entry.block {
-                    RenderBlock::ToolCall(ToolCallBlock::Edit(edit)) => Some(&edit.path),
+                    RenderBlock::ToolCall(ToolCallBlock::Edit(edit)) if !edit.no_patch => {
+                        Some(&edit.path)
+                    }
                     _ => None,
                 };
                 match (copy_range, path) {

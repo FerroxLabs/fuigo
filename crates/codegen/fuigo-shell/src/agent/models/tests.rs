@@ -444,7 +444,7 @@ async fn first_catalog_wait_is_bounded() {
     assert_eq!(start.elapsed(), budget, "only the budget ends this wait");
 }
 
-/// R-207: the wait for a model asks for the list when nobody does, and ends at the bound; with remote fetch off it neither
+/// The wait for a model asks for the list when nobody does, and ends at the bound; with remote fetch off it neither
 /// asks nor waits, and no list counts as missing.
 #[tokio::test(start_paused = true)]
 async fn the_wait_for_a_model_is_bounded() {
@@ -470,7 +470,7 @@ async fn the_wait_for_a_model_is_bounded() {
     }
 }
 
-/// R-259: beside a key, an expired sign-in does not fetch the list; once it is refreshed it does again.
+/// Beside a key, an expired sign-in does not fetch the list; once it is refreshed it does again.
 #[tokio::test]
 #[serial]
 async fn an_expired_sign_in_leaves_the_list_to_the_key_until_it_is_refreshed() {
@@ -514,7 +514,7 @@ async fn an_expired_sign_in_leaves_the_list_to_the_key_until_it_is_refreshed() {
     assert_eq!(*asked.lock(), [ModelFetchAuth::Session]);
 }
 
-/// R-220: a name that only an effort of another model sends is that model at that effort; a model of its own, an unknown
+/// A name that only an effort of another model sends is that model at that effort; a model of its own, an unknown
 /// name, and an effort the model does not support are not.
 #[test]
 fn an_effort_variant_is_its_model_at_that_effort() {
@@ -535,7 +535,7 @@ fn an_effort_variant_is_its_model_at_that_effort() {
     assert_eq!(variant("flux-reasoning"), None);
 }
 
-/// R-220: a failed provider list counts for that provider's own ids only, and a second refresh that fails at once does not
+/// A failed provider list counts for that provider's own ids only, and a second refresh that fails at once does not
 /// settle the first one, which is still loading.
 #[tokio::test]
 #[serial]
@@ -622,7 +622,7 @@ async fn provider_lists_count_one_by_one() {
     assert!(!incomplete("a-typo"));
 }
 
-/// R-213 (2): the pending pick is for what the user chose: `-m`, the environment, the config default, in that order. A
+/// The pending pick is for what the user chose: `-m`, the environment, the config default, in that order. A
 /// remote or campaign default stays quiet.
 #[test]
 #[serial]
@@ -2244,7 +2244,7 @@ fn resolve_deployment_key_when_no_session_or_api_key() {
 
 #[test]
 #[serial]
-fn resolve_deployment_key_outranks_ambient_api_key() {
+fn resolve_api_key_outranks_deployment_key() {
     let _key = EnvGuard::set("FUIGO_API_KEY", "stray-env-key");
     let endpoints = config::EndpointsConfig {
         deployment_key: Some("deploy-key".to_owned()),
@@ -2252,8 +2252,8 @@ fn resolve_deployment_key_outranks_ambient_api_key() {
     };
     assert_eq!(
         ModelFetchAuth::resolve(&endpoints, false),
-        ModelFetchAuth::Deployment,
-        "managed deployment_key should outrank an ambient FUIGO_API_KEY",
+        ModelFetchAuth::ApiKey,
+        "a deployment key cannot fetch the list without a login, so the API key must",
     );
     assert_eq!(
         ModelFetchAuth::resolve(&endpoints, true),
@@ -2401,6 +2401,8 @@ fn make_entry_config_with_id(
     name: Option<&str>,
 ) -> config::ModelEntryConfig {
     config::ModelEntryConfig {
+        upstream_model: None,
+        upstream_provider: None,
         id: id.map(|s| s.to_owned()),
         model_family: None,
         model: model.to_owned(),
@@ -3676,7 +3678,7 @@ fn fallback_for_unavailable_keeps_then_same_family_then_blocks() {
     );
 }
 
-/// R-94 (1): `revalidate` sends the cached validators (`If-None-Match`, `If-Modified-Since`); a 304 renews the disk
+/// `revalidate` sends the cached validators (`If-None-Match`, `If-Modified-Since`); a 304 renews the disk
 /// cache's TTL and keeps its rows, with no second full fetch. The cache is aged past its TTL first, so a fresh-cache hit
 /// cannot pass this without a request. Loopback only. The rows already applied are not re-applied (no reload wakes the
 /// catalog watchers).
@@ -3689,7 +3691,7 @@ async fn revalidate_304_renews_the_ttl_and_keeps_the_rows() {
     revalidate_304(false).await;
 }
 
-/// R-94 (1): a 304 vouches for the disk rows, not for this window's. When another window rewrote the cache (same ETag
+/// A 304 vouches for the disk rows, not for this window's. When another window rewrote the cache (same ETag
 /// here), the disk rows are applied.
 #[tokio::test]
 #[serial]
@@ -3823,7 +3825,7 @@ async fn revalidate_304(disk_row_added: bool) {
     }
 }
 
-/// R-101 (5): a `/v1/models` whose full fetches answer `full` in turn (the last repeats) and whose conditional fetch
+/// A `/v1/models` whose full fetches answer `full` in turn (the last repeats) and whose conditional fetch
 /// waits for `gate`, then answers 304 with `stale`: the rows the cache held when that request was sent.
 struct GatedRevalidate {
     calls: std::sync::atomic::AtomicUsize,
@@ -3861,7 +3863,7 @@ impl ModelsEndpoint for GatedRevalidate {
     }
 }
 
-/// R-101 (5): a revalidate that validated catalog v1 is answered 304 only after a concurrent `force` installed v2. The
+/// A revalidate that validated catalog v1 is answered 304 only after a concurrent `force` installed v2. The
 /// 304 vouches for v1, which is no longer current, so it neither reapplies v1 nor renews anything: v2 stays.
 #[tokio::test]
 #[serial]
@@ -3922,7 +3924,7 @@ async fn r101_a_stale_304_never_reapplies_an_older_catalog_over_a_force() {
     );
 }
 
-/// R-104 (2): `/models` (`refresh: "force"`) also lists the user's own provider entries, so a provider whose
+/// `/models` (`refresh: "force"`) also lists the user's own provider entries, so a provider whose
 /// credential is a command `auth` helper appears once that explicit refresh has run its helper. The startup refresh
 /// still never runs it (`r101_a_command_auth_helper_runs_lazily_not_at_startup`).
 #[tokio::test]
@@ -4001,7 +4003,7 @@ async fn r104_models_force_lists_a_command_auth_provider() {
     );
 }
 
-/// R-268: a reload that is refused leaves `[models] prompt_cache_key` as it was; an accepted one and the start apply it.
+/// A reload that is refused leaves `[models] prompt_cache_key` as it was; an accepted one and the start apply it.
 /// The option is process-wide, hence a process of its own.
 #[test]
 fn a_refused_reload_does_not_change_the_prompt_cache_key_option() {
@@ -4065,4 +4067,28 @@ fn failover_to_a_shared_wire_name_returns_the_catalog_key_it_checked() {
         .clone();
     assert_eq!(child.info.base_url, catalog.info.base_url);
     assert_eq!(child.info.base_url, "https://b.invalid");
+}
+
+#[test]
+fn a_new_session_started_on_a_bare_id_saves_the_key_of_the_row_it_runs_on() {
+    let mut models = IndexMap::new();
+    models.insert(
+        "chatgpt/gpt-6.2-astra".to_string(),
+        make_model_entry("gpt-6.2-astra"),
+    );
+    models.insert(
+        "openai-key/gpt-6.2-astra".to_string(),
+        make_model_entry("gpt-6.2-astra"),
+    );
+    let key = |id: &str, variant: bool| {
+        session_start_key(&models, &acp::ModelId::new(id), variant)
+            .0
+            .to_string()
+    };
+    // The sampling config is built from the last row that sends the id; that row is the one to save.
+    assert_eq!(key("gpt-6.2-astra", false), "openai-key/gpt-6.2-astra");
+    // A key, an effort variant's id and an id the catalog does not know are saved as given.
+    assert_eq!(key("chatgpt/gpt-6.2-astra", false), "chatgpt/gpt-6.2-astra");
+    assert_eq!(key("gpt-6.2-astra-high", true), "gpt-6.2-astra-high");
+    assert_eq!(key("not-listed", false), "not-listed");
 }

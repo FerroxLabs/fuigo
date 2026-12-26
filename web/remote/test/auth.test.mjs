@@ -113,7 +113,7 @@ globalThis.fetch = async (input, init) => {
         if (mode === "token-session-gone") return answer({code:"session_not_found"}, 403);
         const rotating = refresh.get(data.refresh_token);
         if (!rotating) {
-          // R-409: the previous token is answered with the current one when the client lost the answer.
+          // The previous token is answered with the current one when the client lost the answer.
           const next = parent.get(data.refresh_token), live = next && refresh.get(next);
           if (!live) return answer({error_code:"refresh_token_not_found"}, 400);
           return answer({access_token: token({...live.fields, iat:now(), exp:now()+120}), refresh_token: next});

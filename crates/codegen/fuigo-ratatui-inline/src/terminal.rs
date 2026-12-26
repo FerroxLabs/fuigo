@@ -1907,7 +1907,7 @@ mod cell_neutralize_tests {
     const FLAG_ENGLAND: &str = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
     const FAMILY: &str = "\u{1F469}\u{200D}\u{1F52C}";
 
-    /// P181 (Grok round): ratatui paints U+2028 and a tag attached to a base character, so the cell buffer is the last
+    /// P181: ratatui paints U+2028 and a tag attached to a base character, so the cell buffer is the last
     /// place every painted surface passes. Hidden characters become spaces or go; joined emoji and valid flags stay.
     #[test]
     fn neutralize_buffer_scrubs_cells_and_keeps_joined_emoji_and_flags() {

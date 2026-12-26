@@ -32,6 +32,21 @@ Additional requirements / notices:
   Upstream license expression: 0BSD OR MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+aead 0.6.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/traits
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2019-2026 The RustCrypto Project Developers
+  Copyright (c) 2019 MobileCoin, LLC
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 aes 0.8.4
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/block-ciphers
@@ -59,6 +74,20 @@ License text: see Part II — MIT
 
 Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+aes-gcm 0.11.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/AEADs
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2019-2026 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
 agent-client-protocol 0.10.4
@@ -140,7 +169,30 @@ Copyright notice:
 License text: see Part II — BSD-3-Clause
 
 --------------------------------------------------------------------------------
+alloc-no-stdlib 3.0.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/dropbox/rust-alloc-no-stdlib
+License: BSD-3-Clause
+
+Copyright notice:
+  Copyright (c) 2016 Dropbox, Inc.
+
+License text: see Part II — BSD-3-Clause
+
+--------------------------------------------------------------------------------
 alloc-stdlib 0.2.2
+--------------------------------------------------------------------------------
+Source:  https://github.com/dropbox/rust-alloc-no-stdlib
+License: BSD-3-Clause
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - Daniel Reiter Horn <danielrh@dropbox.com>
+
+License text: see Part II — BSD-3-Clause
+
+--------------------------------------------------------------------------------
+alloc-stdlib 0.3.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/dropbox/rust-alloc-no-stdlib
 License: BSD-3-Clause
@@ -670,6 +722,21 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+atoi_simd 0.18.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/RoDmitry/atoi_simd
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright 2022-NOW Dmitry Rodionov
+  Copyright (c) 2022 Dmitry Rodionov
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 atomic 0.6.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/Amanieu/atomic-rs
@@ -699,7 +766,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-autocfg 1.5.0
+autocfg 1.5.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/cuviper/autocfg
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
@@ -713,7 +780,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-aws-config 1.8.8
+aws-config 1.8.18
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -729,7 +796,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-credential-types 1.2.8
+aws-credential-types 1.2.14
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -744,7 +811,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-lc-rs 1.16.2
+aws-lc-rs 1.19.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/aws/aws-lc-rs
 License: ISC AND (Apache-2.0 OR ISC)
@@ -763,7 +830,7 @@ Additional requirements / notices:
   Upstream license expression: ISC AND (Apache-2.0 OR ISC). For this distribution, obligations are satisfied under: Apache-2.0, ISC.
 
 --------------------------------------------------------------------------------
-aws-lc-sys 0.39.1
+aws-lc-sys 0.47.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/aws/aws-lc-rs
 License: ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)
@@ -794,7 +861,7 @@ Additional requirements / notices:
   Upstream license expression: ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0). For this distribution, obligations are satisfied under: BSD-3-Clause, Apache-2.0, MIT, ISC.
 
 --------------------------------------------------------------------------------
-aws-runtime 1.5.12
+aws-runtime 1.7.5
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -809,7 +876,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-sdk-s3 1.109.0
+aws-sdk-s3 1.137.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/awslabs/aws-sdk-rust
 License: Apache-2.0
@@ -823,7 +890,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-sdk-sso 1.86.0
+aws-sdk-sso 1.102.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/awslabs/aws-sdk-rust
 License: Apache-2.0
@@ -837,7 +904,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-sdk-ssooidc 1.89.0
+aws-sdk-ssooidc 1.104.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/awslabs/aws-sdk-rust
 License: Apache-2.0
@@ -851,7 +918,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-sdk-sts 1.88.0
+aws-sdk-sts 1.107.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/awslabs/aws-sdk-rust
 License: Apache-2.0
@@ -865,7 +932,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-sigv4 1.3.5
+aws-sigv4 1.4.5
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -895,7 +962,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-smithy-checksums 0.63.13
+aws-smithy-checksums 0.64.8
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -911,7 +978,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-smithy-eventstream 0.60.18
+aws-smithy-eventstream 0.60.21
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -927,7 +994,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-smithy-http 0.62.6
+aws-smithy-http 0.63.6
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -958,7 +1025,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-smithy-json 0.61.6
+aws-smithy-json 0.62.7
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -974,7 +1041,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-smithy-observability 0.1.4
+aws-smithy-observability 0.2.6
 --------------------------------------------------------------------------------
 Source:  https://github.com/awslabs/smithy-rs
 License: Apache-2.0
@@ -989,7 +1056,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-smithy-query 0.60.8
+aws-smithy-query 0.60.15
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -1005,7 +1072,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-smithy-runtime 1.9.3
+aws-smithy-runtime 1.11.3
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -1021,7 +1088,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-smithy-runtime-api 1.11.3
+aws-smithy-runtime-api 1.12.3
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -1037,7 +1104,37 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-smithy-types 1.4.3
+aws-smithy-runtime-api-macros 1.0.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/smithy-lang/smithy-rs
+License: Apache-2.0
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - AWS Rust SDK Team <aws-sdk-rust@amazon.com>
+
+License text: see Part II — Apache-2.0
+
+Additional requirements / notices:
+  Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
+
+--------------------------------------------------------------------------------
+aws-smithy-schema 0.1.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/smithy-lang/smithy-rs
+License: Apache-2.0
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - AWS Rust SDK Team <aws-sdk-rust@amazon.com>
+
+License text: see Part II — Apache-2.0
+
+Additional requirements / notices:
+  Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
+
+--------------------------------------------------------------------------------
+aws-smithy-types 1.5.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -1053,7 +1150,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-smithy-xml 0.60.11
+aws-smithy-xml 0.60.15
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -1069,7 +1166,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-aws-types 1.3.9
+aws-types 1.3.16
 --------------------------------------------------------------------------------
 Source:  https://github.com/smithy-lang/smithy-rs
 License: Apache-2.0
@@ -1160,14 +1257,14 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-base16ct 0.2.0
+base16ct 1.0.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/formats/tree/master/base16ct
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
   Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com)
-  Copyright (c) 2022 The RustCrypto Project Developers
+  Copyright (c) 2022-2025 The RustCrypto Project Developers
 
 License text: see Part II — MIT
 
@@ -1418,6 +1515,30 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+borrow-or-share 0.2.2
+--------------------------------------------------------------------------------
+Source:  https://github.com/yescallop/borrow-or-share
+License: MIT-0
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - Scallop Ye <yescallop@gmail.com>
+
+License text: see upstream https://github.com/yescallop/borrow-or-share (license: MIT-0)
+
+================================================================================
+PART I (continued) — BUNDLED UI / SYNTAX THEMES
+================================================================================
+
+In-tree TUI palettes and bundled TextMate (.tmTheme) assets under
+xai-grok-pager-render / xai-grok-markdown. Not crates.io dependencies.
+
+First-party themes (not listed as third-party entries):
+  - groknight, grokday, auto — xAI original
+  - groknight reuses Tokyo Night accent hexes (covered by the Tokyo Night entry)
+
+
+--------------------------------------------------------------------------------
 brotli 7.0.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/dropbox/rust-brotli
@@ -1434,13 +1555,14 @@ Additional requirements / notices:
   Upstream license expression: BSD-3-Clause AND MIT. All of the following license terms apply: BSD-3-Clause, MIT.
 
 --------------------------------------------------------------------------------
-brotli 8.0.2
+brotli 9.1.6
 --------------------------------------------------------------------------------
 Source:  https://github.com/dropbox/rust-brotli
 License: BSD-3-Clause AND MIT
   (applicable terms: BSD-3-Clause, MIT)
 
 Copyright notice:
+  Copyright (c) 2016 Dropbox, Inc.
   Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
 
 License text: see Part II — BSD-3-Clause; MIT
@@ -1463,7 +1585,7 @@ Additional requirements / notices:
   Upstream license expression: BSD-3-Clause/MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-brotli-decompressor 5.0.0
+brotli-decompressor 6.4.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/dropbox/rust-brotli-decompressor
 License: MIT  (upstream declares: BSD-3-Clause/MIT)
@@ -1484,6 +1606,20 @@ License: MIT  (upstream declares: MIT OR Apache-2.0)
 
 Copyright notice:
   Copyright (c) 2018-2019 Andrew Gallant
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+bumpalo 3.19.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/fitzgen/bumpalo
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2019 Nick Fitzgerald
 
 License text: see Part II — MIT
 
@@ -1561,7 +1697,7 @@ Additional requirements / notices:
   Upstream license expression: Unlicense OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-bytes 1.11.1
+bytes 1.12.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/tokio-rs/bytes
 License: MIT
@@ -1726,20 +1862,6 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-cfg-if 1.0.4
---------------------------------------------------------------------------------
-Source:  https://github.com/rust-lang/cfg-if
-License: MIT  (upstream declares: MIT OR Apache-2.0)
-
-Copyright notice:
-  Copyright (c) 2014 Alex Crichton
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
 cfg_aliases 0.1.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/katharostech/cfg_aliases
@@ -1818,6 +1940,20 @@ Additional requirements / notices:
       OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
       SOFTWARE.
   ---
+
+--------------------------------------------------------------------------------
+cfg-if 1.0.4
+--------------------------------------------------------------------------------
+Source:  https://github.com/rust-lang/cfg-if
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2014 Alex Crichton
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
 chacha20 0.10.0
@@ -1999,6 +2135,20 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+cmov 0.5.4
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/utils
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2022-2026 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 cmpv2 0.2.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/formats/tree/master/cmpv2
@@ -2132,20 +2282,6 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-const-oid 0.9.6
---------------------------------------------------------------------------------
-Source:  https://github.com/RustCrypto/formats/tree/master/const-oid
-License: MIT  (upstream declares: Apache-2.0 OR MIT)
-
-Copyright notice:
-  Copyright (c) 2020-2022 The RustCrypto Project Developers
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
 const-oid 0.10.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/formats
@@ -2153,6 +2289,20 @@ License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
   Copyright (c) 2020-2026 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+const-oid 0.9.6
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/formats/tree/master/const-oid
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2020-2022 The RustCrypto Project Developers
 
 License text: see Part II — MIT
 
@@ -2206,17 +2356,6 @@ Additional requirements / notices:
   Upstream license expression: CC0-1.0 OR MIT-0 OR Apache-2.0. For this distribution, obligations are satisfied under: Apache-2.0.
 
 --------------------------------------------------------------------------------
-convert_case 0.8.0
---------------------------------------------------------------------------------
-Source:  https://github.com/rutrum/convert-case
-License: MIT
-
-Copyright notice:
-  Copyright (c) 2025 rutrum
-
-License text: see Part II — MIT
-
---------------------------------------------------------------------------------
 convert_case 0.10.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/rutrum/convert-case
@@ -2228,7 +2367,32 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+convert_case 0.8.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/rutrum/convert-case
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2025 rutrum
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
 core-foundation 0.10.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/servo/core-foundation-rs
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2012-2013 Mozilla Foundation
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+core-foundation 0.9.4
 --------------------------------------------------------------------------------
 Source:  https://github.com/servo/core-foundation-rs
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -2564,13 +2728,13 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-crypto-bigint 0.5.5
+crypto-bigint 0.7.11
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/crypto-bigint
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
-  Copyright (c) 2021 The RustCrypto Project Developers
+  Copyright (c) 2021-2026 The RustCrypto Project Developers
 
 License text: see Part II — MIT
 
@@ -2604,6 +2768,20 @@ License text: see Part II — MIT
 
 Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+crypto-primes 0.7.2
+--------------------------------------------------------------------------------
+Source:  https://github.com/entropyxyz/crypto-primes
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright 2022-* Bogdan Opanchuk
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
 csscolorparser 0.6.2
@@ -2651,7 +2829,36 @@ Additional requirements / notices:
   MPL-2.0 notice: Certain source files in this package are licensed under the Mozilla Public License, v. 2.0. Those files remain under the MPL-2.0; this product as a whole is not required to be licensed under the MPL-2.0. You may obtain a copy of the MPL at https://mozilla.org/MPL/2.0/.
 
 --------------------------------------------------------------------------------
-curve25519-dalek 4.1.3
+ctr 0.10.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/block-modes
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2018-2022 RustCrypto Developers
+  Copyright (c) 2018 Artyom Pavlov
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+ctutils 0.4.8
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/utils
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2025-2026 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+curve25519-dalek 5.1.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek
 License: BSD-3-Clause
@@ -2659,7 +2866,7 @@ License: BSD-3-Clause
 Copyright notice:
   Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
   Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
-  Copyright (c) 2012 The Go Authors. All rights reserved.
+  Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 License text: see Part II — BSD-3-Clause
 
@@ -2828,6 +3035,21 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+debug_unsafe 0.1.4
+--------------------------------------------------------------------------------
+Source:  https://github.com/RoDmitry/debug_unsafe
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright 2025-NOW Dmitry Rodionov
+  Copyright (c) 2025 Dmitry Rodionov
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 debugid 0.8.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/getsentry/rust-debugid
@@ -2861,6 +3083,20 @@ License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
   Copyright (c) 2020-2023 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+der 0.8.3
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/formats/tree/master/der
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2020-2026 The RustCrypto Project Developers
 
 License text: see Part II — MIT
 
@@ -3213,14 +3449,14 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-ecdsa 0.16.9
+ecdsa 0.17.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/signatures/tree/master/ecdsa
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
   Copyright 2018-2022 RustCrypto Developers
-  Copyright (c) 2018-2022 RustCrypto Developers
+  Copyright (c) 2018-2026 RustCrypto Developers
 
 License text: see Part II — MIT
 
@@ -3228,14 +3464,14 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-ed25519 2.2.3
+ed25519 3.0.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/signatures/tree/master/ed25519
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
   Copyright 2018-2022 RustCrypto Developers
-  Copyright (c) 2018-2023 RustCrypto Developers
+  Copyright (c) 2018-2026 RustCrypto Developers
 
 License text: see Part II — MIT
 
@@ -3243,7 +3479,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-ed25519-dalek 2.2.0
+ed25519-dalek 3.0.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek
 License: BSD-3-Clause
@@ -3290,13 +3526,13 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-elliptic-curve 0.13.8
+elliptic-curve 0.14.3
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/traits/tree/master/elliptic-curve
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
-  Copyright (c) 2020-2022 RustCrypto Developers
+  Copyright (c) 2020-2026 RustCrypto Developers
 
 License text: see Part II — MIT
 
@@ -3544,7 +3780,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-event-listener 5.4.1
+event-listener 5.4.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/smol-rs/event-listener
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
@@ -3651,6 +3887,20 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+fast-float2 0.2.4
+--------------------------------------------------------------------------------
+Source:  https://github.com/Alexhuszagh/fast-float-rust
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright 2021 Ivan Smirnov
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 fast_image_resize 6.1.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/cykooz/fast_image_resize
@@ -3676,7 +3926,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-faster-hex 0.10.0
+faster-hex 0.10.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/NervosFoundation/faster-hex
 License: MIT
@@ -3786,6 +4036,17 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+fax 0.3.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/pdf-rs/fax
+License: MIT
+
+Copyright notice:
+  Copyright © 2021 The pdf-rs contributers.
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
 fax_derive 0.2.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/pdf-rs/fax
@@ -3813,7 +4074,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-ff 0.13.1
+ff 0.14.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/zkcrypto/ff
 License: MIT  (upstream declares: MIT/Apache-2.0)
@@ -4046,6 +4307,21 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+font-types 0.12.7
+--------------------------------------------------------------------------------
+Source:  https://github.com/googlefonts/fontations
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright 2019 Fontations Developers
+  Copyright (c) 2019 Fontations Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 fontconfig-parser 0.5.8
 --------------------------------------------------------------------------------
 Source:  https://github.com/Riey/fontconfig-parser
@@ -4068,7 +4344,18 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-form_urlencoded 1.2.2
+fontdb 0.24.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/RazrFalcon/fontdb
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2020 Yevhenii Reizner
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+form_urlencoded 1.2.3
 --------------------------------------------------------------------------------
 Source:  https://github.com/servo/rust-url
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -4096,6 +4383,17 @@ Additional requirements / notices:
   Upstream license expression: MIT/Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+fs_extra 1.3.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/webdesus/fs_extra
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2017 Denis Kurilenko
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
 fs2 0.4.3
 --------------------------------------------------------------------------------
 Source:  https://github.com/danburkert/fs2-rs
@@ -4108,17 +4406,6 @@ License text: see Part II — MIT
 
 Additional requirements / notices:
   Upstream license expression: MIT/Apache-2.0. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
-fs_extra 1.3.0
---------------------------------------------------------------------------------
-Source:  https://github.com/webdesus/fs_extra
-License: MIT
-
-Copyright notice:
-  Copyright (c) 2017 Denis Kurilenko
-
-License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
 fsevent-sys 4.1.0
@@ -4451,6 +4738,20 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+ghash 0.6.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/universal-hashes
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2019-2026 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 gif 0.14.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/image-rs/image-gif
@@ -4479,7 +4780,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-git2 0.20.2
+git2 0.21.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-lang/git2-rs
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -5268,7 +5569,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-group 0.13.0
+group 0.14.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/zkcrypto/group
 License: MIT  (upstream declares: MIT/Apache-2.0)
@@ -5308,6 +5609,18 @@ License text: see Part II — MIT
 
 Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+harfrust 0.13.3
+--------------------------------------------------------------------------------
+Source:  https://github.com/harfbuzz/harfrust
+License: MIT
+
+Copyright notice:
+  Copyright (c) HarfBuzz developers
+  Copyright (c) 2020 Yevhenii Reizner
+
+License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
 hash32 0.3.1
@@ -5380,7 +5693,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-hashlink 0.10.0
+hashlink 0.12.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/kyren/hashlink
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -5409,6 +5722,20 @@ Additional requirements / notices:
 
 --------------------------------------------------------------------------------
 hayro-jbig2 0.3.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/LaurenzV/hayro
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) The Hayro Authors
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+hayro-jpeg2000 0.4.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/LaurenzV/hayro
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
@@ -5479,7 +5806,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-hkdf 0.12.4
+hkdf 0.13.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/KDFs
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -5495,6 +5822,20 @@ Additional requirements / notices:
 
 --------------------------------------------------------------------------------
 hmac 0.12.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/MACs
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2017 Artyom Pavlov
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+hmac 0.13.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/MACs
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -5722,7 +6063,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-hybrid-array 0.4.10
+hybrid-array 0.4.15
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/hybrid-array
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -6310,7 +6651,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-jsonwebtoken 10.3.0
+jsonwebtoken 12.0.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/Keats/jsonwebtoken
 License: MIT
@@ -6470,7 +6811,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-libgit2-sys 0.18.2+1.9.1
+libgit2-sys 0.18.8+1.9.7
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-lang/git2-rs
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -6548,7 +6889,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-libsqlite3-sys 0.35.0
+libsqlite3-sys 0.39.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/rusqlite/rusqlite
 License: MIT
@@ -6573,7 +6914,7 @@ Additional requirements / notices:
   Zlib additional terms: this package is used unmodified; no changes were made to the upstream source as incorporated via crates.io.
 
 --------------------------------------------------------------------------------
-libz-sys 1.1.22
+libz-sys 1.1.33
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-lang/libz-sys
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -6616,7 +6957,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-linux-raw-sys 0.4.15
+linux-raw-sys 0.12.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/sunfishcode/linux-raw-sys
 License: MIT  (upstream declares: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)
@@ -6631,7 +6972,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-linux-raw-sys 0.12.1
+linux-raw-sys 0.4.15
 --------------------------------------------------------------------------------
 Source:  https://github.com/sunfishcode/linux-raw-sys
 License: MIT  (upstream declares: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)
@@ -6711,7 +7052,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-lru 0.16.3
+lru 0.16.4
 --------------------------------------------------------------------------------
 Source:  https://github.com/jeromefroe/lru-rs
 License: MIT
@@ -7580,6 +7921,20 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+num_cpus 1.17.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/seanmonstar/num_cpus
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2015-2025 Sean McArthur
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 num-derive 0.4.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-num/num-derive
@@ -7643,20 +7998,6 @@ License: MIT  (upstream declares: MIT OR Apache-2.0)
 
 Copyright notice:
   Copyright (c) 2014 The Rust Project Developers
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
-num_cpus 1.17.0
---------------------------------------------------------------------------------
-Source:  https://github.com/seanmonstar/num_cpus
-License: MIT  (upstream declares: MIT OR Apache-2.0)
-
-Copyright notice:
-  Copyright (c) 2015-2025 Sean McArthur
 
 License text: see Part II — MIT
 
@@ -7754,6 +8095,20 @@ Additional requirements / notices:
   Upstream license expression: Zlib OR Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+objc2-core-graphics 0.3.2
+--------------------------------------------------------------------------------
+Source:  https://github.com/madsmtm/objc2
+License: MIT  (upstream declares: Zlib OR Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) the package authors. See the package repository for details.
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Zlib OR Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 objc2-encode 4.1.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/madsmtm/objc2
@@ -7802,7 +8157,46 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-once_cell 1.21.3
+office_oxide 0.1.17
+--------------------------------------------------------------------------------
+Source:  https://github.com/yfedoseev/office_oxide
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2026 Yury Fedoseev
+  Copyright (c) 2026 Yury Fedoseev and the OfficeOxide project contributors
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+NOTICE file of the package:
+  OfficeOxide
+  Copyright (c) 2026 Yury Fedoseev and the OfficeOxide project contributors
+
+  OfficeOxide is the product; "office_oxide" is the name of its packages/crate.
+
+  This product is licensed under the terms of the MIT license OR the
+  Apache License, Version 2.0, at your option. See LICENSE-MIT and
+  LICENSE-APACHE for the full license texts.
+
+  Copyright in the OfficeOxide code base is held by Yury Fedoseev and the project's
+  contributors; contributions are made under the project's Contributor License
+  Agreement (see CLA.md) and/or the Developer Certificate of Origin (see
+  CONTRIBUTING.md), under which contributors retain ownership of their
+  contributions and license them to the project.
+
+  "OfficeOxide" (the product name) and "office_oxide" (the package name), together with
+  any associated logo, are trademarks of Yury Fedoseev and are not covered by the
+  source-code license. See TRADEMARKS.md.
+
+  Portions of this software incorporate third-party open-source components; their
+  respective licenses are listed in the dependency manifests (Cargo.toml /
+  Cargo.lock and the per-binding package manifests).
+
+--------------------------------------------------------------------------------
+once_cell 1.21.4
 --------------------------------------------------------------------------------
 Source:  https://github.com/matklad/once_cell
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -7956,22 +8350,6 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-ordered-stream 0.2.0
---------------------------------------------------------------------------------
-Source:  https://github.com/danieldg/ordered-stream
-License: MIT  (upstream declares: MIT OR Apache-2.0)
-
-Copyright notice:
-  Copyright holders / authors (from package metadata):
-    - Daniel De Graaf <code@danieldg.net>
-    - Zeeshan Ali Khan <zeeshanak@gnome.org>
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
 ordered_hashmap 0.0.3
 --------------------------------------------------------------------------------
 Source:  https://crates.io/crates/ordered_hashmap/0.0.3
@@ -7986,6 +8364,22 @@ Additional requirements / notices:
   VENDORED WITH LOCAL MODIFICATIONS:
   Vendored at third_party/ordered_hashmap/. Local modifications: rustfmt only (no semantic change); upstream integration tests not vendored. See Cargo.toml VENDORING NOTES.
   Apache-2.0 change notice: this package was modified as described above. Modified files remain under the Apache License 2.0.
+
+--------------------------------------------------------------------------------
+ordered-stream 0.2.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/danieldg/ordered-stream
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - Daniel De Graaf <code@danieldg.net>
+    - Zeeshan Ali Khan <zeeshanak@gnome.org>
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
 os_info 3.14.0
@@ -8011,6 +8405,87 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+Oscura Midnight
+--------------------------------------------------------------------------------
+Source:  https://github.com/narative/oscura
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2025 Narative
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  UI palette for theme `oscura-midnight` in
+  xai-grok-pager-render/src/theme/oscura.rs.
+  Ported from the desktop app design tokens in
+  frontend/apps/grok-desktop/src/themes/oscura-midnight.json (OKLCH→sRGB),
+  which implement the Oscura Midnight aesthetic from narative/oscura (MIT).
+  Some TUI semantic/accent role colors are first-party choices on top of that
+  base.
+
+
+
+
+================================================================================
+PART I (continued) — IN-TREE SOURCE PORTS
+================================================================================
+
+Code adapted from upstream open-source projects into first-party crates (not
+crates.io dependencies and not under third_party/). Paths below are relative
+to this repository root. Ported files have been modified from their originals
+(translated between languages where applicable, adapted to this codebase's
+APIs/runtimes, and extended); this section constitutes the prominent notice
+of those changes required by Apache License 2.0 §4(b). Full license texts are
+in Part II. A crate-local copy of these notices (with the same license bodies)
+ships at crates/codegen/xai-grok-tools/THIRD_PARTY_NOTICES.md.
+
+
+--------------------------------------------------------------------------------
+openai/codex
+--------------------------------------------------------------------------------
+Source:  https://github.com/openai/codex
+License: Apache-2.0
+Upstream paths: codex-rs/core/src/tools/handlers/ (and apply-patch crate)
+
+Copyright notice:
+  Copyright 2025 OpenAI
+
+License text: see Part II — Apache-2.0
+
+Additional requirements / notices:
+  Tool implementations under:
+    crates/codegen/xai-grok-tools/src/implementations/codex/
+  Modules: apply_patch, grep_files, list_dir, read_file.
+  These are derived/portions of openai/codex tool handlers, adapted to this
+  crate's Tool trait and runtime. Apache-2.0 §4 requires retention of
+  copyright, patent, trademark, and attribution notices, a copy of the
+  license, and a notice of changes (this entry).
+
+
+--------------------------------------------------------------------------------
+sst/opencode
+--------------------------------------------------------------------------------
+Source:  https://github.com/sst/opencode
+License: MIT
+Upstream paths: packages/opencode/src/tool/
+
+Copyright notice:
+  Copyright (c) 2025 opencode
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Tool implementations under:
+    crates/codegen/xai-grok-tools/src/implementations/opencode/
+  Modules: bash, edit, glob, grep, read, skill, todowrite, write.
+  These are derived/portions of sst/opencode tools, adapted to this crate's
+  Tool trait and runtime. The MIT copyright and permission notice must be
+  included in all copies or substantial portions of the Software (this entry
+  and the crate-local THIRD_PARTY_NOTICES.md satisfy that for source
+  distributions).
+
+--------------------------------------------------------------------------------
 outref 0.5.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/Nugine/outref
@@ -8022,13 +8497,13 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-p256 0.13.2
+p256 0.14.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/elliptic-curves/tree/master/p256
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
-  Copyright (c) 2020-2023 RustCrypto Developers
+  Copyright (c) 2020-2026 RustCrypto Developers
 
 License text: see Part II — MIT
 
@@ -8036,7 +8511,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-p384 0.13.1
+p384 0.14.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/elliptic-curves/tree/master/p384
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
@@ -8149,21 +8624,57 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-pdf_oxide 0.3.46
+pdf_oxide 0.3.78
 --------------------------------------------------------------------------------
 Source:  https://github.com/yfedoseev/pdf_oxide
 License: MIT  (upstream declares: MIT OR Apache-2.0)
 
 Copyright notice:
   Copyright (c) 2025-present Yury Fedoseev
+  Copyright (c) 2025-2026 Yury Fedoseev and the PDFOxide project contributors
 
 License text: see Part II — MIT
 
 Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
+NOTICE file of the package:
+  PDFOxide
+  Copyright (c) 2025-2026 Yury Fedoseev and the PDFOxide project contributors
+
+  PDFOxide is the product; "pdf_oxide" is the name of its packages/crate.
+
+  This product is licensed under the terms of the MIT license OR the
+  Apache License, Version 2.0, at your option. See LICENSE-MIT and
+  LICENSE-APACHE for the full license texts.
+
+  Copyright in the PDFOxide code base is held by Yury Fedoseev and the project's
+  contributors; contributions are made under the project's Contributor License
+  Agreement (see CLA.md) and/or the Developer Certificate of Origin (see
+  CONTRIBUTING.md), under which contributors retain ownership of their
+  contributions and license them to the project.
+
+  "PDFOxide" (the product name) and "pdf_oxide" (the package name), together with
+  any associated logo, are trademarks of Yury Fedoseev and are not covered by the
+  source-code license. See TRADEMARKS.md.
+
+  Portions of this software incorporate third-party open-source components; their
+  respective licenses are listed in the dependency manifests (Cargo.toml /
+  Cargo.lock and the per-binding package manifests).
+
 --------------------------------------------------------------------------------
 pem 3.0.6
+--------------------------------------------------------------------------------
+Source:  https://github.com/jcreekmore/pem-rs
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2016 Jonathan Creekmore
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+pem 4.0.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/jcreekmore/pem-rs
 License: MIT
@@ -8181,6 +8692,20 @@ License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
   Copyright (c) 2021 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+pem-rfc7468 1.0.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/formats/tree/master/pem-rfc7468
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2021-2025 The RustCrypto Project Developers
 
 License text: see Part II — MIT
 
@@ -8333,6 +8858,17 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+phf 0.14.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/rust-phf/rust-phf
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
 phf_codegen 0.11.3
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-phf/rust-phf
@@ -8388,6 +8924,17 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+phf_generator 0.14.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/rust-phf/rust-phf
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
 phf_macros 0.11.3
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-phf/rust-phf
@@ -8421,6 +8968,17 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+phf_macros 0.14.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/rust-phf/rust-phf
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
 phf_shared 0.11.3
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-phf/rust-phf
@@ -8444,6 +9002,17 @@ License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
 phf_shared 0.13.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/rust-phf/rust-phf
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+phf_shared 0.14.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-phf/rust-phf
 License: MIT
@@ -8552,6 +9121,20 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+pkcs1 0.8.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/formats/tree/master/pkcs1
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2021-2026 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 pkcs8 0.10.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/formats/tree/master/pkcs8
@@ -8559,6 +9142,20 @@ License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
   Copyright (c) 2020-2023 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+pkcs8 0.11.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/formats/tree/master/pkcs8
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2020-2026 The RustCrypto Project Developers
 
 License text: see Part II — MIT
 
@@ -8580,7 +9177,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-plist 1.8.0
+plist 1.10.3
 --------------------------------------------------------------------------------
 Source:  https://github.com/ebarnard/rust-plist
 License: MIT
@@ -8647,6 +9244,20 @@ License text: see Part II — MIT
 
 Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+polyval 0.7.3
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/universal-hashes
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2019-2026 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
 portable-atomic 1.11.1
@@ -8770,7 +9381,21 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-primeorder 0.13.6
+primefield 0.14.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/elliptic-curves
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2024-2026 RustCrypto Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+primeorder 0.14.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/elliptic-curves/tree/master/primeorder
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
@@ -9007,7 +9632,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-pulldown-cmark 0.13.0
+pulldown-cmark 0.13.6
 --------------------------------------------------------------------------------
 Source:  https://github.com/raphlinus/pulldown-cmark
 License: MIT
@@ -9071,6 +9696,20 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+qrcode 0.14.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/kennytm/qrcode-rust
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2016 kennytm
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 quick-error 2.0.1
 --------------------------------------------------------------------------------
 Source:  http://github.com/tailhook/quick-error
@@ -9085,7 +9724,7 @@ Additional requirements / notices:
   Upstream license expression: MIT/Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-quick-xml 0.38.3
+quick-xml 0.39.4
 --------------------------------------------------------------------------------
 Source:  https://github.com/tafia/quick-xml
 License: MIT
@@ -9096,7 +9735,18 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-quick-xml 0.39.4
+quick-xml 0.41.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/tafia/quick-xml
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2016 Johann Tuffe
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+quick-xml 0.42.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/tafia/quick-xml
 License: MIT
@@ -9122,7 +9772,22 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-rand 0.8.5
+rand 0.10.4
+--------------------------------------------------------------------------------
+Source:  https://github.com/rust-random/rand
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright 2018 Developers of the Rand project
+  Copyright (c) 2014 The Rust Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+rand 0.8.8
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-random/rand
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -9138,21 +9803,6 @@ Additional requirements / notices:
 
 --------------------------------------------------------------------------------
 rand 0.9.5
---------------------------------------------------------------------------------
-Source:  https://github.com/rust-random/rand
-License: MIT  (upstream declares: MIT OR Apache-2.0)
-
-Copyright notice:
-  Copyright 2018 Developers of the Rand project
-  Copyright (c) 2014 The Rust Project Developers
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
-rand 0.10.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-random/rand
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -9197,6 +9847,20 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+rand_core 0.10.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/rust-random/rand_core
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2018-2026 The Rand Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 rand_core 0.6.4
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-random/rand
@@ -9220,20 +9884,6 @@ License: MIT  (upstream declares: MIT OR Apache-2.0)
 Copyright notice:
   Copyright 2018 Developers of the Rand project
   Copyright (c) 2014 The Rust Project Developers
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
-rand_core 0.10.0
---------------------------------------------------------------------------------
-Source:  https://github.com/rust-random/rand_core
-License: MIT  (upstream declares: MIT OR Apache-2.0)
-
-Copyright notice:
-  Copyright (c) 2018-2026 The Rand Project Developers
 
 License text: see Part II — MIT
 
@@ -9324,6 +9974,21 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
+read-fonts 0.43.3
+--------------------------------------------------------------------------------
+Source:  https://github.com/googlefonts/fontations
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright 2019 Fontations Developers
+  Copyright (c) 2019 Fontations Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 ref-cast 1.0.25
 --------------------------------------------------------------------------------
 Source:  https://github.com/dtolnay/ref-cast
@@ -9380,7 +10045,7 @@ Additional requirements / notices:
   Upstream license expression: MIT/Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-regex 1.12.4
+regex 1.13.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-lang/regex
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -9394,7 +10059,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-regex-automata 0.4.13
+regex-automata 0.4.19
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-lang/regex
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -9422,7 +10087,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-regex-syntax 0.8.11
+regex-syntax 0.8.12
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-lang/regex
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -9538,14 +10203,14 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-rfc6979 0.4.0
+rfc6979 0.6.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/signatures/tree/master/rfc6979
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
   Copyright 2018-2022 RustCrypto Developers
-  Copyright (c) 2018-2022 RustCrypto Developers
+  Copyright (c) 2018-2026 RustCrypto Developers
 
 License text: see Part II — MIT
 
@@ -9616,13 +10281,13 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 AND ISC. All of the following license terms apply: Apache-2.0, ISC.
 
 --------------------------------------------------------------------------------
-rmcp 3.2.0
+rmcp 3.10.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/modelcontextprotocol/rust-sdk
 License: Apache-2.0
 
 Copyright notice:
-  Copyright (c) the package authors. See the package repository for details.
+  Copyright (c) 2024-2025 Model Context Protocol a Series of LF Projects, LLC.
 
 License text: see Part II — Apache-2.0
 
@@ -9630,13 +10295,13 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-rmcp-macros 3.2.0
+rmcp-macros 3.10.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/modelcontextprotocol/rust-sdk
 License: Apache-2.0
 
 Copyright notice:
-  Copyright (c) the package authors. See the package repository for details.
+  Copyright (c) 2024-2025 Model Context Protocol a Series of LF Projects, LLC.
 
 License text: see Part II — Apache-2.0
 
@@ -9665,6 +10330,22 @@ License: MIT  (upstream declares: MIT OR Apache-2.0)
 
 Copyright notice:
   Copyright (c) 2018 Yevhenii Reizner
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+rsa 0.10.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/RSA
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - RustCrypto Developers
+    - dignifiedquire <dignifiedquire@gmail.com>
 
 License text: see Part II — MIT
 
@@ -9704,7 +10385,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-rusqlite 0.37.0
+rusqlite 0.41.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/rusqlite/rusqlite
 License: MIT
@@ -9788,7 +10469,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-rustix 1.1.4
+rustix 1.1.6
 --------------------------------------------------------------------------------
 Source:  https://github.com/bytecodealliance/rustix
 License: MIT  (upstream declares: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)
@@ -9804,7 +10485,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-rustls 0.23.37
+rustls 0.23.46
 --------------------------------------------------------------------------------
 Source:  https://github.com/rustls/rustls
 License: MIT  (upstream declares: Apache-2.0 OR ISC OR MIT)
@@ -9863,7 +10544,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-rustls-webpki 0.103.13
+rustls-webpki 0.103.17
 --------------------------------------------------------------------------------
 Source:  https://github.com/rustls/webpki
 License: ISC
@@ -9901,7 +10582,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-ryu 1.0.20
+ryu 1.0.23
 --------------------------------------------------------------------------------
 Source:  https://github.com/dtolnay/ryu
 License: Apache-2.0  (upstream declares: Apache-2.0 OR BSL-1.0)
@@ -10026,13 +10707,13 @@ Copyright notice:
 License text: see Part II — ISC
 
 --------------------------------------------------------------------------------
-sec1 0.7.3
+sec1 0.8.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/RustCrypto/formats/tree/master/sec1
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
-  Copyright (c) 2021-2022 The RustCrypto Project Developers
+  Copyright (c) 2021-2026 The RustCrypto Project Developers
 
 License text: see Part II — MIT
 
@@ -10290,7 +10971,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-serde_json 1.0.149
+serde_json 1.0.157
 --------------------------------------------------------------------------------
 Source:  https://github.com/serde-rs/json
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -10458,6 +11139,23 @@ Copyright notice:
   Copyright (c) 2006-2009 Graydon Hoare
   Copyright (c) 2009-2013 Mozilla Foundation
   Copyright (c) 2016 Artyom Pavlov
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+sha1 0.11.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/hashes
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2016-2026 The RustCrypto Project Developers
+  Copyright (c) 2016 Artyom Pavlov
+  Copyright (c) 2009-2013 Mozilla Foundation
+  Copyright (c) 2006-2009 Graydon Hoare
 
 License text: see Part II — MIT
 
@@ -10642,6 +11340,20 @@ License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
   Copyright (c) 2018-2023 RustCrypto Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+signature 3.0.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/traits/tree/master/signature
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2018-2026 RustCrypto Developers
 
 License text: see Part II — MIT
 
@@ -10893,7 +11605,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-smallvec 1.15.1
+smallvec 1.16.7
 --------------------------------------------------------------------------------
 Source:  https://github.com/servo/rust-smallvec
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -10934,6 +11646,20 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+snow 0.10.3
+--------------------------------------------------------------------------------
+Source:  https://github.com/mcginty/snow
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2021 Jake McGinty
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 socket2 0.6.4
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-lang/socket2
@@ -10948,7 +11674,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-spin 0.9.8
+spin 0.10.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/mvdnes/spin-rs
 License: MIT
@@ -10959,7 +11685,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-spin 0.10.0
+spin 0.9.8
 --------------------------------------------------------------------------------
 Source:  https://github.com/mvdnes/spin-rs
 License: MIT
@@ -10977,6 +11703,20 @@ License: MIT  (upstream declares: Apache-2.0 OR MIT)
 
 Copyright notice:
   Copyright (c) 2021-2023 The RustCrypto Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+spki 0.8.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/formats/tree/master/spki
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2021-2026 The RustCrypto Project Developers
 
 License text: see Part II — MIT
 
@@ -11942,7 +12682,35 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-taffy 0.10.1
+system-configuration 0.7.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/mullvad/system-configuration-rs
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2024 Mullvad VPN AB
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+system-configuration-sys 0.6.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/mullvad/system-configuration-rs
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2024 Mullvad VPN AB
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+taffy 0.14.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/DioxusLabs/taffy
 License: MIT
@@ -12382,7 +13150,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-tokio 1.52.3
+tokio 1.54.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/tokio-rs/tokio
 License: MIT
@@ -12454,7 +13222,7 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-tokio-util 0.7.17
+tokio-util 0.7.20
 --------------------------------------------------------------------------------
 Source:  https://github.com/tokio-rs/tokio
 License: MIT
@@ -12463,6 +13231,51 @@ Copyright notice:
   Copyright (c) Tokio Contributors
 
 License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+Tokyo Night
+--------------------------------------------------------------------------------
+Source:  https://github.com/folke/tokyonight.nvim
+License: Apache-2.0
+
+Copyright notice:
+  Copyright holders / authors:
+    - Folke Lemaitre and contributors (tokyonight.nvim)
+    - Original Tokyo Night VS Code palette lineage: enkia / tokyo-night
+      (https://github.com/enkia/tokyo-night-vscode-theme; upstream MIT)
+
+License text: see Part II — Apache-2.0
+
+Additional requirements / notices:
+  UI palette for theme `tokyonight` (Night/Storm hexes) in
+  xai-grok-pager-render/src/theme/tokyonight.rs.
+  Bundled TextMate syntax theme:
+    crates/codegen/xai-grok-pager-render/assets/tokyo-night.tmTheme
+    crates/codegen/xai-grok-markdown/assets/tokyo-night.tmTheme
+  First-party theme `groknight` reuses Tokyo Night accent hexes (same entry).
+  Palette hexes match the Tokyo Night Night/Storm colors shared by the nvim
+  port (Apache-2.0) and the original VS Code theme (MIT). This distribution
+  attributes the palette and bundled .tmTheme under Apache-2.0 via the nvim
+  port as the primary reference used for the TUI constants; the VS Code
+  lineage is noted for completeness.
+
+
+--------------------------------------------------------------------------------
+Rosé Pine Moon
+--------------------------------------------------------------------------------
+Source:  https://github.com/rose-pine/rose-pine-theme
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2023 Rosé Pine
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  UI palette for theme `rosepine-moon` in
+  xai-grok-pager-render/src/theme/rosepine.rs (Moon variant hexes from the
+  Rosé Pine palette).
+
 
 --------------------------------------------------------------------------------
 toml 0.9.12+spec-1.1.0
@@ -12777,6 +13590,17 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+tree_magic_mini 3.2.2
+--------------------------------------------------------------------------------
+Source:  https://github.com/mbrubeck/tree_magic
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2017 Aaron Hancock
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
 tree-sitter 0.25.10
 --------------------------------------------------------------------------------
 Source:  https://github.com/tree-sitter/tree-sitter
@@ -12871,17 +13695,6 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-tree_magic_mini 3.2.2
---------------------------------------------------------------------------------
-Source:  https://github.com/mbrubeck/tree_magic
-License: MIT
-
-Copyright notice:
-  Copyright (c) 2017 Aaron Hancock
-
-License text: see Part II — MIT
-
---------------------------------------------------------------------------------
 try-lock 0.2.5
 --------------------------------------------------------------------------------
 Source:  https://github.com/seanmonstar/try-lock
@@ -12952,7 +13765,22 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-typenum 1.19.0
+typed-path 0.13.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/chipsenkbeil/typed-path
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - Chip Senkbeil <chip@senkbeil.org>
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+typenum 1.20.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/paholg/typenum
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -13323,6 +14151,20 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+universal-hash 0.6.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/traits
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2019-2025 RustCrypto Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 unsafe-libyaml 0.2.11
 --------------------------------------------------------------------------------
 Source:  https://github.com/dtolnay/unsafe-libyaml
@@ -13357,7 +14199,7 @@ Copyright notice:
 License text: see Part II — ISC
 
 --------------------------------------------------------------------------------
-url 2.5.8
+url 2.5.9
 --------------------------------------------------------------------------------
 Source:  https://github.com/servo/rust-url
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -13418,17 +14260,6 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-utf8-width 0.1.7
---------------------------------------------------------------------------------
-Source:  https://github.com/magiclen/utf8-width
-License: MIT
-
-Copyright notice:
-  Copyright (c) 2020 magiclen.org (Ron Li)
-
-License text: see Part II — MIT
-
---------------------------------------------------------------------------------
 utf8_iter 1.0.4
 --------------------------------------------------------------------------------
 Source:  https://github.com/hsivonen/utf8_iter
@@ -13442,6 +14273,17 @@ License text: see Part II — MIT
 
 Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+utf8-width 0.1.7
+--------------------------------------------------------------------------------
+Source:  https://github.com/magiclen/utf8-width
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2020 magiclen.org (Ron Li)
+
+License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
 utf8parse 0.2.2
@@ -13458,7 +14300,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-uuid 1.23.1
+uuid 1.29.3
 --------------------------------------------------------------------------------
 Source:  https://github.com/uuid-rs/uuid
 License: MIT  (upstream declares: Apache-2.0 OR MIT)
@@ -13696,6 +14538,20 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
+web_atoms 0.2.3
+--------------------------------------------------------------------------------
+Source:  https://github.com/servo/html5ever
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2014 The html5ever Project Developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
 web-time 1.1.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/daxpedda/web-time
@@ -13704,20 +14560,6 @@ License: MIT  (upstream declares: MIT OR Apache-2.0)
 Copyright notice:
   Copyright 2023 dAxpeDDa
   Copyright (c) 2023 dAxpeDDa
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
-web_atoms 0.2.3
---------------------------------------------------------------------------------
-Source:  https://github.com/servo/html5ever
-License: MIT  (upstream declares: MIT OR Apache-2.0)
-
-Copyright notice:
-  Copyright (c) 2014 The html5ever Project Developers
 
 License text: see Part II — MIT
 
@@ -13750,7 +14592,7 @@ Copyright notice:
 License text: see Part II — CDLA-Permissive-2.0
 
 --------------------------------------------------------------------------------
-webpki-roots 1.0.3
+webpki-roots 1.0.12
 --------------------------------------------------------------------------------
 Source:  https://github.com/rustls/webpki-roots
 License: CDLA-Permissive-2.0
@@ -13762,6 +14604,20 @@ License text: see Part II — CDLA-Permissive-2.0
 
 --------------------------------------------------------------------------------
 weezl 0.1.10
+--------------------------------------------------------------------------------
+Source:  https://github.com/image-rs/weezl
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) HeroicKatora 2020
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+weezl 0.2.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/image-rs/weezl
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -13940,6 +14796,48 @@ Additional requirements / notices:
 
 --------------------------------------------------------------------------------
 windows 0.62.2
+--------------------------------------------------------------------------------
+Source:  https://github.com/microsoft/windows-rs
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) Microsoft Corporation.
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+windows_aarch64_msvc 0.48.5
+--------------------------------------------------------------------------------
+Source:  https://github.com/microsoft/windows-rs
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) Microsoft Corporation.
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+windows_aarch64_msvc 0.52.6
+--------------------------------------------------------------------------------
+Source:  https://github.com/microsoft/windows-rs
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) Microsoft Corporation.
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+windows_aarch64_msvc 0.53.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/microsoft/windows-rs
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -14359,48 +15257,6 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-windows_aarch64_msvc 0.48.5
---------------------------------------------------------------------------------
-Source:  https://github.com/microsoft/windows-rs
-License: MIT  (upstream declares: MIT OR Apache-2.0)
-
-Copyright notice:
-  Copyright (c) Microsoft Corporation.
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
-windows_aarch64_msvc 0.52.6
---------------------------------------------------------------------------------
-Source:  https://github.com/microsoft/windows-rs
-License: MIT  (upstream declares: MIT OR Apache-2.0)
-
-Copyright notice:
-  Copyright (c) Microsoft Corporation.
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
-windows_aarch64_msvc 0.53.1
---------------------------------------------------------------------------------
-Source:  https://github.com/microsoft/windows-rs
-License: MIT  (upstream declares: MIT OR Apache-2.0)
-
-Copyright notice:
-  Copyright (c) Microsoft Corporation.
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
-
---------------------------------------------------------------------------------
 windows_x86_64_msvc 0.48.5
 --------------------------------------------------------------------------------
 Source:  https://github.com/microsoft/windows-rs
@@ -14499,6 +15355,21 @@ License text: see Part II — MIT
 
 Additional requirements / notices:
   Upstream license expression: MIT/Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+wnaf 0.14.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/RustCrypto/elliptic-curves
+License: MIT  (upstream declares: Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2026 RustCrypto Developers
+  Copyright (c) 2018-2025 `group` crate developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
 write-fonts 0.43.0
@@ -14841,7 +15712,7 @@ Copyright notice:
 License text: see Part II — Unicode-3.0
 
 --------------------------------------------------------------------------------
-zip 3.0.0
+zip 9.1.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/zip-rs/zip
 License: MIT
@@ -14892,44 +15763,57 @@ Copyright notice:
 License text: see Part II — MIT
 
 --------------------------------------------------------------------------------
-zstd 0.13.3
+zopfli 0.8.3
 --------------------------------------------------------------------------------
-Source:  https://github.com/gyscos/zstd-rs
-License: MIT
+Source:  https://github.com/zopfli-rs/zopfli
+License: Apache-2.0
 
 Copyright notice:
-  Copyright (c) 2016 Alexandre Bury
+  Copyright 2011 Google Inc.
 
-License text: see Part II — MIT
-
---------------------------------------------------------------------------------
-zstd-safe 7.2.4
---------------------------------------------------------------------------------
-Source:  https://github.com/gyscos/zstd-rs
-License: MIT  (upstream declares: MIT OR Apache-2.0)
-
-Copyright notice:
-  Copyright (c) 2016 Alexandre Bury
-
-License text: see Part II — MIT
+License text: see Part II — Apache-2.0
 
 Additional requirements / notices:
-  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+  Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-zstd-sys 2.0.16+zstd.1.5.7
+zstd 0.13.5
 --------------------------------------------------------------------------------
 Source:  https://github.com/gyscos/zstd-rs
-License: MIT  (upstream declares: MIT/Apache-2.0)
+License: BSD-3-Clause
 
 Copyright notice:
-  Copyright (c) 2016 Alexandre Bury
-  Copyright (c) 2016-present, Facebook, Inc. All rights reserved.
+  Copyright (c) 2026, Alexandre Bury
 
-License text: see Part II — MIT
+License text: see Part II — BSD-3-Clause
+
+--------------------------------------------------------------------------------
+zstd-safe 7.4.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/gyscos/zstd-rs
+License: BSD-3-Clause
+
+Copyright notice:
+  Copyright (c) 2026, Alexandre Bury
+
+License text: see Part II — BSD-3-Clause
+
+--------------------------------------------------------------------------------
+zstd-sys 2.1.3+zstd.1.5.7
+--------------------------------------------------------------------------------
+Source:  https://github.com/gyscos/zstd-rs
+License: BSD-3-Clause AND BSD-2-Clause
+  (applicable terms: BSD-3-Clause, BSD-2-Clause)
+
+Copyright notice:
+  Copyright (c) 2026, Alexandre Bury
+  Copyright (C) 2013-2016, Yann Collet.
+  Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+License text: see Part II — BSD-3-Clause; BSD-2-Clause
 
 Additional requirements / notices:
-  Upstream license expression: MIT/Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+  Upstream license expression: BSD-3-Clause AND BSD-2-Clause. All of the following license terms apply: BSD-3-Clause, BSD-2-Clause.
 
 --------------------------------------------------------------------------------
 zune-core 0.5.1
@@ -14993,156 +15877,6 @@ Copyright notice:
     - turbocooler <turbocooler@cocaine.ninja>
 
 License text: see Part II — MIT
-
---------------------------------------------------------------------------------
-borrow-or-share 0.2.2
---------------------------------------------------------------------------------
-Source:  https://github.com/yescallop/borrow-or-share
-License: MIT-0
-
-Copyright notice:
-  Copyright holders / authors (from package metadata):
-    - Scallop Ye <yescallop@gmail.com>
-
-License text: see upstream https://github.com/yescallop/borrow-or-share (license: MIT-0)
-
-================================================================================
-PART I (continued) — BUNDLED UI / SYNTAX THEMES
-================================================================================
-
-In-tree TUI palettes and bundled TextMate (.tmTheme) assets under
-xai-grok-pager-render / xai-grok-markdown. Not crates.io dependencies.
-
-First-party themes (not listed as third-party entries):
-  - groknight, grokday, auto — xAI original
-  - groknight reuses Tokyo Night accent hexes (covered by the Tokyo Night entry)
-
-
---------------------------------------------------------------------------------
-Tokyo Night
---------------------------------------------------------------------------------
-Source:  https://github.com/folke/tokyonight.nvim
-License: Apache-2.0
-
-Copyright notice:
-  Copyright holders / authors:
-    - Folke Lemaitre and contributors (tokyonight.nvim)
-    - Original Tokyo Night VS Code palette lineage: enkia / tokyo-night
-      (https://github.com/enkia/tokyo-night-vscode-theme; upstream MIT)
-
-License text: see Part II — Apache-2.0
-
-Additional requirements / notices:
-  UI palette for theme `tokyonight` (Night/Storm hexes) in
-  xai-grok-pager-render/src/theme/tokyonight.rs.
-  Bundled TextMate syntax theme:
-    crates/codegen/xai-grok-pager-render/assets/tokyo-night.tmTheme
-    crates/codegen/xai-grok-markdown/assets/tokyo-night.tmTheme
-  First-party theme `groknight` reuses Tokyo Night accent hexes (same entry).
-  Palette hexes match the Tokyo Night Night/Storm colors shared by the nvim
-  port (Apache-2.0) and the original VS Code theme (MIT). This distribution
-  attributes the palette and bundled .tmTheme under Apache-2.0 via the nvim
-  port as the primary reference used for the TUI constants; the VS Code
-  lineage is noted for completeness.
-
-
---------------------------------------------------------------------------------
-Rosé Pine Moon
---------------------------------------------------------------------------------
-Source:  https://github.com/rose-pine/rose-pine-theme
-License: MIT
-
-Copyright notice:
-  Copyright (c) 2023 Rosé Pine
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  UI palette for theme `rosepine-moon` in
-  xai-grok-pager-render/src/theme/rosepine.rs (Moon variant hexes from the
-  Rosé Pine palette).
-
-
---------------------------------------------------------------------------------
-Oscura Midnight
---------------------------------------------------------------------------------
-Source:  https://github.com/narative/oscura
-License: MIT
-
-Copyright notice:
-  Copyright (c) 2025 Narative
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  UI palette for theme `oscura-midnight` in
-  xai-grok-pager-render/src/theme/oscura.rs.
-  Ported from the desktop app design tokens in
-  frontend/apps/grok-desktop/src/themes/oscura-midnight.json (OKLCH→sRGB),
-  which implement the Oscura Midnight aesthetic from narative/oscura (MIT).
-  Some TUI semantic/accent role colors are first-party choices on top of that
-  base.
-
-
-
-
-================================================================================
-PART I (continued) — IN-TREE SOURCE PORTS
-================================================================================
-
-Code adapted from upstream open-source projects into first-party crates (not
-crates.io dependencies and not under third_party/). Paths below are relative
-to this repository root. Ported files have been modified from their originals
-(translated between languages where applicable, adapted to this codebase's
-APIs/runtimes, and extended); this section constitutes the prominent notice
-of those changes required by Apache License 2.0 §4(b). Full license texts are
-in Part II. A crate-local copy of these notices (with the same license bodies)
-ships at crates/codegen/xai-grok-tools/THIRD_PARTY_NOTICES.md.
-
-
---------------------------------------------------------------------------------
-openai/codex
---------------------------------------------------------------------------------
-Source:  https://github.com/openai/codex
-License: Apache-2.0
-Upstream paths: codex-rs/core/src/tools/handlers/ (and apply-patch crate)
-
-Copyright notice:
-  Copyright 2025 OpenAI
-
-License text: see Part II — Apache-2.0
-
-Additional requirements / notices:
-  Tool implementations under:
-    crates/codegen/xai-grok-tools/src/implementations/codex/
-  Modules: apply_patch, grep_files, list_dir, read_file.
-  These are derived/portions of openai/codex tool handlers, adapted to this
-  crate's Tool trait and runtime. Apache-2.0 §4 requires retention of
-  copyright, patent, trademark, and attribution notices, a copy of the
-  license, and a notice of changes (this entry).
-
-
---------------------------------------------------------------------------------
-sst/opencode
---------------------------------------------------------------------------------
-Source:  https://github.com/sst/opencode
-License: MIT
-Upstream paths: packages/opencode/src/tool/
-
-Copyright notice:
-  Copyright (c) 2025 opencode
-
-License text: see Part II — MIT
-
-Additional requirements / notices:
-  Tool implementations under:
-    crates/codegen/xai-grok-tools/src/implementations/opencode/
-  Modules: bash, edit, glob, grep, read, skill, todowrite, write.
-  These are derived/portions of sst/opencode tools, adapted to this crate's
-  Tool trait and runtime. The MIT copyright and permission notice must be
-  included in all copies or substantial portions of the Software (this entry
-  and the crate-local THIRD_PARTY_NOTICES.md satisfy that for source
-  distributions).
 
 
 ================================================================================

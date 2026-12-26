@@ -3446,7 +3446,7 @@ async fn workflow_spawns_bypass_the_session_concurrent_limit() {
     harness.actor.abort();
 }
 
-/// R-232: the children that hold the slots wait for their hooks, so a hook's agent that waited for a slot would hang them
+/// The children that hold the slots wait for their hooks, so a hook's agent that waited for a slot would hang them
 /// all. It starts with every slot taken, takes none itself, and the model's agent lists do not show it.
 #[tokio::test]
 async fn a_hook_agent_never_waits_for_a_slot_and_takes_none() {

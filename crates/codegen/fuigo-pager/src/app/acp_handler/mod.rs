@@ -284,7 +284,7 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
                                 prompt_id = %notif_pid,
                                 "pending-adoption buffer full; dropping update (kept prefix)",
                             );
-                            // A dropped chunk was still seen: speech must not start mid-reply at the next one (R-419).
+                            // A dropped chunk was still seen: speech must not start mid-reply at the next one.
                             if matches!(
                                 notif.request.update,
                                 acp::SessionUpdate::AgentMessageChunk(_)
@@ -362,7 +362,7 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
                                 && agent.session.state.is_turn_running()
                                 && !is_server_initiated_prompt(prompt)
                             {
-                                // Admit, do not mute: only the chunk that starts the turn's text can open speech (R-412).
+                                // Admit, do not mute: only the chunk that starts the turn's text can open speech.
                                 let first = !agent.session.tracker.assistant_text_started(prompt);
                                 app.speaker
                                     .receive(id, prompt, first, &update, &app.voice_config);
@@ -394,7 +394,7 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
                                 .handle_update(update, &meta, &mut agent.scrollback)
                         };
                         if let Some(pid) = meta.prompt_id.as_ref() {
-                            // R-210: it ran, so its text is not for the prompt box
+                            // It ran, so its text is not for the prompt box
                             agent.queue_take_backs.retain(|row| row.id != *pid);
                         }
                         if meta.is_replay

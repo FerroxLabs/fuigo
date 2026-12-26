@@ -178,6 +178,14 @@ posted; : > "$T/gh.refuse"
 step_ok 'post retries once' post
 check 'with everything in the review text' jq -e '.comments == [] and (.body | contains("off by one"))' "$T/gh.body.2"
 
+posted; : > "$T/gh.refuse"
+jq '.findings[0] as $f | .findings = [range(30) | $f | .title = "t\(.)" | .body = ("x" * 4000)] | .not_checked = "NOT-CHECKED-KEPT"' "$findings" > "$T/big"; cp "$T/big" "$findings"
+step_ok 'post retries with more text than fits' post
+check 'whole findings only, Not checked kept, the omitted count is true' jq -e '
+  ([.body | scan("x{4000}")] | length) as $n
+  | (.body | length) <= 60000 and $n > 0 and $n < 30 and (.body | contains("NOT-CHECKED-KEPT"))
+    and (.body | contains("\(30 - $n) more finding(s) did not fit"))' "$T/gh.body.2"
+
 echo '# a wrong artifact'
 posted; echo '{"number":8,"head_sha":"x"}' > "$runner_temp/fuigo-review-in/meta.json"
 step_fails 'another commit' post 'belongs to another commit'

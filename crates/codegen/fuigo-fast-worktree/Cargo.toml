@@ -35,6 +35,8 @@ crossbeam = { workspace = true }
 dashmap = { workspace = true }
 dunce = { workspace = true }
 fuigo-dirs = { workspace = true }
+fuigo-sandbox = { path = "../fuigo-sandbox", default-features = false }
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 gix = { workspace = true, features = ["status", "parallel"] }
 gix-status = { version = "0.30.0" }
 globset = { workspace = true }

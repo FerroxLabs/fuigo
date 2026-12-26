@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(m["read_file"].text, "user");
     }
 
-    /// Astra r4 Medium: a project guidance file linked outside its folder is not applied; one linked inside is; the
+    /// A project guidance file linked outside its folder is not applied; one linked inside is; the
     /// user file still follows links.
     #[cfg(unix)]
     #[test]

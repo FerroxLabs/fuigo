@@ -2276,7 +2276,7 @@ async fn w_tui_77_an_approved_sign_in_is_never_saved_after_a_sign_out_or_over_a_
     }
 }
 
-/// R-197: a new sign-in supersedes the old one before it needs the callback port, then waits for that port, not forever.
+/// A new sign-in supersedes the old one before it needs the callback port, then waits for that port, not forever.
 #[tokio::test]
 async fn a_new_sign_in_supersedes_the_old_one_first_then_waits_for_its_port() {
     let provider = SubscriptionProvider::Chatgpt;

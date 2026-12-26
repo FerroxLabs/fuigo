@@ -1151,7 +1151,7 @@ impl ScrollbackState {
             &self.expanded_groups,
         );
 
-        // R-102: a run that opened on its own (a member failed) shows rows its fold had set to 1 and 0
+        // A run that opened on its own (a member failed) shows rows its fold had set to 1 and 0
         // Re-estimate them and leave them unmeasured, so the viewport pass measures them as a full rebuild would
         let show_thinking = crate::appearance::cache::load_show_thinking_blocks();
         let theme = (!folded_before.is_empty()).then(Theme::current);
@@ -1194,8 +1194,9 @@ impl ScrollbackState {
                 let truncated_height = cache.entry_truncated_heights[idx];
                 let min_height = truncated_height.min(MAX_TRUNCATED_HEADER_HEIGHT);
                 // Expanded foldable prompts participate in push calculations but don't stick themselves; they scroll away normally
-                let sticky =
-                    !(entry.block.is_foldable() && entry.display_mode == DisplayMode::Expanded);
+                let sticky = !(entry.block.is_foldable()
+                    && entry.display_mode == DisplayMode::Expanded)
+                    && entry.media_expanded.is_empty();
                 cache.prompt_descriptors.push(PromptDescriptor {
                     entry_idx: idx,
                     y_virtual: y,
@@ -1478,8 +1479,9 @@ impl ScrollbackState {
             {
                 let truncated_height = cache.entry_truncated_heights[idx];
                 let min_height = truncated_height.min(MAX_TRUNCATED_HEADER_HEIGHT);
-                let sticky =
-                    !(entry.block.is_foldable() && entry.display_mode == DisplayMode::Expanded);
+                let sticky = !(entry.block.is_foldable()
+                    && entry.display_mode == DisplayMode::Expanded)
+                    && entry.media_expanded.is_empty();
                 cache.prompt_descriptors.push(PromptDescriptor {
                     entry_idx: idx,
                     y_virtual: y,

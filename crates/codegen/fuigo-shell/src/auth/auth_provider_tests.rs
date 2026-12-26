@@ -802,6 +802,7 @@ async fn provider_helper_env_scrubs_first_party_credentials() {
         "FUIGO_POLICY_PATH",
         "FUIGO_POLICY_SHA256",
         "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
         "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
         "FUIGO_TELEMETRY_EVENTS_API_KEY",
         "FUIGO_TELEMETRY_MIXPANEL_TOKEN",
@@ -942,7 +943,7 @@ async fn provider_command_runs_in_cwd() {
     );
 }
 
-/// P120 (Astra r1 #5): the helper's explicit `FUIGO_AUTH_PROVIDER_*` variables arrive: the shared filter runs before
+/// P120: the helper's explicit `FUIGO_AUTH_PROVIDER_*` variables arrive: the shared filter runs before
 /// them, never after. The filter removes Fuigo-OWNED secrets only, so a config-registered name of the same spelling
 /// would be the user's own and stay too.
 #[tokio::test]
@@ -982,7 +983,7 @@ async fn p120_explicit_provider_variables_survive_the_secret_filter() {
     );
 }
 
-/// R-221 (4): what a helper prints may be a token, so a failed run is described by the command's name and its exit
+/// What a helper prints may be a token, so a failed run is described by the command's name and its exit
 /// status only: nothing from stderr or stdout, and not the arguments.
 #[tokio::test]
 async fn a_failed_helper_is_described_without_its_output_or_arguments() {

@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{RecvTimeoutError, SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
@@ -88,6 +88,8 @@ impl Serialize for FuzzyMatchResult {
 pub struct FuzzyMatcherStatus {
     pub changed: bool,
     pub done: bool,
+    /// The matcher was still working, so without `changed` the snapshot may answer an earlier query.
+    pub running: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -426,12 +428,14 @@ impl FuzzyFileMatcher {
             return FuzzyMatcherStatus {
                 done: true,
                 changed: false,
+                running: false,
             };
         }
         let Some(nucleo) = self.nucleo.as_mut() else {
             return FuzzyMatcherStatus {
                 done: true,
                 changed: false,
+                running: false,
             };
         };
         let status = nucleo.tick(tick_timeout_ms);
@@ -439,6 +443,7 @@ impl FuzzyFileMatcher {
         FuzzyMatcherStatus {
             done,
             changed: status.changed,
+            running: status.running,
         }
     }
 
@@ -577,6 +582,8 @@ pub struct FuzzyMatcherDaemonResults {
     pub num_items: usize,
     pub status: FuzzyMatcherStatus,
     pub generation: usize,
+    /// How many queries and walk restarts this snapshot covers.
+    pub answered: usize,
 }
 
 impl AsRef<[FuzzyMatchResult]> for FuzzyMatcherDaemonResults {
@@ -601,6 +608,8 @@ pub struct FuzzyFileMatcherDaemon {
     /// Served capability. `Disabled` means the worker thread was refused, so
     /// `get` yields only empty results; `BrowseOnly` still returns browse hits.
     mode: MatcherMode,
+    /// Queries and walk restarts handed to the daemon so far.
+    sent: AtomicUsize,
 }
 
 impl FuzzyFileMatcherDaemon {
@@ -616,9 +625,13 @@ impl FuzzyFileMatcherDaemon {
                 let results = res;
                 let mut done = false;
                 let mut generation = 0;
+                let mut answered = 0;
+                let mut covered = 0;
+                // A new query or walk is owed one fresh top-k even when the matcher reports no change
+                let mut owed = true;
                 loop {
                     let msg = if !done {
-                        rx.recv_timeout(Duration::from_micros(250))
+                        rx.recv_timeout(Duration::from_millis(4))
                     } else {
                         rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
                     };
@@ -634,13 +647,17 @@ impl FuzzyFileMatcherDaemon {
                                 });
                             }
                             generation += 1;
+                            answered += 1;
                             *results.lock().unwrap() = FuzzyMatcherDaemonResults::default();
                             done = false;
+                            owed = true;
                         }
                         Ok(FuzzyMatcherDaemonMessage::SetQuery { query, dirs }) => {
                             matcher.set_query(&query, dirs);
                             generation += 1;
+                            answered += 1;
                             done = false;
+                            owed = true;
                         }
                         Ok(FuzzyMatcherDaemonMessage::Stop)
                         | Err(RecvTimeoutError::Disconnected) => {
@@ -651,12 +668,30 @@ impl FuzzyFileMatcherDaemon {
                                 let status = matcher.tick(10);
                                 done = status.done;
                                 let num_items = matcher.num_items();
-                                let topk: Arc<[_]> = matcher.get_top_k(topk).into();
+                                // Rebuilding the top-k is the costly part: during a walk most ticks change only
+                                // the item count, so those keep the published list
+                                let current = status.changed || !status.running;
+                                if current {
+                                    covered = answered;
+                                }
+                                let fresh = status.changed
+                                    || status.done
+                                    || (current && std::mem::take(&mut owed));
+                                let topk: Arc<[_]> = if fresh {
+                                    matcher.get_top_k(topk).into()
+                                } else {
+                                    results
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .topk
+                                        .clone()
+                                };
                                 *results.lock().unwrap() = FuzzyMatcherDaemonResults {
                                     topk,
                                     num_items,
                                     status,
                                     generation,
+                                    answered: covered,
                                 };
                                 generation += 1;
                             }
@@ -683,7 +718,13 @@ impl FuzzyFileMatcherDaemon {
             tx,
             handle,
             mode,
+            sent: AtomicUsize::new(0),
         }
+    }
+
+    /// Snapshots whose `answered` reaches this cover every query sent so far.
+    pub fn sent(&self) -> usize {
+        self.sent.load(Ordering::Relaxed)
     }
 
     /// Latest results. A `Disabled` daemon (worker thread refused) never
@@ -696,10 +737,12 @@ impl FuzzyFileMatcherDaemon {
             // past zero.
             return FuzzyMatcherDaemonResults {
                 status: FuzzyMatcherStatus {
+                    running: false,
                     done: true,
                     changed: false,
                 },
                 generation: usize::MAX,
+                answered: usize::MAX,
                 ..Default::default()
             };
         }
@@ -708,12 +751,14 @@ impl FuzzyFileMatcherDaemon {
 
     pub fn set_query(&self, query: impl AsRef<str>, dirs: bool) {
         let query = query.as_ref().to_owned();
+        self.sent.fetch_add(1, Ordering::Relaxed);
         let _ = self
             .tx
             .send(FuzzyMatcherDaemonMessage::SetQuery { query, dirs });
     }
 
     pub fn restart_walk(&self, hidden: bool) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
         let _ = self
             .tx
             .send(FuzzyMatcherDaemonMessage::RestartWalk { hidden });
@@ -751,6 +796,20 @@ mod tests {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_snapshot_says_how_many_requests_it_answers() {
+        let dir = temp_repo();
+        let daemon = FuzzyFileMatcherDaemon::new(FuzzyFileMatcher::new_inner(dir.path(), true), 10);
+        daemon.restart_walk(false);
+        daemon.set_query("alpha", false);
+        assert_eq!(daemon.sent(), 2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !(daemon.get().answered == daemon.sent() && daemon.get().status.done) {
+            assert!(std::time::Instant::now() < deadline, "never answered");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 

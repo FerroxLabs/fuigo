@@ -14,15 +14,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tracing::debug;
 
+use crate::diff::hunks_match_content;
 use crate::events::{HunkEvent, HunkRemovalReason};
 use crate::types::{HunkSource, TrackingMode};
 
 use super::HunkTrackerActor;
 use super::file_utils::{classify_string, missing_content, read_file_bounded};
-use super::state::{FileContentState, FileHunkState};
+use super::state::{FileContentState, FileHunkState, PreAgent};
 
 /// Log-line prefix emitted only when [`HunkTrackerActor::refresh_all_baselines`]
 /// runs a real scan. Test scan counters match on it; keep it the single source
@@ -53,99 +55,133 @@ impl HunkTrackerActor {
     /// * `content` - New file content
     /// * `prompt_index` - The prompt/turn index when this write occurred
     /// * `previous_content` - Content of the file before this write (if known).
-    ///   Used as a fallback baseline when the file doesn't exist in git HEAD
-    ///   (e.g., in worktrees created from dirty state where uncommitted files
-    ///   were copied but aren't tracked by git).
+    ///   On the agent's first write to the file it becomes the file's diff
+    ///   base, so a user's earlier edit is never part of an agent hunk.
+    /// * `is_new_file` - Whether the file did not exist before this write.
     pub(super) async fn record_agent_write(
         &mut self,
         path: PathBuf,
         content: String,
         prompt_index: usize,
         previous_content: Option<String>,
+        is_new_file: bool,
     ) {
         let source = HunkSource::AgentEdit { prompt_index };
+        let current_state = classify_string(content);
 
-        // Classify current content into FileContentState (single classification, cloned for file_states)
-        let current_state = classify_string(content.clone());
-        let current_state_for_hunks = current_state.clone(); // Used by recompute_hunks below
+        let first_write = self
+            .file_states
+            .get(&path)
+            .is_none_or(|s| match s.pre_agent {
+                PreAgent::Unset => true,
+                PreAgent::Known => false,
+                // No agent change is pending: start over with a known base.
+                PreAgent::Unknown => {
+                    s.baseline.is_diffable()
+                        && s.current_content.is_diffable()
+                        && !s.hunks.iter().any(|h| h.source.is_agent_edit())
+                }
+            });
 
-        // Binary or TooLarge content: still track as an agent file (so
-        // `get_all_tracked_paths` reports it for worktree replication)
-        // but skip hunk computation — we don't diff these.
-        if !current_state.is_diffable() {
-            if !self.file_states.contains_key(&path) {
-                // For new files, establish baseline from git or previous_content
-                // Preserve previous_content when supplied (don't throw away available baseline)
-                let baseline = if let Some(prev) = previous_content {
-                    classify_string(prev)
-                } else {
-                    // Try git baseline, but don't block on it for large/binary writes
-                    self.read_baseline(&path).await
-                };
+        if first_write {
+            // The content before the agent's first write is the diff base.
+            let (pre_agent, base) = match (previous_content, is_new_file) {
+                (Some(prev), _) => (PreAgent::Known, classify_string(prev)),
+                (None, true) => (PreAgent::Known, missing_content()),
+                (None, false) => (PreAgent::Unknown, self.read_baseline(&path).await),
+            };
+            if self.file_states.contains_key(&path) {
+                // Old hunks index the old base: drop them, never match them.
+                self.clear_hunks(&path);
+                if let Some(state) = self.file_states.get_mut(&path) {
+                    // Nothing is pending against the new base.
+                    state.current_content = base.clone();
+                    state.before_external = None;
+                    state.baseline = base;
+                    state.baseline_accepted = false;
+                    state.pre_agent = pre_agent;
+                    state.is_agent_file = true;
+                }
+            } else {
                 self.file_states.insert(
                     path.clone(),
                     FileHunkState {
-                        baseline,
-                        current_content: current_state,
+                        baseline: base,
+                        current_content: missing_content(),
                         hunks: vec![],
                         is_agent_file: true,
                         baseline_accepted: false,
+                        pre_agent,
+                        before_external: None,
                     },
                 );
                 self.send_event(HunkEvent::FileAdded {
-                    path,
+                    path: path.clone(),
                     is_agent_file: true,
                 });
-            } else if let Some(state) = self.file_states.get_mut(&path) {
-                state.is_agent_file = true;
-                state.current_content = current_state;
-                // Clear hunks since content is not diffable
-                state.hunks.clear();
             }
-            return;
-        }
-
-        // Ensure file is tracked as an agent file
-        let is_new_file = !self.file_states.contains_key(&path);
-
-        if is_new_file {
-            // First time seeing this file - establish baseline
-            // For agent writes, path is already absolute
-            let baseline = match self.read_baseline(&path).await {
-                FileContentState::Missing => {
-                    // File doesn't exist in git HEAD
-                    // Use previous_content as fallback if available
-                    previous_content
-                        .map(classify_string)
-                        .unwrap_or(missing_content())
+        } else if let Some(state) = self.file_states.get_mut(&path) {
+            state.is_agent_file = true;
+            // An existing file whose old content is unknown: the user may have
+            // edited it unseen, so the labels cannot be trusted.
+            if previous_content.is_none() && !is_new_file {
+                state.current_content = FileContentState::Binary { byte_len: None };
+            }
+            // The agent replaced content the tracker has not seen: the user's
+            // edit since. Record it as theirs before the agent's write lands.
+            if let Some(prev) = previous_content
+                && state.current_content.as_str() != Some(prev.as_str())
+            {
+                let seen_early = state.before_external.take().filter(|(content, _)| {
+                    content.as_str() == Some(prev.as_str())
+                        && state.current_content == current_state
+                });
+                self.recompute_hunks(
+                    &path,
+                    Some(classify_string(prev)),
+                    HunkSource::ExternalEditOnAgentFile,
+                )
+                .await;
+                // The watcher only reported this very write: undo its labels.
+                if let Some((_, before)) = seen_early
+                    && let Some(state) = self.file_states.get_mut(&path)
+                {
+                    for hunk in &mut state.hunks {
+                        if let Some(old) = before.iter().find(|o| {
+                            hunks_match_content(o, hunk)
+                                && o.line_info.old_start == hunk.line_info.old_start
+                        }) {
+                            let hunk = Arc::make_mut(hunk);
+                            hunk.source = old.source;
+                            hunk.user_touched = old.user_touched;
+                        }
+                    }
                 }
-                other => other,
-            };
-            self.file_states.insert(
-                path.clone(),
-                FileHunkState {
-                    baseline,
-                    current_content: current_state,
-                    hunks: vec![],
-                    is_agent_file: true,
-                    baseline_accepted: false,
-                },
-            );
-
-            // Emit FileAdded event
-            self.send_event(HunkEvent::FileAdded {
-                path: path.clone(),
-                is_agent_file: true,
-            });
-        } else {
-            // Mark as agent file if not already
-            if let Some(state) = self.file_states.get_mut(&path) {
-                state.is_agent_file = true;
             }
         }
 
-        // Recompute hunks with pre-classified content (no re-classification in recompute_hunks)
-        self.recompute_hunks(&path, Some(current_state_for_hunks), source);
+        self.recompute_hunks(&path, Some(current_state), source)
+            .await;
+    }
+
+    /// Drop every hunk of a file, with removal events.
+    pub(super) fn clear_hunks(&mut self, path: &Path) {
+        let Some(state) = self.file_states.get_mut(path) else {
+            return;
+        };
+        let old_hunks = std::mem::take(&mut state.hunks);
+        for hunk in old_hunks {
+            if let Some(prompt_index) = hunk.source.prompt_index()
+                && let Some(set) = self.turn_index.get_mut(&prompt_index)
+            {
+                set.remove(&hunk.id);
+            }
+            self.send_event(HunkEvent::HunkRemoved {
+                path: path.to_path_buf(),
+                hunk_id: hunk.id.clone(),
+                reason: HunkRemovalReason::Superseded,
+            });
+        }
     }
 
     /// Handle a file change notification from fs_notify.
@@ -242,6 +278,8 @@ impl HunkTrackerActor {
                     hunks: vec![],
                     is_agent_file: false,
                     baseline_accepted: false,
+                    pre_agent: PreAgent::Unset,
+                    before_external: None,
                 },
             );
             self.send_event(HunkEvent::FileAdded {
@@ -251,7 +289,8 @@ impl HunkTrackerActor {
             // If the baseline exists in HEAD but the file is missing/non-diffable
             // on disk, compute a deletion hunk (e.g., staged deletion after soft reset).
             if has_diffable_baseline {
-                self.recompute_hunks(&path, None, HunkSource::External);
+                self.recompute_hunks(&path, None, HunkSource::External)
+                    .await;
             }
             return;
         }
@@ -281,6 +320,8 @@ impl HunkTrackerActor {
                     hunks: vec![],
                     is_agent_file: false,
                     baseline_accepted: false,
+                    pre_agent: PreAgent::Unset,
+                    before_external: None,
                 },
             );
             self.send_event(HunkEvent::FileAdded {
@@ -325,6 +366,7 @@ impl HunkTrackerActor {
                     state.baseline = git_head_state.clone();
                     state.current_content = git_head_state;
                     state.baseline_accepted = false;
+                    state.pre_agent = PreAgent::Unset;
                     state.hunks.clear();
                 }
                 return;
@@ -337,7 +379,28 @@ impl HunkTrackerActor {
             HunkSource::External
         };
 
-        self.recompute_hunks(&path, Some(current_state), source);
+        // Nothing changed: the hunks and their labels stand.
+        if is_tracked
+            && self
+                .file_states
+                .get(&path)
+                .is_some_and(|s| s.current_content == current_state)
+        {
+            return;
+        }
+
+        let before = self
+            .file_states
+            .get(&path)
+            .filter(|s| s.is_agent_file)
+            .map(|s| (s.current_content.clone(), s.hunks.clone()));
+        self.recompute_hunks(&path, Some(current_state), source)
+            .await;
+        if before.is_some()
+            && let Some(state) = self.file_states.get_mut(&path)
+        {
+            state.before_external = before;
+        }
     }
 
     /// Handle a file deletion notification from fs_notify.
@@ -379,6 +442,8 @@ impl HunkTrackerActor {
                     hunks: vec![],
                     is_agent_file: false,
                     baseline_accepted: false,
+                    pre_agent: PreAgent::Unset,
+                    before_external: None,
                 },
             );
             self.send_event(HunkEvent::FileAdded {
@@ -387,7 +452,8 @@ impl HunkTrackerActor {
             });
 
             // Recompute hunks: (Full baseline, Missing current) -> file_deleted hunk
-            self.recompute_hunks(&path, None, HunkSource::External);
+            self.recompute_hunks(&path, None, HunkSource::External)
+                .await;
             return;
         }
 
@@ -415,7 +481,7 @@ impl HunkTrackerActor {
 
         // Set current_content to Missing (deleted) and recompute hunks.
         // Don't remove from file_states — the baseline still exists in HEAD.
-        self.recompute_hunks(&path, None, source);
+        self.recompute_hunks(&path, None, source).await;
     }
 
     /// Reset baseline for a file (typically after commit).
@@ -424,6 +490,7 @@ impl HunkTrackerActor {
             // Update baseline to current content
             state.baseline = state.current_content.clone();
             state.baseline_accepted = false;
+            state.pre_agent = PreAgent::Unset;
             // Clear hunks since baseline == current
             let old_hunks = std::mem::take(&mut state.hunks);
 
@@ -568,9 +635,10 @@ impl HunkTrackerActor {
             let is_agent_file = state.is_agent_file;
 
             // Update baseline and current content (move ownership, no clones)
-            state.baseline = new_baseline;
+            let same_current = state.current_content == new_current;
+            let pre_agent_base = std::mem::replace(&mut state.baseline, new_baseline);
+            let pre_agent_accepted = std::mem::take(&mut state.baseline_accepted);
             state.current_content = new_current;
-            state.baseline_accepted = false;
 
             // Check if file is now clean (baseline == current).
             // For Full states, compare text (ignoring trailing newline).
@@ -615,6 +683,22 @@ impl HunkTrackerActor {
                 }
                 _ => false,
             };
+
+            // The content before the agent's first write stays the base while
+            // the file differs from the new HEAD; a clean file drops it.
+            let mut same_base = state.baseline == pre_agent_base;
+            if is_clean {
+                state.pre_agent = PreAgent::Unset;
+                // An ignored file git does not have: its content is the base, or
+                // the next save would show the whole file as created.
+                if is_agent_file && state.baseline == FileContentState::Missing {
+                    state.baseline = state.current_content.clone();
+                }
+            } else if state.pre_agent == PreAgent::Known {
+                state.baseline = pre_agent_base;
+                state.baseline_accepted = pre_agent_accepted;
+                same_base = true;
+            }
 
             if is_clean && !is_agent_file {
                 // File is clean and not an agent file — stop tracking it
@@ -668,7 +752,17 @@ impl HunkTrackerActor {
                     .file_states
                     .get(&path)
                     .map(|s| s.current_content.clone());
-                self.recompute_hunks(&path, current, source);
+                if !(same_base && same_current) {
+                    self.recompute_hunks(&path, current, source).await;
+                }
+                // Labels are matched by base line, and the base moved under them.
+                if !same_base && let Some(state) = self.file_states.get_mut(&path) {
+                    for hunk in &mut state.hunks {
+                        if hunk.source.is_agent_edit() {
+                            Arc::make_mut(hunk).user_touched = true;
+                        }
+                    }
+                }
 
                 self.send_event(HunkEvent::BaselineUpdated { path: path.clone() });
 

@@ -1,4 +1,4 @@
-//! F3-SNAP-14 (R-93), end to end through the real `load_session`, `fuigo/yolo_mode_changed` and `fuigo/session/fork`:
+//! F3-SNAP-14, end to end through the real `load_session`, `fuigo/yolo_mode_changed` and `fuigo/session/fork`:
 //! the shell is the one source of a session's approval mode. It stores the effective mode in order, restores it on the
 //! owner's load and reports what it applied, and a foreign attach gets nothing.
 //!
@@ -39,7 +39,7 @@ async fn load(
     load_with(agent, cwd, id, foreign, restore, window_auto, false).await
 }
 
-/// [`load`], with `from_cli` the TUI's mark that its mode is a command-line flag (R-106 (2)).
+/// [`load`], with `from_cli` the TUI's mark that its mode is a command-line flag.
 async fn load_with(
     agent: &crate::agent::mvp_agent::MvpAgentHandle,
     cwd: &std::path::Path,
@@ -203,7 +203,7 @@ fn second_owner_load_keeps_the_restored_mode() {
     });
 }
 
-/// A foreign attach applies nothing of its own and is told nothing (so its pager shows no notice). R-106 (1): the session
+/// A foreign attach applies nothing of its own and is told nothing (so its pager shows no notice). the session
 /// it spawned runs the configured default (always-approve here), but a foreign load never writes the marker, so the stored
 /// ask survives and the owner's next resume is ask.
 #[test]
@@ -240,7 +240,7 @@ fn stored_default_keeps_the_users_auto_default() {
 }
 
 /// Trusted path: a command-line flag wins. The pager asks no restore and is told nothing; the load runs the flag, and
-/// (R-99 (2)) stores it, since the session now runs in it.
+///  stores it, since the session now runs in it.
 #[test]
 #[serial_test::serial]
 fn cli_flag_wins_and_is_stored() {
@@ -252,7 +252,7 @@ fn cli_flag_wins_and_is_stored() {
     });
 }
 
-/// R-106 (2): a TUI resume with `--permission-mode ask` over an unmarked session stores ask, so the owner's next resume
+/// A TUI resume with `--permission-mode ask` over an unmarked session stores ask, so the owner's next resume
 /// with the window in Auto stays ask instead of falling to the looser default.
 #[test]
 #[serial_test::serial]
@@ -266,7 +266,7 @@ fn cli_ask_over_unmarked_session_is_stored() {
     });
 }
 
-/// R-106 (2): the owner's flagged load of a session that is already running stores the flag's mode.
+/// The owner's flagged load of a session that is already running stores the flag's mode.
 #[test]
 #[serial_test::serial]
 fn cli_ask_load_of_running_session_is_stored() {
@@ -294,7 +294,7 @@ fn headless_cli_ask_over_unmarked_session_is_stored() {
     });
 }
 
-/// R-136: `agent --permission-mode` carries only the explicit bit (no override), and stores ask like the TUI flag.
+/// `agent --permission-mode` carries only the explicit bit (no override), and stores ask like the TUI flag.
 #[test]
 #[serial_test::serial]
 fn agent_flag_explicit_bit_alone_stores_ask() {
@@ -387,7 +387,7 @@ fn stall_actor(
     (real, keep_receiver.then_some(rx))
 }
 
-/// R-99 (1): `/always-approve off` (the slash path, outside the queued setters) is stored, so the next resume is ask.
+/// `/always-approve off` (the slash path, outside the queued setters) is stored, so the next resume is ask.
 #[test]
 #[serial_test::serial]
 fn always_approve_off_slash_then_resume_is_ask() {
@@ -421,7 +421,7 @@ fn cli_ask_resume_then_fork_is_ask() {
     });
 }
 
-/// R-99 (3): a worktree fork named by a remote parent copies its restored local child, and takes that child's live mode.
+/// A worktree fork named by a remote parent copies its restored local child, and takes that child's live mode.
 #[test]
 #[serial_test::serial]
 fn restored_child_remap_worktree_fork_takes_the_child_mode() {
@@ -430,7 +430,7 @@ fn restored_child_remap_worktree_fork_takes_the_child_mode() {
     });
 }
 
-/// R-106 (4): with persist-on-start off (the restored child is loaded by a foreign connection, so its copied
+/// With persist-on-start off (the restored child is loaded by a foreign connection, so its copied
 /// always-approve marker stays), only a barrier on the remapped id gives the child's live ask.
 #[test]
 #[serial_test::serial]
@@ -490,7 +490,7 @@ async fn remap_worktree_fork_is_ask(
     child.to_owned()
 }
 
-/// R-99 (3): a resident source whose actor does not answer forks as ask, never its marker (`keep_receiver`: see
+/// A resident source whose actor does not answer forks as ask, never its marker (`keep_receiver`: see
 /// [`stall_actor`]).
 async fn barrier_fork_gives_ask(agent: &crate::agent::mvp_agent::MvpAgentHandle, cwd: &std::path::Path, id: &str, keep_receiver: bool) {
     seed(cwd, id, Some("always-approve")).await;
@@ -500,7 +500,7 @@ async fn barrier_fork_gives_ask(agent: &crate::agent::mvp_agent::MvpAgentHandle,
     assert_eq!(stored(&child).as_deref(), Some("ask"), "{id}: the child gets ask, never the disk marker");
 }
 
-/// R-99 (3): a stalled queue (the barrier times out).
+/// A stalled queue (the barrier times out).
 #[test]
 #[serial_test::serial]
 fn fork_barrier_timeout_gives_ask() {
@@ -509,7 +509,7 @@ fn fork_barrier_timeout_gives_ask() {
     });
 }
 
-/// R-99 (3), R-106 (4): a closed queue (the barrier fails), on its own.
+/// A closed queue (the barrier fails), on its own.
 #[test]
 #[serial_test::serial]
 fn fork_barrier_closed_queue_gives_ask() {
@@ -518,7 +518,7 @@ fn fork_barrier_closed_queue_gives_ask() {
     });
 }
 
-/// R-99 (4), Fable M2: an actor slower than the barrier still gets its mode reported (shown late, never hidden).
+/// An actor slower than the barrier still gets its mode reported (shown late, never hidden).
 #[test]
 #[serial_test::serial]
 fn slow_report_still_names_the_mode() {
@@ -552,7 +552,7 @@ fn slow_report_still_names_the_mode() {
     });
 }
 
-/// R-99 (4), Fable M5: an owner's load of a resident session with no stored mode takes the window's mode, as a cold load.
+/// An owner's load of a resident session with no stored mode takes the window's mode, as a cold load.
 #[test]
 #[serial_test::serial]
 fn resident_owner_load_without_stored_mode_takes_window_default() {
@@ -580,7 +580,7 @@ fn default_resume_changes_and_stores_nothing() {
     });
 }
 
-/// R-112 (2): an owner load of an actor a foreign load started (running its ask default over a stored always-approve)
+/// An owner load of an actor a foreign load started (running its ask default over a stored always-approve)
 /// whose actor answers slower than the barrier: the queued apply will run the stored mode, so the report names it (and
 /// the pager shows the notice), not the live ask the apply has not replaced yet.
 #[test]
@@ -618,7 +618,7 @@ fn barrier_timeout_reports_the_stored_mode_the_queued_apply_runs() {
     });
 }
 
-/// R-112 (2): a fork whose child's mode cannot be stored fails, and the child is removed: it is never left behind with
+/// A fork whose child's mode cannot be stored fails, and the child is removed: it is never left behind with
 /// the marker it copied from the source.
 #[test]
 #[serial_test::serial]
@@ -641,8 +641,8 @@ fn fork_child_whose_mode_write_fails_is_removed() {
     });
 }
 
-/// R-112 (4), Fable M2: a new session's first stored mode is the one it starts in: always-approve from the window, and
-/// an explicit command-line ask (R-106 (2)) over the user's default.
+/// A new session's first stored mode is the one it starts in: always-approve from the window, and
+/// an explicit command-line ask over the user's default.
 #[test]
 #[serial_test::serial]
 fn new_session_stores_its_first_mode() {
@@ -666,8 +666,8 @@ fn new_session_stores_its_first_mode() {
     });
 }
 
-/// R-124 (3), Fable M3: the owner's `--permission-mode ask` load of a session running always-approve applies the flag
-/// (R-106 (2)): the live mode and the stored mode both say ask, as the flagged window's tab does.
+/// The owner's `--permission-mode ask` load of a session running always-approve applies the flag
+/// the live mode and the stored mode both say ask, as the flagged window's tab does.
 #[test]
 #[serial_test::serial]
 fn cli_ask_load_of_running_always_approve_session_lowers_it() {
@@ -681,7 +681,7 @@ fn cli_ask_load_of_running_always_approve_session_lowers_it() {
     });
 }
 
-/// R-124 (4): a fork whose child's mode cannot be stored, and whose child then cannot be removed, tells the client both,
+/// A fork whose child's mode cannot be stored, and whose child then cannot be removed, tells the client both,
 /// not only the log.
 #[test]
 #[serial_test::serial]
@@ -707,7 +707,7 @@ fn fork_whose_unstamped_child_cannot_be_removed_says_so() {
     });
 }
 
-/// R-124 (4): the worktree fork stores its child's mode under its own claim on the child, as the session fork does.
+/// The worktree fork stores its child's mode under its own claim on the child, as the session fork does.
 #[test]
 #[serial_test::serial]
 fn worktree_fork_stamps_its_child_under_its_claim() {
@@ -723,7 +723,7 @@ fn worktree_fork_stamps_its_child_under_its_claim() {
     });
 }
 
-/// R-150 (3), Astra R6 H1: two sessions of one window (both owned by the sender); a mode change naming session A changes
+/// Two sessions of one window (both owned by the sender); a mode change naming session A changes
 /// A only, and session B keeps its mode, for Always-Approve and for Auto.
 #[test]
 #[serial_test::serial]

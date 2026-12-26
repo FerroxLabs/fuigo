@@ -26,7 +26,7 @@ pub fn worktree_identity_in(worktrees_dir: &Path, cwd: &str) -> Option<WorktreeI
     // Session cwd is usually `current_dir()` (symlink-resolved)
     // FUIGO_HOME (and so `worktrees_dir`) is often the unresolved env spelling
     // A raw strip_prefix then misses a real worktree and summaries never get a kind or label
-    let cwd_path = Path::new(cwd);
+    let cwd_path: &Path = &fuigo_paths::path_from_key(cwd);
     let cwd_canon = canonical(cwd_path);
     let worktrees_canon = canonical(worktrees_dir);
     let suffix = cwd_canon

@@ -193,7 +193,7 @@ fn m5_project_settings_hooks_linked_outside_the_repository_are_not_imported() {
     );
 }
 
-/// audit S7-F11: a server `~/.claude.json` records for this project lands in the project scope, not the global one.
+/// A server `~/.claude.json` records for this project lands in the project scope, not the global one.
 #[test]
 fn per_project_claude_json_servers_are_project_items() {
     let dir = tempfile::tempdir().unwrap();

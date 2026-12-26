@@ -887,7 +887,7 @@ async fn w_sec_14_matching_version_token_installs() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// R-91: a failed forced reinstall never deletes the running binary
+// A failed forced reinstall never deletes the running binary
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]

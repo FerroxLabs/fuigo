@@ -7,13 +7,14 @@ import { ToolCallCache } from './acp/permission';
 import { INSTALL_COMMAND, resolveBinary, spawnAgent, userSetting } from './acp/process';
 import { onDidShowPrompt, registerPromptUi } from './acp/ui';
 import { registerFuigoCommands } from './commands';
-import { IDE_MCP_SERVERS, IDE_SERVER_NAME, registerIdeTools } from './context';
+import { ideMcpServers, IDE_SERVER_NAME, pinIdeServerName, registerIdeTools } from './context';
 import { registerEdits } from './edits';
 import { ChatPanel } from './panel/ChatPanel';
 
 class BinaryNotFound extends Error {}
 
 const LAST_SESSION_KEY = 'fuigo.lastSessionId';
+const IDE_SERVER_KEY = 'fuigo.ideServerName';
 
 const cwd = () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
 
@@ -37,6 +38,7 @@ async function showInstallNotice(configured: boolean) {
 export function activate(context: vscode.ExtensionContext) {
   const out = vscode.window.createOutputChannel('Fuigo');
   const conn = new AcpConnection();
+  pinIdeServerName({ get: () => context.workspaceState.get<string>(IDE_SERVER_KEY), set: (v) => void context.workspaceState.update(IDE_SERVER_KEY, v) });
   const agent = new AgentController(
     conn,
     async () => {
@@ -47,7 +49,7 @@ export function activate(context: vscode.ExtensionContext) {
     },
     cwd,
     String(context.extension.packageJSON.version ?? '0.0.0'),
-    IDE_MCP_SERVERS,
+    ideMcpServers(),
     {
       get: () => context.workspaceState.get<string>(LAST_SESSION_KEY),
       set: (id) => void context.workspaceState.update(LAST_SESSION_KEY, id),
@@ -57,7 +59,9 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(out, conn.onSessionUpdate((_sid, u) => cache.apply(u)), { dispose: () => agent.stop() });
 
   registerPromptUi(context, conn, cache);
-  registerEdits(context, conn); // also serves fs/read_text_file + fs/write_text_file
+  const edits = registerEdits(context, conn); // also serves fs/read_text_file + fs/write_text_file
+  agent.onTurnStart = () => edits.turnStarted();
+  agent.onCancel = () => edits.stopped();
   registerIdeTools(context, conn);
 
   const panel = new ChatPanel(context.extensionUri, agent, (e) => {
@@ -92,7 +96,7 @@ export function activate(context: vscode.ExtensionContext) {
   });
 
   // Test/automation surface (the integration test drives the real agent through this).
-  return { client: conn, agent, panel, onDidShowPrompt: onDidShowPrompt.event, ideServerName: IDE_SERVER_NAME };
+  return { client: conn, agent, panel, edits, onDidShowPrompt: onDidShowPrompt.event, ideServerName: IDE_SERVER_NAME };
 }
 
 export function deactivate() {}

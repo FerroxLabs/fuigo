@@ -45,7 +45,7 @@
 //! );
 //!
 //! // Record agent writes
-//! handle.record_agent_write(path, content, prompt_index);
+//! handle.record_agent_write(path, content, prompt_index, previous_content, is_new_file);
 //!
 //! // Query hunks
 //! let hunks = handle.get_all_hunks().await;
@@ -69,6 +69,7 @@ pub mod diff;
 pub mod events;
 pub mod handle;
 pub mod loc;
+pub mod reject_writer;
 pub mod types;
 
 // Re-export main types for convenience
@@ -79,4 +80,5 @@ pub use loc::{
     AuthorType, EventType, HunkRecord, HunkRecordWriter, JsonlHunkRecordWriter, LocAggregate,
     LocSinkContext, SourceType, run_loc_sink,
 };
+pub use reject_writer::{RejectWrite, RejectWriter};
 pub use types::*;

@@ -257,7 +257,17 @@ impl SessionActor {
                 conversation_truncate_for_prompt(&snapshot.conversation, target_prompt_index);
             snapshot.conversation.truncate(keep_count);
             self.compaction.density.take();
+            let kept = snapshot.conversation.clone();
             self.chat_state_handle.restore_snapshot(snapshot);
+            // The restore changes memory only: store the trimmed history too, or the prompt that was taken back
+            // returns on resume, unanswered.
+            if let Err(error) = self
+                .chat_state_handle
+                .replace_conversation_persisted(kept)
+                .await
+            {
+                tracing::warn!(session_id = %self.session_info.id.0, %error, "rewind: trimmed history not stored");
+            }
             self.file_state_tracker
                 .truncate_from(target_prompt_index)
                 .await;
@@ -328,6 +338,8 @@ impl SessionActor {
                 let turn_epoch = self.turn_report.epoch();
                 if let Some(task) = state.running_task.take_if(|t| t.prompt_id == requested) {
                     self.abort_turn_task(&task, turn_epoch, false);
+                    // Before anything is awaited: the next turn may start and use the slot
+                    self.record_cut_request();
                     self.cancel_active_sampling_requests();
                 }
                 if let Some(gate) = &self.tool_context.task_wake_suppressed {
@@ -803,6 +815,10 @@ impl SessionActor {
             self.flush_pending_skill_reminders().await;
         }
 
+        // The stopped turn can no longer record its own request
+        if tore_down_task {
+            self.record_cut_request();
+        }
         // No multi-second drain here (the actor loop would block RecordSubagentUsage)
         // Uses the same `UsageDrainOutcome` policy as freeze, via `finalize_usage_from_outcome`
         let cancelled_usage = if rewound_input.is_none()

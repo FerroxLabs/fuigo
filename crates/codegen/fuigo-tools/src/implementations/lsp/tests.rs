@@ -1140,13 +1140,16 @@ async fn e2e_first_dispatch_waits_for_background_startup() {
 
     let start = tokio::time::Instant::now();
     let result = adapter
-        .dispatch(&LspToolInput {
-            operation: LspOperation::GoToDefinition,
-            file_path: Some(test_file.to_string_lossy().into_owned()),
-            line: Some(0),
-            character: Some(6),
-            query: None,
-        })
+        .dispatch(
+            &LspToolInput {
+                operation: LspOperation::GoToDefinition,
+                file_path: Some(test_file.to_string_lossy().into_owned()),
+                line: Some(0),
+                character: Some(6),
+                query: None,
+            },
+            None,
+        )
         .await;
     assert!(
         start.elapsed() >= std::time::Duration::from_millis(500),
@@ -1163,6 +1166,114 @@ async fn e2e_first_dispatch_waits_for_background_startup() {
         "result: {}",
         result.text
     );
+    lsp_manager.lock().await.shutdown().await;
+}
+
+/// A language server starts under the session's environment policy, not the default one.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn language_servers_start_under_the_session_env_policy() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let workspace = tempfile::tempdir().unwrap();
+            let test_file = workspace.path().join("app.ts");
+            std::fs::write(&test_file, "const value = 1;\n").unwrap();
+            let marker = workspace.path().join("marker");
+            let script = format!(
+                "[ \"$LSP_POLICY_MARK\" = on ] && printf 1 > '{}'",
+                marker.display()
+            );
+            let servers = BTreeMap::from([(
+                "probe".to_string(),
+                LspServerConfig {
+                    command: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    extensions: HashMap::from([(".ts".to_string(), "typescript".to_string())]),
+                    startup_timeout: Some(5_000),
+                    ..Default::default()
+                },
+            )]);
+            let policy = crate::util::ShellEnvironmentPolicy {
+                set: [("LSP_POLICY_MARK".to_string(), "on".to_string())].into(),
+                ..Default::default()
+            };
+            let lsp_manager = Arc::new(tokio::sync::Mutex::new(
+                LspManager::new(
+                    servers,
+                    workspace.path().to_path_buf(),
+                    true,
+                    crate::notification::ToolNotificationHandle::noop(),
+                )
+                .with_env_policy(Some(policy)),
+            ));
+            let adapter = LspBackendAdapter::new(lsp_manager.clone());
+            // The probe exits before the handshake, so the request itself fails.
+            let _ = adapter
+                .dispatch(
+                    &LspToolInput {
+                        operation: LspOperation::GoToDefinition,
+                        file_path: Some(test_file.to_string_lossy().into_owned()),
+                        line: Some(0),
+                        character: Some(6),
+                        query: None,
+                    },
+                    None,
+                )
+                .await;
+            lsp_manager.lock().await.shutdown().await;
+            assert_eq!(
+                std::fs::read_to_string(&marker).ok().as_deref(),
+                Some("1"),
+                "the server did not get the session's policy"
+            );
+        })
+        .await;
+}
+
+/// A definition in a file a Read rule hides is dropped from the result; the same answer without the rule is shown.
+#[tokio::test(flavor = "current_thread")]
+async fn e2e_results_in_read_denied_files_are_dropped() {
+    let (_dir, script_path) = write_slow_init_server(0);
+    let workspace = tempfile::tempdir().unwrap();
+    let test_file = workspace.path().join("secret.ts");
+    std::fs::write(&test_file, "const value = 1;\n").unwrap();
+    let mut ext_map = HashMap::new();
+    ext_map.insert(".ts".to_string(), "typescript".to_string());
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "mock".to_string(),
+        LspServerConfig {
+            command: "python3".to_string(),
+            args: vec!["-u".to_string(), script_path.to_string_lossy().into_owned()],
+            extensions: ext_map,
+            startup_timeout: Some(5_000),
+            ..Default::default()
+        },
+    );
+    let lsp_manager = Arc::new(tokio::sync::Mutex::new(LspManager::new(
+        servers,
+        workspace.path().to_path_buf(),
+        true,
+        crate::notification::ToolNotificationHandle::noop(),
+    )));
+    let adapter = LspBackendAdapter::new(lsp_manager.clone());
+    let input = LspToolInput {
+        operation: LspOperation::GoToDefinition,
+        file_path: Some(test_file.to_string_lossy().into_owned()),
+        line: Some(0),
+        character: Some(6),
+        query: None,
+    };
+    let shown = adapter.dispatch(&input, None).await;
+    assert!(shown.text.contains("secret.ts"), "{}", shown.text);
+    let deny = crate::util::read_deny::ReadDenyFilter::new(
+        workspace.path(),
+        &["**/secret.ts".to_string()],
+    );
+    assert!(deny.is_some());
+    let hidden = adapter.dispatch(&input, deny.as_ref()).await;
+    assert!(!hidden.text.contains("secret.ts"), "{}", hidden.text);
+    assert!(hidden.text.contains("No results found."), "{}", hidden.text);
     lsp_manager.lock().await.shutdown().await;
 }
 
@@ -2467,5 +2578,19 @@ async fn advertises_and_accepts_file_watch_registration_without_error() {
         "search_replace of an existing file is FileChangeType::Changed: {watched}"
     );
 
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_replay_reopens_a_document_whose_uri_is_escaped() {
+    let (_script, workspace, mut client) = start_mock_client().await;
+    let path = workspace.path().join("a b.ts");
+    std::fs::write(&path, "const x = 1;\n").unwrap();
+    let tracked = [(
+        file_uri(&path).unwrap().to_string(),
+        "typescript".to_string(),
+    )];
+    let replayed = super::restart::replay_tracked_documents(&mut client, &tracked);
+    assert_eq!(replayed.len(), 1, "{tracked:?}");
     client.shutdown().await;
 }

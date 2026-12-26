@@ -46,7 +46,38 @@ pub fn compute_gix_status_thread_limit() -> usize {
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
-    compute_gix_status_thread_limit_from(cores, soft_nproc_limit(), threads_used())
+    let used = threads_used();
+    // The tighter of RLIMIT_NPROC and a cgroup `pids.max` (a container's process limit counts threads too)
+    let cgroup = cgroup_pids_limit(std::path::Path::new("/"), used);
+    let soft = match (soft_nproc_limit(), cgroup) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    compute_gix_status_thread_limit_from(cores, soft, used)
+}
+
+/// A cgroup v2 `pids.max` as a limit on this process's threads: the threads it already runs plus what the cgroup
+/// has left (`pids.max - pids.current`). `None` off Linux, without cgroup v2, or when the cgroup is unlimited.
+/// `root` is `/` outside tests.
+fn cgroup_pids_limit(root: &std::path::Path, threads_used: usize) -> Option<usize> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let own = std::fs::read_to_string(root.join("proc/self/cgroup")).ok()?;
+    let rel = own.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let dir = root
+        .join("sys/fs/cgroup")
+        .join(rel.trim().trim_start_matches('/'));
+    let read = |name: &str| -> Option<usize> {
+        std::fs::read_to_string(dir.join(name))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    let max = read("pids.max")?;
+    let current = read("pids.current")?;
+    Some(threads_used + max.saturating_sub(current))
 }
 
 /// `N >= 1` only; reject `0` and garbage.
@@ -170,6 +201,26 @@ fn status_finds_suffix(
 
 #[cfg(test)]
 mod tests {
+    /// A container's `pids.max` bounds the budget like RLIMIT_NPROC does; "max" or no cgroup v2 means no bound.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_pids_max_bounds_the_thread_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let cg = root.path().join("sys/fs/cgroup/ci/job");
+        std::fs::create_dir_all(&cg).unwrap();
+        std::fs::create_dir_all(root.path().join("proc/self")).unwrap();
+        std::fs::write(root.path().join("proc/self/cgroup"), "0::/ci/job\n").unwrap();
+        std::fs::write(cg.join("pids.max"), "40\n").unwrap();
+        std::fs::write(cg.join("pids.current"), "35\n").unwrap();
+        let limit = cgroup_pids_limit(root.path(), 10).unwrap();
+        assert_eq!(limit, 15);
+        assert_eq!(compute_gix_status_thread_limit_from(16, Some(limit), 10), 1);
+        std::fs::write(cg.join("pids.max"), "max\n").unwrap();
+        assert_eq!(cgroup_pids_limit(root.path(), 10), None);
+        std::fs::write(root.path().join("proc/self/cgroup"), "1:name=systemd:/x\n").unwrap();
+        assert_eq!(cgroup_pids_limit(root.path(), 10), None);
+    }
+
     use super::*;
     use fuigo_test_utils::git::run_git;
     use std::path::PathBuf;

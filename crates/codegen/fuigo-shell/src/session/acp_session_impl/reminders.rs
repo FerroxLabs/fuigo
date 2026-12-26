@@ -707,14 +707,7 @@ impl SessionActor {
         hook_name: &str,
         text: &str,
     ) -> ConversationItem {
-        wrap_untrusted_in_reminder_tag(
-            &format!(
-                "{} from {} hook '{hook_name}':\n{text}",
-                kind.label(),
-                event.pascal_case()
-            ),
-            self.reminder_wrapper_tag(),
-        )
+        wrap_hook_note_item(event, kind, hook_name, text)
     }
     pub(super) fn push_system_reminder_with_tag(&self, content: &str, tag: &str) {
         self.chat_state_handle
@@ -1092,6 +1085,23 @@ impl SessionActor {
         }
     }
 }
+/// `SessionActor::wrap_hook_note` without the actor, for work that outlives a borrow of it.
+pub(super) fn wrap_hook_note_item(
+    event: fuigo_hooks::event::HookEventName,
+    kind: HookNoteKind,
+    hook_name: &str,
+    text: &str,
+) -> ConversationItem {
+    wrap_untrusted_in_reminder_tag(
+        &format!(
+            "{} from {} hook '{hook_name}':\n{text}",
+            kind.label(),
+            event.pascal_case()
+        ),
+        fuigo_tools::reminders::DEFAULT_REMINDER_TAG,
+    )
+}
+
 #[cfg(test)]
 mod workflow_reminder_tests {
     use super::*;

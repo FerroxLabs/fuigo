@@ -100,7 +100,8 @@ pub(crate) trait ClientSession: Send + Sync {
     /// The session's own opt-in, ignoring whether a remote client is attached.
     fn client_opted_in(&self) -> bool;
     fn actor_gone(&self) -> bool;
-    async fn register(&self);
+    /// Offer the session on the inbox, starting it if needed; why it is unavailable, if it is.
+    async fn register(&self) -> Option<String>;
     async fn configure(&self, config: PeerAdmissionConfig);
     /// Held rows with FRESH tokens (every older token dies).
     async fn list_held(&self) -> Vec<HeldSummary>;
@@ -129,11 +130,13 @@ impl ClientSession for LiveSession {
     fn actor_gone(&self) -> bool {
         self.handle.peer_actor_gone()
     }
-    async fn register(&self) {
+    async fn register(&self) -> Option<String> {
         crate::peer_inbox::host::ensure_session_registered(
             &self.id,
             self.handle.message_delivery(),
-        );
+        )
+        .await;
+        inbox_unavailable()
     }
     async fn configure(&self, config: PeerAdmissionConfig) {
         self.handle.configure_peer_admission(config).await;
@@ -349,7 +352,7 @@ pub(crate) async fn configure_impl(
         (OperatorPresence::None, PeerInboundPolicy::default())
     };
     if req.opt_in {
-        s.register().await;
+        check_inbox(s.register().await)?;
     }
     s.configure(PeerAdmissionConfig {
         opted_in: req.opt_in,

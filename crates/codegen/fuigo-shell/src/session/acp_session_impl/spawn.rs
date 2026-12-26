@@ -77,6 +77,33 @@ fn session_max_retries_source(
 ) -> Option<u32> {
     sampling_config_max_retries.or(spawn_max_retries)
 }
+/// The sampling settings chat state budgets requests against; the model's request cap must be in them from the first message.
+fn chat_state_sampling_config(
+    sampling_config: &SamplingConfig,
+    resolved_max_retries: u32,
+    context_window: std::num::NonZeroU64,
+) -> fuigo_sampling_types::SamplingConfig {
+    fuigo_sampling_types::SamplingConfig {
+        base_url: sampling_config.base_url.clone(),
+        mtls_cert_dir: sampling_config.mtls_cert_dir.clone(),
+        prompt_cache_ttl: sampling_config.prompt_cache_ttl,
+        model: sampling_config.model.clone(),
+        max_completion_tokens: sampling_config.max_completion_tokens,
+        temperature: sampling_config.temperature,
+        top_p: sampling_config.top_p,
+        max_retries: Some(resolved_max_retries),
+        rate_limit_retry_threshold: sampling_config.rate_limit_retry_threshold,
+        api_backend: sampling_config.api_backend.clone(),
+        extra_headers: sampling_config.extra_headers.clone(),
+        query_params: sampling_config.query_params.clone(),
+        env_http_headers: sampling_config.env_http_headers.clone(),
+        context_window,
+        max_request_bytes: sampling_config.max_request_bytes,
+        reasoning_effort: sampling_config.reasoning_effort,
+        reasoning_summary: sampling_config.reasoning_summary,
+        stream_tool_calls: Some(sampling_config.stream_tool_calls),
+    }
+}
 /// Whether this session keeps the MCP meta-tools `search_tool` and `use_tool`.
 ///
 /// `AgentBuilder` drops both when this is false ("with none configured at session start they
@@ -207,6 +234,15 @@ mod cli_catchall_drop_tests {
 }
 #[cfg(test)]
 mod subagent_rate_limit_threshold_tests {
+    #[test]
+    fn chat_state_budgets_against_the_models_request_cap() {
+        let cfg = fuigo_sampler::SamplerConfig {
+            max_request_bytes: std::num::NonZeroU64::new(30_000_000),
+            ..Default::default()
+        };
+        let chat = super::chat_state_sampling_config(&cfg, 2, std::num::NonZeroU64::MIN);
+        assert_eq!(chat.max_request_bytes, cfg.max_request_bytes);
+    }
     use super::{session_max_retries_source, subagent_sampler_rate_limit_threshold};
     use fuigo_sampler::{RATE_LIMIT_RETRY_DISABLED, RATE_LIMIT_RETRY_THRESHOLD};
     #[test]
@@ -455,6 +491,14 @@ pub(crate) async fn spawn_session_actor(
     let owns_permission_manager = inherited_permission_handle.is_none();
     // Item 3 (S6.1 + feature off): a stored peer-influenced session resumed with the feature off keeps its guard.
     let mut guard_kept_feature_off = false;
+    // This copy replaces the chat state's own at the end of the spawn, so a repair made only there is lost.
+    // A child inherits its parent's calls that are still running; those were not lost with a process.
+    if !startup_hints.is_subagent {
+        fuigo_sampling_types::repair_dangling_tool_calls(
+            &mut conversation,
+            fuigo_sampling_types::DanglingToolCallReason::ProcessEnded,
+        );
+    }
     // S6.6: the integrity hold stored in the history (read here, before the history moves into the chat state).
     let integrity_hold_from_history = super::peer_admit::peer_integrity_hold_from_history(
         startup_hints.is_subagent,
@@ -509,7 +553,7 @@ pub(crate) async fn spawn_session_actor(
             project_trusted,
         )
         .await;
-        // W-SEC-05 (R-46(4)): the flag without a sandbox stops only the writes Fuigo parses; say so once.
+        // W-SEC-05: the flag without a sandbox stops only the writes Fuigo parses; say so once.
         if let Some(warning) = crate::config::block_outside_without_sandbox_warning(
             permission_config
                 .as_ref()
@@ -726,26 +770,11 @@ pub(crate) async fn spawn_session_actor(
         sampling_config.max_retries,
         max_retries,
     ));
-    let chat_state_sampling_config = fuigo_sampling_types::SamplingConfig {
-        base_url: sampling_config.base_url.clone(),
-        mtls_cert_dir: sampling_config.mtls_cert_dir.clone(),
-        prompt_cache_ttl: sampling_config.prompt_cache_ttl,
-        model: sampling_config.model.clone(),
-        max_completion_tokens: sampling_config.max_completion_tokens,
-        temperature: sampling_config.temperature,
-        top_p: sampling_config.top_p,
-        max_retries: Some(resolved_max_retries),
-        rate_limit_retry_threshold: sampling_config.rate_limit_retry_threshold,
-        api_backend: sampling_config.api_backend.clone(),
-        extra_headers: sampling_config.extra_headers.clone(),
-        query_params: sampling_config.query_params.clone(),
-        env_http_headers: sampling_config.env_http_headers.clone(),
-        context_window: context_window_override.unwrap_or(baseline_context_window),
-        max_request_bytes: None,
-        reasoning_effort: sampling_config.reasoning_effort,
-        reasoning_summary: sampling_config.reasoning_summary,
-        stream_tool_calls: Some(sampling_config.stream_tool_calls),
-    };
+    let chat_state_sampling_config = chat_state_sampling_config(
+        &sampling_config,
+        resolved_max_retries,
+        context_window_override.unwrap_or(baseline_context_window),
+    );
     let window = chat_state_sampling_config.context_window.get();
     let auto_compact_threshold_percent =
         auto_compact_threshold.effective(window, startup_hints.non_interactive);
@@ -822,6 +851,12 @@ pub(crate) async fn spawn_session_actor(
         fuigo_workspace::session::git::find_git_root_from_path(tool_context.cwd.as_path())
             .unwrap_or_else(|_| tool_context.cwd.to_path_buf());
     let chat_state_handle_for_handle = chat_state_handle.clone();
+    tool_context.hunk_tracker_handle = with_reject_writer(
+        tool_context.hunk_tracker_handle.clone(),
+        tool_context.cwd.to_path_buf(),
+        file_state_tracker.clone(),
+        persistence.tx.clone(),
+    );
     let hunk_tracker_handle_for_bridge = tool_context.hunk_tracker_handle.clone();
     let hunk_tracker_handle = tool_context.hunk_tracker_handle.clone();
     let prompt_index_for_bridge = tool_context.prompt_index.clone();
@@ -888,7 +923,7 @@ pub(crate) async fn spawn_session_actor(
         tool_context.gateway.is_some(),
         cursor_harness,
     );
-    // R-30(a): shell snapshots are local only when commands run in this process's filesystem.
+    // Shell snapshots are local only when commands run in this process's filesystem.
     let commands_on_client =
         commands_run_on_client(terminal_backend_kind, parent_terminal_backend.as_ref());
     let effective_cfg = matches!(
@@ -1077,6 +1112,9 @@ pub(crate) async fn spawn_session_actor(
                 .map_or_else(Default::default, |mc| mc.search.clone()),
             watcher,
             stale_claim_secs: watcher_config.stale_claim_secs,
+            index_config: memory_config
+                .as_ref()
+                .map_or_else(Default::default, |mc| mc.index.clone()),
             search_source: crate::session::memory::MemorySearchSource::Tool,
             observation_sink: std::sync::Arc::new(
                 crate::session::memory_observation::TelemetryMemoryObservationSink {
@@ -1269,7 +1307,7 @@ pub(crate) async fn spawn_session_actor(
         mcp_state: mcp_state.clone(),
         managed_gateway_tool_client: managed_gateway_tool_client.clone(),
         is_non_interactive: startup_hints.non_interactive,
-        mcp_configured,
+        mcp_configured: mcp_configured.into(),
         system_prompt_label,
         owner_session_id: Some(session_info.id.0.to_string()),
         parent_scheduler_handle: if startup_hints.is_subagent {
@@ -1443,7 +1481,7 @@ pub(crate) async fn spawn_session_actor(
             prompt_display_cwd.as_deref(),
             tool_context.cwd.as_path(),
         );
-    // R-103(4): a trusted child in concise mode also gets the requestable block in its first message.
+    // A trusted child in concise mode also gets the requestable block in its first message.
     let first_instructions = if is_subagent_spawn && built_trusted && !head_withheld {
         subagent_first_instructions(&agent, &session_info.cwd, prompt_display_cwd.as_deref()).await
     } else {
@@ -1587,12 +1625,11 @@ pub(crate) async fn spawn_session_actor(
         None
     };
     let force_compact = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let resolved_workspace_root = fuigo_workspace::session::git::find_git_root_from_path(
-        std::path::Path::new(&session_info.cwd),
-    )
-    .ok()
-    .map(|p| p.to_string_lossy().to_string())
-    .unwrap_or_else(|| session_info.cwd.clone());
+    let resolved_workspace_root =
+        fuigo_workspace::session::git::find_git_root_from_path(&session_info.cwd_path())
+            .ok()
+            .map(|p| fuigo_paths::path_key(&p))
+            .unwrap_or_else(|| session_info.cwd.clone());
     let current_prompt_id = std::sync::Arc::new(std::sync::Mutex::new(None));
     let pending_interactions: crate::session::pending_interaction::PendingInteractions =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -1631,7 +1668,9 @@ pub(crate) async fn spawn_session_actor(
         .unwrap_or(crate::agent::config::DEFAULT_AGENT_TYPE)
         .to_owned();
     let restricted_profile = agent.definition().profile_grant.is_some();
-    let agent_tools = agent.tool_bridge().toolset().builtin_tool_names().into();
+    let agent_tools =
+        crate::session::agent_rebuild::reported_tool_names(agent.tool_bridge(), mcp_configured)
+            .into();
     let allowed_subagent_types_for_handle = agent.definition().allowed_subagent_types.clone();
     let hook_discovery_errors: Vec<fuigo_hooks::error::HookError>;
     let plugins_trusted = startup_hints.plugins_trusted;
@@ -1643,7 +1682,7 @@ pub(crate) async fn spawn_session_actor(
                 // A subagent's override IS its parent's live registry: it inherits the parent's gate, never re-derives it
                 Some(override_reg)
             } else {
-                let cwd_path = std::path::Path::new(&session_info.cwd);
+                let cwd_path: &std::path::Path = &session_info.cwd_path();
                 let project_trusted =
                     SessionActor::session_hook_trust(cwd_path, remote_settings.as_ref());
                 hooks_trusted = Some(project_trusted);
@@ -1656,7 +1695,7 @@ pub(crate) async fn spawn_session_actor(
                 ))
             }
         } else {
-            let cwd_path = std::path::Path::new(&session_info.cwd);
+            let cwd_path: &std::path::Path = &session_info.cwd_path();
             let project_trusted =
                 SessionActor::session_hook_trust(cwd_path, remote_settings.as_ref());
             hooks_trusted = Some(project_trusted);
@@ -1767,7 +1806,7 @@ pub(crate) async fn spawn_session_actor(
         crate::session::workflow::manager::WorkflowManager::new(
             session_info.id.0.to_string(),
             Some(workflow_session_dir),
-            std::path::PathBuf::from(session_info.cwd.as_str()),
+            session_info.cwd_path(),
             workflow_tracker.clone(),
             workflow_store,
             workflow_notify,
@@ -1792,7 +1831,7 @@ pub(crate) async fn spawn_session_actor(
     >();
     {
         let manager = workflow_manager.clone();
-        let launch_cwd = std::path::PathBuf::from(session_info.cwd.as_str());
+        let launch_cwd = session_info.cwd_path();
         let launch_session_dir = crate::session::persistence::session_dir(&session_info);
         tokio::spawn(async move {
             use crate::session::workflow::registry;
@@ -2035,7 +2074,7 @@ pub(crate) async fn spawn_session_actor(
         );
     }
     let vcs_kind = {
-        let root = std::path::Path::new(&session_info.cwd);
+        let root: &std::path::Path = &session_info.cwd_path();
         match fuigo_workspace::session::git::discover_git_root(root) {
             fuigo_workspace::session::git::GitDiscoveryResult::Found(git_root) => {
                 fuigo_workspace::session::git::detect_vcs_kind(&git_root)
@@ -2053,11 +2092,10 @@ pub(crate) async fn spawn_session_actor(
     let repo_status_plan = if matches!(vcs_kind, fuigo_workspace::session::git::VcsKind::None) {
         RepoStatusPlan::NoRepo
     } else {
-        let prefix_cwd = std::path::PathBuf::from(
-            prompt_display_cwd
-                .clone()
-                .unwrap_or_else(|| session_info.cwd.clone()),
-        );
+        let prefix_cwd = prompt_display_cwd
+            .clone()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| session_info.cwd_path());
         if suppress_status_body {
             RepoStatusPlan::RootOnly {
                 root: discover_vcs_root(&prefix_cwd),
@@ -2083,7 +2121,17 @@ pub(crate) async fn spawn_session_actor(
     .map_err(|e| {
         fuigo_agent::AgentBuildError::InvalidConfig(format!("Could not load held wakes: {e}"))
     })?;
-    let refusal_prompt = held_wakes.refusal_prompt();
+    let mut refusal_prompt = held_wakes.refusal_prompt();
+    // Whoever opens the session decides: any client but our own terminal screen (headless `-p` included) caps stated
+    // waits; a subagent follows its parent.
+    refusal_prompt.wait_capped = if startup_hints.is_subagent {
+        startup_hints
+            .parent_session_id
+            .as_deref()
+            .is_some_and(super::sampler_turn::session_wait_capped)
+    } else {
+        super::sampler_turn::client_caps_stated_waits(client_type)
+    };
     let ship_guard = tool_context.ship_guard.clone();
     let session = Arc::new_cyclic(|weak: &std::sync::Weak<SessionActor>| SessionActor {
         status_wake: Default::default(),
@@ -2168,6 +2216,7 @@ pub(crate) async fn spawn_session_actor(
             }),
             overflow_compactions_since_response: std::cell::Cell::new(0),
             ineffective: Default::default(),
+            size_floor: Default::default(),
             size_refused: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode,
@@ -2416,6 +2465,7 @@ pub(crate) async fn spawn_session_actor(
         &session.refusal_prompt,
     );
     if goal_was_restored {
+        session.refresh_goal_spend().await;
         let current_tokens = session.chat_state_handle.get_total_tokens().await as i64;
         let (tokens_used, finished_marginal) = session.goal_tokens(current_tokens);
         session.goal_notify_sender().emit_goal_updated(
@@ -3019,7 +3069,7 @@ pub(crate) async fn spawn_session_on_thread(
     let sid = session_info.id.0.to_string();
     let thread_name = format!("ses-{}", &sid[..sid.len().min(8)]);
     const SESSION_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
-    // P136 (Astra r1 #4): the session thread loads part of the session's config (its hooks); its refusals belong to the
+    // P136: the session thread loads part of the session's config (its hooks); its refusals belong to the
     // session whose setup started it.
     let notice_scope = fuigo_config::key_naming::NoticeScope::current();
     let join_handle = std::thread::Builder::new()
@@ -3325,7 +3375,7 @@ enum TerminalBackendKind {
     LocalPersistent,
     LocalNonPersistent,
 }
-/// Whether this session's commands run on the ACP client (R-30(a)): its own client terminal, or a parent's it reuses.
+/// Whether this session's commands run on the ACP client: its own client terminal, or a parent's it reuses.
 fn commands_run_on_client(
     kind: TerminalBackendKind,
     parent: Option<&std::sync::Arc<dyn fuigo_tools::computer::types::TerminalBackend>>,
@@ -3602,4 +3652,23 @@ pub(super) async fn repair_legacy_browser_head(
         );
         tracing::info!(session_id = %session_info.id.0, "repaired a stored browser-mode system head from an earlier version");
     }
+}
+
+/// The session's hunk tracker with the writer its rejects go through: each one is recorded in `tracker`, the records
+/// `/rewind` reads, and saved with them.
+pub(super) fn with_reject_writer(
+    hunk_tracker: fuigo_hunk_tracker::HunkTrackerHandle,
+    cwd: std::path::PathBuf,
+    tracker: Arc<FileStateTracker>,
+    persistence_tx: tokio::sync::mpsc::UnboundedSender<crate::session::persistence::PersistenceMsg>,
+) -> fuigo_hunk_tracker::HunkTrackerHandle {
+    hunk_tracker.with_reject_writer(fuigo_workspace::session::reject_write::reject_writer(
+        move || cwd.clone(),
+        tracker,
+        move |row| {
+            let _ = persistence_tx.send(crate::session::persistence::PersistenceMsg::RewindPoint(
+                row,
+            ));
+        },
+    ))
 }

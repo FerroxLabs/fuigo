@@ -564,7 +564,7 @@ impl MvpAgent {
     }
     /// Admit client servers and merge local / plugin / client sources.
     ///
-    /// The plugins are the session's own (R-440): those of `resident`, or a set built for `cwd`, which is returned for the
+    /// The plugins are the session's own: those of `resident`, or a set built for `cwd`, which is returned for the
     /// spawn. The process-wide registry is ensured first for what has no session.
     pub(super) async fn resolve_mcp_servers(
         &self,
@@ -858,6 +858,7 @@ impl MvpAgent {
             cwd.to_path_buf(),
             workspace_identity,
             project_lsp_trusted,
+            crate::util::config::effective_shell_env_policy(),
         ) {
             Ok(handle) => fuigo_workspace::WorkspaceOps::local(handle),
             Err(e) => {
@@ -1981,6 +1982,7 @@ impl MvpAgent {
             session_registry: SessionRegistry::default(),
             resident_roster_titles: RefCell::new(HashMap::new()),
             initialize_request: OnceLock::new(),
+            late_inline_previews: Default::default(),
             share_pool: std::cell::OnceCell::new(),
             display_clients: RefCell::default(),
             gateway,
@@ -2177,13 +2179,12 @@ impl MvpAgent {
                 );
                 continue;
             }
-            let same_actor = self
-                .resident_handle(&id)
-                .zip(measured)
-                .is_some_and(|(current, measured)| {
-                    current.cmd_tx.same_channel(&measured)
-                });
-            if !same_actor {
+            let same_actor = || {
+                self.resident_handle(&id)
+                    .zip(measured.as_ref())
+                    .is_some_and(|(current, measured)| current.cmd_tx.same_channel(measured))
+            };
+            if !same_actor() {
                 kept_resident += 1;
                 tracing::info!(
                     session_id = %id.0,
@@ -2194,7 +2195,7 @@ impl MvpAgent {
             if busy {
                 if let Some(handle) = self.resident_handle(&id) {
                     handle.set_status_line_wanted(false);
-                    // R-449: nobody draws thumbnails now; the next attach decides again.
+                    // Nobody draws thumbnails now; the next attach decides again.
                     handle.set_inline_image_previews_wanted(false);
                 }
                 self.set_session_live_state(&id, SessionLiveState::Working);
@@ -2207,6 +2208,15 @@ impl MvpAgent {
             }
             if let Some(handle) = self.resident_handle(&id) {
                 handle.persist_resume_status().await;
+            }
+            // The actor can be replaced during that await; unloading now would take the replacement.
+            if !same_actor() {
+                kept_resident += 1;
+                tracing::info!(
+                    session_id = %id.0,
+                    "kept session resident across client disconnect (actor replaced during persist)"
+                );
+                continue;
             }
             // F5-C2: a load that began during the persist found the session resident and took no writer claim; unloading
             // it now would refuse that load with `still closing`. Nothing awaits from here to `take_session`.
@@ -2293,7 +2303,7 @@ impl MvpAgent {
         }
         // Permission rules that did not load (a settings file that is not valid JSON, a rule that does not parse):
         // say so once per file, naming the file and why. A warning only; the session opens either way.
-        let cwd = std::path::PathBuf::from(&handle.info.cwd);
+        let cwd = handle.info.cwd_path();
         let project_trusted = crate::agent::folder_trust::project_scope_allowed(&cwd);
         let warnings = tokio::task::spawn_blocking(move || {
             fuigo_workspace::permission::claude_settings::permission_load_warnings(&cwd, project_trusted)
@@ -2704,7 +2714,7 @@ impl MvpAgent {
         &self,
         session_id: &acp::SessionId,
     ) -> Option<PathBuf> {
-        self.resident_handle(session_id).map(|handle| PathBuf::from(&handle.info.cwd))
+        self.resident_handle(session_id).map(|handle| handle.info.cwd_path())
     }
     pub(crate) fn get_session_handle(
         &self,
@@ -2972,7 +2982,7 @@ impl MvpAgent {
         session_id: &acp::SessionId,
     ) -> acp::SessionModelState {
         let mut state = self.model_state(Some(session_id));
-        // The session's `/context-window` selection rides on the current model's meta (R-119: the effective window).
+        // The session's `/context-window` selection rides on the current model's meta (the effective window).
         if let Some(window) = self.effective_window_selection(session_id).await
             && let Some(info) = state
                 .available_models
@@ -2986,8 +2996,8 @@ impl MvpAgent {
         }
         state
     }
-    /// R-119 (Fable M3): the window selection the client is told. The stored selection is kept, but the client sees the
-    /// session's effective window (the actor's `effective_window`). R-127 (a): that window also when the row does not
+    /// The window selection the client is told. The stored selection is kept, but the client sees the
+    /// session's effective window (the actor's `effective_window`). that window also when the row does not
     /// list the selection and the row's own window applies.
     pub(crate) async fn effective_window_selection(&self, session_id: &acp::SessionId) -> Option<std::num::NonZeroU64> {
         let handle = self.resident_handle(session_id)?;
@@ -3761,7 +3771,7 @@ impl MvpAgent {
             false,
         )
     }
-    /// Whether the requesting client draws MCP image thumbnails (R-449). Session `_meta` first, as above. A request a
+    /// Whether the requesting client draws MCP image thumbnails. Session `_meta` first, as above. A request a
     /// leader forwarded (it carries the leader's connection id) is decided by its session `_meta` alone: the leader stamps
     /// `clientInlineImagePreviews` only when a client on the session draws them, and the process `initialize` belongs
     /// to whichever client started the leader.
@@ -3785,6 +3795,16 @@ impl MvpAgent {
             false,
         )
     }
+    /// [`Self::resolve_inline_image_previews_capability`], plus the late notice for a request no leader forwarded.
+    pub(super) fn inline_previews_for(
+        &self,
+        meta: Option<&acp::Meta>,
+        init: &acp::InitializeRequest,
+    ) -> bool {
+        Self::resolve_inline_image_previews_capability(meta, init)
+            || (!meta.is_some_and(|m| m.contains_key(crate::leader::protocol::LEADER_CONNECTION_ID_KEY))
+                && self.late_inline_previews.load(std::sync::atomic::Ordering::Relaxed))
+    }
     /// Assign live prompt echo and MCP image previews for the reused resident actor. Can turn them off.
     pub(super) fn attach_user_message_echo(
         &self,
@@ -3800,7 +3820,7 @@ impl MvpAgent {
                 Self::resolve_user_message_echo_capability(meta, init),
             );
         handle.set_inline_image_previews_wanted(
-            Self::resolve_inline_image_previews_capability(meta, init),
+            self.inline_previews_for(meta, init),
         );
     }
     /// Switch the row on for the resident actor an attach reuses and ask it to fill it.
@@ -3973,7 +3993,7 @@ impl MvpAgent {
             .into_iter()
             .flatten()
             .any(|m| m.get("fuigo/permissionPrompts").and_then(|v| v.as_bool()) == Some(true));
-        // F3-SNAP-14 (R-106): a TUI launched with a mode flag says so in the session meta; a headless one in its overrides.
+        // A TUI launched with a mode flag says so in the session meta; a headless one in its overrides.
         let explicit_permission_mode = session_meta
             .and_then(|m| m.get(super::session_setup::PERMISSION_MODE_FROM_CLI_META))
             .and_then(|v| v.as_bool())
@@ -4253,7 +4273,7 @@ impl MvpAgent {
             fuigo_agent::config::ModelOverride::Override(id) => {
                 let mid = acp::ModelId::new(Arc::from(id.as_str()));
                 match self.resolve_model_id(&mid) {
-                    // P169 (Astra r1 #5): a fleet `allowed_models` pin binds agent profiles too.
+                    // P169: a fleet `allowed_models` pin binds agent profiles too.
                     Ok(entry)
                         if !entry.info.user_selectable
                             && crate::agent::models::effective_allowlist(&self.cfg.borrow())
@@ -4409,7 +4429,8 @@ impl MvpAgent {
                                 true,
                                 fuigo_tools::notification::ToolNotificationHandle::noop(),
                             )
-                            .with_process_scope(tool_ctx.process_scope.clone()),
+                            .with_process_scope(tool_ctx.process_scope.clone())
+                            .with_env_policy(crate::util::config::effective_shell_env_policy()),
                     ),
                 );
                 let adapter = std::sync::Arc::new(LspBackendAdapter::new(mgr));
@@ -4562,7 +4583,7 @@ impl MvpAgent {
             );
             // One folder-trust verdict decides both this session's plugin set and its hook sources, through the predicate every hook-load site shares
             let hooks_trusted = crate::session::SessionActor::session_hook_trust(
-                std::path::Path::new(&session_info.cwd),
+                &session_info.cwd_path(),
                 remote_settings_for_spawn.as_ref(),
             );
             let session_plugin_registry = match session_plugins {
@@ -4570,7 +4591,7 @@ impl MvpAgent {
                 Some(built) if built.trusted == hooks_trusted => built.registry,
                 _ => build_session_plugins(
                     &self.plugin_registry_handle,
-                    std::path::Path::new(&session_info.cwd),
+                    &session_info.cwd_path(),
                     &parse_session_plugin_dirs(session_meta),
                     hooks_trusted,
                 ),
@@ -4579,7 +4600,7 @@ impl MvpAgent {
             // An agent with inline hooks replaces the spawn-time load, so the override carries the same sources (disk and config hooks,
             // then plugin hooks) plus the agent's own, all under the one verdict
             let agent_hook_registry_override = {
-                let cwd = std::path::Path::new(&session_info.cwd);
+                let cwd: &std::path::Path = &session_info.cwd_path();
                 let agent_specs = crate::session::SessionActor::agent_inline_hook_specs(
                     &agent_definition,
                     cwd,
@@ -4606,11 +4627,17 @@ impl MvpAgent {
             let reasoning_effort_to_persist = chat_history
                 .is_empty()
                 .then_some(sampling_config.reasoning_effort);
+            // A bare model id saves the key of the row the session runs on, so a resume picks the same row.
+            let saved_model_id = session_start_key(
+                &self.models_manager.models(),
+                &session_model_id,
+                self.models_manager.effort_variant(&session_model_id.0).is_some(),
+            );
             let _ = persistence
                 .tx
                 .send(crate::session::persistence::PersistenceMsg::CurrentModel {
-                    // R-234: never the one that stands in: the file has the model asked for.
-                    model_id: (!self.stands_in(&session_info.id)).then(|| session_model_id.clone()),
+                    // Never the one that stands in: the file has the model asked for.
+                    model_id: (!self.stands_in(&session_info.id)).then_some(saved_model_id),
                     agent_name: Some(agent_definition.name.clone()),
                     reasoning_effort: reasoning_effort_to_persist,
                     context_window: None,
@@ -4628,12 +4655,9 @@ impl MvpAgent {
                 Self::resolve_status_line_capability(session_meta, init),
                 Self::resolve_user_message_echo_capability(session_meta, init),
             )
-            .with_inline_image_previews(Self::resolve_inline_image_previews_capability(
-                session_meta,
-                init,
-            ))
+            .with_inline_image_previews(self.inline_previews_for(session_meta, init))
             .with_folder_trust_grants(self.folder_trust_grant_tx.clone());
-            let session_cwd = std::path::Path::new(&session_info.cwd);
+            let session_cwd: &std::path::Path = &session_info.cwd_path();
             let fs_watch_caps = crate::session::fs_watch::FsWatchCapabilities::resolve(crate::session::fs_watch::CapabilityInputs {
                 client_notify: fs_notify_config.is_some(),
                 hunk_tracking: hunk_plan.enabled(),
@@ -4869,7 +4893,7 @@ impl MvpAgent {
             .send(SessionCommand::DispatchSessionStartHook {
                 source: source.to_string(),
             });
-        self.notify_session_cwd_for_watch(std::path::Path::new(&session_info.cwd));
+        self.notify_session_cwd_for_watch(&session_info.cwd_path());
         self.activity.register_session(&session_info.id.0, &handle);
         if let Some(old) = self.insert_resident(&session_info.id, handle)
             && let Some(scope) = &old.tool_context.process_scope

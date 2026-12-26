@@ -341,12 +341,14 @@ pub struct PendingCompaction {
 #[derive(Debug, Default)]
 pub struct AcpUpdateTracker {
     /// The last prompts whose assistant text has reached this session, live, flushed from a buffer or dropped.
-    /// Speech starts a turn only at the chunk that adds it (R-412). A few are kept so a dropped stale chunk cannot
+    /// Speech starts a turn only at the chunk that adds it. A few are kept so a dropped stale chunk cannot
     /// make the running turn's next chunk look first.
     assistant_text_prompts: std::collections::VecDeque<String>,
     /// Entry currently receiving AgentMessageChunk deltas.
     /// None between turns or before first message chunk.
     current_agent_msg: Option<EntryId>,
+    /// Whether the current (or last) agent message came from a replay of history.
+    agent_msg_replayed: bool,
     /// Entry currently receiving AgentThoughtChunk deltas.
     /// None when agent isn't thinking.
     current_thinking: Option<EntryId>,
@@ -408,7 +410,7 @@ pub struct AcpUpdateTracker {
     /// Session project cwd for display-only redundant-`cd` stripping.
     /// Set from [`AgentSession::cwd`]; not used for execution.
     session_cwd: Option<PathBuf>,
-    /// The session's MCP preview folder (`<session>/images`), only while this pager draws thumbnails (R-449).
+    /// The session's MCP preview folder (`<session>/images`), only while this pager draws thumbnails.
     mcp_preview_dir: Option<PathBuf>,
     /// The session and cwd [`Self::mcp_preview_dir`] was computed for.
     mcp_preview_session: Option<(acp::SessionId, PathBuf)>,
@@ -534,7 +536,7 @@ impl AcpUpdateTracker {
             .iter()
             .any(|seen| seen == prompt)
     }
-    /// `running` is the session's running turn: the oldest other prompt makes room, never it (R-423).
+    /// `running` is the session's running turn: the oldest other prompt makes room, never it.
     pub(crate) fn note_assistant_text(&mut self, prompt: &str, running: Option<&str>) {
         if !self.assistant_text_started(prompt) {
             if self.assistant_text_prompts.len() == 4
@@ -596,13 +598,16 @@ impl AcpUpdateTracker {
             self.session_cwd = Some(cwd.to_path_buf());
         }
     }
-    /// Record the session whose MCP previews this pager may show (R-449). Only on a terminal that draws thumbnails;
+    /// Record the session whose MCP previews this pager may show. Only on a terminal that draws thumbnails;
     /// recomputed when the session or its cwd (the session folder is keyed by both) changes.
     pub fn set_mcp_preview_session(&mut self, id: &acp::SessionId, cwd: &Path) {
         if self
             .mcp_preview_session
             .as_ref()
             .is_some_and(|(known, known_cwd)| known == id && known_cwd == cwd)
+            // Over SSH graphics turn on once the terminal's self-report arrives: the folder is computed then
+            && (self.mcp_preview_dir.is_some()
+                || !crate::terminal::image::scrollback_inline_overlay_active())
         {
             return;
         }
@@ -610,7 +615,7 @@ impl AcpUpdateTracker {
         self.mcp_preview_dir = crate::terminal::image::scrollback_inline_overlay_active().then(|| {
             let info = fuigo_shell::session::info::Info {
                 id: id.clone(),
-                cwd: cwd.to_string_lossy().into_owned(),
+                cwd: fuigo_paths::path_key(cwd),
             };
             #[allow(
                 clippy::disallowed_methods,
@@ -619,6 +624,25 @@ impl AcpUpdateTracker {
             let dir = fuigo_shell::session::persistence::session_dir(&info);
             dir.join("images")
         });
+    }
+    /// Show the local images a finished answer links as thumbnails under it, the way an MCP screenshot is shown: only
+    /// while this pager draws thumbnails, and only workspace or temp-folder files ([`crate::prompt_images::local_image_previews`]).
+    fn attach_answer_previews(&self, id: EntryId, scrollback: &mut ScrollbackState) {
+        let (Some(_), Some(cwd)) = (&self.mcp_preview_dir, self.session_cwd.as_deref()) else {
+            return;
+        };
+        let Some(entry) = scrollback.get_by_id_mut(id) else {
+            return;
+        };
+        let RenderBlock::AgentMessage(msg) = &mut entry.block else {
+            return;
+        };
+        let previews = crate::prompt_images::local_image_previews(&msg.text(), cwd);
+        if previews.is_empty() {
+            return;
+        }
+        msg.previews = previews;
+        scrollback.claim_previews(id, self.agent_msg_replayed);
     }
     #[cfg(test)]
     pub(crate) fn mcp_preview_dir(&self) -> Option<&Path> {
@@ -876,6 +900,7 @@ impl AcpUpdateTracker {
     ) -> EntryId {
         let wants_hl = Self::edit_wants_file_hl(&block);
         let id = scrollback.push_block(block);
+        scrollback.claim_previews(id, is_replay);
         if !is_replay && wants_hl {
             self.pending_edit_hl.push(id);
         }
@@ -911,7 +936,11 @@ impl AcpUpdateTracker {
         let RenderBlock::ToolCall(ToolCallBlock::Edit(edit)) = &entry.block else {
             return None;
         };
-        (edit.error.is_none() && !edit.hunks.is_empty() && !edit.summary_untrusted).then_some(edit)
+        (edit.error.is_none()
+            && !edit.hunks.is_empty()
+            && !edit.summary_untrusted
+            && !edit.no_patch)
+            .then_some(edit)
     }
     /// Whether the completed Edit entries `earlier` and `later` target the same file and may merge into one block.
     fn edits_can_merge(
@@ -1077,6 +1106,7 @@ impl AcpUpdateTracker {
                     self.finish_thinking(scrollback);
                 }
                 if let Some(agent_id) = self.current_agent_msg.take() {
+                    self.attach_answer_previews(agent_id, scrollback);
                     scrollback.finish_running(agent_id);
                 }
                 if !meta.is_replay
@@ -1145,6 +1175,7 @@ impl AcpUpdateTracker {
         self.finish_thinking(scrollback);
         scrollback.note_pin_reserve_turn_finished();
         if let Some(agent_id) = self.current_agent_msg.take() {
+            self.attach_answer_previews(agent_id, scrollback);
             scrollback.finish_running(agent_id);
         }
         for (_, pending) in self.pending_tools.drain() {
@@ -1276,6 +1307,7 @@ impl AcpUpdateTracker {
             entry_id
         });
         if is_new {
+            self.agent_msg_replayed = meta.is_replay;
             self.stream_rows.push(id);
         }
         if is_new
@@ -1341,7 +1373,9 @@ impl AcpUpdateTracker {
         is_replay: bool,
     ) -> bool {
         self.finish_thinking(scrollback);
-        self.current_agent_msg = None;
+        if let Some(agent_id) = self.current_agent_msg.take() {
+            self.attach_answer_previews(agent_id, scrollback);
+        }
         // P188: without stream starts (an older shell) a tool call is the only sign the response before it was
         // committed. With them a hosted tool card (web/x search) can sit inside a still-streaming attempt, and the
         // next attempt's new stream start is what forgets these rows.
@@ -1586,6 +1620,16 @@ impl AcpUpdateTracker {
                         Some((tc_id.clone(), desc, true))
                     }
                 } else {
+                    // A delta update carries only the new chunk, so the rebuilt block starts empty: keep what is already shown
+                    let prior_output = bash_output
+                        .as_ref()
+                        .filter(|b| b.output_delta.is_some())
+                        .and(pending.entry_id)
+                        .and_then(|id| scrollback.get_by_id_mut(id))
+                        .and_then(|e| match &mut e.block {
+                            RenderBlock::ToolCall(ToolCallBlock::Execute(x)) => x.output.take(),
+                            _ => None,
+                        });
                     let entry_id = if let Some(entry_id) = pending.entry_id {
                         let block = tool_call_to_block_with(
                             &pending.base,
@@ -1615,6 +1659,9 @@ impl AcpUpdateTracker {
                     if let Some(bash_output) = bash_output {
                         if let Some(delta) = &bash_output.output_delta {
                             let text = pending.utf8_decoder.decode(delta);
+                            if let Some(prior) = prior_output {
+                                scrollback.set_execute_output(entry_id, &prior);
+                            }
                             return scrollback.append_execute_output(entry_id, text);
                         }
                         let output_str = String::from_utf8_lossy(&bash_output.output);
@@ -1652,6 +1699,7 @@ impl AcpUpdateTracker {
                 {
                     self.queue_edit_hl_if_needed(entry_id, &entry.block, is_replay);
                 }
+                scrollback.claim_previews(entry_id, is_replay);
                 scrollback.finish_running(entry_id);
                 self.try_coalesce_edit(entry_id, scrollback, is_replay);
             } else {
@@ -1712,6 +1760,7 @@ impl AcpUpdateTracker {
         }
         self.finish_thinking(scrollback);
         if let Some(agent_id) = self.current_agent_msg.take() {
+            self.attach_answer_previews(agent_id, scrollback);
             scrollback.finish_running(agent_id);
         }
         for (_, pending) in self.pending_tools.drain() {
@@ -2184,10 +2233,15 @@ fn tool_call_to_block_with(
                         block.media_kind = Some(ReadMediaKind::Image);
                         block.image_ref =
                             crate::prompt_images::ScrollbackImageRef::from_path(&path);
+                        // Shown as a thumbnail only where an MCP screenshot would be
+                        block.preview = mcp_previews.and(session_cwd).and_then(|cwd| {
+                            crate::prompt_images::local_image_preview(Path::new(&path), cwd)
+                        });
                     }
                     ReadFileOutput::PdfPageImages(pdf) => {
                         block.media_kind = Some(ReadMediaKind::Pdf {
                             pages: pdf.total_pages,
+                            missing: pdf.missing_pages.clone(),
                         });
                     }
                 }
@@ -2218,7 +2272,9 @@ fn tool_call_to_block_with(
             let is_write = is_write_tool(tc);
             let mut block = if success {
                 let (hunks, _count) = fuigo_pager_diff::extract_edit_hunks(tc);
-                EditToolCallBlock::new(path, hunks)
+                let mut block = EditToolCallBlock::new(path, hunks);
+                block.no_patch = fuigo_pager_diff::edit_details_omitted(tc);
+                block
             } else {
                 let error_msg = extract_edit_error(tc);
                 EditToolCallBlock::new(path, vec![]).with_error(error_msg)
@@ -2364,7 +2420,8 @@ fn tool_call_to_block_with(
                 }
             }
             if !success {
-                block = block.with_error("Web search failed");
+                block.content = None;
+                block = block.with_error(failure_text(tc, "Web search failed"));
             }
             RenderBlock::ToolCall(ToolCallBlock::WebSearch(block))
         }
@@ -2380,7 +2437,7 @@ fn tool_call_to_block_with(
             block.file_matches = grep.file_matches;
             block.file_paths = grep.file_paths;
             if !success {
-                block.error = Some("Search failed".into());
+                block.error = Some(failure_text(tc, "Search failed"));
             }
             RenderBlock::ToolCall(ToolCallBlock::Search(block))
         }
@@ -2402,7 +2459,8 @@ fn tool_call_to_block_with(
                 block.output = Some(text);
             }
             if !success {
-                block = block.with_error("Fetch failed");
+                block.output = None;
+                block = block.with_error(failure_text(tc, "Fetch failed"));
             }
             RenderBlock::ToolCall(ToolCallBlock::WebFetch(block))
         }
@@ -2413,7 +2471,7 @@ fn tool_call_to_block_with(
                 block = block.with_output(content);
             }
             if !success {
-                block = block.with_error("List directory failed");
+                block = block.with_error(failure_text(tc, "List directory failed"));
             }
             RenderBlock::ToolCall(ToolCallBlock::ListDir(block))
         }
@@ -2586,7 +2644,8 @@ fn tool_call_to_block_with(
             } else if block.mcp_preview.is_some()
                 && let Some(text) = mcp_output_text(tc)
             {
-                // The image data URIs ride in the raw text; the row shows the text around them.
+                // Sessions saved by older versions keep a direct call's image data URIs in the raw text; the row
+                // shows the text around them.
                 let text =
                     fuigo_tools::util::base64_images::extract_base64_images(text.to_owned()).text;
                 block.set_output_text(text);
@@ -2648,6 +2707,15 @@ fn extract_text_from_content(content: &acp::ContentBlock) -> String {
     }
 }
 /// Extract text from tool call content blocks.
+/// What a failed step shows as its reason: the result's own text (a block header cuts it to one line), else `fallback`.
+fn failure_text(tc: &acp::ToolCall, fallback: &str) -> String {
+    let text = content_text(tc);
+    if text.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        text
+    }
+}
 fn content_text(tc: &acp::ToolCall) -> String {
     tc.content
         .iter()
@@ -2878,7 +2946,7 @@ fn extract_edit_error(tc: &acp::ToolCall) -> String {
             SearchReplaceOutput::EditsApplied(_) => "Edit failed".to_owned(),
         };
     }
-    "Edit failed".to_owned()
+    failure_text(tc, "Edit failed")
 }
 /// Extract search input metadata from a tool call's rawInput.
 fn extract_search_meta(tc: &acp::ToolCall) -> SearchInputMeta {
@@ -3187,7 +3255,8 @@ fn extract_use_tool_output(raw: &Option<serde_json::Value>) -> Option<String> {
 }
 /// The saved previews of an MCP result's images that exist (`<session>/images/<call id>.mcp.png`, then
 /// `.mcp-2.png` and on, the names the tool layer gives them), in order, and how many images the result carried:
-/// extracted placeholders (use_tool) or data URIs still in the text (direct call). No path rides on the update: each
+/// extracted placeholders, or data URIs still in the text (direct calls in sessions saved by older versions). No path
+/// rides on the update: each
 /// file is validated the way a generated image's is, so a session saved by a client that does not draw thumbnails
 /// just stays text. Empty and `0` without `previews` or without images.
 fn mcp_preview_images(

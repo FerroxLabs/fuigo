@@ -7,6 +7,9 @@ const POST_EXIT_CLEANUP_GRACE: Duration = Duration::from_millis(300);
 /// How long a signalled process group may take to empty before it is killed.
 const GROUP_EXIT_GRACE: Duration = Duration::from_millis(100);
 const GROUP_EXIT_POLL: Duration = Duration::from_millis(1);
+/// How often a running probe is checked for exit. A healthy `tmux` answers in a few milliseconds and startup runs
+/// several probes one after another, so a coarse pause here is felt as a slow start.
+const EXIT_POLL: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TmuxCommand<'a> {
@@ -127,20 +130,16 @@ fn run_tmux_bounded(
     let stderr = spawn_pipe_drain(stderr, "stderr");
     let deadline = std::time::Instant::now() + timeout;
 
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Ok(None) => {
-                terminate_tmux_tree(&group, &mut child);
-                return Err(format!("tmux query timed out after {timeout:?}"));
-            }
-            Err(error) => {
-                terminate_tmux_tree(&group, &mut child);
-                return Err(format!("failed to wait for tmux: {error}"));
-            }
+    let expired = || std::time::Instant::now() >= deadline;
+    let status = match poll_for_exit(|| child.try_wait(), std::thread::sleep, expired) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            terminate_tmux_tree(&group, &mut child);
+            return Err(format!("tmux query timed out after {timeout:?}"));
+        }
+        Err(error) => {
+            terminate_tmux_tree(&group, &mut child);
+            return Err(format!("failed to wait for tmux: {error}"));
         }
     };
 
@@ -155,6 +154,23 @@ fn run_tmux_bounded(
         stdout,
         stderr,
     })
+}
+
+/// Ask `try_wait` until it yields, pausing between tries; `None` once `expired`.
+fn poll_for_exit<T>(
+    mut try_wait: impl FnMut() -> std::io::Result<Option<T>>,
+    mut pause: impl FnMut(Duration),
+    expired: impl Fn() -> bool,
+) -> std::io::Result<Option<T>> {
+    loop {
+        if let Some(status) = try_wait()? {
+            return Ok(Some(status));
+        }
+        if expired() {
+            return Ok(None);
+        }
+        pause(EXIT_POLL);
+    }
 }
 
 fn spawn_pipe_drain(
@@ -365,6 +381,23 @@ mod tests {
     use std::ffi::{OsStr, OsString};
 
     use super::*;
+
+    #[test]
+    fn a_quick_probe_is_noticed_within_a_millisecond_of_exiting() {
+        let paused = std::cell::Cell::new(Duration::ZERO);
+        let exits_at = Duration::from_micros(3500);
+        let status = poll_for_exit(
+            || Ok((paused.get() >= exits_at).then_some(())),
+            |pause| paused.set(paused.get() + pause),
+            || false,
+        );
+        assert!(matches!(status, Ok(Some(()))));
+        let late = paused.get() - exits_at;
+        assert!(
+            late <= Duration::from_millis(1),
+            "noticed {late:?} after the exit"
+        );
+    }
 
     struct FakeRunner {
         output: Result<TmuxCommandOutput, String>,

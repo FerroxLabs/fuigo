@@ -41,6 +41,12 @@ pub(crate) struct TransientRetryState {
     pub(crate) episode_start: Option<tokio::time::Instant>,
     /// Spawn-resolved kill switch (foreground root sessions only).
     pub(crate) enabled: bool,
+    /// Sends this model call has made so far (the sampler's own resends included); the sampler counts them against its budget.
+    pub(crate) sends_used: u32,
+    /// `FUIGO_MAX_RETRIES` as the sampler resolves it: the most sends one model call may make, whichever layer resends.
+    pub(crate) send_cap: u32,
+    /// When this model call made its first send, kept across its resubmits: the sampler's resend window starts here.
+    pub(crate) first_send_at: Option<tokio::time::Instant>,
 }
 
 /// Ceiling shown to the user (`Retrying (N/M)`): attempts used this step plus whatever further attempts both remaining budgets allow.
@@ -55,6 +61,7 @@ impl TransientRetryState {
     fn budget_remaining(&self) -> bool {
         self.step_attempts < MAX_TRANSIENT_TURN_RETRIES
             && self.prompt_attempts < MAX_TRANSIENT_RETRIES_PER_PROMPT
+            && self.sends_used < self.send_cap
             && self
                 .episode_start
                 .is_none_or(|s| s.elapsed() < MAX_TRANSIENT_RETRY_WINDOW)
@@ -84,6 +91,8 @@ pub(super) fn transient_backoff_delay(attempts_used: u32) -> std::time::Duration
 pub(super) fn transient_retry_eligible(error: &fuigo_sampler::SamplingErrorInfo) -> bool {
     use fuigo_sampler::SamplingErrorKind;
     if error.upstream().classification().is_terminal() || error.should_retry == Some(false)
+        // The sampler already spent this Flux refusal's few attempts
+        || fuigo_sampling_types::refusal::bounded_attempts(&error.upstream()).is_some()
         || fuigo_sampling_types::is_context_length_error(&error.message)
         // Deterministic rejection however the proxy wrapped it (400 or 500); the sampler's own classifier already stripped images and gave up
         || matches!(
@@ -580,7 +589,24 @@ impl SessionActor {
         let bridge = self.agent.borrow().tool_bridge().clone();
 
         // Local mode: tool search is always enabled
-        let defs = bridge.tool_definitions_builtins_only().await;
+        let mut defs = bridge.tool_definitions_builtins_only().await;
+        // They only reach MCP servers: with none configured they are dead schema bytes in every request.
+        let mcp_configured = &self.rebuild_spec.mcp_configured;
+        if !mcp_configured.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.mcp_state.lock().await.configs.is_empty() {
+                defs.retain(|def| {
+                    !matches!(
+                        bridge.tool_kind(&def.function.name),
+                        Some(
+                            fuigo_tools::types::tool::ToolKind::SearchTool
+                                | fuigo_tools::types::tool::ToolKind::UseTool
+                        )
+                    )
+                });
+            } else {
+                mcp_configured.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
 
         let plan_active = self.plan_mode.lock().is_active();
         let mut defs = filter_cursor_tools_by_plan_mode(defs, plan_active);
@@ -972,6 +998,12 @@ impl SessionActor {
                 .for_subagent(self.startup_hints.is_subagent)
                 .with_launch_token(self.auth_manager.as_ref(), model_facts.byok),
             )),
+            stated_wait_cap: self
+                .refusal_prompt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wait_capped
+                .then_some(fuigo_sampling_types::refusal::STATED_WAIT_CAP),
             mtls_cert_dir: cfg.mtls_cert_dir,
             prompt_cache_ttl: cfg.prompt_cache_ttl,
             rate_limit_retry_threshold: cfg.rate_limit_retry_threshold,
@@ -1337,9 +1369,9 @@ impl SessionActor {
         Ok(sampling_client)
     }
 
-    // -----------------------------------------------------------------
+    // --------------------------------------------------------------
     // Sampler-driven turn: per-turn config refresh and failure recovery
-    // -----------------------------------------------------------------
+    // --------------------------------------------------------------
 
     // (See `SamplerFailureRecovery` enum near the bottom of the impl block.)
 
@@ -1669,7 +1701,10 @@ impl SessionActor {
                 return Err(crate::acp_error::internal_error(error.to_string()));
             }
             if upstream.http_status == Some(401) {
-                let message = if launch.api_key.is_some() {
+                // Flux names a revoked or malformed home key itself; keep its words.
+                let message = if classification.reason == "homeKey" {
+                    error.message.as_str()
+                } else if launch.api_key.is_some() {
                     "Request failed. Restart with a valid key."
                 } else {
                     "Request failed. Restart with a new token."
@@ -2002,7 +2037,19 @@ impl SessionActor {
 
         // 4d. Bounded resubmit, after the auth arms, before the terminal paths.
         //     Budgeted workflow children stay terminal (guards above)
-        if !terminal && transient_retry_eligible(&error) && transient.enabled {
+        // A provider that sent nothing for the whole resend window is asked once more, not again: each resubmit could
+        // wait out another idle timeout, which by default is itself longer than the window.
+        let silent_past_window = transient.step_attempts > 0
+            && matches!(
+                error.kind,
+                SamplingErrorKind::IdleTimeout | SamplingErrorKind::Http
+            )
+            && transient
+                .first_send_at
+                .is_some_and(|at| at.elapsed() >= fuigo_sampler::retry::RESEND_WINDOW)
+            && !self.unaccepted_output.request_had_output();
+        if !terminal && !silent_past_window && transient_retry_eligible(&error) && transient.enabled
+        {
             if transient.budget_remaining() {
                 // Count intercepted attempts; section 5 sees only the final one.
                 if matches!(error.kind, SamplingErrorKind::IdleTimeout) {
@@ -2012,6 +2059,7 @@ impl SessionActor {
                     upstream: error.upstream(),
                     kind: error.kind,
                     status_code: error.status_code,
+                    sends: attempts_made,
                 });
             }
             fuigo_telemetry::unified_log::error(
@@ -2081,7 +2129,7 @@ impl SessionActor {
         let client_version = fuigo_version::VERSION;
 
         // 5c. Legacy WebLogin auth: always show a deprecation message regardless of error type.
-        if auth_mode == crate::auth::AuthMode::WebLogin {
+        if auth_mode == crate::auth::AuthMode::WebLogin && classification.reason != "homeKey" {
             let msg = format!(
                 "{detailed_message}\n\n\
                  You are using a deprecated authentication method (WebLogin).\n\
@@ -2184,11 +2232,13 @@ impl SessionActor {
                     diagnostics.as_deref().unwrap_or_default(),
                 ),
             ),
-            Some(auth_manager) if error_type == "auth" => self.apply_auth_remedy(
-                &auth_manager.auth_remedy(),
-                detailed_message,
-                error.status_code,
-            ),
+            Some(auth_manager) if error_type == "auth" && classification.reason != "homeKey" => {
+                self.apply_auth_remedy(
+                    &auth_manager.auth_remedy(),
+                    detailed_message,
+                    error.status_code,
+                )
+            }
             _ => (error_type, detailed_message),
         };
         self.log_terminal_failure(error_type, error.status_code, &detailed_message);
@@ -2275,6 +2325,9 @@ impl SessionActor {
 
         if !budget.can_wait() {
             // Nothing will send this request a second time, so move it into the sampler instead of deep-cloning the whole message history on every main-session turn
+            let mut request = request;
+            request.prior_sends = transient.sends_used;
+            request.first_send_at = transient.first_send_at.map(tokio::time::Instant::into_std);
             return match self.submit_turn_request(request).await {
                 Ok(outcome) => Ok(outcome),
                 Err(failed) => {
@@ -2290,17 +2343,29 @@ impl SessionActor {
             };
         }
 
-        // Model calls of the submissions a paced wait already followed.
-        let mut earlier_attempts = 0;
+        // Sends of this model call so far; the sampler counts them, so what a submission reports is already the running total.
+        let mut sends = transient.sends_used;
+        // The window of the waits below starts at the first send, not at each one
+        let first_send_at = transient
+            .first_send_at
+            .unwrap_or_else(tokio::time::Instant::now)
+            .into_std();
         loop {
-            match self.submit_turn_request(request.clone()).await {
+            let mut submission = request.clone();
+            submission.prior_sends = sends;
+            submission.first_send_at = Some(first_send_at);
+            match self.submit_turn_request(submission).await {
                 Ok(outcome) => {
                     budget.record_submission_accepted();
                     return Ok(outcome);
                 }
                 Err(FailedSubmission { info, attempts }) => {
-                    let attempts = earlier_attempts + attempts;
-                    let decision = budget.decide(&info);
+                    // Past the one send budget no wait helps: the failure is final here
+                    let decision = if attempts >= transient.send_cap {
+                        RateLimitWaitDecision::Disabled
+                    } else {
+                        budget.decide(&info)
+                    };
                     let RateLimitWaitDecision::Wait { attempt, backoff } = decision else {
                         self.log_rate_limit_budget_spent(decision, &info);
                         return self
@@ -2313,7 +2378,7 @@ impl SessionActor {
                             )
                             .await;
                     };
-                    earlier_attempts = attempts;
+                    sends = attempts;
                     self.notify_rate_limit_wait(attempt, budget, backoff, info.upstream())
                         .await;
                     // Esc cancels a turn by aborting its task, so this await point is itself the cancellation point; no select needed
@@ -2350,7 +2415,7 @@ impl SessionActor {
         let request_id_str = request_id.as_str().to_string();
         let collected = {
             let gate_span = region!("turn.sampling_gate", Parent::Inherit);
-            // P189 (Astra r1 #5): re-check the park AFTER the permit, so a park acknowledged while this call
+            // P189: re-check the park AFTER the permit, so a park acknowledged while this call
             // queued for the permit still holds it; give the permit back while waiting for the unpark.
             let _permit = loop {
                 crate::session::quiesce::wait_model_allowed(self.session_info.id.0.as_ref()).await;
@@ -2362,11 +2427,17 @@ impl SessionActor {
             };
             gate_span.close();
             let _sampling_span = region!("turn.sampling", Parent::Inherit);
+            self.unaccepted_output.begin_request(request_id.clone());
             self.sampler_handle
                 .submit_and_collect_with_metadata(request_id.clone(), request)
                 .await
         };
         let terminal_event_queued = collected.terminal_event_queued;
+        self.unaccepted_output
+            .note_accounting(&request_id, collected.accounting);
+        if collected.result.is_err() {
+            self.record_cut_request();
+        }
         let attempts = collected.attempts;
         let recovery_attempts = collected.doom_loop_recovery_attempts;
         let recovery_attempt_count = u32::try_from(recovery_attempts.len()).unwrap_or(u32::MAX);
@@ -2521,10 +2592,12 @@ impl SessionActor {
                 kind,
                 status_code,
                 upstream,
+                sends,
             } => Ok(SamplerTurnOutcome::RetryTransient {
                 kind,
                 status_code,
                 upstream,
+                sends,
             }),
         }
     }
@@ -2815,6 +2888,19 @@ impl SessionActor {
         key
     }
 
+    /// Record the request in flight, for a request that ends without a response: failed or cancelled. It counts as cut
+    /// if it was sent and not refused, or if a reply that was not accepted reported usage; that usage is recorded too.
+    pub(super) fn record_cut_request(&self) {
+        if let Some(accounting) = self.unaccepted_output.take_request()
+            && (accounting.unknown_liability
+                || accounting.usage.is_some()
+                || accounting.cost_usd_ticks.is_some())
+        {
+            self.chat_state_handle
+                .record_cut_model_call(None, Some(accounting));
+        }
+    }
+
     /// Propagate the model-reported token usage from a turn response into chat state, the per-prompt usage ledger, and per-turn signals.
     ///
     /// This is the only place per-turn `total_tokens` is refreshed in the post-sampler-refactor path.
@@ -2850,7 +2936,15 @@ impl SessionActor {
             self.chat_state_handle
                 .mark_usage_incomplete_nowait(true, true);
         }
-        // TODO: a `None` usage outside these contexts is left unmarked, so a genuine mid-turn omission understates spend with no incomplete flag
+        // After the call itself: an attempt of this request was cut, or the stream ended without usage
+        if let Some(accounting) = self.unaccepted_output.take_request()
+            && accounting.unknown_liability
+        {
+            self.chat_state_handle.record_cut_model_call(
+                response.assistant().and_then(|a| a.model_id.clone()),
+                response.usage.is_none().then_some(accounting),
+            );
+        }
     }
 
     /// Persist one response's items without re-estimating model output when provider usage already includes it.
@@ -3127,6 +3221,9 @@ impl SessionActor {
             prompt_attempts: 0,
             episode_start: None,
             enabled: false,
+            sends_used: 0,
+            send_cap: u32::MAX,
+            first_send_at: None,
         };
         // Boxed: handle_sampling_failure can itself run a compaction.
         match Box::pin(self.handle_sampling_failure(
@@ -3152,7 +3249,7 @@ impl SessionActor {
     ) -> fuigo_sampling_types::SamplingConfig {
         if let Some(new_cw) = std::num::NonZeroU64::new(cw)
             && self.compaction.context_window_override.is_none()
-            // R-67: only a context-length error can lower a user-selected window.
+            // Only a context-length error can lower a user-selected window.
             && (self.user_window(&cfg).is_none() || compaction::error_names_context_overflow(error))
         {
             let lowered = self.overflow_window(&cfg, new_cw).await;
@@ -3164,7 +3261,7 @@ impl SessionActor {
         cfg
     }
 
-    /// [`Self::context_window_after_overflow`], and one warning when it lowers a window the user set (R-64).
+    /// [`Self::context_window_after_overflow`], and one warning when it lowers a window the user set.
     pub(in crate::session) async fn overflow_window(
         &self,
         cfg: &fuigo_sampling_types::SamplingConfig,
@@ -3199,8 +3296,8 @@ impl SessionActor {
         cfg: &fuigo_sampling_types::SamplingConfig,
         server_window: std::num::NonZeroU64,
     ) -> std::num::NonZeroU64 {
-        // R-54(a): the server's window is a report for the session's pair; the one setter bounds it.
-        // R-64: it only lowers. An overflow is a hard fact, so it also lowers a user's window, for this session.
+        // The server's window is a report for the session's pair; the one setter bounds it.
+        // It only lowers. An overflow is a hard fact, so it also lowers a user's window, for this session.
         let server_window = if self.user_window(cfg).is_some() {
             server_window
         } else {
@@ -3244,6 +3341,22 @@ static REFUSAL_PROMPTS: std::sync::LazyLock<
 static TERMINAL_REFUSALS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, fuigo_sampler::SamplingErrorInfo>>,
 > = std::sync::LazyLock::new(Default::default);
+/// Whether a session opened by `client` caps stated waits: every client but our own terminal screen does.
+pub(crate) fn client_caps_stated_waits(client: fuigo_workspace::permission::ClientType) -> bool {
+    use fuigo_workspace::permission::ClientType;
+    !matches!(client, ClientType::FuigoTUI | ClientType::FuigoPager)
+}
+
+/// Whether the session `id` caps stated waits (see `PromptSM::wait_capped`).
+pub(crate) fn session_wait_capped(id: &str) -> bool {
+    REFUSAL_PROMPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .and_then(std::sync::Weak::upgrade)
+        .is_some_and(|prompt| prompt.lock().unwrap_or_else(|e| e.into_inner()).wait_capped)
+}
+
 pub(crate) fn bind_refusal_prompt(id: &str, prompt: &std::sync::Arc<RefusalPrompt>) {
     TERMINAL_REFUSALS.lock().unwrap().remove(id);
     let mut entries = REFUSAL_PROMPTS.lock().unwrap();

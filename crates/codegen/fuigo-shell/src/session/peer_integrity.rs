@@ -505,7 +505,7 @@ fn candidates(roots: &Roots) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<(PathBuf, bool)
     let mut fixed = Vec::new();
     let mut listed = Vec::new();
     let mut dirs = Vec::new();
-    // R-430: a listing leaves out the run folder when its REAL path is the Fuigo home `hooks`, however it was reached (an
+    // A listing leaves out the run folder when its REAL path is the Fuigo home `hooks`, however it was reached (an
     // ancestor's `.fuigo/hooks`, a link, another spelling). A path that does not resolve is "not the same".
     let hooks_real = roots
         .fuigo_home
@@ -571,7 +571,7 @@ fn only_permission_mode_differs(old: &[u8], new: &[u8]) -> bool {
 impl Watch {
     /// Record the current state of every candidate. Reads at most [`MAX_PRESENT`] files of at most [`MAX_FILE_BYTES`].
     pub(crate) fn snapshot(roots: &Roots) -> Self {
-        // R-430: the run folder exists before the first listing, so its own birth is never a change. A failure is ignored:
+        // The run folder exists before the first listing, so its own birth is never a change. A failure is ignored:
         // the watch goes on as it did before.
         // Only in the real hooks folder of the Fuigo home: a `hooks` that is a link elsewhere is never written through,
         // the same check the command runner makes before it uses the folder.

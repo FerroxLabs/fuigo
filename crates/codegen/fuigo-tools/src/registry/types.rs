@@ -1116,7 +1116,9 @@ impl ToolRegistryBuilder {
         let mut tools = Vec::new();
         let mut resources = Resources::new();
         resources.insert(crate::types::resources::Terminal(ctx.backend));
-        resources.insert(crate::types::resources::FileSystem(ctx.fs));
+        resources.insert(crate::types::resources::FileSystem(
+            crate::computer::guarded_fs::guard(ctx.fs),
+        ));
         let cwd = ctx.cwd;
         resources.insert(crate::types::resources::Cwd(cwd.clone()));
         resources.insert(crate::types::resources::SessionFolder(ctx.session_folder));
@@ -1959,6 +1961,7 @@ impl FinalizedToolset {
                 effective_tool_name,
             } = parts;
 
+            let call_id = ctx.call_id.clone();
             let mut inner = lr_handle.execute(ctx, canonical_params).await;
             while let Some(item) = inner.next().await {
                 match item {
@@ -1971,7 +1974,13 @@ impl FinalizedToolset {
                     }
                     fuigo_tool_runtime::ToolStreamItem::Terminal(Ok(typed)) => {
                         let run_result = this
-                            .finalize_output(typed.value, &output_converter, effective_tool_name)
+                            .finalize_output(
+                                typed.value,
+                                &output_converter,
+                                &tool_name,
+                                call_id.as_str(),
+                                effective_tool_name,
+                            )
                             .await;
                         yield fuigo_tool_runtime::ToolStreamItem::Terminal(run_result);
                         return;
@@ -2075,18 +2084,33 @@ impl FinalizedToolset {
     }
     /// Post-dispatch tail shared by [`call`] / [`call_streaming`].
     ///
-    /// Applies the `output_converter` to the terminal `value`, collects
-    /// reminders, renders prompt text, persists resources, and builds the final
+    /// Applies the `output_converter` to the terminal `value`, caps an MCP
+    /// result, collects reminders, renders prompt text, persists resources, and builds the final
     /// [`ToolRunResult`]. This is the single source of truth for terminal-result
     /// construction so the streaming and non-streaming paths can never diverge.
     async fn finalize_output(
         &self,
         value: serde_json::Value,
         output_converter: &OutputConverter,
+        tool_name: &str,
+        call_id: &str,
         effective_tool_name: Option<String>,
     ) -> Result<ToolRunResult, fuigo_tool_runtime::ToolError> {
-        let output = (output_converter)(value)
+        let mut output = (output_converter)(value)
             .map_err(|e| fuigo_tool_runtime::ToolError::custom("output_decoding", e.to_string()))?;
+        // The only MCP output cap: a direct call and a `use_tool` call each pass here once (`call_raw` does not). A
+        // second pass would lose the extracted images and overwrite the saved full output with the capped one.
+        if effective_tool_name.is_some()
+            || matches!(output, crate::types::output::ToolOutput::MCP(_))
+        {
+            let cap = crate::util::mcp_truncate::McpTruncateContext::from_resources(
+                &self.resources,
+                call_id,
+                tool_name,
+            )
+            .await;
+            output = crate::util::mcp_truncate::truncate_tool_output(output, &cap).await;
+        }
         let reminders_enabled;
         {
             reminders_enabled = self
@@ -5800,7 +5824,7 @@ mod tests {
             .expect("WorkspaceViewerContext must be stamped on the ctx");
         assert!(wvc.stream_tool_progress);
     }
-    /// u35 g9 (Fable r8 High): how the permission check approved a call rides on that call's context, where the
+    /// u35 g9: how the permission check approved a call rides on that call's context, where the
     /// shell tools read it; a call dispatched without one carries none (and is judged as approved without a grant).
     #[tokio::test]
     async fn u35_g9_approval_rides_on_the_call_context() {
@@ -5843,7 +5867,7 @@ mod tests {
             .get::<crate::sandbox_launch::ApprovedWithoutGrant>();
         assert!(flag.is_none() && crate::sandbox_launch::ApprovedWithoutGrant::of(flag.as_deref()));
     }
-    /// u35 g10 (Fable r9 Medium): the flag a call is dispatched with reaches the shell runner through each bash
+    /// u35 g10: the flag a call is dispatched with reaches the shell runner through each bash
     /// tool, foreground and background: a call approved by a grant runs, the same call approved without one is
     /// judged and refused while its environment steers.
     #[tokio::test]
@@ -5910,7 +5934,7 @@ mod tests {
             );
         }
     }
-    /// u35 g11 (Fable r10 Low): the flag reaches the runner through the monitor tool too. Its task is labelled
+    /// u35 g11: the flag reaches the runner through the monitor tool too. Its task is labelled
     /// `[monitor] DESCRIPTION`; the runner judges the command it runs, not the label.
     #[tokio::test]
     async fn u35_g11_monitor_flag_judges_the_command_not_its_label() {

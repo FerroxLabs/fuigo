@@ -627,3 +627,60 @@ fn unfenced_gc_pass_cannot_sweep_a_fixture_owners_grove() {
     drop(fx);
     let _ = intruder.join().unwrap();
 }
+
+#[test]
+fn an_os_without_a_cwd_scan_frees_a_worktree_only_when_its_creator_is_gone() {
+    let path = Path::new("/wt/unscanned");
+    let own = crate::db::WorktreeRecord {
+        creator_pid: Some(std::process::id()),
+        ..crate::test_support::worktree_record("own", path)
+    };
+    assert_eq!(
+        in_use_for_scan(&LiveCwdScan::Unsupported, path, Some(&own)),
+        Some(InUse::Creator(std::process::id()))
+    );
+    #[cfg(unix)]
+    {
+        // A pid no process can hold (above the kernel's pid_max), so the creator is known gone.
+        let dead = crate::db::WorktreeRecord {
+            creator_pid: Some(i32::MAX as u32 - 1),
+            ..crate::test_support::worktree_record("dead", path)
+        };
+        assert_eq!(
+            in_use_for_scan(&LiveCwdScan::Unsupported, path, Some(&dead)),
+            None
+        );
+    }
+    let anonymous = crate::test_support::worktree_record("anon", path);
+    assert_eq!(
+        in_use_for_scan(&LiveCwdScan::Unsupported, path, Some(&anonymous)),
+        Some(InUse::Unknown),
+        "no known creator and no scan: busy"
+    );
+    assert_eq!(
+        in_use_for_scan(&LiveCwdScan::Unsupported, path, None),
+        Some(InUse::Unknown)
+    );
+}
+
+#[test]
+fn age_expiry_without_a_cwd_scan_leaves_a_worktree_with_no_known_creator() {
+    let path = Path::new("/wt/unscanned");
+    let anonymous = crate::test_support::worktree_record("anon", path);
+    let owned = crate::db::WorktreeRecord {
+        creator_pid: Some(1),
+        ..crate::test_support::worktree_record("owned", path)
+    };
+    assert!(unscannable_without_creator(
+        &LiveCwdScan::Unsupported,
+        &anonymous
+    ));
+    assert!(!unscannable_without_creator(
+        &LiveCwdScan::Unsupported,
+        &owned
+    ));
+    assert!(!unscannable_without_creator(
+        &LiveCwdScan::Ok(Vec::new()),
+        &anonymous
+    ));
+}

@@ -199,6 +199,7 @@ fn bound_retry_after_floors_zero_to_retry_base() {
             seq: std::sync::atomic::AtomicU64::new(0),
             lock: parking_lot::Mutex::new(()),
         }),
+        disk: None,
     };
     assert_eq!(bound_retry_after(Duration::ZERO, &inner), RETRY_BASE);
     assert_eq!(
@@ -223,6 +224,7 @@ fn provider_params(issuer: String, expires_at: Option<DateTime<Utc>>) -> Proacti
             min_refresh_interval: Duration::ZERO,
         },
         on_refresh: None,
+        disk: None,
     }
 }
 
@@ -442,7 +444,8 @@ async fn background_refresh_updates_snapshot_against_mock_idp() {
         serde_json::json!({
             "access_token": "fresh-access",
             "refresh_token": "fresh-refresh",
-            "expires_in": 5
+            // Long-lived, so the loop's next refresh is far off and this test sees exactly one lead sample
+            "expires_in": 3600
         }),
         axum::http::StatusCode::OK,
         hits.clone(),
@@ -485,7 +488,7 @@ async fn background_refresh_updates_snapshot_against_mock_idp() {
     let new_leads = lead_sample_count() - lead_before;
     assert_eq!(new_leads, 1);
     let lead = (lead_sample_sum() - lead_sum_before) / new_leads as f64;
-    // The lead is the old token's remaining lifetime when the refresh ran, not the new expires_in=5.
+    // The lead is the old token's remaining lifetime when the refresh ran, not the new expires_in.
     // Bounds: below, what was left when we first saw the refresh landed (negative on a starved host, which keeps the sign check honest); above, short of the new TTL.
     let floor = (seed_expiry - observed_at).num_milliseconds() as f64 / 1000.0 - 1.0;
     assert!(
@@ -1011,6 +1014,7 @@ async fn stale_persist_does_not_clobber_newer_token() {
         crate::hub_auth::StoredLogin {
             scope_key: "oidc".into(),
             generation: None,
+            chain: None,
         },
     ));
     let provider = ProactiveOidcAuthProvider::new(params);
@@ -1128,4 +1132,322 @@ async fn discovered_token_endpoint_on_another_origin_is_a_policy_denial() {
         AuthCredential::Bearer { token } => assert_eq!(token, "stale-access"),
         other => panic!("expected Bearer, got {other:?}"),
     }
+}
+
+type IdpScript = Arc<dyn Fn(&str) -> (axum::http::StatusCode, serde_json::Value) + Send + Sync>;
+
+/// A token endpoint that answers by the refresh token it was sent.
+async fn spawn_scripted_idp(script: IdpScript) -> String {
+    use axum::Router;
+    use axum::routing::{get, post};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let token_endpoint = format!("{base}/token");
+    let app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let token_endpoint = token_endpoint.clone();
+                async move { axum::Json(serde_json::json!({ "token_endpoint": token_endpoint })) }
+            }),
+        )
+        .route(
+            "/token",
+            post(move |body: axum::body::Bytes| {
+                let sent = url::form_urlencoded::parse(&body)
+                    .find(|(key, _)| key == "refresh_token")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
+                let (status, json) = script(&sent);
+                async move { (status, axum::Json(json)) }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    tokio::task::yield_now().await;
+    base
+}
+
+fn write_entry(
+    path: &std::path::Path,
+    issuer: &str,
+    access: &str,
+    refresh: &str,
+    exp: DateTime<Utc>,
+) {
+    let entry = serde_json::json!({ "oidc": {
+        "key": access,
+        "user_id": "u1",
+        "refresh_token": refresh,
+        "oidc_issuer": issuer,
+        "oidc_client_id": "client1",
+        "expires_at": exp.to_rfc3339(),
+    }});
+    std::fs::write(path, entry.to_string()).unwrap();
+}
+
+/// A loop that refreshes once and then waits an hour, so a test sees exactly one exchange.
+fn single_refresh_cfg() -> ProactiveRefreshConfig {
+    ProactiveRefreshConfig {
+        enabled: true,
+        fraction: 0.6,
+        jitter_fraction: 0.0,
+        safety_margin: Duration::from_secs(2),
+        min_refresh_interval: Duration::from_secs(3600),
+    }
+}
+
+fn build_with(path: &std::path::Path, cfg: &ProactiveRefreshConfig) -> Arc<dyn AuthProvider> {
+    let (scope, entry) = crate::hub_auth::read_auth_entry(path).unwrap();
+    crate::hub_auth::build_oidc_provider(scope, &entry, path.to_path_buf(), cfg)
+        .unwrap()
+        .0
+}
+
+fn build_for(path: &std::path::Path) -> Arc<dyn AuthProvider> {
+    build_with(path, &single_refresh_cfg())
+}
+
+async fn wait_for_access(provider: &dyn AuthProvider, expected: &str) {
+    let deadline = Instant::now() + poll_budget(2);
+    loop {
+        if matches!(provider.current(), AuthCredential::Bearer { ref token } if token == expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "access token never became {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A sibling that rotated the refresh token on disk must not leave this loop sending the spent one.
+// Refreshes move process-global metrics that other tests assert on
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn refresh_uses_the_token_a_sibling_rotated_on_disk() {
+    let _metrics = lock_metrics();
+    let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sent_by_idp = sent.clone();
+    let base = spawn_scripted_idp(Arc::new(move |rt: &str| {
+        sent_by_idp.lock().push(rt.to_owned());
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "invalid_grant"}),
+        )
+    }))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let now = Utc::now();
+    write_entry(
+        &path,
+        &base,
+        "stale-access",
+        "orig-rt",
+        now + chrono::TimeDelta::seconds(8),
+    );
+    let provider = build_for(&path);
+
+    write_entry(
+        &path,
+        &base,
+        "sibling-access",
+        "sibling-rt",
+        now + chrono::TimeDelta::hours(1),
+    );
+
+    wait_for_access(provider.as_ref(), "sibling-access").await;
+    assert!(
+        !sent.lock().iter().any(|rt| rt == "orig-rt"),
+        "the spent token reached the IdP: {:?}",
+        sent.lock()
+    );
+}
+
+/// A 400 for a token that a sibling just replaced is not the end of the login: re-read the disk and retry once.
+// Refreshes move process-global metrics that other tests assert on
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn rejected_refresh_retries_with_the_token_a_sibling_wrote() {
+    let _metrics = lock_metrics();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let seed_exp = Utc::now() + chrono::TimeDelta::seconds(8);
+    let (idp_path, idp_exp) = (path.clone(), seed_exp);
+    let base = spawn_scripted_idp(Arc::new(move |rt: &str| match rt {
+        "orig-rt" => {
+            // The sibling rotated at the IdP, then saved; this loop learns of it only from the 400.
+            write_entry(&idp_path, "https://auth.example.com", "sibling-access", "sibling-rt", idp_exp);
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                serde_json::json!({"error": "invalid_grant"}),
+            )
+        }
+        "sibling-rt" => (
+            axum::http::StatusCode::OK,
+            serde_json::json!({"access_token": "idp-access", "refresh_token": "idp-rt", "expires_in": 3600}),
+        ),
+        _ => (
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "invalid_grant"}),
+        ),
+    }))
+    .await;
+    write_entry(&path, &base, "stale-access", "orig-rt", seed_exp);
+    let provider = build_for(&path);
+
+    wait_for_access(provider.as_ref(), "idp-access").await;
+}
+
+/// The sibling's save can land a moment after the IdP has already rejected this loop's spent token: the rejection
+/// waits briefly for it instead of ending the login.
+// Refreshes move process-global metrics that other tests assert on
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn rejected_refresh_waits_for_a_sibling_save_that_lands_after_the_rejection() {
+    let _metrics = lock_metrics();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let seed_exp = Utc::now() + chrono::TimeDelta::seconds(8);
+    let (idp_path, idp_exp) = (path.clone(), seed_exp);
+    let base = spawn_scripted_idp(Arc::new(move |rt: &str| match rt {
+        "orig-rt" => {
+            // The sibling rotated at the IdP; its save reaches the disk only after this loop got its 400.
+            let (late_path, late_exp) = (idp_path.clone(), idp_exp);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                write_entry(&late_path, "https://auth.example.com", "sibling-access", "sibling-rt", late_exp);
+            });
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                serde_json::json!({"error": "invalid_grant"}),
+            )
+        }
+        "sibling-rt" => (
+            axum::http::StatusCode::OK,
+            serde_json::json!({"access_token": "idp-access", "refresh_token": "idp-rt", "expires_in": 3600}),
+        ),
+        _ => (
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "invalid_grant"}),
+        ),
+    }))
+    .await;
+    write_entry(&path, &base, "stale-access", "orig-rt", seed_exp);
+    let provider = build_for(&path);
+
+    wait_for_access(provider.as_ref(), "idp-access").await;
+}
+
+/// A rotation whose access token expires sooner than the saved one is still the newest token and must be saved.
+// Refreshes move process-global metrics that other tests assert on
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn rotation_with_a_shorter_lived_access_token_is_persisted() {
+    let _metrics = lock_metrics();
+    let base = spawn_scripted_idp(Arc::new(|_: &str| {
+        (
+            axum::http::StatusCode::OK,
+            serde_json::json!({"access_token": "short-access", "refresh_token": "rt2", "expires_in": 1}),
+        )
+    }))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    write_entry(
+        &path,
+        &base,
+        "stale-access",
+        "orig-rt",
+        Utc::now() + chrono::TimeDelta::seconds(8),
+    );
+    // A wide safety margin makes the first refresh due at once; the next is a whole `min_refresh_interval` away
+    let cfg = ProactiveRefreshConfig {
+        safety_margin: Duration::from_secs(30),
+        min_refresh_interval: Duration::from_secs(20),
+        ..single_refresh_cfg()
+    };
+    let provider = build_with(&path, &cfg);
+
+    wait_for_access(provider.as_ref(), "short-access").await;
+    let deadline = Instant::now() + poll_budget(1);
+    loop {
+        let raw = std::fs::read_to_string(&path).unwrap();
+        if serde_json::from_str::<serde_json::Value>(&raw).unwrap()["oidc"]["refresh_token"]
+            == "rt2"
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the rotated refresh token was not saved: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// An `auth.json` put back from an older backup holds a spent token: once it is rejected the replaced one is tried.
+// Refreshes move process-global metrics that other tests assert on
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn rejected_adopted_token_falls_back_to_the_one_it_replaced() {
+    let _metrics = lock_metrics();
+    let base = spawn_scripted_idp(Arc::new(|rt: &str| match rt {
+        "orig-rt" => (
+            axum::http::StatusCode::OK,
+            serde_json::json!({"access_token": "idp-access", "refresh_token": "idp-rt", "expires_in": 3600}),
+        ),
+        _ => (
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "invalid_grant"}),
+        ),
+    }))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let exp = Utc::now() + chrono::TimeDelta::seconds(8);
+    write_entry(&path, &base, "stale-access", "orig-rt", exp);
+    let provider = build_for(&path);
+    // Restored before the loop first runs
+    write_entry(&path, &base, "backup-access", "backup-rt", exp);
+
+    wait_for_access(provider.as_ref(), "idp-access").await;
+}
+
+/// A store stopped in the middle of an in-place rewrite still shows the sibling's token.
+// Refreshes move process-global metrics that other tests assert on
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn sibling_token_is_seen_in_a_store_half_rewritten_in_place() {
+    let _metrics = lock_metrics();
+    let base = spawn_scripted_idp(Arc::new(|rt: &str| match rt {
+        "sibling-rt" => (
+            axum::http::StatusCode::OK,
+            serde_json::json!({"access_token": "idp-access", "refresh_token": "idp-rt", "expires_in": 3600}),
+        ),
+        _ => (
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "invalid_grant"}),
+        ),
+    }))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let exp = Utc::now() + chrono::TimeDelta::seconds(8);
+    write_entry(&path, &base, "sibling-access", "sibling-rt", exp);
+    let record = std::fs::read(&path).unwrap();
+    write_entry(&path, &base, "stale-access", "orig-rt", exp);
+    let provider = build_for(&path);
+    // The old content, then the new one as an appended record (start byte 2, end byte 3)
+    let mut torn = std::fs::read(&path).unwrap();
+    torn.push(2);
+    torn.extend_from_slice(&record);
+    torn.push(3);
+    std::fs::write(&path, torn).unwrap();
+
+    wait_for_access(provider.as_ref(), "idp-access").await;
 }

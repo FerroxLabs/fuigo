@@ -283,7 +283,7 @@ impl TrustStore {
             if is_unsafe_trust_root(&physical) {
                 continue;
             }
-            // u35 t2 (Fable H1, Astra 2): the record OF the key covers every folder with that key, wherever it is
+            // u35 t2: the record OF the key covers every folder with that key, wherever it is
             // (a validated linked worktree or a `fuigo -w` managed worktree outside the main checkout). Any other
             // record applies only inside its own folder, and only when that folder has the same key.
             let contains = path.starts_with(&physical);
@@ -517,7 +517,7 @@ impl TrustStore {
             }
             Ok(c) => c,
             // Gone between the probe and the read: Missing only if a fresh no-follow probe still finds nothing there, so a
-            // regular file swapped for a dangling link in that window is an error, not an empty document (Astra r1).
+            // regular file swapped for a dangling link in that window is an error, not an empty document.
             Err(e)
                 if !is_symlink
                     && matches!(
@@ -678,6 +678,11 @@ fn validated_main_checkout(repo: &git2::Repository, top: &Path) -> Option<PathBu
 fn submodule_parent(top: &Path) -> Option<PathBuf> {
     let parent = git2::Repository::discover(top.parent()?).ok()?;
     let parent_top = dunce::canonicalize(parent.workdir()?).ok()?;
+    // As for `top` itself: a work tree only the repository's own `core.worktree` names is no parent, or a forged
+    // index there could lend a trusted ancestor's key to any nested repository.
+    if !fuigo_agent::repo::git_dir_lives_at(&parent_top, &parent) {
+        return None;
+    }
     let rel = top.strip_prefix(&parent_top).ok()?;
     if rel.as_os_str().is_empty() {
         return None;
@@ -1185,6 +1190,106 @@ mod tests {
                 "parent_is_repo={parent_is_repo}: a nested repo naming the parent as core.worktree borrowed its trust"
             );
         }
+    }
+
+    /// Records `rel` as a gitlink (a submodule entry) in `repo`'s index.
+    fn add_gitlink(repo: &git2::Repository, rel: &str) {
+        let mut index = repo.index().unwrap();
+        index
+            .add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160_000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap(),
+                flags: 0,
+                flags_extended: 0,
+                path: rel.as_bytes().to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
+    }
+
+    /// An untrusted nested repository does not take a trusted ancestor's key through a forged submodule entry: a
+    /// repository between them whose `core.worktree` names the ancestor and whose index records the nested folder as a
+    /// gitlink is not the repository the ancestor's work tree belongs to. Plain-folder and repository ancestors both.
+    #[test]
+    fn a_forged_gitlink_does_not_borrow_an_ancestor_trust() {
+        for parent_is_repo in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let parent = tmp.path().join("work");
+            let middle = parent.join("dl");
+            let nested = middle.join("pkg");
+            std::fs::create_dir_all(&nested).unwrap();
+            if parent_is_repo {
+                git2::Repository::init(&parent).unwrap();
+            }
+            let forger = git2::Repository::init(&middle).unwrap();
+            forger
+                .config()
+                .unwrap()
+                .set_str("core.worktree", "../..")
+                .unwrap();
+            let forger = git2::Repository::open(&middle).unwrap();
+            add_gitlink(&forger, "dl/pkg");
+            git2::Repository::init(&nested).unwrap();
+            let parent_key = canonicalize_or_owned(&parent);
+            let nested_key = canonicalize_or_owned(&nested);
+
+            let mut store = TrustStore::load_from(tmp.path().join(TRUST_FILE_NAME));
+            store.grant(&parent_key).unwrap();
+            assert!(
+                store.is_trusted(&parent_key),
+                "the granted folder stays trusted"
+            );
+            assert_eq!(
+                trust_key(&nested).unwrap(),
+                nested_key,
+                "parent_is_repo={parent_is_repo}: the nested repo took another key"
+            );
+            assert!(
+                !store.is_trusted(&nested_key),
+                "parent_is_repo={parent_is_repo}: a forged gitlink borrowed the parent's trust"
+            );
+        }
+    }
+
+    /// A real submodule (its git directory under the parent's `.git/modules`, recorded as a gitlink in the parent's
+    /// index) keeps its parent's key and trust.
+    #[test]
+    fn a_real_submodule_of_a_trusted_repo_stays_trusted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("work");
+        let sub = parent.join("vendor").join("lib");
+        std::fs::create_dir_all(&sub).unwrap();
+        let repo = git2::Repository::init(&parent).unwrap();
+        let mut opts = git2::RepositoryInitOptions::new();
+        opts.workdir_path(&sub);
+        git2::Repository::init_opts(parent.join(".git/modules/vendor/lib"), &opts).unwrap();
+        add_gitlink(&repo, "vendor/lib");
+        let parent_key = canonicalize_or_owned(&parent);
+        let sub_key = canonicalize_or_owned(&sub);
+        assert!(
+            sub.join(".git").is_file(),
+            "the submodule's .git is a gitdir file"
+        );
+
+        let mut store = TrustStore::load_from(tmp.path().join(TRUST_FILE_NAME));
+        store.grant(&parent_key).unwrap();
+        assert_eq!(
+            trust_key(&sub).unwrap(),
+            parent_key,
+            "the submodule keys to its parent"
+        );
+        assert!(store.is_trusted(&sub_key), "a real submodule stays trusted");
+        assert!(
+            store.is_trusted(&sub_key.join("src")),
+            "and so do its subfolders"
+        );
     }
 
     #[test]
@@ -1704,7 +1809,7 @@ mod tests {
         );
     }
 
-    /// Astra r2 #3: the failure at the very last step (publication), after the lock and a clean re-read of a store that
+    /// The failure at the very last step (publication), after the lock and a clean re-read of a store that
     /// already holds a grant: memory and disk keep exactly the prior state.
     #[test]
     fn p167_publication_failure_leaves_memory_and_disk_unchanged() {
@@ -2269,7 +2374,7 @@ mod tests {
         (dir, main, wt)
     }
 
-    /// u35 t2 (Fable H1, Astra 2): the main checkout's grant covers its validated linked worktree outside it (the
+    /// u35 t2: the main checkout's grant covers its validated linked worktree outside it (the
     /// worktree's trust key IS the main checkout), and a more specific "no" inside the worktree still wins.
     #[test]
     fn t2_main_checkout_grant_covers_a_linked_worktree_outside_it() {
@@ -2305,7 +2410,7 @@ mod tests {
         assert!(!store.is_trusted(&forged));
     }
 
-    /// u35 t2 (Fable H1): a `fuigo -w` managed worktree outside the source repository is covered by the source's grant.
+    /// u35 t2: a `fuigo -w` managed worktree outside the source repository is covered by the source's grant.
     #[test]
     fn t2_source_grant_covers_a_managed_worktree_outside_it() {
         if fuigo_test_support::env::rerun_in_own_process() {
@@ -2325,5 +2430,52 @@ mod tests {
             store.is_trusted(&wt),
             "the source repository's grant covers its managed worktree"
         );
+    }
+
+    /// Two folders whose names differ only in bytes that are not UTF-8 share one lossy spelling. Trust is never keyed
+    /// on that spelling: neither twin has a trust key, and a grant on the folder actually spelled with U+FFFD covers
+    /// neither of them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_twin_folders_never_share_trust() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let twin = |name: &[u8]| {
+            let dir = root.join(std::ffi::OsString::from_vec(name.to_vec()));
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        };
+        let (ff, fe) = (twin(b"a\xffb"), twin(b"a\xfeb"));
+        assert_eq!(trust_key(&ff), Err(KeyError::Unrecordable));
+        assert_eq!(trust_key(&fe), Err(KeyError::Unrecordable));
+        let spelled = twin("a\u{FFFD}b".as_bytes());
+        let mut store = TrustStore::load_from(root.join("store").join(TRUST_FILE_NAME));
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        store.grant(&trust_key(&spelled).unwrap()).unwrap();
+        assert!(store.is_trusted(&spelled));
+        assert!(
+            !store.is_trusted(&ff),
+            "a grant on the lossy spelling must not cover a twin"
+        );
+        assert!(
+            !store.is_trusted(&fe),
+            "a grant on the lossy spelling must not cover a twin"
+        );
+    }
+
+    /// Pin: a UTF-8 folder's trust record is its canonical path, spelled plainly.
+    #[test]
+    fn utf8_folder_trust_key_is_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let dir = root.join("plain d\u{e9}r");
+        std::fs::create_dir(&dir).unwrap();
+        let key = trust_key(&dir).unwrap();
+        assert_eq!(key, dir);
+        let mut store = TrustStore::load_from(root.join(TRUST_FILE_NAME));
+        store.grant(&key).unwrap();
+        let keys: Vec<&str> = store.doc.folders.keys().map(String::as_str).collect();
+        assert_eq!(keys, [dir.to_str().unwrap()]);
     }
 }

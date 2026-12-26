@@ -527,7 +527,7 @@ pub(super) fn derive_child_cwd(
 ) -> (PathBuf, bool) {
     let cwd = info
         .and_then(|i| i.child_cwd.as_deref())
-        .map(PathBuf::from)
+        .map(fuigo_paths::path_from_key)
         .unwrap_or_else(|| parent_cwd.to_path_buf());
     let is_worktree = info.is_some_and(|i| i.worktree_path.is_some());
     (cwd, is_worktree)

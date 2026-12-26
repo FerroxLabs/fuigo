@@ -309,7 +309,7 @@ fn workspace_member_row(
         .cwd
         .as_deref()
         .filter(|cwd| !cwd.is_empty())
-        .map(PathBuf::from)
+        .map(fuigo_paths::path_from_key)
         .unwrap_or_default();
     let label = member
         .title
@@ -485,7 +485,7 @@ fn append_roster_rows<'a>(
         if !has_title && !active && !pinned.contains(&id) {
             continue;
         }
-        let cwd = PathBuf::from(&entry.cwd);
+        let cwd = fuigo_paths::path_from_key(&entry.cwd);
         let label = entry
             .title
             .as_deref()
@@ -769,7 +769,7 @@ fn subagent_row(
     let cwd = info
         .child_cwd
         .as_deref()
-        .map(PathBuf::from)
+        .map(fuigo_paths::path_from_key)
         .unwrap_or_else(|| parent_view.session.cwd.clone());
     let cwd_display = super::state::compact_cwd(&cwd, home);
     let last_change_at = crate::util::system_time_from_instant(info.last_progress_at);

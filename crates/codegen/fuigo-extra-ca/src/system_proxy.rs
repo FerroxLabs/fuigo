@@ -357,8 +357,17 @@ fn read_os() -> OsSettings {
 #[cfg(any(target_os = "macos", test))]
 fn mac_endpoint(enabled: Option<i32>, host: Option<String>, port: Option<i32>) -> Option<String> {
     let host = host.filter(|host| enabled == Some(1) && !host.is_empty())?;
+    // Port 0 means no usable proxy.
+    if port == Some(0) {
+        return None;
+    }
+    // A trailing slash would put the port after it (`http://proxy/:3128`).
+    let host = match port {
+        Some(_) => host.trim_end_matches('/').to_owned(),
+        None => host,
+    };
     // A bare IPv6 address needs brackets to carry a port.
-    let host = if host.contains(':') && !host.starts_with('[') {
+    let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{host}]")
     } else {
         host

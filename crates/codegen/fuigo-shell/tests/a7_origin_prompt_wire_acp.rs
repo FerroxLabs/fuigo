@@ -17,7 +17,7 @@
 //! - workflow: the prompt launches an inline workflow whose one agent calls the tool;
 //! - workflow-report: that workflow stops and the parent's completion turn calls the tool: the launching prompt again.
 //!
-//! The model fixture is also this agent's Flux host, so the same run shows the spend tags (R-160): every call of a
+//! The model fixture is also this agent's Flux host, so the same run shows the spend tags: every call of a
 //! child, its first title and its web search included, says `subagent`, and every call of the session says `main`.
 #[allow(dead_code)]
 mod acp_harness;

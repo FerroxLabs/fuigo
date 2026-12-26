@@ -1558,7 +1558,7 @@ mod tests {
                 .is_some()
         );
     }
-    /// P120 (Astra r2 #6): the pre-repair backup of a loose chat file is owner-only.
+    /// P120: the pre-repair backup of a loose chat file is owner-only.
     #[cfg(unix)]
     #[test]
     fn p120_pre_repair_backup_is_owner_only() {

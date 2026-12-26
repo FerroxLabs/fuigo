@@ -690,8 +690,8 @@ async fn test_cleanup_old_downloads_removes_stale_tmp_keeps_fresh_tmp() {
     let d = dir.path();
 
     // Stale tmp: abandoned by a crashed updater, so it is swept
-    std::fs::write(d.join("fuigo-0.1.140-macos-aarch64.tmp"), "partial").unwrap();
-    make_stale(&d.join("fuigo-0.1.140-macos-aarch64.tmp"));
+    std::fs::write(d.join("fuigo-0.1.140-macos-aarch64.4242-0.tmp"), "partial").unwrap();
+    make_stale(&d.join("fuigo-0.1.140-macos-aarch64.4242-0.tmp"));
     // Fresh tmp: a concurrent updater's in-flight download is kept, or its atomic rename would fail with ENOENT
     std::fs::write(d.join("fuigo-0.1.142-macos-aarch64.77-0.tmp"), "inflight").unwrap();
     std::fs::write(d.join("fuigo-0.1.141-macos-aarch64"), "current").unwrap();
@@ -699,7 +699,7 @@ async fn test_cleanup_old_downloads_removes_stale_tmp_keeps_fresh_tmp() {
     cleanup_old_downloads(d, "fuigo", "0.1.141").await;
 
     assert!(
-        !d.join("fuigo-0.1.140-macos-aarch64.tmp").exists(),
+        !d.join("fuigo-0.1.140-macos-aarch64.4242-0.tmp").exists(),
         "stale tmp cleaned up"
     );
     assert!(
@@ -1594,19 +1594,22 @@ async fn test_cleanup_old_downloads_tmp_files_deleted_even_when_unparseable() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     // Stale tmp files are deleted regardless of version-parseability.
-    std::fs::write(d.join("fuigo-junk.tmp"), "partial").unwrap();
-    make_stale(&d.join("fuigo-junk.tmp"));
-    std::fs::write(d.join("fuigo-0.1.140-macos-aarch64.tmp"), "partial2").unwrap();
-    make_stale(&d.join("fuigo-0.1.140-macos-aarch64.tmp"));
+    std::fs::write(d.join("fuigo-junk.4242-1.tmp"), "partial").unwrap();
+    make_stale(&d.join("fuigo-junk.4242-1.tmp"));
+    std::fs::write(d.join("fuigo-0.1.140-macos-aarch64.4242-0.tmp"), "partial2").unwrap();
+    make_stale(&d.join("fuigo-0.1.140-macos-aarch64.4242-0.tmp"));
     std::fs::write(d.join("fuigo-0.1.141-macos-aarch64"), "current").unwrap();
 
     make_all_stale(d);
 
     cleanup_old_downloads(d, "fuigo", "0.1.141").await;
 
-    assert!(!d.join("fuigo-junk.tmp").exists(), "junk tmp deleted");
     assert!(
-        !d.join("fuigo-0.1.140-macos-aarch64.tmp").exists(),
+        !d.join("fuigo-junk.4242-1.tmp").exists(),
+        "junk tmp deleted"
+    );
+    assert!(
+        !d.join("fuigo-0.1.140-macos-aarch64.4242-0.tmp").exists(),
         "versioned tmp deleted"
     );
     assert!(d.join("fuigo-0.1.141-macos-aarch64").exists());
@@ -1670,12 +1673,17 @@ impl InstallerEnvGuard {
             "FUIGO_MANAGED_BY_INTERNAL",
             "npm_config_user_agent",
             "NPM_TOKEN",
+            "NPM_CONFIG_USERCONFIG",
+            "npm_config_userconfig",
+            "FUIGO_GLOBAL_MANAGER",
         ];
         let prev: Vec<_> = VARS.iter().map(|k| (*k, std::env::var_os(k))).collect();
         unsafe {
             for k in VARS {
                 std::env::remove_var(k);
             }
+            // No user npm config unless a test names one: the host's ~/.npmrc must not leak into assertions.
+            std::env::set_var("NPM_CONFIG_USERCONFIG", "/nonexistent/fuigo-test/.npmrc");
         }
         Self { prev }
     }
@@ -1898,7 +1906,7 @@ fn p30_masked_or_empty_npm_root_is_not_usable() {
 // create_temp_npmrc — also env-var based (NPM_TOKEN), must run serially.
 // ──────────────────────────────────────────────────────────────────────
 
-/// P145 (Astra r1 #4): the token file is removed when its guard drops, so a cancelled npm call cannot leave it behind.
+/// P145: the token file is removed when its guard drops, so a cancelled npm call cannot leave it behind.
 #[test]
 #[serial_test::serial]
 fn p145_temp_npmrc_is_removed_when_its_guard_drops() {
@@ -2102,6 +2110,167 @@ fn test_create_temp_npmrc_unique_path_per_pid() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The user's own npm settings (prefix, proxy, CA) survive in the temp userconfig, and the token line comes last.
+#[test]
+#[serial_test::serial]
+fn temp_npmrc_keeps_the_users_own_settings() {
+    let _g = InstallerEnvGuard::isolate();
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("user.npmrc");
+    std::fs::write(
+        &user,
+        "prefix=/opt/npm-global\nproxy=http://proxy.example:3128",
+    )
+    .unwrap();
+    unsafe {
+        std::env::set_var("NPM_CONFIG_USERCONFIG", &user);
+        std::env::set_var("NPM_TOKEN", "tok-r9");
+    }
+    let guard = create_temp_npmrc(None).unwrap().expect("file written");
+    let body = std::fs::read_to_string(&guard.0).unwrap();
+    assert!(body.contains("prefix=/opt/npm-global\n"), "{body}");
+    assert!(body.contains("proxy=http://proxy.example:3128\n"), "{body}");
+    assert!(body.ends_with("/:_authToken=tok-r9\n"), "{body}");
+    assert_eq!(
+        std::fs::read_to_string(&user)
+            .unwrap()
+            .matches("tok-r9")
+            .count(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_reconcile_agent_leaves_a_regular_file_alone() {
+    let (_dir, bin, downloads) = managed_layout();
+    std::fs::write(downloads.join("grok-0.2.101-macos-aarch64"), "new").unwrap();
+    std::os::unix::fs::symlink("../downloads/grok-0.2.101-macos-aarch64", bin.join("fuigo"))
+        .unwrap();
+    std::fs::write(bin.join("agent"), "user's own wrapper").unwrap();
+
+    reconcile_agent_to_fuigo(&bin).await;
+
+    assert!(!bin.join("agent").is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(bin.join("agent")).unwrap(),
+        "user's own wrapper"
+    );
+}
+
+/// A local or npx copy refuses `update --alpha`, and must not save the channel on the way.
+#[tokio::test]
+#[serial_test::serial]
+async fn local_copy_does_not_switch_the_shared_channel() {
+    let _g = InstallerEnvGuard::isolate();
+    unsafe { std::env::set_var("FUIGO_NPM_LOCAL", "1") };
+    let mut cfg = UpdateConfig {
+        proxy_base_url: String::new(),
+        auth_scope: String::new(),
+        deployment_key: None,
+        alpha_test_key: None,
+        channel: "stable".to_string(),
+        npm_registry: None,
+    };
+    let saved = config::load_config().await.cli.channel;
+    apply_channel_switch(Some("channel-not-saved"), &mut cfg).await;
+    assert_eq!(cfg.channel, "stable");
+    assert_eq!(config::load_config().await.cli.channel, saved);
+}
+
+#[test]
+fn global_manager_is_read_from_the_launcher_or_the_binary_path() {
+    use std::path::Path;
+    assert_eq!(global_manager_from(Some("pnpm"), None), Some("pnpm"));
+    assert_eq!(global_manager_from(Some(" Bun "), None), Some("bun"));
+    assert_eq!(global_manager_from(Some("npm"), None), None);
+    // The launcher's word wins over the path.
+    assert_eq!(
+        global_manager_from(
+            Some("yarn"),
+            Some(Path::new("/home/u/.local/share/pnpm/global/5/x"))
+        ),
+        Some("yarn")
+    );
+    for (path, want) in [
+        (
+            "/home/u/.local/share/pnpm/global/5/node_modules/fuigo/bin/fuigo",
+            Some("pnpm"),
+        ),
+        (
+            "/home/u/.bun/install/global/node_modules/fuigo/bin/fuigo",
+            Some("bun"),
+        ),
+        (
+            "/home/u/.config/yarn/global/node_modules/fuigo/bin/fuigo",
+            Some("yarn"),
+        ),
+        (
+            r"C:\Users\u\AppData\Local\pnpm\global\5\node_modules\fuigo\fuigo.exe",
+            Some("pnpm"),
+        ),
+        (
+            r"C:\Users\u\AppData\Local\Yarn\Data\global\node_modules\fuigo\fuigo.exe",
+            Some("yarn"),
+        ),
+        ("/usr/lib/node_modules/fuigo/bin/fuigo", None),
+    ] {
+        assert_eq!(
+            global_manager_from(None, Some(Path::new(path))),
+            want,
+            "{path}"
+        );
+    }
+    let hint = other_manager_update_hint("pnpm", "fuigo@latest");
+    assert!(
+        hint.contains("pnpm add -g fuigo@latest") && !hint.contains("npm i -g"),
+        "{hint}"
+    );
+    assert!(
+        other_manager_update_hint("yarn", "fuigo@1.0.54").contains("yarn global add fuigo@1.0.54")
+    );
+    assert!(other_manager_update_hint("bun", "fuigo@alpha").contains("bun add -g fuigo@alpha"));
+    assert_eq!(global_manager_from(Some("volta"), None), Some("volta"));
+    assert!(
+        other_manager_update_hint("volta", "fuigo@latest").contains("volta install fuigo@latest")
+    );
+}
+
+// Windows-only. UNPROVEN: written on a host without Windows, so it has not been run. The kill-mid-copy case itself
+// (a short exe after a kill) cannot be reproduced by a unit test and is not covered.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_replace_exe_leaves_no_temp_and_keeps_dest_when_it_cannot_replace() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("new.exe");
+    std::fs::write(&src, "new content").unwrap();
+    let dest = dir.path().join("fuigo.exe");
+    std::fs::write(&dest, "old content").unwrap();
+
+    // Share-read only: neither a rename onto it nor a rename of it is allowed while this handle is open.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&dest)
+        .unwrap();
+    let outcome = windows_replace_exe(&src, &dest).await;
+    drop(held);
+
+    assert!(outcome.is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old content");
+    let stray: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(stray.is_empty(), "{stray:?}");
+
+    windows_replace_exe(&src, &dest).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"new content");
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // windows_replace_exe — runs only on Windows CI
 // ──────────────────────────────────────────────────────────────────────
@@ -2177,34 +2346,56 @@ async fn test_windows_replace_exe_no_filename_returns_err() {
     assert!(format!("{err:#}").contains("no filename"), "error: {err:#}");
 }
 
+/// A program that runs until dropped, from a copy at `path`. Windows lets a file that is merely open be replaced, so only
+/// a running program shows what an update of a running Fuigo does.
+#[cfg(windows)]
+struct Running(std::process::Child, Vec<u8>);
+
+#[cfg(windows)]
+impl Running {
+    fn start(path: &std::path::Path) -> Self {
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let ping = std::path::Path::new(&system)
+            .join("System32")
+            .join("ping.exe");
+        let image = std::fs::read(ping).unwrap();
+        std::fs::write(path, &image).unwrap();
+        #[allow(clippy::disallowed_methods)] // test-owned child, ended in Drop
+        let child = std::process::Command::new(path)
+            .args(["-n", "120", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self(child, image)
+    }
+
+    fn assert_still_at(&mut self, path: &std::path::Path) {
+        assert!(self.0.try_wait().unwrap().is_none(), "the program ended");
+        assert!(std::fs::read(path).unwrap() == self.1, "{}", path.display());
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn test_windows_replace_exe_locked_file_renames_aside() {
-    // Simulate a running .exe: blocks writes but allows rename.
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_READ: u32 = 0x00000001;
-    const FILE_SHARE_DELETE: u32 = 0x00000004;
-
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("new.exe");
     std::fs::write(&src, "updated binary").unwrap();
     let dest = dir.path().join("fuigo.exe");
-    std::fs::write(&dest, "running binary").unwrap();
-
-    let _lock = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-        .open(&dest)
-        .unwrap();
+    let mut running = Running::start(&dest);
 
     windows_replace_exe(&src, &dest).await.unwrap();
 
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "updated binary");
-
-    let old = dir.path().join("fuigo.exe.old");
-    assert!(old.exists(), ".old must exist after rename fallback");
-    drop(_lock);
-    assert_eq!(std::fs::read_to_string(&old).unwrap(), "running binary");
+    running.assert_still_at(&dir.path().join("fuigo.exe.old"));
 }
 
 #[cfg(windows)]
@@ -2281,39 +2472,18 @@ async fn test_windows_replace_exe_empty_binary() {
 async fn test_windows_replace_exe_locked_stale_old_does_not_block_update() {
     // A leftover .old can still be a running image (the session live during the previous update), which cannot be deleted
     // The rename must divert to a unique aside instead of failing on the locked name
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_READ: u32 = 0x00000001;
-    const FILE_SHARE_DELETE: u32 = 0x00000004;
-
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("new.exe");
     std::fs::write(&src, "updated binary").unwrap();
     let dest = dir.path().join("fuigo.exe");
-    std::fs::write(&dest, "running binary").unwrap();
+    let mut running = Running::start(&dest);
     let old = dir.path().join("fuigo.exe.old");
-    std::fs::write(&old, "previous binary").unwrap();
-
-    // No FILE_SHARE_DELETE: .old cannot be deleted or rename-replaced.
-    let _old_lock = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(&old)
-        .unwrap();
-    // Dest locked like a running exe: blocks writes but allows rename.
-    let _dest_lock = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-        .open(&dest)
-        .unwrap();
+    let mut previous = Running::start(&old);
 
     windows_replace_exe(&src, &dest).await.unwrap();
 
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "updated binary");
-    assert_eq!(
-        std::fs::read_to_string(&old).unwrap(),
-        "previous binary",
-        "locked .old must be left in place"
-    );
+    previous.assert_still_at(&old);
     let asides: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -2328,10 +2498,7 @@ async fn test_windows_replace_exe_locked_stale_old_does_not_block_update() {
         1,
         "dest must be renamed to a unique aside: {asides:?}"
     );
-    assert_eq!(
-        std::fs::read_to_string(&asides[0]).unwrap(),
-        "running binary"
-    );
+    running.assert_still_at(&asides[0]);
 }
 
 #[cfg(windows)]
@@ -2678,7 +2845,7 @@ async fn smoke_test_of_a_missing_binary_is_a_latching_spawn_failure() {
     assert!(err.latches_start_failure());
 }
 
-/// audit S8-F12: two builds of equal size are not "the same file".
+/// Two builds of equal size are not "the same file".
 #[test]
 fn s8_f12_same_file_content_compares_bytes_not_just_length() {
     let dir = std::env::temp_dir().join(format!("s8f12-same-{}", std::process::id()));
@@ -2703,7 +2870,7 @@ fn s8_f12_same_file_content_compares_bytes_not_just_length() {
     assert!(!missing);
 }
 
-/// audit S8-F12: a completions destination that is a symlink is not written through.
+/// A completions destination that is a symlink is not written through.
 #[cfg(unix)]
 #[tokio::test]
 async fn s8_f12_completion_write_does_not_follow_a_symlink() {
@@ -2821,7 +2988,7 @@ async fn l24_a_missing_digest_error_names_the_file_to_publish() {
     assert!(msg.contains("RELEASE.md"), "{msg}");
 }
 
-/// R-96 (1): under a group-writable umask the staging dir is still `0700`, and a group-writable parent of ours is
+/// Under a group-writable umask the staging dir is still `0700`, and a group-writable parent of ours is
 /// tightened. The check runs in a child test process so the umask never leaks into parallel tests.
 #[cfg(unix)]
 #[test]
@@ -2883,7 +3050,7 @@ fn r96_root_may_stage_under_a_parent_it_does_not_own() {
     assert!(err.to_string().contains("not owned by you"), "{err}");
 }
 
-/// R-96 (1)(2): a taken staging name (a leftover dir, a file, or a planted symlink) is skipped, never used or
+/// A taken staging name (a leftover dir, a file, or a planted symlink) is skipped, never used or
 /// deleted, and the next free name is created instead of failing the update.
 #[cfg(unix)]
 #[tokio::test]
@@ -2925,5 +3092,105 @@ async fn r96_staging_skips_taken_names_and_never_uses_a_planted_entry() {
             "{} was removed",
             p.display()
         );
+    }
+}
+
+#[test]
+fn an_unknown_global_manager_is_not_npm_and_gets_a_generic_hint() {
+    use std::path::Path;
+    assert_eq!(global_manager_from(Some("nix"), None), Some("other"));
+    assert_eq!(global_manager_from(Some("NPM"), None), None);
+    // An empty value is no value: the path still decides.
+    assert_eq!(
+        global_manager_from(
+            Some(""),
+            Some(Path::new(
+                "/home/u/.local/share/pnpm/global/5/node_modules/fuigo/bin/fuigo"
+            ))
+        ),
+        Some("pnpm")
+    );
+    assert_eq!(
+        global_manager_from(
+            None,
+            Some(Path::new(
+                "/home/u/.volta/tools/image/packages/fuigo/lib/node_modules/fuigo/bin/fuigo"
+            ))
+        ),
+        Some("volta")
+    );
+    let hint = other_manager_update_hint("other", "fuigo@latest");
+    assert!(
+        hint.contains("package manager you installed it with") && !hint.contains("npm i -g"),
+        "{hint}"
+    );
+}
+
+/// The npm launcher runs `~/.fuigo/bin/fuigo` (a link to `fuigo-<ver>`, a copy on Windows), whose path names no manager;
+/// the stamp it writes there does, for the version it installed.
+#[cfg(unix)]
+#[test]
+fn the_launchers_binary_is_traced_to_its_package_through_the_stamp() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let versioned = bin.join("fuigo-1.0.54");
+    std::fs::write(&versioned, b"x").unwrap();
+    let link = bin.join("fuigo");
+    std::os::unix::fs::symlink("fuigo-1.0.54", &link).unwrap();
+    let stamp = |version: &str, dir: &str| {
+        std::fs::write(
+            bin.join(".fuigo-npm-stamp"),
+            serde_json::json!([version, dir, "1:2"]).to_string(),
+        )
+        .unwrap();
+    };
+    let manager = |exe: &std::path::Path, bin: &std::path::Path| {
+        launcher_stamp_package_dir(exe, bin, "1.0.54")
+            .as_deref()
+            .and_then(manager_in_path)
+    };
+    stamp(
+        "1.0.54",
+        "/home/u/.local/share/pnpm/global/5/.pnpm/fuigo@1.0.54/node_modules/fuigo/bin",
+    );
+    assert_eq!(manager(&versioned, &bin), Some("pnpm"));
+    assert_eq!(manager(&link, &bin), Some("pnpm"), "macOS reports the link");
+    // Another version's stamp, an npm global's stamp, or a binary outside the home's bin dir: no manager.
+    let elsewhere = tempfile::tempdir().unwrap();
+    assert_eq!(manager(&versioned, elsewhere.path()), None);
+    stamp(
+        "1.0.53",
+        "/home/u/.bun/install/global/node_modules/fuigo/bin",
+    );
+    assert_eq!(manager(&versioned, &bin), None);
+    stamp("1.0.54", "/usr/lib/node_modules/fuigo/bin");
+    assert_eq!(manager(&versioned, &bin), None);
+}
+
+/// A copy a killed update left beside the exe is swept; a live updater's copy, `.old` asides and other names stay.
+#[tokio::test]
+async fn exe_copies_a_dead_updater_left_are_swept() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("fuigo.exe");
+    let make = |name: String| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, b"x").unwrap();
+        p
+    };
+    // No process ever has this id.
+    let dead = 99_999_999u32;
+    let stray = make(format!("fuigo.exe.{dead}-0.tmp"));
+    let keep = [
+        make(format!("fuigo.exe.{}-1.tmp", std::process::id())),
+        make("fuigo.exe.backup.tmp".to_string()),
+        make(format!("fuigo.exe.old.{dead}-0.old")),
+        make(format!("other.exe.{dead}-0.tmp")),
+        make("fuigo.exe".to_string()),
+    ];
+    sweep_stale_exe_temps(&dest).await;
+    assert!(!stray.exists());
+    for p in keep {
+        assert!(p.exists(), "{}", p.display());
     }
 }

@@ -3143,7 +3143,7 @@ async fn agent_rebuild_republishes_the_configured_cutoff() {
         .await;
 }
 
-/// F1/G (R-250 B): a child that may only read files stays so when its harness is rebuilt from another definition.
+/// F1/G: a child that may only read files stays so when its harness is rebuilt from another definition.
 #[tokio::test]
 async fn a_rebuild_keeps_a_file_reader_a_file_reader() {
     let local = tokio::task::LocalSet::new();

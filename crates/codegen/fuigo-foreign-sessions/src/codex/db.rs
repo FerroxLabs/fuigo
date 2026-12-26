@@ -264,7 +264,7 @@ fn scan_sql_with_limit(
            AND typeof(rollout_path) = 'text' \
            AND typeof({updated_column}) = 'integer' \
            AND typeof(archived) = 'integer' \
-           AND archived = 0 AND cwd = ?1 \
+           AND archived = 0 AND cwd = ?1{CWD_COLLATE} \
            AND source IN {allowed_sources} \
            AND octet_length(id) <= {MAX_ID_BYTES} \
            AND octet_length(rollout_path) <= {MAX_PATH_BYTES} \
@@ -278,6 +278,9 @@ fn scan_sql_with_limit(
          END DESC, id ASC LIMIT {limit}"
     ))
 }
+
+/// Windows paths differ by case only; SQLite's NOCASE folds ASCII, which covers drive letters and typed folder names.
+const CWD_COLLATE: &str = if cfg!(windows) { " COLLATE NOCASE" } else { "" };
 
 fn table_columns(connection: &Connection, table: &str) -> Option<HashSet<String>> {
     let mut statement = connection

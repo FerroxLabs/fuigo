@@ -29,8 +29,12 @@ mod initial_prompt_positional_auto_submits;
 mod input_echoes_at_idle_prompt;
 #[path = "pty_e2e/login_picker_first_run.rs"]
 mod login_picker_first_run;
+#[path = "pty_e2e/model_list_groups_on_upstream_model.rs"]
+mod model_list_groups_on_upstream_model;
 #[path = "pty_e2e/model_list_routes.rs"]
 mod model_list_routes;
+#[path = "pty_e2e/pinned_feature_stays_off_in_the_terminal.rs"]
+mod pinned_feature_stays_off_in_the_terminal;
 #[path = "pty_e2e/plan_revise_empty_enter_does_not_approve.rs"]
 mod plan_revise_empty_enter_does_not_approve;
 #[path = "pty_e2e/question_tab_cycles_answers.rs"]

@@ -36,7 +36,7 @@ async fn agent_type_mismatch_no_keeps_current_session() {
     harness
         .wait_for_text("requires starting a new session", Duration::from_secs(15))
         .expect("modal appeared");
-    // A card takes no answer before its reaction time (R-319 (1))
+    // A card takes no answer before its reaction time
     harness.update(Duration::from_millis(500));
 
     // Select "No" (second option: press j then Enter)

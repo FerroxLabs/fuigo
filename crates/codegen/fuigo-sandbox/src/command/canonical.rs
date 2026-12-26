@@ -111,7 +111,7 @@ pub fn is_within(path: &Path, root: &Path) -> bool {
 
 /// [`is_within`], and on Windows, whose volumes ignore letter case while [`VolumeRule::HOST`] stays exact, a Remote
 /// store root (`$FUIGO_HOME/remote`, `$FUIGO_HOME/auth-remote`) met in any case, as `fuigo-tools` `RemoteRoots`
-/// meets it (R-396): a case variant of a store that does not exist yet is the store once created.
+/// meets it: a case variant of a store that does not exist yet is the store once created.
 pub(crate) fn is_within_store(path: &Path, root: &Path) -> bool {
     is_within(path, root)
         || (fold_store_case()
@@ -240,7 +240,7 @@ fn letter_cases(c: char) -> Option<(char, char)> {
     }
 }
 
-/// R-130 (1): an anchored regex as [`crate::deny::anchored_glob_regex`] writes it, made to match in any letter case:
+/// An anchored regex as [`crate::deny::anchored_glob_regex`] writes it, made to match in any letter case:
 /// each literal letter becomes a two-letter class; an escape (`\.`) and a `[...]` class are copied as written.
 /// shortcut: a class keeps its letters' case (no floor glob carries one); fold its members if one ever does.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]

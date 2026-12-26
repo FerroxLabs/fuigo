@@ -348,7 +348,7 @@ pub(crate) fn clear_local_share(server: &mut acp::McpServer) {
 }
 
 /// Where a definition was read from, as the approval key and a display origin. Keys follow the owning scope
-/// (Fable r2 M1): every home source is `user`, the three project sources of one directory share that directory,
+/// every home source is `user`, the three project sources of one directory share that directory,
 /// `~/.claude.json projects.<cwd>` keeps its own selector (the loader's raw cwd string), campaigns are `campaign`.
 #[derive(Debug, Clone)]
 pub(crate) struct DefinitionOrigin {
@@ -555,7 +555,7 @@ pub(crate) enum FirstSeen {
     /// Another writer recorded the key meanwhile without this digest: hold.
     Held,
     /// The store could not be locked or read under the lock, so whether the key is still missing is unknown: hold
-    /// (review Astra M2). Only a write failure after absence was established (`Err`) admits.
+    /// . Only a write failure after absence was established (`Err`) admits.
     Unavailable(String),
 }
 
@@ -707,14 +707,14 @@ pub(crate) fn approve_mcp_definition(key: &str, digest: &str) -> Result<()> {
         .or_else(|error| admit_for_session(&path, key, digest, error))
 }
 
-/// Definitions the user approved in this process whose save the sandbox denied (W-SEC-21, R-100 (4)): admitted for the
+/// Definitions the user approved in this process whose save the sandbox denied (W-SEC-21): admitted for the
 /// process only, merged into every read of the store and never written.
 static SESSION_APPROVALS: std::sync::Mutex<BTreeMap<String, Vec<String>>> =
     std::sync::Mutex::new(BTreeMap::new());
 
 pub(crate) const SESSION_ONLY_APPROVAL: &str = "approved for this session; not saved (sandbox)";
 
-/// R-100 (4): in a confined session the store is write-denied to Fuigo itself (the Linux bwrap re-exec), so the user's
+/// In a confined session the store is write-denied to Fuigo itself (the Linux bwrap re-exec), so the user's
 /// approval of a held definition is kept for this process instead of failing the enable. Unconfined, or with a store
 /// that cannot be read, the write error stands (fails closed).
 fn admit_for_session(path: &Path, key: &str, digest: &str, error: anyhow::Error) -> Result<()> {

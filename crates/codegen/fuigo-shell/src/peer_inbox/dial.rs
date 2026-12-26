@@ -16,7 +16,7 @@ use fuigo_peer::{Hello, HostDir, HostId, Op, Reply, TryResult, choose_dir, socke
 use tokio::net::UnixStream;
 
 use super::conn::{self, ConnError};
-use crate::leader::peer_check::{PeerVerdict, Side, verdict_for};
+use crate::leader::peer_check::{PeerVerdict, Side, os_peer_pid, verdict_for};
 
 /// Longest a connect may take (S3.2).
 pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(2);
@@ -167,6 +167,14 @@ pub(crate) async fn dial(
     let path = loc.socket(host_id, dir).ok_or(DialError::NoDirectory)?;
     let stream = connect_checked(&path).await?;
     Ok(conn::exchange(stream, Hello::new(our.clone()), host_id, op).await?)
+}
+
+/// The pid of the process listening on the socket at `path`, from the kernel: connect (2 s), the same uid check as
+/// [`dial`], read the pid, close without writing a byte (the listener ends the empty connection at EOF). `None` when
+/// nobody of our account listens there or the pid cannot be read.
+pub(crate) async fn listener_pid(path: &Path) -> Option<u32> {
+    let stream = connect_checked(path).await.ok()?;
+    os_peer_pid(Side::Client, &stream, path)
 }
 
 /// One reaping try: connect, uid check, hello each way, close. Keeps the announced host id (S3.6).

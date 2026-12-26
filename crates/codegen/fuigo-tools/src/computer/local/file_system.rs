@@ -57,7 +57,7 @@ fn is_test_transient_write_lock_error(e: &io::Error) -> bool {
 /// Replace the file's contents without ever exposing a truncated one: the new bytes go to a temp file beside it, which
 /// is renamed over the target only once written. A write that fails (disk full, size limit, permission) leaves the previous
 /// file exactly as it was. Symlinks are written through and the existing mode is kept (see `fuigo_config::write_through`).
-/// Returns what the write left at the path (R-45 (c)), taken from the write itself: the temp renamed into place, looked
+/// Returns what the write left at the path, taken from the write itself: the temp renamed into place, looked
 /// at before the rename, so a command that swaps the path after the write can never match it.
 #[allow(
     clippy::disallowed_methods,
@@ -71,16 +71,20 @@ async fn replace_file(path: &Path, data: &[u8]) -> io::Result<Option<FileIdentit
         let link = owned
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_symlink());
-        let staged = fuigo_config::write_through::stage_file_atomically_with(
-            &owned,
-            &data,
-            fuigo_config::write_through::NewFileMode::Default,
-        )?;
-        let identity = staged.temp_path().and_then(|tmp| temp_identity(tmp, link));
-        staged.commit()?;
-        // A FIFO or device is written in place (no staged file), so the write cannot tell what it left: unavailable, and a
-        // rewind restores it as 1.0.50 did (R-65 (3)), never from a look at the path after the write.
-        Ok(Some(identity.unwrap_or(FileIdentity::Unavailable)))
+        let target = fuigo_config::write_through::resolve_write_target(&owned)?;
+        crate::computer::guarded_fs::check_resolved(&target, true)?;
+        fuigo_sandbox::write_limited(target, |target| {
+            let staged = fuigo_config::write_through::stage_file_at_target(
+                target,
+                &data,
+                fuigo_config::write_through::NewFileMode::Default,
+            )?;
+            let identity = staged.temp_path().and_then(|tmp| temp_identity(tmp, link));
+            staged.commit()?;
+            // A FIFO or device is written in place (no staged file), so the write cannot tell what it left: unavailable,
+            // and a rewind restores it as 1.0.50 did, never from a look at the path after the write.
+            Ok(Some(identity.unwrap_or(FileIdentity::Unavailable)))
+        })
     })
     .await
     .map_err(io::Error::other)?;
@@ -108,7 +112,7 @@ fn temp_identity(_tmp: &Path, _link: bool) -> Option<FileIdentity> {
 
 #[cfg(test)]
 type AfterWrite = (std::path::PathBuf, fn(&Path));
-/// Test hook (R-45 (c)): run right after a write to its path lands, as a command racing the file tool would.
+/// Test hook: run right after a write to its path lands, as a command racing the file tool would.
 #[cfg(test)]
 pub(crate) static AFTER_WRITE: std::sync::Mutex<Vec<AfterWrite>> =
     std::sync::Mutex::new(Vec::new());
@@ -289,7 +293,14 @@ impl AsyncFileSystem for LocalFs {
         reason = "file tool write of a model/user-chosen path (user content); not inside a session folder"
     )]
     async fn delete_file(&self, path: &Path) -> Result<(), ComputerError> {
-        if let Err(e) = fs::remove_file(path).await {
+        let target = path.to_path_buf();
+        let deleted = tokio::task::spawn_blocking(move || {
+            fuigo_sandbox::write_limited(target, std::fs::remove_file)
+        })
+        .await
+        .map_err(io::Error::other)
+        .flatten();
+        if let Err(e) = deleted {
             if is_permission_error(&e) {
                 fuigo_sandbox::log_violation(&path.display().to_string(), "delete");
             }
@@ -309,7 +320,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    /// R-45 (c): with no swap, what the write reports is what the path holds after it (a rewind compares the two): a
+    /// With no swap, what the write reports is what the path holds after it (a rewind compares the two): a
     /// new file, a replaced one, and one written through a link (first creating its target, then replacing it).
     #[cfg(unix)]
     #[tokio::test]
@@ -324,7 +335,7 @@ mod tests {
         }
     }
 
-    /// R-65 (3), Fable R4 L1: a FIFO or device is written in place, with no staged file to look at, so its identity is
+    /// A FIFO or device is written in place, with no staged file to look at, so its identity is
     /// unavailable (restored as 1.0.50, listed as not checked), never a look at the path after the write.
     #[cfg(unix)]
     #[tokio::test]

@@ -229,7 +229,7 @@ pub(crate) fn materialize_runtime_socket_deny_paths_from(
         };
         if metadata.file_type().is_symlink() {
             // W-SEC-19 (OrbStack, Docker Desktop): mask the socket the link names, and on macOS the link too. On Linux
-            // bwrap gets only the resolved target (R-82): it cannot mount over a link path, and a connect through the
+            // bwrap gets only the resolved target: it cannot mount over a link path, and a connect through the
             // link reaches the masked target. A dangling link reaches nothing.
             let target = match dunce::canonicalize(&path) {
                 Ok(target) => target,

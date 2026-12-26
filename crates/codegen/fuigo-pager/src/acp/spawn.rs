@@ -244,7 +244,7 @@ pub async fn spawn_fuigo_shell(
     let auth_manager_for_pager = auth_manager.clone();
 
     let skills_paths = agent_config.skills.paths.clone();
-    // F1 lane A: a headless run is listed by the registry but is not an interactive driver, so its sessions are never
+    // A headless run is not an interactive driver, so the registry does not list it by default and its sessions are never
     // opted in for inbound peer messages (only the TUI and the leader are).
     let interactive = !matches!(
         agent_config.mode,
@@ -369,7 +369,8 @@ async fn spawn_agent_thread_direct<A: agent_client_protocol::Agent + AgentThread
                 let agent_rc = spawn_agent(client_tx)?;
                 agent_rc.set_share_pool(share.pool());
                 // Peer host (both `peer_messaging` and `dashboard_registry` off: nothing happens): the inbox starts when the first
-                // session registers. Only the interactive pager arms as a driver that opts sessions in.
+                // session registers. Only the interactive pager arms as a driver, which opts sessions in and serves the
+                // registry by default.
                 if interactive {
                     fuigo_shell::agent::arm_peer_host_pager();
                 } else {
@@ -567,7 +568,7 @@ mod tests {
         }
     }
 
-    /// R-25 (g): a non-interactive worker (headless `-p`, stdio ACP) arms the peer host with no driver, so its sessions
+    /// A non-interactive worker (headless `-p`, stdio ACP) arms the peer host with no driver, so its sessions
     /// are never admitted for inbound messages, and still serves the registry.
     #[test]
     fn a_non_interactive_worker_arms_without_a_driver_and_serves_the_registry() {
@@ -611,7 +612,7 @@ mod tests {
         );
     }
 
-    /// P149 m1 follow-up (Fable re-audit MEDIUM): the call site in `spawn_agent_thread_direct` must wire the
+    /// P149 m1 follow-up: the call site in `spawn_agent_thread_direct` must wire the
     /// scrubbing gateway. Spawns the real worker thread with an echoing agent; no emitter or `main` scrub is in the
     /// loop, so reverting the call to an unscrubbed `AcpGatewayReceiver::new` fails this test alone.
     #[test]

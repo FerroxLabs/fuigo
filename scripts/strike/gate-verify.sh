@@ -42,7 +42,7 @@ LOGSHA=$(sha256sum "$LOG" | cut -d' ' -f1) || { echo "ADMISSIBLE: NO"; echo "  r
 # cargo_exit==0 (a crashed or aborted parent makes cargo exit non-zero, which can never PASS). It is documented in
 # R029 as a limit of log-based verification. `running`/`result` line COUNTS are not compared: real fuigo-shell
 # logs carry child output whose counts differ.
-# `Doc-tests` sections follow a PAIRING rule instead (Fable audit, MEDIUM): edition-2024 rustdoc prints one
+# `Doc-tests` sections follow a PAIRING rule instead: edition-2024 rustdoc prints one
 # `running N` / `test result:` pair for the merged doctests and a second pair for standalone ones (compile_fail,
 # should_panic with edition-specific attributes, ...) under ONE header. A Doc-tests header is FINISHED only if
 # each `running N` is followed, before any other `running` line, by a well-formed result whose P+F+I+M == N; there

@@ -817,11 +817,82 @@ fn a_load_begun_during_the_disconnect_persist_keeps_what_it_found() {
         let ids = [&sid];
         let ((), (found_resident, _attach)) =
             futures::join!(super::drive_disconnect_many(&agent, &ids), actor);
+        assert!(found_resident, "the session was resident when the persist began");
         assert_eq!(
             agent.is_resident(&sid),
             found_resident,
             "a load that found the session resident during the unload's persist lost it to that unload"
         );
+    });
+}
+/// A different actor can take the session's slot while the unload awaits the old actor's resume-status persist.
+/// The unload measured the old one and must not take the new one.
+#[test]
+fn an_actor_replaced_during_the_disconnect_persist_is_not_unloaded() {
+    use crate::session::SessionCommand;
+    super::run_local_for_bridge_test(|| async {
+        let agent = super::build_minimal_agent_for_tests();
+        let sid = acp::SessionId::new("sess-evict-replaced-mid-persist");
+        let (handle, _tx, mut rx) = super::make_live_session_handle(&sid, None);
+        agent.insert_resident(&sid, handle);
+        let actor = async {
+            loop {
+                match rx.recv().await.expect("the unload asks the actor") {
+                    SessionCommand::IsBusy { respond_to } => {
+                        let _ = respond_to.send(false);
+                    }
+                    SessionCommand::PersistResumeStatus { respond_to } => {
+                        let (new_handle, new_tx, new_rx) = super::make_live_session_handle(&sid, None);
+                        agent.insert_resident(&sid, new_handle);
+                        let _ = respond_to.send(());
+                        return (new_tx, new_rx);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let ids = [&sid];
+        let ((), (new_tx, _new_rx)) = futures::join!(super::drive_disconnect_many(&agent, &ids), actor);
+        let kept = agent.resident_handle(&sid).expect("the replacement actor stays resident");
+        assert!(kept.cmd_tx.same_channel(&new_tx), "the resident one is the replacement");
+    });
+}
+/// `fuigo/hooks/list` answers `projectTrusted` on the wire: false in an untrusted folder, true once it is trusted.
+/// The actor here is a stand-in that reads the same gate as the real one (`session/acp_session_impl/run_loop.rs`).
+#[test]
+fn hooks_list_reports_project_trusted_on_the_wire() {
+    use crate::session::SessionCommand;
+    super::run_local_for_bridge_test(|| async {
+        let agent = super::build_minimal_agent_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let sid = acp::SessionId::new("sess-hooks-list-trusted");
+        let (mut handle, _tx, mut rx) = super::make_live_session_handle(&sid, None);
+        handle.info.cwd = dir.path().display().to_string();
+        agent.insert_resident(&sid, handle);
+        let cwd = dir.path().to_path_buf();
+        let actor = tokio::task::spawn_local(async move {
+            while let Some(cmd) = rx.recv().await {
+                if let SessionCommand::GetHooksList { respond_to } = cmd {
+                    let _ = respond_to.send(fuigo_hooks_plugins_types::HooksListResponse {
+                        hooks: Vec::new(),
+                        project_trusted: crate::agent::folder_trust::project_scope_allowed(&cwd),
+                        load_errors: Vec::new(),
+                    });
+                }
+            }
+        });
+        for want in [false, true] {
+            crate::agent::folder_trust::record_for_test(dir.path(), want);
+            let params = json!({ "sessionId": sid.0.as_ref() });
+            let request = acp::ExtRequest::new(
+                "fuigo/hooks/list",
+                std::sync::Arc::from(serde_json::value::to_raw_value(&params).unwrap()),
+            );
+            let response = crate::extensions::hooks::handle(&agent, &request).await.expect("hooks/list answers");
+            let body: serde_json::Value = serde_json::from_str(response.0.get()).unwrap();
+            assert_eq!(body["result"]["projectTrusted"], json!(want), "{body}");
+        }
+        actor.abort();
     });
 }
 /// F5-N (design F5 §4.1 A1, §6.1 step 3): a close whose session writer is still held at the budget answers `timeout` to a

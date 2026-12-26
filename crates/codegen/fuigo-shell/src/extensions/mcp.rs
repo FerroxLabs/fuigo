@@ -164,6 +164,9 @@ impl std::fmt::Debug for McpServerConfig {
     }
 }
 
+/// What the catalog sends in place of an MCP server's environment value.
+const REDACTED_ENV_VALUE: &str = "<redacted>";
+
 #[derive(Clone, Serialize)]
 pub struct McpEnvVar {
     pub name: String,
@@ -589,10 +592,12 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
         let name = crate::session::mcp_servers::mcp_server_name(server).to_string();
         if seen.insert(name.clone()) {
             let source = McpServerSource::Local;
+            // The catalog goes to every client and names a server, never its secrets: a URL's userinfo, query and
+            // fragment values and every environment value are redacted (names stay). No client reads them.
             let config = match server {
                 acp::McpServer::Http(acp::McpServerHttp { url, .. })
                 | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => McpServerConfig::Http {
-                    url: url.clone(),
+                    url: fuigo_auth::bearer_fragment::redact_url(url),
                     scope: None,
                     scope_id: None,
                     scope_name: None,
@@ -606,7 +611,7 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
                         .iter()
                         .map(|e| McpEnvVar {
                             name: e.name.clone(),
-                            value: e.value.clone(),
+                            value: REDACTED_ENV_VALUE.to_owned(),
                         })
                         .collect(),
                 },
@@ -879,7 +884,7 @@ pub(crate) async fn ensure_agent_pool_initialized(mcp_state: &Arc<TokioMutex<Mcp
 }
 
 /// Why `mcp/upsert` must refuse `server` before any write: the project pin for a project-declared name, then the
-/// allow/deny lists (P169, Astra r2).
+/// allow/deny lists.
 fn upsert_refusal(
     ms: &fuigo_workspace::permission::resolution::ManagedSettings,
     cwd: &std::path::Path,
@@ -954,7 +959,7 @@ fn drop_policy_blocked(
 }
 
 /// The servers of `configs` the agent pool (sessionless ACP `mcp/call`, `mcp/read_resource`) may spawn.
-/// P169 (Astra r1 #3): only what managed policy allows, the same verdict as the session merge; review M-1: nor a
+/// P169: only what managed policy allows, the same verdict as the session merge; review M-1: nor a
 /// server the session merge drops as disabled, an unapproved campaign stdio server included (C7-02).
 pub(crate) fn agent_pool_spawnable(
     configs: Vec<acp::McpServer>,
@@ -1084,7 +1089,7 @@ pub async fn call_mcp_tool_typed(
         (state.get_client(&target).cloned(), target)
     };
     let Some(client) = client else {
-        // F2-SHARE (R-442 (1)): a server this session holds through the host's pool, gated and counted like a call
+        // F2-SHARE: a server this session holds through the host's pool, gated and counted like a call
         // of the model's.
         let (_, call, deadline) =
             fuigo_mcp::servers::start_gated_pooled_call(mcp_state, &target, Some(tool_name))
@@ -1138,7 +1143,7 @@ fn call_response(result: rmcp::model::CallToolResult) -> McpCallResponse {
     }
 }
 
-/// R-17: a client-level deadline (initialize or reconnect) is as much a timeout as the tool's own, so a PreModelSwitch
+/// A client-level deadline (initialize or reconnect) is as much a timeout as the tool's own, so a PreModelSwitch
 /// `mcp_tool` hook on it blocks the switch; any other client error is a plain failure.
 fn client_call_error(
     error: crate::session::mcp_servers::McpError,
@@ -1530,7 +1535,7 @@ async fn handle_read_resource(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
 }
 
 /// The client for a request to `server` outside the model's tool path: a private one as it is, a pooled one with the
-/// counted call it must be sent within (R-442 (1)). `None`: no such server here.
+/// counted call it must be sent within. `None`: no such server here.
 #[allow(clippy::type_complexity)]
 async fn request_client(
     mcp_state: &TokioMutex<McpState>,
@@ -1657,7 +1662,7 @@ impl fuigo_tools::types::resources::McpResourceProvider for McpStateResourceProv
     ) -> Result<Vec<fuigo_tools::types::resources::McpResourceInfo>, String> {
         let names: Vec<String> = match &server {
             Some(name) => vec![name.clone()],
-            // Pooled servers too (R-442 (1)); each is listed within a counted call of its own.
+            // Pooled servers too; each is listed within a counted call of its own.
             None => self
                 .0
                 .lock()
@@ -1679,7 +1684,7 @@ impl fuigo_tools::types::resources::McpResourceProvider for McpStateResourceProv
                 // For all-servers mode, skip a server that is gone or refused and continue.
                 _ => continue,
             };
-            // F2 A2 (R-258 (4)): only a list that names a server starts one that waits for its first use.
+            // F2 A2: only a list that names a server starts one that waits for its first use.
             if server.is_none() && client.is_deferred().await {
                 resources.push(fuigo_tools::types::resources::McpResourceInfo {
                     uri: String::new(),
@@ -2180,7 +2185,7 @@ struct McpToggleRequest {
     digest: Option<String>,
 }
 
-/// The toggle's refusal when the held definition is not the one the client showed (review Astra confirm H1).
+/// The toggle's refusal when the held definition is not the one the client showed.
 const DEFINITION_CHANGED_AGAIN: &str = "definition changed again since it was shown; review it";
 
 /// An empty digest is a malformed one, never "none": it must not fall through to approving what the session holds.
@@ -2415,7 +2420,7 @@ fn store_unavailable_message() -> String {
     )
 }
 
-/// R-123 (3): turn `server_name` on ([`crate::util::config::save_mcp_server_enabled_in`]) inside a notice scope and
+/// Turn `server_name` on ([`crate::util::config::save_mcp_server_enabled_in`]) inside a notice scope and
 /// send its notices (a sandbox-denied save's "approved for this session; not saved") to the session's notice UI.
 pub(crate) async fn save_enabled_notifying(
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<crate::session::SessionCommand>,
@@ -2448,10 +2453,10 @@ async fn enable_mcp_server_gated(
 ) -> Result<(), GatedEnableError> {
     let plugin_reg = handle.plugin_registry.get();
     let compat = agent.cfg.borrow().compat_resolved;
-    // Review C7-02 / Grok r2 A3: the campaign approval is the fingerprint of this read, never a later disk read.
+    // The campaign approval is the fingerprint of this read, never a later disk read.
     let (campaign_approval, _) = crate::util::config::campaign_approval_shown(server_name, cwd);
     // MC-03: turning a held server on approves exactly the definition THIS session's gate held (what its `/mcp` shows;
-    // review Astra H1: never another session's), found by the approval key (scope and name) of this session's own
+    // Never another session's), found by the approval key (scope and name) of this session's own
     // definition of the server; the toggled object then passes the gate, so it starts only if it is still that
     // definition.
     let probe_key = std::sync::OnceLock::<String>::new();
@@ -2488,7 +2493,7 @@ async fn enable_mcp_server_gated(
             if held.store_unavailable {
                 return Err(store_unavailable_message());
             }
-            // Approve exactly what was shown: a later definition stays held (review Astra confirm H1).
+            // Approve exactly what was shown: a later definition stays held.
             if shown_digest.is_some_and(|shown| shown != held.digest) {
                 return Err(format!(
                     "MCP server `{}`: {DEFINITION_CHANGED_AGAIN}",
@@ -2725,8 +2730,24 @@ fn untrusted_upsert(mut req: McpUpsertRequest) -> Option<McpUpsertRequest> {
     Some(req)
 }
 
+/// The catalog hides secret values, so a definition built from it carries the placeholder; saving that would replace the
+/// user's real value.
+fn placeholder_refusal(config: &crate::util::config::McpServerConfig) -> Option<String> {
+    serde_json::to_string(config)
+        .is_ok_and(|json| json.contains(REDACTED_ENV_VALUE))
+        .then(|| {
+            format!(
+                "the server definition still has {REDACTED_ENV_VALUE} where a hidden value belongs; nothing was saved. \
+                 Send the real value"
+            )
+        })
+}
+
 async fn handle_upsert(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let req = parse_params::<McpUpsertRequest>(args)?;
+    if let Some(message) = placeholder_refusal(&req.config) {
+        return Err(crate::acp_error::invalid_params(message));
+    }
     let acp_id = acp::SessionId::new(req.session_id.clone());
 
     // Resolve the session BEFORE the policy check and persist: a dead session id must fail
@@ -2769,7 +2790,7 @@ async fn handle_upsert(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     // Policy check BEFORE persist and live spawn: /mcps Add/Edit is a spawn path, so a denied
     // server must fail closed exactly like the setup/toggle siblings.
     let ms = fuigo_workspace::permission::resolution::managed_settings();
-    // P169 (Astra r2): the project pin judges a name the project declares, before the write too.
+    // P169: the project pin judges a name the project declares, before the write too.
     let cwd = agent.get_session_cwd(&acp_id).unwrap_or_default();
     if let Some(message) = upsert_refusal(ms, &cwd, &server_config) {
         return Err(crate::acp_error::invalid_params(message));
@@ -2782,7 +2803,7 @@ async fn handle_upsert(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     .map_err(crate::acp_error::invalid_params)?
     .map_err(|e| crate::acp_error::internal_error(e.to_string()))?;
 
-    // MC-03 (review Astra M1): the live object carries the stamp of the definition just saved, so the gate judges it
+    // MC-03: the live object carries the stamp of the definition just saved, so the gate judges it
     // like the next session's read: admitted when its approval was recorded, held when that failed or the store is
     // unreadable (the saved edit stays; the gate's notice reports the hold).
     crate::util::config::stamp_saved_user_definition(
@@ -2852,7 +2873,7 @@ async fn handle_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
 mod tests {
     use super::*;
 
-    /// R-17: an initialize/reconnect timeout from the client is a typed `TimedOut`, not `Failed`.
+    /// An initialize/reconnect timeout from the client is a typed `TimedOut`, not `Failed`.
     #[test]
     fn a_client_timeout_is_a_typed_timeout() {
         use fuigo_hooks::runner::mcp::McpCallError;
@@ -3355,6 +3376,45 @@ mod tests {
     }
 
     #[test]
+    fn catalog_names_env_vars_and_url_parts_without_their_values() {
+        let servers = build_mcp_catalog(&[
+            acp::McpServer::Http(acp::McpServerHttp::new(
+                "remote",
+                "https://user:FAKEpw@mcp.example/sse?api_key=FAKEkey",
+            )),
+            acp::McpServer::Stdio(
+                acp::McpServerStdio::new("github", "/usr/bin/github-mcp")
+                    .env(vec![acp::EnvVariable::new("GITHUB_TOKEN", "FAKEtoken")]),
+            ),
+        ]);
+        let wire = serde_json::to_string(&servers).unwrap();
+        assert!(!wire.contains("FAKE"), "{wire}");
+        assert!(
+            wire.contains(r#"{"name":"GITHUB_TOKEN","value":"<redacted>"}"#),
+            "{wire}"
+        );
+        assert!(
+            wire.contains(r#""url":"https://<redacted>@mcp.example/sse?api_key=<redacted>""#),
+            "{wire}"
+        );
+    }
+
+    #[test]
+    fn a_definition_with_a_hidden_value_is_not_saved() {
+        let refused = |config: serde_json::Value| {
+            placeholder_refusal(&serde_json::from_value(config).unwrap()).is_some()
+        };
+        let env = |v: &str| serde_json::json!({"command": "x", "env": {"TOKEN": v}});
+        assert!(refused(env(REDACTED_ENV_VALUE)));
+        assert!(!refused(env("real")));
+        let hidden = fuigo_auth::bearer_fragment::redact_url("https://u:p@mcp.example/sse?key=v");
+        assert!(refused(serde_json::json!({ "url": hidden })));
+        assert!(!refused(
+            serde_json::json!({"url": "https://mcp.example/sse?key=v"})
+        ));
+    }
+
+    #[test]
     fn fuigo_com_local_name_is_not_managed_in_catalog() {
         let local = acp::McpServer::Http(
             acp::McpServerHttp::new("fuigo_com_slack", "https://mcp.example.test/sse")
@@ -3626,7 +3686,7 @@ mod tests {
         );
     }
 
-    /// P169 (Astra r2): `/mcps` Add/Edit of a name the project declares is refused under the project pin, before the
+    /// P169: `/mcps` Add/Edit of a name the project declares is refused under the project pin, before the
     /// write; a user-only name passes.
     #[test]
     fn upsert_refuses_a_project_declared_name_under_the_project_pin() {
@@ -3661,7 +3721,7 @@ mod tests {
         assert_eq!(upsert_refusal(&ms, repo.path(), &server("my-tool")), None);
     }
 
-    /// P169 (Astra r1 #3): the sessionless agent pool never spawns a policy-blocked server.
+    /// P169: the sessionless agent pool never spawns a policy-blocked server.
     #[test]
     fn agent_pool_drops_policy_blocked_servers() {
         let mut ms = fuigo_workspace::permission::resolution::ManagedSettings::default();

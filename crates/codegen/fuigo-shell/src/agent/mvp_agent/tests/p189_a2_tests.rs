@@ -25,7 +25,7 @@ impl Drop for UnparkOnDrop {
     }
 }
 
-/// Grok r4 #3: a prompt's implicit unpark follows EVERY replacement of the park it folded for (here two), not
+/// A prompt's implicit unpark follows EVERY replacement of the park it folded for (here two), not
 /// only one, and unparks the park that holds at the end.
 #[test]
 fn implicit_unpark_follows_more_than_one_replacement() {
@@ -63,7 +63,7 @@ fn implicit_unpark_follows_more_than_one_replacement() {
     });
 }
 
-/// Grok r4 #3: when parks keep replacing each other the prompt FAILS instead of continuing on a parked session.
+/// When parks keep replacing each other the prompt FAILS instead of continuing on a parked session.
 #[test]
 fn implicit_unpark_fails_the_prompt_if_the_session_is_still_parked() {
     run_local_for_bridge_test(|| async {
@@ -114,7 +114,7 @@ impl acp::Client for StuckClient {
     }
 }
 
-/// Grok r4 #5: the scheduler fold is committed even when writing the held frames (`park_hold.release`) is slow:
+/// The scheduler fold is committed even when writing the held frames (`park_hold.release`) is slow:
 /// the release is queued and the fold committed BEFORE that write, so the scheduler's bounded commit wait
 /// cannot lapse after the reminder was already queued.
 #[test]
@@ -153,7 +153,7 @@ fn the_fold_is_committed_before_the_held_frames_are_written() {
     });
 }
 
-/// Grok r4 #8: a park withdrawn before its ack hands the model-switch debt it accumulated to the release that
+/// A park withdrawn before its ack hands the model-switch debt it accumulated to the release that
 /// the session actor runs; the debt is not dropped with the entry.
 #[test]
 fn a_withdrawn_park_keeps_its_family_debt() {
@@ -189,7 +189,7 @@ fn a_withdrawn_park_keeps_its_family_debt() {
     });
 }
 
-/// Grok r4 #9: the already-parked probe is bounded by the request's ONE deadline. The park request waits about
+/// The already-parked probe is bounded by the request's ONE deadline. The park request waits about
 /// 4 s for a loading session, then asks the actor, which never answers: the reply comes at `timeoutMs + 5 s`
 /// from the request start (about 6 s here), not 5 s after the load finished (about 9 s).
 #[test]
@@ -224,7 +224,7 @@ fn the_idempotent_probe_is_bounded_by_the_one_deadline() {
     });
 }
 
-/// Opus r1 #4: the implicit unpark is drop-safe. A prompt future dropped while the held frames are still being
+/// The implicit unpark is drop-safe. A prompt future dropped while the held frames are still being
 /// written (a hung `park_hold.release`) must not leave the entry Unparking.
 #[test]
 fn a_dropped_implicit_unpark_does_not_leave_the_entry_unparking() {
@@ -254,7 +254,7 @@ fn a_dropped_implicit_unpark_does_not_leave_the_entry_unparking() {
     });
 }
 
-/// Opus r1 #5: the explicit unpark queues the release (the owed work and the kick) BEFORE the frame write, so a
+/// The explicit unpark queues the release (the owed work and the kick) BEFORE the frame write, so a
 /// hung write or a dropped future cannot lose them.
 #[test]
 fn the_explicit_unpark_queues_its_release_before_writing_the_frames() {
@@ -346,7 +346,7 @@ fn a_scheduled_fire_redeemed_while_parked_does_not_unpark_and_is_folded_into_the
     });
 }
 
-/// Opus r1 #10: `prompt()` itself returns the error (not just `implicit_unpark`) when parks keep replacing each
+/// `prompt()` itself returns the error (not just `implicit_unpark`) when parks keep replacing each
 /// other and the session stays parked.
 #[test]
 fn prompt_itself_fails_while_the_session_stays_parked() {

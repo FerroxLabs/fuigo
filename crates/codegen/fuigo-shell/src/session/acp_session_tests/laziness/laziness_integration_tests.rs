@@ -516,7 +516,7 @@ async fn make_debug_actor(
     (Arc::new(actor), tmp, log_path)
 }
 
-/// R-217: an `agent` hook's child is never classified, even when every other session is.
+/// An `agent` hook's child is never classified, even when every other session is.
 #[tokio::test(flavor = "current_thread")]
 async fn a_hook_agent_is_never_classified() {
     let local = tokio::task::LocalSet::new();

@@ -19,7 +19,7 @@ tokio = { workspace = true, features = ["sync", "rt", "time"] }
 # The 1.0.30 lock's warn-once and contention logs.
 tracing = { workspace = true }
 
-# O_NOFOLLOW on every session-file open (audit S12-F7).
+# O_NOFOLLOW on every session-file open.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 

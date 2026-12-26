@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import type { VsLike, Doc, Uri } from './types';
 
 // Size caps keep tool output small; every cut says so in `note`.
@@ -16,6 +17,10 @@ export const cut = (s: string, n: number) => (s.length > n ? { text: s.slice(0, 
 export interface Tool { name: string; description: string; inputSchema: object; run(vs: VsLike, args: any): unknown }
 
 const nothing = { type: 'object', properties: {}, additionalProperties: false };
+
+/** Comparison key for an fsPath: Windows-looking paths get forward slashes, a lowercase drive letter and no `.`/`..`. */
+const pathKey = (p: string) =>
+  /^[A-Za-z]:|^\\\\/.test(p) ? path.posix.normalize(p.replace(/\\/g, '/')).replace(/^[A-Za-z]:/, (d) => d.toLowerCase()) : path.posix.normalize(p);
 
 /** Input path (absolute or workspace-relative) to an absolute fsPath, or undefined if the arg is unset. */
 function resolvePath(vs: VsLike, p: unknown): string | undefined {
@@ -62,11 +67,12 @@ export const TOOLS: Tool[] = [
     inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'File to check; omit for all files' } }, additionalProperties: false },
     run(vs, args) {
       const want = resolvePath(vs, args?.path);
+      const wantKey = want === undefined ? undefined : pathKey(want);
       const files: Array<{ file: string; diagnostics: unknown[] }> = [];
       let total = 0;
       let dropped = 0;
       for (const [uri, ds] of vs.languages.getDiagnostics()) {
-        if (!ds.length || uri.scheme !== 'file' || (want !== undefined && uri.fsPath !== want)) continue;
+        if (!ds.length || uri.scheme !== 'file' || (wantKey !== undefined && pathKey(uri.fsPath) !== wantKey)) continue;
         const keep: unknown[] = [];
         for (const d of ds) {
           if (total >= MAX_DIAGNOSTICS) { dropped++; continue; }

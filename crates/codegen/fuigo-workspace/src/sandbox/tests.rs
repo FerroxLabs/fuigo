@@ -799,7 +799,7 @@ async fn a_call_admitted_under_enforce_stays_enforced_through_a_mode_flip() {
 
 /// A duplicate call id pinned first under `observe` and dispatched again under `enforce` is
 /// refused at the pin: the second dispatch's approval was decided for a mode the call does not
-/// hold, so it must not run under the earlier one (audit S5-F15).
+/// hold, so it must not run under the earlier one.
 #[tokio::test]
 async fn a_second_pin_under_a_different_mode_is_refused() {
     let fx = Fixture::new();
@@ -3246,7 +3246,7 @@ fn r2m_session_dir_gap_with_persistence_off_checks_but_never_creates() {
     );
 }
 
-/// R-82 (2): a running hub sees `permission.block_writes_outside_working_directories` turned on in the CLI
+/// A running hub sees `permission.block_writes_outside_working_directories` turned on in the CLI
 /// `config.toml`: its default `off` becomes `enforce` without a restart.
 #[tokio::test]
 async fn a_running_hub_takes_the_block_outside_switch() {
@@ -3262,7 +3262,7 @@ async fn a_running_hub_takes_the_block_outside_switch() {
     assert_eq!(SandboxModeSource::Default, sandbox.resolved_mode().source);
 }
 
-/// R-100 (3): a hub served from `repo/sub` that the block-outside switch put in `enforce` lets a command write the git
+/// A hub served from `repo/sub` that the block-outside switch put in `enforce` lets a command write the git
 /// root (what `git commit` needs: `repo/.git/index.lock`, objects, refs), while the repository's hooks and config stay
 /// protected, and the hub says it switched. On Linux the hub has no per-command backend, so this pins the policy the
 /// backend is handed; the real `git commit` runs on the macOS gate.
@@ -3309,7 +3309,7 @@ async fn hub_switch_lets_a_subfolder_commit_to_its_git_root() {
     );
 }
 
-/// R-108 (1): the block-outside switch hands the hub's backend the writes-only policy (reads, network and environment
+/// The block-outside switch hands the hub's backend the writes-only policy (reads, network and environment
 /// as unsandboxed, the fuigo home writable, writes outside the roots fenced); an explicit `enforce` keeps the full one.
 #[tokio::test]
 async fn r108_hub_switch_is_writes_only_and_an_explicit_enforce_is_not() {
@@ -3343,7 +3343,7 @@ async fn r108_hub_switch_is_writes_only_and_an_explicit_enforce_is_not() {
     assert!(policy.would_allow(&write(fuigo_home.join("logs/run.log"))));
     assert!(!policy.would_allow(&write(fuigo_home.join("config.toml"))));
     assert!(!policy.would_allow(&write(home.join(".ssh/id_rsa"))));
-    // R-123 (1): another folder's session directory can be neither written nor replaced by a rename
+    // Another folder's session directory can be neither written nor replaced by a rename
     assert!(!policy.would_allow(&write(fuigo_home.join("sessions/other-ws"))));
     assert!(!policy.would_allow(&write(PathBuf::from("/opt/fuigo-r108/outside"))));
     // The user's own `enforce` is a choice, not the switch: the full policy, unchanged
@@ -3363,7 +3363,7 @@ async fn r108_hub_switch_is_writes_only_and_an_explicit_enforce_is_not() {
     assert!(!explicit.would_allow(&write(fuigo_home.join("logs/run.log"))));
 }
 
-/// R-108 (3): the switch's hub roots take the extra roots and `additionalDirectories`: existing absolute directories,
+/// The switch's hub roots take the extra roots and `additionalDirectories`: existing absolute directories,
 /// as the main process takes them.
 #[test]
 fn r108_hub_switch_roots_take_the_extra_roots() {

@@ -714,7 +714,7 @@ fn a_permission_card_is_not_answered_by_input_meant_for_what_was_there_before() 
         for code in [KeyCode::Enter, KeyCode::Down] {
             assert_eq!(selected(&press(&mut agent, code)), None, "{name}");
         }
-        // The cursor is now on the reject row, and a reject is never held (R-325)
+        // The cursor is now on the reject row, and a reject is never held
         assert_eq!(
             selected(&press(&mut agent, KeyCode::Enter)),
             Some("no"),
@@ -945,7 +945,7 @@ fn first_paint_waits_for_the_rows_and_survives_an_unchanged_redraw() {
     assert_eq!(painted_since(&agent), painted);
 }
 
-/// R-319 (1), Fable H1: an Enter that was read while a question was open, and handled after the permission card that
+/// An Enter that was read while a question was open, and handled after the permission card that
 /// replaced it was painted, answers nothing; one read after the reaction time does.
 #[test]
 fn an_enter_read_before_the_card_was_painted_does_not_answer_it() {
@@ -968,7 +968,7 @@ fn an_enter_read_before_the_card_was_painted_does_not_answer_it() {
     );
 }
 
-/// R-319 (1): a key that came before the card was on the screen never answers it, however late it is handled.
+/// A key that came before the card was on the screen never answers it, however late it is handled.
 #[test]
 fn a_key_typed_before_the_card_was_painted_never_answers_it() {
     let mut agent = make_agent();
@@ -996,7 +996,7 @@ fn a_key_typed_before_the_card_was_painted_never_answers_it() {
     );
 }
 
-/// R-319 (1): Reject is never held: Ctrl+C, a reject digit and a double click on a painted reject row work the moment the
+/// Reject is never held: Ctrl+C, a reject digit and a double click on a painted reject row work the moment the
 /// card is up, while the same inputs on an allow row are dropped.
 #[test]
 fn reject_always_works_inside_the_reaction_time() {
@@ -1036,7 +1036,7 @@ fn reject_always_works_inside_the_reaction_time() {
     }
 }
 
-/// R-319 (3), Grok H1: `e`, Backspace, `no` is the message `no`: nothing of it reaches an always-allow pattern.
+/// `e`, Backspace, `no` is the message `no`: nothing of it reaches an always-allow pattern.
 #[test]
 fn a_corrected_message_beginning_with_e_saves_no_pattern() {
     let mut agent = make_agent();
@@ -1086,7 +1086,7 @@ fn minimal_mode_paint_receipts_gate_a_card_like_the_full_screen_ones() {
     assert!(agent.permission_typed_at.is_some(), "dropped as typing");
 }
 
-/// R-325 (a), Astra H1: Alt+2 read before the card was painted but handled after answers nothing, and a modifier never
+/// Alt+2 read before the card was painted but handled after answers nothing, and a modifier never
 /// grants however late it is read. Failed before: the digit handler ignores modifiers and the hold looked at plain text only.
 #[test]
 fn a_modified_digit_read_before_the_card_was_painted_answers_nothing() {
@@ -1110,7 +1110,7 @@ fn a_modified_digit_read_before_the_card_was_painted_answers_nothing() {
     );
 }
 
-/// R-325 (a), Fable H1: Enter answers card 1 and stays down; card 2 never takes the repeats, which arrive every 100 ms
+/// Enter answers card 1 and stays down; card 2 never takes the repeats, which arrive every 100 ms
 /// for two seconds, and only a press after a pause answers it. Failed before: nothing marked the answer, so the first
 /// repeat after the reaction time approved the next card unread.
 #[test]
@@ -1142,7 +1142,7 @@ fn an_enter_held_across_two_cards_never_answers_the_second() {
     );
 }
 
-/// R-325 (a): a key repeat never answers, even long after the card is up. Failed before: only arrival time was looked at.
+/// A key repeat never answers, even long after the card is up. Failed before: only arrival time was looked at.
 #[test]
 fn a_key_repeat_never_answers_a_card() {
     use crossterm::event::KeyEventKind;
@@ -1161,7 +1161,7 @@ fn a_key_repeat_never_answers_a_card() {
     assert_eq!(selected(&press(&mut agent, KeyCode::Enter)), Some("once"));
 }
 
-/// R-325 (c), Astra H3: `e`, Ctrl+U, paste `no`, then Enter saves no pattern: the edits inside the `e` window make it
+/// `e`, Ctrl+U, paste `no`, then Enter saves no pattern: the edits inside the `e` window make it
 /// feedback. Failed before: neither Ctrl+U nor a paste closed the editor, so Enter granted with the pattern `no`.
 #[test]
 fn e_then_ctrl_u_then_a_paste_is_feedback_and_saves_no_pattern() {
@@ -1187,7 +1187,7 @@ fn e_then_ctrl_u_then_a_paste_is_feedback_and_saves_no_pattern() {
     }
 }
 
-/// R-325 (b), Fable M: a card that an overlay covered is not on the screen, so the frames drawn under it prove nothing;
+/// A card that an overlay covered is not on the screen, so the frames drawn under it prove nothing;
 /// once the overlay closes the card needs a new paint and the reaction time. Failed before: only modals and sub-agent
 /// views counted as covering, the stamp of the old paint stayed, and Enter approved at once.
 #[test]
@@ -1207,7 +1207,7 @@ fn a_card_an_overlay_covered_needs_a_new_paint_before_it_is_answered() {
     assert_eq!(selected(&press(&mut agent, KeyCode::Enter)), Some("once"));
 }
 
-/// R-325: Reject is never held. Failed before: an early Enter on a selected reject row was dropped, and a reject digit
+/// Reject is never held. Failed before: an early Enter on a selected reject row was dropped, and a reject digit
 /// typed after text was swallowed by the typing guard.
 #[test]
 fn a_reject_is_never_held_by_paint_or_typing() {

@@ -789,7 +789,7 @@ fn is_dangerous_command_words(words: &[String]) -> bool {
         || matches_command_prefix(&joined, "kill")
         || matches_command_prefix(&joined, "killall")
         || matches_command_prefix(&joined, "git push")
-        // u35 r3 (Astra r2 H7): `git --no-pager push`, `git -C dir push`: the verb past the global options.
+        // u35 r3: `git --no-pager push`, `git -C dir push`: the verb past the global options.
         || crate::permission::exec_risk::git_subcommand(words) == Some("push")
         // u35 t1 (design d2 T11): `fuigo --trust` trusts a folder; only the user decides that.
         || (joined.starts_with("fuigo ") && words[1..].iter().any(|w| is_trust_flag(w)))
@@ -1066,28 +1066,28 @@ struct BashEvaluation {
     /// u35 g6/g7: every command's normalised words, for the inherited-environment check the hub and the manager run with
     /// the request's directory ([`add_inherited_env_finding`]).
     env_reader_segments: Vec<Vec<String>>,
-    /// u35 g7 (Fable r6 Medium): the inherited variable that switched no-grant auto-approval off, for the ask's log.
+    /// u35 g7: the inherited variable that switched no-grant auto-approval off, for the ask's log.
     env_steering: Option<&'static str>,
     /// u35 g11 (owner decision): the shell the runner will run the command in, when it does not read bash syntax
     /// (PowerShell or cmd.exe on Windows; [`unvouched_runner_shell`]). The plain-text gate and the read-only lists judge
     /// bash syntax, so for such a shell no command is approved without a grant.
     unvouched_shell: Option<&'static str>,
-    /// u35 g12 (Astra r11 High): a git command runs in a repository the ambient scan did not read, so whatever its
+    /// u35 g12: a git command runs in a repository the ambient scan did not read, so whatever its
     /// configuration runs is unknown: the command's own git exec option or `GIT_DIR`-style assignment, a `cd` that
     /// leaves the directory uncertain, or a script not decomposed to words that names git.
     unscanned_git: bool,
-    /// u35 g12 (Astra r11 High): the ambient scan found repository configuration that runs a program for this git
+    /// u35 g12: the ambient scan found repository configuration that runs a program for this git
     /// command (`core.fsmonitor`, a driver, an alias, a safe-verb hook, ...), or could not read it (fail closed).
     repository_config_runs: bool,
-    /// u35 g13 (Astra r12 High): a command loads a configuration file the command does not show and which can make it
+    /// u35 g13: a command loads a configuration file the command does not show and which can make it
     /// run a program (`grep --config` reading a repository `.ugrep`, `cargo --config FILE`, `ssh -F FILE`;
     /// [`crate::permission::exec_surface::segment_loads_config_file`]), the repository part of a `SpecialExecSurface`;
-    /// or (Grok r12 High) a routine tool loads such a file of the project by default (`.npmrc`, `.yarnrc.yml`, a Cargo
+    /// or a routine tool loads such a file of the project by default (`.npmrc`, `.yarnrc.yml`, a Cargo
     /// `[alias]`, `.bazelrc`; [`add_tool_config_finding`]).
     loads_config_file: bool,
     /// u35 g14: each command as the project configuration scan reads it ([`add_tool_config_finding`]).
     tool_segments: Vec<crate::permission::safe_forms::ToolSegment>,
-    /// u35 g14 (Astra/Grok r13 High): a configuration tool runs where no scan looked ([`names_hidden_tool`]); like
+    /// u35 g14: a configuration tool runs where no scan looked ([`names_hidden_tool`]); like
     /// `unscanned_git`, it stops only a classifier allow, so a listed reader naming the tool (`rg npm`) is unaffected.
     hidden_tool: bool,
     /// u35 t1 (design d2 §3.3): some directory the command starts in is not in a trusted folder
@@ -1121,7 +1121,7 @@ fn add_inherited_env_finding(evaluation: &mut BashEvaluation, cwd: &std::path::P
     }
 }
 
-/// u35 g11 (Astra r10 High): the directories a bash request's command can run in: the request's directory, and the
+/// u35 g11: the directories a bash request's command can run in: the request's directory, and the
 /// tool's own working directory when it names another (OpenCode bash `workdir`, relative to the request's). Judged as
 /// well as, never instead of, the request's directory, as the hub judges a `workdir`; the last one is where it runs.
 fn bash_run_dirs(
@@ -1137,13 +1137,13 @@ fn bash_run_dirs(
     dirs
 }
 
-/// u35 g13 (Grok r12 High): a routine tool of the command loads a configuration file of the project that can make it
+/// u35 g13: a routine tool of the command loads a configuration file of the project that can make it
 /// run a program (`.npmrc` `onload-script`, `.yarnrc.yml` `yarnPath`, a Cargo `[alias]` for `fmt`, a `.bazelrc`
 /// startup option; [`crate::permission::safe_forms::repository_tool_config_runs`]): repository execution, so no
 /// approval without a grant (the read-only lists, the Auto mode heuristic and model) stands.
 ///
-/// u35 g14 (Astra/Grok r13 High): judged in the folder each command runs in (after `cd`, `cargo -C`, `npm --prefix`,
-/// ...), and for the commands of an opaque shell script too (Fable r13 Low).
+/// u35 g14: judged in the folder each command runs in (after `cd`, `cargo -C`, `npm --prefix`,
+/// ...), and for the commands of an opaque shell script too.
 fn add_tool_config_finding(evaluation: &mut BashEvaluation, dir: &std::path::Path) {
     if crate::permission::safe_forms::repository_tool_config_runs(&evaluation.tool_segments, dir) {
         evaluation.loads_config_file = true;
@@ -1151,7 +1151,7 @@ fn add_tool_config_finding(evaluation: &mut BashEvaluation, dir: &std::path::Pat
 }
 
 /// The ambient git scan's findings: repository config that runs a program (`ExecOrAmbientGit`, a grant floor) and,
-/// u35 g10 (Astra r9 High), the repository's own hooks under a git command that is not a read-only query
+/// u35 g10, the repository's own hooks under a git command that is not a read-only query
 /// (`RepositoryHook`, which switches off only approval without a grant).
 fn add_ambient_git_findings(evaluation: &mut BashEvaluation, risk: AmbientGitRisk) {
     if risk.exec {
@@ -1169,7 +1169,7 @@ fn add_ambient_git_findings(evaluation: &mut BashEvaluation, risk: AmbientGitRis
 
 /// u35 g9: install the shell runner's check for calls approved without a grant ([`child_env_steers`]).
 ///
-/// u35 g11 (Fable/Grok r10 Low): the runner refuses such a call when no check is installed. This crate's tests test
+/// u35 g11: the runner refuses such a call when no check is installed. This crate's tests test
 /// the rule directly and judge nothing at the runner, so they install one that passes every environment.
 pub(crate) fn install_runner_env_judge() {
     #[cfg(not(test))]
@@ -1211,7 +1211,7 @@ pub(crate) fn env_steering_of(command: &str, dir: &std::path::Path) -> Option<&'
 
 /// u35 g8: the inherited environment steers and no grant covers every segment, so the read-only lists do not approve.
 /// u35 g11 (owner decision): the same when the runner's shell does not read bash syntax ([`unvouched_runner_shell`]).
-/// u35 g13 (Grok r12 High): the same when a program loads a configuration file that can make it run a program
+/// u35 g13: the same when a program loads a configuration file that can make it run a program
 /// ([`BashEvaluation::loads_config_file`]).
 ///
 /// u35 t1 (design d2 D3): a configuration file a program loads no longer switches it off in a trusted folder (its
@@ -1291,7 +1291,7 @@ fn shell_switches_off_auto(evaluation: Option<&BashEvaluation>) -> bool {
     })
 }
 
-/// u35 g12 (Astra r11 High): why Fuigo knows content the repository controls runs for a command
+/// u35 g12: why Fuigo knows content the repository controls runs for a command
 /// ([`repository_execution`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RepositoryExecution {
@@ -1302,7 +1302,7 @@ enum RepositoryExecution {
     GitHooks,
     /// A git command runs in a repository the ambient scan did not read.
     UnscannedGit,
-    /// u35 g13 (Astra r12 High): a program loads a configuration file that can make it run a program
+    /// u35 g13: a program loads a configuration file that can make it run a program
     /// ([`BashEvaluation::loads_config_file`]).
     ConfigFile,
     /// The inherited environment chooses which program runs or what it loads (`InheritedEnvironment`): a `PATH` entry
@@ -1310,13 +1310,13 @@ enum RepositoryExecution {
     Environment,
 }
 
-/// u35 g12 (Astra r11 High; lead decision): the repository-controlled execution Fuigo detected for this command, if
+/// u35 g12 (lead decision): the repository-controlled execution Fuigo detected for this command, if
 /// any. Every finding is placed on one side by an exhaustive match: those that say content the repository (or the
 /// environment) controls will run, and those about the command's own text, which the Auto mode model reads and judges
 /// (an opaque or rich script, a write, a destructive command). `ExecOrAmbientGit` is both kinds (an execution
 /// callback in the command's text, or the repository's git configuration), so its repository part is recorded apart
 /// by the ambient scan ([`BashEvaluation::repository_config_runs`], [`BashEvaluation::unscanned_git`]). So is
-/// `SpecialExecSurface` (u35 g13, Astra r12 High): its repository part, a configuration file a program loads, is
+/// `SpecialExecSurface` (u35 g13): its repository part, a configuration file a program loads, is
 /// [`BashEvaluation::loads_config_file`].
 fn repository_execution(evaluation: &BashEvaluation) -> Option<RepositoryExecution> {
     use ClassifierSecurityFinding as F;
@@ -1355,7 +1355,7 @@ fn repository_execution(evaluation: &BashEvaluation) -> Option<RepositoryExecuti
         })
 }
 
-/// u35 g14 (Astra/Grok r13 High): a segment names a configuration tool ([`crate::permission::safe_forms::is_config_tool`])
+/// u35 g14: a segment names a configuration tool ([`crate::permission::safe_forms::is_config_tool`])
 /// as a word but is not that tool's own pinned command, so the tool may run where the configuration scan did not look
 /// (`taskset -c 0 npm ls`, `find . -execdir cargo fmt ;`, an `env -S` the normaliser cannot pin). Fail closed on the
 /// word rather than model each wrapper. A `cd` and a listed reader (`which cargo`, `rg npm`) never run their operands;
@@ -1393,7 +1393,7 @@ fn tool_segment_of(
 }
 
 /// u35 g14: the configuration findings of a script the parser could not decompose: a configuration-loading option
-/// anywhere in it (Grok r13 Low), and a configuration tool named in it.
+/// anywhere in it, and a configuration tool named in it.
 fn unparseable_config_findings(cmd: &str) -> (bool, bool) {
     let hidden_tool = crate::permission::exec_surface::split_script_text(&[cmd.to_owned()])
         .iter()
@@ -1405,7 +1405,7 @@ fn unparseable_config_findings(cmd: &str) -> (bool, bool) {
     )
 }
 
-/// u35 g11 (Grok r10 Medium), u35 g12 (Astra r11 High; lead decision): a classifier allow is approval without a grant.
+/// u35 g11, u35 g12 (lead decision): a classifier allow is approval without a grant.
 /// When Fuigo detected that content the repository controls runs for this command ([`repository_execution`]: its git
 /// configuration or hooks, a repository it could not scan, an environment that steers what runs), unless a grant
 /// covers it in full the user is asked. Otherwise the model's allow stands: in Auto mode the model judges the commands
@@ -1425,7 +1425,7 @@ fn classifier_allow_needs_user(evaluation: Option<&BashEvaluation>) -> bool {
     })
 }
 
-/// u35 g8 (Fable r7 Medium): the prompt for a command asked about because of the environment names the variable, so a
+/// u35 g8: the prompt for a command asked about because of the environment names the variable, so a
 /// user can tell why `git status` started asking (`GIT_ASKPASS` from an editor terminal, `LESSOPEN` from a stock
 /// `~/.bashrc`).
 fn with_env_steering_note(update: &acp::ToolCallUpdate, var: Option<&str>) -> acp::ToolCallUpdate {
@@ -1717,7 +1717,7 @@ fn evaluate_bash(cmd: &str, state: &PermissionState, honor_safe_lists: bool) -> 
         let mut loads_config_file = false;
         let mut tool_segments = Vec::new();
         let mut hidden_tool = false;
-        // u35 g14 (Grok r13 High): a recovered `gh` command (`out=$(gh pr view 1)`) is scanned like a git command; a
+        // u35 g14: a recovered `gh` command (`out=$(gh pr view 1)`) is scanned like a git command; a
         // `gh` word in no recovered `gh` command runs where no scan looked.
         let mut gh_planned = false;
         let mut hidden_gh = false;
@@ -1803,7 +1803,7 @@ fn evaluate_bash(cmd: &str, state: &PermissionState, honor_safe_lists: bool) -> 
     // u35 r3: segments that ask only because the script is not plain text (the read-only list would cover them).
     let mut gated_segments: Vec<String> = Vec::new();
     let mut via_session_grant = false;
-    // u35 g10 (Astra/Grok r9 High): "fully granted" is proved, never assumed. It holds only when some segment matched a
+    // u35 g10: "fully granted" is proved, never assumed. It holds only when some segment matched a
     // grant and no segment that starts a program (a setup one included: `sleep` is a program; the builtin `cd` is
     // not) went without one, so a call made only of setup segments, or a granted command plus an ungranted `sleep`,
     // is approved without a grant.
@@ -1811,7 +1811,7 @@ fn evaluate_bash(cmd: &str, state: &PermissionState, honor_safe_lists: bool) -> 
     let mut ungranted_segment = false;
     let mut exec_risk = false;
     let mut has_git_command = false;
-    // u35 g13 (Astra r12 High): git named by a segment the ambient scan does not model as a git command.
+    // u35 g13: git named by a segment the ambient scan does not model as a git command.
     let mut hidden_git = false;
     let mut loads_config_file = false;
     let mut tool_segments = Vec::new();
@@ -1849,13 +1849,13 @@ fn evaluate_bash(cmd: &str, state: &PermissionState, honor_safe_lists: bool) -> 
             exec_risk = true;
             assessment.insert(Finding::ExecOrAmbientGit);
         }
-        // u35 g14 (Grok r13 High): `gh` runs git in its directory (`gh status`, `gh pr checkout`), so the ambient scan
+        // u35 g14: `gh` runs git in its directory (`gh status`, `gh pr checkout`), so the ambient scan
         // reads the repository there as for a git command.
         let gh_command = crate::permission::exec_risk::is_planned_gh_segment(raw_words);
         if facts.has_git || gh_command {
             has_git_command = true;
         }
-        // u35 g13 (Astra r12 High), g14 (Fable r13 H1, Astra r13 H3): a segment that names git (or `gh`) but is not a
+        // u35 g13, g14: a segment that names git (or `gh`) but is not a
         // git command the ambient scan models runs git where no scan looked: a wrapper the normaliser cannot peel, one
         // that changes directory (`env -C dir git status`), a launcher (`time`, `caffeinate`, `taskset`), or a program
         // that runs another (`sudo`, `xargs`, `find -exec`, `sh -c`). Fail closed on ANY such word rather than model
@@ -2136,7 +2136,7 @@ pub(crate) fn peer_bash_denial(
 }
 
 /// [`protected_target`] for a hub-routed call, which has no session grants: the bash command is classified against
-/// empty state, which only decides the protected floor here (P173). R-145: plus [`session_fence`] from `cwd` (the
+/// empty state, which only decides the protected floor here (P173). plus [`session_fence`] from `cwd` (the
 /// directory this pass judges) and the persistent shell's directory, with the session's own folder from `session_cwd`.
 pub(crate) fn hub_protected_target(
     access: &AccessKind,
@@ -2148,7 +2148,7 @@ pub(crate) fn hub_protected_target(
         AccessKind::Bash(cmd) => Some(evaluate_bash(cmd, &PermissionState::default(), true)),
         _ => None,
     };
-    // R-147(1): the fence first, so a command that also hits an older reason (`permission.toml`, a container dir) is
+    // The fence first, so a command that also hits an older reason (`permission.toml`, a container dir) is
     // still refused as a fence hit under hub `alwaysAllow`, as on the local manager.
     let run_dirs: Vec<std::path::PathBuf> = std::iter::once(cwd)
         .chain(shell_cwd)
@@ -2204,7 +2204,7 @@ pub(crate) fn hub_default_prompt(
         causes: Vec::new(),
     };
     match access {
-        // u35 g8 (Astra r7): the program Fuigo's grep tool runs is chosen by the environment
+        // u35 g8: the program Fuigo's grep tool runs is chosen by the environment
         AccessKind::Grep { .. }
             if crate::permission::exec_risk::grep_tool_env_steers(cwd).is_some() =>
         {
@@ -2410,7 +2410,7 @@ impl PermissionHandle {
                 let effects = s1_effects(cmd, &exec_dir, guard.home().as_deref());
                 guard.evaluate(&effects, true)
             }
-            // R-56(d): judged on the path each tool opens (one resolver, shared with the hub).
+            // Judged on the path each tool opens (one resolver, shared with the hub).
             _ => {
                 let display_cwd = request
                     .path_context
@@ -2447,7 +2447,7 @@ impl PermissionHandle {
         }
     }
 
-    /// W-SEC-20 (R-27, R-43): `Some(reason)` when the request reads, searches or edits a process's private files, in
+    /// W-SEC-20: `Some(reason)` when the request reads, searches or edits a process's private files, in
     /// any spelling, or names a target that cannot be resolved. Needs no policy.
     async fn process_private_denial_for(&self, request: &PermissionRequest) -> Option<String> {
         use crate::permission::gate_preflight::{
@@ -2855,7 +2855,7 @@ impl PermissionHandle {
                 event: None,
             };
         }
-        // W-SEC-20 (R-43): a process's private files are not files a tool opens; refused before every approving path
+        // W-SEC-20: a process's private files are not files a tool opens; refused before every approving path
         // (allow-all, yolo, auto, grants, rules, the classifier), whatever the mode.
         if let Some(reason) = self.process_private_denial_for(&request).await {
             return PermissionResolution {
@@ -3141,7 +3141,7 @@ impl NoGrantFacts {
 /// prompt), a hook, yolo, a policy allow and sandbox auto-allow give `false`. Not an allow: `true` (the call does not
 /// run).
 ///
-/// u35 g10 (Astra/Grok r9 High): the reason is matched exhaustively with no wildcard, so a new reason must say which
+/// u35 g10: the reason is matched exhaustively with no wildcard, so a new reason must say which
 /// side it is on; a reason Fuigo does not know (or none) is `true`.
 pub(crate) fn approved_without_grant(
     decision: &Decision,
@@ -3567,7 +3567,7 @@ fn spawn_permission_manager_with_pin(
     yolo_pin: Option<&'static str>,
     hub_permission: Option<Arc<dyn crate::permission::PermissionHookTransport>>,
 ) -> (PermissionHandle, mpsc::UnboundedReceiver<PermissionEvent>) {
-    // u35 g9 (Fable r8 Low): the shell runner's check for calls approved without a grant is installed before this
+    // u35 g9: the shell runner's check for calls approved without a grant is installed before this
     // manager approves anything, not on the first Bash evaluation.
     install_runner_env_judge();
     install_runner_trust_judge();
@@ -3852,7 +3852,7 @@ fn spawn_permission_manager_with_pin(
                         // file as a Read; the prompt names every file.
                         let read_targets = read_targets
                             .filter(|targets| patch_targets.is_none() && !targets.paths.is_empty());
-                        // A single-path read already names its file (Astra r2: every other read lists its files).
+                        // A single-path read already names its file (every other read lists its files).
                         let read_names_its_file =
                             |targets: &crate::permission::types::ReadTargets| matches!(&access, AccessKind::Read(Some(path)) if targets.paths == [path.clone()]);
                         let tool_call_update = match (&patch_targets, &read_targets) {
@@ -4027,7 +4027,7 @@ fn spawn_permission_manager_with_pin(
                         let mut bash_trust: Option<crate::folder_trust::CommandTrust> = None;
                         let bash_evaluation = match &access {
                             AccessKind::Bash(cmd) => {
-                                // u35 g11 (Astra r10 High): every directory the command can run in, the tool's own
+                                // u35 g11: every directory the command can run in, the tool's own
                                 // working directory (OpenCode bash `workdir`) included, gets every repository check.
                                 let mut run_dirs = bash_run_dirs(request_cwd, exec_cwd.as_deref());
                                 // Audit S3-F2: a persistent shell starts the command in the directory it has moved to.
@@ -4051,7 +4051,7 @@ fn spawn_permission_manager_with_pin(
                                 bash_trust = Some(trust);
                                 let mut evaluation = evaluate_bash(cmd, &state, true);
                                 evaluation.untrusted_folder = !folder_trusted;
-                                // u35 g7 (Astra/Grok r6): an inherited environment that can steer what runs (`PATH`
+                                // u35 g7: an inherited environment that can steer what runs (`PATH`
                                 // not clean, `LD_PRELOAD`, `GIT_*`, ...), judged before the ambient scan runs any git.
                                 for dir in &run_dirs {
                                     add_inherited_env_finding(&mut evaluation, dir);
@@ -4194,7 +4194,7 @@ fn spawn_permission_manager_with_pin(
                                 targets,
                                 request_cwd,
                             ),
-                            // No policy: nothing to judge, so no filesystem work in the actor (Astra r2).
+                            // No policy: nothing to judge, so no filesystem work in the actor.
                             (None, Some(targets)) if compiled_policy.is_some() => {
                                 // Each file in every spelling of the file the tool opens.
                                 let display_cwd = path_context
@@ -4322,7 +4322,7 @@ fn spawn_permission_manager_with_pin(
 
                         // S1 (1.0.47): after the deny rules and the launch-policy refusal, before every approving path.
                         // Refused where base had no prompt path for this command: dontAsk; `alwaysAllow`, where nobody
-                        // may be there to answer (Fable r3 M12); and bypass on a client that is not a recognised Fuigo
+                        // may be there to answer; and bypass on a client that is not a recognised Fuigo
                         // client and did not declare `fuigo/permissionPrompts` (headless, DS-04). In Default and Auto
                         // such a client gets the prompt exactly as base sends it every other prompt.
                         // W-SEC-05: a strict change is refused in every mode, client and policy.
@@ -4484,7 +4484,7 @@ fn spawn_permission_manager_with_pin(
                             use crate::permission::auto_mode::{
                                 AutoFastPath, access_requires_user_interaction, auto_mode_fast_path,
                             };
-                            // u35 g12 (Astra r11 High): the program Fuigo's grep tool runs is chosen by the
+                            // u35 g12: the program Fuigo's grep tool runs is chosen by the
                             // environment (`RG_BIN_PATH`, `RUNFILES_DIR` in the project): asked about, as in Ask mode,
                             // never fast-path allowed.
                             let grep_tool_steered = matches!(&access, AccessKind::Grep { .. })
@@ -4897,7 +4897,7 @@ fn spawn_permission_manager_with_pin(
                             AccessKind::WebSearch(_) => {
                                 Some((Decision::Allow, reasons::SAFE_COMMAND))
                             }
-                            // u35 g8 (Astra r7): the program Fuigo's grep tool runs is chosen by the environment
+                            // u35 g8: the program Fuigo's grep tool runs is chosen by the environment
                             AccessKind::Grep { .. }
                                 if crate::permission::exec_risk::grep_tool_env_steers(
                                     request_cwd,

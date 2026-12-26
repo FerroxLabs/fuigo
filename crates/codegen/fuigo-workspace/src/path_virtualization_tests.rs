@@ -463,3 +463,63 @@ fn mount_error_is_returned() {
         .expect_err("mount failure must surface");
     assert!(err.0.contains("fuse down"));
 }
+
+#[test]
+fn inbound_leaves_camel_case_and_plain_content_keys_alone() {
+    let v = mapping();
+    let out = v.rewrite_json_inbound(json!({
+        "filePath": "/workspace/a.txt",
+        "content": "cd /workspace && make",
+        "oldString": "/workspace/x",
+        "newString": "/workspace/y",
+    }));
+    assert_eq!(out["filePath"], "/workspace/conv-abc/a.txt");
+    assert_eq!(out["content"], "cd /workspace && make");
+    assert_eq!(out["oldString"], "/workspace/x");
+    assert_eq!(out["newString"], "/workspace/y");
+}
+
+#[test]
+fn inbound_clips_a_walk_out_past_a_token_break() {
+    let v = mapping();
+    assert_eq!(
+        v.rewrite_text_inbound("cat /workspace/a@b/../../other-conv/secret"),
+        "cat /workspace/conv-abc",
+        "a `..` after `@` still walks out of the session root"
+    );
+    assert_eq!(
+        v.rewrite_text_inbound("ls /workspace/node_modules/@scope/pkg"),
+        "ls /workspace/conv-abc/node_modules/@scope/pkg",
+        "an `@` that stays inside is mapped as before"
+    );
+    let out = v.rewrite_json_inbound(json!({
+        "path": "/workspace/a b/../../other-conv/x",
+        "command": "/workspace/bin/x --out /tmp/../y",
+        "script": "cd /workspace && make",
+        "cmd": "/workspace/bin/x --cfg ../../../../y",
+    }));
+    assert_eq!(
+        out["path"], "/workspace/conv-abc",
+        "a path value with a space is read whole"
+    );
+    assert_eq!(
+        out["command"], "/workspace/conv-abc/bin/x --out /tmp/../y",
+        "a command that stays inside keeps its words"
+    );
+    assert_eq!(out["script"], "cd /workspace/conv-abc && make");
+    assert_eq!(
+        out["cmd"], "/workspace/conv-abc/bin/x --cfg ../../../../y",
+        "a relative walk in a later word never replaces the command"
+    );
+}
+
+#[test]
+fn inbound_keeps_a_command_list_that_starts_with_a_path() {
+    let out = mapping().rewrite_json_inbound(json!({
+        "command": ["/workspace/bin/x --cfg ../../../../y"],
+    }));
+    assert_eq!(
+        out["command"][0],
+        "/workspace/conv-abc/bin/x --cfg ../../../../y"
+    );
+}

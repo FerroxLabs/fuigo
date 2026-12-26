@@ -311,7 +311,8 @@ async fn human_non_slash_runs_dynamic_preparation_but_model_non_slash_does_not()
             );
             assert_eq!(
                 after_human.workflow_discovery - before.workflow_discovery,
-                2
+                1,
+                "only the model-facing listing may scan for a non-slash prompt"
             );
             assert!(actor.goal_plan_reconciled.load(Ordering::Relaxed));
 

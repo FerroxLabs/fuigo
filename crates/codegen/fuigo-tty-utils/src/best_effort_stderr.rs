@@ -247,7 +247,7 @@ macro_rules! cli_eprint {
 mod tests {
     use super::*;
 
-    /// P181 (Grok round): diagnostics are display text, so an escape sequence in an interpolated name never reaches fd 2.
+    /// P181: diagnostics are display text, so an escape sequence in an interpolated name never reaches fd 2.
     #[test]
     fn diagnostics_are_scrubbed_before_they_are_written() {
         let mut buf = Vec::new();
@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(w.0, vec![b"\x1b[0mfuigo: blocked\n".to_vec()]);
     }
 
-    /// P181 (Grok r3): Fuigo's own lines start with a trusted reset when the stream is a terminal, and the model's
+    /// P181: Fuigo's own lines start with a trusted reset when the stream is a terminal, and the model's
     /// restyling bytes cannot follow it; the reset is not written for a pipe or file.
     #[test]
     fn fuigo_lines_start_with_a_reset_on_a_terminal_only() {
@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(buf, b"a [2Jb\n");
     }
 
-    /// P181 (Grok r3, L4): the unfiltered writer has one caller in the workspace, the literal macro.
+    /// P181 (L4): the unfiltered writer has one caller in the workspace, the literal macro.
     #[test]
     fn the_unfiltered_literal_writer_is_called_only_by_its_macro() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

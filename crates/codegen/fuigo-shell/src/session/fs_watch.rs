@@ -618,12 +618,21 @@ impl ClientNotify {
         let session_id = &self.session_id;
         let cwd = &self.cwd;
 
-        let (index_res, build_elapsed_ms) =
-            crate::timed!({ FileIndex::from_walk_with_options(cwd, WalkOptions::default()) });
+        let root = cwd.clone();
+        let (index_res, build_elapsed_ms) = crate::timed!({
+            tokio::task::spawn_blocking(move || {
+                FileIndex::from_walk_with_options(&root, WalkOptions::default())
+            })
+            .await
+        });
         let index = match index_res {
-            Ok(idx) => idx,
-            Err(e) => {
+            Ok(Ok(idx)) => idx,
+            Ok(Err(e)) => {
                 tracing::warn!("failed to build file index for {:?}: {:?}", cwd, e);
+                return;
+            }
+            Err(join_err) => {
+                tracing::warn!("file index task for {:?} failed: {:?}", cwd, join_err);
                 return;
             }
         };
@@ -1265,6 +1274,27 @@ mod tests {
     use super::*;
     use fuigo_workspace::file_system::FileIndexDelta;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    // fs_watch.rs test: writes into a scratch tempdir, not a session folder.
+    #[allow(clippy::disallowed_methods)]
+    async fn initial_file_index_leaves_the_worker_free_while_walking() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "").unwrap();
+        let (gateway, mut rx) = crate::test_support::lsp_runtime::test_gateway_with_receiver();
+        let client = ClientNotify {
+            gateway,
+            session_id: "s".into(),
+            cwd: dir.path().to_path_buf(),
+            mode: ClientFsMode::Index,
+        };
+        let ((), sent_before_sibling_ran) = tokio::join!(client.send_initial_file_index(), async {
+            rx.try_recv().is_ok()
+        });
+        assert!(!sent_before_sibling_ran, "the walk ran on the async worker");
+        assert!(rx.try_recv().is_ok(), "the index was not sent");
+        assert!(rx.try_recv().is_err(), "one chunk expected");
+    }
 
     #[test]
     fn fs_event_to_delta_create() {

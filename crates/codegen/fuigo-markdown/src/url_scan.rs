@@ -1,5 +1,6 @@
 //! Plain-URL detection over rendered display ratatui Lines.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use linkify::{LinkFinder, LinkKind};
@@ -33,6 +34,15 @@ pub(crate) fn detect_plain_urls_with_offset(
 ) -> (Vec<HyperlinkTarget>, u32) {
     let mut result = Vec::new();
     let mut current_id = next_id;
+    // Taken columns per scanned line, so each URL is checked against its own line's targets rather than the document's
+    let scanned = line_index_offset..line_index_offset + lines.len();
+    let mut taken: HashMap<usize, Vec<Range<usize>>> = HashMap::new();
+    for h in existing.iter().filter(|h| scanned.contains(&h.line_index)) {
+        taken
+            .entry(h.line_index)
+            .or_default()
+            .push(h.column_range.clone());
+    }
 
     for (i, line) in lines.iter().enumerate() {
         let line_index = line_index_offset + i;
@@ -46,13 +56,13 @@ pub(crate) fn detect_plain_urls_with_offset(
                 col_start + unicode_display_width(line_text.get(range.clone()).unwrap_or(""));
 
             // Dedup: skip if any existing or already-added target overlaps on the same line
-            let overlaps = existing.iter().chain(result.iter()).any(|h| {
-                h.line_index == line_index
-                    && col_start < h.column_range.end
-                    && h.column_range.start < col_end
-            });
+            let line_taken = taken.entry(line_index).or_default();
+            let overlaps = line_taken
+                .iter()
+                .any(|r| col_start < r.end && r.start < col_end);
 
             if !overlaps {
+                line_taken.push(col_start..col_end);
                 result.push(HyperlinkTarget {
                     line_index,
                     column_range: col_start..col_end,

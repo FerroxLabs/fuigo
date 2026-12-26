@@ -230,7 +230,7 @@ pub(crate) fn load_mcp_servers_with_oauth(
             }
         };
         config.expand_strings(sub);
-        // P136 (Astra r3 #2): OAuth settings only for a definition that is itself started (enabled, set up). A disabled
+        // P136: OAuth settings only for a definition that is itself started (enabled, set up). A disabled
         // one gives no evidence of where its secret may go, so a same-named server elsewhere must not find them.
         if let Some(acp_server) = config.to_acp_mcp_server(name.clone()) {
             if let Some(oauth) = config.oauth_config() {
@@ -266,7 +266,7 @@ fn effective_and_user_layer() -> (TomlValue, TomlValue) {
 }
 
 /// MC-03: where a global (effective) `[mcp_servers.<name>]` comes from. The user's key when the user's own layer has
-/// a table for that name (a managed or campaign layer patching it does not make it uncovered, Fable r2 M3); else the
+/// a table for that name (a managed or campaign layer patching it does not make it uncovered); else the
 /// campaign key when a campaign added it; else none (managed, system or requirements: admin-owned, uncovered).
 fn global_toml_origin(
     name: &str,
@@ -1113,7 +1113,7 @@ pub async fn save_mcp_server_enabled_in(
     let mut modified = Vec::new();
 
     // Review C7-02: turning a campaign-added stdio server on is the user's approval of the command they were SHOWN
-    // (`Set`); this function never derives it from what is on disk now (Grok r2 A3: a later read may see an edit made
+    // (`Set`); this function never derives it from what is on disk now (a later read may see an edit made
     // meanwhile). Turning a server off withdraws it (`Clear`); a delayed re-save keeps it (`Keep`).
     // MC-03 (Grok High): the `mcpdef.v1` digest of the definition the user was shown (from the same read as the v3
     // fingerprint, which omits env) is approved BEFORE the enable is written: a campaign server dropped before the gate
@@ -1150,14 +1150,14 @@ pub async fn save_mcp_server_enabled_in(
     {
         Ok(true) => modified.push(user_path),
         Ok(false) => {}
-        // R-115 (2): in a confined session a write denial on config.toml keeps the enable for this process
+        // In a confined session a write denial on config.toml keeps the enable for this process
         Err(error) if enabled && sandbox_denied_write(&error) => {
             tracing::warn!(server = server_name, %error, "MCP enable not saved (sandbox); kept for this session");
             session_enabled().insert(server_name.to_owned());
             if let CampaignApproval::Set(fingerprint, _) = for_session {
                 session_campaign_approvals().insert(server_name.to_owned(), fingerprint);
             }
-            // to the caller's notice scope: the session's notice UI or the CLI's stderr (R-123 (3))
+            // to the caller's notice scope: the session's notice UI or the CLI's stderr
             fuigo_config::mcp_bearer_file::record_note(format!(
                 "MCP server `{}`: {}",
                 fuigo_config::config_override::tidy_note_text(server_name, 64),
@@ -1191,7 +1191,7 @@ pub async fn save_mcp_server_enabled_in(
     Ok(modified)
 }
 
-/// [`save_mcp_server_enabled_in`] for the CLI (R-123 (3)): with no session to show a notice in, its notes (a
+/// [`save_mcp_server_enabled_in`] for the CLI: with no session to show a notice in, its notes (a
 /// sandbox-denied save's "approved for this session; not saved") go to stderr.
 pub async fn save_mcp_server_enabled_cli(
     server_name: &str,
@@ -1216,7 +1216,7 @@ pub async fn save_mcp_server_enabled_cli(
 
 type SessionMap<T> = std::sync::MutexGuard<'static, T>;
 
-/// Servers enabled for this process only, because the sandbox denied saving the enable (R-115 (2)).
+/// Servers enabled for this process only, because the sandbox denied saving the enable.
 fn session_enabled() -> SessionMap<std::collections::BTreeSet<String>> {
     static SET: std::sync::Mutex<std::collections::BTreeSet<String>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -1235,7 +1235,7 @@ pub(super) fn sandbox_denied_write(error: &anyhow::Error) -> bool {
     fuigo_sandbox::requested_confinement_profile().is_some() && denied_write(error)
 }
 
-/// R-130 (4), Fable R3 M5: judged on the first io error's kind (EACCES and EPERM are `PermissionDenied`); the OS text
+/// Judged on the first io error's kind (EACCES and EPERM are `PermissionDenied`); the OS text
 /// only when the chain carries no io error.
 fn denied_write(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind;
@@ -1263,13 +1263,13 @@ fn denial_text(text: &str) -> bool {
     .any(|denied| text.contains(denied))
 }
 
-/// What turning a server on or off does to its campaign approval (review C7-02, Grok r2 A3).
+/// What turning a server on or off does to its campaign approval (review C7-02).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CampaignApproval {
     /// Leave a stored approval as it is.
     Keep,
     /// Record this [`campaign_stdio_fingerprint`]: the one of the command the user was shown. The second field is the
-    /// `mcpdef.v1` digest of that same definition, approved for the MC-03 gate too (review Fable M3).
+    /// `mcpdef.v1` digest of that same definition, approved for the MC-03 gate too.
     Set(String, String),
     /// Withdraw a stored approval.
     Clear,
@@ -1301,7 +1301,7 @@ pub fn campaign_approval_shown(
     (CampaignApproval::Set(fingerprint, digest), notice)
 }
 
-/// MC-03 (Grok r2 A3): a campaign-added stdio server the user has not approved is dropped before the launch gate (the
+/// MC-03: a campaign-added stdio server the user has not approved is dropped before the launch gate (the
 /// C7-02 hold), so the gate never sees it. Record its definition as first seen (only where its key is missing), so an
 /// approval later recorded for a DIFFERENT command cannot make that command a silent first sight.
 fn record_held_campaign_definitions(
@@ -1327,7 +1327,7 @@ fn record_held_campaign_definitions(
             continue;
         };
         let digest = super::mcp_approvals::mcpdef_v1_config(&resolved);
-        // Grok M2: a failure is visible. Enabling approves the shown digest itself (`save_mcp_server_enabled_in`), so a
+        // A failure is visible. Enabling approves the shown digest itself (`save_mcp_server_enabled_in`), so a
         // missed record cannot make a later command a silent first sight through the enable path.
         match super::mcp_approvals::record_first_seen_at(&store, &origin.key(name), &digest) {
             Ok(super::mcp_approvals::FirstSeen::Unavailable(e)) => {
@@ -1609,7 +1609,7 @@ pub async fn save_mcp_server_config_at(
     Ok(())
 }
 
-/// MC-03 (review Astra M1): stamp the live object of a definition just saved to the user's config.toml (`mcp/upsert`)
+/// MC-03: stamp the live object of a definition just saved to the user's config.toml (`mcp/upsert`)
 /// with the key and digest that save recorded, and that definition's OAuth, so the gate judges it like the next
 /// session's read of the file.
 pub(crate) fn stamp_saved_user_definition(
@@ -2271,7 +2271,7 @@ pub(crate) fn load_claude_json_mcp_servers_as_configs_unfiltered(
 }
 
 /// The servers of `~/.claude.json` as `(user-level, this project's)`, bypassing the import-marker gate.
-/// Used by the `/import-claude` scanner, which stores the two in different scopes (audit S7-F11).
+/// Used by the `/import-claude` scanner, which stores the two in different scopes.
 pub(crate) fn load_claude_json_mcp_servers_split_unfiltered(
     cwd: &std::path::Path,
 ) -> (
@@ -2737,7 +2737,7 @@ pub(crate) fn load_mcp_server_problems_with_project(
 pub fn disabled_mcp_server_names(cwd: &std::path::Path) -> std::collections::HashSet<String> {
     let approvals = user_campaign_mcp_approvals();
     let preferences = load_mcp_preferences().file();
-    // R-115 (2): a session-only enable lifts only the disable, never the campaign-approval hold
+    // A session-only enable lifts only the disable, never the campaign-approval hold
     let session = session_enabled().clone();
     let mut disabled: std::collections::HashSet<String> = load_all_mcp_configs(cwd)
         .into_iter()
@@ -3007,7 +3007,7 @@ impl HeldMcpDefinition {
     }
 
     /// The held definition's full `mcpdef.v1` digest: what an approval of this shown definition names (`_fuigo/mcp/toggle`
-    /// `digest`), so a definition that changed again after it was shown is not approved (review Astra confirm H1).
+    /// `digest`), so a definition that changed again after it was shown is not approved.
     pub fn digest(&self) -> &str {
         &self.digest
     }
@@ -3895,7 +3895,7 @@ expose_image_base64 = true
         assert!(config.mcp_servers.contains_key("test_server"));
     }
 
-    /// audit S7-F11: the split loader keeps user-level and per-project servers apart.
+    /// The split loader keeps user-level and per-project servers apart.
     #[test]
     fn split_claude_json_servers_keeps_user_and_project_apart() {
         let dir = tempfile::tempdir().unwrap();
@@ -4338,7 +4338,7 @@ enabled = false
         assert!(load_mcp_json_servers_as_configs_unfiltered(&repo).contains_key("m4-inside"));
     }
 
-    /// Astra/Grok r4: every other project MCP route (the `acp::McpServer` loaders feeding live server assembly, the
+    /// Every other project MCP route (the `acp::McpServer` loaders feeding live server assembly, the
     /// origins map, the folder-trust name scan) holds project `.mcp.json` and `.cursor/mcp.json` to the repository;
     /// an in-repository link still loads.
     #[cfg(unix)]

@@ -86,7 +86,14 @@ impl WebSearchClient {
         let _ = alpha_test_key;
         let key = crate::util::shared_http::cache_key("web_search", &headers);
         let http = crate::util::shared_http::cached_client(key, || {
-            fuigo_extra_ca::build_reqwest_client(|builder| builder.default_headers(headers.clone()))
+            fuigo_extra_ca::build_reqwest_client(|builder| {
+                builder
+                    .default_headers(headers.clone())
+                    // A search that never connects must not hold the turn. The total bound is wide: nothing arrives
+                    // until the model has finished searching and writing, which a reasoning model can take minutes on.
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(300))
+            })
         })
         .map_err(|e| {
             fuigo_tool_runtime::ToolError::execution(
@@ -239,6 +246,84 @@ impl WebSearchClient {
             sent_bearer,
         );
     }
+    /// One search on the wire: at most [`MAX_CONCURRENT_SEARCHES`] at once in this process, the rest wait their turn;
+    /// a busy host (429/503) is asked again after its `retry-after` (or a short backoff), at most
+    /// [`MAX_BUSY_RETRIES`] more times, and the wait does not hold a slot.
+    async fn fetch(
+        &self,
+        query: &str,
+        allowed_domains: Option<Vec<String>>,
+    ) -> Result<rs::Response, fuigo_tool_runtime::ToolError> {
+        let (allowed, excluded) = self.resolve_filters(allowed_domains);
+        let request = self.build_request_json(query, allowed, excluded)?;
+        let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
+        let exec_err = |msg: String| {
+            fuigo_tool_runtime::ToolError::execution(
+                fuigo_tool_protocol::ToolId::new("web_search").expect("valid"),
+                msg,
+            )
+        };
+        let mut retries = 0;
+        loop {
+            let pause = {
+                let _slot = SEARCH_SLOTS
+                    .acquire()
+                    .await
+                    .expect("the gate is never closed");
+                let sent_bearer = self.current_bearer(&url).await.ok_or_else(|| {
+                    fuigo_tool_runtime::ToolError::unauthorized(
+                        "No credential is available for the configured web search endpoint",
+                    )
+                })?;
+                self.check_open_before_send()?;
+                let req = self
+                    .http
+                    .post(&url)
+                    .json(&request)
+                    .header(AUTHORIZATION, format!("Bearer {sent_bearer}"));
+                let response = fuigo_extra_ca::dispatch::send(req)
+                    .await
+                    .map_err(|e| exec_err(format!("HTTP request failed: {e}")))?;
+                let status = response.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    self.record_401_attribution(Some(&sent_bearer));
+                    let body = response
+                        .text()
+                        .await
+                        .unwrap_or_else(|_| "Failed to read error body".to_string());
+                    return Err(fuigo_tool_runtime::ToolError::unauthorized(format!(
+                        "Responses API returned 401 Unauthorized: {body}"
+                    ))
+                    .with_details(serde_json::json!({
+                        "tool_id": "web_search",
+                        "status": 401,
+                    })));
+                }
+                if status.is_success() {
+                    let bytes = response
+                        .bytes()
+                        .await
+                        .map_err(|e| exec_err(format!("Failed to read response body: {e}")))?;
+                    return parse_response(&bytes)
+                        .map_err(|e| exec_err(format!("Failed to parse response: {e}")));
+                }
+                let busy = matches!(status.as_u16(), 429 | 503) && retries < MAX_BUSY_RETRIES;
+                let wait = busy.then(|| busy_wait(response.headers(), retries));
+                let body = response
+                    .text()
+                    .await
+                    .unwrap_or_else(|_| "Failed to read error body".to_string());
+                match wait {
+                    Some(wait) => wait,
+                    None => {
+                        return Err(exec_err(format!("Responses API returned {status}: {body}")));
+                    }
+                }
+            };
+            retries += 1;
+            tokio::time::sleep(pause).await;
+        }
+    }
     /// Perform a web search query using the Responses API.
     ///
     /// Returns `(content, citations)` where content is the assistant's text
@@ -248,66 +333,8 @@ impl WebSearchClient {
         query: &str,
         allowed_domains: Option<Vec<String>>,
     ) -> Result<(String, Vec<String>), fuigo_tool_runtime::ToolError> {
-        let (allowed, excluded) = self.resolve_filters(allowed_domains);
-        let request = self.build_request_json(query, allowed, excluded)?;
-        let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
-        let sent_bearer = self.current_bearer(&url).await.ok_or_else(|| {
-            fuigo_tool_runtime::ToolError::unauthorized(
-                "No credential is available for the configured web search endpoint",
-            )
-        })?;
-        self.check_open_before_send()?;
-        let req = self
-            .http
-            .post(&url)
-            .json(&request)
-            .header(AUTHORIZATION, format!("Bearer {sent_bearer}"));
-        let response = fuigo_extra_ca::dispatch::send(req).await.map_err(|e| {
-            fuigo_tool_runtime::ToolError::execution(
-                fuigo_tool_protocol::ToolId::new("web_search").expect("valid"),
-                format!("HTTP request failed: {e}"),
-            )
-        })?;
-        let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.record_401_attribution(Some(&sent_bearer));
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Failed to read error body".to_string());
-            return Err(fuigo_tool_runtime::ToolError::unauthorized(format!(
-                "Responses API returned 401 Unauthorized: {body}"
-            ))
-            .with_details(serde_json::json!({
-                "tool_id": "web_search",
-                "status": 401,
-            })));
-        }
-        if !status.is_success() {
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Failed to read error body".to_string());
-            return Err(fuigo_tool_runtime::ToolError::execution(
-                fuigo_tool_protocol::ToolId::new("web_search").expect("valid"),
-                format!("Responses API returned {status}: {body}"),
-            ));
-        }
-        let bytes = response.bytes().await.map_err(|e| {
-            fuigo_tool_runtime::ToolError::execution(
-                fuigo_tool_protocol::ToolId::new("web_search").expect("valid"),
-                format!("Failed to read response body: {e}"),
-            )
-        })?;
-        let response_obj: rs::Response = serde_json::from_slice(&bytes).map_err(|e| {
-            fuigo_tool_runtime::ToolError::execution(
-                fuigo_tool_protocol::ToolId::new("web_search").expect("valid"),
-                format!("Failed to parse response: {e}"),
-            )
-        })?;
-        let content = response_obj
-            .output_text()
-            .unwrap_or_else(|| "No search results found.".to_string());
+        let response_obj = self.fetch(query, allowed_domains).await?;
+        let content = content_of(&response_obj);
         let citations = extract_citations(&response_obj);
         Ok((content, citations))
     }
@@ -323,69 +350,68 @@ impl WebSearchClient {
         query: &str,
         allowed_domains: Option<Vec<String>>,
     ) -> Result<(String, Vec<(String, String)>), fuigo_tool_runtime::ToolError> {
-        let (allowed, excluded) = self.resolve_filters(allowed_domains);
-        let request = self.build_request_json(query, allowed, excluded)?;
-        let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
-        let sent_bearer = self.current_bearer(&url).await.ok_or_else(|| {
-            fuigo_tool_runtime::ToolError::unauthorized(
-                "No credential is available for the configured web search endpoint",
-            )
-        })?;
-        self.check_open_before_send()?;
-        let req = self
-            .http
-            .post(&url)
-            .json(&request)
-            .header(AUTHORIZATION, format!("Bearer {sent_bearer}"));
-        let response = fuigo_extra_ca::dispatch::send(req).await.map_err(|e| {
-            fuigo_tool_runtime::ToolError::execution(
-                fuigo_tool_protocol::ToolId::new("web_search").expect("valid"),
-                format!("HTTP request failed: {e}"),
-            )
-        })?;
-        let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.record_401_attribution(Some(&sent_bearer));
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Failed to read error body".to_string());
-            return Err(fuigo_tool_runtime::ToolError::unauthorized(format!(
-                "Responses API returned 401 Unauthorized: {body}"
-            ))
-            .with_details(serde_json::json!({
-                "tool_id": "web_search",
-                "status": 401,
-            })));
-        }
-        if !status.is_success() {
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Failed to read error body".to_string());
-            return Err(fuigo_tool_runtime::ToolError::execution(
-                fuigo_tool_protocol::ToolId::new("web_search").expect("valid"),
-                format!("Responses API returned {status}: {body}"),
-            ));
-        }
-        let bytes = response.bytes().await.map_err(|e| {
-            fuigo_tool_runtime::ToolError::execution(
-                fuigo_tool_protocol::ToolId::new("web_search").expect("valid"),
-                format!("Failed to read response body: {e}"),
-            )
-        })?;
-        let response_obj: rs::Response = serde_json::from_slice(&bytes).map_err(|e| {
-            fuigo_tool_runtime::ToolError::execution(
-                fuigo_tool_protocol::ToolId::new("web_search").expect("valid"),
-                format!("Failed to parse response: {e}"),
-            )
-        })?;
-        let content = response_obj
-            .output_text()
-            .unwrap_or_else(|| "No search results found.".to_string());
+        let response_obj = self.fetch(query, allowed_domains).await?;
+        let content = content_of(&response_obj);
         let pairs = extract_citation_pairs(&response_obj);
         Ok((content, pairs))
     }
+}
+/// How many searches may be on the wire at once in this process.
+const MAX_CONCURRENT_SEARCHES: usize = 3;
+static SEARCH_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_SEARCHES);
+/// How many times a busy host (429/503) is asked again.
+const MAX_BUSY_RETRIES: u32 = 3;
+/// The longest a single wait before asking again may be, whatever `retry-after` says.
+const MAX_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// `retry-after` in seconds when the host gave it, else 1 s, 2 s, 4 s; never more than [`MAX_BUSY_WAIT`].
+fn busy_wait(headers: &reqwest::header::HeaderMap, retries: u32) -> std::time::Duration {
+    let seconds = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1 << retries);
+    std::time::Duration::from_secs(seconds).min(MAX_BUSY_WAIT)
+}
+/// Parse a reply. A search entry some hosts send without an `action` gets an empty search one, which the typed
+/// response requires; nothing else about the entry changes.
+fn parse_response(bytes: &[u8]) -> Result<rs::Response, serde_json::Error> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+    if let Some(output) = value.get_mut("output").and_then(|o| o.as_array_mut()) {
+        for item in output {
+            if item.get("type").and_then(|t| t.as_str()) == Some("web_search_call")
+                && let Some(call) = item.as_object_mut()
+            {
+                call.entry("action")
+                    .or_insert_with(|| serde_json::json!({"type": "search", "query": ""}));
+            }
+        }
+    }
+    serde_json::from_value(value)
+}
+/// The reply's text. A host that reports search calls and no completed one answered without searching, and the model
+/// must not take that text for search results.
+fn content_of(response: &rs::Response) -> String {
+    let searched = |status: rs::WebSearchToolCallStatus| {
+        response.output.iter().any(
+            |item| matches!(item, rs::OutputItem::WebSearchCall(call) if call.status == status),
+        )
+    };
+    let text = response.output_text();
+    let any_call = response
+        .output
+        .iter()
+        .any(|item| matches!(item, rs::OutputItem::WebSearchCall(_)));
+    if any_call && !searched(rs::WebSearchToolCallStatus::Completed) {
+        let note = "No web search took place.";
+        return match text {
+            Some(text) => {
+                format!("{note} The following text was written without a search:\n\n{text}")
+            }
+            None => note.to_string(),
+        };
+    }
+    text.unwrap_or_else(|| "No search results found.".to_string())
 }
 /// Extract citation URLs from the Response output items.
 /// The async-openai crate doesn't provide a helper for this, and the `url` field
@@ -454,6 +480,34 @@ mod tests {
     /// Helper to create a Response from JSON for testing.
     fn response_from_json(json: serde_json::Value) -> rs::Response {
         serde_json::from_value(json).expect("Failed to parse test Response JSON")
+    }
+    #[test]
+    fn text_written_without_a_search_says_so() {
+        let content = |calls: &[&str], text: Option<&str>| {
+            let mut output: Vec<_> = calls
+                .iter()
+                .map(|status| {
+                    serde_json::json!({"type": "web_search_call", "id": "ws", "status": status,
+                        "action": {"type": "search", "query": ""}})
+                })
+                .collect();
+            output.extend(text.map(|text| {
+                serde_json::json!({"type": "message", "id": "m", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}]})
+            }));
+            content_of(&response_from_json(serde_json::json!({
+                "id": "r", "object": "response", "created_at": 1, "model": "m", "status": "completed", "output": output
+            })))
+        };
+        assert_eq!(content(&[], Some("A")), "A");
+        assert_eq!(content(&["completed"], Some("A")), "A");
+        assert_eq!(content(&["failed", "completed"], Some("A")), "A");
+        assert_eq!(
+            content(&["failed"], Some("A")),
+            "No web search took place. The following text was written without a search:\n\nA"
+        );
+        assert_eq!(content(&["failed"], None), "No web search took place.");
+        assert_eq!(content(&[], None), "No search results found.");
     }
     /// Build a client with the given configured domain defaults.
     fn client_with_defaults(
@@ -1201,5 +1255,174 @@ mod tests {
         }));
         let citations = extract_citations(&response);
         assert!(citations.is_empty());
+    }
+    /// A model that searches for two minutes before its first byte still gets to answer. (The clock is paused once the
+    /// request has arrived, so the wait is virtual.)
+    #[tokio::test]
+    async fn a_search_answered_after_two_minutes_is_received() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            assert!(stream.read(&mut buf).await.unwrap() > 0);
+            tokio::time::pause();
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            tokio::time::resume();
+            let _ = stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 11\r\nconnection: close\r\n\r\nslow answer")
+                .await;
+        });
+        let client = WebSearchClient::new(
+            &WebSearchConfig::Enabled {
+                api_key: "test-key".to_string(),
+                base_url,
+                model: "test-model".to_string(),
+                extra_headers: IndexMap::new(),
+                alpha_test_key: None,
+                allowed_domains: None,
+                excluded_domains: None,
+            },
+            None,
+        )
+        .expect("client should build");
+        let error = client.search("q", None).await.unwrap_err().to_string();
+        assert!(error.contains("slow answer"), "{error}");
+        server.await.unwrap();
+    }
+
+    fn mock_client(base_url: &str) -> WebSearchClient {
+        gate_client(base_url, None, None)
+    }
+    fn text_reply(text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": "r", "object": "response", "created_at": 1, "status": "completed", "model": "m",
+            "output": [{"type": "message", "id": "m1", "status": "completed", "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}]}]
+        })
+    }
+    /// A busy host (429 with a `retry-after`) is asked again, and the second answer is the result.
+    #[tokio::test]
+    async fn a_busy_search_host_is_asked_again() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(text_reply("found")))
+            .mount(&server)
+            .await;
+        let (content, _) = mock_client(&server.uri())
+            .search("q", None)
+            .await
+            .expect("the retry succeeds");
+        assert_eq!(content, "found");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+    /// A host that stays busy is given up on after a bounded number of tries, with its own status in the error.
+    #[tokio::test]
+    async fn a_host_that_stays_busy_ends_in_an_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
+            .mount(&server)
+            .await;
+        let error = mock_client(&server.uri())
+            .search("q", None)
+            .await
+            .expect_err("never succeeds")
+            .to_string();
+        assert!(error.contains("503"), "{error}");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1 + MAX_BUSY_RETRIES as usize
+        );
+    }
+    /// A search entry the host sends without an `action` still lets the answer through.
+    #[tokio::test]
+    async fn a_search_entry_without_an_action_is_tolerated() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let mut body = text_reply("found");
+        body["output"].as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({"type": "web_search_call", "id": "ws", "status": "completed"}),
+        );
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let (content, _) = client.search("q", None).await.expect("parses");
+        assert_eq!(content, "found");
+        client.search_with_titles("q", None).await.expect("parses");
+    }
+    /// A search that never got as far as completing is not reported as a search result.
+    #[test]
+    fn text_after_a_search_that_did_not_complete_says_so() {
+        let response = response_from_json(serde_json::json!({
+            "id": "r", "object": "response", "created_at": 1, "model": "m", "status": "completed",
+            "output": [
+                {"type": "web_search_call", "id": "ws", "status": "in_progress",
+                    "action": {"type": "search", "query": ""}},
+                {"type": "message", "id": "m", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": "A", "annotations": []}]}
+            ]
+        }));
+        assert_eq!(
+            content_of(&response),
+            "No web search took place. The following text was written without a search:\n\nA"
+        );
+    }
+    /// Six searches at once: no more than three are on the wire together, and all six are answered.
+    #[tokio::test]
+    async fn no_more_than_three_searches_run_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (now, peak) = (
+            std::sync::Arc::new(AtomicUsize::new(0)),
+            std::sync::Arc::new(AtomicUsize::new(0)),
+        );
+        let (n, p) = (now.clone(), peak.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (n, p) = (n.clone(), p.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let _ = stream.read(&mut buf).await;
+                    p.fetch_max(n.fetch_add(1, SeqCst) + 1, SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    n.fetch_sub(1, SeqCst);
+                    let body = text_reply("ok").to_string();
+                    let _ = stream
+                        .write_all(
+                            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                                .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        let client = mock_client(&base_url);
+        let results = futures::future::join_all((0..6).map(|_| client.search("q", None))).await;
+        assert!(results.iter().all(|r| r.is_ok()), "{results:?}");
+        assert!(peak.load(SeqCst) <= 3, "peak {}", peak.load(SeqCst));
     }
 }

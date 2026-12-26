@@ -1,4 +1,4 @@
-//! R-202: with a cold home, a `session/set_model` sent right behind `session/new` waits for the model lists that are
+//! With a cold home, a `session/set_model` sent right behind `session/new` waits for the model lists that are
 //! still loading instead of calling their models unknown, and `session/new` does not wait.
 //!
 //! Against the REAL binary over stdio. The Flux list is the mock's; the provider list (a found provider key, the path

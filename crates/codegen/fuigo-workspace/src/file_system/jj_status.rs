@@ -52,7 +52,20 @@ pub async fn jj_status(working_directory: impl Into<PathBuf>) -> Result<String, 
         None => {}
     }
 
+    // The description and bookmarks are unbounded, so cap the whole snapshot.
+    cap_len(&mut out, max_chars);
     Ok(out)
+}
+
+/// Cut `text` to at most `max` bytes, on a char boundary.
+fn cap_len(text: &mut String, max: usize) {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
 }
 
 /// Run a jj command and return trimmed stdout, or `None` on failure.
@@ -73,4 +86,20 @@ async fn run_jj(cwd: &Path, args: &[&str]) -> Option<String> {
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!stdout.is_empty()).then_some(stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cap_len;
+
+    #[test]
+    fn a_long_snapshot_is_cut_on_a_char_boundary() {
+        let mut short = "abc".to_string();
+        cap_len(&mut short, 1000);
+        assert_eq!(short, "abc");
+        let mut long = format!("Description: {}", "é".repeat(2000));
+        cap_len(&mut long, 1000);
+        assert!(long.len() <= 1000);
+        assert!(long.starts_with("Description: é"));
+    }
 }

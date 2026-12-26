@@ -396,8 +396,8 @@ fn skill_walk_roots(
     // `&[]`, not `&config.paths`: the vendor roots contribute only their `skills`/`commands`
     // children (`~/.fuigo` itself holds sessions and logs, which churn and are never scanned),
     // while a `[skills].paths` entry IS the skill dir and gets walked whole, below.
-    let config_dirs =
-        collect_skill_config_dirs(cwd.map(Path::new), user_dir, &fuigo_home, &[], compat);
+    let cwd = cwd.map(fuigo_paths::path_from_key);
+    let config_dirs = collect_skill_config_dirs(cwd.as_deref(), user_dir, &fuigo_home, &[], compat);
     let mut roots = Vec::new();
     for dir in config_dirs {
         for subdir in SKILL_SUBDIRS.iter().copied().chain([COMMAND_SUBDIR]) {
@@ -816,7 +816,7 @@ fn list_skills_with_options_blocking(
     global_dir: &Path,
     compat: CompatConfig,
 ) -> Vec<SkillInfo> {
-    let cwd = working_directory.map(PathBuf::from);
+    let cwd = working_directory.map(fuigo_paths::path_from_key);
     let project_sources = cwd.as_ref().map(|cwd| {
         crate::repo::StartupProjectSources::with_workspace_user(
             cwd,
@@ -4191,7 +4191,7 @@ mod m4_read_time_tests {
         );
     }
 
-    /// Astra r4 High: the WHOLE plugin folder is replaced with a link to an outside tree after discovery. The read is
+    /// The WHOLE plugin folder is replaced with a link to an outside tree after discovery. The read is
     /// held to the folder resolved at discovery (pinned), not to wherever the plugin path points now.
     #[tokio::test]
     async fn m5_plugin_root_replaced_by_link_after_discovery_is_refused_at_read() {

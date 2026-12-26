@@ -190,7 +190,7 @@ fn test_app() -> AppView {
         picker_page: crate::app::pending_menu::PickerPage::Main,
         pick_make_default: false,
         session_only_model: None,
-        subscription_signin: None,
+        subscription_signin: crate::app::app_view::SignInKind::Shell,
         cancelled_sign_in: None,
         sign_in_notice: None,
         login_method_id: None,
@@ -295,6 +295,7 @@ fn test_app() -> AppView {
         startup_warnings: Vec::new(),
         is_api_key_auth: false,
         pending_update_version: None,
+        manual_update: None,
         foreign_resume_launch_generation: 0,
         foreign_resume_launch: None,
         quit_for_update: false,
@@ -1181,13 +1182,13 @@ fn test_bal(usage_pct: f64) -> crate::views::credit_bar::CreditBalance {
     }
 }
 
-/// R-140: confirm (saved, and told to the session) every permission mode change `effects` asks for, as an accepting leader
+/// Confirm (saved, and told to the session) every permission mode change `effects` asks for, as an accepting leader
 /// would; a change to more approval applies only then.
 pub(super) fn confirm_mode_changes(app: &mut AppView, effects: &[Effect]) {
     dispatch_saved(app, effects);
 }
 
-/// R-146: dispatch a `Saved` result for every refusable permission mode change in `effects`; returns the effects those
+/// Dispatch a `Saved` result for every refusable permission mode change in `effects`; returns the effects those
 /// results asked for.
 pub(super) fn dispatch_saved(app: &mut AppView, effects: &[Effect]) -> Vec<Effect> {
     use crate::app::actions::PermissionModePersist as P;
@@ -1215,14 +1216,14 @@ pub(super) fn dispatch_saved(app: &mut AppView, effects: &[Effect]) -> Vec<Effec
     out
 }
 
-/// R-140: [`dispatch`] `action`, then confirm the permission mode changes it asked for; returns its effects.
+/// [`dispatch`] `action`, then confirm the permission mode changes it asked for; returns its effects.
 pub(super) fn dispatch_confirmed(action: Action, app: &mut AppView) -> Vec<Effect> {
     let effects = dispatch(action, app);
     confirm_mode_changes(app, &effects);
     effects
 }
 
-/// R-112: the failed save of the mode change `effects` asked for, as the effect runner reports it.
+/// The failed save of the mode change `effects` asked for, as the effect runner reports it.
 pub(super) fn mode_save_failed(effects: &[Effect], error: &str) -> TaskResult {
     effects
         .iter()

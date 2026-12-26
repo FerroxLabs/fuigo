@@ -40,7 +40,7 @@ use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use windows::core::{PCWSTR, PWSTR};
 
 use super::conn::{self, ConnError};
-use super::directory::{ConnHost, PeerDirectory};
+use super::directory::{ConnHost, Origin, PeerDirectory};
 use super::win_policy::{
     AceSummary, DaclSummary, Fact, ImpLevel, MAX_INSTANCES, OurIdentity, PIPE_PREFIX,
     PipePeerFacts, RawAce, Refusal, ServerFacts, ServerRefusal, Verdict, WinUnavailable,
@@ -580,10 +580,10 @@ async fn accept_loop(
             let _permit = permit;
             // The blocking closure OWNS `server`, so the handle cannot be closed under it (a cancelled task cannot
             // drop it early); it hands the server back with the facts.
-            let Ok((server, part)) = tokio::task::spawn_blocking(move || {
+            let Ok((server, part, peer_pid)) = tokio::task::spawn_blocking(move || {
                 let raw = server.as_raw_handle() as usize;
                 let part = sys::read_client(raw);
-                (server, part)
+                (server, part, client_pid(raw))
             })
             .await
             else {
@@ -606,7 +606,7 @@ async fn accept_loop(
                 }
                 Verdict::Accept => {
                     stats.accepted.fetch_add(1, Ordering::SeqCst);
-                    let host = ConnHost::new(directory);
+                    let host = ConnHost::new(directory, Origin::Socket { peer_pid });
                     tokio::select! {
                         () = token.cancelled() => {}
                         r = conn::serve_one(server, our, &host) => { let _ = r; }
@@ -615,6 +615,36 @@ async fn accept_loop(
             }
         });
     }
+}
+
+/// The pid of the process at the client end of the accepted pipe `raw`, from the OS (`None`: unknown, or 0).
+fn client_pid(raw: usize) -> Option<u32> {
+    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    let mut pid: u32 = 0;
+    // SAFETY: `raw` is the live server handle the caller owns for the whole call; `pid` is writable.
+    unsafe { GetNamedPipeClientProcessId(HANDLE(raw as *mut c_void), &mut pid) }
+        .ok()
+        .map(|()| pid)
+        .filter(|pid| *pid != 0)
+}
+
+/// The pid of the process serving the pipe of `host` on this machine, from the OS: open the pipe named from our own
+/// SID, the same server checks as [`dial`], read the pid, close without writing a byte. `None` when it cannot be learned.
+pub(crate) async fn listener_pid(host: &HostId) -> Option<u32> {
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let ours = OurIdentity {
+        user_sid: auth::own_sid(),
+    };
+    let sid = ours.user_sid.as_ref().ok()?;
+    let name = pipe_name(host, sid).ok()?;
+    let client = open_client(&name).await.ok()?;
+    win_server_verdict(&sys::server_facts(client.as_raw_handle()), &ours).ok()?;
+    let mut pid: u32 = 0;
+    // SAFETY: `client` is a live pipe handle held for the whole call; `pid` is writable.
+    unsafe { GetNamedPipeServerProcessId(HANDLE(client.as_raw_handle()), &mut pid) }
+        .ok()
+        .map(|()| pid)
+        .filter(|pid| *pid != 0)
 }
 
 pub(crate) use super::win_policy::WinDialError;

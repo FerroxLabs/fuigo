@@ -149,6 +149,86 @@ pub enum HunkActionError {
         #[source]
         source: std::io::Error,
     },
+
+    /// A reject left some files unchanged. Every other file was processed.
+    #[error("{}", refusal_message(conflicts, unknown_base))]
+    Refused {
+        /// Files whose bytes on disk no longer match what the agent wrote
+        /// where the change is, so a reject would also undo the user's edits.
+        conflicts: Vec<RejectConflict>,
+        /// Files whose content before the agent's first edit is not known.
+        unknown_base: Vec<PathBuf>,
+        /// Hunks that were rejected in the other files.
+        affected: Vec<HunkId>,
+    },
+
+    /// Some files could not be read or written, and are unchanged. Every other
+    /// file was processed, as for [`HunkActionError::Refused`].
+    #[error("{}", failure_message(failures, conflicts, unknown_base))]
+    Failed {
+        /// Each file that failed, with the reason.
+        failures: Vec<(PathBuf, String)>,
+        conflicts: Vec<RejectConflict>,
+        unknown_base: Vec<PathBuf>,
+        affected: Vec<HunkId>,
+    },
+}
+
+fn failure_message(
+    failures: &[(PathBuf, String)],
+    conflicts: &[RejectConflict],
+    unknown_base: &[PathBuf],
+) -> String {
+    let mut parts: Vec<String> = failures.iter().map(|(_, reason)| reason.clone()).collect();
+    if !conflicts.is_empty() || !unknown_base.is_empty() {
+        parts.push(refusal_message(conflicts, unknown_base));
+    }
+    parts.join("; ")
+}
+
+/// A file a reject did not write because it changed under the agent's hunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectConflict {
+    pub path: PathBuf,
+    /// [`content_hash`] of the bytes on disk the reject saw. Echo it back in
+    /// a forced reject to replace exactly that content.
+    pub hash: String,
+}
+
+fn refusal_message(conflicts: &[RejectConflict], unknown_base: &[PathBuf]) -> String {
+    let mut parts = Vec::new();
+    if !conflicts.is_empty() {
+        let paths: Vec<String> = conflicts
+            .iter()
+            .map(|c| c.path.display().to_string())
+            .collect();
+        parts.push(format!(
+            "Not rejected, because the file changed where the agent edited it and a reject would also undo your edits: {}",
+            paths.join(", ")
+        ));
+    }
+    if !unknown_base.is_empty() {
+        let paths: Vec<String> = unknown_base
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        parts.push(format!(
+            "Fuigo does not know this file's content before the agent's first edit, so it cannot undo only the agent's changes. Use Undo in the editor or git: {}",
+            paths.join(", ")
+        ));
+    }
+    parts.join(". ")
+}
+
+/// Hash of a file's bytes as a forced reject compares them (`""` when absent).
+pub fn content_hash(bytes: Option<&[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    bytes.map_or_else(String::new, |b| {
+        Sha256::digest(b)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    })
 }
 
 /// A single hunk representing a contiguous change.
@@ -174,6 +254,10 @@ pub struct Hunk {
     /// Whether this hunk is selected in the UI
     #[serde(skip)]
     pub selected: bool,
+    /// The user edited inside this agent hunk: a reject would also revert the
+    /// user's lines, so it asks instead of writing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_touched: bool,
 }
 
 impl Hunk {
@@ -195,6 +279,7 @@ impl Hunk {
             patch: None,
             created_at: Utc::now(),
             selected: false,
+            user_touched: false,
         }
     }
 
@@ -216,6 +301,7 @@ impl Hunk {
             patch: None,
             created_at: Utc::now(),
             selected: false,
+            user_touched: false,
         }
     }
 
@@ -540,6 +626,10 @@ pub struct FileHunkStateSnapshot {
     pub is_agent_file: bool,
     /// Whether the baseline has been patched by an accept action.
     pub baseline_accepted: bool,
+    /// What the baseline holds for an agent file. `None` in a snapshot written
+    /// before this field existed: restored as unknown for an agent file.
+    #[serde(default)]
+    pub pre_agent: Option<crate::actor::state::PreAgent>,
 }
 
 /// Snapshot of all hunk tracker state.
@@ -676,6 +766,7 @@ mod snapshot_tests {
                 patch: None,
                 created_at: Utc::now(),
                 selected: false,
+                user_touched: false,
             };
             turn_index.entry(i).or_default().insert(hunk_id);
             file_states.insert(
@@ -686,6 +777,7 @@ mod snapshot_tests {
                     hunks: vec![hunk],
                     is_agent_file: true,
                     baseline_accepted: false,
+                    pre_agent: None,
                 },
             );
         }

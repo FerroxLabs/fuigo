@@ -6,9 +6,10 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::HunkTrackerCommand;
+use crate::reject_writer::RejectWriter;
 use crate::types::{
     FileContentEntry, FileHunkData, Hunk, HunkAction, HunkActionError, HunkId, HunkSourceFilter,
-    HunkTrackerSnapshot, HunkTurnDelta, SessionSummary, TrackingMode,
+    HunkTrackerSnapshot, HunkTurnDelta, RejectConflict, SessionSummary, TrackingMode,
 };
 
 /// Handle to communicate with HunkTrackerActor.
@@ -16,12 +17,13 @@ use crate::types::{
 #[derive(Clone)]
 pub struct HunkTrackerHandle {
     cmd_tx: mpsc::UnboundedSender<HunkTrackerCommand>,
+    reject_writer: Option<RejectWriter>,
 }
 
 impl HunkTrackerHandle {
     /// Create a new handle with the given command sender.
     pub(crate) fn new(cmd_tx: mpsc::UnboundedSender<HunkTrackerCommand>) -> Self {
-        Self { cmd_tx }
+        Self::with_sender(cmd_tx)
     }
 
     /// Create a no-op handle that discards all commands.
@@ -30,7 +32,27 @@ impl HunkTrackerHandle {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         // The receiver is dropped immediately, so all sends will return Err
         // but since we use `let _ = send(...)` everywhere, this is fine.
-        Self { cmd_tx }
+        Self::with_sender(cmd_tx)
+    }
+
+    fn with_sender(cmd_tx: mpsc::UnboundedSender<HunkTrackerCommand>) -> Self {
+        Self {
+            cmd_tx,
+            reject_writer: None,
+        }
+    }
+
+    /// This handle with the writer its rejects go through. Without one, a
+    /// reject that has to change a file fails and leaves the file alone.
+    pub fn with_reject_writer(self, writer: RejectWriter) -> Self {
+        Self {
+            reject_writer: Some(writer),
+            ..self
+        }
+    }
+
+    pub fn has_reject_writer(&self) -> bool {
+        self.reject_writer.is_some()
     }
 
     /// Whether the backing actor has exited (its command receiver was
@@ -42,21 +64,24 @@ impl HunkTrackerHandle {
     /// Record that an agent tool wrote to a file.
     /// This is fire-and-forget - doesn't wait for processing.
     ///
-    /// `previous_content` is the file content before this write (if known).
-    /// It is used as a fallback baseline when the file doesn't exist in git HEAD
-    /// (e.g., in worktrees created from dirty state).
+    /// `previous_content` is the file content before this write (if known); it
+    /// is the base a reject goes back to. With none, a new file (`is_new_file`)
+    /// can be undone by deleting it, and an existing one cannot be undone by a
+    /// whole-file reject.
     pub fn record_agent_write(
         &self,
         path: PathBuf,
         content: String,
         prompt_index: usize,
         previous_content: Option<String>,
+        is_new_file: bool,
     ) {
         let _ = self.cmd_tx.send(HunkTrackerCommand::RecordAgentWrite {
             path,
             content,
             prompt_index,
             previous_content,
+            is_new_file,
         });
     }
 
@@ -119,6 +144,7 @@ impl HunkTrackerHandle {
         let _ = self.cmd_tx.send(HunkTrackerCommand::HunkAction {
             hunk_id: hunk_id.clone(),
             action,
+            writer: self.reject_writer.clone(),
             reply: reply_tx,
         });
         reply_rx
@@ -133,12 +159,60 @@ impl HunkTrackerHandle {
         action: HunkAction,
     ) -> Result<Vec<HunkId>, HunkActionError> {
         let (reply_tx, reply_rx) = oneshot::channel();
+        let asked = path.clone();
         let _ = self.cmd_tx.send(HunkTrackerCommand::FileAction {
             path,
             action,
+            all_sources: false,
+            writer: self.reject_writer.clone(),
             reply: reply_tx,
         });
-        reply_rx.await.unwrap_or_else(|_| Ok(vec![]))
+        reply_rx.await.unwrap_or_else(|_| no_tracker(asked))
+    }
+
+    /// Reject every hunk, the user's own included: of one file, or of all
+    /// files when `path` is `None`. The plain file and all actions reject
+    /// only the agent's hunks.
+    pub async fn reject_all_sources(
+        &self,
+        path: Option<PathBuf>,
+    ) -> Result<Vec<HunkId>, HunkActionError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let action = HunkAction::Reject;
+        let asked = path.clone().unwrap_or_default();
+        let _ = self.cmd_tx.send(match path {
+            Some(path) => HunkTrackerCommand::FileAction {
+                path,
+                action,
+                all_sources: true,
+                writer: self.reject_writer.clone(),
+                reply: reply_tx,
+            },
+            None => HunkTrackerCommand::AllAction {
+                action,
+                all_sources: true,
+                writer: self.reject_writer.clone(),
+                reply: reply_tx,
+            },
+        });
+        reply_rx.await.unwrap_or_else(|_| no_tracker(asked))
+    }
+
+    /// Reject anyway, after a reject was refused with a conflict: restore each
+    /// approved file whole to its content before the agent's first edit, if
+    /// its bytes still hash to the approved hash. An empty list writes nothing.
+    pub async fn force_reject(
+        &self,
+        approved: Vec<RejectConflict>,
+    ) -> Result<Vec<HunkId>, HunkActionError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let asked = approved.first().map(|a| a.path.clone()).unwrap_or_default();
+        let _ = self.cmd_tx.send(HunkTrackerCommand::ForceReject {
+            approved,
+            writer: self.reject_writer.clone(),
+            reply: reply_tx,
+        });
+        reply_rx.await.unwrap_or_else(|_| no_tracker(asked))
     }
 
     /// Apply action (accept/reject) to all hunks.
@@ -146,9 +220,13 @@ impl HunkTrackerHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(HunkTrackerCommand::AllAction {
             action,
+            all_sources: false,
+            writer: self.reject_writer.clone(),
             reply: reply_tx,
         });
-        reply_rx.await.unwrap_or_else(|_| Ok(vec![]))
+        reply_rx
+            .await
+            .unwrap_or_else(|_| no_tracker(PathBuf::new()))
     }
 
     /// Apply action (accept/reject) to all hunks for a specific turn.
@@ -161,9 +239,12 @@ impl HunkTrackerHandle {
         let _ = self.cmd_tx.send(HunkTrackerCommand::TurnAction {
             prompt_index,
             action,
+            writer: self.reject_writer.clone(),
             reply: reply_tx,
         });
-        reply_rx.await.unwrap_or_else(|_| Ok(vec![]))
+        reply_rx
+            .await
+            .unwrap_or_else(|_| no_tracker(PathBuf::new()))
     }
 
     /// Get all hunks.
@@ -326,4 +407,17 @@ impl HunkTrackerHandle {
     pub fn restore_state(&self, snapshot: HunkTrackerSnapshot) {
         let _ = self.cmd_tx.send(HunkTrackerCommand::RestoreState(snapshot));
     }
+}
+
+/// The answer when the tracker has stopped: nothing was written or accepted.
+fn no_tracker(path: PathBuf) -> Result<Vec<HunkId>, HunkActionError> {
+    Err(HunkActionError::Failed {
+        failures: vec![(
+            path,
+            "Nothing was changed: this session does not track changes".to_owned(),
+        )],
+        conflicts: vec![],
+        unknown_base: vec![],
+        affected: vec![],
+    })
 }

@@ -39,6 +39,43 @@ fn fingerprint_changes_with_length() {
 }
 
 #[test]
+fn fingerprint_changes_when_tool_calls_or_images_change() {
+    use fuigo_sampling_types::conversation::{ContentPart, ToolCall};
+    let call = |args: &str| {
+        ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "c1".into(),
+            name: "edit".into(),
+            arguments: args.into(),
+        }])
+    };
+    let image = |url: &str| ContentPart::Image { url: url.into() };
+    let with = |args: &str, user_image: &str, result_image: &str| {
+        vec![
+            ConversationItem::user_with_parts(vec![image(user_image)]),
+            call(args),
+            ConversationItem::tool_result_with_images("c1", "ok", vec![image(result_image)]),
+        ]
+    };
+    let base = fingerprint_prefix(&with("a", "u1", "r1"));
+    assert_eq!(base, fingerprint_prefix(&with("a", "u1", "r1")));
+    assert_ne!(
+        base,
+        fingerprint_prefix(&with("b", "u1", "r1")),
+        "tool-call arguments"
+    );
+    assert_ne!(
+        base,
+        fingerprint_prefix(&with("a", "u2", "r1")),
+        "a user image"
+    );
+    assert_ne!(
+        base,
+        fingerprint_prefix(&with("a", "u1", "r2")),
+        "a tool-result image"
+    );
+}
+
+#[test]
 fn prefire_lead_percent_defaults_to_10() {
     // SAFETY: single-threaded test mutation of our own env var.
     unsafe { std::env::remove_var("FUIGO_PREFIRE_LEAD_PERCENT") };

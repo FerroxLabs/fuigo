@@ -352,7 +352,7 @@ impl Sessions {
         written
     }
 
-    /// Renew under the stable cross-process lock (R-409). The saved refresh token stays until a verified new pair is
+    /// Renew under the stable cross-process lock. The saved refresh token stays until a verified new pair is
     /// saved: after an uncertain renewal (no network, timeout, 429, 5xx, an unreadable answer, a failed key or user
     /// lookup, a crash or a failed save) the next call sends the same token, and Members Auth answers it with the
     /// current pair. Only a named refusal, or a new token that is provably wrong, ends the login.

@@ -21,10 +21,43 @@ pub(super) fn is_pid_alive(pid: u32) -> bool {
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         pid_alive_from_kill(ret, errno)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_pid_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
+    }
+}
+
+/// `OpenProcess` + `GetExitCodeProcess`: a process that is still running reports `STILL_ACTIVE`. Access denied means
+/// the process exists but belongs to someone else, so it counts as alive.
+#[cfg(windows)]
+fn windows_pid_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: plain Win32 calls; the handle is closed before returning and `code` is a valid out-pointer.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok == 0 || code == STILL_ACTIVE
     }
 }
 
@@ -217,6 +250,24 @@ pub(super) fn cwd_within(wt_path: &Path, live_cwds: &[PathBuf]) -> bool {
     })
 }
 
+/// `cwds` plus their resolved forms, so a bulk pass resolves each process directory once.
+pub(super) fn resolve_cwds(cwds: &[PathBuf]) -> Vec<PathBuf> {
+    cwds.iter()
+        .flat_map(|cwd| {
+            let resolved = dunce::canonicalize(cwd).ok().filter(|r| r != cwd);
+            std::iter::once(cwd.clone()).chain(resolved)
+        })
+        .collect()
+}
+
+/// [`cwd_within`] for a list that already went through [`resolve_cwds`].
+pub(super) fn cwd_prefixed(wt_path: &Path, resolved_cwds: &[PathBuf]) -> bool {
+    let wt_canon = dunce::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    resolved_cwds
+        .iter()
+        .any(|cwd| cwd.starts_with(wt_path) || cwd.starts_with(&wt_canon))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +436,20 @@ mod tests {
         );
     }
 
+    /// Windows only; unproven until the Windows CI leg runs it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_pid_alive_sees_this_process_and_not_an_exited_child() {
+        assert!(is_pid_alive(std::process::id()));
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!is_pid_alive(pid));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn vip_path_to_pathbuf_respects_nul_bound() {
@@ -398,6 +463,33 @@ mod tests {
         assert!(vip_path_to_pathbuf(&[[0 as libc::c_char; 32]; 32]).is_none());
         let no_nul = [[b'z' as libc::c_char; 32]; 32];
         assert!(vip_path_to_pathbuf(&no_nul).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_cwd_list_answers_like_cwd_within() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(wt.join("a")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let into_wt = tmp.path().join("into-wt");
+        let wt_link = tmp.path().join("wt-link");
+        std::os::unix::fs::symlink(wt.join("a"), &into_wt).unwrap();
+        std::os::unix::fs::symlink(&wt, &wt_link).unwrap();
+        let cases = [
+            (wt.clone(), into_wt.clone(), true),
+            (wt_link.clone(), wt.join("a"), true),
+            (wt.clone(), wt.join("gone"), true),
+            (wt.clone(), other.clone(), false),
+            (other, into_wt, false),
+        ];
+        for (dir, cwd, held) in cases {
+            let cwds = [cwd];
+            assert_eq!(cwd_within(&dir, &cwds), held, "{dir:?} {cwds:?}");
+            let resolved = resolve_cwds(&cwds);
+            assert_eq!(cwd_prefixed(&dir, &resolved), held, "{dir:?} {cwds:?}");
+        }
     }
 
     #[test]

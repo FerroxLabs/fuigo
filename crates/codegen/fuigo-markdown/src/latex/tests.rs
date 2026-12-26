@@ -377,3 +377,47 @@ fn escaped_literals() {
     assert_eq!(inline("\\{a, b\\}"), "{a, b}");
     assert_eq!(inline("\\$5"), "$5");
 }
+
+fn nested_hats(levels: usize) -> String {
+    format!("{}x{}", "\\hat{".repeat(levels), "}".repeat(levels))
+}
+
+/// Each accent level marks the base char once: the output grows by one mark per level, not by doubling.
+#[test]
+fn nested_accents_grow_linearly() {
+    let out = inline(&nested_hats(20));
+    assert_eq!(out, format!("x{}", "\u{0302}".repeat(20)));
+    assert_eq!(inline("\\hat{\\bar{x}}"), "x\u{0304}\u{0302}");
+}
+
+/// The 35-level accent string a reply can carry (213 bytes with its `$` delimiters) renders small and in bounded time.
+#[test]
+fn deeply_nested_accents_render_bounded() {
+    let src = nested_hats(35);
+    let started = std::time::Instant::now();
+    let out = inline(&src);
+    assert!(out.len() <= 16 * src.len(), "{} bytes", out.len());
+    assert!(display(&src).concat().len() <= 16 * src.len());
+    let text = format!("${src}$\n\n");
+    assert_eq!(text.len(), 215);
+    let (rendered, _) =
+        crate::render_markdown_ratatui_full(&text, crate::style::test_style::STYLE, true, None);
+    let shown: usize = rendered
+        .lines
+        .iter()
+        .flat_map(|l| l.spans.iter())
+        .map(|s| s.content.len())
+        .sum();
+    assert!(shown <= 16 * text.len(), "{shown} bytes shown");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A conversion that spends its output budget gives `None`, so callers show the raw source instead.
+#[test]
+fn output_budget_falls_back_to_raw() {
+    assert!(convert_within("\\hat{x} + \\frac{a}{b}", true, 4).is_none());
+    assert_eq!(
+        convert_within("\\hat{x}", true, 64),
+        Some(vec!["x\u{0302}".to_string()])
+    );
+}

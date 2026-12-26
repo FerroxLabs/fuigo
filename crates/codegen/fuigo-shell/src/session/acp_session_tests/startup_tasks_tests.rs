@@ -183,3 +183,89 @@ async fn prompt_turn_completes_while_mcp_init_is_in_flight() {
         })
         .await;
 }
+
+/// A requester that stops waiting for an AI suggestion (a newer keystroke, its own short timeout) ends the model call:
+/// the connection to a server that never answers closes at once, not at the call's five-second idle timeout.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dropped_ai_suggestion_stops_its_model_call() {
+    use tokio::io::AsyncReadExt as _;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("local address");
+            let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (actor, event_rx) =
+                create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            let mut config = actor
+                .chat_state_handle
+                .get_sampling_config()
+                .await
+                .expect("test actor sampling config");
+            config.base_url = format!("http://{addr}/v1");
+            config.api_backend = fuigo_sampling_types::ApiBackend::Responses;
+            actor.chat_state_handle.update_sampling_config(config);
+            let mut credentials = actor.chat_state_handle.get_credentials().await;
+            credentials.api_key = Some("test-key".into());
+            actor.chat_state_handle.update_credentials(credentials);
+            let (cmd_tx, _chat_tx) = spawn_run_session(Arc::new(actor), event_rx);
+
+            let (respond_to, result_rx) = tokio::sync::oneshot::channel();
+            cmd_tx
+                .send(SessionCommand::AISuggest {
+                    prefix: "git st".into(),
+                    cwd: "/tmp".into(),
+                    model_override: None,
+                    respond_to,
+                })
+                .expect("run_session must be receiving commands");
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+                .await
+                .expect("the model call never started")
+                .expect("accept");
+            let mut buf = [0u8; 4096];
+            assert!(stream.read(&mut buf).await.expect("request bytes") > 0);
+
+            drop(result_rx);
+            let closed = tokio::time::timeout(Duration::from_secs(3), async {
+                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+            })
+            .await;
+            assert!(
+                closed.is_ok(),
+                "the model call kept running after its requester left"
+            );
+
+            // A newer request ends the one before it, whose requester is still waiting.
+            let mut waiting = Vec::new();
+            let mut streams = Vec::new();
+            for prefix in ["git sta", "git stat"] {
+                let (respond_to, result_rx) = tokio::sync::oneshot::channel();
+                cmd_tx
+                    .send(SessionCommand::AISuggest {
+                        prefix: prefix.into(),
+                        cwd: "/tmp".into(),
+                        model_override: None,
+                        respond_to,
+                    })
+                    .expect("run_session must be receiving commands");
+                waiting.push(result_rx);
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(20), listener.accept())
+                        .await
+                        .expect("the model call never started")
+                        .expect("accept");
+                assert!(stream.read(&mut buf).await.expect("request bytes") > 0);
+                streams.push(stream);
+            }
+            let superseded = tokio::time::timeout(Duration::from_secs(3), async {
+                while matches!(streams[0].read(&mut buf).await, Ok(n) if n > 0) {}
+            })
+            .await;
+            assert!(superseded.is_ok(), "the superseded model call kept running");
+        })
+        .await;
+}

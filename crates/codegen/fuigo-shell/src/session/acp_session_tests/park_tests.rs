@@ -169,7 +169,7 @@ async fn a_parked_roots_subagent_waits_at_its_model_call() {
         .await;
 }
 
-/// Astra r1 #5: a side call's client prepared BEFORE the park must still wait at its dispatch while the tree
+/// A side call's client prepared BEFORE the park must still wait at its dispatch while the tree
 /// is parked (the park could be acknowledged between preparing the client and sending the request).
 #[tokio::test(flavor = "current_thread")]
 async fn a_side_call_prepared_before_the_park_waits_at_dispatch() {
@@ -343,9 +343,9 @@ async fn a_queued_kill_is_dropped_once_its_park_is_withdrawn() {
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------
 // P189 A2: peer messages and a held session. Every test uses its own session ids and unparks on drop.
-// ---------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------
 
 use crate::session::peer_message::{
     PeerAdmission, PeerRefusal, force_peer_messaging_for_test, test_envelope,
@@ -635,7 +635,7 @@ async fn wait_running(actor: &SessionActor) -> bool {
     .is_ok()
 }
 
-/// Opus r1 #2, lost wake A: the row is admitted while the child is busy and the root is NOT held; the root then
+/// The row is admitted while the child is busy and the root is NOT held; the root then
 /// parks, the child's turn ends and the start is blocked with no waiter armed at enqueue. The block site arms it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_peer_row_admitted_before_the_root_parked_starts_after_the_root_unparks() {
@@ -672,7 +672,7 @@ async fn a_peer_row_admitted_before_the_root_parked_starts_after_the_root_unpark
         .await;
 }
 
-/// Opus r1 #2, lost wake B: the waiter fires at unpark and the root is parked AGAIN before its start-time check.
+/// The waiter fires at unpark and the root is parked AGAIN before its start-time check.
 #[tokio::test(flavor = "current_thread")]
 async fn a_peer_row_whose_root_is_reparked_before_the_start_check_still_starts_later() {
     let local = tokio::task::LocalSet::new();
@@ -708,7 +708,7 @@ async fn a_peer_row_whose_root_is_reparked_before_the_start_check_still_starts_l
         .await;
 }
 
-/// Opus r1 #3: a non-peer row queued behind a blocked peer row starts, so the root's turn that waits on the child
+/// A non-peer row queued behind a blocked peer row starts, so the root's turn that waits on the child
 /// can end; the peer row stays queued.
 #[tokio::test(flavor = "current_thread")]
 async fn a_non_peer_row_behind_a_blocked_peer_row_still_starts() {
@@ -842,7 +842,7 @@ async fn the_unpark_release_starts_a_queued_peer_message() {
         .await;
 }
 
-/// Grok r4 #4/#8: a release of park P that the actor reaches while park Q holds the session starts nothing and
+/// A release of park P that the actor reaches while park Q holds the session starts nothing and
 /// hands its owed work (title refresh, family debt) to Q instead of running it under Q.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_release_neither_kicks_nor_runs_owed_work_under_the_replacement_park() {
@@ -889,9 +889,9 @@ async fn a_stale_release_neither_kicks_nor_runs_owed_work_under_the_replacement_
         .await;
 }
 
-// ---------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------
 // P189 A2 round 3: only the client prompt that began an un-park finishes it; a scheduled fire waits behind it.
-// ---------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------
 
 fn fire_prompt(
     prompt_id: &str,

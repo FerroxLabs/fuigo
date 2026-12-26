@@ -2017,7 +2017,7 @@
         );
     }
 
-    /// Opus note: switching the tab to another session clears the plan-turn hold (that session's plan turn holds
+    /// Switching the tab to another session clears the plan-turn hold (that session's plan turn holds
     /// nothing here); re-binding the same id after a load keeps it.
     #[test]
     fn bind_session_id_clears_the_plan_turn_hold_only_on_id_change() {
@@ -2625,7 +2625,7 @@
         );
     }
 
-    /// R-6: a send-now sent at a stale `expected_version` no-ops shell-side and the row comes back still queued at a higher version.
+    /// A send-now sent at a stale `expected_version` no-ops shell-side and the row comes back still queued at a higher version.
     /// The painted block retires and a toast says the row is still queued; an unchanged version keeps the block.
     #[test]
     fn queue_changed_stale_send_now_retires_block_and_toasts() {

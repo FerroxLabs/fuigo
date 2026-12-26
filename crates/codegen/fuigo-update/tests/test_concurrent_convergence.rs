@@ -317,6 +317,29 @@ async fn ensure_latest_npm_ignores_leftover_internal_symlink() {
     );
 }
 
+/// A leader that defers its relaunch runs the next pass still on the old version: an npm install (no disk probe) must not
+/// be repeated for a target this process already installed. (Own target version: the record lives as long as the process.)
+#[tokio::test]
+#[serial]
+async fn ensure_latest_npm_does_not_reinstall_the_same_target_each_pass() {
+    if !can_exec_shell_scripts() {
+        eprintln!("skipping: shell scripts cannot execute in this sandbox");
+        return;
+    }
+    let g = setup_npm("0.2.5");
+    g.set_stdout("\"0.2.8\"\n");
+    let cfg = make_update_config("stable");
+
+    let first = ensure_latest_on_disk(&cfg).await.unwrap();
+    let second = ensure_latest_on_disk(&cfg).await.unwrap();
+
+    assert_eq!(first.installed.as_deref(), Some("0.2.8"));
+    assert_eq!(second.installed, None, "the second pass must not reinstall");
+    assert!(second.relaunch_needed, "the deferred relaunch is still due");
+    let installs = g.args_log().iter().filter(|l| l.contains("i -g")).count();
+    assert_eq!(installs, 1, "{:?}", g.args_log());
+}
+
 #[tokio::test]
 #[serial]
 async fn disk_probe_preserves_prerelease_versions() {

@@ -300,26 +300,32 @@ fn load_envrc_via_bash(
 
     // Build the script: direnv stubs, source the .envrc, dump the env null-separated, then the sentinel
     let sentinel = format!("{OUTPUT_SENTINEL}{}", uuid::Uuid::new_v4().simple());
+    // The paths travel as positional arguments, so a directory name with quotes or `$` cannot change the script
     let script = format!(
         r#"
 set -e
-cd "{dir}"
+__fuigo_dir=$1; __fuigo_envrc=$2; shift 2
+cd "$__fuigo_dir"
 {stubs}
-. "{envrc}"
+. "$__fuigo_envrc"
 # Output all environment variables, null-separated, then prove completeness
 env -0
 printf '%s' '{sentinel}'
 "#,
-        dir = dir.display(),
         stubs = DIRENV_STUBS,
-        envrc = envrc_path.display(),
     );
 
     let mut baseline: HashMap<String, String> = fuigo_tty_utils::env_snapshot_lossy();
 
     // Run the script and capture output
     let mut bash_cmd = Command::new("/bin/bash");
-    bash_cmd.arg("-c").arg(&script).current_dir(dir);
+    bash_cmd
+        .arg("-c")
+        .arg(&script)
+        .arg("bash")
+        .arg(dir)
+        .arg(&envrc_path)
+        .current_dir(dir);
     let output = match run_with_deadline(bash_cmd, deadline, "bash", sandbox) {
         // `truncated` is ignored here: the sentinel below is strictly stronger evidence of completeness
         RunOutcome::Completed { output, .. } if !output.status.success() => {
@@ -794,6 +800,19 @@ mod tests {
         fs::write(dir.path().join(".envrc"), "export FOO=bar\n").unwrap();
 
         let env = load_envrc_with_timeout(dir.path(), LOAD_BUDGET, None).unwrap();
+        assert_eq!(env.get("FOO"), Some(&"bar".to_string()));
+    }
+
+    /// The bash fallback must load an `.envrc` from a directory whose name holds quote and expansion characters.
+    #[cfg(unix)]
+    #[test]
+    fn bash_fallback_handles_special_characters_in_the_directory_name() {
+        let parent = TempDir::new().unwrap();
+        let dir = parent.path().join("we\"ird $HOME `x` dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".envrc"), "export FOO=bar\n").unwrap();
+
+        let env = load_envrc_via_bash(&dir, Instant::now() + LOAD_BUDGET, None).unwrap();
         assert_eq!(env.get("FOO"), Some(&"bar".to_string()));
     }
 

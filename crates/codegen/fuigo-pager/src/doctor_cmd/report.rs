@@ -379,7 +379,12 @@ pub(super) fn collect() -> ReportInputs {
     let cwd = std::env::current_dir().ok();
     let cwd_for_probes = cwd.clone().unwrap_or_else(|| PathBuf::from("."));
     let system = system_facts();
-    let effective = fuigo_shell::config::load_effective_config().ok();
+    let loaded = fuigo_shell::config::load_effective_config();
+    let config_error = loaded
+        .as_ref()
+        .err()
+        .map(|e| format!("Config failed to load, defaults are in use: {e}"));
+    let effective = loaded.ok();
     let config = effective.as_ref().map(config_summary).unwrap_or_default();
 
     let mcp = {
@@ -402,9 +407,12 @@ pub(super) fn collect() -> ReportInputs {
 
     let home = fuigo_dirs::fuigo_home();
     let log = fuigo_config::logs_dir_in(&home).join("unified.jsonl");
-    let errors = read_log_tail(&log)
-        .map(|t| error_lines_from_jsonl(&t, MAX_ERROR_LINES))
-        .unwrap_or_default();
+    let mut errors: Vec<String> = config_error.into_iter().collect();
+    errors.extend(
+        read_log_tail(&log)
+            .map(|t| error_lines_from_jsonl(&t, MAX_ERROR_LINES))
+            .unwrap_or_default(),
+    );
     let mut paths = vec![
         (
             "Fuigo home".to_owned(),

@@ -787,7 +787,7 @@ fn p188_retry_state_with_discard_decodes_to_response_discarded() {
     ));
 }
 
-/// P181 (Astra round 1): a compaction error is untrusted text printed to the terminal, so hidden characters go.
+/// P181: a compaction error is untrusted text printed to the terminal, so hidden characters go.
 #[test]
 fn headless_compact_failed_line_drops_hidden_characters() {
     use crate::headless::reducer::Lifecycle;
@@ -801,7 +801,7 @@ fn headless_compact_failed_line_drops_hidden_characters() {
     );
 }
 
-/// P181 (Grok round): a config key from a project file is untrusted text; an OSC 0 title in it must not reach stderr.
+/// P181: a config key from a project file is untrusted text; an OSC 0 title in it must not reach stderr.
 #[test]
 fn headless_config_notice_scrubs_a_key_carrying_an_osc_title() {
     use crate::headless::reducer::Lifecycle;
@@ -817,7 +817,7 @@ fn headless_config_notice_scrubs_a_key_carrying_an_osc_title() {
     );
 }
 
-/// P181 (Grok round): a memory flush that failed carries the API error message and a path, both untrusted.
+/// P181: a memory flush that failed carries the API error message and a path, both untrusted.
 #[test]
 fn headless_memory_flush_line_scrubs_the_error_and_path() {
     use crate::headless::reducer::Lifecycle;

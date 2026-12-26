@@ -488,6 +488,26 @@ async fn push_tool_result_appends_and_persists() {
 }
 
 #[tokio::test]
+async fn pushed_tool_result_images_count_toward_the_preflight_estimate() {
+    use fuigo_sampling_types::ContentPart;
+    let h = TestHarness::new();
+    let before = h.handle.get_estimated_total_tokens().await;
+    h.handle
+        .push_tool_result(ConversationItem::tool_result_with_images(
+            "call-1",
+            "ok",
+            vec![ContentPart::Image {
+                url: "data:image/png;base64,AAAA".into(),
+            }],
+        ));
+    let after = h.handle.get_estimated_total_tokens().await;
+    assert!(
+        after - before >= fuigo_token_estimation::estimate_image_tokens(1),
+        "an image in a tool result must be counted: {before} -> {after}"
+    );
+}
+
+#[tokio::test]
 async fn record_token_usage_emits_event() {
     let mut h = TestHarness::new();
     h.handle.record_token_usage(1000);
@@ -2455,18 +2475,16 @@ async fn dangling_tool_calls_after_crash_are_repaired_on_load() {
     // call_2: synthetic repair
     assert_eq!(tool_results[1].tool_call_id, "call_2");
     assert!(
-        tool_results[1].content.contains("cancelled")
-            || tool_results[1].content.contains("not executed"),
-        "call_2 should have a synthetic cancellation result, got: {}",
+        tool_results[1].content.contains("may still be running"),
+        "call_2 should say its outcome is unknown, got: {}",
         tool_results[1].content
     );
 
     // call_3: synthetic repair
     assert_eq!(tool_results[2].tool_call_id, "call_3");
     assert!(
-        tool_results[2].content.contains("cancelled")
-            || tool_results[2].content.contains("not executed"),
-        "call_3 should have a synthetic cancellation result, got: {}",
+        tool_results[2].content.contains("may still be running"),
+        "call_3 should say its outcome is unknown, got: {}",
         tool_results[2].content
     );
 
@@ -2584,12 +2602,12 @@ async fn all_tool_calls_dangling_after_crash() {
 
     assert_eq!(tool_results.len(), 3);
 
-    // All should be synthetic cancellation messages
+    // All should be synthetic "outcome unknown" messages
     for (i, tr) in tool_results.iter().enumerate() {
         assert_eq!(tr.tool_call_id, format!("call_{}", i + 1));
         assert!(
-            tr.content.contains("cancelled") || tr.content.contains("not executed"),
-            "call_{} should have synthetic cancellation, got: {}",
+            tr.content.contains("may still be running"),
+            "call_{} should say its outcome is unknown, got: {}",
             i + 1,
             tr.content
         );
@@ -5616,6 +5634,105 @@ async fn build_request_budgets_images_against_the_models_request_cap() {
     assert!(evicted >= 1);
 }
 
+/// The tool definitions are part of the body that is sent, so a large set of them lowers the point at which images go.
+#[tokio::test]
+async fn build_request_counts_tool_definitions_against_the_request_cap() {
+    use fuigo_sampling_types::{ContentPart, ToolSpec};
+
+    let history = (0..2)
+        .map(|n| {
+            ConversationItem::user_with_parts(vec![
+                ContentPart::Text {
+                    text: format!("shot {n}").into(),
+                },
+                ContentPart::Image {
+                    url: format!("data:image/png;base64,{}", "A".repeat(10_000_000)).into(),
+                },
+            ])
+        })
+        .collect::<Vec<_>>();
+    let tools = vec![ToolSpec {
+        name: "big".into(),
+        description: Some("d".repeat(8_000_000)),
+        parameters: serde_json::json!({}),
+        freeform: None,
+    }];
+    let mut config = test_config();
+    config.max_request_bytes = NonZeroU64::new(30_000_000);
+    let mut h = TestHarness::with_config(history, config);
+    h.handle
+        .build_request(tools, None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    let ChatStateEvent::ImageBudget {
+        needs_image_compaction,
+        evicted,
+        ..
+    } = h.next_event().await
+    else {
+        panic!("expected image budget event");
+    };
+    assert!(
+        needs_image_compaction,
+        "20 MB of images plus 8 MB of tools passes the cap's trigger"
+    );
+    assert!(evicted >= 1);
+}
+
+/// A host that refuses large bodies: with its cap configured, old tool results are trimmed once the request passes half of it,
+/// though the context window is nowhere near full. Without a cap nothing changes.
+#[tokio::test]
+async fn build_request_trims_old_tool_results_near_the_request_cap() {
+    let history = || {
+        let mut conv = Vec::new();
+        for i in 0..12 {
+            conv.push(ConversationItem::user(format!("q{i}")));
+            conv.push(ConversationItem::tool_result(
+                format!("call-{i}"),
+                "x".repeat(10_000),
+            ));
+        }
+        conv
+    };
+    let first_result_len = |req: &fuigo_sampling_types::ConversationRequest| {
+        req.items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::ToolResult(result) => Some(result.content.len()),
+                _ => None,
+            })
+            .expect("a tool result")
+    };
+    let run = |cap: Option<NonZeroU64>| async move {
+        let mut config = test_config();
+        config.max_request_bytes = cap;
+        let h = TestHarness::with_config(history(), config);
+        h.handle
+            .build_request(vec![], None, false, None, "c".into(), "r".into())
+            .await
+            .unwrap()
+    };
+    let total_results = |req: &fuigo_sampling_types::ConversationRequest| -> usize {
+        req.items
+            .iter()
+            .map(|item| match item {
+                ConversationItem::ToolResult(result) => result.content.len(),
+                _ => 0,
+            })
+            .sum()
+    };
+    // No cap, and the 50 MiB default of a model that sets none: nothing is trimmed.
+    assert_eq!(first_result_len(&run(None).await), 10_000);
+    assert_eq!(
+        first_result_len(&run(NonZeroU64::new(50 * 1024 * 1024)).await),
+        10_000
+    );
+    // A 100 KB cap: the request that went out is under it.
+    let capped = run(NonZeroU64::new(100_000)).await;
+    assert!(first_result_len(&capped) < 10_000);
+    assert!(total_results(&capped) < 100_000);
+}
+
 /// Prefix stability after tool result pruning. When context utilization
 /// exceeds 50%, old tool results are soft-trimmed or hard-cleared, but
 /// this happens on a clone -- items outside the pruned region must
@@ -6049,7 +6166,7 @@ async fn resumed_conversation_matches_live_before_first_prompt() {
     );
 }
 
-/// R-231: what the next request carries, as its serialized items.
+/// What the next request carries, as its serialized items.
 async fn request_items(handle: &crate::handle::ChatStateHandle) -> Vec<String> {
     let request = handle
         .build_request(vec![], None, false, None, "c".into(), "r".into())
@@ -6186,7 +6303,7 @@ async fn whole_results(
         .collect()
 }
 
-/// R-268: everything the runtime pushes in the middle of a turn leaves the trimming edge, and with it the prefix of the
+/// Everything the runtime pushes in the middle of a turn leaves the trimming edge, and with it the prefix of the
 /// request before, where it is. `prompt_index` is ahead of the history, as it is after a compaction.
 #[tokio::test]
 async fn requests_within_one_turn_keep_one_prefix() {
@@ -6226,7 +6343,7 @@ async fn requests_within_one_turn_keep_one_prefix() {
     }
 }
 
-/// R-279: messages that arrive while a turn runs do not age its results, however many there are. The one result stays
+/// Messages that arrive while a turn runs do not age its results, however many there are. The one result stays
 /// whole in the request, in memory and after a restore; the marked message that opens a turn does count.
 #[tokio::test]
 async fn messages_within_a_turn_never_clear_its_result() {
@@ -6256,7 +6373,7 @@ async fn messages_within_a_turn_never_clear_its_result() {
     assert_eq!(whole_results(&h.handle, vec![]).await, [false], "turns");
 }
 
-/// R-268: a turn the runtime starts by itself (a finished task, a scheduled prompt) ages results like one of the user's,
+/// A turn the runtime starts by itself (a finished task, a scheduled prompt) ages results like one of the user's,
 /// also when its text is a reminder block.
 #[tokio::test]
 async fn a_wake_up_turn_counts_as_a_turn() {
@@ -6277,7 +6394,7 @@ async fn a_wake_up_turn_counts_as_a_turn() {
     assert_eq!(whole.iter().filter(|w| !**w).count(), 6, "{whole:?}");
 }
 
-/// R-268: the edge on pinned turns, with the history far below half of the window. Each request is compared with what was
+/// The edge on pinned turns, with the history far below half of the window. Each request is compared with what was
 /// pushed: only results past the edge differ, and 1.0.51, whose edge moved every turn, had cleared those as well, at most four
 /// turns earlier.
 #[tokio::test]
@@ -6322,7 +6439,7 @@ async fn below_half_only_the_stepped_edge_changes_a_request() {
     }
 }
 
-/// R-268: tool schemas and the images inside tool results fill the window too.
+/// Tool schemas and the images inside tool results fill the window too.
 #[tokio::test]
 async fn tool_schemas_and_result_images_count_towards_half_of_the_window() {
     let images = |n: usize| {
@@ -6436,4 +6553,37 @@ async fn a_rewind_write_is_refused_when_the_history_moved_on_since_its_snapshot(
     assert_eq!(after.prompt_index, 1);
     assert_eq!(after.prompt_texts, ["P0"]);
     assert_eq!(after.last_compaction_prompt_index, None);
+}
+
+#[test]
+fn text_request_bytes_count_messages_and_tools_but_not_pictures() {
+    use fuigo_sampling_types::ToolSpec;
+    let tool = ToolSpec {
+        name: "read_file".to_string(),
+        description: Some("d".repeat(400)),
+        parameters: serde_json::json!({"type": "object"}),
+        freeform: None,
+    };
+    let mut user = ConversationItem::user("u".repeat(4_000));
+    let text_only = crate::estimate_text_request_bytes(
+        &[ConversationItem::system("s".repeat(400)), user.clone()],
+        &[],
+    );
+    user.add_image("data:image/png;base64,AAAA");
+    let with_image = crate::estimate_text_request_bytes(
+        &[ConversationItem::system("s".repeat(400)), user],
+        std::slice::from_ref(&tool),
+    );
+    assert_eq!(
+        text_only, 4_400,
+        "system prompt and message text, nothing else"
+    );
+    assert!(
+        with_image > text_only + 400,
+        "the tool definition is counted: {with_image}"
+    );
+    assert!(
+        with_image < text_only + 1_000,
+        "a picture adds nothing: {with_image}"
+    );
 }

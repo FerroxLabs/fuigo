@@ -13,9 +13,12 @@ pub(crate) mod device_code;
 pub mod error;
 mod external_auth;
 mod flow;
+pub mod flux_signin;
 mod jwt;
 pub mod key_models;
 pub(crate) mod launch;
+#[cfg(all(test, target_os = "linux"))]
+mod strict_rotation_e2e_tests;
 pub use launch::{
     LAUNCH_TOKEN_HEADER_MAX, LaunchCredential, is_launch_run, launch_auth_refusal,
     launch_credential, redacted_argv, set_launch_credential,
@@ -70,12 +73,42 @@ pub use error::{AuthError, RefreshTokenError, RefreshTokenFailedReason};
 pub use manager::{AuthManager, shared_api_key_provider};
 pub(crate) use manager::{AuthRemedy, SilentRefresh};
 pub use meta::{AuthMeta, GateInfo};
+pub(crate) use model::{
+    API_KEY_SCOPE, TOKEN_TTL, UserInfo, default_coding_data_retention_opt_out, is_expired,
+};
 pub use model::{AuthMode, FuigoAuth, LoginSnapshot, lookup_auth};
-pub(crate) use model::{TOKEN_TTL, UserInfo, default_coding_data_retention_opt_out, is_expired};
 pub(crate) use refresh::DiagnosticUploader;
 pub(crate) use storage::read_auth_json_strict;
-pub use storage::{auth_json_path, clear_api_key, read_api_key, read_auth_json, store_api_key};
+pub use storage::{
+    auth_json_path, clear_api_key, read_api_key, read_auth_json, store_api_key,
+    store_browser_api_key,
+};
 pub(crate) use storage::{clear_api_key_async, store_api_key_async};
 
 /// Provider-scoped subscription auth, separate from first-party authority.
 pub mod subscription;
+
+/// Opens `url` in the user's browser, unless no browser can show here (Linux or BSD with no display,
+/// such as an SSH session): then it fails at once and the caller's printed URL or code is the way in.
+pub fn open_browser(url: &str) -> std::io::Result<()> {
+    if !browser_can_open(|name| std::env::var_os(name), fuigo_tty_utils::is_wsl()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no display to open a browser on",
+        ));
+    }
+    webbrowser::open(url)
+}
+
+/// macOS and Windows always have a desktop, and WSL opens the Windows browser with no display; elsewhere a
+/// browser needs `DISPLAY` or `WAYLAND_DISPLAY`, or an explicit `BROWSER`.
+pub(crate) fn browser_can_open(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    wsl: bool,
+) -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
+        || wsl
+        || ["BROWSER", "WAYLAND_DISPLAY", "DISPLAY"]
+            .iter()
+            .any(|name| var(name).is_some_and(|v| !v.is_empty()))
+}

@@ -74,7 +74,7 @@ fn unclosed_own_tag_is_not_replaced_from() {
     assert!(text.starts_with(&prompt), "{text:?}");
 }
 
-/// Astra r1 #1: an earlier unclosed own tag must not pair with a later block's
+/// An earlier unclosed own tag must not pair with a later block's
 /// close; re-injecting twice keeps the text between them.
 #[test]
 fn unclosed_own_tag_does_not_pair_with_a_later_block() {

@@ -734,12 +734,14 @@ async fn prepare_grep(
     use crate::types::tool_metadata::{resolve_cwd, shared_resources};
     let resources = shared_resources(ctx)?;
     let cwd = resolve_cwd(ctx, &resources).await?;
-    let (display_cwd, hints_enabled, deny_read_globs) = {
+    let (display_cwd, hints_enabled, deny_read_globs, env_policy) = {
         let res = resources.lock().await;
         (
             res.get::<DisplayCwd>().map(|d| d.0.clone()),
             res.get::<PathNotFoundHints>().is_some_and(|h| h.0),
             crate::types::resources::deny_read_globs_for_call(ctx, &res),
+            res.get::<crate::types::resources::SearchEnvPolicy>()
+                .map(|p| p.0.clone()),
         )
     };
 
@@ -755,7 +757,7 @@ async fn prepare_grep(
     let display_base = display_cwd_or_cwd(&cwd, display_cwd.as_deref());
     let cwd_display = display_base.display().to_string();
 
-    // P166 Grok r5 MEDIUM 3 sweep: ripgrep searches a path it is given even when that path is gitignored, so an
+    // Ripgrep searches a path it is given even when that path is gitignored, so an
     // ignored search path (logical or physical) is refused like `read_file` refuses it.
     if let Some(path) = input.path.as_deref()
         && crate::implementations::fuigo_build::read_file::tool_path_refused_by_gitignore(
@@ -820,6 +822,7 @@ async fn prepare_grep(
             &cwd,
             &display_base,
             hints_enabled,
+            &deny_read_globs,
         )
         .await;
         return Ok(GrepStep::Early(GrepSearchOutput {
@@ -843,7 +846,9 @@ async fn prepare_grep(
     let rg_exec = rg_path()?;
 
     let mut cmd = Command::new(rg_exec);
-    cmd.arg("--heading")
+    // A user's RIPGREP_CONFIG_PATH must not change the output this tool parses.
+    cmd.arg("--no-config")
+        .arg("--heading")
         .arg("--with-filename")
         .arg("--line-number")
         .arg("--color=never")
@@ -861,7 +866,7 @@ async fn prepare_grep(
         cmd.arg("--glob").arg(glob);
     }
 
-    // P198 round 3: Read-deny rules are NOT translated into ripgrep globs (a second matcher that disagreed with the
+    // Read-deny rules are NOT translated into ripgrep globs (a second matcher that disagreed with the
     // policy both ways). Ripgrep prints `--json` records for a directory search and `RgJsonStream` drops every record
     // of a file the policy matcher denies, before any line or head-limit accounting. (An explicit FILE search prints no
     // path and was judged above.) Cost: ripgrep still reads denied files; their results are discarded.
@@ -943,7 +948,7 @@ async fn prepare_grep(
     cmd.arg("--max-filesize").arg("5M");
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    crate::util::detach_search_command(&mut cmd);
+    crate::util::detach_search_command(&mut cmd, env_policy.as_ref());
 
     #[allow(clippy::disallowed_methods)]
     // search helper; killed and reaped with a bound on timeout/truncation,
@@ -1036,7 +1041,7 @@ impl tokio::io::AsyncRead for RgStdout {
     }
 }
 
-/// Forward ripgrep's `--null` output through `stream` (P198 round 3). The returned reader ends when ripgrep's output ends;
+/// Forward ripgrep's `--null` output through `stream`. The returned reader ends when ripgrep's output ends;
 /// if the reader is dropped (the head limit was reached) the forwarder stops and drops ripgrep's pipe.
 fn filtered_stdout(
     mut pipe: ChildStdout,
@@ -1228,6 +1233,9 @@ fn grep_partial_timeout_output(
     output
 }
 
+/// Ends the results of a search that could not read every file.
+pub(crate) const SKIPPED_FILES_NOTE: &str = "Some files could not be read and were skipped.";
+
 /// Build the authoritative terminal card from the fully-read rg output.
 /// Single source of truth; the streamed body is a faithful prefix of it.
 fn finalize_grep(
@@ -1259,6 +1267,12 @@ fn finalize_grep(
             file_matches: Vec::new(),
         };
     }
+
+    // Some files could not be read, but others match
+    let (exit_code, skipped) = match exit_code {
+        2 if !stdout.is_empty() => (0, format!("\n{SKIPPED_FILES_NOTE}")),
+        code => (code, String::new()),
+    };
 
     if exit_code == 2 {
         let error_msg = format!(
@@ -1343,7 +1357,7 @@ fn finalize_grep(
 
     GrepSearchOutput {
         stdout: format!(
-            "<workspace_result workspace_path=\"{}\">\n{}\n</workspace_result>",
+            "<workspace_result workspace_path=\"{}\">\n{}{skipped}\n</workspace_result>",
             config.cwd_display, formatted_output
         )
         .into_bytes(),
@@ -1365,7 +1379,7 @@ fn finalize_grep_filtered(
 ) -> GrepSearchOutput {
     let stdout = String::from_utf8_lossy(&stdout_buf);
     let no_files_searched = String::from_utf8_lossy(&stderr_buf).contains("No files were searched");
-    // P198 round 4: with read rules ripgrep's stderr names files and is NEVER shown; some allowed results may exist.
+    // With read rules ripgrep's stderr names files and is NEVER shown; some allowed results may exist.
     let partial_failure = config.filtered && exit_code == 2 && !stdout.is_empty();
     // Part G: ripgrep's OWN pattern error names no file and is shown as without rules; any other stderr may name one.
     let own_error = config.filtered
@@ -2730,6 +2744,38 @@ mod tests {
         }
     }
 
+    /// ripgrep exits with 2 when it could not read a file, whether or not other files match.
+    #[test]
+    fn a_search_that_could_not_read_a_file_keeps_its_matches() {
+        let denied = b"rg: /ws/b.txt: Permission denied (os error 13)\n";
+        for (mode, raw, count) in [
+            (OutputMode::Content, "a.txt\n1:one\n2:two\n", 2),
+            (OutputMode::FilesWithMatches, "a.txt\nc.txt\n", 2),
+            (OutputMode::Count, "a.txt:2\n", 2),
+        ] {
+            let config = grep_config(mode, DEFAULT_TOOL_OUTPUT_BYTES, None);
+            let card = |stderr: &[u8], code| {
+                finalize_grep(raw.into(), false, stderr.to_vec(), code, &config)
+            };
+            let (whole, partial) = (card(b"", 0), card(denied, 2));
+            assert_eq!((partial.exit_code, partial.match_count), (0, count));
+            let whole = String::from_utf8(whole.stdout).unwrap();
+            assert_eq!(
+                String::from_utf8(partial.stdout).unwrap(),
+                whole.replace(
+                    "\n</workspace_result>",
+                    "\nSome files could not be read and were skipped.\n</workspace_result>"
+                )
+            );
+            let none = finalize_grep(Vec::new(), false, denied.to_vec(), 2, &config);
+            assert_eq!(none.exit_code, 2);
+            assert!(
+                none.stdout
+                    .starts_with(b"Error calling tool: rg: /ws/b.txt")
+            );
+        }
+    }
+
     #[test]
     fn resolve_effective_head_limit_defaults_when_omitted() {
         let mut input = make_grep_input("x");
@@ -3114,7 +3160,7 @@ mod tests {
         drop(stdout_pipe);
     }
 
-    /// P166 Grok r5 MEDIUM 3 sweep: ripgrep searches an explicitly named path even when it is gitignored, so with
+    /// Ripgrep searches an explicitly named path even when it is gitignored, so with
     /// `RespectGitignore` on, an ignored search path (logical or physical) is refused like `read_file` refuses it.
     #[cfg(unix)]
     #[tokio::test]
@@ -3216,7 +3262,7 @@ mod tests {
         all
     }
 
-    /// P198 round 4: binary notices, odd names, a failing ripgrep and "nothing denied" through the `--json` records.
+    /// Binary notices, odd names, a failing ripgrep and "nothing denied" through the `--json` records.
     #[cfg(unix)]
     #[tokio::test]
     async fn json_records_hide_denied_files_in_every_mode() {
@@ -3235,7 +3281,7 @@ mod tests {
         .await;
     }
 
-    /// P198 round 4: with context lines and a rule that denies nothing, the re-rendered content is the text form.
+    /// With context lines and a rule that denies nothing, the re-rendered content is the text form.
     #[cfg(unix)]
     #[tokio::test]
     async fn json_rendering_equals_text_rendering_with_context() {
@@ -3287,7 +3333,7 @@ mod tests {
     }
 
     /// W-SEC-20: a search rooted at `/proc`, at a symlink to it, or over a workspace linking into it returns no process
-    /// private file, with no rules (Astra R2 scenario: cwd a repo, root `/proc`).
+    /// private file, with no rules.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_proc_root_returns_no_process_private_file() {
@@ -3327,7 +3373,7 @@ mod tests {
         }
     }
 
-    /// P198 round 3: results are post-filtered by the policy matcher (symlinked cwd, case, outside rule, braces,
+    /// Results are post-filtered by the policy matcher (symlinked cwd, case, outside rule, braces,
     /// false-denial guards, odd names, missing cwd), in every output mode.
     #[cfg(unix)]
     #[tokio::test]
@@ -3338,7 +3384,7 @@ mod tests {
         .await;
     }
 
-    /// P198 round 3: a denied file is not counted in the count lines, and a file name with a colon stays attributed.
+    /// A denied file is not counted in the count lines, and a file name with a colon stays attributed.
     #[cfg(unix)]
     #[tokio::test]
     async fn counts_exclude_denied_files() {

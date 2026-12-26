@@ -791,7 +791,7 @@ async fn yolo_mode_without_deny_rules_approves_everything() {
         |handle, gw, _cwd| async move {
             // W-SEC-07 asks before removing `/` even in yolo; every other command below stays auto-approved
             // (an unscripted prompt would panic the fake gateway).
-            // `rm -rf /` raises TWO prompts: the W-SEC-07 broad-rm ask (R-94) and the session-fence ask for
+            // `rm -rf /` raises TWO prompts: the W-SEC-07 broad-rm ask and the session-fence ask for
             // deleting an ancestor of <fuigo home>/sessions (R-134 / R-141(2)); R-156 keeps both.
             gw.expect_allow_once();
             gw.expect_allow_once();

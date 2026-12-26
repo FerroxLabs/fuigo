@@ -279,10 +279,14 @@ pub struct RewindRequest {
     pub target_prompt_index: usize,
     /// Whether to force rewind even with conflicts
     pub force: bool,
-    /// With `force`: the conflict paths the user agreed to overwrite (empty after a clean preview). A conflict not
-    /// listed stops the rewind before anything changes. `None` = every conflict is overwritten (older clients).
+    /// With `force`: the conflict paths the user agreed to overwrite (empty after a clean preview). A conflict neither
+    /// listed here nor in `keep_conflicts` stops the rewind before anything changes. `None` counts as an empty list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_conflicts: Option<Vec<String>>,
+    /// With `force`: the conflict paths the user chose to keep. They are restored in neither domain and come back as
+    /// not-restored lines; a path in both lists is kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_conflicts: Vec<String>,
     /// Clients must specify this explicitly.
     /// Defaults to `All` for backwards compatibility with older clients.
     #[serde(default = "default_rewind_mode")]
@@ -321,9 +325,40 @@ pub struct RewindResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_moved: Option<HeadMoved>,
     /// File-tool targets restored as 1.0.50 did, with no identity check: a record from before R-42, or a write whose
-    /// identity the backend could not report (an ACP client's file system, Windows) (R-55).
+    /// identity the backend could not report (an ACP client's file system, Windows).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<String>,
+    /// Paths the rewind deleted (files the undone turns created).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_files: Vec<String>,
+    /// A copy of what the rewind replaced was saved first: `fuigo/rewind/undo` puts it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undo_available: bool,
+    /// File-tool paths restored with no saved copy (no snapshot store, a secret name, a full store): undo cannot put
+    /// them back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_undo: Vec<String>,
+}
+
+/// One path an undo left as it is: it changed since the rewind. `copy` is the file the saved copy goes (or went) to,
+/// beside it under a new name; `None` when none can be written.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UndoSkip {
+    pub path: String,
+    pub reason: String,
+    pub copy: Option<String>,
+}
+
+/// The answer to `fuigo/rewind/undo`: a preview (`run: false`) changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RewindUndoResponse {
+    pub success: bool,
+    /// An unused undo record exists.
+    pub available: bool,
+    /// Paths written back (or, in a preview, to be).
+    pub write_back: Vec<String>,
+    pub skipped: Vec<UndoSkip>,
+    pub error: Option<String>,
 }
 
 /// A file a rewind does not restore, and why.
@@ -352,6 +387,9 @@ pub struct RewindPointsRequest {}
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RewindPointsResponse {
     pub rewind_points: Vec<RewindPointInfo>,
+    /// An unused undo record of an earlier rewind exists (`fuigo/rewind/undo`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undo_available: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -603,11 +641,11 @@ pub struct StartupHints {
     /// S1 (1.0.47): the host declared `fuigo/permissionPrompts` at initialize. Stamped by the agent, never from session meta.
     #[serde(skip)]
     pub(crate) client_prompts: bool,
-    /// F3-SNAP-14 (R-106): a foreign connection's load spawned the session. It runs its default but never writes the
+    /// A foreign connection's load spawned the session. It runs its default but never writes the
     /// stored mode at start. Stamped by the agent from the leader's verdict, never from client metadata.
     #[serde(skip)]
     pub(crate) foreign_start: bool,
-    /// F3-SNAP-14 (R-106): the mode came from an explicit command-line flag, so it is stored even when it is `ask` over
+    /// The mode came from an explicit command-line flag, so it is stored even when it is `ask` over
     /// an unmarked session (a later resume never falls to a looser default). Stamped by the agent from the request's
     /// `fuigo/permissionModeFromCli` or the headless overrides; a client setting it can only make the marker stricter.
     #[serde(skip)]
@@ -622,7 +660,7 @@ pub struct StartupHints {
     #[serde(default)]
     pub inherited_prefix_len: Option<usize>,
     /// When true, this session is a subagent child and its prompts should not be appended to the per-CWD prompt_history.jsonl file.
-    /// R-112 (3): set only by the agent's subagent spawn, never from client metadata (a subagent never stores its approval
+    /// Set only by the agent's subagent spawn, never from client metadata (a subagent never stores its approval
     /// mode, so a client claiming it could keep an older, looser marker in place).
     #[serde(skip)]
     pub is_subagent: bool,
@@ -640,7 +678,7 @@ pub struct StartupHints {
     /// Emitted as `parent_agent_id` on the turn span for trace attribution.
     #[serde(default)]
     pub parent_session_id: Option<String>,
-    /// R-92(A): the instruction cutoffs the in-process creator of a child decided and recorded on its summary. Never read
+    /// The instruction cutoffs the in-process creator of a child decided and recorded on its summary. Never read
     /// from the wire.
     #[serde(skip)]
     pub(crate) rule_cutoffs: Option<crate::session::agent_rebuild::SessionCutoffs>,
@@ -814,6 +852,7 @@ mod tests {
     fn rewind_request_roundtrip() {
         let original = RewindRequest {
             approved_conflicts: None,
+            keep_conflicts: vec![],
             target_prompt_index: 3,
             force: false,
             mode: RewindMode::ConversationOnly,
@@ -841,6 +880,9 @@ mod tests {
             not_restored: vec![],
             head_moved: None,
             unchecked: vec![],
+            deleted_files: vec![],
+            undo_available: false,
+            no_undo: vec![],
         };
         let v = serde_json::to_value(&resp).unwrap();
         assert_eq!(v["mode"], json!("conversation_only"));
@@ -863,6 +905,9 @@ mod tests {
             not_restored: vec![],
             head_moved: None,
             unchecked: vec![],
+            deleted_files: vec![],
+            undo_available: false,
+            no_undo: vec![],
         };
         let v = serde_json::to_value(&resp).unwrap();
         assert!(v["prompt_text"].is_null());

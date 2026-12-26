@@ -607,7 +607,7 @@ mod imp {
         if fd < 0 {
             return false;
         }
-        // Never follow or adopt a planted link, device or foreign file (audit S11-F5): the slot must be a regular
+        // Never follow or adopt a planted link, device or foreign file: the slot must be a regular
         // file owned by this user. Truncation waits until it has been checked (no O_TRUNC on the open).
         if !is_own_regular_file(fd) {
             unsafe {

@@ -4,6 +4,7 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span, Text};
 
 use super::TOOL_HEADER_RANGE;
+use super::read::failure_reason;
 use crate::appearance::AppearanceConfig;
 use crate::render::line_utils::truncate_str;
 use crate::scrollback::block::BlockContent;
@@ -114,7 +115,9 @@ impl WebSearchToolCallBlock {
                 // Collapsed shows deduplicated domain count as "sites".
                 // The fullscreen footer shows raw citation count as "Sources".
                 let site_count = self.unique_domains().len();
-                let suffix = if site_count > 0 {
+                let suffix = if let Some(error) = &self.error {
+                    format!(" (failed: {})", failure_reason(error))
+                } else if site_count > 0 {
                     let s = if site_count == 1 { "" } else { "s" };
                     format!(" ({site_count} site{s})")
                 } else {
@@ -123,12 +126,13 @@ impl WebSearchToolCallBlock {
 
                 // Only show suffix if prefix + suffix fit within width.
                 // Otherwise drop it to avoid overflow on narrow terminals.
-                let suffix_fits = prefix.len() + suffix.len() < w;
+                let suffix_fits = self.error.is_some() || prefix.len() + suffix.len() < w;
                 let effective_suffix = if suffix_fits { &suffix } else { "" };
 
+                // The query keeps at least two thirds of the line: a failure's reason is what gets cut.
                 let query_budget = w
                     .saturating_sub(prefix.len())
-                    .saturating_sub(effective_suffix.len());
+                    .saturating_sub(effective_suffix.len().min(w / 3));
                 let display_query = truncate_str(&self.query, query_budget);
 
                 let mut spans = vec![
@@ -138,7 +142,7 @@ impl WebSearchToolCallBlock {
                 if !effective_suffix.is_empty() {
                     spans.push(Span::styled(effective_suffix.to_string(), theme.dim()));
                 }
-                Line::from(spans)
+                crate::render::line_utils::truncate_line(Line::from(spans), w)
             }
             None => {
                 // Expanded: full query, no suffix.

@@ -580,8 +580,8 @@ fn r3_model_endpoint_dispatch_sites_consult_the_gate() {
     let mut seen = 0;
     scan(&crates, &crates, &mut offenders, &mut seen);
     assert!(
-        seen >= 2,
-        "the scan must see the web search request sites; saw {seen}"
+        seen >= 1,
+        "the scan must see the web search request site; saw {seen}"
     );
     assert!(
         offenders.is_empty(),

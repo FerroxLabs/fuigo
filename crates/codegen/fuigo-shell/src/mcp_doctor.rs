@@ -395,11 +395,38 @@ fn format_mcp_error(label: &str, err: &mcp_servers::McpError) -> Check {
             source.to_string(),
             "check command and permissions",
         ),
+        McpError::AuthRequired { .. } => Check::fail(
+            "sign-in required",
+            err.to_string(),
+            "run `fuigo mcp login <server>`",
+        ),
+        McpError::HandshakeFailed { .. }
+            if err.failure_kind() == fuigo_mcp::servers::McpFailureKind::NeedsAuth =>
+        {
+            Check::fail(
+                "sign-in required",
+                err.to_string(),
+                "run `fuigo mcp login <server>`",
+            )
+        }
         McpError::HandshakeFailed { source, .. } => {
             Check::fail("handshake failed", source.to_string(), "check server logs")
         }
         _ => Check::fail(label, err.to_string(), "check server logs"),
     }
+}
+
+/// Fuigo has no legacy SSE client: an `sse` server is spoken to over streamable HTTP, so a server that only offers
+/// the old two-endpoint SSE protocol fails the handshake. Say so instead of "check server logs".
+fn legacy_sse_hint(transport: &str, mut check: Check) -> Check {
+    if transport == "sse" && !check.passed && check.label == "handshake failed" {
+        check.hint = Some(
+            "Fuigo talks streamable HTTP to `sse` servers; a legacy SSE-only server fails here. \
+             Point `url` at its streamable HTTP endpoint (often `/mcp`) or bridge it with a stdio proxy"
+                .to_string(),
+        );
+    }
+    check
 }
 
 // ── Per-server orchestration ────────────────────────────────────
@@ -449,7 +476,7 @@ async fn check_server(
             checks.push(check);
             match check_handshake(&client).await {
                 Err(check) => {
-                    checks.push(check);
+                    checks.push(legacy_sse_hint(&transport, check));
                 }
                 Ok((service, check)) => {
                     checks.push(check);
@@ -821,7 +848,7 @@ pub async fn login(
 }
 
 /// Drop the tool cache of the server `name` just removed from `config_path`, the user's `config.toml` or a project's
-/// `<dir>/.fuigo/config.toml` (R-131 (5)). Every home source shares one key; at worst that costs one cache miss.
+/// `<dir>/.fuigo/config.toml`. Every home source shares one key; at worst that costs one cache miss.
 pub fn forget_cached_tools(config_path: &Path, name: &str) {
     use mcp_approvals::DefinitionOrigin;
     let origin = if config_path == crate::util::config::user_config_path() {
@@ -987,6 +1014,27 @@ pub fn print_report(report: &DoctorReport) {
 mod tests {
     use super::*;
     use mcp_servers::McpError;
+
+    #[test]
+    fn auth_required_points_at_mcp_login() {
+        let check = format_mcp_error(
+            "handshake failed",
+            &McpError::AuthRequired {
+                server: "linear".into(),
+            },
+        );
+        assert_eq!(check.label, "sign-in required");
+        assert!(check.hint.as_deref().unwrap().contains("fuigo mcp login"));
+    }
+
+    #[test]
+    fn legacy_sse_handshake_failure_explains_the_transport() {
+        let failed = || Check::fail("handshake failed", "boom", "check server logs");
+        let sse = legacy_sse_hint("sse", failed());
+        assert!(sse.hint.as_deref().unwrap().contains("streamable HTTP"));
+        let http = legacy_sse_hint("http", failed());
+        assert_eq!(http.hint.as_deref(), Some("check server logs"));
+    }
 
     #[test]
     fn timeout_gets_specific_hint() {
@@ -1222,7 +1270,7 @@ for line in sys.stdin:
         for refusal in rig.both_refusals("repo").await {
             assert_eq!(refusal.label, "folder untrusted");
         }
-        // R-180 (3): the user's own server named like a sanitized project name is refused, as in a session.
+        // The user's own server named like a sanitized project name is refused, as in a session.
         std::fs::write(
             project.join("config.toml"),
             [rig.definition("repo"), rig.definition("\"re.po\"")].concat(),
@@ -1249,7 +1297,7 @@ for line in sys.stdin:
         ]
     }
 
-    /// R-180 (2): a vendor source the user turned off is off for both commands, which name the setting; doctor still
+    /// A vendor source the user turned off is off for both commands, which name the setting; doctor still
     /// shows its servers.
     #[cfg(unix)]
     #[tokio::test]
@@ -1293,7 +1341,7 @@ for line in sys.stdin:
         assert!(report.servers[0].healthy, "doctor shows everything");
     }
 
-    /// R-180 (2): the sign-in of a plugin's server does not pick up the OAuth client of a same-named `~/.claude.json`
+    /// The sign-in of a plugin's server does not pick up the OAuth client of a same-named `~/.claude.json`
     /// server when that source is off.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
@@ -1412,12 +1460,12 @@ for line in sys.stdin:
             .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
             .count();
         assert_eq!(asides, 1);
-        // R-175: the failed browser is logged, the sign-in URL is not.
+        // The failed browser is logged, the sign-in URL is not.
         let log = std::fs::read_to_string(&log).unwrap();
         let shown = shown.lock().unwrap();
         assert_eq!(shown.len(), 1);
         assert!(log.contains("Failed to open browser for MCP OAuth"));
-        // R-180 (5): an automatic re-sign-in shows no URL, so the warning says where to get one.
+        // An automatic re-sign-in shows no URL, so the warning says where to get one.
         assert!(log.contains("`fuigo mcp login fx`") && log.contains("/mcps"));
         assert!(!log.contains(&shown[0]), "the sign-in URL is logged");
     }

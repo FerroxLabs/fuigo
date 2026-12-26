@@ -108,7 +108,7 @@ impl<T> Clone for LocalRef<'_, T> {
 const NO_AGENT: u64 = 0;
 
 /// Source of [`BoundTasks::id`]s. An id is never reused, unlike an address: a stale `LocalRef` to a dropped agent must
-/// not pass for one to a later agent that happens to be allocated in the same place (P84 Astra r3).
+/// not pass for one to a later agent that happens to be allocated in the same place.
 static NEXT_AGENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(NO_AGENT + 1);
 
 thread_local! {

@@ -50,6 +50,39 @@ fn scratch(tag: &str) -> PathBuf {
     dunce::canonicalize(&root).unwrap()
 }
 
+/// A hook that is a symlink runs where it leads, so that target is protected too: in the
+/// repository's own hooks, a submodule's, and when it dangles (a command could create it).
+#[cfg(unix)]
+#[test]
+fn a_symlinked_hook_protects_where_it_leads() {
+    let root = scratch("hook-links");
+    let ws = root.join("ws");
+    let hooks = ws.join(".git/hooks");
+    let sub_hooks = ws.join(".git/modules/lib/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::create_dir_all(&sub_hooks).unwrap();
+    std::fs::write(ws.join(".git/modules/lib/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(ws.join("scripts")).unwrap();
+    std::fs::write(ws.join("scripts/hook.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(ws.join("scripts/sub.sh"), "#!/bin/sh\n").unwrap();
+    std::os::unix::fs::symlink("../../scripts/hook.sh", hooks.join("pre-commit")).unwrap();
+    std::os::unix::fs::symlink("../../scripts/later.sh", hooks.join("post-checkout")).unwrap();
+    std::os::unix::fs::symlink("../../../../scripts/sub.sh", sub_hooks.join("pre-push")).unwrap();
+    std::fs::write(ws.join("scripts/not-a-hook.sh"), "").unwrap();
+    std::os::unix::fs::symlink("../../scripts/not-a-hook.sh", hooks.join("README")).unwrap();
+
+    let got = git_entries(&ws, None, std::slice::from_ref(&ws));
+    for target in ["scripts/hook.sh", "scripts/later.sh", "scripts/sub.sh"] {
+        assert!(got.contains(&path(ws.join(target))), "{target}: {got:?}");
+    }
+    assert!(
+        !got.contains(&path(ws.join("scripts/not-a-hook.sh"))),
+        "{got:?}"
+    );
+    assert!(!is_protected(&ws.join("scripts/other.sh"), &got));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `core.hooksPath` is resolved as git resolves it — `~/…` under the user's home, relative under
 /// the working tree — and a global one in `~/.gitconfig` or `~/.config/git/config` is protected
 /// too; a `~` value with no home to resolve it names nothing rather than a folder in the workspace.

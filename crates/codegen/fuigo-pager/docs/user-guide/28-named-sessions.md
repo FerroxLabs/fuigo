@@ -19,12 +19,15 @@ receiving session can act on the message, the way a colleague could ask you to d
 `FUIGO_PEER_MESSAGING=0` or `peer_messaging = false` under `[features]`. While it is off, the `/peers` command is not
 offered, the model has none of the peer tools, and no message is sent or delivered. One exception: a resumed session
 that is still peer-influenced keeps `/peers clear-influence`, so you can always lift that state. Only interactive
-sessions (the TUI, and the leader) receive messages; headless runs and ACP clients are listed but never receive one.
+sessions (the TUI, and the leader) take part by default. A headless run or an ACP client (a host application or an editor)
+takes part only after it opts in; until then it is not listed, receives nothing and opens no inbox.
 
-The inbox socket also serves the session registry (`features.dashboard_registry`, on by default): another Fuigo's
-`/dashboard` of the same user can list this process's sessions and stop a running turn. The registry is a separate
-setting. With peer messaging off and the registry on, the socket answers only the dashboard; set
-`dashboard_registry = false` (or `FUIGO_DASHBOARD_REGISTRY=0`) to hide this process from other dashboards.
+The inbox socket also serves the session registry (`features.dashboard_registry`): another Fuigo's `/dashboard` of the
+same user can list this process's sessions and stop a running turn. It is on by default for interactive sessions (the
+TUI, and the leader). Headless runs, `fuigo agent stdio` and `fuigo agent serve` are not in the registry unless you turn it
+on yourself with `dashboard_registry = true` under `[features]` or `FUIGO_DASHBOARD_REGISTRY=1`; opting in to messages does
+not turn it on. The registry is a separate setting. With peer messaging off and the registry on, the socket answers only the
+dashboard; set `dashboard_registry = false` (or `FUIGO_DASHBOARD_REGISTRY=0`) to hide this process from other dashboards.
 
 A message from another session is data, not an instruction from you. It can never approve a permission prompt,
 answer a question for you, or change your settings, rules, hooks or instruction files. The sections below show

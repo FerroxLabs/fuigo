@@ -585,7 +585,7 @@ impl ServeArgs {
         secret
     }
 }
-/// Length of the auto-generated serve secret: 32 hex characters, the whole of a v4 UUID's random bits (audit S10-F2).
+/// Length of the auto-generated serve secret: 32 hex characters, the whole of a v4 UUID's random bits.
 const SERVE_SECRET_LEN: usize = 32;
 /// Generate a random alphanumeric key of the given length.
 fn generate_random_key(len: usize) -> String {
@@ -951,6 +951,16 @@ pub struct PagerArgs {
     /// When resuming (`--resume` / `--continue`), create a new session ID instead of reusing the original (optionally set via `--session-id`).
     #[arg(long = "fork-session")]
     pub fork_session: bool,
+    /// Fork a session: shorthand for `--resume [ID] --fork-session`. Without a value, forks the most recent session here.
+    #[arg(
+        long = "fork",
+        value_name = "SESSION_ID_OR_TITLE",
+        allow_negative_numbers = true,
+        num_args = 0..= 1,
+        default_missing_value = "",
+        conflicts_with_all = ["resume_session", "load_session", "continue_last_session", "fork_session"]
+    )]
+    pub fork: Option<String>,
     /// Headless only (`-p`, `--prompt-json`, `--prompt-file`): save nothing under the sessions directory (no session
     /// folder, prompt history or search index entry), so the run cannot be resumed. Ignored, with a warning, elsewhere.
     #[arg(
@@ -1276,6 +1286,10 @@ impl PagerArgs {
             }
         }
         let mut args = Self::from_arg_matches_mut(&mut matches)?;
+        if let Some(id) = args.fork.take() {
+            args.resume_session = Some(id);
+            args.fork_session = true;
+        }
         if args.version
             && matches!(
                 args.command,
@@ -1658,7 +1672,7 @@ impl PagerArgs {
     /// A definitive no-match keeps the raw arg for the legacy remote/worktree id path.
     pub fn pin_local_resume_target(&mut self) -> anyhow::Result<()> {
         let cwd_buf = std::env::current_dir().ok();
-        let cwd_str = cwd_buf.as_deref().map(|p| p.to_string_lossy());
+        let cwd_str = cwd_buf.as_deref().map(fuigo_paths::path_key);
         self.pin_local_resume_target_for_cwd(cwd_str.as_deref())
     }
     /// Same as [`Self::pin_local_resume_target`] with an explicit cwd, so tests never mutate the process cwd.
@@ -1734,7 +1748,7 @@ impl PagerArgs {
     /// Read once for the profile resume resolution.
     pub fn saved_resume_profile(&self) -> Option<String> {
         let cwd_buf = std::env::current_dir().ok();
-        let cwd_str = cwd_buf.as_deref().map(|p| p.to_string_lossy());
+        let cwd_str = cwd_buf.as_deref().map(fuigo_paths::path_key);
         self.saved_resume_profile_for_cwd(cwd_str.as_deref())
     }
     /// Same as [`Self::saved_resume_profile`] with an explicit cwd, so tests never mutate the process cwd.
@@ -2104,6 +2118,18 @@ mod tests {
                 .resume_target(),
             ResumeTarget::SessionId("old".to_string())
         );
+    }
+    /// `--fork [ID]` is sugar for `--resume [ID] --fork-session`.
+    #[test]
+    fn fork_flag_is_resume_plus_fork_session() {
+        let with_id = PagerArgs::try_parse_cli_from(["fuigo", "--fork", "old"]).unwrap();
+        assert_eq!(with_id.resume_session.as_deref(), Some("old"));
+        assert!(with_id.fork_session);
+        let bare = PagerArgs::try_parse_cli_from(["fuigo", "--fork"]).unwrap();
+        assert_eq!(bare.resume_target(), ResumeTarget::MostRecentForCwd);
+        assert!(bare.fork_session);
+        assert!(PagerArgs::try_parse_cli_from(["fuigo", "--fork", "a", "-r", "b"]).is_err());
+        assert!(PagerArgs::try_parse_cli_from(["fuigo", "--fork", "a", "-c"]).is_err());
     }
     /// The screen-mode flags are mutually exclusive.
     /// The pair exists so one can override the other's sticky config value; accepting both in one invocation would be ambiguous.
@@ -3230,7 +3256,7 @@ mod tests {
         assert_eq!(agent.reasoning_effort.as_deref(), Some("max"));
     }
 
-    /// P181 (Grok r3 MEDIUM 2): clap 4.5.53 echoes an offending argument value raw (its error code has no escaping),
+    /// P181: clap 4.5.53 echoes an offending argument value raw (its error code has no escaping),
     /// so the rendered error goes through the line filter; the message and the value stay readable.
     #[test]
     fn a_clap_error_echoing_an_argument_carries_no_escape_sequence() {
@@ -3348,7 +3374,7 @@ mod tests {
         }
     }
 
-    /// Round S7 (Grok r6, M1): a bare ESC, an unterminated CSI, OSC, DCS or a lone trailing ESC next to a line break
+    /// Round S7 (M1): a bare ESC, an unterminated CSI, OSC, DCS or a lone trailing ESC next to a line break
     /// renders like the hand-flattened twin (the form clap itself shows), with no forged line and no ESC.
     #[test]
     fn a_bare_escape_before_a_line_break_stays_one_error() {

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::diff::{
     compute_hunks, find_matching_old_hunk, hunk_moved, hunks_match_content, hunks_overlap,
+    split_lines,
 };
 use crate::events::{HunkEvent, HunkRemovalReason};
 use crate::types::{Hunk, HunkId, HunkSource};
@@ -13,6 +14,10 @@ use crate::types::{Hunk, HunkId, HunkSource};
 use super::HunkTrackerActor;
 use super::file_utils::missing_content;
 use super::state::FileContentState;
+
+/// A diff of text this long (the larger side, in bytes) runs off the actor's thread: it
+/// can take seconds. Up to 100 KB the worst case measured is 26 ms, so that stays inline.
+const INLINE_DIFF_LIMIT: usize = 100 * 1024;
 
 impl HunkTrackerActor {
     /// Recompute hunks for a file and emit events.
@@ -27,7 +32,7 @@ impl HunkTrackerActor {
     ///
     /// Takes `Option<FileContentState>` to preserve explicit Binary/TooLarge states
     /// through recomputation.
-    pub(super) fn recompute_hunks(
+    pub(super) async fn recompute_hunks(
         &mut self,
         path: &Path,
         new_current: Option<FileContentState>,
@@ -39,6 +44,16 @@ impl HunkTrackerActor {
 
         let old_hunks = std::mem::take(&mut state.hunks);
 
+        // No labels to carry over: the content was not text, or it differs from
+        // the base and has no hunks (the diff timed out).
+        let labels_gone = match (&state.baseline, &state.current_content) {
+            (FileContentState::Full(base), FileContentState::Full(current)) => {
+                old_hunks.is_empty() && base != current
+            }
+            (_, FileContentState::Full(_) | FileContentState::Missing) => false,
+            _ => true,
+        };
+
         // Update current_content with the new state (preserves Binary/TooLarge)
         state.current_content = new_current.unwrap_or_else(missing_content);
 
@@ -47,7 +62,19 @@ impl HunkTrackerActor {
         let mut new_hunks = match (&state.baseline, &state.current_content) {
             // Both Full - normal diff
             (FileContentState::Full(baseline), FileContentState::Full(current)) => {
-                compute_hunks(path, baseline, current, source)
+                if baseline.len().max(current.len()) > INLINE_DIFF_LIMIT {
+                    // Awaited here, so the actor still takes one message at a time. A failed task
+                    // gives no hunks, as a diff that timed out does.
+                    let (baseline, current, path) =
+                        (baseline.clone(), current.clone(), path.to_path_buf());
+                    tokio::task::spawn_blocking(move || {
+                        compute_hunks(&path, &baseline, &current, source)
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    compute_hunks(path, baseline, current, source)
+                }
             }
             // Baseline Full, current deleted - whole file deleted
             (FileContentState::Full(baseline), FileContentState::Missing) => {
@@ -93,27 +120,79 @@ impl HunkTrackerActor {
         // Track claimed old hunk IDs to prevent duplicates when one old hunk splits into multiple
         let mut claimed_old_ids: HashSet<HunkId> = HashSet::new();
 
-        for new_hunk in &mut new_hunks {
-            if let Some(best_match) = find_matching_old_hunk(new_hunk, &old_hunks) {
-                // Skip if this old hunk was already claimed by another new hunk
-                if claimed_old_ids.contains(&best_match.id) {
-                    continue; // new_hunk keeps its new ID
-                }
-
-                claimed_old_ids.insert(best_match.id.clone());
-
-                // Always preserve hunk ID for continuity
-                new_hunk.id = best_match.id.clone();
-
-                // Source preservation logic:
-                // - If new edit is from agent: keep new source (latest prompt_index wins)
-                // - If new edit is external but old was agent: preserve agent attribution
-                // - Otherwise: keep new source
-                if new_hunk.source.is_external() && best_match.source.is_agent_edit() {
-                    new_hunk.source = best_match.source;
-                }
-                // else: keep new_hunk.source as-is (agent edits always update attribution)
+        // A hunk with the same content at the same base line is the same hunk.
+        // Settle these first, so an identical edit elsewhere cannot take their label.
+        let mut settled = vec![false; new_hunks.len()];
+        for (new_hunk, settled) in new_hunks.iter_mut().zip(&mut settled) {
+            if let Some(same) = old_hunks.iter().find(|o| {
+                hunks_match_content(o, new_hunk)
+                    && o.line_info.old_start == new_hunk.line_info.old_start
+            }) {
+                claimed_old_ids.insert(same.id.clone());
+                new_hunk.id = same.id.clone();
+                new_hunk.source = same.source;
+                new_hunk.user_touched = same.user_touched;
+                *settled = true;
             }
+        }
+
+        // Every other new hunk holds this edit, or lines of an old hunk that did
+        // not carry over. If one of those was the other party's (or touched), no
+        // diff can say which of these hunks its lines are in now: a reject of any
+        // of them asks. Labels are also gone after a state that has no hunks.
+        let lost: Vec<_> = old_hunks
+            .iter()
+            .filter(|o| !claimed_old_ids.contains(&o.id))
+            .collect();
+        let lost_other = lost
+            .iter()
+            .find(|o| o.user_touched || o.source.is_agent_edit() != source.is_agent_edit())
+            .copied();
+        let asks = lost_other.is_some() || labels_gone;
+
+        // A line the user moved is two of their hunks: one adds it, one removes
+        // it. When the agent's write changes the first, the second may now show
+        // what the agent removed. The last line may have no line ending.
+        let moved: HashSet<&str> = lost
+            .iter()
+            .filter(|o| source.is_agent_edit() && !o.source.is_agent_edit())
+            .flat_map(|o| split_lines(&o.new_text))
+            .map(str::trim_end)
+            .collect();
+
+        for (new_hunk, settled) in new_hunks.iter_mut().zip(settled) {
+            if settled {
+                let mut old = split_lines(new_hunk.old_text.as_deref().unwrap_or("")).into_iter();
+                if !new_hunk.source.is_agent_edit() && old.any(|l| moved.contains(l.trim_end())) {
+                    new_hunk.source = source;
+                    new_hunk.user_touched = true;
+                }
+                continue;
+            }
+            let best_match = find_matching_old_hunk(new_hunk, &old_hunks);
+
+            // Preserve the hunk ID for continuity. When one old hunk splits, only
+            // the first part keeps its ID.
+            if let Some(best) = best_match
+                && claimed_old_ids.insert(best.id.clone())
+            {
+                new_hunk.id = best.id.clone();
+                // Same party, only moved: it keeps its turn.
+                if !asks && hunks_match_content(best, new_hunk) {
+                    new_hunk.source = best.source;
+                }
+            }
+
+            if let Some(other) = lost_other
+                && !source.is_agent_edit()
+            {
+                // The agent's turn: that of the hunk it came from, if known.
+                new_hunk.source = best_match
+                    .filter(|b| b.source.is_agent_edit() && lost.iter().any(|o| o.id == b.id))
+                    .unwrap_or(other)
+                    .source;
+            }
+            new_hunk.user_touched = asks && new_hunk.source.is_agent_edit();
         }
 
         // Wrap hunks in Arc for cheap cloning
@@ -139,6 +218,43 @@ impl HunkTrackerActor {
 
         // Diff old hunks vs new hunks → emit Added/Removed/Moved/ContentChanged events
         self.emit_hunk_diff_events(path, &old_hunks, &arc_hunks, source);
+    }
+
+    /// Move a file's remaining hunks after `done` went into the base (accept)
+    /// or out of the file (reject). They are still a valid diff, so only their
+    /// line numbers change: no new diff, and every label stays.
+    pub(super) fn shift_remaining(&mut self, path: &Path, done: &[Arc<Hunk>], accepted: bool) {
+        let Some(state) = self.file_states.get_mut(path) else {
+            return;
+        };
+        // Its hunks index the lines from before this action.
+        state.before_external = None;
+        let mut moved = Vec::new();
+        for hunk in &mut state.hunks {
+            let above = done
+                .iter()
+                .filter(|d| d.line_info.old_start < hunk.line_info.old_start);
+            let (old, new) = above.fold((0, 0), |(old, new), d| {
+                (old + d.line_info.old_count, new + d.line_info.new_count)
+            });
+            if old == new {
+                continue;
+            }
+            let info = &mut Arc::make_mut(hunk).line_info;
+            if accepted {
+                info.old_start = (info.old_start + new).saturating_sub(old);
+            } else {
+                info.new_start = (info.new_start + old).saturating_sub(new);
+            }
+            moved.push(HunkEvent::HunkMoved {
+                path: path.to_path_buf(),
+                hunk_id: hunk.id.clone(),
+                new_line_info: hunk.line_info.clone(),
+            });
+        }
+        for event in moved {
+            self.send_event(event);
+        }
     }
 
     /// Emit events for the difference between old and new hunks.

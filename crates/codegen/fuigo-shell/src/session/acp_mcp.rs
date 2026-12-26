@@ -116,7 +116,7 @@ impl AcpReverseInvoker for GatewayAcpInvoker {
         message: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
-        // P189 r4 (Astra r3 F5): the call gets a ticket, the admission decision is taken once, here. The guard
+        // P189 r4: the call gets a ticket, the admission decision is taken once, here. The guard
         // removes the ticket when this call ends (timeout included), which cancels the request held at delivery.
         let ticket = crate::session::reverse_ticket::create(&self.session_id);
         if ticket.ticket().wait_admitted().await.is_err() {

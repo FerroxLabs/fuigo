@@ -295,9 +295,9 @@ async fn models_with_no_key_says_not_authenticated() {
     );
 }
 
-/// R-213 (1): `-p` on an empty home with a saved key and a list that takes 2 s. The turn runs on the asked model; an
+/// `-p` on an empty home with a saved key and a list that takes 2 s. The turn runs on the asked model; an
 /// unknown `-m` ends the run with an error and no turn, so a typo never spends on another model. An unknown default
-/// (R-220) runs the fallback, and one line on stderr says so, in every output format.
+///  runs the fallback, and one line on stderr says so, in every output format.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_headless_run_uses_the_asked_model_or_fails() {
     const PROMPT: &str = "COLD-HEADLESS-PROMPT";

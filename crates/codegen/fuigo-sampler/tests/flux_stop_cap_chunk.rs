@@ -1,4 +1,4 @@
-//! A FluxRouter stream that ends early with a cap error: the turn must end Fatal with no resend.
+//! A FluxRouter stream that ends early with a cap error or a degraded billing system: the turn must end Fatal with no resend.
 //! Three frame shapes x four codes, through the real chat-completions stream path and the sampler actor.
 use fuigo_sampler::retry::{RetryDecision, classify_error};
 use fuigo_sampler::{
@@ -9,12 +9,12 @@ use fuigo_sampling_types::{ContentPart, ConversationItem, ConversationRequest, U
 use fuigo_test_support::{MockInferenceServer, ScriptedResponse, SseEvent};
 use std::{sync::Arc, time::Duration};
 
-const TERMINAL: [(&str, &str); 3] = [
+const TERMINAL: [(&str, &str); 4] = [
     ("credit_exhausted", "credit"),
     ("daily_cap", "spendCap"),
     ("monthly_cap", "spendCap"),
+    ("billing_system_degraded", "billingDegraded"),
 ];
-const DEGRADED: &str = "billing_system_degraded";
 
 #[derive(Clone, Copy, Debug)]
 enum Shape {
@@ -138,13 +138,10 @@ fn unit_stop_chunk_with_error_parses_and_classifies() {
             "{code} must be Fatal"
         );
     }
-    let err = try_parse_stream_error_for_request(&f(DEGRADED), true).expect("error parsed");
-    let d = classify_error(&err, 0, 5, 3);
-    assert!(!matches!(d, RetryDecision::Fatal(_)), "degraded: {d:?}");
 }
 
 #[tokio::test]
-async fn stream_level_cap_codes_end_fatal_without_resend_and_degraded_retries() {
+async fn stream_level_cap_codes_end_fatal_without_resend() {
     for shape in [Shape::StopWithError, Shape::StopWithTypedError, Shape::Flat] {
         for (code, reason) in TERMINAL {
             let o = run(shape, code).await;
@@ -153,10 +150,5 @@ async fn stream_level_cap_codes_end_fatal_without_resend_and_degraded_retries() 
             assert_eq!(o.failed, Some(("api".into(), reason.into(), true)), "{ctx}");
             assert_eq!((o.retrying, o.requests), (0, 1), "{ctx}");
         }
-        let o = run(shape, DEGRADED).await;
-        let ctx = format!("{shape:?} {DEGRADED}: {o:?}");
-        assert!(!o.completed, "taken as a success: {ctx}");
-        assert!(o.retrying >= 1 && o.requests > 1, "must retry: {ctx}");
-        assert!(matches!(&o.failed, Some((_, _, false))), "{ctx}");
     }
 }

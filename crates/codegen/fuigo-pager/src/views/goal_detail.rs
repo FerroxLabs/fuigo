@@ -38,9 +38,9 @@ fn per_model_row_count(models: &[(String, u64)]) -> u16 {
     (shown + overflow) as u16
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Token budget color
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Choose the progress bar fill color based on usage percentage.
 fn budget_color(pct: f32, theme: &Theme) -> Color {
@@ -69,9 +69,9 @@ pub(crate) fn format_elapsed(ms: u64) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Status label
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 fn status_label(goal: &GoalDisplayState) -> (&'static str, Color, String) {
     let theme = Theme::current();
@@ -89,9 +89,9 @@ fn status_label(goal: &GoalDisplayState) -> (&'static str, Color, String) {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Wrapping helpers: pause-message reason block
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Wrap a string into rows of at most `width` terminal columns.
 ///
@@ -237,9 +237,9 @@ fn format_pause_reason(msg: &str) -> String {
     format!("Reason: {}", strip_control_chars(msg, true))
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Public render
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// True when the goal carries at least one signal from the completion classifier.
 /// Gates the modal's "Completion review" section so a goal that has never been classified shows nothing extra.
@@ -1024,9 +1024,9 @@ pub fn render_goal_detail(
     Some(close_rect)
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1034,7 +1034,7 @@ mod tests {
     use crate::app::agent::{GoalDisplayPhase, GoalDisplayState, GoalDisplayStatus};
     use ratatui::layout::Rect;
 
-    /// P181 (Astra round 1): the todo text, the subagent role and the model id reach a row too.
+    /// P181: the todo text, the subagent role and the model id reach a row too.
     #[test]
     fn goal_rows_for_todo_role_and_model_carry_no_hidden_characters() {
         let mut goal = make_goal();

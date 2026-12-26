@@ -66,7 +66,9 @@ impl ClientSession for Fake {
     fn actor_gone(&self) -> bool {
         false
     }
-    async fn register(&self) {}
+    async fn register(&self) -> Option<String> {
+        None
+    }
     async fn configure(&self, config: PeerAdmissionConfig) {
         self.st.configure(config);
     }

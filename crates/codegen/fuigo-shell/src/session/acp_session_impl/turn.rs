@@ -43,7 +43,7 @@ fn validate_structured_output(
         Err(e) => Err(format!("output does not match the required schema: {e}")),
     }
 }
-/// Closes a prompt's hook mark on every way out of it (R-55 (c)).
+/// Closes a prompt's hook mark on every way out of it.
 struct HookTurn<'a>(&'a SessionActor);
 
 impl Drop for HookTurn<'_> {
@@ -232,7 +232,7 @@ fn deadline_passed(
 /// before transport or during subscription authentication, status-less `api`). A provider answer can
 /// arrive with or without a status (a server-sent stream error, an encrypted-content 400, a workflow
 /// child's error), so a status is not required. The runtime limit did not end that request, so it
-/// keeps its cause even when the deadline passed while it was being reported (Astra r2/r3).
+/// keeps its cause even when the deadline passed while it was being reported.
 fn provider_answered(err: &acp::Error) -> bool {
     use fuigo_sampler::SamplingErrorKind as K;
     let data = err.data.as_ref();
@@ -325,7 +325,7 @@ mod runtime_limit_end_tests {
         );
     }
 
-    /// P144 (Astra r2). A failure the provider answered with its own cause (a status it sent, an
+    /// P144. A failure the provider answered with its own cause (a status it sent, an
     /// authentication refusal, a rate limit) keeps that cause even when the deadline has passed by the
     /// time the turn returns: reporting it can take seconds (the failed-event drain), and the limit did
     /// not end that request. A transport failure with no answer (the request's timeout ends at the
@@ -360,7 +360,7 @@ mod runtime_limit_end_tests {
             !ends_at_runtime_limit(true, &unauthorized),
             "a 401 is an authentication refusal"
         );
-        // Astra r3: a provider answer can arrive status-less (a server-sent stream error, an
+        // A provider answer can arrive status-less (a server-sent stream error, an
         // encrypted-content 400, a workflow child's error); it is still the provider's own cause.
         assert!(
             !ends_at_runtime_limit(true, &err(None, K::Api)),
@@ -398,7 +398,7 @@ mod runtime_limit_end_tests {
         }
     }
 
-    /// P144 (Astra r2/r3). The deadline has passed when the process deadline has, or the execution has
+    /// P144. The deadline has passed when the process deadline has, or the execution has
     /// no time left (`remaining_time`: the earlier of its durable deadline and an inherited parent's,
     /// the same bound the transport clamps to).
     #[test]
@@ -663,7 +663,7 @@ impl SessionActor {
                 &serde_json::json!({ "traceparent": tp }),
             );
         }
-        // R-55 (c): a command hook's mark is bound to this prompt, and dropped on every exit that does not reach the
+        // A command hook's mark is bound to this prompt, and dropped on every exit that does not reach the
         // prompt's end (a cancel drops this future, so the guard does it).
         {
             let mut s = self.file_state_tracker.shell_snapshots().lock().await;
@@ -715,7 +715,13 @@ impl SessionActor {
             self.clear_terminal_prompt()?;
         }
         *self.tool_context.turn_limit.lock() = None;
-        *self.refusal_prompt.lock().unwrap() = fuigo_sampling_types::refusal::PromptSM::new(false);
+        {
+            // A new prompt starts a fresh monitor, but the opener's wait cap lives as long as the session
+            let mut prompt = self.refusal_prompt.lock().unwrap();
+            let wait_capped = prompt.wait_capped;
+            *prompt = fuigo_sampling_types::refusal::PromptSM::new(false);
+            prompt.wait_capped = wait_capped;
+        }
         super::sampler_turn::bind_refusal_prompt(
             &self.session_info.id.to_string(),
             &self.refusal_prompt,
@@ -753,7 +759,7 @@ impl SessionActor {
             let shell_cwd = self.rebuild_spec.terminal_backend.get_shell_cwd().await;
             self.permissions.note_user_text(
                 &text,
-                std::path::Path::new(self.session_info.cwd.as_str()),
+                &self.session_info.cwd_path(),
                 shell_cwd.as_deref(),
             );
         }
@@ -775,6 +781,7 @@ impl SessionActor {
         for message in admin_notices {
             self.send_fuigo_notification_transient(FuigoSessionUpdate::ConfigNotice { message });
         }
+        self.tell_sandbox_notices();
         fuigo_telemetry::unified_log::info(
             "shell.handle_prompt.start",
             Some(self.session_info.id.0.as_ref()),
@@ -862,7 +869,21 @@ impl SessionActor {
                     slash_commands::SkillSlashRewrite::RewriteToRun
                 };
                 let availability = self.command_availability().await;
-                let (workflow_registry, named_workflows) = self.named_workflow_snapshot();
+                // Only a slash prompt can name a workflow; skip the disk scan otherwise.
+                let (workflow_registry, named_workflows) =
+                    match crate::session::slash_authority::resolve(
+                        policy.authority,
+                        &prompt_blocks,
+                        &[],
+                    ) {
+                        crate::session::slash_authority::AuthorityResolution::NotSlash => {
+                            (None, Vec::new())
+                        }
+                        _ => {
+                            let (registry, listings) = self.named_workflow_snapshot();
+                            (Some(registry), listings)
+                        }
+                    };
                 let resolved = slash_commands::resolve_human_intent(
                     prompt_blocks,
                     &slash_skills,
@@ -871,7 +892,7 @@ impl SessionActor {
                     &named_workflows,
                     loop_fire_mode,
                 );
-                (resolved, slash_skills, Some(workflow_registry))
+                (resolved, slash_skills, workflow_registry)
             }
             InputAuthority::ModelAuthoredUntrusted
             | InputAuthority::RuntimeControl
@@ -1169,11 +1190,15 @@ impl SessionActor {
         // generation or normal inference can consume its completion capacity.
         let budget = fuigo_sampler::execution_budget::process_budget()
             .map_err(crate::acp_error::internal_error)?;
-        let active_goal = self.goal_tracker.lock().status()
-            == Some(crate::session::goal_tracker::GoalStatus::Active);
+        let opened_goal = self
+            .goal_tracker
+            .lock()
+            .snapshot()
+            .filter(|goal| goal.status == crate::session::goal_tracker::GoalStatus::Active)
+            .map(|goal| goal.goal_id.clone());
         let _execution = if crate::session::execution_state::should_track_execution(
             budget.is_some(),
-            active_goal,
+            opened_goal.is_some(),
             self.max_turns.is_some(),
             self.tool_context.task_output_token_budget.is_some(),
             self.startup_hints.execution_parent_grant.is_some(),
@@ -1183,12 +1208,7 @@ impl SessionActor {
                     .as_ref()
                     .and_then(|budget| budget.remaining_calls())
                     .unwrap_or(u64::MAX);
-                let goal_id = self
-                    .goal_tracker
-                    .lock()
-                    .snapshot()
-                    .filter(|goal| goal.status == crate::session::goal_tracker::GoalStatus::Active)
-                    .map(|goal| goal.goal_id.clone());
+                let goal_id = opened_goal.clone();
                 let deadline_ms =
                     budget
                         .as_ref()
@@ -1500,7 +1520,7 @@ impl SessionActor {
                 crate::session::placeholder_images::recover_orphan_placeholders(
                     &query,
                     &mut raw_images,
-                    std::path::Path::new(&self.session_info.cwd),
+                    &self.session_info.cwd_path(),
                 )
             };
             if recovered > 0 {
@@ -1770,7 +1790,7 @@ impl SessionActor {
         {
             Ok(stop)
         } else if let Some((hook_name, reason)) = prompt_block {
-            // R-55 (c): a blocked prompt never begins (its index is the next prompt's), so its hook marks no prompt.
+            // A blocked prompt never begins (its index is the next prompt's), so its hook marks no prompt.
             self.file_state_tracker
                 .shell_snapshots()
                 .lock()
@@ -1916,9 +1936,9 @@ impl SessionActor {
         // cleanup, so a failure that happened before the deadline keeps its own cause, and every
         // consumer below sees the same result. A typed denial, an execution receipt and a failure the
         // provider answered with its own cause are kept. Either deadline counts: the transport clamps
-        // to the earlier of the process deadline and the execution's durable one (Astra r2).
+        // to the earlier of the process deadline and the execution's durable one.
         // The clocks are read the moment the turn returns, before any await below (the snapshot is a
-        // persistence round trip that can itself cross the deadline, Astra r3).
+        // persistence round trip that can itself cross the deadline).
         let ended_at_ms = chrono::Utc::now().timestamp_millis();
         let limit_passed = deadline_passed(
             runtime_limit_passed(),
@@ -2284,7 +2304,8 @@ impl SessionActor {
         // carries on to the goal harness's turn-end check, which stops the goal budget-limited; a headless run has no later
         // turn, so the run ended at this answer because the budget did and reports it as the budget's typed denial (exit 3).
         // The goal is stopped here, by the same transition the turn-end check would make, so the error that follows is not
-        // read as an infrastructure failure that pauses a goal still active.
+        // read as an infrastructure failure that pauses a goal still active. A goal harness's in-turn round check may have
+        // stopped it already: that counts when the goal was Active as this turn opened.
         if self.attach_non_interactive.get()
             && matches!(
                 &result,
@@ -2293,7 +2314,11 @@ impl SessionActor {
                     ..
                 })
             )
-            && let Some(denial) = self.goal_budget_spent_denial().await
+            && let Some(denial) = self.goal_budget_spent_denial().await.or_else(|| {
+                opened_goal
+                    .as_deref()
+                    .and_then(|goal_id| self.goal_budget_stopped_denial(goal_id))
+            })
         {
             // The answer completed: say so on the error, with its structured output, so the headless run still
             // writes the answer in its one result document instead of an error document without it.
@@ -3294,6 +3319,17 @@ impl SessionActor {
                 .and_then(|config| config.rate_limit_retry_threshold),
         );
         let mut transient_retry_attempts: u32 = 0;
+        // The sampler's own budget, resolved as it does. A configured zero turns the sampler's resends off and leaves the
+        // turn loop's own resubmits (3 per step) as the only repeats, so it sets no cap here
+        let send_cap = match sampling_config
+            .as_ref()
+            .and_then(|config| config.max_retries)
+        {
+            Some(0) => u32::MAX,
+            configured => fuigo_sampler::resolve_max_retries(configured),
+        };
+        let mut model_call_sends: u32 = 0;
+        let mut call_first_send_at: Option<tokio::time::Instant> = None;
         let transient_retry_enabled =
             self.transient_retry_enabled && !self.attach_non_interactive.get();
         let mut turn_span_totals = TurnSpanTotals::default();
@@ -3452,7 +3488,7 @@ impl SessionActor {
             } else {
                 None
             };
-            let trigger = pressure.and_then(|(settings, estimated)| {
+            let trigger = if let Some((settings, estimated)) = pressure {
                 if self.two_pass_active()
                     && !self.compaction.prefire.has_cache()
                     && self.should_prefire(&settings, estimated)
@@ -3468,10 +3504,13 @@ impl SessionActor {
                     self.compaction.prefire.set_handle(handle);
                 }
                 if salvage.awaiting_continuation() {
-                    return None;
+                    None
+                } else {
+                    self.check_compaction_trigger(settings, estimated).await
                 }
-                self.check_compaction_pressure(settings, estimated)
-            });
+            } else {
+                None
+            };
             if let Some(attempt) = trigger
                 && let Err(e) = self.run_auto_compaction(attempt, false).await
             {
@@ -3513,6 +3552,25 @@ impl SessionActor {
                 let state = execution.snapshot().await.map_err(|_| {
                     crate::acp_error::session_storage("Execution state unavailable")
                 })?;
+                // The goal panel follows the spend round by round instead of jumping at the turn's end. Not logged: the
+                // turn's end writes the total.
+                let goal_id = self
+                    .goal_tracker
+                    .lock()
+                    .snapshot()
+                    .map(|goal| goal.goal_id.clone());
+                if goal_id.is_some_and(|goal_id| {
+                    execution.is_goal_record(&self.session_info.id.to_string(), &goal_id)
+                        && self.raise_goal_spend(&goal_id, state.total_tokens)
+                }) {
+                    let current_tokens = self.chat_state_handle.get_total_tokens().await as i64;
+                    let (tokens_used, finished_marginal) = self.goal_tokens(current_tokens);
+                    self.goal_notify_sender().emit_goal_updated_ephemeral(
+                        &mut self.goal_tracker.lock(),
+                        tokens_used,
+                        finished_marginal,
+                    );
+                }
                 if state.phase == crate::session::execution_state::Phase::Terminal
                     || state.completion_admitted
                 {
@@ -3901,6 +3959,11 @@ impl SessionActor {
                         prompt_attempts: self.transient_retries_prompt_total.get(),
                         episode_start: self.transient_episode_start.get(),
                         enabled: transient_retry_enabled,
+                        sends_used: model_call_sends,
+                        send_cap,
+                        first_send_at: Some(
+                            *call_first_send_at.get_or_insert_with(tokio::time::Instant::now),
+                        ),
                     },
                     salvage.awaiting_continuation(),
                     turn_parked,
@@ -3990,7 +4053,13 @@ impl SessionActor {
                     kind,
                     status_code,
                     upstream,
+                    sends,
                 }) => {
+                    model_call_sends = sends;
+                    // A reply that showed output was no wait: the next request has its own window.
+                    if self.unaccepted_output.request_had_output() {
+                        call_first_send_at = None;
+                    }
                     // A server error closes the charged incident but proves nothing about a missing credential:
                     // keep the park so the next credential-less 401 re-parks without a fresh recovery dispatch
                     if matches!(kind, fuigo_sampler::SamplingErrorKind::Api) {
@@ -4045,9 +4114,14 @@ impl SessionActor {
                 Ok(SamplerTurnOutcome::CompactAndResubmit) => {
                     auth_retry_schedule.reset_on_success();
                     transient_retry_attempts = 0;
+                    // A compacted request is a new model call.
+                    model_call_sends = 0;
+                    call_first_send_at = None;
                     continue;
                 }
                 Ok(SamplerTurnOutcome::RefreshAuthAndResubmit { credential, store }) => {
+                    // The wait for a sign-in is not the provider's: the resend window starts again.
+                    call_first_send_at = None;
                     if auth_retry_schedule.reset_if_incident_spans_suspend() {
                         tracing::info!("auth 401 retry: incident spanned a suspend; budget reset");
                         fuigo_telemetry::unified_log::info(
@@ -4201,6 +4275,8 @@ impl SessionActor {
             };
             auth_retry_schedule.reset_on_success();
             transient_retry_attempts = 0;
+            model_call_sends = 0;
+            call_first_send_at = None;
             self.transient_episode_start.set(None);
             let model_elapsed_ms = model_timer.elapsed().as_millis() as u64;
             let usage = response.usage.as_ref();
@@ -4861,6 +4937,15 @@ impl SessionActor {
                     continue;
                 }
             }
+            if let Some(stop) =
+                broken_tool_calls_stop(self.doom_loop_turn_tally.lock().broken_tool_calls)
+            {
+                tracing::warn!(
+                    session_id = %self.session_info.id,
+                    "ending turn after consecutive broken tool calls"
+                );
+                return Err(stop);
+            }
             memory_recall_rounds = if memory_only_batch {
                 memory_recall_rounds + 1
             } else {
@@ -4920,6 +5005,18 @@ fn step_is_problematically_repeating(kinds: &[Option<ToolKind>]) -> bool {
         && kinds
             .iter()
             .all(|kind| is_problematically_repeating_kind(*kind))
+}
+/// Model replies in a row whose tool calls could not run (unreadable arguments or an unknown tool) after which the turn ends.
+/// The tight identical-call limit: below the 12 that end a run of identical loose calls, so this message comes first.
+pub(super) const MAX_CONSECUTIVE_BROKEN_TOOL_CALLS: u32 = 8;
+/// The error that ends a turn after [`MAX_CONSECUTIVE_BROKEN_TOOL_CALLS`] broken replies in a row.
+pub(super) fn broken_tool_calls_stop(broken: u32) -> Option<acp::Error> {
+    (broken >= MAX_CONSECUTIVE_BROKEN_TOOL_CALLS).then(|| {
+        crate::acp_error::internal_error(format!(
+            "Stopped after {broken} replies in a row with tool calls that could not run (unreadable arguments or an unknown tool). \
+             The model keeps sending malformed calls; send your request again, or switch to another model."
+        ))
+    })
 }
 pub(super) const NUDGE_AFTER_IDENTICAL_PROBLEMATIC_TOOL_CALLS: u32 = 4;
 pub(super) const NUDGE_AFTER_IDENTICAL_TOOL_CALLS: u32 = 8;

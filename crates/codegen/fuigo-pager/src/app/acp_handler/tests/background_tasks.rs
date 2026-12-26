@@ -677,7 +677,7 @@
         }
     }
 
-    /// R-89: a task killed on quit shows "cancelled", for a task the pager knew and for one it had not seen yet.
+    /// A task killed on quit shows "cancelled", for a task the pager knew and for one it had not seen yet.
     #[test]
     fn quit_killed_task_is_cancelled_not_failed() {
         use crate::scrollback::blocks::BgTaskKind;

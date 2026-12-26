@@ -191,6 +191,15 @@ impl LspManager {
         self
     }
 
+    /// Start every server under the session's `[shell_environment_policy]`, as the shell tool's commands are: a
+    /// language server can run repository code (build scripts, macros).
+    pub fn with_env_policy(mut self, policy: Option<crate::util::ShellEnvironmentPolicy>) -> Self {
+        for config in self.servers.values_mut() {
+            config.env_policy = policy.clone();
+        }
+        self
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
@@ -514,6 +523,7 @@ impl LspManager {
             })
             .unwrap_or(false);
         if needs_open
+            && crate::computer::guarded_fs::check_resolved(path, false).is_ok()
             && let Ok(content) = tokio::fs::read_to_string(path).await
             && let Some(client) = self.clients.get_mut(&server_name)
         {

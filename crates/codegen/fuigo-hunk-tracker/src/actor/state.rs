@@ -142,4 +142,30 @@ pub(crate) struct FileHunkState {
     /// cleared.  This handles `git restore .` without undoing accepts when
     /// the user makes a normal (non-restore) edit.
     pub baseline_accepted: bool,
+
+    /// Whether `baseline` holds the file's content from before the agent's
+    /// first write, so a reject can undo only the agent's changes.
+    pub pre_agent: PreAgent,
+
+    /// Content and hunks from just before the last change the watcher reported.
+    /// The watcher can report an agent write before the writer does: the write
+    /// then puts the labels back, so it is not taken for a user's edit.
+    pub before_external: Option<(FileContentState, Vec<Arc<Hunk>>)>,
+}
+
+/// What the tracker knows about a file's content before the agent's first write.
+///
+/// When `Known`, that content (moved forward by every accept) is the file's
+/// diff base, held in `FileHunkState::baseline`. A user's edit made before the
+/// agent's first write is then part of the base, never part of an agent hunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PreAgent {
+    /// The agent has not written the file since the base was last reset.
+    #[default]
+    Unset,
+    /// `baseline` is the content before the agent's first write.
+    Known,
+    /// The content before the agent's first write is not known (the base is
+    /// git HEAD): whole-file, turn and all rejects refuse this file.
+    Unknown,
 }

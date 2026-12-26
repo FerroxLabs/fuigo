@@ -6,6 +6,7 @@ import { downloadAndUnzipVSCode, resolveCliArgsFromVSCodeExecutablePath, runTest
 // usage: node runTest.js download          (needs network; caches VS Code in .vscode-test)
 //        node runTest.js run <workspace>   (offline; run inside `unshare -n`)
 // env:   VSCODE_VERSION  VS Code build to test on (default: 1.94.2, the engines.vscode floor)
+//        SUITE           test folder next to this file (default: suite, which needs the agent; edits needs none)
 //        VSIX            test the packaged extension: install this .vsix into a private extensions dir and run the
 //                        suite against that copy instead of the dev folder
 const VERSION = process.env.VSCODE_VERSION || '1.94.2';
@@ -34,7 +35,7 @@ async function main() {
   } else {
     launchArgs.push('--disable-extensions');
   }
-  await runTests({ vscodeExecutablePath, extensionDevelopmentPath, extensionTestsPath: path.join(__dirname, 'suite', 'index.js'), launchArgs, extensionTestsEnv: env });
+  await runTests({ vscodeExecutablePath, extensionDevelopmentPath, extensionTestsPath: path.join(__dirname, process.env.SUITE || 'suite', 'index.js'), launchArgs, extensionTestsEnv: env });
 }
 
 main().catch((e) => {

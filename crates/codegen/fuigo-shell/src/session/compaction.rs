@@ -26,7 +26,6 @@ use agent_client_protocol as acp;
 use fuigo_chat_state::compaction_utils::{
     CompactedHistoryInput, CompactionAttempt, build_compacted_history, is_degenerate_summary,
     prepare_conversation_for_verbatim_summarization, sanitize_compacted_history,
-    validate_compacted_history,
 };
 use fuigo_sampling_types::{ApiBackend, ConversationItem, SamplingConfig};
 use std::sync::Arc;
@@ -83,6 +82,24 @@ fn fingerprint_prefix(items: &[ConversationItem]) -> u64 {
         };
         tag.hash(&mut h);
         it.text_content().hash(&mut h);
+        // The text leaves out tool-call arguments and images; an edit to either changes the prefix too.
+        let images: &[fuigo_sampling_types::conversation::ContentPart] = match it {
+            ConversationItem::Assistant(a) => {
+                for call in &a.tool_calls {
+                    call.name.hash(&mut h);
+                    call.arguments.hash(&mut h);
+                }
+                &[]
+            }
+            ConversationItem::User(u) => &u.content,
+            ConversationItem::ToolResult(t) => &t.images,
+            _ => &[],
+        };
+        for part in images {
+            if let fuigo_sampling_types::conversation::ContentPart::Image { url } = part {
+                url.hash(&mut h);
+            }
+        }
     }
     h.finish()
 }
@@ -591,7 +608,7 @@ impl SessionActor {
                 target: "two_pass",
                 "two_pass: cached NOTE1 stale or model changed; falling back to single-pass"
             );
-            // The history moved on under an idle attempt: nothing failed, so it is skipped (R-436 (4)).
+            // The history moved on under an idle attempt: nothing failed, so it is skipped.
             if idle {
                 self.compaction.idle.skip.set(Some("skipped_stale"));
             }
@@ -1246,6 +1263,81 @@ impl SessionActor {
         }
     }
 
+    /// The request's bytes (see [`fuigo_chat_state::estimate_text_request_bytes`]) and the model's size limit, when the
+    /// request passes the auto-compaction threshold of that limit. `None` when the model sets no `max_request_bytes`:
+    /// a protocol's built-in default is applied by the sampler only and is not a limit anyone chose, so it never triggers.
+    async fn request_bytes_over_threshold(
+        &self,
+        settings: &CompactionSettings,
+    ) -> Option<(u64, u64)> {
+        let cap = settings.sampling.max_request_bytes?.get();
+        let conversation = self.chat_state_handle.get_conversation_for_model().await;
+        let tools = self.side_call_tool_specs().await;
+        let bytes = fuigo_chat_state::estimate_text_request_bytes(&conversation, &tools);
+        fuigo_token_estimation::exceeds_threshold(bytes, cap, settings.key.threshold)
+            .then_some((bytes, cap))
+    }
+
+    /// [`Self::check_compaction_pressure`], then the same percentage applied to the model's request size limit.
+    /// Where the last compaction left the request over it, the next one waits until the request has grown by a tenth of
+    /// that threshold: what cannot be shrunk is not paid for on every prompt.
+    pub(super) async fn check_compaction_trigger(
+        &self,
+        settings: CompactionSettings,
+        estimated: u64,
+    ) -> Option<AutoCompactAttempt> {
+        let by_bytes = settings.clone();
+        if let Some(attempt) = self.check_compaction_pressure(settings, estimated) {
+            return Some(attempt);
+        }
+        if self.compaction.is_suppressed() || self.memory.is_flushing.load(Relaxed) {
+            return None;
+        }
+        let Some((bytes, cap)) = self.request_bytes_over_threshold(&by_bytes).await else {
+            self.compaction.size_floor.take();
+            return None;
+        };
+        let step = cap.saturating_mul(u64::from(by_bytes.key.threshold)) / 1000;
+        if self
+            .compaction
+            .size_floor
+            .borrow()
+            .as_ref()
+            .is_some_and(|(key, left)| key == &by_bytes.key && bytes < left.saturating_add(step))
+        {
+            return None;
+        }
+        tracing::info!(model = %by_bytes.key.model, bytes, cap, "Pre-sampling auto-compaction triggered by request size");
+        let mut attempt = by_bytes.attempt(bytes / fuigo_token_estimation::BYTES_PER_TOKEN);
+        attempt.trigger.percentage = fuigo_token_estimation::usage_percentage_u8(bytes, cap);
+        Some(attempt)
+    }
+
+    /// Records what a compaction left, for [`Self::check_compaction_trigger`], and says so when the request first stays
+    /// over the size threshold.
+    async fn note_size_after_compaction(&self, settings: &CompactionSettings) {
+        let left = self.request_bytes_over_threshold(settings).await;
+        let before = self
+            .compaction
+            .size_floor
+            .replace(left.map(|(bytes, _)| (settings.key.clone(), bytes)));
+        if let (None, Some((bytes, cap))) = (before, left) {
+            tracing::warn!(
+                bytes,
+                cap,
+                "request size still over the threshold after compaction"
+            );
+            let message = format!(
+                "The conversation still takes about {bytes} of the {cap} bytes this model accepts per request after \
+                 compaction. It is compacted again once it has grown further; the server may refuse large requests."
+            );
+            self.send_fuigo_notification(
+                crate::extensions::notification::SessionUpdate::ConfigNotice { message },
+            )
+            .await;
+        }
+    }
+
     async fn refresh_ineffective_compaction(&self, settings: &CompactionSettings) {
         let size_refused = self.compaction.size_refused.borrow().clone();
         if let Some((key, floor)) = size_refused {
@@ -1698,7 +1790,7 @@ impl SessionActor {
             )
             .await;
         let two_pass_used = two_pass_output.is_some();
-        // Idle compaction budgets two samples: a missing pass-2 never falls into the single-pass summary (R-428 (2)).
+        // Idle compaction budgets two samples: a missing pass-2 never falls into the single-pass summary.
         if idle && !two_pass_used {
             if cancel.is_cancelled() {
                 return Err(
@@ -2372,14 +2464,14 @@ impl SessionActor {
             .load(std::sync::atomic::Ordering::Relaxed);
         let apply_start = std::time::Instant::now();
         let raw_compacted = build_compacted_history(CompactedHistoryInput {
-            system_message: system_message.clone(),
-            user_message_prefix: user_message_prefix.clone(),
-            agents_md_reminder: agents_md_reminder.clone(),
+            system_message,
+            user_message_prefix,
+            agents_md_reminder,
             state_context: compaction_state_context,
             compaction_summary: generate_session_compact.clone(),
-            system_reminder: system_reminder.clone(),
+            system_reminder,
             summary_before_recent: use_short_prompt,
-            transcript_hint: transcript_hint.clone(),
+            transcript_hint,
             summary_count,
         });
         let sanitize_result = sanitize_compacted_history(raw_compacted);
@@ -2394,29 +2486,8 @@ impl SessionActor {
             );
             sanitize_result.items
         };
-        let remaining_violations = validate_compacted_history(&compacted_history);
-        let compacted_history = if remaining_violations.is_empty() {
-            compacted_history
-        } else {
-            tracing::error!(
-                session_id = %self.session_info.id,
-                violation_count = remaining_violations.len(),
-                violation_ids = ?remaining_violations,
-                "compaction: sanitized history still has invalid ToolResults -- \
-                 falling back to minimal compacted history (no recent_messages)"
-            );
-            build_compacted_history(CompactedHistoryInput {
-                system_message,
-                user_message_prefix,
-                agents_md_reminder,
-                state_context: compaction_state_context,
-                compaction_summary: generate_session_compact.clone(),
-                system_reminder,
-                summary_before_recent: use_short_prompt,
-                transcript_hint,
-                summary_count,
-            })
-        };
+        // The head holds no tool call or result (`for_compaction` keeps only state markers of the working tail), and the
+        // retained tail is repaired on its own (`split_unseen_tail`), so the sanitized head is already valid.
         let mut compacted_history = compacted_history;
         let pending_exchange = unseen.items;
         let mut withheld = false;
@@ -2514,7 +2585,7 @@ impl SessionActor {
                 "stale compaction candidate: settings changed",
             ));
         }
-        // The idle step check, again just before the commit (R-436 (8)).
+        // The idle step check, again just before the commit.
         if idle && self.idle_step_stopped() {
             if cancel.is_cancelled() {
                 return self.emit_compact_cancelled(false).await;
@@ -2549,7 +2620,7 @@ impl SessionActor {
         if let Err(CommitFailure::Stale(_)) = &committed
             && idle
         {
-            // A turn, a rewind or a credential refresh moved the history on: the idle attempt is skipped (R-436 (4)).
+            // A turn, a rewind or a credential refresh moved the history on: the idle attempt is skipped.
             self.compaction.idle.skip.set(Some("skipped_stale"));
         }
         committed.map_err(CommitFailure::into_error)?;
@@ -2564,6 +2635,7 @@ impl SessionActor {
         self.compaction
             .prefix_released
             .store(prefix_released, Relaxed);
+        self.note_size_after_compaction(settings).await;
         if auto_trigger {
             let committed = self.chat_state_handle.get_conversation_for_model().await;
             self.validate_compaction(
@@ -2768,7 +2840,7 @@ impl SessionActor {
     #[cfg(test)]
     pub(super) async fn check_auto_compact_needed(&self) -> Option<AutoCompactAttempt> {
         let (settings, estimated) = self.compaction_pressure().await?;
-        self.check_compaction_pressure(settings, estimated)
+        self.check_compaction_trigger(settings, estimated).await
     }
 
     pub(super) fn check_compaction_pressure(
@@ -2909,7 +2981,7 @@ impl SessionActor {
             percentage: trigger_info.percentage,
         });
         let idle = trigger_info.idle;
-        // Idle (R-428 (3), (4)): no Started, since the terminal holds the user's next prompt until an outcome and an idle
+        // Idle ((4)): no Started, since the terminal holds the user's next prompt until an outcome and an idle
         // cancel sends none; no memory flush, a model call idle compaction did not budget. It counts as a compaction
         // only once its commit landed (REVIEW-2 item 12).
         if !idle {

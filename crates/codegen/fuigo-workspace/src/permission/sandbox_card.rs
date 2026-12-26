@@ -51,9 +51,11 @@ impl SandboxCover {
         path: SandboxPath,
     ) -> Option<SandboxCover> {
         let sandbox = sandbox?;
+        // The writes-only block-outside switch also reads `enforce`, but leaves the network and environment open
         if path != SandboxPath::Gated
             || mode != Some(SandboxMode::Enforce)
             || sandbox.backend_name().is_none()
+            || crate::sandbox_mode::is_block_outside_switch(&sandbox.resolved_mode())
         {
             return None;
         }

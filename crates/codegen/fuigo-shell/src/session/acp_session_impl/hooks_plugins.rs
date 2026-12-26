@@ -253,7 +253,7 @@ impl SessionActor {
         if definition.hooks.is_none() {
             return;
         }
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         let (_, errors) = Self::agent_inline_hooks(
             definition,
             cwd,
@@ -291,7 +291,7 @@ impl SessionActor {
     /// Re-derive the session's agent inline hooks after its agent definition changed (a zero-turn harness rebuild on model switch):
     /// the old agent's hooks go, the new one's come in under the same gate as at spawn, and the handle-visible copy follows.
     pub(super) fn replace_agent_inline_hooks(&self) {
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         let trusted = Self::session_hook_trust(cwd, None);
         let specs = Self::agent_inline_hook_specs(
             self.agent.borrow().definition(),
@@ -327,7 +327,7 @@ impl SessionActor {
     }
 
     /// Rebuild this session's plugins on `project_trusted` ([`Self::plugins_for_hook_reload`]) and keep them as the session's
-    /// registry, with the verdict they were built on, so every later merge and spawn starts from them (R-435, R-440).
+    /// registry, with the verdict they were built on, so every later merge and spawn starts from them.
     /// A subagent, or a session without a registry handle, keeps the registry it has.
     fn rebuild_plugin_registry(
         &self,
@@ -357,20 +357,20 @@ impl SessionActor {
         if self.plugin_registry_handle.is_none() || self.startup_hints.is_subagent {
             return;
         }
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         let trusted = Self::session_hook_trust(cwd, None);
         if self.mcp_merge.plugins_trusted.get() != Some(trusted) {
             self.rebuild_plugin_registry(cwd, trusted);
         }
     }
 
-    /// The trust of some folder changed in this process (R-440): follow the verdict of this session's own folder.
+    /// The trust of some folder changed in this process: follow the verdict of this session's own folder.
     /// The hooks stay loaded after an untrust (the dispatcher skips the folder's), so they are loaded again only when this
     /// session loaded them while its folder was untrusted.
     pub(super) async fn follow_folder_trust(self: &Arc<Self>) {
         self.reseed_mcp_output_cap().await;
         if self.startup_hints.is_subagent {
-            let own = std::path::Path::new(&self.session_info.cwd);
+            let own: &std::path::Path = &self.session_info.cwd_path();
             let cwd = self
                 .startup_hints
                 .parent_cwd
@@ -384,13 +384,16 @@ impl SessionActor {
             }
             return;
         }
-        let trusted = Self::session_hook_trust(std::path::Path::new(&self.session_info.cwd), None);
+        let trusted = Self::session_hook_trust(&self.session_info.cwd_path(), None);
         let lost_trust = !trusted && self.mcp_merge.plugins_trusted.get() != Some(false);
         if trusted && self.mcp_merge.hooks_trusted.get() == Some(false) {
             self.reload_hooks_impl().await;
         } else if trusted {
             // A shell `cd` while untrusted left the folder's FileChanged hooks out of the watch; they are watched again.
             self.publish_hook_registry();
+        } else if self.mcp_merge.hooks_trusted.get() != Some(false) {
+            // An untrust in another session: this one's user-tier hooks stop with the folder's, as its own `/untrust` does.
+            self.reload_hooks_impl().await;
         }
         if lost_trust {
             // In the command loop's order: nothing queued after the untrust sees the folder's servers.
@@ -432,7 +435,7 @@ impl SessionActor {
         Result<(std::path::PathBuf, Option<String>), String>,
         fuigo_workspace::folder_trust::GrantOutcome,
     ) {
-        let cwd = std::path::Path::new(cwd);
+        let cwd: &std::path::Path = &fuigo_paths::path_from_key(cwd);
         let key = fuigo_workspace::trust::workspace_key(cwd);
         use fuigo_workspace::folder_trust::GrantResolution;
         let outcome = fuigo_workspace::folder_trust::grant_folder_trust(cwd);
@@ -454,7 +457,7 @@ impl SessionActor {
             use crate::session::notifications::{SessionGrant, SessionTrustChange};
             let _ = grants.send(SessionTrustChange::Granted(SessionGrant {
                 session_id: self.session_info.id.clone(),
-                cwd: std::path::PathBuf::from(&self.session_info.cwd),
+                cwd: self.session_info.cwd_path(),
                 outcome,
             }));
         }
@@ -466,7 +469,7 @@ impl SessionActor {
         &self,
     ) -> Result<(std::path::PathBuf, bool, Option<String>), String> {
         use fuigo_workspace::folder_trust::RevokeOutcome;
-        let cwd = std::path::PathBuf::from(&self.session_info.cwd);
+        let cwd = self.session_info.cwd_path();
         let outcome = tokio::task::spawn_blocking(move || {
             fuigo_mcp::servers::revoke_stdio_access(|| {
                 crate::agent::folder_trust::revoke_folder_trust(&cwd)
@@ -502,7 +505,7 @@ impl SessionActor {
     /// Called from the `UpdateMcpServers` handler (project-config hot reload) and from the hooks-modal Trust/Untrust actions.
     pub(super) async fn reseed_mcp_output_cap(&self) {
         let resolved = crate::util::config::resolve_max_mcp_output_bytes_for_cwd(
-            std::path::Path::new(&self.session_info.cwd),
+            &self.session_info.cwd_path(),
         );
         let bridge = std::sync::Arc::clone(self.agent.borrow().tool_bridge());
         let toolset = bridge.toolset();
@@ -533,7 +536,7 @@ impl SessionActor {
     fn resolve_path(cwd: &str, path: &str) -> std::path::PathBuf {
         let p = std::path::Path::new(path);
         if p.is_relative() {
-            std::path::Path::new(cwd).join(p)
+            fuigo_paths::path_from_key(cwd).join(p)
         } else {
             p.to_path_buf()
         }
@@ -755,6 +758,19 @@ impl SessionActor {
                         requires_restart: false,
                     };
                 }
+                let loaded = self
+                    .hook_registry
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|registry| registry.find_by_name(&hook_name).is_some());
+                if !loaded {
+                    return ActionOutcome {
+                        status: OutcomeStatus::NotFound,
+                        message: "No hook with that name exists.".to_owned(),
+                        requires_reload: false,
+                        requires_restart: false,
+                    };
+                }
                 match self
                     .hook_disable_keys(&hook_name)
                     .iter()
@@ -899,7 +915,7 @@ impl SessionActor {
                         requires_restart: false,
                     };
                 }
-                let cwd = std::path::Path::new(&self.session_info.cwd);
+                let cwd: &std::path::Path = &self.session_info.cwd_path();
                 let install_source =
                     fuigo_agent::plugins::git_install::parse_install_source(&source, cwd);
                 // P169: refused before anything is fetched or written.
@@ -1102,7 +1118,7 @@ impl SessionActor {
                     };
                 }
                 let resolved = Self::resolve_path(&self.session_info.cwd, &path);
-                // P169 (Astra r1 #4): a plugin path is a local source; under strictKnownMarketplaces it is refused
+                // P169: a plugin path is a local source; under strictKnownMarketplaces it is refused
                 // before the config write, like a direct install.
                 if let Some(reason) = crate::plugin::direct_install_block_reason(
                     &fuigo_agent::plugins::git_install::InstallSource::Local {
@@ -1148,7 +1164,7 @@ impl SessionActor {
             }
             PluginsAction::Enable { plugin_id } => {
                 // P169: managed marketplace policy refuses before either config write; under a restriction a bare
-                // name is persisted as the one allowed install's full id (Astra r3).
+                // name is persisted as the one allowed install's full id.
                 let target = match crate::plugin::plugin_enable_target(&plugin_id) {
                     Ok(target) => target,
                     Err(reason) => {
@@ -1282,7 +1298,7 @@ impl SessionActor {
     /// `pub(super)` so the `SessionCommand::ReloadHooks` arm in `run_session` (parent module) can call it after an interactive folder-trust grant.
     pub(super) async fn reload_hooks_impl(self: &std::sync::Arc<Self>) -> String {
         // Reconcile folder-trust so a mid-session /hooks-trust (or --trust) grant counts on reload, then gate project hook sources on the verdict
-        let cwd = std::path::Path::new(&self.session_info.cwd);
+        let cwd: &std::path::Path = &self.session_info.cwd_path();
         let is_trusted = Self::session_hook_trust(cwd, None);
         // The configuration may have been fixed: forget which hooks were found unable to start, and re-check below
         fuigo_hooks::health::reset_session(&self.session_info.id.0);
@@ -1358,7 +1374,7 @@ impl SessionActor {
         handle: &fuigo_agent::plugins::SharedPluginRegistryHandle,
         force: bool,
     ) -> String {
-        let session_cwd = std::path::Path::new(&self.session_info.cwd);
+        let session_cwd: &std::path::Path = &self.session_info.cwd_path();
 
         let sid = self.session_info.id.0.as_ref();
         fuigo_telemetry::unified_log::info("reload_plugins_impl: start", Some(sid), None);
@@ -1441,7 +1457,7 @@ impl SessionActor {
         let Some(handle) = self.plugin_registry_handle.as_ref() else {
             return incoming;
         };
-        let session_cwd = std::path::Path::new(&self.session_info.cwd);
+        let session_cwd: &std::path::Path = &self.session_info.cwd_path();
         let disk_cfg =
             crate::config::resolve_effective_plugins_config(session_cwd).to_discovery_config();
         // The one hook-trust predicate; the session's spawn resolve already recorded this cwd with the real remote
@@ -1464,7 +1480,7 @@ impl SessionActor {
         let _turn = self.mcp_merge.turn.lock().await;
         // The merge records held campaign definitions in the approvals store: blocking file I/O, off the session thread.
         let seed = self.initial_client_mcp_servers.borrow().clone();
-        let cwd = std::path::PathBuf::from(&self.session_info.cwd);
+        let cwd = self.session_info.cwd_path();
         let parent_cwd = self.startup_hints.parent_cwd.clone();
         let compat = self.rebuild_spec.compat;
         let definition = self.agent.borrow().definition().clone();
@@ -1495,10 +1511,10 @@ impl SessionActor {
     /// A config reload (global or project) or a trust change: the merge runs here, in this actor's order, from its own
     /// seed and plugin registry (see [`crate::session::SessionCommand::ReloadMcpServers`]), on the current trust verdict.
     /// So after an untrust the folder's MCP servers leave the session, the ones waiting for their first use included
-    /// (R-258 (1)). A child only drops what is no longer allowed.
+    /// . A child only drops what is no longer allowed.
     pub(crate) async fn reload_mcp_servers(&self) {
         if self.startup_hints.is_subagent {
-            let cwd = std::path::Path::new(&self.session_info.cwd);
+            let cwd: &std::path::Path = &self.session_info.cwd_path();
             let configs = self.mcp_state.lock().await.configs.clone();
             self.remerge_child_servers(crate::agent::folder_trust::filter_untrusted_project_mcp(
                 cwd, configs,
@@ -1526,7 +1542,7 @@ impl SessionActor {
         new_registry_snapshot: Option<std::sync::Arc<fuigo_agent::plugins::PluginRegistry>>,
     ) -> (usize, bool, usize) {
         let sid = self.session_info.id.0.as_ref();
-        let session_cwd = std::path::Path::new(&self.session_info.cwd);
+        let session_cwd: &std::path::Path = &self.session_info.cwd_path();
 
         *self.plugin_registry.borrow_mut() = new_registry_snapshot;
         self.publish_plugin_registry();
@@ -1631,9 +1647,8 @@ impl SessionActor {
             );
             let load_errors = self.hook_load_errors.borrow().clone();
             // Report the folder-trust verdict so the flag matches the gated registry.
-            let project_trusted = crate::agent::folder_trust::project_scope_allowed(
-                std::path::Path::new(&self.session_info.cwd),
-            );
+            let project_trusted =
+                crate::agent::folder_trust::project_scope_allowed(&self.session_info.cwd_path());
             self.send_fuigo_notification(FuigoSessionUpdate::HooksChanged {
                 hooks,
                 project_trusted,
@@ -2378,7 +2393,7 @@ mod u39_plugin_registry_publish_tests {
             .await;
     }
 
-    /// R-17 (g): an agent definition's own hook notes come back with its hooks (for `/hooks` and the session notice),
+    /// An agent definition's own hook notes come back with its hooks (for `/hooks` and the session notice),
     /// under the same gate: an untrusted folder or a plugin agent gets neither.
     #[test]
     fn agent_inline_hook_notes_are_returned() {

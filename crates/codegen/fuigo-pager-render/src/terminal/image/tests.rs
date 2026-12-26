@@ -197,3 +197,42 @@ fn clear_kitty_image_frees_image_data() {
         "lower-case d=i keeps the data: {esc:?}"
     );
 }
+
+/// Over SSH only the terminal's own XTVERSION reply names Ghostty, Kitty or WezTerm: an unknown terminal takes the
+/// reported brand (so images draw), a known brand keeps its own, and inside a multiplexer the reply is ignored.
+#[test]
+fn an_unknown_terminal_takes_its_self_reported_brand_for_graphics() {
+    use crate::terminal::{MultiplexerKind, TerminalContext};
+    let ctx = |brand, multiplexer| TerminalContext {
+        brand,
+        multiplexer,
+        ..Default::default()
+    };
+    let unknown = ctx(TerminalName::Unknown, MultiplexerKind::Undetected);
+    assert_eq!(
+        graphics_brand_with(&unknown, Some(TerminalName::Ghostty)),
+        Some(TerminalName::Ghostty)
+    );
+    assert_eq!(graphics_brand_with(&unknown, None), None);
+    assert_eq!(
+        graphics_brand_with(
+            &ctx(TerminalName::AppleTerminal, MultiplexerKind::Undetected),
+            Some(TerminalName::Ghostty)
+        ),
+        Some(TerminalName::AppleTerminal)
+    );
+    for mux in [MultiplexerKind::Tmux, MultiplexerKind::Zellij] {
+        assert_eq!(
+            graphics_brand_with(
+                &ctx(TerminalName::Unknown, mux),
+                Some(TerminalName::Ghostty)
+            ),
+            None,
+            "{mux:?}"
+        );
+    }
+    assert!(scrollback_inline_overlay_active_for_brand(
+        GraphicsProtocol::Kitty,
+        TerminalName::Ghostty
+    ));
+}

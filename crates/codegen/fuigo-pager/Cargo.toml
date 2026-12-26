@@ -11,6 +11,7 @@ fuigo-auth = { workspace = true }
 dunce = { workspace = true }
 fuigo-tty-utils = { workspace = true }
 fuigo-version = { workspace = true }
+fuigo-paths = { path = "../fuigo-paths" }
 
 # Shared prompt-queue wire types
 fuigo-prompt-queue = { workspace = true }

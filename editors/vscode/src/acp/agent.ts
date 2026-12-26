@@ -1,6 +1,10 @@
-import { AcpConnection, Transport } from './connection';
+import { AcpConnection, RpcError, Transport } from './connection';
 
 export const CLIENT_ID = 'fuigo-code-extension';
+/** How long initialize, session/load and session/new may stay unanswered before the agent is dropped. */
+export const START_TIMEOUT_MS = 60_000;
+/** ACP resource-not-found: the only session/load failure that means "start a fresh session". */
+const NOT_FOUND = -32002;
 
 export function initializeParams(version: string) {
   return {
@@ -44,6 +48,10 @@ export class AgentController {
   info: SessionInfo | undefined;
   /** Called right before session/load replays history, so a view can clear what it already shows. */
   onWillLoad: (() => void) | undefined;
+  /** Called as a turn starts, before session/prompt is sent; a returned note goes first in the prompt. */
+  onTurnStart: (() => string | undefined) | undefined;
+  /** Called when the user stops the running turn. */
+  onCancel: (() => void) | undefined;
 
   constructor(
     readonly conn: AcpConnection,
@@ -53,6 +61,7 @@ export class AgentController {
     /** Client-served MCP servers for session/new _meta (L3's IDE_MCP_SERVERS, coord-notes/1048-vscode-contract.md). */
     private mcpServers: { name: string; serverId: string }[] = [],
     private store?: SessionStore,
+    private startTimeoutMs = START_TIMEOUT_MS,
   ) {
     conn.onClose(() => {
       this.starting = undefined;
@@ -76,18 +85,31 @@ export class AgentController {
   private async start(fresh: boolean): Promise<SessionInfo> {
     if (!this.conn.running) {
       this.conn.attach(await this.connect());
-      const init: any = await this.conn.request('initialize', initializeParams(this.version));
+      const init: any = await this.deadline(this.conn.request('initialize', initializeParams(this.version)), 'initialize');
       this.canLoad = init?.agentCapabilities?.loadSession === true;
     }
     const last = this.store?.get();
     if (last && this.canLoad && !fresh) {
       try {
         return await this.loadSession(last);
-      } catch {
-        // The session is gone (deleted, other cwd, older agent): start a fresh one instead.
+      } catch (e) {
+        // Only "session not found" starts a fresh one; any other failure keeps the stored id and is shown.
+        if (!(e instanceof RpcError && e.code === NOT_FOUND)) throw e;
       }
     }
     return this.openNew();
+  }
+
+  /** Fail `p` and drop the agent if it stays unanswered: a live but silent agent must not wedge Stop and New. */
+  private deadline<T>(p: Promise<T>, what: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`fuigo agent did not answer ${what} within ${Math.round(this.startTimeoutMs / 1000)}s`));
+        this.conn.detach();
+      }, this.startTimeoutMs);
+    });
+    return Promise.race([p, expired]).finally(() => clearTimeout(timer));
   }
 
   /** True for updates of the current session, including the history replayed while session/load runs. */
@@ -114,7 +136,7 @@ export class AgentController {
     this.conn.setSessionId(sessionId); // client handlers (fs, permissions) see the session during the replay
     try {
       this.onWillLoad?.();
-      const r = await this.conn.request('session/load', { sessionId, ...this.sessionParams() });
+      const r = await this.deadline(this.conn.request('session/load', { sessionId, ...this.sessionParams() }), 'session/load');
       return this.adopt(sessionId, r, true);
     } catch (e) {
       this.conn.setSessionId(undefined);
@@ -138,17 +160,21 @@ export class AgentController {
   }
 
   private async openNew(): Promise<SessionInfo> {
-    const r: any = await this.conn.request('session/new', this.sessionParams());
+    const r: any = await this.deadline(this.conn.request('session/new', this.sessionParams()), 'session/new');
     return this.adopt(r.sessionId, r, false);
   }
 
   async prompt(blocks: unknown[]): Promise<{ stopReason: string }> {
     const s = await this.ensureSession();
-    return this.conn.request('session/prompt', { sessionId: s.sessionId, prompt: blocks });
+    const note = this.onTurnStart?.();
+    const prompt = note ? [{ type: 'text', text: note }, ...blocks] : blocks;
+    return this.conn.request('session/prompt', { sessionId: s.sessionId, prompt });
   }
 
   cancel() {
+    this.onCancel?.();
     if (this.info) this.conn.notify('session/cancel', { sessionId: this.info.sessionId });
+    else if (this.starting) this.conn.detach(); // Stop while the agent is still starting
   }
 
   async setMode(modeId: string) {

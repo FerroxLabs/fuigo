@@ -63,7 +63,7 @@ impl AgentView {
             && self.parked_plan_request.is_none();
     }
     /// A load result (first load or reconnect) names the shell's running turn: when it is the plan turn a restored
-    /// review's decision started, its rows wait for its end again (R-451), unless this load already replayed that end.
+    /// review's decision started, its rows wait for its end again, unless this load already replayed that end.
     /// Never cleared here: a decision made before the load result starts that turn after the result was built.
     pub(crate) fn rearm_plan_resume_hold(&mut self, running_prompt_id: Option<&str>) {
         if let Some(id) = running_prompt_id
@@ -77,7 +77,7 @@ impl AgentView {
         }
     }
     /// [`begin_load_attempt`](Self::begin_load_attempt) for a load that asks (`restore`) the shell for the session's
-    /// approval mode: the answer is owed until a load result applies it (R-112 (4)).
+    /// approval mode: the answer is owed until a load result applies it.
     pub(crate) fn begin_restoring_load_attempt(&mut self, restore: bool) -> u64 {
         self.mode_report_owed = restore;
         self.begin_load_attempt()
@@ -621,7 +621,7 @@ impl AgentView {
         self.clear_send_now_expectation();
         self.front_message_committed = true;
         self.optimistic_queue_ids.clear();
-        // R-210: this is the same session, so the rows asked back stay until the shell says what became of them.
+        // This is the same session, so the rows asked back stay until the shell says what became of them.
         self.queue_take_backs_reconnected = !self.queue_take_backs.is_empty();
         self.send_now_awaiting_confirm = None;
         self.send_now_painted_blocks.clear();
@@ -673,11 +673,43 @@ impl AgentView {
     pub(crate) fn begin_session_reload(&mut self, generation: u64) {
         self.begin_session_reload_labeled(generation, "Reloading session after reconnect...");
     }
+    /// The cards the agent asked for that this view shows or holds (a local question is the pager's own).
+    fn remote_card_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .permission_queue
+            .iter()
+            .map(|p| p.request.request.tool_call.tool_call_id.0.to_string())
+            .collect();
+        ids.extend(
+            self.question_view
+                .iter()
+                .filter(|qv| qv.local_kind.is_none())
+                .map(|qv| qv.tool_call_id.to_string()),
+        );
+        ids.extend(
+            self.elicitation_view
+                .iter()
+                .map(|ev| ev.tool_call_id.to_string()),
+        );
+        ids.extend(
+            self.pending_elicitation
+                .iter()
+                .chain(self.queued_elicitations.iter())
+                .map(|(req, _)| req.tool_call_id.to_string()),
+        );
+        ids
+    }
+
     /// [`begin_session_reload`](Self::begin_session_reload) with the placeholder text shown while the replay runs.
     pub(crate) fn begin_session_reload_labeled(&mut self, generation: u64, label: &str) {
         // A reconnect load takes the agent over: a still-running `LoadSession` task of an earlier attempt is now stale
         self.begin_load_attempt();
         self.dismiss_jump_picker();
+        // The cards were asked over the connection this reload replaces, so an answer has nowhere to go; the agent asks
+        // again for the ones still pending once the session is loaded.
+        for tool_call_id in self.remote_card_ids() {
+            self.dismiss_resolved_interaction(&tool_call_id);
+        }
         if let Some(prev) = self.session_reload.take() {
             tracing::warn!(
                 generation,

@@ -1,4 +1,4 @@
-//! P133 (Astra r1): an MCP server an agent definition declares inline is a file's text, not a source that may name the
+//! P133: an MCP server an agent definition declares inline is a file's text, not a source that may name the
 //! saved API key. Red first.
 
 use super::handle_request::inline_agent_mcp_server;

@@ -8,11 +8,31 @@ use reqwest::Client;
 /// client's redirect and destination policy. Root-store failures are handled
 /// by the shared TLS builder.
 fn builder_for(url: &str, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let builder = match TOKEN.get() {
+        Some(token) => {
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Ok(mut value) =
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            {
+                value.set_sensitive(true);
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
+            builder.default_headers(headers)
+        }
+        None => builder,
+    };
     if url.starts_with("https://") {
         builder
     } else {
         builder.tls_built_in_root_certs(false)
     }
+}
+
+/// Token the target session's server requires; set once, before any request, by target resolution.
+static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_token(token: String) {
+    let _ = TOKEN.set(token);
 }
 
 fn client_for(url: &str) -> Result<Client> {

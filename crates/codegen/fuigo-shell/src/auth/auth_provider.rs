@@ -459,7 +459,7 @@ async fn mint_provider_token(
 
     let parsed = match parse_token_output(&output) {
         Ok(parsed) => parsed,
-        // The helper's output may be a token, so it is never repeated (R-221 (4)).
+        // The helper's output may be a token, so it is never repeated.
         Err(e) => anyhow::bail!("{} {e}", helper_name(config)),
     };
     let expires_at = parsed

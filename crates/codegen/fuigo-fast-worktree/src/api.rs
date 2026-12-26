@@ -1317,7 +1317,28 @@ pub fn cleanup_orphaned_btrfs_snapshots() -> CleanupReport {
         Err(_) => return CleanupReport::default(),
     };
 
-    cleanup_orphaned_btrfs_snapshots_inner(&mount_entries)
+    let managed_roots = fuigo_dirs::resolve_fuigo_home()
+        .map(|home| vec![home.join("worktrees"), home.join("worktree_pool")])
+        .unwrap_or_default();
+    cleanup_orphaned_btrfs_snapshots_inner(&mount_entries, &managed_roots)
+}
+
+/// Whether an orphan's `mount_target` (read from metadata that others may be able to write) names an entry directly
+/// inside one of Fuigo's worktree directories, judged on its resolved parent so a symlinked parent cannot lead out.
+#[cfg(target_os = "linux")]
+fn mount_target_is_managed(target: &std::path::Path, managed_roots: &[std::path::PathBuf]) -> bool {
+    let physical = |p: &std::path::Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    matches!(
+        target.components().next_back(),
+        Some(std::path::Component::Normal(_))
+    ) && target
+        .parent()
+        .and_then(|parent| dunce::canonicalize(parent).ok())
+        .is_some_and(|parent| {
+            managed_roots
+                .iter()
+                .any(|root| parent.starts_with(physical(root)))
+        })
 }
 
 /// Whether the symlink at `link` resolves to `target`.
@@ -1342,6 +1363,7 @@ fn symlink_resolves_to(link: &std::path::Path, target: &std::path::Path) -> bool
 #[cfg(target_os = "linux")]
 fn cleanup_orphaned_btrfs_snapshots_inner(
     mount_entries: &[crate::mount_info::MountEntry],
+    managed_roots: &[std::path::PathBuf],
 ) -> CleanupReport {
     use crate::btrfs;
 
@@ -1430,13 +1452,18 @@ fn cleanup_orphaned_btrfs_snapshots_inner(
                     "cleaning up orphaned btrfs snapshot"
                 );
 
-                if meta.mount_target.is_symlink() {
+                if !mount_target_is_managed(&meta.mount_target, managed_roots) {
+                    tracing::warn!(
+                        target = %meta.mount_target.display(),
+                        "leaving an orphan's mount target outside the worktree directories untouched"
+                    );
+                } else if meta.mount_target.is_symlink() {
                     let _ = std::fs::remove_file(&meta.mount_target);
                 } else {
                     let mut umount_cmd = std::process::Command::new("umount");
                     fuigo_tty_utils::detach_std_command(&mut umount_cmd);
                     umount_cmd.stdin(std::process::Stdio::null());
-                    let _ = umount_cmd.arg(&meta.mount_target).output();
+                    let _ = umount_cmd.arg("--").arg(&meta.mount_target).output();
                     let _ = std::fs::remove_dir(&meta.mount_target);
                 }
 
@@ -2157,7 +2184,7 @@ mod tests {
             super_options: String::new(),
         }];
 
-        let report = cleanup_orphaned_btrfs_snapshots_inner(&entries);
+        let report = cleanup_orphaned_btrfs_snapshots_inner(&entries, &[tmp.path().to_path_buf()]);
         assert_eq!(report.removed, 1, "orphaned snapshot must be reclaimed");
         // Snapshot subvolume doesn't exist on disk, so no btrfs delete is attempted.
         assert_eq!(report.btrfs_deleted, 0);
@@ -2167,7 +2194,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_cleanup_orphaned_btrfs_snapshots_no_mounts() {
-        let report = cleanup_orphaned_btrfs_snapshots_inner(&[]);
+        let report = cleanup_orphaned_btrfs_snapshots_inner(&[], &[]);
         assert_eq!(report.removed, 0);
         assert_eq!(report.errors, 0);
     }
@@ -2205,7 +2232,7 @@ mod tests {
             super_options: String::new(),
         }];
 
-        let report = cleanup_orphaned_btrfs_snapshots_inner(&entries);
+        let report = cleanup_orphaned_btrfs_snapshots_inner(&entries, &[tmp.path().to_path_buf()]);
         assert_eq!(report.removed, 1);
         // snapshot_path doesn't exist as dir, so no btrfs delete attempted
         assert_eq!(report.btrfs_deleted, 0);
@@ -2253,7 +2280,7 @@ mod tests {
             super_options: String::new(),
         }];
 
-        let report = cleanup_orphaned_btrfs_snapshots_inner(&entries);
+        let report = cleanup_orphaned_btrfs_snapshots_inner(&entries, &[tmp.path().to_path_buf()]);
         assert_eq!(
             report.removed, 0,
             "must not reclaim while orphan status is unprovable"
@@ -2312,7 +2339,7 @@ mod tests {
             },
         ];
 
-        let report = cleanup_orphaned_btrfs_snapshots_inner(&entries);
+        let report = cleanup_orphaned_btrfs_snapshots_inner(&entries, &[tmp.path().to_path_buf()]);
         assert_eq!(report.removed, 0, "active snapshot should not be removed");
         assert!(
             meta_path.exists(),
@@ -2359,7 +2386,7 @@ mod tests {
             super_options: String::new(),
         }];
 
-        let report = cleanup_orphaned_btrfs_snapshots_inner(&entries);
+        let report = cleanup_orphaned_btrfs_snapshots_inner(&entries, &[tmp.path().to_path_buf()]);
         assert_eq!(report.removed, 0, "active symlink worktree must be kept");
         assert!(
             meta_path.exists(),
@@ -2370,6 +2397,63 @@ mod tests {
             mount_target.symlink_metadata().is_ok(),
             "live symlink must not be removed"
         );
+    }
+
+    /// Orphan metadata names the `mount_target` to unlink or unmount. Only one inside the worktree directories is
+    /// touched: a planted record pointing at a symlink elsewhere leaves that symlink alone, while a stale link inside
+    /// is still reclaimed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn orphan_cleanup_touches_a_mount_target_only_inside_the_worktree_directories() {
+        use crate::btrfs;
+        use crate::mount_info::MountEntry;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let worktrees_dir = tmp.path().join("worktrees");
+        let managed = tmp.path().join("managed");
+        let outside = tmp.path().join("outside");
+        for dir in [&worktrees_dir, &managed, &outside] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::create_dir(outside.join("data")).unwrap();
+        let planted = outside.join("link");
+        std::os::unix::fs::symlink(outside.join("data"), &planted).unwrap();
+        let stale = managed.join("wt-stale");
+        std::os::unix::fs::symlink(worktrees_dir.join("gone"), &stale).unwrap();
+        for (name, mount_target) in [("planted", &planted), ("stale", &stale)] {
+            let meta = btrfs::BtrfsSnapshotMetadata {
+                kind: std::borrow::Cow::Borrowed("btrfs"),
+                snapshot_path: worktrees_dir.join(name),
+                mount_target: mount_target.clone(),
+                created_at: "1740000000s-since-epoch".to_string(),
+            };
+            std::fs::write(
+                worktrees_dir.join(format!("{name}.btrfs-meta.json")),
+                serde_json::to_string_pretty(&meta).unwrap(),
+            )
+            .unwrap();
+        }
+        let entries = vec![MountEntry {
+            mount_id: 1,
+            parent_id: 0,
+            root: "/".to_string(),
+            mount_point: tmp.path().to_path_buf(),
+            fs_type: "btrfs".to_string(),
+            source: "/dev/loop0".to_string(),
+            super_options: String::new(),
+        }];
+
+        let report =
+            cleanup_orphaned_btrfs_snapshots_inner(&entries, std::slice::from_ref(&managed));
+        assert!(
+            planted.symlink_metadata().is_ok(),
+            "a mount target outside the worktree directories must not be unlinked"
+        );
+        assert!(
+            stale.symlink_metadata().is_err(),
+            "a stale link inside the worktree directories is reclaimed"
+        );
+        assert_eq!(report.removed, 2, "both orphan records are reclaimed");
     }
 
     #[cfg(target_os = "linux")]

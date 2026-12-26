@@ -114,7 +114,7 @@ fn unused_husk_excludes_fork_and_titled_or_used() {
     assert!(!used.is_unused_optimistic_husk());
 }
 
-/// F3-SNAP-12 (P-30, R-87): a session where only a screen was opened (untitled, 0 messages, no fork provenance) is not
+/// F3-SNAP-12 (P-30): a session where only a screen was opened (untitled, 0 messages, no fork provenance) is not
 /// offered by the `/resume` picker (`fuigo/session/list` -> `build_unified_list`), with or without the relax widen.
 /// `merge` itself keeps it, because the relax gate counts it.
 #[tokio::test]

@@ -52,7 +52,7 @@ const TICK: Duration = Duration::from_millis(200);
 /// While Remote runs: interactions whose push was held back or failed are checked again (W-REMOTE 3.5).
 const PUSH_TICK: Duration = Duration::from_secs(5);
 const USAGE: &str = "Usage: /remote [pair | devices | revoke <id|all> | on | off]";
-/// With the machine switch on (W-XPEER §2.1); off, nothing names machines (R-452 (a), R-453 (3)).
+/// With the machine switch on (W-XPEER §2.1); off, nothing names machines.
 const USAGE_MACHINES: &str = "Usage: /remote [pair | pair --peer | devices | machines | revoke <id|all> | revoke --peer <ref|all> | on | off]";
 const SIGNED_OUT: &str = "Signed out of Murage Remote. Run fuigo remote login to sign in.";
 const CHANGED: &str = "This pairing changed; open Machines again";
@@ -294,7 +294,7 @@ impl Slot {
                 .is_some_and(|remote| remote.view.is_some())
     }
 
-    /// What the running link says of each pairing now (R-456 (6)); no link: nothing online.
+    /// What the running link says of each pairing now; no link: nothing online.
     pub(crate) fn machine_live(&self) -> MachineLive {
         self.remote
             .as_ref()
@@ -424,7 +424,7 @@ pub(crate) struct Remote {
     /// A machine pairing screen with a command sent is up.
     machine_active: bool,
     /// The attempt the screen shows, from the link's answer. Only its events reach the screen: a cancelled or replaced
-    /// attempt's events (its "Pairing cancelled." included) carry another id and are dropped (R-456 (2)).
+    /// attempt's events (its "Pairing cancelled." included) carry another id and are dropped.
     machine_attempt: Option<u64>,
     /// This machine's id as phones know it (the host key's id, base64url): the `m=` of push links.
     machine: String,
@@ -624,7 +624,7 @@ impl Remote {
                 }
             }
             Wake::Machine(event) => {
-                // R-464 (1): a paired machine keeps Remote up, as a paired phone does (`Output::Paired`), so its
+                // A paired machine keeps Remote up, as a paired phone does (`Output::Paired`), so its
                 // route comes up without `/remote on`. A failed or cancelled attempt still closes it.
                 if let Some(AttemptEvent {
                     event: PairingEvent::Paired { .. },
@@ -1420,7 +1420,7 @@ pub(crate) fn at_start(app: &mut AppView) {
 }
 
 /// Start the link for the paired devices of this machine, if there are any. With the machine switch on, a qualifying
-/// machine pairing alone is enough (R-462 (d)): the link runs for machine grants with no phone. A machine pairing
+/// machine pairing alone is enough: the link runs for machine grants with no phone. A machine pairing
 /// attempt starts its own link (`machine_begin`).
 fn connect(app: &mut AppView, wiring: Arc<dyn Wiring>) -> bool {
     let home = wiring.home();
@@ -1455,7 +1455,7 @@ pub(crate) fn command(app: &mut AppView, args: &str) -> Vec<Effect> {
             let text = devices(app, &*wiring);
             say(app, text);
         }
-        // Typed, it works with the machine switch off too and is never advertised then (W-XPEER §2.1, R-453 (3)).
+        // Typed, it works with the machine switch off too and is never advertised then (W-XPEER §2.1).
         "revoke" if rest == "--peer" || rest.starts_with("--peer ") => {
             return revoke_machines(app, &*wiring, rest["--peer".len()..].trim());
         }
@@ -1693,11 +1693,11 @@ pub(crate) fn revoked(app: &mut AppView, result: Result<usize, String>) {
 }
 
 // --- Machines (W-XPEER §§2.2-2.4, REM/R3 extension): status, the typed revoke and the delivery choice on `PeerStore`.
-// Nothing here starts, queues or cancels a turn (R-450, R-451). Writes go under the store lock off the UI thread.
+// Nothing here starts, queues or cancels a turn. Writes go under the store lock off the UI thread.
 
 /// Every machine row of the signed-in account with whether it qualifies, reread as at an authorization boundary (§2.4);
 /// one that does not is shown as "Pairing incomplete" (§2.2). The host key is read, never made; a damaged store is
-/// said, not guessed at (R-444 (2)).
+/// said, not guessed at.
 fn machine_pins(home: &Path, account: &dyn Account) -> Result<Vec<(PeerPin, bool)>, &'static str> {
     let mut store = PeerStore::new(home);
     if store.damaged() {
@@ -1824,7 +1824,7 @@ pub(crate) fn write_machines(home: &Path, write: MachineWrite) -> Result<Machine
     let saved = match &write {
         MachineWrite::Revoke(pair) => store.revoke(*pair),
         // Another account's store keeps its subject through `revoke_all`, and pairing as this account would end on
-        // "clear local pairings first": it goes whole, its local key with it (R-456 (2)).
+        // "clear local pairings first": it goes whole, its local key with it.
         MachineWrite::RevokeAll(signed_in) => match store.subject() {
             Ok(Some(sub)) if signed_in.is_some_and(|me| me != sub) => store.clear_subject(),
             _ => store.revoke_all(),
@@ -1876,7 +1876,7 @@ pub(crate) fn machines_written(app: &mut AppView, result: Result<MachineWrite, S
     }
 }
 
-// --- Machine pairing screens (W-XPEER §2.2, R-453 (2)): Show offer, Enter offer, consent and the typed code drive the
+// --- Machine pairing screens (W-XPEER §2.2): Show offer, Enter offer, consent and the typed code drive the
 // link's machine control only; the engine checks the link, the counter, the subject and the store.
 
 /// `/remote pair --peer`: only with the machine switch on, from this interactive pager.

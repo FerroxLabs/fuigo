@@ -114,7 +114,10 @@ async fn an_over_cap_prompt_error_carries_the_hold_only_for_a_client_that_asked(
             "message": "API error (status 402 Payment Required): router text",
             "http_status": 402,
             "error_kind": "api",
-            "upstream": {"http_status": 402, "hold_reason": "monthly_cap", "resets_at": "2027-01-01T00:00:00Z"},
+            "upstream": {
+                "http_status": 402, "code": "monthly_cap", "codes": ["monthly_cap"],
+                "hold_reason": "monthly_cap", "resets_at": "2027-01-01T00:00:00Z"
+            },
             "verdicts": {
                 "creditLimit": true, "freeUsage": false, "reauth": false, "httpStatus": 402,
                 "maxTokensTruncation": false, "httpDump": false, "diskFull": false, "consumerUpsell": false

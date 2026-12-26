@@ -43,9 +43,11 @@ impl GitInvocation {
     fn command_in(self, dir: &Path) -> Result<std::process::Command, String> {
         let mut cmd = match self {
             Self::UserInvoked => fuigo_tty_utils::git_command_user_invoked(dir),
-            Self::Background => fuigo_tty_utils::git_command_in(dir).map_err(|e| e.to_string())?,
+            Self::Background => {
+                fuigo_tty_utils::git_command_plugins_in(dir).map_err(|e| e.to_string())?
+            }
         };
-        // Marketplace sync only ever needs the plain transports (audit S7-F6).
+        // Marketplace sync only ever needs the plain transports.
         fuigo_agent::plugins::git_install::restrict_git_protocols(&mut cmd);
         Ok(cmd)
     }
@@ -142,7 +144,7 @@ fn sync_source_cache_in(
     let branch = branch
         .map(fuigo_agent::plugins::git_install::validate_git_ref)
         .transpose()?;
-    let hash = cache_hash(url);
+    let hash = cache_key(url, branch);
     let cache_dir = cache_root.join(&hash);
     let start = Instant::now();
 
@@ -214,7 +216,7 @@ fn lock_is_contended(e: &std::io::Error) -> bool {
     e.kind() == contended.kind() && e.raw_os_error() == contended.raw_os_error()
 }
 
-fn acquire_cache_lock(lock_path: &Path, timeout: Duration) -> Result<File, String> {
+pub(crate) fn acquire_cache_lock(lock_path: &Path, timeout: Duration) -> Result<File, String> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -256,6 +258,15 @@ fn is_cache_fresh(cache_dir: &Path) -> bool {
 
 pub fn default_cache_root() -> PathBuf {
     fuigo_config::fuigo_home().join("marketplace-cache")
+}
+
+/// Cache directory name: the URL alone for the default branch (existing caches stay valid), else URL and branch,
+/// so a branch change never serves another branch's checkout inside the freshness window.
+fn cache_key(url: &str, branch: Option<&str>) -> String {
+    match branch.map(str::trim).filter(|b| !b.is_empty()) {
+        None => cache_hash(url),
+        Some(branch) => cache_hash(&format!("{url}\0{branch}")),
+    }
 }
 
 /// Deterministic hash for a URL (used as cache directory name).
@@ -403,7 +414,11 @@ fn fetch_cli_command(
 
 /// Run a git command, wait up to `timeout`, kill and reap on hang.
 /// Errors on timeout or non-zero exit; `what` names the operation in error messages.
-fn run_git_timed(cmd: &mut Command, what: &str, timeout: Duration) -> Result<(), String> {
+pub(crate) fn run_git_timed(
+    cmd: &mut Command,
+    what: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::piped());
     #[allow(clippy::disallowed_methods)] // The child is enrolled before any waiter thread starts
@@ -797,7 +812,7 @@ mod tests {
     use super::*;
 
     /// Marketplace sync refuses a helper-transport `remote_url` at run time for both invocation kinds
-    /// (audit S7-F6).
+    /// .
     #[test]
     fn ext_transport_remote_is_refused_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
@@ -851,6 +866,15 @@ mod tests {
         let h2 = cache_hash(url);
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 16);
+    }
+
+    #[test]
+    fn cache_key_separates_branches_of_one_url() {
+        let url = "https://github.com/a/b.git";
+        assert_ne!(cache_key(url, Some("main")), cache_key(url, Some("dev")));
+        assert_ne!(cache_key(url, Some("dev")), cache_key(url, None));
+        // No branch keeps the URL-only key, so existing caches stay valid.
+        assert_eq!(cache_key(url, None), cache_hash(url));
     }
 
     #[test]
@@ -943,7 +967,7 @@ mod tests {
         let _restore = RestoreAllowAll;
 
         // Outside the cache root: cached copy served untouched, a new clone cannot start.
-        let cached = other_root.join(cache_hash(&url));
+        let cached = other_root.join(cache_key(&url, Some("main")));
         std::fs::create_dir_all(cached.join(".git")).unwrap();
         let lease = sync_source_cache_in(
             GitInvocation::Background,

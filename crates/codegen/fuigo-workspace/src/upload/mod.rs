@@ -702,7 +702,7 @@ mod tests {
     }
 }
 
-/// P149 (S14/K16, Astra r2 #1): the upload filter a standalone workspace server installs
+/// P149 (S14/K16): the upload filter a standalone workspace server installs
 /// (`fuigo_file_utils::payload_filter`), since the shell's `/feedback` scrub is not in this process. It applies the same
 /// detectors from `fuigo_secrets`: credential shapes and private-key blocks, then the credentials this process sent. A
 /// JSON document is scrubbed string by string and re-serialised (so it stays valid JSON); other text as text; bytes
@@ -735,7 +735,7 @@ pub fn workspace_upload_scrub(buf: Vec<u8>) -> Vec<u8> {
         .into_bytes()
 }
 
-/// The structural scrub `/feedback` applies (Astra r3 #2), for a process without the shell: string values and property
+/// The structural scrub `/feedback` applies, for a process without the shell: string values and property
 /// names by credential shape, arrays of byte values decoded and scrubbed whole, and a PEM block whose markers and body
 /// sit in separate strings ([`fuigo_secrets::PrivateKeyJoin`]). Recorded credentials run first, then shapes.
 struct JsonScrub {
@@ -841,7 +841,7 @@ impl JsonScrub {
 
 #[cfg(test)]
 mod p149_upload_scrub_tests {
-    /// P149 (Astra r2 #1): a standalone workspace server's `tool_state.json` (scheduler prompts) leaves the machine
+    /// P149: a standalone workspace server's `tool_state.json` (scheduler prompts) leaves the machine
     /// with credential shapes, private keys and sent credentials replaced, and stays valid JSON.
     #[test]
     fn workspace_upload_scrub_redacts_tool_state() {
@@ -903,7 +903,7 @@ mod p149_upload_scrub_tests {
         assert!(text.starts_with("GET /x?k=<redacted> Basic "), "{text}");
     }
 
-    /// P149 (Astra r3 #2): the structural cases `/feedback` covers: a PEM block split over separate strings, a credential
+    /// P149: the structural cases `/feedback` covers: a PEM block split over separate strings, a credential
     /// in a property NAME, and a credential or key held as an array of byte values.
     #[test]
     fn workspace_upload_scrub_matches_feedback_structure() {

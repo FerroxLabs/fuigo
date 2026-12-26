@@ -570,6 +570,11 @@ impl PromptHookJson {
 
     /// Only a local command can supply exports. Other handlers share just the JSON fields.
     pub(crate) fn observe_success(envelope: &HookEventEnvelope, stdout: &str) -> HookRunnerResult {
+        // A SubagentStart hook may hand the subagent context; invalid JSON is no context, never a failure.
+        if envelope.hook_event_name == crate::event::HookEventName::SubagentStart {
+            return serde_json::from_str::<Self>(stdout.trim())
+                .map_or(HookRunnerResult::Success, |json| json.allow_result());
+        }
         if !accepts_changes(envelope.hook_event_name) {
             return HookRunnerResult::Success;
         }

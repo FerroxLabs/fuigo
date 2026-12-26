@@ -224,7 +224,8 @@ async fn ensure_repo(dir: &Path, branch: Option<&str>) -> Result<(), ExportGithu
 
 fn seed_gitignore_if_absent(dir: &Path) -> Result<(), ExportGithubFailure> {
     let path = dir.join(".gitignore");
-    if path.exists() {
+    // `symlink_metadata` sees a dangling symlink, which `exists` does not; writing through it would create its target
+    if path.symlink_metadata().is_ok() {
         return Ok(());
     }
     std::fs::write(&path, SEED_GITIGNORE).map_err(|e| {
@@ -362,19 +363,20 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, ExportGithubFailure> {
     let output = async_cmd.output().await.map_err(|e| {
         ExportGithubFailure::new(
             ExportGithubError::GitFailed,
-            format!("spawning git {}: {e}", args.join(" ")),
+            crate::session::git::scrub_git_output(&format!("spawning git {}: {e}", args.join(" "))),
         )
     })?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
+        // A pushed URL can carry a token, and git echoes it (so do the args)
         Err(ExportGithubFailure::new(
             ExportGithubError::GitFailed,
-            format!(
+            crate::session::git::scrub_git_output(&format!(
                 "git {} failed: {}",
                 args.join(" "),
                 String::from_utf8_lossy(&output.stderr).trim()
-            ),
+            )),
         ))
     }
 }
@@ -392,6 +394,40 @@ mod tests {
             std::env::temp_dir().join(format!("gh-export-test-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A failed git command's message never carries the credentials of a URL it was given or echoed.
+    #[tokio::test]
+    async fn git_failure_message_drops_url_credentials() {
+        let dir = tmp_dir("scrub");
+        let failure = git(
+            &dir,
+            &["frobnicate-https://bot:sekret-tok@example.com/x.git"],
+        )
+        .await
+        .expect_err("an unknown command fails");
+        assert!(
+            !failure.message.contains("sekret-tok"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("example.com"),
+            "{}",
+            failure.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `.gitignore` that is a dangling symlink is left alone: seeding must not create the file it points at.
+    #[cfg(unix)]
+    #[test]
+    fn seed_gitignore_does_not_write_through_a_dangling_symlink() {
+        let dir = tmp_dir("seed-symlink");
+        let target = dir.join("elsewhere.txt");
+        std::os::unix::fs::symlink(&target, dir.join(".gitignore")).unwrap();
+        seed_gitignore_if_absent(&dir).unwrap();
+        assert!(!target.exists(), "the symlink target was created");
     }
 
     fn bare_remote(base: &Path, full_name: &str) -> String {

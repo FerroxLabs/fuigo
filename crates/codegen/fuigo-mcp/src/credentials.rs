@@ -398,7 +398,7 @@ fn record_aside_note(what_was_done: &str, aside: &Path) {
     ));
 }
 
-/// R-169: `true` when the store path itself is bad (a link loop, a directory or other non-file, a file of another user),
+/// `true` when the store path itself is bad (a link loop, a directory or other non-file, a file of another user),
 /// so no sign-in can ever be read from it. Permission denied on a file we own may be a sandbox hiding a good store, and
 /// other I/O errors may pass: those are `false`, as is every permission error on Windows. `file` is (is a regular file,
 /// owner uid) from a link-following stat, `None` when that failed too.
@@ -579,7 +579,7 @@ fn write_owner_only_atomic(path: &Path, content: &str) -> Result<()> {
 pub(crate) struct ObservedAccessToken(Arc<parking_lot::Mutex<Option<String>>>);
 
 /// Hand-written `Debug` (P70): reports whether a token was observed, never the token. The destructure is exhaustive,
-/// so a new field fails to compile here until its Debug output is decided (Astra r6).
+/// so a new field fails to compile here until its Debug output is decided.
 impl std::fmt::Debug for ObservedAccessToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self(observed) = self;
@@ -607,7 +607,7 @@ fn access_token_secret(creds: Option<&rmcp::transport::auth::StoredCredentials>)
         .map(|t| t.access_token().secret().clone())
 }
 
-/// Record the OAuth access and refresh tokens as credentials sent (audit S11-F4), so exact-value scrubbing covers an
+/// Record the OAuth access and refresh tokens as credentials sent, so exact-value scrubbing covers an
 /// error or log line that echoes one. Called on every load and save of the adapter.
 fn record_sent_tokens(creds: Option<&rmcp::transport::auth::StoredCredentials>) {
     use oauth2::TokenResponse as _;
@@ -1208,7 +1208,7 @@ mod tests {
             path,
             "a failed clear leaves the unreadable path untouched"
         );
-        // L-292 (R-169): the sign-in itself completes; the bad path is kept aside.
+        // L-292: the sign-in itself completes; the bad path is kept aside.
         adapter.save(test_stored_creds("c")).await.unwrap();
         assert!(
             adapter.load().await.unwrap().is_some(),
@@ -1231,7 +1231,7 @@ mod tests {
             .collect()
     }
 
-    /// R-180 (6): a sign-in saves through a store path that is a dangling link, whether or not the link's folder exists.
+    /// A sign-in saves through a store path that is a dangling link, whether or not the link's folder exists.
     #[cfg(unix)]
     #[test]
     fn a_sign_in_save_works_on_a_dangling_link() {
@@ -1253,7 +1253,7 @@ mod tests {
         }
     }
 
-    /// L-292 (R-169): a directory at the store path is moved aside whole, with what it holds.
+    /// L-292: a directory at the store path is moved aside whole, with what it holds.
     #[test]
     fn a_sign_in_save_moves_a_directory_at_the_store_path_aside() {
         let dir = tempfile::tempdir().unwrap();
@@ -1273,7 +1273,7 @@ mod tests {
         assert_eq!(std::fs::read(asides[0].join("inside")).unwrap(), b"kept");
     }
 
-    /// R-169: which unreadable stores a sign-in may move aside (pure: the tests run as root, which is never denied).
+    /// Which unreadable stores a sign-in may move aside (pure: the tests run as root, which is never denied).
     #[cfg(unix)]
     #[test]
     fn only_a_bad_path_is_moved_aside() {

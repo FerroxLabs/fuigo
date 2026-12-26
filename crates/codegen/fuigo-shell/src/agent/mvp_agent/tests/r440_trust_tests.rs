@@ -1,4 +1,4 @@
-//! R-440: every resident session follows a trust change, each from its own plugin set.
+//! Every resident session follows a trust change, each from its own plugin set.
 
 use super::u36_launch_policy_tests::run_with_agent;
 use agent_client_protocol as acp;
@@ -61,7 +61,7 @@ async fn until(handle: &crate::session::SessionHandle, expected: &[&str], when: 
     }
 }
 
-/// R-440 (2) (3): an untrust in one session stops the folder's servers in every session it covers, one in a subfolder
+/// An untrust in one session stops the folder's servers in every session it covers, one in a subfolder
 /// included; a session of an unrelated folder keeps its own. Trusted again, the servers are back in all of them, with no
 /// client that reloads sessions.
 #[test]
@@ -130,7 +130,7 @@ fn an_untrust_and_a_trust_reach_every_resident_session() {
     });
 }
 
-/// R-440 (2) (3): a session that started in the untrusted folder has its hooks and servers after a trust in another session.
+/// A session that started in the untrusted folder has its hooks and servers after a trust in another session.
 #[test]
 #[serial_test::serial]
 fn a_trust_in_one_session_reaches_one_that_started_untrusted() {
@@ -165,7 +165,7 @@ fn a_trust_in_one_session_reaches_one_that_started_untrusted() {
     );
 }
 
-/// R-440 (3) (4): a new session of a folder other than the launch folder starts with its own plugins' servers, and its
+/// A new session of a folder other than the launch folder starts with its own plugins' servers, and its
 /// first reload, a client update and `/hooks reload` change nothing about them.
 #[test]
 #[serial_test::serial]
@@ -212,4 +212,34 @@ fn a_new_session_starts_with_the_servers_its_first_reload_gives() {
             );
         },
     );
+}
+
+/// An untrust in one session stops the user's own hooks in a sibling session of the same folder, not only its servers.
+#[test]
+#[serial_test::serial]
+fn an_untrust_stops_user_hooks_in_a_sibling_session() {
+    run_with_agent(&format!("{MODULE}::an_untrust_stops_user_hooks_in_a_sibling_session"), |agent, fx| async move {
+        let _version = fuigo_test_support::EnvGuard::set(fuigo_version::TEST_VERSION_ENV, "0.0-sim");
+        let _flag = fuigo_test_support::EnvGuard::unset("FUIGO_FOLDER_TRUST");
+        let folder = dunce::canonicalize(&fx.cwd).unwrap();
+        git2::Repository::init(&folder).unwrap();
+        let hooks_dir = fuigo_dirs::fuigo_home().join("hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        std::fs::write(
+            hooks_dir.join("u.json"),
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(grant_folder_trust(&folder).dismisses_gate());
+        let first = session(&agent, &folder).await;
+        let second = session(&agent, &folder).await;
+        let hooks = || second.hook_registry.get().map_or(0, |registry| registry.len());
+        assert_eq!(hooks(), 1, "premise: the user's hook runs in the trusted folder");
+        first.execute_hooks_action(HooksAction::Untrust).await.expect("untrust");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while hooks() != 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(hooks(), 0, "the sibling kept the user's hook after the untrust");
+    });
 }

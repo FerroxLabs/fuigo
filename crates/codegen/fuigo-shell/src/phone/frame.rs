@@ -77,7 +77,7 @@ impl Reassembler {
         let index = u16::from_be_bytes([header[4], header[5]]);
         let last = header[6];
         if id == self.next_id {
-            // Used up also when refused below: a sender retries under the next id (W-REMOTE-WIRE Amendments, R-441).
+            // Used up also when refused below: a sender retries under the next id (W-REMOTE-WIRE Amendments).
             self.next_id = id.checked_add(1).ok_or(FrameError::Rehandshake)?;
             if self.partial.len() == 2 || index != 0 {
                 return Err(FrameError::TooLarge);

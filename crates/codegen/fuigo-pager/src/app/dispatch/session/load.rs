@@ -347,7 +347,7 @@ pub(in crate::app::dispatch) fn dispatch_pick_session(
     if chat_kind {
         return dispatch_load_session(app, session_id, None, true);
     }
-    let local_cwd = app.cwd.to_string_lossy().to_string();
+    let local_cwd = fuigo_paths::path_key(&app.cwd);
     if fuigo_shell::session::resolve_local_session(&session_id, &local_cwd).is_some() {
         return dispatch_load_session(app, session_id, None, false);
     }
@@ -355,7 +355,7 @@ pub(in crate::app::dispatch) fn dispatch_pick_session(
         return dispatch_load_session(
             app,
             session_id,
-            Some(std::path::PathBuf::from(original_cwd)),
+            Some(fuigo_paths::path_from_key(&original_cwd)),
             false,
         );
     }
@@ -946,7 +946,7 @@ pub(in crate::app::dispatch) fn dispatch_pick_content_session(
     if chat_kind {
         return dispatch_load_session(app, session_id, None, true);
     }
-    let local_cwd = app.cwd.to_string_lossy().to_string();
+    let local_cwd = fuigo_paths::path_key(&app.cwd);
     if fuigo_shell::session::resolve_local_session(&session_id, &local_cwd).is_some() {
         return dispatch_load_session(app, session_id, None, false);
     }
@@ -954,7 +954,7 @@ pub(in crate::app::dispatch) fn dispatch_pick_content_session(
         return dispatch_load_session(
             app,
             session_id,
-            Some(std::path::PathBuf::from(original_cwd)),
+            Some(fuigo_paths::path_from_key(&original_cwd)),
             false,
         );
     }
@@ -1099,7 +1099,7 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
         tracing::warn!(agent = ?agent_id, attempt, current = agent.load_attempt, "ignoring the success of a superseded session load");
         return vec![];
     }
-    // R-106 (3): applied (and the notice pushed) before a deferral, so a load inside a reload window still shows it.
+    // Applied (and the notice pushed) before a deferral, so a load inside a reload window still shows it.
     apply_reported_permission_mode(app, agent_id, restored_permission_mode);
     if let Some(agent) = app.agents.get_mut(&agent_id) {
         if defer_to_open_reload_window(agent, agent_id, "SessionLoaded") {
@@ -1240,7 +1240,7 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
         }
         effects.push(Effect::RegisterActiveSession {
             session_id: hydrate_sid,
-            cwd: agent.session.cwd.display().to_string(),
+            cwd: fuigo_paths::path_key(&agent.session.cwd),
         });
         notify_session_ready(&app.notification_service, agent);
         crate::memory_release::release_retained_memory("session-load-replay");
@@ -1249,7 +1249,7 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
     }
     vec![]
 }
-/// F3-SNAP-14 (R-93, R-112 (4)): a load result reached tab `agent_id` (a resume, or the reconnect load that asked again):
+/// A load result reached tab `agent_id` (a resume, or the reconnect load that asked again):
 /// the tab runs in the mode the shell reports it applied, says so when it is looser than the user's default, and owes no
 /// further report. `None`: the shell reported no mode (a foreign attach, or a load that did not ask).
 pub(crate) fn apply_reported_permission_mode(
@@ -1275,7 +1275,7 @@ pub(crate) fn apply_reported_permission_mode(
             "resumed with approvals: {mode}"
         )));
     }
-    // R-124 (2): what the shell runs is this tab's confirmed mode; a refusal settling later goes back to it.
+    // What the shell runs is this tab's confirmed mode; a refusal settling later goes back to it.
     let canonical = if yolo {
         "always-approve"
     } else if auto {
@@ -1286,12 +1286,12 @@ pub(crate) fn apply_reported_permission_mode(
     let restored = app.mode_from_session.contains(&agent_id);
     app.confirmed_modes.report(agent_id, canonical, restored);
 }
-/// R-112 (4): whether a load of a session asks the shell for its stored approval mode, as `Effect::LoadSession` does:
+/// Whether a load of a session asks the shell for its stored approval mode, as `Effect::LoadSession` does:
 /// never with a command-line mode flag, and never for chat (no modes).
 pub(in crate::app::dispatch) fn load_asks_mode_restore(app: &AppView, chat_kind: bool) -> bool {
     !app.permission_mode_from_cli && !chat_kind && !app.chat_mode
 }
-/// F3-SNAP-14 (R-87, R-93): the mode the shell reports it applied, with the clamps a live switch gets (the always-approve
+/// The mode the shell reports it applied, with the clamps a live switch gets (the always-approve
 /// pin, the Auto gate). Returns the session's yolo and auto flags, and the mode's name when it is looser than the user's
 /// default (warn, don't refuse). The user's saved `ui.permission_mode` and the default for new sessions are left alone.
 fn restored_approvals(
@@ -1475,7 +1475,7 @@ pub(in crate::app::dispatch) fn restore_prompts_held_during_load(agent: &mut Age
             row.images.clone(),
             row.chip_elements.clone(),
         );
-        // Only a row the pager marked as dictated returns as a transcript (R-412).
+        // Only a row the pager marked as dictated returns as a transcript.
         if row.text.is_dictated() {
             draft.dictated = crate::views::prompt_widget::Dictation::Literal;
         }
@@ -1696,9 +1696,9 @@ pub(in crate::app::dispatch) fn dispatch_resume_by_query(
     if is_uuid_shaped(&query) {
         return dispatch_load_session(app, query, None, false);
     }
-    let fallback_cwd = app.cwd.to_string_lossy().into_owned();
+    let fallback_cwd = fuigo_paths::path_key(&app.cwd);
     let cwd = get_active_agent_mut(app).map_or(fallback_cwd, |agent| {
-        agent.session.cwd.to_string_lossy().into_owned()
+        fuigo_paths::path_key(&agent.session.cwd)
     });
     let summaries = fuigo_shell::session::persistence::local_summaries_for_cwd_sync(
         &cwd,

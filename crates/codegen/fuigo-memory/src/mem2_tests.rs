@@ -27,6 +27,7 @@ fn setup(tmp: &TempDir) -> (MemoryBackendImpl, MemoryStorage) {
         search_config: Default::default(),
         watcher: None,
         stale_claim_secs: 60,
+        index_config: Default::default(),
         search_source: MemorySearchSource::Tool,
         observation_sink: noop_memory_observation_sink(),
         embedding_credentials: EndpointScopedCredentials::none(),

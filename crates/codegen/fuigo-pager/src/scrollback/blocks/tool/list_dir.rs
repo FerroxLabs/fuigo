@@ -8,6 +8,7 @@ use crate::scrollback::types::{
 use crate::theme::Theme;
 
 use super::TOOL_HEADER_RANGE;
+use super::read::failure_reason;
 use crate::appearance::AppearanceConfig;
 
 #[derive(Debug, Clone)]
@@ -133,21 +134,23 @@ impl ListDirToolCallBlock {
         };
 
         let prefix = "List ";
-        let suffix = match self
-            .entry_counts()
-            .and_then(|(d, f)| folder_file_counts(d, f))
-        {
-            Some(counts) => format!(" ({counts})"),
-            None => String::new(),
+        let failed = self.error.as_deref();
+        let suffix = match (failed, self.entry_counts()) {
+            (Some(error), _) => format!(" (failed: {})", failure_reason(error)),
+            (None, counts) => match counts.and_then(|(d, f)| folder_file_counts(d, f)) {
+                Some(counts) => format!(" ({counts})"),
+                None => String::new(),
+            },
         };
-        let suffix_fits = width.is_none_or(|w| prefix.len() + suffix.len() < w);
+        let suffix_fits = failed.is_some() || width.is_none_or(|w| prefix.len() + suffix.len() < w);
         let effective_suffix = if suffix_fits { suffix.as_str() } else { "" };
 
+        // The path keeps at least two thirds of the line: the reason is what gets cut.
+        let reserved = width.map_or(effective_suffix.len(), |w| {
+            effective_suffix.len().min(w / 3)
+        });
         let path_budget = width
-            .map(|w| {
-                w.saturating_sub(prefix.len())
-                    .saturating_sub(effective_suffix.len())
-            })
+            .map(|w| w.saturating_sub(prefix.len()).saturating_sub(reserved))
             .unwrap_or(usize::MAX);
         let path = crate::render::tool_paths::shorten_path(&self.path, path_budget);
 
@@ -158,7 +161,11 @@ impl ListDirToolCallBlock {
         if !effective_suffix.is_empty() {
             spans.push(Span::styled(effective_suffix.to_string(), theme.muted()));
         }
-        Line::from(spans)
+        let line = Line::from(spans);
+        match width {
+            Some(w) => crate::render::line_utils::truncate_line(line, w),
+            None => line,
+        }
     }
 
     /// Header line with only the path span selectable (exclude "List " prefix).
@@ -335,6 +342,23 @@ mod tests {
         assert_eq!(header_text(&empty), "List src");
 
         let failed = ListDirToolCallBlock::new("gone").with_error("no such directory");
-        assert_eq!(header_text(&failed), "List gone");
+        assert_eq!(
+            header_text(&failed),
+            "List gone (failed: no such directory)"
+        );
+    }
+
+    #[test]
+    fn a_failed_listing_says_why_in_one_line_cut_to_the_width() {
+        let long = "x".repeat(300);
+        let failed =
+            ListDirToolCallBlock::new("/work/gone").with_error(format!("{long}\nsecond line"));
+        let text = header_text(&failed);
+        assert!(text.starts_with("List /work/gone (failed: xxx"), "{text}");
+        assert!(!text.contains("second line"), "{text}");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(text.as_str()) <= 80,
+            "{text}"
+        );
     }
 }

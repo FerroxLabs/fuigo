@@ -1,7 +1,7 @@
 //! F4/H2 through the real agent: `prompt` and `agent` hooks of a repository, in an untrusted and a trusted folder, in
 //! the main session and in a subagent. Every model request of every turn is counted, so a hook that runs when it must
 //! not, makes one call too many, or sets off another hook fails the test. Only one subagent may run at a time, so the
-//! hook agents of a running child must not wait for its slot (R-232).
+//! hook agents of a running child must not wait for its slot.
 //!
 //! The mock answers main-turn requests (the session's, a subagent's, a hook agent's) from one script, in order, and the
 //! prompt hook's from another. A request with no script gets an answer no hook accepts.

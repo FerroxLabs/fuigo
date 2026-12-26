@@ -161,7 +161,7 @@ fn configuring_an_agent_through_mut_with_bound_work_pending_panics() {
 /// P122, stored by the `spawn_bound` closure) cannot be dereferenced
 /// outside that agent's bound tasks: `get` panics before touching the agent, whether the agent is alive (a `&mut`
 /// setter could be running) or already dropped (the pointer would dangle). Inside a bound task of the same agent it
-/// still works. (Astra r2 HIGH.)
+/// still works.
 #[test]
 fn a_local_ref_that_escaped_its_bound_future_cannot_be_dereferenced() {
     use std::cell::RefCell;
@@ -251,7 +251,7 @@ fn a_bound_futures_destructor_may_use_its_local_ref() {
 
 /// A stale `LocalRef` (its agent is gone; an unbranded copy, as above) smuggled into a LATER agent's bound task is
 /// refused, even when that agent is allocated where the first one was: agents are told apart by a never-reused id, not
-/// by address. (Astra r3 HIGH.) The same-address case is made deterministic in `local_ref`'s own tests.
+/// by address. The same-address case is made deterministic in `local_ref`'s own tests.
 #[test]
 fn a_stale_local_ref_is_refused_inside_a_later_agents_bound_task() {
     use std::cell::RefCell;

@@ -11,6 +11,8 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   private ready = false;
   private queue: unknown[] = [];
   private busy = false;
+  /** Bumped by New Session, so a turn of the old session does not report into the new chat. */
+  private generation = 0;
 
   constructor(private extUri: vscode.Uri, private agent: AgentController, private onError: (e: unknown) => void) {
     agent.conn.onSessionUpdate((sid, update) => {
@@ -61,7 +63,10 @@ export class ChatPanel implements vscode.WebviewViewProvider {
 
   async startSession(fresh = false) {
     try {
-      if (fresh) await this.agent.newSession();
+      if (fresh) {
+        this.generation++;
+        await this.agent.newSession();
+      }
       else await this.agent.ensureSession();
       if (fresh) this.post({ type: 'clear' });
       this.postModes();
@@ -75,13 +80,15 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   async send(text: string) {
     if (this.busy || !text.trim()) return;
     this.setBusy(true);
+    const gen = this.generation;
     try {
       await this.agent.ensureSession(); // may resume and replay history first, so the new message goes after it
       this.postModes();
       this.post({ type: 'user', text });
       const r = await this.agent.prompt([...consumePendingContext(), { type: 'text', text }]);
-      this.post({ type: 'turnEnd', stopReason: r?.stopReason });
+      if (gen === this.generation) this.post({ type: 'turnEnd', stopReason: r?.stopReason });
     } catch (e) {
+      if (gen !== this.generation) return;
       this.post({ type: 'error', text: String((e as Error)?.message ?? e) });
       this.onError(e);
     } finally {

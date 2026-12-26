@@ -130,7 +130,7 @@ impl AgentView {
     }
 
     /// Record `text` in the recall list. The one door in, so every send path caps and orders alike.
-    /// A `/provider` line that may hold a key is not recorded (R-221 (2)).
+    /// A `/provider` line that may hold a key is not recorded.
     pub(in crate::app) fn record_prompt_in_history(&mut self, text: &str) {
         if crate::slash::commands::provider::may_hold_a_key(text) {
             return;

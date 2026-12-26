@@ -459,7 +459,10 @@ async fn p11_a_dropped_watched_send_leaves_no_unbound_watch() {
     let _on = force_peer_messaging_for_test(true);
     // The session never answers, so the send is still waiting when its future is dropped.
     let (r, _t) = rig_with(None).await;
-    let host = super::directory::ConnHost::new(r.b.directory().clone());
+    let host = super::directory::ConnHost::new(
+        r.b.directory().clone(),
+        super::directory::Origin::InProcess,
+    );
     host.peer_hello(r.a.host_id());
     let mut env = envelope(&r.from, "d1");
     env.body = "hello".to_owned();

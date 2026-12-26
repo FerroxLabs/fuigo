@@ -131,7 +131,12 @@ fn detect_raw() -> ColorLevel {
 
         // The `supports-color` crate relies on COLORTERM=truecolor, but tmux/SSH/mosh often strip that variable
         // When the crate reports only 256-color support, upgrade to TrueColor if we can identify the emulator and know it handles 24-bit RGB
-        if level < ColorLevel::TrueColor && terminal_supports_truecolor() {
+        // GNU screen (before 5.0) drops 24-bit SGR even when the outer terminal supports it, so never upgrade inside it
+        let screen = in_gnu_screen(
+            std::env::var("TERM").ok().as_deref(),
+            std::env::var_os("STY").is_some(),
+        );
+        if level < ColorLevel::TrueColor && !screen && terminal_supports_truecolor() {
             return ColorLevel::TrueColor;
         }
 
@@ -321,6 +326,11 @@ pub fn fold_bright_for_eight_colors(color: Color, role: ColorRole) -> Color {
 /// Used as a fallback when `COLORTERM` is missing: inside tmux, SSH, or a bare `cmd.exe` / `powershell.exe` ConHost window.
 /// ConHost has supported VT-encoded 24-bit color since Windows 10 1709 (Fall Creators Update) but doesn't advertise it via COLORTERM.
 /// Without the fallback, themes there get quantized to the 16-color ANSI palette and the subtle bg/border/muted gradations collapse onto each other.
+/// GNU screen sets `STY` and a `screen*` TERM; tmux uses a `screen*` TERM too but sets no `STY`.
+fn in_gnu_screen(term: Option<&str>, sty_set: bool) -> bool {
+    sty_set && term.is_some_and(|t| t.starts_with("screen"))
+}
+
 fn terminal_supports_truecolor() -> bool {
     terminal_supports_truecolor_brand(terminal_context().brand)
 }
@@ -558,6 +568,15 @@ mod tests {
             assert_eq!(quantize_color(Color::Red, level), Color::Red);
             assert_eq!(quantize_color(Color::Blue, level), Color::Blue);
         }
+    }
+
+    #[test]
+    fn gnu_screen_is_detected_by_term_and_sty() {
+        assert!(in_gnu_screen(Some("screen"), true));
+        assert!(in_gnu_screen(Some("screen-256color"), true));
+        assert!(!in_gnu_screen(Some("screen-256color"), false)); // tmux sets no STY
+        assert!(!in_gnu_screen(Some("xterm-256color"), true));
+        assert!(!in_gnu_screen(None, true));
     }
 
     #[test]

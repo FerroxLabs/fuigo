@@ -208,7 +208,14 @@ pub struct Target {
 
 impl Target {
     /// Resolve target to a base URL.
+    ///
+    /// A named session brings its registered token; `--host` and `--port` use `PTYCTL_TOKEN`.
     pub fn to_url(&self) -> anyhow::Result<String> {
+        if self.name.is_none()
+            && let Some(token) = std::env::var("PTYCTL_TOKEN").ok().filter(|t| !t.is_empty())
+        {
+            crate::commands::client::set_token(token);
+        }
         if let Some(ref h) = self.host {
             if h.starts_with("http") {
                 return Ok(h.clone());
@@ -220,6 +227,7 @@ impl Target {
         }
         if let Some(ref n) = self.name {
             let info = crate::registry::lookup_session(n)?;
+            crate::commands::client::set_token(info.token);
             return Ok(format!("http://127.0.0.1:{}", info.port));
         }
         anyhow::bail!("no target specified")

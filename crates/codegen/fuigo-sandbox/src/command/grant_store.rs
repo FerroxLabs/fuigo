@@ -274,7 +274,7 @@ impl GrantStore {
         clock: Arc<dyn Clock>,
     ) -> GrantStore {
         let workspace_path =
-            fuigo_config::sessions_cwd_dir_in(fuigo_home, &workspace_root.to_string_lossy())
+            fuigo_config::sessions_cwd_dir_in(fuigo_home, &fuigo_paths::path_key(workspace_root))
                 .join(GLOBAL_GRANTS_FILENAME);
         let global_path = fuigo_home.join(GLOBAL_GRANTS_FILENAME);
         let now = clock.now_unix();
@@ -686,7 +686,7 @@ pub fn recorded_write_roots(fuigo_home: &Path) -> std::io::Result<Vec<PathBuf>> 
                 }
                 let dir = entry.path();
                 if let Some(cwd) = fuigo_config::decode_cwd_from_dirname(&dir) {
-                    roots.push(canonical_path(Path::new(&cwd)));
+                    roots.push(canonical_path(&fuigo_paths::path_from_key(&cwd)));
                 }
                 files.push(dir.join(GLOBAL_GRANTS_FILENAME));
             }

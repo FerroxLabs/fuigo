@@ -162,7 +162,7 @@ fn assert_preserved_compaction_body(body: &serde_json::Value) {
     assert!(serialized.contains(FINAL_PROMPT_SENTINEL));
 }
 
-/// R-160: compaction opens its streams outside a receipt, and still tells Flux what they are for, on every route.
+/// Compaction opens its streams outside a receipt, and still tells Flux what they are for, on every route.
 #[tokio::test]
 async fn compaction_is_tagged_on_every_route() {
     let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
@@ -243,6 +243,7 @@ fn test_config(base_url: &str) -> SamplerConfig {
         subscription: None,
         subscription_resolver: None,
         header_injector: None,
+        stated_wait_cap: None,
         dispatch_gate: None,
         mtls_cert_dir: None,
         prompt_cache_ttl: None,

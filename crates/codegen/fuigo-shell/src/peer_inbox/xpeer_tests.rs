@@ -533,7 +533,7 @@ async fn owner_and_server_differ_direct_detach_keeps_resident_provenance() {
     assert!(gate.remote_eligible());
 }
 
-/// R-457 (1): on the remote branch an `Unavailable` answer (the link turns another version's hello into the update
+/// On the remote branch an `Unavailable` answer (the link turns another version's hello into the update
 /// guidance) reaches the user as its reason, never as "may have been delivered"; one send, no resend.
 #[tokio::test]
 async fn exact_remote_only_an_unavailable_answer_shows_its_reason() {
@@ -594,7 +594,7 @@ async fn exact_remote_only_an_unavailable_answer_shows_its_reason() {
     assert_eq!(link.sends.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
-/// R-460 (3): `send_machine` rereads the pin right before the Send. A local revoke (the link's recheck now finds no
+/// `send_machine` rereads the pin right before the Send. A local revoke (the link's recheck now finds no
 /// pin) refuses the very next send although the route's cached grant is still valid, and no Send goes out.
 #[tokio::test]
 async fn a_local_revoke_refuses_the_next_send_before_it_goes_out() {
@@ -666,7 +666,7 @@ async fn a_local_revoke_refuses_the_next_send_before_it_goes_out() {
     );
 }
 
-/// R-462 (a): in leader mode a Send the pager handed to its leader and never got an answer for (the 30 s wait ran out,
+/// In leader mode a Send the pager handed to its leader and never got an answer for (the 30 s wait ran out,
 /// or the leader connection went) may have been committed by the leader: the reply is uncertain (`Unknown`), never
 /// a refusal. A Send that never reached the leader is still a plain refusal.
 #[tokio::test(start_paused = true)]
@@ -720,7 +720,7 @@ async fn a_leader_mode_send_with_no_answer_is_uncertain_and_an_unsent_one_is_ref
     );
 }
 
-/// R-464 (2): a Send that reaches a leader service while it shuts down is refused, never dropped unanswered (which the
+/// A Send that reaches a leader service while it shuts down is refused, never dropped unanswered (which the
 /// tunnel reads as "may have been delivered"). Another thread sends Inbound without pause while the service drops, so
 /// some land between the drain and the receiver's end; every one the channel took must get a refusal.
 #[test]

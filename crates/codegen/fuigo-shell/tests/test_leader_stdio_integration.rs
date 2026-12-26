@@ -3832,7 +3832,7 @@ async fn p130_held_relay_refusal_goes_only_to_the_client_that_subscribes() {
     cancel.cancel();
 }
 
-/// Astra R1 MEDIUM-1: a refusal held for a session whose `session/new` was abandoned must not be replayed to a client that
+/// A refusal held for a session whose `session/new` was abandoned must not be replayed to a client that
 /// later LOADS the session (trust may have changed; the agent re-emits a fresh notice if it is still refused).
 #[tokio::test]
 async fn p130_stale_held_refusal_is_not_replayed_on_session_load() {

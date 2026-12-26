@@ -39,7 +39,7 @@ pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
 }
 
 /// Create the directory `path` (not its parents) readable and writable by the current user only, from the moment it
-/// exists; fails if the name already exists, so a planted directory or link is never adopted (P145, Astra r2 #5).
+/// exists; fails if the name already exists, so a planted directory or link is never adopted.
 ///
 /// - **Unix**: `mkdir` with mode 0700.
 /// - **Windows**: `CreateDirectoryW` with a security descriptor whose protected DACL grants the current user full control,

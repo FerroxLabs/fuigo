@@ -38,6 +38,8 @@
 //!   `ask_user_question_waits_for_murage_past_the_non_interactive_cap` (P04 consult).
 //! E.7 model state: `meta_model_state_matches_golden`.
 //! E.8 wire path: `murage_wire_path_fields_round_trip`.
+//! Peer socket: `a_driven_agent_opens_no_peer_socket_by_default`, `a_driven_agent_serves_the_registry_when_it_is_turned_on`,
+//!   `opting_in_to_messages_delivers_them_and_does_not_serve_the_registry`.
 // Test, bench or example code: its prints reach a harness or a developer, never a user, so the
 // workspace print deny (R077) is waived here.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -401,9 +403,224 @@ fn lists_project_server(msg: &Value) -> bool {
             .is_some_and(|s| s.iter().any(|e| e["name"] == PROJECT_SERVER))
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
+// The peer socket: sessions of one home are not visible to each other unless somebody asked for it
+// ------------------------------------------------------------------------------------------
+
+/// Nothing is opened, so no other process of the user can list this session or stop its turn.
+#[tokio::test(flavor = "current_thread")]
+async fn a_driven_agent_opens_no_peer_socket_by_default() {
+    let mut m = Murage::spawn(AgentSpawnSpec::default(), |_| {}).await;
+    let session = m.connect(refuse).await;
+    let reply = m.prompt(&session, "hello", refuse).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    // The inbox starts in the background after `session/new`; the positive tests below see it well within this.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let peers = m.sandbox().fuigo_home().join("peers");
+    assert!(!peers.exists(), "{} was created", peers.display());
+}
+
+/// Hello, one operation and its reply on the one peer socket of `home` (4-byte big-endian length, then JSON).
+#[cfg(target_os = "linux")]
+async fn ask_peer_socket(home: &Path, op: &fuigo_peer::Op) -> Value {
+    use fuigo_peer::locator_row::{parse_rows, socket_path};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let peers = home.join("peers");
+    let exchange = async {
+        let host = loop {
+            let rows = std::fs::read(peers.join("hosts.json")).unwrap_or_default();
+            if let Some(row) = parse_rows(&rows).ok().and_then(|r| r.into_iter().next()) {
+                break row.host_id;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let mut socket = tokio::net::UnixStream::connect(socket_path(&peers, &host))
+            .await
+            .expect("connect to the peer socket");
+        let us = fuigo_peer::HostId::new("abababababababababababababababab").expect("host id");
+        let hello = serde_json::to_vec(&fuigo_peer::Hello::new(us)).expect("hello");
+        let mut reply = Vec::new();
+        for frame in [hello, serde_json::to_vec(op).expect("op")] {
+            socket.write_u32(frame.len() as u32).await.expect("write");
+            socket.write_all(&frame).await.expect("write");
+            reply = vec![0; socket.read_u32().await.expect("read") as usize];
+            socket.read_exact(&mut reply).await.expect("read");
+        }
+        serde_json::from_slice(&reply).expect("a JSON reply")
+    };
+    tokio::time::timeout(scaled(RPC), exchange)
+        .await
+        .expect("no peer socket answered")
+}
+
+#[cfg(target_os = "linux")]
+fn stop_op(session: &str) -> fuigo_peer::Op {
+    fuigo_peer::Op::Stop {
+        session_ref: fuigo_peer::BoundedId::new(session).expect("session id"),
+    }
+}
+
+/// The key set to true, by the environment or by the user's own config, still lists the session and stops its turn.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::disallowed_methods, reason = "test-owned config fixture")]
+async fn a_driven_agent_serves_the_registry_when_it_is_turned_on() {
+    for by_env in [true, false] {
+        let spec = AgentSpawnSpec {
+            extra_env: if by_env {
+                &[("FUIGO_DASHBOARD_REGISTRY", "1")]
+            } else {
+                &[]
+            },
+            ..AgentSpawnSpec::default()
+        };
+        let mut m = Murage::spawn(spec, |sandbox| {
+            if !by_env {
+                std::fs::write(
+                    sandbox.fuigo_home().join("config.toml"),
+                    "[features]\ndashboard_registry = true\n",
+                )
+                .expect("write config.toml");
+            }
+        })
+        .await;
+        let session = m.connect(refuse).await;
+        let home = m.sandbox().fuigo_home().to_path_buf();
+        // The socket answers a moment before the session is registered on it, so ask until the row is there.
+        let listed = async {
+            while ask_peer_socket(&home, &fuigo_peer::Op::Roster { page: 0 }).await["rows"][0]["session_ref"]
+                != session
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(scaled(RPC), listed)
+            .await
+            .expect("the session was never listed");
+        let stop = ask_peer_socket(&home, &stop_op(&session)).await;
+        assert_eq!(stop, json!({ "reply": "stop", "stopped": true }));
+    }
+}
+
+/// `_fuigo/peer/configure` with an unattended operator; returns the session's peer address.
+#[cfg(target_os = "linux")]
+async fn opt_in_unattended(m: &mut Murage, session: &str) -> fuigo_peer::Address {
+    let params = json!({ "sessionId": session, "optIn": true, "operator": "unattended" });
+    let configured = m.call("_fuigo/peer/configure", params, refuse).await;
+    assert_eq!(configured["result"]["optIn"], true, "{configured}");
+    let listed = m
+        .call("_fuigo/peer/list", json!({ "sessionId": session }), refuse)
+        .await;
+    listed["result"]["self"]["address"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no address right after the opt-in: {listed}"))
+        .parse()
+        .expect("address")
+}
+
+/// `_fuigo/peer/configure` starts the inbox for messages: the session has its address on the next call and a message from
+/// another agent process reaches its model, while `roster` and `stop` stay refused. A raw socket sender that is not the
+/// process listening for the host it names cannot prove its mode, and an unattended session has nobody to ask.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn opting_in_to_messages_delivers_them_and_does_not_serve_the_registry() {
+    use fuigo_peer::envelope::{Envelope, OperatorKind};
+    use fuigo_peer::mode::{PeerBase, PeerMode};
+    let spec = AgentSpawnSpec {
+        leading_args: GLOBAL_DEFAULT,
+        ..AgentSpawnSpec::default()
+    };
+    let mut m = Murage::spawn(spec, |_| {}).await;
+    let session = m.connect(refuse).await;
+    let to = opt_in_unattended(&mut m, &session).await;
+
+    let home = m.sandbox().fuigo_home().to_path_buf();
+    for op in [fuigo_peer::Op::Roster { page: 0 }, stop_op(&session)] {
+        let reply = ask_peer_socket(&home, &op).await;
+        assert_eq!(reply["reply"], "unavailable", "{op:?}: {reply}");
+    }
+
+    let from = fuigo_peer::Address::new("abababababababababababababababab", "raw-sender", 1)
+        .expect("from");
+    let envelope = Envelope {
+        message_id: "raw-msg-1".into(),
+        seq: 1,
+        from,
+        from_name: String::new(),
+        from_auto_title: None,
+        from_ref: "raw".into(),
+        from_mode: PeerMode::new(false, PeerBase::Default, false),
+        from_operator: OperatorKind::None,
+        conversation_id: "conv-1".into(),
+        hop: 0,
+        denied_recently: vec![],
+        body: "PEER-MARKER-RAW".into(),
+    };
+    let send = fuigo_peer::Op::Send {
+        to: to.clone(),
+        envelope,
+        watch: false,
+    };
+    let sent = ask_peer_socket(&home, &send).await;
+    assert_eq!(sent["outcome"]["reason"], "no_operator", "{sent}");
+
+    // A second driven agent on the same home, so the receiver can check it against the listener of its host.
+    let env = [("FUIGO_HOME", home.to_str().expect("utf-8 home"))];
+    let spec = AgentSpawnSpec {
+        leading_args: GLOBAL_DEFAULT,
+        extra_env: &env,
+        ..AgentSpawnSpec::default()
+    };
+    let mut sender = Murage::spawn(spec, |_| {}).await;
+    let mut allow = |req: &Value| {
+        let options = req["params"]["options"].as_array()?;
+        let allow = options.iter().find(|o| o["kind"] == "allow_once")?;
+        Some(json!({ "outcome": { "outcome": "selected", "optionId": allow["optionId"] } }))
+    };
+    let from = sender.connect(&mut allow).await;
+    opt_in_unattended(&mut sender, &from).await;
+    let scripted = sender.server.expect_response(
+        "call_peer_send",
+        InferenceRequestMatcher::foreground(InferenceEndpoint::ChatCompletions),
+        ScriptedResponse::sse(chat_completions_reasoning_then_tool_call_events(
+            "",
+            "call_peer_send",
+            "send_message",
+            &json!({ "to": to.to_string(), "message": "PEER-MARKER-1" }).to_string(),
+            MODEL_B,
+        )),
+    );
+    let reply = sender.prompt(&from, "send it", &mut allow).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    drop(scripted);
+    let reached = async {
+        while !m
+            .chat_requests()
+            .iter()
+            .any(|r| format!("{r:?}").contains("PEER-MARKER-1"))
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(scaled(RPC), reached)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the message never reached the model; the sender saw {:?}",
+                sender.chat_requests().last()
+            )
+        });
+    assert!(
+        !m.chat_requests()
+            .iter()
+            .any(|r| format!("{r:?}").contains("PEER-MARKER-RAW")),
+        "the refused sender's text reached the model"
+    );
+}
+
+// ------------------------------------------------------------------------------------------
 // E.1 — process spawn surface
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// E.1: the verbatim Murage argv is accepted and a full turn runs, for both permission modes and with
 /// `--trust`. Driven through the typed `FuigoStdioClient`, which authenticates with `fuigo.api_key`.
@@ -995,9 +1212,9 @@ fn walk_names(root: &Path) -> Vec<String> {
     names
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.2 / E.3 / E.4 — credentials, auth negotiation, protocol version
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// E.2: a `FUIGO_API_KEY` present only in the CHILD's environment authenticates the session, and it is
 /// that key — not some other credential — that the agent bills inference to.
@@ -1413,9 +1630,9 @@ async fn protocol_version_one_is_accepted() {
     assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.5 / E.5a — folder trust; E.6 — MCP ready
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// E.5 / E.5a: without `--trust`, a workspace with project config produces the agent-to-client request
 /// whose WIRE name is exactly `_fuigo/folder_trust/request`, with params `{sessionId, cwd, workspace,
@@ -2166,9 +2383,9 @@ async fn no_memory_flag_withholds_memory_tools() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.7 — model state golden; E.8 — wire path
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// E.7: `initialize`'s `_meta.modelState` (wire key `_meta`, never `meta`) equals the golden captured
 /// from the live wire, as a `serde_json::Value`. This pins `currentModelId` and every
@@ -2338,9 +2555,9 @@ async fn murage_wire_path_fields_round_trip() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.2 / P08 — the runtime API-key channel (`authenticate` `_meta["fuigo/apiKey"]`)
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// The key a P08 client supplies over the wire. Obviously fake, and distinct from `INJECTED_KEY`, the
 /// sandbox's `test-key-for-ci` and `DISK_KEY`, so every bearer and every scan names its source.
@@ -2952,7 +3169,7 @@ async fn runtime_api_key_survives_debug_logging_on_the_success_path() {
     assert_key_nowhere(&m, RUNTIME_KEY);
 }
 
-/// Astra r2 F3/F5: `fuigo/setApiKey {"key": ""}` after a runtime-key authenticate drops the runtime key AND
+/// `fuigo/setApiKey {"key": ""}` after a runtime-key authenticate drops the runtime key AND
 /// the agent's copy of it, so a later plain `authenticate` with no other credential fails `-32000` instead
 /// of reporting success on a key that was cleared.
 #[tokio::test(flavor = "current_thread")]
@@ -3008,7 +3225,7 @@ async fn set_api_key_clear_drops_the_runtime_key() {
     assert_key_nowhere(&m, RUNTIME_KEY);
 }
 
-/// Astra r3: a client message the ACP SDK cannot dispatch is logged by the SDK itself, verbatim, at ERROR
+/// A client message the ACP SDK cannot dispatch is logged by the SDK itself, verbatim, at ERROR
 /// (a malformed line; a notification it rejects). Neither may carry the key into any log, even at trace.
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_wire_lines_carrying_the_key_reach_no_log() {
@@ -3053,7 +3270,7 @@ async fn malformed_wire_lines_carrying_the_key_reach_no_log() {
     assert_key_nowhere(&m, RUNTIME_KEY);
 }
 
-/// Astra r4: with a model whose `env_key` names `FUIGO_API_KEY`, a runtime key also reaches the AuthManager's
+/// With a model whose `env_key` names `FUIGO_API_KEY`, a runtime key also reaches the AuthManager's
 /// process static key (via `sync_process_static_api_key`). Clearing through `fuigo/setApiKey` must re-derive that
 /// copy too, or `getBearerToken` hands the cleared key out (the transcript scan in `assert_key_nowhere` sees it).
 #[allow(
@@ -3106,9 +3323,9 @@ async fn set_api_key_clear_with_a_mapped_model_hands_out_nothing() {
     assert_key_nowhere(&m, RUNTIME_KEY);
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // E.2 / P70 — a key saved in `auth.json` authenticates without entering the agent's environment
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// A key saved in `auth.json` (and nowhere else). Obviously fake and distinct from every other key here.
 const P70_DISK_KEY: &str = "p70-disk-key-FAKE-4e9a1c7d2b";
@@ -3141,7 +3358,7 @@ fn seed_auth_json(sandbox: &TestSandbox, key: &str) {
 /// it, inference bills it, `fuigo/getApiKey` still returns it, and a model-tool child under a permissive user
 /// `[shell_environment_policy]` holds the key's value under no name. It does NOT tell whether the agent's own
 /// environment holds the key: the shell tool strips `FUIGO_API_KEY` by name whatever the policy says, so this test
-/// passes with the old `set_var` too (Astra r1). `client_terminal_child_does_not_inherit_the_saved_key` below and
+/// passes with the old `set_var` too. `client_terminal_child_does_not_inherit_the_saved_key` below and
 /// `auth_method`'s unit tests are the ones that fail when the key is put back into the environment.
 /// Controls: the dump holds the child's `HOME` and the canary the agent was given.
 #[allow(
@@ -3472,7 +3689,7 @@ async fn client_terminal_child_does_not_inherit_the_saved_key() {
     }
 }
 
-/// P70 (Astra r1/r2): `session/new` used to log the whole ACP request with `{:?}`, and the SDK's derived `Debug` prints
+/// P70: `session/new` used to log the whole ACP request with `{:?}`, and the SDK's derived `Debug` prints
 /// every MCP server's header and env VALUES. With trace logging written in full to a file (`FUIGO_LOG_FILE`: the
 /// stderr capture keeps only a 64 KiB tail, so it cannot prove absence), a `session/new` carrying an HTTP MCP server
 /// with an `Authorization` header and a stdio server with a secret env value leaves neither secret, nor an
@@ -3550,9 +3767,9 @@ async fn session_new_mcp_header_and_env_secrets_reach_no_log() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // P70a follow-up (Sean, 2026-10-03): explicit `${FUIGO_API_KEY}` references in config keep working.
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// A minimal stdio MCP server (POSIX sh) that first writes the environment it was started with to `dump` and its
 /// arguments, one per line, to `args`, then answers `initialize`, `tools/list` (one tool) and `ping`.
@@ -4008,7 +4225,7 @@ async fn initialize_advertises_interject_and_queue_flags() {
     ];
     want.sort_unstable();
     assert_eq!(methods, want, "init: {init}");
-    // The capabilities that were there before keep their exact shape (Astra r2 LOW).
+    // The capabilities that were there before keep their exact shape.
     assert_eq!(
         caps["retryDiscard"],
         json!({ "version": 1 }),
@@ -4040,9 +4257,9 @@ async fn initialize_advertises_interject_and_queue_flags() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 // 1.0.36 item a (design test 11): with no launch policy the wire is the v1.0.35 wire
-// ---------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------
 
 /// The keys of a JSON object, sorted (`[]` for anything else).
 fn sorted_keys(value: &Value) -> Vec<String> {
@@ -4143,4 +4360,143 @@ async fn u36_unset_wire_matches_v1035() {
         "the unset wire drifted from v1.0.35.\nlive:   {live}\ngolden: {}",
         golden["wire"]
     );
+}
+
+/// The Flux key the sandbox starts every agent with.
+const STARTING_KEY: &str = "test-key-for-ci";
+/// A model of the user's own, with its own key, and the session default.
+const OWN_MODEL: &str = "own-key-model";
+
+/// The bearer the endpoint received for one new turn of `session` on `model`.
+async fn bearer_of_turn(m: &mut Murage, session: &str, model: &str, marker: &str) -> String {
+    let reply = m.prompt(session, marker, refuse).await;
+    assert!(reply.get("result").is_some(), "{marker}: {reply}");
+    m.chat_requests()
+        .into_iter()
+        .rev()
+        .find(|r| {
+            r.body
+                .as_ref()
+                .is_some_and(|b| b["model"] == model && b.to_string().contains(marker))
+        })
+        .unwrap_or_else(|| panic!("{marker}: no chat request on {model}"))
+        .authorization
+        .unwrap_or_default()
+}
+
+async fn new_session(m: &mut Murage) -> String {
+    let ws = m.workspace.clone();
+    let new = m
+        .call(
+            "session/new",
+            json!({ "cwd": ws, "mcpServers": [] }),
+            refuse,
+        )
+        .await;
+    new["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session/new: {new}"))
+        .to_owned()
+}
+
+/// Replaces the Flux key while one session runs on a model's own key and another on the Flux key, and checks which
+/// key each of them sends afterwards.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
+)]
+async fn replaced_key_reaches_only_sessions_on_it(own_key: &str, via_authenticate: bool) {
+    const NEW_KEY: &str = "replacement-flux-key-FAKE";
+    let server = MockInferenceServer::start_with_models(catalog())
+        .await
+        .expect("start mock server");
+    let sandbox = TestSandbox::new();
+    std::fs::write(
+        sandbox.fuigo_home().join("config.toml"),
+        format!(
+            "[model.{OWN_MODEL}]\nmodel = \"{OWN_MODEL}\"\nbase_url = \"{}\"\napi_key = \"{own_key}\"\ncontext_window = 128000\n",
+            server.url()
+        ),
+    )
+    .expect("write config.toml");
+    let workspace = sandbox.workspace().to_path_buf();
+    let spec = AgentSpawnSpec {
+        leading_args: GLOBAL_DEFAULT,
+        agent_args: &["--no-leader", "-m", OWN_MODEL],
+        ..AgentSpawnSpec::default()
+    };
+    let client = RawStdioClient::spawn_with_spec(&server, &workspace, sandbox, &spec).await;
+    let mut m = Murage {
+        client,
+        server,
+        workspace,
+        next_id: 0,
+        init_params: murage_initialize_params(),
+    };
+
+    let own = m.connect(refuse).await;
+    let flux = new_session(&mut m).await;
+    let set = m
+        .call(
+            "session/set_model",
+            json!({ "sessionId": flux, "modelId": MODEL_A }),
+            refuse,
+        )
+        .await;
+    assert!(set.get("result").is_some(), "set_model: {set}");
+    let bearer = |key: &str| format!("Bearer {key}");
+    assert_eq!(
+        bearer_of_turn(&mut m, &own, OWN_MODEL, "BEFORE-OWN").await,
+        bearer(own_key)
+    );
+    assert_eq!(
+        bearer_of_turn(&mut m, &flux, MODEL_A, "BEFORE-FLUX").await,
+        bearer(STARTING_KEY)
+    );
+
+    let reply = if via_authenticate {
+        m.call(
+            "authenticate",
+            json!({ "methodId": "fuigo.api_key", "_meta": { "fuigo/apiKey": { "key": NEW_KEY } } }),
+            refuse,
+        )
+        .await
+    } else {
+        m.call("_fuigo/setApiKey", json!({ "key": NEW_KEY }), refuse)
+            .await
+    };
+    assert!(reply.get("result").is_some(), "replace the key: {reply}");
+
+    let after_own = bearer_of_turn(&mut m, &own, OWN_MODEL, "AFTER-OWN").await;
+    let after_flux = bearer_of_turn(&mut m, &flux, MODEL_A, "AFTER-FLUX").await;
+    let later = new_session(&mut m).await;
+    let set = m
+        .call(
+            "session/set_model",
+            json!({ "sessionId": later, "modelId": OWN_MODEL }),
+            refuse,
+        )
+        .await;
+    assert!(set.get("result").is_some(), "set_model: {set}");
+    let after_new = bearer_of_turn(&mut m, &later, OWN_MODEL, "AFTER-NEW").await;
+    assert_eq!(
+        (after_own, after_flux, after_new),
+        (bearer(own_key), bearer(NEW_KEY), bearer(own_key)),
+        "(session on the model's own key, session on the Flux key, new session on the model's own key)"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn set_api_key_leaves_a_model_key_alone() {
+    replaced_key_reaches_only_sessions_on_it("model-own-key-FAKE", false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn authenticate_leaves_a_model_key_alone() {
+    replaced_key_reaches_only_sessions_on_it("model-own-key-FAKE", true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_model_key_equal_to_the_flux_key_is_left_alone() {
+    replaced_key_reaches_only_sessions_on_it(STARTING_KEY, false).await;
 }

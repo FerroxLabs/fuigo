@@ -77,9 +77,9 @@ pub async fn run(args: TraceArgs, agent_config: &AgentConfig) -> Result<()> {
     .await
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Archive construction
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 pub fn build_session_tar(
     session_dir: &Path,
@@ -238,7 +238,7 @@ fn set_mtime(header: &mut tar::Header) {
 /// shapes, private-key blocks). A file is text when its extension says so (`.jsonl`, `.log` for terminal output, ...),
 /// or when it has no extension and is UTF-8 that is not a PDF. Everything else (an image, a video, a PDF, an archive,
 /// any unknown format) is packed byte for byte: replacing bytes inside a format with lengths and offsets would
-/// corrupt it (Astra r1, r2). The session directory itself is not changed (K16: local history keeps it).
+/// corrupt it (r2). The session directory itself is not changed (K16: local history keeps it).
 fn scrub_export_file(path: &Path, data: Vec<u8>) -> Vec<u8> {
     const TEXT: &[&str] = &[
         "json",
@@ -335,9 +335,9 @@ fn add_directory_to_tar<W: std::io::Write>(
     Ok(count)
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Upload method diagnostics
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 pub struct UploadMethodDisplay<'a> {
     pub method: &'a UploadMethod,
@@ -403,9 +403,9 @@ impl std::fmt::Display for UploadMethodDisplay<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Local export
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[allow(
     clippy::disallowed_methods,
@@ -440,7 +440,20 @@ pub fn save_local_bundle(
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
 
-    std::fs::write(&output_path, archive)
+    // Owner-only, like the session files the bundle packs
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&output_path)
+        .and_then(|mut file| {
+            #[cfg(unix)]
+            file.set_permissions(
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+            )?;
+            std::io::Write::write_all(&mut file, archive)
+        })
         .with_context(|| format!("Failed to write {}", output_path.display()))?;
 
     tracing::info!(
@@ -492,9 +505,9 @@ async fn run_export(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Upload with fallback
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Prints upload URL to stdout on success; saves local bundle and returns Err on failure.
 async fn run_upload(
@@ -705,7 +718,7 @@ impl UploadAttempt<'_> {
         let _ = writeln!(log, "Upload configuration:");
         let _ = writeln!(log, "{}", self.method_desc);
         let _ = writeln!(log);
-        // P149 (S12, Astra r3 #5): a transport error quotes its request URL; location only.
+        // P149 (S12): a transport error quotes its request URL; location only.
         let _ = writeln!(
             log,
             "Error:\n  {}",
@@ -728,9 +741,9 @@ impl UploadAttempt<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Upload with retries
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -764,9 +777,9 @@ async fn upload_with_retries<C: fuigo_file_utils::gcs::StorageConfig + Sync>(
     .await
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Upload method resolution
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// The upload method, and the credential it was resolved from (P47: its kind decides the destination rule).
 pub async fn resolve_upload_method(
@@ -917,7 +930,7 @@ mod p70_deploy_key_display {
         }
     }
 
-    /// P70 (Astra r7): `fuigo serve` arguments: the secret, and credentials in the remote / headless URLs.
+    /// P70: `fuigo serve` arguments: the secret, and credentials in the remote / headless URLs.
     #[test]
     fn serve_args_debug_redacts_secret_and_url_credentials() {
         let args = crate::app::cli::ServeArgs {
@@ -942,7 +955,7 @@ mod p70_deploy_key_display {
         }
     }
 
-    /// P70a (Astra r1): `fuigo agent` arguments: credentials in the two base-URL overrides.
+    /// P70a: `fuigo agent` arguments: credentials in the two base-URL overrides.
     #[test]
     fn agent_args_debug_redacts_url_credentials() {
         let args = crate::app::cli::AgentArgs {
@@ -1029,7 +1042,7 @@ mod p149_export_scrub {
             "%PDF-1.4\n1 0 obj << /Length 60 >> stream\n{SENT}\nendstream\nstartxref\n420\n%%EOF\n"
         );
         std::fs::write(session.join("report.pdf"), &pdf).unwrap();
-        // Astra r3 #3: a key file is text and must be scrubbed.
+        // A key file is text and must be scrubbed.
         std::fs::write(session.join("deploy.pem"), &pem).unwrap();
 
         let archive = build_session_tar(&session, "sess-p149", &AgentConfig::default()).unwrap();
@@ -1085,7 +1098,7 @@ mod p149_export_scrub {
         );
     }
 
-    /// P149 (S12, Astra r1 #4): the upload-method summary `fuigo trace` prints (and writes into its failure log)
+    /// P149 (S12): the upload-method summary `fuigo trace` prints (and writes into its failure log)
     /// names a proxy or S3 endpoint by location only.
     #[test]
     fn the_upload_method_summary_names_endpoints_by_location_only() {
@@ -1107,5 +1120,28 @@ mod p149_export_scrub {
         for secret in [PASS, QUERY] {
             assert!(!shown.contains(secret), "{secret} shown: {shown}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bundle_mode {
+    /// The bundle packs owner-only session files, so it is owner-only too, also when it replaces an older file.
+    #[test]
+    fn a_saved_bundle_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out").join("b.tar.gz");
+        let saved = super::save_local_bundle(b"bundle", "s", Some(&path)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::save_local_bundle(b"again", "s", Some(&path)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"again");
     }
 }

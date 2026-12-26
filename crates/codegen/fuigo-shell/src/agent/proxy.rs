@@ -13,9 +13,9 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::MaybeTlsStream;
 use tracing::debug;
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Environment-variable resolution
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Read proxy configuration from the environment and decide whether `target_host` should be connected through a proxy.
 ///
@@ -117,9 +117,9 @@ fn is_host_bypassed(host: &str, no_proxy: &str) -> bool {
     false
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // HTTP CONNECT tunnel
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 /// Establish a TLS-wrapped TCP stream through an HTTP CONNECT proxy.
 ///
@@ -231,7 +231,7 @@ async fn tls_wrap(
 /// the host, so the dial address that is logged and put into errors held the password, and a URL without a port
 /// failed with an error quoting the whole URL. Now the authority ends at the first `/`, `?` or `#` and its userinfo
 /// at its last `@`, as the URL standard has it, and no error quotes the URL: they name the host at most. A URL with
-/// an `@` after one of those is refused (Astra r1 #6, r2 #5): `http://user:pa/ss@proxy` (a password with an unencoded `/`) and
+/// an `@` after one of those is refused (r2 #5): `http://user:pa/ss@proxy` (a password with an unencoded `/`) and
 /// `http://proxy/path@other` cannot be told apart, and either guess would dial the wrong host and could log a piece
 /// of the password. This tunnel sends no `Proxy-Authorization`; the userinfo is dropped, not used.
 pub(crate) fn parse_proxy_url(url: &str) -> anyhow::Result<(String, u16)> {
@@ -241,7 +241,7 @@ pub(crate) fn parse_proxy_url(url: &str) -> anyhow::Result<(String, u16)> {
         .or_else(|| url.strip_prefix("https://"))
         .unwrap_or(url);
 
-    // The authority ends at the first `/`, `?` or `#` (Astra r2 #5: a query or fragment is not part of the host).
+    // The authority ends at the first `/`, `?` or `#` (a query or fragment is not part of the host).
     let (authority, rest) = without_scheme
         .find(['/', '?', '#'])
         .map_or((without_scheme, ""), |at| without_scheme.split_at(at));
@@ -276,9 +276,9 @@ pub(crate) fn proxy_address_for_log(url: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -402,7 +402,7 @@ mod tests {
         assert!(is_host_bypassed("localhost", no_proxy));
     }
 
-    /// R-194: the relay uses the opted-in OS proxy when the environment names none.
+    /// The relay uses the opted-in OS proxy when the environment names none.
     #[test]
     fn the_system_proxy_is_used_after_the_environment() {
         let none = |_: &str| Err(std::env::VarError::NotPresent);
@@ -754,7 +754,7 @@ mod tests {
             !err.contains("pw-p113") && err.contains("proxy.example.com"),
             "{err}"
         );
-        // Astra r1 #6: an `@` after a `/` is refused, so neither reading dials a guessed host.
+        // An `@` after a `/` is refused, so neither reading dials a guessed host.
         for url in [
             "http://u:pw/p113-secret@proxy.example.com:3128",
             "http://proxy.example.com:3128/path@other.example:8080",
@@ -769,7 +769,7 @@ mod tests {
         }
     }
 
-    /// Astra r1 #5: the relay's "Using HTTP CONNECT proxy" line shows the dial address only, for every spelling of an
+    /// The relay's "Using HTTP CONNECT proxy" line shows the dial address only, for every spelling of an
     /// authenticated proxy URL, including a password with an unencoded `/` that `redact_url` reads as a path.
     #[test]
     fn p113_relay_proxy_log_holds_no_userinfo() {

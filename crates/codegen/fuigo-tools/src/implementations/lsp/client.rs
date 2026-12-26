@@ -381,6 +381,7 @@ const P113_INTERNAL_SECRETS: &[&str] = &[
     "FUIGO_INTERNAL_OTLP_HEADERS",
     "OTEL_EXPORTER_OTLP_HEADERS",
     "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
     "FUIGO_TELEMETRY_EVENTS_API_KEY",
     "FUIGO_TELEMETRY_MIXPANEL_TOKEN",
@@ -476,7 +477,7 @@ async fn p113_lsp_servers_never_see_fuigo_internal_secrets() {
     }
 }
 
-/// P113 (Astra r2 #4), search children: the search tools' child (`rg`, or a wrapper named by `RG_BIN_PATH`) is
+/// P113, search children: the search tools' child (`rg`, or a wrapper named by `RG_BIN_PATH`) is
 /// prepared by `crate::util::detach_search_command`, the one place all four search tools call; it gets the policy
 /// base environment, so none of Fuigo's own secrets. (With the LSP probe because both share the planted parent.)
 #[cfg(all(test, unix))]
@@ -488,7 +489,7 @@ async fn p113_search_children_never_see_fuigo_internal_secrets() {
     let check = p113_child_check(false);
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.args(["-c", &format!("{check} && /bin/sh -c '{check}'")]);
-    crate::util::detach_search_command(&mut cmd);
+    crate::util::detach_search_command(&mut cmd, None);
     let status = cmd.status().await.unwrap();
     assert!(status.success(), "a search child saw a Fuigo secret");
 }
@@ -645,7 +646,7 @@ impl LspClient {
         let mut cmd = std::process::Command::new(&config.command);
         cmd.env_clear()
             .envs(crate::util::shell_env_policy::create_env(
-                &crate::util::ShellEnvironmentPolicy::default(),
+                &config.env_policy.clone().unwrap_or_default(),
             ));
         cmd.args(&config.args)
             .stdin(std::process::Stdio::piped())

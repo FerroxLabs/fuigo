@@ -36,7 +36,7 @@ use crate::types::{
     HunkTurnDelta, SessionStats, TrackingMode,
 };
 
-use state::{FileHunkState, GitRepoState, RepoSyncState};
+use state::{FileHunkState, GitRepoState, PreAgent, RepoSyncState};
 
 /// Coalesced action for a single path within a batch.
 #[derive(Debug, PartialEq)]
@@ -146,6 +146,9 @@ pub struct HunkTrackerActor {
     /// Reset when all baselines are reset (e.g., after commit).
     session_stats: SessionStats,
 
+    /// Writer of the action command being handled.
+    reject_writer: Option<crate::reject_writer::RejectWriter>,
+
     // Cancellation token which can cancel the ongoing loop
     cancellation_token: tokio_util::sync::CancellationToken,
 }
@@ -182,6 +185,7 @@ impl HunkTrackerActor {
             event_tx,
             mode,
             session_stats: SessionStats::default(),
+            reject_writer: None,
             cancellation_token,
         }
     }
@@ -340,8 +344,9 @@ impl HunkTrackerActor {
                 content,
                 prompt_index,
                 previous_content,
+                is_new_file,
             } => {
-                self.record_agent_write(path, content, prompt_index, previous_content)
+                self.record_agent_write(path, content, prompt_index, previous_content, is_new_file)
                     .await;
             }
             HunkTrackerCommand::HandleFileChange { path } => {
@@ -370,8 +375,10 @@ impl HunkTrackerActor {
             HunkTrackerCommand::HunkAction {
                 hunk_id,
                 action,
+                writer,
                 reply,
             } => {
+                self.reject_writer = writer;
                 let result = self.apply_hunk_action(&hunk_id, action).await;
                 if reply.send(result).is_err() {
                     debug!("HunkAction reply channel dropped");
@@ -380,24 +387,46 @@ impl HunkTrackerActor {
             HunkTrackerCommand::FileAction {
                 path,
                 action,
+                all_sources,
+                writer,
                 reply,
             } => {
-                let affected = self.apply_file_action(&path, action).await;
+                self.reject_writer = writer;
+                let affected = self.apply_file_action(&path, action, all_sources).await;
                 if reply.send(affected).is_err() {
                     debug!("FileAction reply channel dropped");
                 }
             }
-            HunkTrackerCommand::AllAction { action, reply } => {
-                let affected = self.apply_all_action(action).await;
+            HunkTrackerCommand::AllAction {
+                action,
+                all_sources,
+                writer,
+                reply,
+            } => {
+                self.reject_writer = writer;
+                let affected = self.apply_all_action(action, all_sources).await;
                 if reply.send(affected).is_err() {
                     debug!("AllAction reply channel dropped");
+                }
+            }
+            HunkTrackerCommand::ForceReject {
+                approved,
+                writer,
+                reply,
+            } => {
+                self.reject_writer = writer;
+                let affected = self.force_reject(approved).await;
+                if reply.send(affected).is_err() {
+                    debug!("ForceReject reply channel dropped");
                 }
             }
             HunkTrackerCommand::TurnAction {
                 prompt_index,
                 action,
+                writer,
                 reply,
             } => {
+                self.reject_writer = writer;
                 let affected = self.apply_turn_action(prompt_index, action).await;
                 if reply.send(affected).is_err() {
                     debug!("TurnAction reply channel dropped");
@@ -576,6 +605,10 @@ impl HunkTrackerActor {
                     dest.hunks.extend(state.hunks);
                     dest.is_agent_file |= state.is_agent_file;
                     dest.baseline_accepted |= state.baseline_accepted;
+                    // Two bases cannot be merged into one.
+                    if (dest.pre_agent, state.pre_agent) != (PreAgent::Unset, PreAgent::Unset) {
+                        dest.pre_agent = PreAgent::Unknown;
+                    }
                 }
             }
         }
@@ -594,6 +627,7 @@ impl HunkTrackerActor {
             hunks: state.hunks.iter().map(|h| (**h).clone()).collect(),
             is_agent_file: state.is_agent_file,
             baseline_accepted: state.baseline_accepted,
+            pre_agent: Some(state.pre_agent),
         }
     }
 
@@ -652,6 +686,13 @@ impl HunkTrackerActor {
                     hunks: snap.hunks.into_iter().map(std::sync::Arc::new).collect(),
                     is_agent_file: snap.is_agent_file,
                     baseline_accepted: snap.baseline_accepted,
+                    // A snapshot from before the field: the base may be HEAD.
+                    pre_agent: snap.pre_agent.unwrap_or(if snap.is_agent_file {
+                        PreAgent::Unknown
+                    } else {
+                        PreAgent::Unset
+                    }),
+                    before_external: None,
                 };
                 (path, state)
             })

@@ -2396,7 +2396,7 @@ fn a_root_opened_through_a_link_builds_at_its_real_path() {
     assert!(!under_workspace(&through).is_empty());
 }
 
-/// R-108 (1): the writes-only policy reads, reaches the network and passes the environment as an unsandboxed command
+/// The writes-only policy reads, reaches the network and passes the environment as an unsandboxed command
 /// does, lets the fuigo home be written, and still fences writes outside the roots and keeps the floor.
 #[test]
 fn r108_writes_only_policy_fences_writes_and_nothing_else() {
@@ -2416,7 +2416,7 @@ fn r108_writes_only_policy_fences_writes_and_nothing_else() {
     assert!(policy.would_allow(&read(fx.fuigo_home.join("auth.json"))));
     assert!(policy.would_allow(&net));
     assert!(policy.would_allow(&write(fx.fuigo_home.join("logs/run.log"))));
-    // R-123 (1): another folder's session data is not (the sessions tree stays fenced)
+    // Another folder's session data is not (the sessions tree stays fenced)
     assert!(!policy.would_allow(&write(fx.fuigo_home.join("sessions/other/s.jsonl"))));
     assert!(!policy.would_allow(&write(fx.home.join("outside.txt"))));
     assert!(!policy.would_allow(&write(fx.home.join(".ssh/id_rsa"))));
@@ -2430,7 +2430,7 @@ fn r108_writes_only_policy_fences_writes_and_nothing_else() {
     assert_eq!(NetworkPolicy::Proxy { port: 4242 }, enforce.network);
 }
 
-/// R-115 (d): a sibling write root that is its own git repo gets the hooks and config floor, in the enforce and the
+/// A sibling write root that is its own git repo gets the hooks and config floor, in the enforce and the
 /// writes-only (switch) policy alike.
 #[test]
 fn r115_sibling_write_root_repo_is_floored() {
@@ -2449,7 +2449,128 @@ fn r115_sibling_write_root_repo_is_floored() {
     }
 }
 
-/// R-115 (e), R-123 (1): the writes-only policy keeps another workspace's grant and permission files write-protected,
+/// A launch from a repository subfolder: the repository's git dir, a profile write root, stays writable but keeps the
+/// hooks and config floor.
+#[test]
+fn subfolder_launch_git_dir_write_root_is_floored() {
+    let f = Fixture::new("subfolder-git-dir");
+    let git = f.ws.parent().unwrap().join(".git");
+    std::fs::create_dir_all(git.join("hooks")).unwrap();
+    std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+    let mut profile = profile(&f.ws, &f.fuigo_home);
+    profile.read_write.push(git.clone());
+    let enforce = build_with_profile(&f, &profile, Some(&f.home)).unwrap();
+    let write = |path: PathBuf| Blocked::FsWrite { path };
+    for policy in [enforce.clone(), enforce.writes_only(&f.fuigo_home)] {
+        assert!(!policy.would_allow(&write(git.join("hooks/pre-commit"))));
+        assert!(!policy.would_allow(&write(git.join("config"))));
+        assert!(policy.would_allow(&write(git.join("index.lock"))));
+    }
+}
+
+/// A launch from `<top>/sub` of a repository laid out as `shape`, its git dir and common dir granted as the workspace
+/// profile grants them: the fixture, the layout and the profile.
+fn launch_below_repo_top(
+    shape: &str,
+) -> (Fixture, crate::git_write_deny::GitLayout, SandboxProfile) {
+    let mut f = Fixture::new(&format!("below-top-{shape}"));
+    let root = f.ws.parent().unwrap().to_path_buf();
+    let git_dir = |dir: &Path| {
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        std::fs::write(dir.join("config"), "[core]\n\tbare = false\n").unwrap();
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    };
+    let pointer = |dot_git: &Path, target: &Path| {
+        std::fs::create_dir_all(dot_git.parent().unwrap()).unwrap();
+        std::fs::write(dot_git, format!("gitdir: {}\n", target.display())).unwrap();
+    };
+    let worktree = |common: &Path| {
+        let wt_git = common.join("worktrees/wt");
+        git_dir(common);
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_git.join("gitdir"),
+            format!("{}\n", root.join("wt/.git").display()),
+        )
+        .unwrap();
+        pointer(&root.join("wt/.git"), &wt_git);
+        root.join("wt")
+    };
+    let top = match shape {
+        "submodule" => {
+            let module = root.join("main/.git/modules/mod");
+            git_dir(&root.join("main/.git"));
+            git_dir(&module);
+            pointer(&root.join("main/mod/.git"), &module);
+            root.join("main/mod")
+        }
+        "bare-worktree" => worktree(&root.join("proj.git")),
+        _ => worktree(&root.join("main/.git")),
+    };
+    f.ws = top.join("sub");
+    let own_session = fuigo_config::sessions_cwd_dir_in(&f.fuigo_home, &f.ws.to_string_lossy());
+    std::fs::create_dir_all(own_session.join("commands")).unwrap();
+    std::fs::create_dir_all(&f.ws).unwrap();
+    let layout = crate::git_write_deny::git_layout(&f.ws, Some(&f.home)).expect("layout");
+    let mut profile = profile(&f.ws, &f.fuigo_home);
+    profile
+        .read_write
+        .extend([layout.git_dir.clone(), layout.common_dir.clone()]);
+    (f, layout, profile)
+}
+
+/// A launch from a submodule's subfolder, or a linked worktree's on a bare or ordinary common dir, keeps the hooks,
+/// config and pointer files of every git dir the profile grants it read-only, those of the submodules and other linked
+/// worktrees beneath it included, in enforce and writes-only alike; the rest of the git dir stays writable.
+#[test]
+fn subfolder_launch_below_submodule_or_worktree_is_floored() {
+    let mut wrong = Vec::new();
+    for shape in ["submodule", "bare-worktree", "worktree"] {
+        let (f, layout, profile) = launch_below_repo_top(shape);
+        let enforce = build_with_profile(&f, &profile, Some(&f.home)).unwrap();
+        let write = |path: &Path| Blocked::FsWrite {
+            path: path.to_path_buf(),
+        };
+        let mut denied = vec![
+            layout.common_dir.join("hooks/pre-commit"),
+            layout.common_dir.join("config"),
+        ];
+        if layout.git_dir != layout.common_dir {
+            denied
+                .extend(["commondir", "gitdir", "config.worktree"].map(|f| layout.git_dir.join(f)));
+        }
+        let mut allowed = vec![
+            layout.git_dir.join("index.lock"),
+            layout.common_dir.join("objects/ab/cd"),
+        ];
+        for dir in [&layout.git_dir, &layout.common_dir] {
+            for module in ["modules/dep", "modules/a/dep/modules/inner"] {
+                denied.extend(["hooks/pre-commit", "config"].map(|f| dir.join(module).join(f)));
+                allowed.push(dir.join(module).join("index.lock"));
+            }
+            let other = dir.join("worktrees/other");
+            denied.extend(["commondir", "gitdir", "config.worktree"].map(|f| other.join(f)));
+            allowed.push(other.join("index.lock"));
+        }
+        for policy in [enforce.clone(), enforce.writes_only(&f.fuigo_home)] {
+            wrong.extend(
+                denied
+                    .iter()
+                    .filter(|path| policy.would_allow(&write(path)))
+                    .chain(
+                        allowed
+                            .iter()
+                            .filter(|path| !policy.would_allow(&write(path))),
+                    )
+                    .map(|path| format!("{shape}: {}", path.display())),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The writes-only policy keeps another workspace's grant and permission files write-protected,
 /// present or not yet created, and its ordinary session data too.
 #[test]
 fn r115_writes_only_denies_another_workspaces_authorization_files() {
@@ -2468,7 +2589,7 @@ fn r115_writes_only_denies_another_workspaces_authorization_files() {
     assert!(!policy.would_allow(&write(other.join("s.jsonl"))));
 }
 
-/// R-123 (1): writes-only fences `<fuigo home>/sessions` as a tree whose one exception is the own session directory, so
+/// Writes-only fences `<fuigo home>/sessions` as a tree whose one exception is the own session directory, so
 /// the two-`mv` swap (`mv <other> <sessions>/aside; mv <fuigo home>/stage <other>`) is refused at both renames, as is
 /// a staged directory moved in as a folder never served; in the own session directory ordinary data is writable and
 /// the authorization files are not. The entry is enforce's own, its exception widened from the command directory.
@@ -2520,7 +2641,7 @@ fn r123_writes_only_fences_the_sessions_tree_but_the_own_session_dir() {
     assert_eq!(vec![own], sessions_entry(&policy));
 }
 
-/// R-123 (1): the Seatbelt text of the writes-only policy holds the sessions directory and the own session directory
+/// The Seatbelt text of the writes-only policy holds the sessions directory and the own session directory
 /// against rename (the tree rule excepts the own directory's subpath, so its node is pinned as an ancestor).
 #[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
 #[test]
@@ -2543,7 +2664,7 @@ fn r123_writes_only_seatbelt_pins_the_sessions_and_own_session_dirs() {
     }
 }
 
-/// R-123 (2): under the switch an extra write root whose git files cannot be read (a `.git/config` past the read limit)
+/// Under the switch an extra write root whose git files cannot be read (a `.git/config` past the read limit)
 /// is warned about and keeps its floor, so the hub still wraps commands (an empty `unread_git_metadata`); the
 /// workspace's own unread file and an explicit `enforce` still refuse.
 #[test]
@@ -2594,7 +2715,7 @@ fn r123_switch_hub_skips_an_unreadable_extra_root_git_and_an_explicit_enforce_re
     );
 }
 
-/// R-108 (1): the Seatbelt text of the writes-only policy opens the network (upstream's full-network rules) and denies
+/// The Seatbelt text of the writes-only policy opens the network (upstream's full-network rules) and denies
 /// no read; the explicit `enforce` profile keeps only the proxy port and its read denies. Rendered on Linux; the macOS
 /// gate runs it under `sandbox-exec`.
 #[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
@@ -2621,7 +2742,7 @@ fn r108_writes_only_seatbelt_profile_opens_reads_and_network() {
     assert!(writes_only.contains("(deny file-write* file-link "));
 }
 
-/// R-130 (1): on a volume that compares names without case, the writes-only Seatbelt text denies a not-yet-existing
+/// On a volume that compares names without case, the writes-only Seatbelt text denies a not-yet-existing
 /// per-client permission file in the own session directory in any letter case, not only as the glob spells it.
 #[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
 #[test]
@@ -2663,8 +2784,8 @@ fn r130_writes_only_seatbelt_denies_the_permission_glob_in_any_letter_case() {
     assert!(!denied(&own.join("s.jsonl")), "{}", sbpl.profile);
 }
 
-/// R-130 (2): the fuigo home's credential stores stay write-denied when writes-only clears the read denies; reading
-/// them is unchanged (R-108) and the rest of the fuigo home stays writable.
+/// The fuigo home's credential stores stay write-denied when writes-only clears the read denies; reading
+/// them is unchanged and the rest of the fuigo home stays writable.
 #[test]
 fn r130_writes_only_keeps_the_fuigo_credentials_write_denied() {
     let f = Fixture::new("r130-credentials");
@@ -2718,7 +2839,7 @@ fn remote_store_reads_and_writes_are_denied_for_both_directory_spellings() {
     }
 }
 
-/// R-396: where the volume compares names without case (macOS; the rule is injected here), a command may neither read
+/// Where the volume compares names without case (macOS; the rule is injected here), a command may neither read
 /// nor write either Remote store in any letter case, also before the store exists and also under writes-only.
 #[test]
 fn remote_store_case_variants_are_denied_on_a_case_insensitive_volume() {
@@ -2752,7 +2873,7 @@ fn remote_store_case_variants_are_denied_on_a_case_insensitive_volume() {
     });
 }
 
-/// R-396: on Windows (forced here) the volume ignores letter case while the host rule stays exact: a command may
+/// On Windows (forced here) the volume ignores letter case while the host rule stays exact: a command may
 /// neither read nor write either Remote store in any letter case, also before the store exists and under
 /// writes-only, while a look-alike name keeps its own access.
 #[test]

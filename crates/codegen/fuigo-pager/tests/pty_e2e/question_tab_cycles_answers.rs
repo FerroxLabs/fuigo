@@ -29,7 +29,7 @@ const RIGHT: &[u8] = b"\x1b[C";
 const ESC: &[u8] = b"\x1b";
 
 const FOCUSED_HINT: &str = "Tab:next answer";
-const PARKED_HINT: &str = "Tab/Space:question";
+const PARKED_HINT: &str = "Tab:question";
 
 fn ask_user_question_args() -> String {
     let option =
@@ -169,7 +169,7 @@ async fn assert_question_tab_contract(vim_mode: bool) {
         "card opens on the first answer",
     );
     write_screen_dump_if_requested(&harness, &dump("00_card_open"));
-    // R-319 (1): keys that come within the reaction time of the card's first frame are dropped; wait it out.
+    // Keys that come within the reaction time of the card's first frame are dropped; wait it out.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     harness.inject_keys(ESC).expect("Esc parks the card");

@@ -320,7 +320,7 @@ struct ModeStamp {
     workspace_file: FileStamp,
     user_file: FileStamp,
     managed_file: FileStamp,
-    /// The CLI `config.toml`, for `permission.block_writes_outside_working_directories` (R-82).
+    /// The CLI `config.toml`, for `permission.block_writes_outside_working_directories`.
     cli_config_file: FileStamp,
 }
 
@@ -341,7 +341,7 @@ fn file_stamp(path: &Path) -> FileStamp {
     reason = "cwd-bucket directory, never a session folder (design F5 5.4.3)"
 )]
 fn session_dir_gap(fuigo_home: &Path, workspace_root: &Path) -> Option<String> {
-    let cwd = workspace_root.to_string_lossy();
+    let cwd = fuigo_paths::path_key(workspace_root);
     let dir = fuigo_config::sessions_cwd_dir_in(fuigo_home, &cwd);
     let shown = dir.display();
     if let Ok(meta) = std::fs::symlink_metadata(&dir)
@@ -1171,7 +1171,7 @@ impl WorkspaceSandbox {
 
     /// [`WorkspaceSandbox::pin_mode`] for a dispatch whose approval was decided under `mode`: the
     /// call must hold exactly that mode afterwards. A duplicate call id that was pinned earlier
-    /// under another mode is refused (audit S5-F15) rather than left to run under the earlier
+    /// under another mode is refused rather than left to run under the earlier
     /// pin with prompts settled for this one.
     ///
     /// # Errors

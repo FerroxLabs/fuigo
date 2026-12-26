@@ -1724,7 +1724,7 @@ async fn redirecting_token_endpoint_receives_the_refresh_token_once_per_verdict(
         raw.contains("stored-refresh"),
         "auth.json lost the refresh token"
     );
-    // Astra r1 #3: a turn that fails on this credential tells the user why (the remedy's advice is the tail of
+    // A turn that fails on this credential tells the user why (the remedy's advice is the tail of
     // the turn error), without a sign-in prompt, and the session keeps its stored sign-in.
     let remedy = mgr.auth_remedy();
     assert_eq!(remedy, crate::auth::AuthRemedy::TokenEndpointRefused);

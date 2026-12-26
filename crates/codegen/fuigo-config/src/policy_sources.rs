@@ -110,7 +110,7 @@ pub fn policy_sources() -> Vec<PolicySource> {
         system_config_dir().as_deref(),
         user_fuigo_home().as_deref(),
         // The probe path, not `claude_managed_settings_path` (which drops a file it cannot stat): an existing file
-        // behind an unreadable directory must fail closed, not vanish (Astra r1 #1).
+        // behind an unreadable directory must fail closed, not vanish.
         claude_managed_settings_probe_path().as_deref(),
         crate::macos_managed::mdm_policy_layer(),
         ROOT_UID,
@@ -211,7 +211,7 @@ pub fn policy_sources_owned_by(
 }
 
 /// One layer read: the policy, or why it could not be read. `None` when the file does not exist, or when a user-home
-/// file is broken (warned and skipped, P169 Grok 4.7 C). Contents and ownership come from ONE opened file (Astra r2: a
+/// file is broken (warned and skipped, P169 Grok 4.7 C). Contents and ownership come from ONE opened file (a
 /// path checked twice can be swapped between the read and the ownership check).
 fn read_layer(
     path: &Path,
@@ -263,7 +263,7 @@ fn read_layer_strict(
     }
     // P169 (Grok 4.7 #5): an admin-path file a non-root user could have written is broken admin policy. Applied as a
     // (user-owned) layer, an emptied file would silently drop the org's rules; it fails closed instead.
-    // P183 round 10: the same rule also judges the directories that hold the entry (`admin_object_trusted`).
+    // The same rule also judges the directories that hold the entry (`admin_object_trusted`).
     if tier.ownership() == PolicyLayerOwnership::Admin
         && let Err(why) = admin_object_trusted(path, &meta, admin_uid)
     {
@@ -273,7 +273,7 @@ fn read_layer_strict(
     if let Err(e) = file.read_to_string(&mut content) {
         return Some(Err(e.to_string()));
     }
-    // P183 round 13 (Grok r9 M1): a blank admin file is believed only when it holds still (the requirements reader's rule); one
+    // A blank admin file is believed only when it holds still (the requirements reader's rule); one
     // that keeps changing is a broken source, so the copy and lock-down apply rather than "no policy"
     if tier.ownership() == PolicyLayerOwnership::Admin && content.trim().is_empty() {
         match crate::validation::confirm_admin_blank(path, admin_uid) {
@@ -283,7 +283,7 @@ fn read_layer_strict(
         }
     }
     Some(match tier {
-        // P183 round 12 (Grok r8): an ADMIN Claude file is `Ok` only when the strict check the requirements path uses accepts
+        // An ADMIN Claude file is `Ok` only when the strict check the requirements path uses accepts
         // the WHOLE document (it also remembers it); a partly invalid one is `Err`, so the copy and lock-down apply
         PolicyLayerTier::Vendor if tier.ownership() == PolicyLayerOwnership::Admin => {
             crate::validation::accept_managed_settings_text(path, &content)
@@ -299,7 +299,7 @@ fn read_layer_strict(
     })
 }
 
-/// P183 round 13 (Grok r9 M2): an ADMIN file that does not exist. A process that holds a validated copy of it keeps enforcing
+/// An ADMIN file that does not exist. A process that holds a validated copy of it keeps enforcing
 /// that copy ALONE (no lock-down: the file is gone, not broken, exactly what the requirements reader does for the same
 /// deletion); one that never saw the file has no policy to keep.
 fn absent_admin_layer(
@@ -325,7 +325,7 @@ fn parse_toml_layer(
     tier: PolicyLayerTier,
     content: &str,
 ) -> Result<serde_json::Value, String> {
-    // P183 round 12 (Grok r8): the ADMIN files take the verdict of the requirements path's strict check (`Err` on a wrong-typed
+    // The ADMIN files take the verdict of the requirements path's strict check (`Err` on a wrong-typed
     // security key or bad overrides; it remembers a valid text). Unknown keys are ignored there, so here too.
     if tier.ownership() == PolicyLayerOwnership::Admin {
         let applied = crate::validation::accept_admin_toml(path, content)?
@@ -338,7 +338,7 @@ fn parse_toml_layer(
         toml::from_str(content).map_err(|e| crate::loader::toml_error_detail(content, &e))?
     };
     let value = match tier {
-        // (admin files returned above, P183 round 12) a user file keeps its base on invalid overrides
+        // (admin files returned above) a user file keeps its base on invalid overrides
         PolicyLayerTier::UserRequirements => {
             crate::validation::normalize_requirements_value(value, &path.display().to_string())
                 .ok_or_else(|| "invalid version_overrides".to_string())?
@@ -365,7 +365,7 @@ pub(crate) fn admin_owned(_meta: &std::fs::Metadata, _admin_uid: u32) -> bool {
     true
 }
 
-/// P183 round 10 (Grok r6 H): open an admin-path file for reading without ever blocking. A fifo opened `O_RDONLY` waits for a
+/// Open an admin-path file for reading without ever blocking. A fifo opened `O_RDONLY` waits for a
 /// writer; `O_NONBLOCK` returns at once, and the caller `fstat`s the descriptor before reading. A final symlink is FOLLOWED:
 /// the object it leads to is judged by the same checks (regular file, owner, mode) on the same descriptor, so a root-owned
 /// link to a root-owned file is a legitimate setup and a link to anything else is broken.
@@ -384,7 +384,7 @@ pub(crate) fn open_admin_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-/// P183 round 10 (Grok r6 H): the single trust rule for an opened admin object. It must be a regular file (never a device,
+/// The single trust rule for an opened admin object. It must be a regular file (never a device,
 /// fifo, socket or directory) owned by `admin_uid` and not group/other-writable ([`admin_owned`]), and the directory that
 /// holds the entry (as the path names it, through any root-owned symlink) and the directory that holds the file it finally
 /// resolves to must each be owned by `admin_uid` and not group/other-writable: whoever can write that directory can swap the
@@ -784,7 +784,7 @@ pub fn managed_hooks_only_env_now() -> bool {
     managed_hooks_only_env_on(std::env::var_os(MANAGED_HOOKS_ONLY_ENV).as_deref())
 }
 
-/// The `allow_managed_hooks_only` pin as the policy files are now. P183 round 9 (Grok r5 H2): read on every call, cached by
+/// The `allow_managed_hooks_only` pin as the policy files are now. read on every call, cached by
 /// the sources it was built from, so a file that breaks after a good first read engages it without a restart.
 /// The environment switch ([`MANAGED_HOOKS_ONLY_ENV`]) is folded in here, the one place the pin is computed.
 pub fn managed_hooks_only_pin() -> &'static PolicyPin {

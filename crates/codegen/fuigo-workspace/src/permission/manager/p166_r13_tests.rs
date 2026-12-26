@@ -1,4 +1,4 @@
-//! P166 round 13A (Grok r12): ordinary remote copies stay out of the local write assessment (item 1), git options that
+//! Ordinary remote copies stay out of the local write assessment (item 1), git options that
 //! run a command (item 2), current-user `~name` (items 3 and 7), reader output options (item 4), IPv6 URLs (item 5),
 //! `file:` insteadOf bases (item 6), and the false-positive suite (`FP13` lines for a before/after diff).
 

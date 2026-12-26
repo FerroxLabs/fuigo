@@ -66,8 +66,47 @@ Under `workspace`, `read-only`, `strict`, and `minimal` (and custom profiles tha
 - `~/.fuigo/hooks/` (hook directory)
 - `~/.fuigo/hooks-paths` (registry file; not loaded as hook JSON — only its absolute targets are)
 - Absolute targets listed in `hooks-paths` (relative lines are ignored; missing targets refuse sandbox start)
+- `~/.fuigo/lsp.json` and `~/.fuigo/mcp.json` (server configs: they name programs that are started later)
 
 On first launch under these profiles, Fuigo creates a real empty `hooks/` directory and empty `hooks-paths` file when they are missing (never symlinks or wrong types). Claude/Cursor global settings are **not** covered by this write-deny; discovery of those vendors remains separately gated by compatibility settings.
+
+A missing `lsp.json` or `mcp.json` is created too, holding an empty object (`{}`), which means the same as no file. An existing one is never changed, and without a sandbox profile neither file is created. If one of them is a symlink or has a second hard link, the sandbox cannot protect it: Fuigo says so at startup and continues. To edit either file, use an editor outside the sandbox, then restart Fuigo.
+
+### When a protected file changes while Fuigo runs (Linux)
+
+Most programs save a file by replacing it. When something outside the sandbox does that to a protected file (an editor, `git config`, a second Fuigo saving its settings), the running sandbox can no longer hold on to it. What happens then depends on the file:
+
+| File | Commands and MCP servers | File tools |
+|---|---|---|
+| Settings files in `~/.fuigo`, hook files and folders below it | still cannot write it | still cannot write it |
+| `.git/config`, git hook scripts | can write it; Fuigo tells you once per file | still cannot write it |
+| A file on your profile's `deny` list (also when it is deleted or moved) | new commands are refused, and Fuigo names the file | still cannot read or write it under its old name |
+
+Hooks have the same write limits as commands, but they keep running when a file on the `deny` list is no longer hidden, so a hook that blocks edits still blocks them. Such a hook can read that file, also when its script is inside the workspace, where commands and file tools can change it. Keep a script that must not change in `~/.fuigo/hooks/`.
+
+Fuigo's own git calls (diffs, status, goal evidence, commits, stashes, checkouts, worktrees) have the file limits of a command too. Beside that they may write the worktree, object, reference and log folders of the repository they work in, `~/.fuigo/worktrees`, `~/.fuigo/worktree_pool` and the folder of a worktree they create elsewhere, so that Fuigo can also create worktrees under `read-only`; under `minimal`, worktrees are not supported. A new worktree is refused where a link inside a folder that commands can write leads out of all such folders: name the real folder instead. A repository at your home folder, or whose `.git` is a link, gets none of its folders this way, so `read-only` allows no new worktree there. Git for plugins may also write the plugin folders. When Fuigo deletes a git reference of its own, git may also write the `.git` folder itself, with the repository's hook scripts off. All these git calls are unavailable while commands are refused. Programs that git starts for Fuigo's own fetch, push, commit and worktree work can use the network, even when the profile blocks it for commands.
+
+The `deny` list goes by name: a denied file that is renamed outside the sandbox can be read by the file tools under its new name. On Linux kernels before 6.2 the system cannot stop a command from emptying a replaced settings file, although it still cannot write anything into it.
+
+Restart Fuigo when it tells you to; that protects the file again. A command that was already running when the file was replaced is not stopped.
+
+To make this possible, a sandboxed command cannot create, rename or delete files directly in `~/.fuigo`. It can still write to the unprotected files that were there when Fuigo started, and work freely in unprotected folders such as `~/.fuigo/sessions/`. A file first created directly in `~/.fuigo` while Fuigo runs stays closed to commands until you restart Fuigo. The same goes for every folder in `~/.fuigo` that contains a hook file or folder listed in `hooks-paths`; the other folders in it stay open. A hook or MCP server that keeps its own file in `~/.fuigo` should put it in a folder there. If `~/.fuigo` is itself a git repository, commit to it outside the sandbox. Profiles that never let commands write `~/.fuigo` are not affected.
+
+If a folder the profile lets commands write contains `~/.fuigo` (for example when your home is under a temporary folder such as `/var/tmp`), Fuigo cannot keep commands from writing a settings file once it was replaced. It only tells you, once per file. The same holds if the system cannot set up the extra rule for commands; Fuigo then warns you and runs them.
+
+A Fuigo started inside a sandboxed session warns about replaced files and continues. It refuses to start when a file on the `deny` list is readable, or when the protected folders are not read-only.
+
+### Git hooks that are symlinks
+
+A git hook that is a symlink runs the file it points to, so that file is write-denied as well, even when it is an ordinary tracked file such as `scripts/pre-commit.sh`. This applies to the whole-process profiles above and to the [per-command sandbox](#per-command-sandbox-workspace-sessions). A git command inside the sandbox that has to change that file (`git checkout`, `git pull`, `git reset`, `git stash`) cannot, and git names it:
+
+```
+error: unable to unlink old 'scripts/pre-commit.sh': Operation not permitted
+```
+
+On Linux the reason reads `Device or resource busy` or `Read-only file system`. `git checkout` may still switch the branch and finish without an error status, leaving that one file at its old content; `git status` then lists it as modified. To finish the change, run the same git command, or `git restore scripts/pre-commit.sh`, in a terminal outside Fuigo.
+
+If a hook points to a file that does not exist yet, that file cannot be created inside the sandbox, and neither can the missing folders that lead to it. For example, with a hook that links into `node_modules/`, run `npm install` once outside the sandbox.
 
 A symlinked `$FUIGO_HOME` or a `hooks-paths` entry with a symlink component is refused at sandbox start (prevents retargeting). Existing parent directories of protected paths are pinned so they cannot be renamed out from under the deny (siblings remain writable). On Linux, nested user namespaces are disabled inside bubblewrap so mount binds cannot be rearranged. Project hooks remain gated by folder trust. The `devbox` profile does not apply this protection (disposable VMs). Profiles that require it refuse to start if the kernel policy cannot be applied (including Linux without verified read-only mounts).
 
@@ -193,7 +232,7 @@ The sandbox is applied to the **entire fuigo process** at startup using kernel p
 When a non-`off` sandbox profile is **requested** (CLI, `FUIGO_SANDBOX`, config, or a managed requirement):
 
 - The agent runs **in-process**, not through the shared leader, so tool calls stay in this process when the profile is enforced. If leader mode would otherwise have been on, a one-line note at startup says so
-- If a built-in profile fails to apply, Fuigo warns and continues without enforcement (see [Platform Support](#platform-support)), but still refuses the leader so tools are not delegated elsewhere
+- If the profile cannot be applied, Fuigo refuses to start; only `devbox` continues without enforcement (see [Platform Support](#platform-support)), and it still refuses the leader so tools are not delegated elsewhere
 - `fuigo workspace start`, `restart`, and `resume` are unavailable; `pause`, `stop`, and `status` still work
 
 Disable the profile at the source that selected it to use the refused commands.

@@ -238,7 +238,7 @@ mod tests {
         );
     }
 
-    /// P70a (Astra r1): a pre-signed upload URL never reaches a `{:?}`.
+    /// P70a: a pre-signed upload URL never reaches a `{:?}`.
     #[test]
     fn signed_upload_url_response_debug_redacts_the_signed_url() {
         let response = SignedUploadUrlResponse {

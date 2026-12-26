@@ -85,6 +85,8 @@ Ghostty and WezTerm, several side by side. There MCP images are saved as PNG in 
 `images/` folder like generated ones. Images you paste into the prompt show the
 same way under your sent message, next to their `[Image #N]`, and a resumed
 session shows them again.
+Pictures start as small framed thumbnails. Click one to grow it in place, with `[Open]` and `[Copy]` under it,
+and click it again to shrink it; `[Open]` opens it in the system viewer.
 Other terminals (Warp included) and IDE clients show the text result only and
 save no MCP image file. Ghostty is recognized by `TERM_PROGRAM`, a `TERM` of
 `xterm-ghostty`, or `GHOSTTY_RESOURCES_DIR` outside tmux; inside tmux images stay

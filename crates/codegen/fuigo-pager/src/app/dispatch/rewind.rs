@@ -290,6 +290,7 @@ pub(super) fn dispatch_rewind_conflict(app: &mut AppView, choice: ConflictChoice
         target_prompt_index,
         scope,
         conflicts,
+        overwrite,
         ..
     }) = agent.rewind_state.as_ref().map(|s| s.phase.clone())
     else {
@@ -302,9 +303,13 @@ pub(super) fn dispatch_rewind_conflict(app: &mut AppView, choice: ConflictChoice
         .unwrap_or(0);
     match choice {
         ConflictChoice::Cancel => dispatch_rewind_dismiss(app),
-        ConflictChoice::Overwrite => {
+        ConflictChoice::RestoreKeepMarked | ConflictChoice::OverwriteAll => {
             let draft = agent.rewind_state.take().and_then(|s| s.stashed_draft);
-            let approved = conflicts.into_iter().map(|c| c.path).collect();
+            let all = choice == ConflictChoice::OverwriteAll;
+            let (approved, keep): (Vec<_>, Vec<_>) = conflicts
+                .into_iter()
+                .enumerate()
+                .partition(|(i, _)| all || overwrite.get(*i).copied().unwrap_or(false));
             start_forced(
                 agent,
                 id,
@@ -312,7 +317,8 @@ pub(super) fn dispatch_rewind_conflict(app: &mut AppView, choice: ConflictChoice
                 anchor,
                 draft,
                 scope,
-                approved,
+                approved.into_iter().map(|(_, c)| c.path).collect(),
+                keep.into_iter().map(|(_, c)| c.path).collect(),
             )
         }
         ConflictChoice::KeepFiles => {
@@ -324,6 +330,7 @@ pub(super) fn dispatch_rewind_conflict(app: &mut AppView, choice: ConflictChoice
                 anchor,
                 draft,
                 RewindScope::ConversationOnly,
+                vec![],
                 vec![],
             )
         }
@@ -379,7 +386,16 @@ fn enter_executing(
     // A conversation-only rewind touches no file, so there is nothing to preview. Anything that restores files
     // is a dry run first: the engine lists the files and any that were changed outside Fuigo (never overwritten unasked).
     if scope == RewindScope::ConversationOnly {
-        return start_forced(agent, agent_id, target, anchor, draft, scope, vec![]);
+        return start_forced(
+            agent,
+            agent_id,
+            target,
+            anchor,
+            draft,
+            scope,
+            vec![],
+            vec![],
+        );
     }
     let Some(session_id) = agent.session.session_id.clone() else {
         if let Some(d) = draft {
@@ -405,11 +421,13 @@ fn enter_executing(
         mode: scope,
         force: false,
         approved: vec![],
+        keep: vec![],
     }]
 }
 
 /// Execute for real (`force: true`), overwriting only the conflicts in `approved` (the ones the user chose to overwrite;
-/// none after a clean preview), so a file changed since the preview stops the rewind.
+/// none after a clean preview) and leaving those in `keep`, so a file changed since the preview stops the rewind.
+#[allow(clippy::too_many_arguments)]
 fn start_forced(
     agent: &mut crate::app::agent_view::AgentView,
     agent_id: AgentId,
@@ -418,6 +436,7 @@ fn start_forced(
     draft: Option<StashedPrompt>,
     scope: RewindScope,
     approved: Vec<String>,
+    keep: Vec<String>,
 ) -> Vec<Effect> {
     let Some(session_id) = agent.session.session_id.clone() else {
         if let Some(d) = draft {
@@ -442,6 +461,7 @@ fn start_forced(
         mode: scope,
         force: true,
         approved,
+        keep,
     }]
 }
 
@@ -501,13 +521,23 @@ fn restored_files_block(msg: &str, files: &[String]) -> String {
     out
 }
 
-/// The result block: restored paths, then what shell commands changed that stays as it is, then a moved HEAD (F3 §3.6).
+/// The result block: restored paths, deleted paths, then what stays as it is, then a moved HEAD (F3 §3.6), and last
+/// the undo key when the rewind saved copies first.
 pub(crate) fn rewind_result_block(
     msg: &str,
     response: &crate::views::rewind::RewindResponse,
 ) -> String {
     const MAX: usize = 20;
-    let mut out = restored_files_block(msg, &response.reverted_files);
+    let restored: Vec<String> = response
+        .reverted_files
+        .iter()
+        .filter(|f| !response.deleted_files.contains(f))
+        .cloned()
+        .collect();
+    let mut out = restored_files_block(msg, &restored);
+    if !response.deleted_files.is_empty() {
+        out.push_str(&restored_files_block("\nDeleted:", &response.deleted_files));
+    }
     if !response.not_restored.is_empty() {
         out.push_str("\nNot restored:");
         for f in response.not_restored.iter().take(MAX) {
@@ -536,14 +566,25 @@ pub(crate) fn rewind_result_block(
             head.from, head.to
         ));
     }
+    if !response.no_undo.is_empty() {
+        out.push_str(&restored_files_block(
+            "\nRestored without a saved copy (undo cannot bring these back):",
+            &response.no_undo,
+        ));
+    }
+    if response.undo_available {
+        out.push_str("\nUndo with `u` in /rewind. The conversation stays rewound.");
+    }
     out
 }
 
 /// The result needs the transcript, not a toast: files changed, or something stays as it is.
 fn result_needs_block(response: &crate::views::rewind::RewindResponse) -> bool {
     !response.reverted_files.is_empty()
+        || !response.deleted_files.is_empty()
         || !response.not_restored.is_empty()
         || response.head_moved.is_some()
+        || response.undo_available
 }
 
 pub(super) fn dispatch_rewind_success(
@@ -571,8 +612,10 @@ pub(super) fn dispatch_rewind_success(
                 phase: RewindPhase::Conflicts {
                     target_prompt_index,
                     scope,
+                    overwrite: vec![false; response.conflicts.len()],
+                    // On the first option, "restore the rest, keep the marked files": every file starts as keep.
+                    active_idx: response.conflicts.len(),
                     conflicts: response.conflicts,
-                    active_idx: 0,
                 },
                 anchor_entry_idx: anchor,
                 stashed_draft: draft,
@@ -597,6 +640,7 @@ pub(super) fn dispatch_rewind_success(
             anchor,
             draft,
             scope,
+            vec![],
             vec![],
         );
     }
@@ -740,11 +784,19 @@ pub(super) fn handle_rewind_points_loaded(
     app: &mut AppView,
     agent_id: AgentId,
     points: Vec<crate::views::rewind::RewindPointInfo>,
+    undo_available: bool,
 ) -> Vec<Effect> {
     let confirm = app.current_ui.confirm_before_rewind_enabled();
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
+    // Only the request /rewind is still waiting for: after Esc, a late reply must not reopen the picker.
+    if !matches!(
+        agent.rewind_state.as_ref().map(|s| &s.phase),
+        Some(RewindPhase::Loading)
+    ) {
+        return vec![];
+    }
     agent.rewind_points = Some(points.clone());
 
     let desired_target = agent
@@ -753,7 +805,8 @@ pub(super) fn handle_rewind_points_loaded(
         .and_then(|s| s.selected_prompt_index);
     let stashed = agent.rewind_state.take().and_then(|s| s.stashed_draft);
 
-    if points.is_empty() {
+    // With an undo record the picker opens even with no turn left, so `u` can be reached.
+    if points.is_empty() && !undo_available {
         if let Some(stashed) = stashed {
             agent.prompt.restore(stashed);
         }
@@ -803,6 +856,7 @@ pub(super) fn handle_rewind_points_loaded(
         phase: RewindPhase::Picker {
             points: sorted,
             selected: 0,
+            undo: undo_available,
         },
         anchor_entry_idx: initial_anchor,
         stashed_draft: draft,
@@ -833,4 +887,98 @@ pub(super) fn handle_rewind_execute_failed(
         selected_prompt_index: None,
     });
     vec![]
+}
+
+/// `u` in the picker (`run: false`): ask what an undo would do; Enter on that list (`run: true`) runs it.
+pub(super) fn dispatch_rewind_undo(app: &mut AppView, run: bool) -> Vec<Effect> {
+    let ActiveView::Agent(id) = app.active_view else {
+        return vec![];
+    };
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return vec![];
+    };
+    let Some(session_id) = agent.session.session_id.clone() else {
+        return dispatch_rewind_dismiss(app);
+    };
+    let Some(state) = agent.rewind_state.as_mut() else {
+        return vec![];
+    };
+    state.phase = if run {
+        RewindPhase::Undoing
+    } else {
+        RewindPhase::UndoPreviewing
+    };
+    vec![Effect::RewindUndo {
+        agent_id: id,
+        session_id,
+        run,
+    }]
+}
+
+/// The undo's answer: a preview shows its list (nothing has changed yet); a run reports what it wrote and closes.
+pub(super) fn handle_rewind_undo_complete(
+    app: &mut AppView,
+    agent_id: AgentId,
+    run: bool,
+    response: crate::views::rewind::RewindUndoResponse,
+) -> Vec<Effect> {
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
+        return vec![];
+    };
+    let Some(state) = agent.rewind_state.as_mut() else {
+        return vec![];
+    };
+    if !run {
+        state.phase = RewindPhase::UndoConfirm { response };
+        return vec![];
+    }
+    if !response.success {
+        state.phase = RewindPhase::Error {
+            message: response
+                .error
+                .unwrap_or_else(|| "the undo did not run".to_string()),
+        };
+        return vec![];
+    }
+    agent
+        .scrollback
+        .push_block(RenderBlock::system(undo_result_block(&response)));
+    let draft = agent.rewind_state.take().and_then(|s| s.stashed_draft);
+    if let Some(d) = draft {
+        agent.prompt.restore(d);
+    }
+    agent.rewind_points = None;
+    agent.set_active_pane(crate::app::agent_view::ActivePane::Prompt, false);
+    agent.scrollback.goto_bottom();
+    vec![]
+}
+
+/// What a finished undo wrote back and what it left, with where each saved copy went.
+pub(crate) fn undo_result_block(response: &crate::views::rewind::RewindUndoResponse) -> String {
+    let n = response.write_back.len();
+    let mut out = restored_files_block(
+        &format!(
+            "Undid the last rewind: wrote back {n} {}. The conversation stays rewound.",
+            if n == 1 { "file" } else { "files" }
+        ),
+        &response.write_back,
+    );
+    if !response.skipped.is_empty() {
+        out.push_str("\nLeft as they are:");
+        for s in response.skipped.iter().take(20) {
+            match &s.copy {
+                Some(copy) => {
+                    out.push_str(&format!("\n  {} (saved copy written as {copy})", s.path))
+                }
+                None => out.push_str(&format!("\n  {} ({})", s.path, s.reason)),
+            }
+        }
+        if response.skipped.len() > 20 {
+            out.push_str(&format!("\n  and {} more", response.skipped.len() - 20));
+        }
+    }
+    if let Some(note) = &response.error {
+        out.push_str(&format!("\n{note}"));
+    }
+    out
 }

@@ -254,7 +254,7 @@ async fn resume_scheduler(session: &crate::session::SessionHandle, op: u64) {
     resume_scheduler_by(session, op, tokio::time::Instant::now() + STEP_BOUND).await;
 }
 
-/// [`resume_scheduler`] bounded by `deadline` as well (Astra r2 #10: a failing park's withdrawal resume stays
+/// [`resume_scheduler`] bounded by `deadline` as well (a failing park's withdrawal resume stays
 /// inside the park's one overall deadline; the command is sent even when the deadline has passed).
 async fn resume_scheduler_by(
     session: &crate::session::SessionHandle,
@@ -395,7 +395,7 @@ async fn on_withdrawn(
 
 /// Handle `fuigo/session/park`.
 ///
-/// Order (Astra r1 #3/#4/#10): every step that talks to the session actor, the scheduler or the terminal
+/// Order: every step that talks to the session actor, the scheduler or the terminal
 /// backend runs while the park is still `Parking`, so nothing it sends is held by the park itself (an ACP
 /// terminal's `terminal/output` would wait for the unpark, a circular wait). Each such await is bounded.
 /// Only then does the park complete and acknowledge.
@@ -430,13 +430,13 @@ pub async fn handle_park(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult 
         // Idempotent once acknowledged: report the park that holds, with the running-task count recorded at
         // its ack (asking the terminal backend now would wait on the held connection).
         if entry.acked && entry.phase == ParkPhase::Parked {
-            // Grok r4 #9: bounded by the request's ONE deadline (the load wait above already spent part of it),
+            // Bounded by the request's ONE deadline (the load wait above already spent part of it),
             // not by a fresh step bound.
             let park = ParkOp {
                 session: session_id.as_str().into(),
                 op: entry.op,
             };
-            // Opus r1 #9: a deadline miss is a `timeout`; only a dropped probe channel is `SessionClosed`.
+            // A deadline miss is a `timeout`; only a dropped probe channel is `SessionClosed`.
             let report = match bounded(hard_deadline, probe(&session, &park, false)).await {
                 None => return Err(ParkFailure::Timeout.to_error(&session_id, timeout_ms)),
                 Some(None) => {
@@ -444,7 +444,7 @@ pub async fn handle_park(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult 
                 }
                 Some(Some(report)) => report,
             };
-            // Astra r2 #4: the park may have been withdrawn or replaced while the probe was in flight.
+            // The park may have been withdrawn or replaced while the probe was in flight.
             if !quiesce::op_is_current(&session_id, entry.op)
                 || !quiesce::entry(&session_id)
                     .is_some_and(|now| now.acked && now.phase == ParkPhase::Parked)
@@ -592,7 +592,7 @@ fn mcp_server_states(
     snapshot: &crate::extensions::mcp::McpStatusSnapshot,
 ) -> Vec<(String, Option<&'static str>)> {
     use crate::extensions::mcp::McpSessionStatus;
-    // Astra r2 NEW-4: the configured servers, then the in-process SDK servers (no `configs` entry).
+    // The configured servers, then the in-process SDK servers (no `configs` entry).
     let configured = snapshot
         .configs
         .iter()
@@ -646,7 +646,7 @@ pub(crate) async fn wait_mcp_settled(session: &crate::session::SessionHandle) ->
         {
             break;
         }
-        // Astra r1 #10: a status reply that never comes ends the wait at its deadline.
+        // A status reply that never comes ends the wait at its deadline.
         let Ok(Ok(snapshot)) = tokio::time::timeout_at(deadline, rx).await else {
             break;
         };
@@ -688,12 +688,12 @@ pub(crate) async fn unpark_session(
         return not_parked;
     }
     let op = quiesce::entry(session_id).map_or(0, |entry| entry.op);
-    // Astra r1 #8: resume the scheduler BEFORE the unpark; a fire meanwhile queues behind the park.
+    // Resume the scheduler BEFORE the unpark; a fire meanwhile queues behind the park.
     resume_scheduler(session, op).await;
     let Some(entry) = quiesce::unpark(session_id) else {
         return not_parked;
     };
-    // Opus r1 #5: queue the release (the owed work and the kick) BEFORE the slow frame write, as the implicit
+    // Queue the release (the owed work and the kick) BEFORE the slow frame write, as the implicit
     // path does: a hung write or a dropped future must not lose either.
     let _ = session.cmd_tx.send(SessionCommand::QuiesceRelease {
         op: entry.op,
@@ -762,7 +762,7 @@ pub(crate) async fn implicit_unpark(
             tracing::warn!(session_id = %session_id, "park barrier: the gateway did not answer in time");
         }
     }
-    // Astra r2 #8: the scheduler fold is awaited FIRST; the cancel generation then moves together with the
+    // The scheduler fold is awaited FIRST; the cancel generation then moves together with the
     // transition to `Unparking` (inside `begin_implicit_unpark`, no await between), so a request registering
     // during the fold is not cancelled by a park that is still holding.
     use fuigo_tools::implementations::fuigo_build::scheduler::types::{FoldId, FoldTxn};
@@ -819,7 +819,7 @@ pub(crate) async fn implicit_unpark(
             }
         }
     };
-    // Opus r1 #4: armed as soon as the entry is Unparking, so a hung frame write or a dropped prompt future
+    // Armed as soon as the entry is Unparking, so a hung frame write or a dropped prompt future
     // cannot leave it there.
     let guard = ImplicitUnparkGuard {
         session_id: session_id.to_owned(),
@@ -840,9 +840,9 @@ pub(crate) async fn implicit_unpark(
             fires_reminder(&entry.fires.into_texts()),
         ),
     };
-    // Astra r2 #7: the fold is committed ONLY if the release (which carries the fold's reminder) was queued;
+    // The fold is committed ONLY if the release (which carries the fold's reminder) was queued;
     // otherwise the commit sender is dropped and the scheduler leaves its tasks unchanged.
-    // Grok r4 #5: queue the release and commit the fold BEFORE the slow part (writing the held frames), so the
+    // Queue the release and commit the fold BEFORE the slow part (writing the held frames), so the
     // scheduler's bounded commit wait cannot lapse after the reminder was queued.
     if session.cmd_tx.send(release).is_ok() {
         if fold_answered {
@@ -907,7 +907,7 @@ mod tests {
 
     use super::*;
 
-    /// Astra r1 #10/#7: every await of the park is bounded; a scheduler (or actor) that never answers ends
+    /// Every await of the park is bounded; a scheduler (or actor) that never answers ends
     /// the step at its bound, which the park reports as `timeout`.
     #[tokio::test(flavor = "current_thread")]
     async fn a_step_that_never_answers_ends_at_its_bound() {
@@ -920,7 +920,7 @@ mod tests {
         assert_eq!(ParkFailure::Timeout.reason(), "timeout");
     }
 
-    /// Astra r2 NEW-4: the parked load's readiness includes the in-process SDK servers (registered by
+    /// The parked load's readiness includes the in-process SDK servers (registered by
     /// `_meta["fuigo/mcp/servers"]`, no `configs` entry), ready or failed, not only the configured ones.
     #[test]
     fn mcp_readiness_includes_sdk_servers() {

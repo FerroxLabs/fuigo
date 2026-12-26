@@ -18,6 +18,10 @@ use crate::term::{
 };
 // Re-exported so existing `session::Wait*` paths keep working after the wait-module extraction.
 use crate::wait::{RAW_TAIL_CAP, push_raw_tail};
+
+/// How long the phase change waits for output still queued when the child exits.
+/// On Windows end-of-file does not arrive while the session holds the PTY, so every exit waits this long.
+const FEEDER_DRAIN: Duration = Duration::from_millis(if cfg!(windows) { 250 } else { 2000 });
 pub use crate::wait::{WaitCondition, WaitDiagnostics, WaitHandle, WaitOutcome};
 
 /// Configuration for starting a session.
@@ -28,6 +32,15 @@ pub struct SessionConfig {
     pub timeout: Option<u64>,
     /// Keep server running after child exits.
     pub linger: bool,
+}
+
+/// Where a session is: its child running, its child exited with the server lingering, or the session over (the
+/// child is reaped and the server should stop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Running,
+    Exited,
+    Done,
 }
 
 /// Status of a PTY session.
@@ -57,7 +70,9 @@ pub struct PtySession {
     generation_tx: Weak<watch::Sender<u64>>,
     /// Last [`RAW_TAIL_CAP`] bytes of raw PTY output for wait-timeout diagnostics.
     raw_tail: Arc<std::sync::Mutex<VecDeque<u8>>>,
-    _shutdown_tx: Option<mpsc::Sender<()>>,
+    /// Stop request to the supervisor; dropped with the session, which also stops it.
+    shutdown_tx: Option<mpsc::Sender<()>>,
+    phase_rx: watch::Receiver<Phase>,
     /// Broadcast channel for real-time PTY output streaming (WebSocket).
     output_tx: broadcast::Sender<Vec<u8>>,
 }
@@ -70,17 +85,15 @@ impl PtySession {
 
         // Spawn the PTY process; keep the master half for resize, only the child half moves into the waiter task.
         let pty = PtyHandle::spawn(&config.pty).context("failed to spawn PTY")?;
-        let (master, mut child, mut reader, mut writer) = pty.into_parts();
+        let (master, child, mut reader, mut writer) = pty.into_parts();
         let pid = child.pid();
 
-        // Channel for terminal-generated PtyWrite responses.
-        let (pty_response_tx, mut pty_response_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-
-        // Channel for user-initiated writes (send_keys, send_bytes).
+        // Channel for user-initiated writes (send_keys, send_bytes) and terminal-generated PtyWrite responses.
         let (pty_write_tx, mut pty_write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
-        // Channel for PTY reader -> terminal feeder.
-        let (pty_read_tx, mut pty_read_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        // Channel for PTY reader -> terminal feeder. Bounded: a slow feeder makes the reader (and so the child) wait
+        // instead of queueing output without limit.
+        let (pty_read_tx, mut pty_read_rx) = mpsc::channel::<Vec<u8>>(64);
 
         // Broadcast channel for WebSocket streaming (capacity: 256 chunks).
         let (output_tx, _) = broadcast::channel::<Vec<u8>>(256);
@@ -93,17 +106,18 @@ impl PtySession {
         let raw_tail: Arc<std::sync::Mutex<VecDeque<u8>>> =
             Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(RAW_TAIL_CAP)));
 
-        // Shutdown signal.
-        let (shutdown_tx, _shutdown_rx) = mpsc::channel::<()>(1);
+        // Shutdown signal and lifecycle phase, both handled by the supervisor below.
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+        let (phase_tx, phase_rx) = watch::channel(Phase::Running);
 
         // Create the terminal.
-        let listener = SessionListener::new(pty_response_tx);
+        let listener = SessionListener::new(pty_write_tx.clone());
         let terminal = Arc::new(Mutex::new(Terminal::new(cols, rows, listener)));
         let alive = Arc::new(AtomicBool::new(true));
         let exit_code: Arc<std::sync::Mutex<Option<u32>>> = Arc::new(std::sync::Mutex::new(None));
 
         // --- PTY Reader Thread (blocking) ---
-        let alive_reader = alive.clone();
+        // Its EOF says nothing about the child: only the supervisor, after reaping it, marks the session not alive.
         std::thread::Builder::new()
             .name("pty-reader".into())
             .spawn(move || {
@@ -112,7 +126,7 @@ impl PtySession {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if pty_read_tx.send(buf[..n].to_vec()).is_err() {
+                            if pty_read_tx.blocking_send(buf[..n].to_vec()).is_err() {
                                 break;
                             }
                         }
@@ -124,38 +138,29 @@ impl PtySession {
                         }
                     }
                 }
-                alive_reader.store(false, Ordering::SeqCst);
             })
             .context("failed to spawn PTY reader thread")?;
 
-        // --- PTY Writer Task (async) ---
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    Some(bytes) = pty_write_rx.recv() => {
-                        if let Err(e) = std::io::Write::write_all(&mut writer, &bytes) {
-                            log::debug!("PTY write error: {e}");
-                            break;
-                        }
-                        let _ = std::io::Write::flush(&mut writer);
+        // --- PTY Writer Thread (blocking) ---
+        // A thread, not a tokio task: a child that stops reading blocks this write, never a runtime worker.
+        std::thread::Builder::new()
+            .name("pty-writer".into())
+            .spawn(move || {
+                while let Some(bytes) = pty_write_rx.blocking_recv() {
+                    if let Err(e) = std::io::Write::write_all(&mut writer, &bytes) {
+                        log::debug!("PTY write error: {e}");
+                        break;
                     }
-                    Some(bytes) = pty_response_rx.recv() => {
-                        if let Err(e) = std::io::Write::write_all(&mut writer, &bytes) {
-                            log::debug!("PTY response write error: {e}");
-                            break;
-                        }
-                        let _ = std::io::Write::flush(&mut writer);
-                    }
-                    else => break,
+                    let _ = std::io::Write::flush(&mut writer);
                 }
-            }
-        });
+            })
+            .context("failed to spawn PTY writer thread")?;
 
         // --- Terminal Feeder Task (async) ---
         let terminal_feeder = terminal.clone();
         let output_tx_feeder = output_tx.clone();
         let raw_tail_feeder = raw_tail.clone();
-        tokio::spawn(async move {
+        let feeder = tokio::spawn(async move {
             while let Some(bytes) = pty_read_rx.recv().await {
                 // Broadcast raw PTY output to all WebSocket subscribers.
                 // Ignore errors (no active subscribers is fine).
@@ -172,23 +177,63 @@ impl PtySession {
             }
         });
 
-        // --- Child Process Waiter ---
-        let alive_waiter = alive.clone();
-        let exit_code_waiter = exit_code.clone();
+        // --- Supervisor ---
+        // Reaps the child (recording its exit code) and ends the session on a stop request, a dropped session, the
+        // `timeout`, or the child's exit unless `linger` keeps the server up after it.
+        let alive_supervisor = alive.clone();
+        let exit_code_supervisor = exit_code.clone();
+        let timeout = config.timeout.map(Duration::from_secs);
+        let linger = config.linger;
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if !alive_waiter.load(Ordering::SeqCst) {
-                    break;
+            let reap = |child: &mut crate::pty::PtyChild| {
+                if let Ok(code) = child.wait() {
+                    *exit_code_supervisor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
                 }
-                if !child.is_alive() {
-                    if let Ok(code) = child.wait() {
-                        *exit_code_waiter.lock().unwrap() = Some(code);
+                alive_supervisor.store(false, Ordering::SeqCst);
+            };
+            let deadline = async {
+                match timeout {
+                    Some(t) => tokio::time::sleep(t).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(deadline);
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            let mut running = Some(child);
+            // Queued output is fed before the phase says the child is gone. Bounded: a grandchild can hold the PTY open
+            let mut feeder = Some(feeder);
+            let drain = async |feeder: &mut Option<tokio::task::JoinHandle<()>>| {
+                if let Some(feeder) = feeder.take() {
+                    let _ = tokio::time::timeout(FEEDER_DRAIN, feeder).await;
+                }
+            };
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.recv() => break,
+                    () = &mut deadline => break,
+                    _ = tick.tick(), if running.is_some() => {
+                        if let Some(child) = running.as_mut()
+                            && !child.is_alive()
+                        {
+                            reap(child);
+                            running = None;
+                            if !linger {
+                                break;
+                            }
+                            drain(&mut feeder).await;
+                            let _ = phase_tx.send(Phase::Exited);
+                        }
                     }
-                    alive_waiter.store(false, Ordering::SeqCst);
-                    break;
                 }
             }
+            if let Some(mut child) = running {
+                let _ = child.kill();
+                reap(&mut child);
+            }
+            drain(&mut feeder).await;
+            let _ = phase_tx.send(Phase::Done);
         });
 
         Ok(Self {
@@ -201,9 +246,16 @@ impl PtySession {
             generation_rx,
             generation_tx: generation_tx_weak,
             raw_tail,
-            _shutdown_tx: Some(shutdown_tx),
+            shutdown_tx: Some(shutdown_tx),
+            phase_rx,
             output_tx,
         })
+    }
+
+    /// Lets a test hold the grid so the output feeder stalls.
+    #[cfg(test)]
+    pub(crate) fn terminal_handle(&self) -> Arc<Mutex<Terminal>> {
+        self.terminal.clone()
     }
 
     /// Send keystrokes using vim notation (e.g. `"<C-c>"`, `"hello<CR>"`).
@@ -316,12 +368,25 @@ impl PtySession {
         self.wait_handle().wait_for(condition, timeout).await
     }
 
-    /// Stop the session.
+    /// Watch the session's [`Phase`]; it reaches [`Phase::Done`] once the session is over.
+    pub fn phase(&self) -> watch::Receiver<Phase> {
+        self.phase_rx.clone()
+    }
+
+    /// Stop the session: kill and reap the child, then end the session. Returns once that is done (or after 5 s).
     pub async fn stop(&mut self) -> Result<()> {
-        if let Some(tx) = self._shutdown_tx.take() {
+        if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(()).await;
         }
-        Ok(())
+        let mut phase = self.phase();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            phase.wait_for(|p| *p == Phase::Done),
+        )
+        .await
+        .context("the session did not stop within 5 s")?
+        .map(|_| ())
+        .context("the session supervisor is gone")
     }
 }
 
@@ -332,21 +397,84 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Start a session running `command` at 80x24.
-    pub(crate) async fn start_session(command: Vec<String>) -> PtySession {
-        PtySession::start(SessionConfig {
+    fn config(command: &[&str], timeout: Option<u64>, linger: bool) -> SessionConfig {
+        SessionConfig {
             pty: PtyConfig {
-                command,
+                command: command.iter().map(|c| (*c).to_owned()).collect(),
                 cols: 80,
                 rows: 24,
                 cwd: None,
                 env: HashMap::new(),
             },
-            timeout: None,
-            linger: false,
+            timeout,
+            linger,
+        }
+    }
+
+    /// Start a session running `command` at 80x24.
+    pub(crate) async fn start_session(command: Vec<String>) -> PtySession {
+        let command: Vec<&str> = command.iter().map(String::as_str).collect();
+        PtySession::start(config(&command, None, false))
+            .await
+            .expect("failed to start session")
+    }
+
+    async fn until_not_alive(session: &PtySession, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.is_alive() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The child is always reaped and its exit code recorded, even when its output closes first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exit_code_is_recorded_when_the_child_exits() {
+        let session = start_session(vec!["/bin/sh".into(), "-c".into(), "exit 3".into()]).await;
+        until_not_alive(&session, "the child never exited").await;
+        assert_eq!(session.status_basic().2, Some(3));
+    }
+
+    /// A child that never reads its stdin blocks only the writer thread, never the runtime.
+    #[tokio::test]
+    async fn a_child_that_never_reads_stdin_does_not_stall_the_runtime() {
+        let mut session = start_session(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "stty raw -echo; echo ready; exec sleep 30".into(),
+        ])
+        .await;
+        wait_for_screen(&session, |s| s.contains("ready")).await;
+        let other = tokio::spawn(async {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            session.send_bytes(&vec![b'x'; 8 << 20]).await.unwrap();
+            other.await.unwrap();
         })
         .await
-        .expect("failed to start session")
+        .expect("a blocked PTY write stalled the runtime");
+        session.stop().await.unwrap();
+    }
+
+    /// stop kills and reaps the child before it returns.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_kills_and_reaps_the_child() {
+        let mut session = start_session(vec!["/bin/sleep".into(), "30".into()]).await;
+        session.stop().await.unwrap();
+        assert!(!session.is_alive(), "stop left the child running");
+        assert!(session.status_basic().2.is_some());
+    }
+
+    /// The configured timeout ends the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn timeout_ends_the_session() {
+        let session = PtySession::start(config(&["/bin/sleep", "30"], Some(1), false))
+            .await
+            .unwrap();
+        until_not_alive(&session, "the timeout never ended the session").await;
     }
 
     /// Send `keys` then wait (bounded) for the child to exit, so the shell and
@@ -377,6 +505,27 @@ pub(crate) mod tests {
                 "timed out waiting for screen; last screen:\n{text}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Without linger the session is over when the child exits; with it the server stays up until stopped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn linger_keeps_the_session_after_the_child_exits() {
+        for (linger, expected) in [(true, Phase::Exited), (false, Phase::Done)] {
+            let mut session = PtySession::start(config(&["/bin/sh", "-c", "exit 0"], None, linger))
+                .await
+                .unwrap();
+            let mut phase = session.phase();
+            let reached = *tokio::time::timeout(
+                Duration::from_secs(10),
+                phase.wait_for(|p| *p != Phase::Running),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(reached, expected, "linger={linger}");
+            session.stop().await.unwrap();
+            assert_eq!(*session.phase().borrow(), Phase::Done);
         }
     }
 

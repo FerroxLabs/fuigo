@@ -124,4 +124,17 @@ function fetchFromPublicRegistry(home, spec, dest) {
     return {filename: packed.filename, path: file, integrity: got, bytes};
 }
 
+// `node pinned-npm.js dist-integrity <spec>` prints the registry's dist.integrity for `spec` through the
+// pinned public npm, or nothing when the registry gives no answer (the release workflow retries that).
+if (require.main === module && process.argv[2] === 'dist-integrity' && process.argv[3]) {
+    const {home, cleanup} = makeHome();
+    try {
+        process.stdout.write(publicNpm(home, ['view', process.argv[3], 'dist.integrity'], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit']}).trim());
+    } catch {
+        // no answer: print nothing
+    } finally {
+        cleanup();
+    }
+}
+
 module.exports = {REGISTRY, WIN32_SYSTEM_VARS, WIN32_PROFILE_VARS, pinnedFlags, pinnedEnv, makeHome, publicNpm, packedRecord, sha512Integrity, fetchFromPublicRegistry};

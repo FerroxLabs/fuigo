@@ -1,6 +1,6 @@
 //! Cache-aware byte budgeting for inline images on owned request histories.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use fuigo_sampling_types::{ApiBackend, ContentPart, ConversationItem};
 
@@ -94,7 +94,7 @@ fn serialized_json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     counter.0
 }
 
-fn inline_image_count(conversation: &[ConversationItem]) -> usize {
+pub(crate) fn inline_image_count(conversation: &[ConversationItem]) -> usize {
     conversation
         .iter()
         .map(|item| match item {
@@ -171,22 +171,83 @@ pub fn apply_image_budget(
     apply_image_budget_with_limits(items, trigger_bytes, reclaim_target_bytes)
 }
 
-/// Applies an explicit high-water trigger and low-water reclaim target.
+/// `FUIGO_MAX_REQUEST_IMAGES`: the most images one request may carry, for hosts that refuse by image count or cost.
+/// Unset, empty, zero or not a number means no limit by count.
+fn max_request_images() -> Option<NonZeroUsize> {
+    std::env::var("FUIGO_MAX_REQUEST_IMAGES")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// How many of the oldest images to drop so at most `max` remain.
+///
+/// The stored history keeps every image, so this is decided anew for each request. Dropping in fixed batches of half the
+/// limit makes the answer the same for several requests in a row; dropping one per new image would rewrite an earlier
+/// message, and lose the prompt cache, every time.
+///
+/// `newest` is how many of the images belong to the newest prompt (or come after it). The oldest go first, so a
+/// batch that would reach them is cut back to the exact excess: the pictures just sent stay while the limit allows.
+fn images_over_limit(images: usize, max: Option<NonZeroUsize>, newest: usize) -> usize {
+    let Some(max) = max.map(NonZeroUsize::get) else {
+        return 0;
+    };
+    let excess = images.saturating_sub(max);
+    let batch = max.div_ceil(2);
+    let batched = excess.div_ceil(batch) * batch;
+    if batched > images.saturating_sub(newest) {
+        excess
+    } else {
+        batched
+    }
+}
+
+/// Images in the newest prompt and after it.
+fn newest_image_count(conversation: &[ConversationItem]) -> usize {
+    let start = conversation
+        .iter()
+        .rposition(ConversationItem::starts_prompt_turn)
+        .unwrap_or(conversation.len());
+    inline_image_count(&conversation[start..])
+}
+
+/// Applies an explicit high-water trigger and low-water reclaim target, and the limit by image count.
 ///
 /// Callers that add request fields outside the conversation can subtract those
 /// serialized bytes from both limits before calling this function.
 #[must_use]
 pub fn apply_image_budget_with_limits(
+    items: Vec<ConversationItem>,
+    trigger_bytes: usize,
+    reclaim_target_bytes: usize,
+) -> BudgetedConversation {
+    apply_limits(
+        items,
+        trigger_bytes,
+        reclaim_target_bytes,
+        max_request_images(),
+    )
+}
+
+fn apply_limits(
     mut items: Vec<ConversationItem>,
     trigger_bytes: usize,
     reclaim_target_bytes: usize,
+    max_images: Option<NonZeroUsize>,
 ) -> BudgetedConversation {
     let body_bytes = conversation_body_bytes(&items);
     let inline_images = inline_image_count(&items);
     let needs_image_compaction = body_bytes >= trigger_bytes;
+    let over_limit = images_over_limit(inline_images, max_images, newest_image_count(&items));
+    let target_bytes = if needs_image_compaction {
+        reclaim_target_bytes
+    } else {
+        usize::MAX
+    };
     let mut evicted = 0;
-    if needs_image_compaction && body_bytes > reclaim_target_bytes {
-        evicted = evict_images_to_budget(&mut items, body_bytes, reclaim_target_bytes);
+    if over_limit > 0 || body_bytes > target_bytes {
+        evicted = evict_images_to_budget(&mut items, body_bytes, target_bytes, over_limit);
     }
     let body_bytes_after = if evicted == 0 {
         body_bytes
@@ -272,6 +333,7 @@ fn evict_images_to_budget(
     conversation: &mut [ConversationItem],
     current_bytes: usize,
     target_bytes: usize,
+    at_least: usize,
 ) -> usize {
     let placeholder = ContentPart::Text {
         text: std::sync::Arc::<str>::from(IMAGE_COMPACT_PLACEHOLDER),
@@ -312,7 +374,7 @@ fn evict_images_to_budget(
     let mut running = current_bytes;
     let mut evicted = 0;
     for (location, image_bytes) in images {
-        if running <= target_bytes {
+        if running <= target_bytes && evicted >= at_least {
             break;
         }
         match location {
@@ -673,6 +735,79 @@ mod tests {
         assert_eq!(
             serde_json::to_value(below_trigger.items).unwrap(),
             serde_json::to_value(history).unwrap()
+        );
+    }
+
+    /// Eight pictures in the first message with seven allowed: one goes, not a batch of four.
+    #[test]
+    fn image_count_limit_keeps_the_newest_message_whole_when_it_fits() {
+        let mut parts = vec![ContentPart::Text {
+            text: "look".into(),
+        }];
+        parts.extend((0..8).map(|n| ContentPart::Image {
+            url: format!("data:image/png;base64,{n}").into(),
+        }));
+        let items = vec![ConversationItem::user_with_parts(parts)];
+        let limited = apply_limits(items, usize::MAX, usize::MAX, NonZeroUsize::new(7));
+        assert_eq!(limited.outcome.evicted, 1);
+        assert_eq!(inline_image_count(&limited.items), 7);
+    }
+
+    #[test]
+    fn image_count_limit_drops_the_oldest_in_batches() {
+        let max = NonZeroUsize::new(7);
+        let kept: Vec<_> = (0..=16).map(|n| n - images_over_limit(n, max, 0)).collect();
+        assert_eq!(kept, [0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4]);
+        assert_eq!(images_over_limit(3, NonZeroUsize::new(1), 0), 2);
+        assert_eq!(images_over_limit(1000, None, 0), 0);
+
+        let items: Vec<_> = (0..9)
+            .map(|n| {
+                let mut item = ConversationItem::user(format!("photo {n}"));
+                if let ConversationItem::User(user) = &mut item {
+                    user.content.push(ContentPart::Image {
+                        url: format!("data:image/png;base64,{n}").into(),
+                    });
+                }
+                item
+            })
+            .collect();
+        let limited = apply_limits(items.clone(), usize::MAX, usize::MAX, max);
+        assert_eq!(limited.outcome.evicted, 4);
+        assert_eq!(inline_image_count(&limited.items), 5);
+        assert_eq!(inline_image_count(&limited.items[..4]), 0);
+        assert_eq!(
+            apply_limits(items, usize::MAX, usize::MAX, None)
+                .outcome
+                .evicted,
+            0
+        );
+    }
+
+    /// The runtime adds `User` items during a turn; they must not turn the pictures just sent into old ones.
+    #[test]
+    fn image_count_limit_keeps_the_prompt_whole_after_a_mid_turn_reminder() {
+        let photos = |from: usize, to: usize| {
+            let parts = (from..to).map(|n| ContentPart::Image {
+                url: format!("data:image/png;base64,{n}").into(),
+            });
+            ConversationItem::user_with_parts(parts.collect())
+        };
+        let mut items = vec![
+            photos(0, 2),
+            ConversationItem::assistant("seen"),
+            photos(2, 8),
+        ];
+        let max = NonZeroUsize::new(7);
+        let first = apply_limits(items.clone(), usize::MAX, usize::MAX, max);
+        items.push(ConversationItem::assistant("working"));
+        items.push(ConversationItem::system_reminder("a note"));
+        let later = apply_limits(items, usize::MAX, usize::MAX, max);
+        assert_eq!(later.outcome.evicted, 1);
+        assert_eq!(
+            serde_json::to_value(&later.items[..3]).unwrap(),
+            serde_json::to_value(&first.items).unwrap(),
+            "earlier messages stay as they were sent"
         );
     }
 }

@@ -323,6 +323,8 @@ fn a_worktree_made_from_a_repo_subfolder_reports_the_repo_root_as_its_source() {
 
 /// 51.11: empty folders are not unsaved work; a worktree whose only untracked content is empty folders is removable
 /// without `--force`.
+// Without a record Windows cannot say the folder is free.
+#[cfg(not(windows))]
 #[test]
 fn a_worktree_holding_only_empty_folders_is_removable_without_force() {
     fuigo_test_utils::require_git!();
@@ -515,7 +517,7 @@ fn a_submodule_folder_sees_the_sessions_of_the_same_submodule_in_the_superprojec
     assert!(!plain.iter().any(|c| c.contains("libs")), "{plain:?}");
 }
 
-/// F1/G (R-250 A): the printed clean-up command names copies by record id. Whatever stands in a copy's place, no other
+/// F1/G: the printed clean-up command names copies by record id. Whatever stands in a copy's place, no other
 /// folder is removed; a copy with a `.git` folder of its own can be removed; a missing one fails alone.
 #[cfg(unix)]
 #[test]

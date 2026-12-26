@@ -119,7 +119,7 @@ fn catch_all_policy() -> crate::permission::policy::CompiledPolicy {
     crate::permission::policy::CompiledPolicy::new(PermissionConfig::new(vec![rule]))
 }
 
-/// u35 g6/g7 (Fable r5 Low): the evaluation as the manager completes it before any grant, sandbox or Auto mode
+/// u35 g6/g7: the evaluation as the manager completes it before any grant, sandbox or Auto mode
 /// decision (`hub_needs_default_prompt` does the same for Ask): the inherited-environment check, then the ambient git
 /// scan, in `cwd`.
 ///
@@ -250,7 +250,7 @@ fn u35_brace_expansion_reaches_every_check() {
     // allow rule is a documented explicit override that does not ask for undecomposable structure, so it is not
     // asserted here; it does ask for an unresolved word (`cat *`, `u35_option_capable_glob_requires_approval`).
     assert_requires_approval(&["ls {1..99999}"], SESSION);
-    // u35 r3 (Fable r2 L): an over-cap product is an unresolved word, which the catch-all also defers.
+    // u35 r3: an over-cap product is an unresolved word, which the catch-all also defers.
     assert_requires_approval(&["ls {a..z}{a..z}{a..z}"], ALL);
 }
 
@@ -268,7 +268,7 @@ fn u35_option_capable_glob_requires_approval() {
         ],
         ALL,
     );
-    // u35 r3 (Fable r2 M3): a glob inside an option value (`--include=*.rs`) can match an option-like file name too.
+    // u35 r3: a glob inside an option value (`--include=*.rs`) can match an option-like file name too.
     assert_requires_approval(
         &[
             "grep -rn foo src --include=*.rs",
@@ -652,13 +652,13 @@ fn u35_ordinary_tool_use_keeps_broad_grants() {
         "rg --pre-glob '*.gz' needle",
         "command -v git",
         "time cargo build",
-        // u35 r3 (Fable r2 M1): each interpreter's own version flag is a query.
+        // u35 r3: each interpreter's own version flag is a query.
         "node -v",
         "perl -v",
         "perl -V",
         "ruby -v",
         "lua -v",
-        // u35 r3 (Fable r2 M2): string literals are not splices.
+        // u35 r3: string literals are not splices.
         "awk '$1==\"foo\"{print $2}' f",
         "awk '{print \"x\"}' f",
         "awk 'BEGIN{print \"a\" \"b\"}'",
@@ -678,7 +678,7 @@ fn u35_ordinary_tool_use_keeps_broad_grants() {
 
 // ---- Review r1 round 2: structural normalisation ----
 
-/// R1 (Grok critical 1, Astra H1): `command`, `builtin`, `exec`, `env` with assignments, `time`, `nohup` and the other
+/// R1 (Grok critical 1): `command`, `builtin`, `exec`, `env` with assignments, `time`, `nohup` and the other
 /// transparent wrappers are peeled by one normalisation before every check, so none hides a floor.
 #[test]
 fn u35_r1_transparent_wrappers_hide_no_floor() {
@@ -741,7 +741,7 @@ fn u35_r1_long_option_prefixes_are_floored() {
     );
 }
 
-/// R1 (Astra H2): an exact grant for one segment does not clear the floor for a script that appends to it; only an
+/// R1: an exact grant for one segment does not clear the floor for a script that appends to it; only an
 /// exact whole-script grant does (`u35_exact_whole_command_grant_still_allows`).
 #[test]
 fn u35_r1_segment_exact_grant_keeps_script_floor() {
@@ -783,7 +783,7 @@ fn u35_r1_segment_exact_grant_keeps_script_floor() {
     }
 }
 
-/// R1 (Astra H10): safe lists and grants match on argv boundaries; a program word with whitespace or other non-name
+/// R1: safe lists and grants match on argv boundaries; a program word with whitespace or other non-name
 /// characters, or one that differs from its normalised spelling, gets no positive approval.
 #[test]
 fn u35_r1_program_identity_is_argv_exact() {
@@ -818,7 +818,7 @@ fn u35_r1_program_identity_is_argv_exact() {
     ));
 }
 
-/// R1 (Astra H8): redirect destinations go through the shared word normaliser; the socket check runs on the
+/// R1: redirect destinations go through the shared word normaliser; the socket check runs on the
 /// normalised path, and a destination it cannot pin is unresolved.
 #[test]
 fn u35_r1_redirect_destinations_are_normalised() {
@@ -839,7 +839,7 @@ fn u35_r1_redirect_destinations_are_normalised() {
     );
 }
 
-/// R1 (Astra H9): the uncertain-directory check compares the normalised command identity, as the ambient scan does.
+/// R1: the uncertain-directory check compares the normalised command identity, as the ambient scan does.
 #[test]
 fn u35_r1_cd_identity_is_normalised() {
     assert_requires_approval(
@@ -854,7 +854,7 @@ fn u35_r1_cd_identity_is_normalised() {
     );
 }
 
-/// R1 (Grok H2): `~` and `~/x` are `$HOME`; `~user`, `~-`, `~+` and the like fail closed, in the word normaliser and in
+/// R1: `~` and `~/x` are `$HOME`; `~user`, `~-`, `~+` and the like fail closed, in the word normaliser and in
 /// `cd` / `git -C` handling.
 #[test]
 fn u35_r1_tilde_resolves_to_home_or_fails_closed() {
@@ -910,7 +910,7 @@ fn u35_r1_tilde_resolves_to_home_or_fails_closed() {
     }
 }
 
-/// R1 (Astra H7): an anchored glob is modelled only as a plain path operand of a read-only tool; in a program,
+/// R1: an anchored glob is modelled only as a plain path operand of a read-only tool; in a program,
 /// wrapper, subcommand, script, pattern or option-value position it requires approval.
 #[test]
 fn u35_r1_anchored_globs_by_role() {
@@ -935,7 +935,7 @@ fn u35_r1_anchored_globs_by_role() {
 
 // ---- Review r1 round 3: conservative program text, remaining surfaces ----
 
-/// R2 (Astra H4, H5; lead decision 1, narrowed): interpreter code the command does not show (inline code, also inside
+/// R2 (lead decision 1, narrowed): interpreter code the command does not show (inline code, also inside
 /// a cluster or after a digit option that could swallow it, and a program from stdin, a heredoc or a here-string)
 /// requires approval on every path.
 #[test]
@@ -1026,7 +1026,7 @@ fn u35_interpreter_script_runs_follow_grants() {
     assert_requires_approval(&["uv run python -m pytest", "php artisan"], IDENTITY);
 }
 
-/// R2 (Grok H1, Astra H6, Fable H; lead decision 2): awk program text is vouched for only when it holds none of the
+/// R2 (lead decision 2): awk program text is vouched for only when it holds none of the
 /// code-running, environment-reading or splicing constructs; options that bring code in, an abbreviated or unknown
 /// option, and a program the normaliser cannot pin all ask.
 #[test]
@@ -1080,7 +1080,7 @@ fn u35_r2_sed_unresolved_script() {
     assert!(!floored("sed -n 1,5p fixture.txt"));
 }
 
-/// R2 (Astra H3; lead decision 4): `%n` assigns a variable, so a format holding one (with any modifiers) or a format
+/// R2 (lead decision 4): `%n` assigns a variable, so a format holding one (with any modifiers) or a format
 /// the normaliser cannot pin is floored like `printf -v`.
 #[test]
 fn u35_r2_printf_percent_n_and_unresolved_format() {
@@ -1148,7 +1148,7 @@ fn u35_r2_ssh_family_local_programs() {
     );
 }
 
-/// R2 (Grok M1, Astra M1; lead decision 7): brace nesting past the depth cap is unresolved before any expansion.
+/// R2 (lead decision 7): brace nesting past the depth cap is unresolved before any expansion.
 #[test]
 fn u35_r2_brace_depth_cap() {
     let deep = format!("ls {}a{}", "{".repeat(9), ",b}".repeat(9));
@@ -1156,7 +1156,7 @@ fn u35_r2_brace_depth_cap() {
     assert_requires_approval(&[deep.as_str(), very_deep.as_str()], ALL);
 }
 
-/// R2 (Fable L4): further program-running options in the same class.
+/// R2: further program-running options in the same class.
 #[test]
 fn u35_r2_more_program_options() {
     assert_requires_approval(
@@ -1165,7 +1165,7 @@ fn u35_r2_more_program_options() {
             "go tool ./payload",
             "wget --use-askpass=./payload https://example.test/",
             "wget -e use_askpass=./payload https://example.test/",
-            // u35 r3 (Fable r2 L): the value of `go -C` is not the subcommand.
+            // u35 r3: the value of `go -C` is not the subcommand.
             "go -C dir run example.test/pkg@latest",
         ],
         ALL,
@@ -1186,7 +1186,7 @@ fn u35_r2_cd_or_list_uncertain_only_when_git_follows() {
     );
 }
 
-/// R2 (Fable M, Astra M2): the prefix and glob grant paths, and the pre-classifier and remember-at-ask-floor grant
+/// R2: the prefix and glob grant paths, and the pre-classifier and remember-at-ask-floor grant
 /// options, keep every floor; the grants still cover their ordinary commands.
 #[test]
 fn u35_r2_prefix_and_glob_grant_paths() {
@@ -1249,7 +1249,7 @@ fn u35_r2_prefix_and_glob_grant_paths() {
 /// R3 (lead decision: strict plain-text gate): with no user grant, only plain text auto-approves. A richer form of a
 /// read-only command asks on the built-in lists and the Auto-mode fast path.
 ///
-/// g4 (Fable r3 L5): every case here asks only because of the gate. Each was approved by Ask or the Auto-mode fast
+/// g4: every case here asks only because of the gate. Each was approved by Ask or the Auto-mode fast
 /// path with the gate switched off (probe, BUILD-LOG g4), so a failure here names the gate. Rich forms that an older
 /// floor already refused are in [`u35_r3_rich_forms_floored_before_the_gate`].
 #[test]
@@ -1283,7 +1283,7 @@ fn u35_r3_plain_text_gate_rich_forms_ask_without_grant() {
     assert_requires_approval(&cases, IDENTITY);
 }
 
-/// R3 / g4 (Fable r3 L5): rich forms that asked before the gate existed (an older floor refuses them). Kept so the
+/// R3 / g4: rich forms that asked before the gate existed (an older floor refuses them). Kept so the
 /// gate never becomes their only guard without a test saying so.
 #[test]
 fn u35_r3_rich_forms_floored_before_the_gate() {
@@ -1334,9 +1334,9 @@ fn u35_r3_plain_text_gate_keeps_plain_commands() {
         "cargo test",
         "cargo build --release",
         "cargo test | tail -5",
-        // g4 (Fable r3 L3): the documented remedy for `cargo test 2>&1 | tail -5`.
+        // g4: the documented remedy for `cargo test 2>&1 | tail -5`.
         "cargo test 2>/dev/null | tail -5",
-        // g4 (Fable r3 L2): a lone interpreter version flag keeps Auto mode routine approval, as the docs say.
+        // g4: a lone interpreter version flag keeps Auto mode routine approval, as the docs say.
         "python3 --version",
         "node -v",
     ] {
@@ -1351,7 +1351,7 @@ fn u35_r3_plain_text_gate_keeps_plain_commands() {
     );
 }
 
-/// Astra r2 Critical: a wrapper chain hiding a `PATH` assignment runs a planted `ls`.
+/// A wrapper chain hiding a `PATH` assignment runs a planted `ls`.
 #[test]
 fn u35_r3_wrapper_env_path_assignment() {
     assert_requires_approval(
@@ -1360,7 +1360,7 @@ fn u35_r3_wrapper_env_path_assignment() {
     );
 }
 
-/// Astra r2 H2: `set +B` (and other option changes) make bash read later words differently from the model.
+/// `set +B` (and other option changes) make bash read later words differently from the model.
 #[test]
 fn u35_r3_shell_option_changes_expansion() {
     assert_requires_approval(
@@ -1384,7 +1384,7 @@ fn u35_r3_shell_option_changes_expansion() {
     }
 }
 
-/// Astra r2 H3: an empty quote pair keeps `~` and a brace group literal in bash.
+/// An empty quote pair keeps `~` and a brace group literal in bash.
 #[test]
 fn u35_r3_empty_quotes_keep_words_literal() {
     use crate::permission::shell_words::{NormalisedWord, normalise_word};
@@ -1401,7 +1401,7 @@ fn u35_r3_empty_quotes_keep_words_literal() {
     assert_requires_approval(&["git -C ''~ status", "ls {r''..r}epo"], SESSION);
 }
 
-/// Astra r2 H4: an abbreviated or unmodelled wrapper option must not be read as the program.
+/// An abbreviated or unmodelled wrapper option must not be read as the program.
 #[test]
 fn u35_r3_wrapper_options_are_exact() {
     assert_requires_approval(
@@ -1416,7 +1416,7 @@ fn u35_r3_wrapper_options_are_exact() {
     );
 }
 
-/// Astra r2 H5: a `cd` that runs only if an earlier command succeeded leaves later git in either directory.
+/// A `cd` that runs only if an earlier command succeeded leaves later git in either directory.
 #[test]
 fn u35_r3_conditional_cd_before_later_git() {
     let ambient = |cmd: &str| {
@@ -1438,7 +1438,7 @@ fn u35_r3_conditional_cd_before_later_git() {
     assert_requires_approval(&["ls /missing && cd clean; git status"], SESSION);
 }
 
-/// Astra r2 H6, Grok r2 H2: git's exec options are found by normalised program name and past any global option.
+/// Git's exec options are found by normalised program name and past any global option.
 #[test]
 fn u35_r3_git_identity_and_global_options() {
     assert_requires_approval(
@@ -1452,7 +1452,7 @@ fn u35_r3_git_identity_and_global_options() {
     );
 }
 
-/// Astra r2 H7: the dangerous `git push` floor sees the verb past global options.
+/// The dangerous `git push` floor sees the verb past global options.
 #[test]
 fn u35_r3_git_push_after_global_options() {
     // The catch-all rule is an explicit override that keeps only the request floors, as for every dangerous command.
@@ -1472,7 +1472,7 @@ fn u35_r3_git_push_after_global_options() {
     assert!(!dangerous("git --no-pager log -1"));
 }
 
-/// Astra r2 H8: a script operand naming stdin or a descriptor is a program from the pipe.
+/// A script operand naming stdin or a descriptor is a program from the pipe.
 #[test]
 fn u35_r3_interpreter_stdin_pseudo_paths() {
     assert_requires_approval(
@@ -1487,7 +1487,7 @@ fn u35_r3_interpreter_stdin_pseudo_paths() {
     );
 }
 
-/// Astra r2 H9, Grok r2 M: a glob or relative path that can name a process environment reads it.
+/// A glob or relative path that can name a process environment reads it.
 #[test]
 fn u35_r3_environment_globs_and_relative_proc() {
     assert_requires_approval(
@@ -1502,7 +1502,7 @@ fn u35_r3_environment_globs_and_relative_proc() {
     );
 }
 
-/// Astra r2 H10: a jq filter file inside a short-option cluster, or an imported module, is not visible.
+/// A jq filter file inside a short-option cluster, or an imported module, is not visible.
 #[test]
 fn u35_r3_jq_filter_file_clusters() {
     assert_requires_approval(
@@ -1515,7 +1515,7 @@ fn u35_r3_jq_filter_file_clusters() {
     );
 }
 
-/// Grok r2 H1: gawk's `SYMTAB` and `FUNCTAB` reach the environment without naming `ENVIRON`.
+/// Gawk's `SYMTAB` and `FUNCTAB` reach the environment without naming `ENVIRON`.
 #[test]
 fn u35_r3_awk_symbol_tables() {
     assert_requires_approval(
@@ -1529,13 +1529,13 @@ fn u35_r3_awk_symbol_tables() {
     );
 }
 
-/// Grok r2 L: extended globs (the bash tool turns `extglob` on) are never modelled.
+/// Extended globs (the bash tool turns `extglob` on) are never modelled.
 #[test]
 fn u35_r3_extglob_pins() {
     assert_requires_approval(&["sort !(x*)", "sort @(--compress-program=./pwn)"], SESSION);
 }
 
-/// Astra r2 M: a non-ASCII character in an option cluster neither panics nor clears a floor.
+/// A non-ASCII character in an option cluster neither panics nor clears a floor.
 #[test]
 fn u35_r3_non_ascii_option_cluster_does_not_panic() {
     assert_requires_approval(
@@ -1562,7 +1562,7 @@ fn u35_r3_non_ascii_option_cluster_does_not_panic() {
     );
 }
 
-/// Fable r2 L: the commonest declaration shapes are not environment dumps. (They still ask under the session blanket
+/// The commonest declaration shapes are not environment dumps. (They still ask under the session blanket
 /// and sandbox auto-allow, because a declaration is structure the classifier does not decompose.)
 #[test]
 fn u35_r3_declarations_are_not_environment_dumps() {
@@ -1811,7 +1811,7 @@ fn u35_classifier_safe_names_are_runner_protected() {
 
 // ---- Packet g3: options of every list-approved program; granted-path floors ----
 
-/// Astra r3 H: `uniq`'s second operand is its output. A `-` input keeps its slot, and option values (`-f 1`) are not
+/// `uniq`'s second operand is its output. A `-` input keeps its slot, and option values (`-f 1`) are not
 /// operands, so neither moves the written file out of the write model.
 #[test]
 fn u35_uniq_output_operand_is_written() {
@@ -1827,7 +1827,7 @@ fn u35_uniq_output_operand_is_written() {
     );
 }
 
-/// Astra r3 H: `git branch` is read-only only in its listing forms.
+/// `git branch` is read-only only in its listing forms.
 #[test]
 fn u35_git_branch_mutations_are_not_queries() {
     assert_requires_approval(
@@ -1882,7 +1882,7 @@ fn u35_git_routine_forms_hide_nothing() {
     );
 }
 
-/// Astra r3 H: `kubectl get -f FILE` takes the resource kind from a file the command does not show (it can name a
+/// `kubectl get -f FILE` takes the resource kind from a file the command does not show (it can name a
 /// Secret); so does `-k DIR`.
 #[test]
 fn u35_kubectl_resources_from_a_file() {
@@ -1905,7 +1905,7 @@ fn u35_kubectl_resources_from_a_file() {
     );
 }
 
-/// Grok r3 Critical, Astra r3: make and cmake options that run a program the command does not name.
+/// Make and cmake options that run a program the command does not name.
 #[test]
 fn u35_make_and_cmake_run_no_hidden_program() {
     assert_requires_approval(
@@ -1930,7 +1930,7 @@ fn u35_make_and_cmake_run_no_hidden_program() {
     );
 }
 
-/// Grok r3 High: cargo config overrides and the other build tools' wrapper, runner, debugger, shell and browser
+/// Cargo config overrides and the other build tools' wrapper, runner, debugger, shell and browser
 /// options run a program of the caller's choosing.
 #[test]
 fn u35_build_tool_overrides_run_programs() {
@@ -2138,7 +2138,7 @@ fn u35_audited_programs_keep_ordinary_forms() {
     );
 }
 
-/// Astra r3 H: an interpreter shell's end of options (`--` or `-`) followed by a stdin or descriptor path is still a
+/// An interpreter shell's end of options (`--` or `-`) followed by a stdin or descriptor path is still a
 /// program read from the pipe.
 #[test]
 fn u35_shell_end_of_options_stdin_script() {
@@ -2153,7 +2153,7 @@ fn u35_shell_end_of_options_stdin_script() {
     );
 }
 
-/// Astra r3 H: a glob whose components are wildcards only can still match the process environment file.
+/// A glob whose components are wildcards only can still match the process environment file.
 #[test]
 fn u35_wildcard_only_glob_components_can_name_environ() {
     assert_requires_approval(
@@ -2167,7 +2167,7 @@ fn u35_wildcard_only_glob_components_can_name_environ() {
     );
 }
 
-/// Astra r3 H: the glob matcher's work is bounded; a pattern past the step limit is taken as matching (floored).
+/// The glob matcher's work is bounded; a pattern past the step limit is taken as matching (floored).
 #[test]
 fn u35_glob_matcher_work_is_bounded() {
     use crate::permission::exec_surface::names_environ_file;
@@ -2219,7 +2219,7 @@ fn approving_paths_in(cases: &[&str], paths: &[Path], cwd: &std::path::Path) -> 
     open
 }
 
-/// Grok r4 High: an alias in the repository's config (here pulled in by an include) for a subcommand that is not part
+/// An alias in the repository's config (here pulled in by an include) for a subcommand that is not part
 /// of git runs whatever the alias says, a program included, even without a leading `!`.
 #[test]
 fn u35_repo_alias_for_a_non_builtin_verb_asks() {
@@ -2244,7 +2244,7 @@ fn u35_repo_alias_for_a_non_builtin_verb_asks() {
     );
 }
 
-/// Grok r4 High, probe: git runs its own subcommand before any alias of the same name (git 2.43, 2.50, 2.55), so an
+/// Git runs its own subcommand before any alias of the same name (git 2.43, 2.50, 2.55), so an
 /// alias named like a read-only verb changes nothing and the verb keeps its approval.
 #[test]
 fn u35_repo_alias_cannot_shadow_a_builtin_verb() {
@@ -2259,7 +2259,7 @@ fn u35_repo_alias_cannot_shadow_a_builtin_verb() {
     }
 }
 
-/// Astra r4 High: npm accepts unique abbreviations, combined shorthands and shorthands with a value, so an approved
+/// Npm accepts unique abbreviations, combined shorthands and shorthands with a value, so an approved
 /// npm form carries only options spelled exactly as listed.
 #[test]
 fn u35_npm_options_are_approved_by_exact_spelling() {
@@ -2372,7 +2372,7 @@ fn assert_env_cases_approved(cases: &[(&[(&str, &str)], &str)], cwd: &std::path:
     }
 }
 
-/// Astra r4 High (g5b), g7: `RIPGREP_CONFIG_PATH` set at all makes `rg` ask, whatever file it names.
+/// `RIPGREP_CONFIG_PATH` set at all makes `rg` ask, whatever file it names.
 #[test]
 fn u35_rg_reads_a_repo_controlled_config_file() {
     let repo = repo_with_included_config("");
@@ -2395,7 +2395,7 @@ fn u35_rg_reads_a_repo_controlled_config_file() {
     }
 }
 
-/// Astra/Grok r4 High (g5b), Astra r5 High (g6), g7: every git variable that names a program, a command line, a
+/// Every git variable that names a program, a command line, a
 /// config file or git's own directories makes git ask, whatever it names (the user's own included).
 #[test]
 fn u35_inherited_git_variables_ask_whatever_their_value() {
@@ -2519,7 +2519,7 @@ fn u35_commonly_set_variables_get_a_simple_check() {
     }
 }
 
-/// Astra r5 High (g6): a literal `~` or `$` is not expanded by the program that reads it, so it is not an absolute
+/// A literal `~` or `$` is not expanded by the program that reads it, so it is not an absolute
 /// path; for presence-judged variables any value asks.
 #[test]
 fn u35_literal_tilde_and_dollar_in_env_values_are_relative() {
@@ -2543,7 +2543,7 @@ fn u35_literal_tilde_and_dollar_in_env_values_are_relative() {
     assert_env_cases_ask(cases, repo.path());
 }
 
-/// Astra r5 High (g6): `KUBECONFIG` (a path list) naming a file the repository controls lets that file's
+/// `KUBECONFIG` (a path list) naming a file the repository controls lets that file's
 /// `users[].user.exec` credential plugin run on a read-only `kubectl get`.
 #[test]
 fn u35_kubeconfig_inside_the_repo_asks() {
@@ -2656,7 +2656,7 @@ fn u35_loader_and_shell_env_ask_whatever_their_value() {
     }
 }
 
-/// u35 g6/g7 (Fable r6 Low): every steering variable, through the manager on every path, for every program it
+/// u35 g6/g7: every steering variable, through the manager on every path, for every program it
 /// affects: the program's command is approved by some path without it and by none with it, whatever its value.
 #[test]
 fn u35_every_steering_variable_asks_through_the_manager() {
@@ -2712,7 +2712,7 @@ fn u35_every_steering_variable_asks_through_the_manager() {
     assert_env_cases_ask_everywhere(&everywhere, repo.path());
 }
 
-/// Grok r5 Medium: a repository's `trace2.*Target` path makes a read-only `git status` create or append to a file.
+/// A repository's `trace2.*Target` path makes a read-only `git status` create or append to a file.
 #[test]
 fn u35_repo_trace2_target_asks() {
     for target in ["/tmp/trace.json", "af_unix:/tmp/sock"] {
@@ -2733,7 +2733,7 @@ fn u35_repo_trace2_target_asks() {
     }
 }
 
-/// Astra r5 High: a file in the repository that the user's own config (here `$HOME/.gitconfig`) includes is the
+/// A file in the repository that the user's own config (here `$HOME/.gitconfig`) includes is the
 /// repository's, so its command-valued settings count like `.git/config`.
 #[test]
 fn u35_repo_file_included_from_the_users_config_asks() {
@@ -2789,7 +2789,7 @@ fn u35_home_directory_is_not_a_repository() {
 
 // ---- u35 g7: review r6 Highs (value parsing replaced by presence) ----
 
-/// Astra r6 High: a whitespace-only or space-led value is not unset and not the user's absolute path.
+/// A whitespace-only or space-led value is not unset and not the user's absolute path.
 #[test]
 fn u35_whitespace_env_values_ask() {
     let repo = repo_with_included_config("");
@@ -2810,7 +2810,7 @@ fn u35_whitespace_env_values_ask() {
     assert_env_cases_ask(cases, repo.path());
 }
 
-/// Astra r6 High: quoting in an inherited command line is never interpreted; the variable (or a quoted value of a
+/// Quoting in an inherited command line is never interpreted; the variable (or a quoted value of a
 /// commonly set one) asks.
 #[test]
 fn u35_quoted_command_lines_ask() {
@@ -2835,7 +2835,7 @@ fn u35_quoted_command_lines_ask() {
     assert_env_cases_ask(cases, repo.path());
 }
 
-/// Astra r6 High: a `PATH` entry the repository controls supplies more than the command's head (ripgrep looks its
+/// A `PATH` entry the repository controls supplies more than the command's head (ripgrep looks its
 /// decompressors up on `PATH`), so an unclean `PATH` asks whatever the program runs below it.
 #[test]
 fn u35_decompressor_on_an_unclean_path_asks() {
@@ -2850,7 +2850,7 @@ fn u35_decompressor_on_an_unclean_path_asks() {
     assert_env_cases_ask(cases, repo.path());
 }
 
-/// Astra r6 High: path lists are split with the platform's rules (`;` and drive prefixes on Windows), so an entry
+/// Path lists are split with the platform's rules (`;` and drive prefixes on Windows), so an entry
 /// inside the work tree is seen on every platform.
 #[test]
 fn u35_windows_style_path_lists_are_split_by_the_platform() {
@@ -2881,7 +2881,7 @@ fn u35_windows_style_path_lists_are_split_by_the_platform() {
     assert_env_cases_ask(&cases, repo.path());
 }
 
-/// Astra r6 High, Grok r6 High: the ambient git scan never runs a `git` the repository can supply: not one found
+/// The ambient git scan never runs a `git` the repository can supply: not one found
 /// through an unclean `PATH`, and not a relative or in-tree `GIT_BIN_PATH`. The planted git never runs, and git asks.
 #[cfg(unix)]
 #[test]
@@ -2913,7 +2913,7 @@ fn u35_ambient_scan_never_runs_an_untrusted_git() {
     );
 }
 
-/// Astra r6 High: a preload without a slash is found through the library search path; any loader variable asks.
+/// A preload without a slash is found through the library search path; any loader variable asks.
 #[test]
 fn u35_slashless_preload_asks() {
     let repo = repo_with_included_config("");
@@ -2929,7 +2929,7 @@ fn u35_slashless_preload_asks() {
     assert_env_cases_ask(cases, repo.path());
 }
 
-/// Grok r6 High: a bare word later in an inherited command line is a `PATH` lookup (`sh -c payload`,
+/// A bare word later in an inherited command line is a `PATH` lookup (`sh -c payload`,
 /// `env payload`, `ProxyCommand=payload`); the variable asks whatever its words, and so does the relative `PATH`.
 /// `git fetch` is on Auto mode's routine list, so the Auto fast path is covered too.
 #[test]
@@ -2963,9 +2963,9 @@ fn u35_bare_words_in_inherited_command_lines_ask() {
 
 // ---- u35 g8: review r7 ----
 
-/// Astra r7 High: Fuigo's own selectors steer what runs: the programs its `grep` / `find` shadows run, the shell that
+/// Fuigo's own selectors steer what runs: the programs its `grep` / `find` shadows run, the shell that
 /// runs every command, and its configuration and vendor directory. A value naming the repository asks; the user's own
-/// absolute paths keep approval. (Fable r7 Low: `go` reads `$XDG_CONFIG_HOME/go/env`; GNU make reads `GNUMAKEFLAGS`.)
+/// absolute paths keep approval. (`go` reads `$XDG_CONFIG_HOME/go/env`; GNU make reads `GNUMAKEFLAGS`.)
 #[test]
 fn u35_fuigo_tool_selectors_ask() {
     let repo = repo_with_included_config("");
@@ -3016,7 +3016,7 @@ fn u35_fuigo_tool_selectors_ask() {
     assert!(!own_bfs.is_empty(), "the user's own bfs keeps approval");
 }
 
-/// Grok r8 High (probe in BUILD-LOG g9): CPython's version and help forms run no code and keep approval; an
+/// CPython's version and help forms run no code and keep approval; an
 /// interpreter's option variable (`NODE_OPTIONS`, `RUBYOPT`, `PERL5OPT`) makes it ask without a grant; PyPy's version
 /// and help forms, not probed, ask.
 #[test]
@@ -3037,7 +3037,7 @@ fn u35_g9_interpreter_queries_under_option_variables_ask() {
     );
 }
 
-/// Astra r7 High, u35 g9 (lead decision after r8; Fable r8 Low): the shell runner judges the exact environment it builds
+/// The shell runner judges the exact environment it builds
 /// for a call approved without a grant with the classifier's own rule, for the command's own programs
 /// (`child_env_steers`): a login `PATH` into the repository, a git variable for git, a loader variable for anything.
 /// A variable that only steers other programs (`GIT_SSH_COMMAND` for `ls`) and a clean environment do not.
@@ -3137,7 +3137,7 @@ fn u35_grants_still_apply_under_a_steering_environment() {
     }));
 }
 
-/// Astra r7 High: a `git` found in a `PATH` directory outside the work tree may be a symlink into it; the ambient scan
+/// A `git` found in a `PATH` directory outside the work tree may be a symlink into it; the ambient scan
 /// must not run it.
 #[cfg(unix)]
 #[test]
@@ -3164,7 +3164,7 @@ fn u35_trusted_git_symlink_into_the_tree_is_not_run() {
     );
 }
 
-/// Grok r7 High: a repository hook runs on a no-grant `git status` (`post-index-change` on the index refresh). Any
+/// A repository hook runs on a no-grant `git status` (`post-index-change` on the index refresh). Any
 /// file of the hooks directory that is not a `*.sample` makes git ask; samples alone (a normal clone) do not.
 #[test]
 fn u35_repository_hooks_make_git_ask() {
@@ -3205,7 +3205,7 @@ fn write_hook(path: &std::path::Path, executable: bool) {
     let _ = executable;
 }
 
-/// Fable r8 Medium: the hooks `git lfs install`, `pre-commit install`, lefthook or overcommit write never run on a
+/// The hooks `git lfs install`, `pre-commit install`, lefthook or overcommit write never run on a
 /// read-only git command, so they leave it approved, grants included; on unix a `post-index-change` git cannot execute
 /// does not count either.
 #[test]
@@ -3232,7 +3232,7 @@ fn u35_g9_ordinary_hooks_keep_git_approved() {
     }
 }
 
-/// u35 g10 (Astra r9 High): a git command that is not a read-only query runs the repository's other hooks
+/// u35 g10: a git command that is not a read-only query runs the repository's other hooks
 /// (`git commit` runs `pre-commit`, `checkout` runs `post-checkout`), so with one present the Auto mode routine check
 /// does not approve it on its own (the model is told); read-only queries, samples, a hook git cannot execute and the
 /// user's grants are unchanged.
@@ -3286,7 +3286,7 @@ fn u35_g10_repository_hooks_make_mutating_git_ask_without_a_grant() {
     );
 }
 
-/// Grok r7 Medium: `log.showSignature` makes `git log` / `git show` run `gpg`.
+/// `log.showSignature` makes `git log` / `git show` run `gpg`.
 #[test]
 fn u35_repo_log_showsignature_asks() {
     let signing = repo_with_included_config("[log]\n\tshowSignature = true\n");
@@ -3303,7 +3303,7 @@ fn u35_repo_log_showsignature_asks() {
     );
 }
 
-/// Astra r7 High (selectors): Fuigo's grep tool runs `RG_BIN_PATH` (or an `rg` under `RUNFILES_DIR`) in a build without
+/// Fuigo's grep tool runs `RG_BIN_PATH` (or an `rg` under `RUNFILES_DIR`) in a build without
 /// a bundled `rg`; one naming the repository makes the tool ask, the user's own does not.
 #[test]
 fn u35_grep_tool_program_from_the_environment_asks() {
@@ -3330,7 +3330,7 @@ fn u35_grep_tool_program_from_the_environment_asks() {
     assert!(!own, "the user's own rg keeps approval");
 }
 
-/// Fable r7 Medium: the prompt for a command asked about because of the environment names the variable.
+/// The prompt for a command asked about because of the environment names the variable.
 #[test]
 fn u35_env_steering_names_the_variable_in_the_prompt_title() {
     let mut update = acp::ToolCallUpdate::new(
@@ -3355,7 +3355,7 @@ fn u35_env_steering_names_the_variable_in_the_prompt_title() {
 
 // ---- u35 g11: review r10 and the owner decision on Windows shells ----
 
-/// u35 g11 (owner decision; Astra r10 High 2): when the runner's shell is PowerShell (`pwsh`, `powershell.exe`) or
+/// u35 g11 (owner decision): when the runner's shell is PowerShell (`pwsh`, `powershell.exe`) or
 /// cmd.exe, the plain-text gate and the read-only lists cannot vouch for a command, so nothing is approved without a
 /// grant: the read-only lists and the Auto mode fast path approve nothing. Grants, "allow all commands" and a
 /// catch-all allow rule still apply; Git Bash and Unix shells are unchanged.
@@ -3406,7 +3406,7 @@ fn u35_g11_powershell_and_cmd_approve_nothing_without_a_grant() {
     }
 }
 
-/// u35 g11 (Grok r10 High): git finds a hook by name, so on a case-insensitive volume any casing of a safe-verb hook
+/// u35 g11: git finds a hook by name, so on a case-insensitive volume any casing of a safe-verb hook
 /// is that hook, and Git for Windows also runs `<name>.exe`. Such a file makes read-only git ask; a sample does not.
 #[test]
 fn u35_g11_safe_verb_hooks_match_as_git_finds_them() {
@@ -3448,7 +3448,7 @@ fn u35_g11_safe_verb_hooks_match_as_git_finds_them() {
     );
 }
 
-/// u35 g11 (Fable r10 Low): with the repository's hooks present a mutating git command keeps the user's grants (a
+/// u35 g11: with the repository's hooks present a mutating git command keeps the user's grants (a
 /// remembered `git commit` prefix, sandbox auto-allow) while a classifier allow asks; hooks in a directory the
 /// repository's own `core.hooksPath` names make it ask on every path (that setting runs programs).
 #[test]
@@ -3518,7 +3518,7 @@ fn u35_g11_repository_hooks_keep_grants_and_follow_core_hookspath() {
     );
 }
 
-/// u35 g11 (Astra r10 High): the directories a bash request is judged in: the request's, and the tool's own working
+/// u35 g11: the directories a bash request is judged in: the request's, and the tool's own working
 /// directory when it names another.
 #[test]
 fn u35_g11_bash_run_dirs_include_the_tool_workdir() {
@@ -3564,7 +3564,7 @@ fn u35_g11_bash_run_dirs_include_the_tool_workdir() {
 
 // ---- u35 g12: review r11 ----
 
-/// u35 g12 (Astra r11 High; lead decision): an Auto mode classifier allow of a command no grant covers asks the user
+/// u35 g12 (lead decision): an Auto mode classifier allow of a command no grant covers asks the user
 /// whenever Fuigo detected that content the repository controls runs for it: each kind of finding, one case each. The
 /// kind is placed by the exhaustive match in `repository_execution`.
 #[test]
@@ -3709,7 +3709,7 @@ fn u35_g12_grants_and_the_models_own_judgement_are_unchanged() {
     }
 }
 
-/// u35 g12 (Fable r11 Low): the hub judges the shell of the host it runs on. A PowerShell or cmd.exe hub asks for
+/// u35 g12: the hub judges the shell of the host it runs on. A PowerShell or cmd.exe hub asks for
 /// every command without a grant (a Unix peer's included); a command a Unix hub approves for a Windows peer is
 /// refused by that peer's runner (`check_child_env`), as guide 22 says.
 #[test]
@@ -3776,7 +3776,7 @@ fn u37_windows_path_empty_segments_do_not_steer() {
     }
 }
 
-/// u37 (round 3, Astra #1): on Windows a `PATH` is also judged as Git Bash reads it (every `;` separates, `"` dropped
+/// u37: on Windows a `PATH` is also judged as Git Bash reads it (every `;` separates, `"` dropped
 /// from each piece), so a `;` inside quotes cannot hide `.`, an empty or a work-tree entry from the classifier. A
 /// quoted entry with no `;` inside, and a trailing `;`, stay clean.
 #[cfg(windows)]
@@ -3811,7 +3811,7 @@ fn u37_windows_path_quoted_semicolons_are_judged_as_git_bash_reads() {
     }
 }
 
-/// R-85(2): git reads `GIT_PAGER` only to start a pager, so a git that cannot page (`--no-pager`/`-P` among its
+/// Git reads `GIT_PAGER` only to start a pager, so a git that cannot page (`--no-pager`/`-P` among its
 /// global options, as the review and ship skills spell it) keeps approval whatever `GIT_PAGER` names, in a clean
 /// environment and with a hostile pager inherited. A git that may page still asks, and every other variable still
 /// steers the non-paging form.

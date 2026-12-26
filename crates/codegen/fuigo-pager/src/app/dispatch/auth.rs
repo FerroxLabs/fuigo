@@ -7,7 +7,7 @@ use super::session::lifecycle::{clear_startup_actions, drain_startup_actions};
 use crate::app::actions::{Action, Effect};
 use crate::app::agent::AgentId;
 use crate::app::agent_view::AgentView;
-use crate::app::app_view::{ActiveView, AppView, AuthMode, AuthState, CancelledSignIn};
+use crate::app::app_view::{ActiveView, AppView, AuthMode, AuthState, CancelledSignIn, SignInKind};
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
 
@@ -19,6 +19,9 @@ use crate::scrollback::blocks::SessionEvent;
 pub(super) fn dispatch_logout(app: &mut AppView) -> Vec<Effect> {
     supersede_subscription_sign_ins();
     let mut effects = stop_cancelled_sign_in(app);
+    if signing_out_asks_flux() {
+        app.show_toast(SIGNING_OUT_OF_FLUX);
+    }
     effects.push(Effect::Logout);
     effects
 }
@@ -111,8 +114,11 @@ fn stop_cancelled_sign_in(app: &mut AppView) -> Vec<Effect> {
     let (request_seq, provider) = (left.request_seq, left.provider);
     let abort = left.abort.clone();
     drop(left);
-    if provider.is_none() {
-        return vec![Effect::CancelAuth { request_seq }];
+    match provider {
+        SignInKind::Shell => return vec![Effect::CancelAuth { request_seq }],
+        // Its port is its own (any free one): nothing to wait for, and nothing for the shell to cancel.
+        SignInKind::Flux => return vec![],
+        SignInKind::Subscription(_) => {}
     }
     // The callback port is fixed and comes free when a runtime worker drops the task: let that happen, briefly, or the
     // next sign-in can find the port taken
@@ -323,7 +329,7 @@ pub(super) fn dispatch_cancel_login(app: &mut AppView) -> Vec<Effect> {
     app.set_auth_state(AuthState::Done);
     app.picker_modal = false;
     app.picker_page = crate::app::pending_menu::PickerPage::Main;
-    app.subscription_signin = None;
+    app.subscription_signin = SignInKind::Shell;
     app.auth_show_raw_url = false;
     app.auth_code_input.reset();
     restore_auth_return_view(app, return_view);
@@ -360,7 +366,7 @@ pub(super) fn dispatch_open_sign_in_picker(app: &mut AppView) -> Vec<Effect> {
     app.refresh_sign_in_status();
     app.picker_modal = true;
     app.picker_page = crate::app::pending_menu::PickerPage::Main;
-    app.subscription_signin = None;
+    app.subscription_signin = SignInKind::Shell;
     app.sign_in_notice = None;
     app.welcome_menu_index = None;
     app.welcome_prompt_focused = false;
@@ -379,7 +385,7 @@ pub(super) fn dispatch_cancel_picker(app: &mut AppView) -> Vec<Effect> {
     app.next_auth_request_seq += 1;
     app.picker_modal = false;
     app.picker_page = crate::app::pending_menu::PickerPage::Main;
-    app.subscription_signin = None;
+    app.subscription_signin = SignInKind::Shell;
     app.auth_show_raw_url = false;
     app.auth_code_input.reset();
     app.set_auth_state(AuthState::Done);
@@ -405,7 +411,7 @@ pub(super) fn dispatch_sign_in_subscription(
     app.next_auth_request_seq += 1;
     app.auth_code_input.reset();
     app.sign_in_notice = None;
-    app.subscription_signin = Some(provider);
+    app.subscription_signin = SignInKind::Subscription(provider);
     app.set_auth_state(AuthState::Authenticating {
         request_seq,
         handle: None,
@@ -432,7 +438,18 @@ pub(super) fn dispatch_cancel_sign_in(app: &mut AppView) -> Vec<Effect> {
     } = &mut app.auth_state
         && let Some(abort) = handle.take()
     {
-        crate::app::effects::subscription_signin::hide(*request_seq);
+        if app.subscription_signin == SignInKind::Flux {
+            // Nothing is signed in yet (the first-run picker): an approval later has nothing to replace.
+            let nothing_in_use = !app.picker_modal
+                && matches!(
+                    app.sign_in_status.flux,
+                    fuigo_shell::auth::provider_status::FluxState::NotSet
+                )
+                && app.sign_in_status.subscriptions.is_empty();
+            crate::app::effects::flux_signin::hide(*request_seq, nothing_in_use);
+        } else {
+            crate::app::effects::subscription_signin::hide(*request_seq);
+        }
         app.cancelled_sign_in = Some(CancelledSignIn {
             request_seq: *request_seq,
             provider: app.subscription_signin,
@@ -442,7 +459,7 @@ pub(super) fn dispatch_cancel_sign_in(app: &mut AppView) -> Vec<Effect> {
     // The URL poll only: the attempt itself was kept above
     abort_prior_auth(app);
     app.next_auth_request_seq += 1;
-    app.subscription_signin = None;
+    app.subscription_signin = SignInKind::Shell;
     app.auth_show_raw_url = false;
     app.auth_code_input.reset();
     app.set_auth_state(AuthState::Pending { error: None });
@@ -619,6 +636,11 @@ pub(super) fn dispatch_submit_api_key(app: &mut AppView, key: String) -> Vec<Eff
     if key.is_empty() {
         return vec![];
     }
+    if app.subscription_signin == SignInKind::Flux {
+        // The pasted key wins: the browser attempt stops, and a key it already minted is not saved.
+        crate::app::effects::flux_signin::mark_pasted(request_seq);
+        abort_prior_auth(app);
+    }
     vec![Effect::SubmitApiKey {
         request_seq,
         key: crate::app::actions::SecretKey(key),
@@ -632,7 +654,7 @@ pub(super) fn dispatch_submit_auth_code(app: &mut AppView, code: String) -> Vec<
         _ => return vec![],
     };
 
-    if app.subscription_signin.is_some() {
+    if matches!(app.subscription_signin, SignInKind::Subscription(_)) {
         return vec![Effect::SubscriptionCode {
             request_seq,
             code: crate::app::actions::SecretKey(code),
@@ -653,9 +675,31 @@ fn finish_cancelled_sign_in(
     meta: Option<serde_json::Value>,
 ) -> Vec<Effect> {
     let (request_seq, provider) = (left.request_seq, left.provider);
-    let label = provider.map_or("your account", |p| p.label());
+    let label = match provider {
+        SignInKind::Subscription(p) => p.label(),
+        SignInKind::Shell | SignInKind::Flux => "your account",
+    };
     let at_picker = matches!(app.auth_state, AuthState::Pending { .. })
         && app.picker_page != crate::app::pending_menu::PickerPage::PickModel;
+    // A hidden Flux attempt only authenticates when nothing else was in use, and has done so already.
+    if provider == SignInKind::Flux {
+        let effects = if at_picker {
+            app.subscription_signin = SignInKind::Flux;
+            app.set_auth_state(AuthState::Authenticating {
+                request_seq,
+                handle: None,
+                auth_url: None,
+                mode: AuthMode::ApiKey,
+            });
+            handle_auth_complete(app, request_seq, meta)
+        } else {
+            app.refresh_sign_in_status();
+            vec![]
+        };
+        app.sign_in_notice = Some(format!("Signed in to {}.", flux_account(app)));
+        show_notice_off_welcome(app);
+        return effects;
+    }
     let effects = if at_picker {
         app.subscription_signin = provider;
         app.set_auth_state(AuthState::Authenticating {
@@ -664,7 +708,7 @@ fn finish_cancelled_sign_in(
             auth_url: None,
             mode: AuthMode::Pending,
         });
-        if provider.is_some() {
+        if provider != SignInKind::Shell {
             return vec![Effect::Authenticate {
                 request_seq,
                 method_id: agent_client_protocol::AuthMethodId::new(
@@ -677,7 +721,7 @@ fn finish_cancelled_sign_in(
         let effects = handle_auth_complete(app, request_seq, meta);
         app.sign_in_notice = Some(format!("Signed in to {label}."));
         effects
-    } else if provider.is_none() {
+    } else if provider == SignInKind::Shell {
         apply_auth_meta_value(app, meta.as_ref());
         app.refresh_sign_in_status();
         let account = app.account_email.as_deref().unwrap_or(label);
@@ -696,13 +740,169 @@ fn finish_cancelled_sign_in(
         ));
         vec![]
     };
-    // The notice line is on the welcome screen only
+    show_notice_off_welcome(app);
+    effects
+}
+
+/// The notice line is on the welcome screen only: anywhere else it is a toast.
+fn show_notice_off_welcome(app: &mut AppView) {
     if !matches!(app.active_view, ActiveView::Welcome)
         && let Some(notice) = app.sign_in_notice.clone()
     {
         app.show_toast(&notice);
     }
+}
+
+/// "Flux account ••••1234" (or "key ••••1234" off Flux Router's own API), from the key on disk.
+fn flux_account(app: &mut AppView) -> String {
+    use fuigo_shell::auth::provider_status::FluxState;
+    app.refresh_sign_in_status();
+    let masked = match &app.sign_in_status.flux {
+        FluxState::Saved { masked } | FluxState::Env { masked, .. } => masked.clone(),
+        FluxState::NotSet => String::new(),
+    };
+    let what = if app.sign_in_status.flux_operated {
+        "Flux account"
+    } else {
+        "key"
+    };
+    format!("{what} {masked}").trim_end().to_string()
+}
+
+/// The Flux variable in the environment, if one is set: it outranks a saved key at every start.
+fn flux_env_var() -> Option<&'static str> {
+    fuigo_shell::agent::key_discovery::discover_appliable()
+        .first()
+        .map(|d| d.env_var)
+}
+
+/// Start the Flux Router browser sign-in. A hidden attempt still waiting for the browser is shown
+/// again instead, so choosing Flux twice never mints two keys.
+pub(super) fn dispatch_sign_in_flux(app: &mut AppView) -> Vec<Effect> {
+    if !matches!(app.active_view, ActiveView::Welcome) {
+        app.auth_return_view = Some(app.active_view);
+        show_welcome(app);
+    }
+    abort_prior_auth(app);
+    app.auth_code_input.reset();
+    app.sign_in_notice = None;
+    if let Some(left) = app
+        .cancelled_sign_in
+        .take_if(|left| left.provider == SignInKind::Flux && !left.abort.is_finished())
+    {
+        // Keep the attempt running: dropping `left` would abort it.
+        let left = std::mem::ManuallyDrop::new(left);
+        let request_seq = left.request_seq;
+        crate::app::effects::flux_signin::unhide(request_seq);
+        app.subscription_signin = SignInKind::Flux;
+        app.set_auth_state(AuthState::Authenticating {
+            request_seq,
+            handle: Some(left.abort.clone()),
+            auth_url: crate::app::effects::flux_signin::published_url(request_seq),
+            mode: AuthMode::ApiKey,
+        });
+        return vec![];
+    }
+    let mut effects = stop_cancelled_sign_in(app);
+    let request_seq = app.next_auth_request_seq;
+    app.next_auth_request_seq += 1;
+    app.subscription_signin = SignInKind::Flux;
+    app.set_auth_state(AuthState::Authenticating {
+        request_seq,
+        handle: None,
+        auth_url: None,
+        mode: AuthMode::ApiKey,
+    });
+    effects.extend([
+        Effect::FluxSignIn { request_seq },
+        Effect::PollSubscriptionUrl { request_seq },
+    ]);
     effects
+}
+
+/// Remove the saved Flux key (`/login`).
+pub(super) fn dispatch_sign_out_flux(app: &mut AppView) -> Vec<Effect> {
+    let mut effects = stop_cancelled_sign_in(app);
+    if signing_out_asks_flux() {
+        app.sign_in_notice = Some(SIGNING_OUT_OF_FLUX.to_string());
+    }
+    effects.push(Effect::FluxSignOut);
+    effects
+}
+
+const SIGNING_OUT_OF_FLUX: &str = "Signing out of Flux Router\u{2026}";
+
+/// A browser-minted key is revoked at Flux first, which can take a while: say so.
+fn signing_out_asks_flux() -> bool {
+    fuigo_dirs::resolve_fuigo_home()
+        .is_some_and(|home| fuigo_shell::auth::flux_signin::has_browser_key(&home))
+}
+
+/// A key from the browser was saved but not applied: a credential was in use, or the agent could not
+/// take it. The running session keeps what it has.
+pub(super) fn handle_flux_stored(app: &mut AppView, request_seq: u64) -> Vec<Effect> {
+    if let Some(left) = app
+        .cancelled_sign_in
+        .take_if(|left| left.request_seq == request_seq)
+    {
+        drop(left);
+    } else if matches!(&app.auth_state, AuthState::Authenticating { request_seq: seq, .. } if *seq == request_seq)
+    {
+        app.subscription_signin = SignInKind::Shell;
+        app.auth_code_input.reset();
+        app.set_auth_state(AuthState::Pending { error: None });
+    } else {
+        return vec![];
+    }
+    let mut notice = format!(
+        "Signed in to {}. Restart Fuigo to use it.",
+        flux_account(app)
+    );
+    if let Some(var) = flux_env_var() {
+        notice.push_str(&format!(" {var} in your environment stays in use."));
+    }
+    app.sign_in_notice = Some(notice);
+    show_notice_off_welcome(app);
+    vec![]
+}
+
+/// The saved Flux key is gone (or could not be removed). The `/login` modal stays open.
+pub(super) fn handle_flux_signed_out(app: &mut AppView, error: Option<String>) -> Vec<Effect> {
+    app.refresh_sign_in_status();
+    // Only a browser key is asked about at Flux, and it is still saved when that failed.
+    let still_signed_in = error.is_some() && signing_out_asks_flux();
+    let notice = match error {
+        Some(e) => format!("Could not remove the saved key: {e}"),
+        None if app.sign_in_status.flux_operated => format!(
+            "Removed your Flux key from this machine. The key stays valid until you delete it on the Keys page ({}).",
+            fuigo_shell::auth::flux_signin::FLUX_KEYS_PAGE
+        ),
+        None => "Removed the saved key from this machine.".to_string(),
+    };
+    show_signed_out_notice(app, notice);
+    if still_signed_in {
+        // The modal may have been closed while Flux was asked.
+        show_notice_off_welcome(app);
+    }
+    vec![]
+}
+
+/// Flux answered the sign-out of a browser-minted key.
+pub(super) fn handle_flux_revoked(
+    app: &mut AppView,
+    outcome: fuigo_shell::auth::flux_signin::SignedOut,
+) {
+    app.refresh_sign_in_status();
+    show_signed_out_notice(app, outcome.message().to_string());
+    // The modal may have been closed while Flux was asked.
+    show_notice_off_welcome(app);
+}
+
+fn show_signed_out_notice(app: &mut AppView, mut notice: String) {
+    if let Some(var) = flux_env_var() {
+        notice.push_str(&format!(" {var} in your environment is still in use."));
+    }
+    app.sign_in_notice = Some(notice);
 }
 
 /// Apply the account details a completed login returned.
@@ -740,7 +940,7 @@ pub(super) fn handle_auth_complete(
         app.picker_modal = false;
         app.picker_page = crate::app::pending_menu::PickerPage::Main;
         app.refresh_sign_in_status();
-        if let Some(provider) = app.subscription_signin.take() {
+        if let SignInKind::Subscription(provider) = std::mem::take(&mut app.subscription_signin) {
             let explicit = fuigo_shell::config::load_agent_config_disk_only()
                 .ok()
                 .and_then(|config| config.models.default);
@@ -842,6 +1042,11 @@ pub(super) fn handle_auth_url_ready(
         && *current_seq == request_seq
     {
         *current_url = auth_url;
+        // The Flux screen stays the key screen: Enter always submits a pasted key.
+        if app.subscription_signin == SignInKind::Flux {
+            app.invalidate_welcome_input();
+            return vec![];
+        }
         // Prefer `mode`; fall back to `external` for older agents
         // An old-agent device login lands on Loopback (harmless paste box; the background poll still completes)
         *current_mode = match mode.as_deref() {

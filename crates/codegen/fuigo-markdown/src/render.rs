@@ -3065,7 +3065,7 @@ mod entity_tests {
         }
     }
 
-    /// R-102: a reference link's destination is decoded by pulldown, so `&#27;` there must take the same refusal as prose:
+    /// A reference link's destination is decoded by pulldown, so `&#27;` there must take the same refusal as prose:
     /// no raw ESC, BEL or line feed reaches a span, a click target or the copied text.
     #[test]
     fn r102_reference_link_control_entities_are_not_injected() {
@@ -3097,7 +3097,7 @@ mod entity_tests {
         }
     }
 
-    /// R-107: table cells and inline links take the same refusal as prose and reference links. A decoded control
+    /// Table cells and inline links take the same refusal as prose and reference links. A decoded control
     /// entity in cell text, a cell link or an inline link reaches no line, copied cell or click target.
     #[test]
     fn r107_table_cell_and_inline_link_control_entities_are_not_injected() {

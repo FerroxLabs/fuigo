@@ -285,7 +285,7 @@
         }
     }
 
-    /// R-102: a child view's `TurnCompleted` footer carries the child's token count, like every parent turn row.
+    /// A child view's `TurnCompleted` footer carries the child's token count, like every parent turn row.
     #[test]
     fn r102_child_view_footer_carries_tokens() {
         let mut app = make_app_with_agent("sess-1");
@@ -716,7 +716,7 @@
         assert_eq!(agent.last_seen_event_id.as_deref(), Some("sess-parent-2"));
     }
 
-    /// R-259: a subagent that cannot run the model set for it says so on its own session; the main view shows it.
+    /// A subagent that cannot run the model set for it says so on its own session; the main view shows it.
     #[test]
     fn a_subagents_unused_model_is_said_in_the_main_view() {
         let mut app = make_app_with_agent("sess-parent");

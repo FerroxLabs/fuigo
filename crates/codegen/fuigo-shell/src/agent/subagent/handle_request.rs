@@ -39,6 +39,40 @@ const _: () = assert!(
 pub(super) const CHILD_ACTOR_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// One bounded query against a child-session actor, degrading to `fallback`
 /// when the actor never answers.
+/// Context a `SubagentStart` hook returned, handed from the parent's hook dispatch to the child before its first turn.
+/// A dropped sender means "no context".
+type StartContextSlots = std::sync::Mutex<
+    std::collections::HashMap<
+        (String, String),
+        oneshot::Sender<Vec<fuigo_sampling_types::ConversationItem>>,
+    >,
+>;
+static START_CONTEXT: std::sync::LazyLock<StartContextSlots> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn expect_start_context(
+    parent_session_id: &str,
+    subagent_id: &str,
+) -> oneshot::Receiver<Vec<fuigo_sampling_types::ConversationItem>> {
+    let (tx, rx) = oneshot::channel();
+    START_CONTEXT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((parent_session_id.to_string(), subagent_id.to_string()), tx);
+    rx
+}
+
+/// The parent's side: takes the child's slot (the child stops waiting when this is dropped unsent).
+pub(crate) fn take_start_context(
+    parent_session_id: &str,
+    subagent_id: &str,
+) -> Option<oneshot::Sender<Vec<fuigo_sampling_types::ConversationItem>>> {
+    START_CONTEXT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(parent_session_id.to_string(), subagent_id.to_string()))
+}
+
 pub(super) async fn child_actor_query<T>(
     what: &'static str,
     query: impl std::future::Future<Output = T>,
@@ -266,6 +300,10 @@ pub(super) fn create_isolated_worktree(
     result
 }
 
+/// Heads the result of a subagent that was to have its own worktree and ran in the shared folder instead.
+pub(super) const SHARED_FOLDER_NOTE: &str = "[This subagent did not get its own worktree, so it worked in the shared \
+     folder. Any edits it made are there.]";
+
 /// The subagent's clean failure for a typed worktree abort; `None` keeps the shared-workspace fallback.
 pub(super) fn isolated_worktree_abort_message(e: &anyhow::Error) -> Option<String> {
     fuigo_fast_worktree::is_copy_abort(e).then(|| {
@@ -326,7 +364,7 @@ pub(super) fn child_may_nest(
 ) -> bool {
     child_depth < max_depth && !owner.is_internal()
 }
-/// F1/E (R-3): spawns charged to each nested spawner. Keyed on `spawned_by`, since the coordinator reparents a nested
+/// F1/E: spawns charged to each nested spawner. Keyed on `spawned_by`, since the coordinator reparents a nested
 /// spawn to the root. shortcut: entries live until the process exits (one short id per nested spawner, and only under
 /// `max_depth >= 2`); move the count onto the spawner's session state if long-lived nested sessions ever matter.
 static NESTED_SPAWNS: std::sync::LazyLock<
@@ -564,16 +602,13 @@ pub(crate) async fn run_shell_child(
             return child_run_output(failure_result(&request, &msg), completion_data, None);
         }
     }
-    let cwd = ctx
-        .parent_session_info
-        .as_ref()
-        .map(|i| std::path::Path::new(&i.cwd));
+    let cwd = ctx.parent_session_info.as_ref().map(|i| i.cwd_path());
     let mut effective_runtime = fuigo_subagent_resolution::resolve_runtime_config(
         &request.subagent_type,
         &request.runtime_overrides,
         &ctx.subagent_roles,
         &ctx.subagent_personas,
-        cwd,
+        cwd.as_deref(),
         &definition,
     );
     let prompt = request.prompt.clone();
@@ -747,11 +782,15 @@ pub(crate) async fn run_shell_child(
     } else {
         None
     };
-    // R-18 (d): set only when this request's builder ran against a destination that did not exist yet.
+    // Set only when this request's builder ran against a destination that did not exist yet.
     let mut created_into_absent_dest = false;
-    // R-92(A): when a worktree is copied for this child below, the copy time its project files are judged from.
+    // When a worktree is copied for this child below, the copy time its project files are judged from.
     let mut worktree_copied_at: Option<std::time::SystemTime> = None;
     let isolated = effective_runtime.isolation != fuigo_tool_types::SubagentIsolationMode::None;
+    let wanted_worktree = isolated
+        || resume_source
+            .as_ref()
+            .is_some_and(|source| source.worktree_path.is_some());
     let worktree_path = if let Some(ref source) = resume_source {
         if effective_runtime.isolation != fuigo_tool_types::SubagentIsolationMode::None
             && source.worktree_path.is_none()
@@ -771,17 +810,21 @@ pub(crate) async fn run_shell_child(
         match source.worktree_path.as_deref() {
             None => None,
             Some(dest) => {
-                let owner =
-                    match crate::session::worktree::open_db().and_then(|db| db.hook_path(dest)) {
-                        Ok(owner) => owner,
-                        Err(e) => {
-                            return child_run_output(
-                                failure_result(&request, &e.to_string()),
-                                completion_data,
-                                None,
-                            );
-                        }
-                    };
+                let checked = dest.to_path_buf();
+                let owner = match crate::session::worktree::on_agent_pool(move || {
+                    crate::session::worktree::open_db()?.hook_path(&checked)
+                })
+                .await
+                {
+                    Ok(owner) => owner,
+                    Err(e) => {
+                        return child_run_output(
+                            failure_result(&request, &e.to_string()),
+                            completion_data,
+                            None,
+                        );
+                    }
+                };
                 hook_owned |= owner.is_some();
                 let action = if hook_owned {
                     if !owner
@@ -801,6 +844,21 @@ pub(crate) async fn run_shell_child(
                 } else {
                     resume_worktree_action(dest.is_dir(), source.snapshot_ref.as_deref())
                 };
+                // A restore deletes what is there, and so does the end of a run that reuses it
+                if !hook_owned
+                    && action != ResumeWorktreeAction::Shared
+                    && !crate::session::worktree::is_subagent_worktree_place(dest)
+                {
+                    let error = format!(
+                        "isolated worktree unavailable: {} is not in a worktree folder of Fuigo",
+                        dest.display()
+                    );
+                    return child_run_output(
+                        failure_result(&request, &error),
+                        completion_data,
+                        None,
+                    );
+                }
                 match action {
                     ResumeWorktreeAction::Reuse => {
                         Some(owner.map_or_else(|| dest.to_path_buf(), |owner| owner.path))
@@ -897,9 +955,7 @@ pub(crate) async fn run_shell_child(
                     error = %e,
                     "Could not resolve worktree base dir, using temp dir for subagent worktree"
                 );
-                std::env::temp_dir()
-                    .join("fuigo-subagent-worktrees")
-                    .join(&request.id)
+                crate::session::worktree::subagent_temp_worktrees().join(&request.id)
             }
         };
         // Refuse before the builder runs, so a refused workflow candidate leaves nothing on disk.
@@ -1011,7 +1067,7 @@ pub(crate) async fn run_shell_child(
         && let Some(root) = worktree_path.as_deref()
         && let Some(msg) = isolation_root_overlap(root, &[&sources[0], &sources[1]])
     {
-        // R-18 (d): remove only a worktree this request just made, and never one that holds a source tree.
+        // Remove only a worktree this request just made, and never one that holds a source tree.
         let canon = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         if created_into_absent_dest
             && !hook_owned
@@ -1030,7 +1086,7 @@ pub(crate) async fn run_shell_child(
                 // Audit X2-F4: a relative `cwd` names a folder under the parent's, not under the process's.
                 let cwd_path = resolve_task_cwd(&cwd_path, &ctx.parent_cwd);
                 if worktree_path.is_none() && resume_source.is_none() {
-                    let p = Path::new(&cwd_path);
+                    let p = fuigo_paths::path_from_key(&cwd_path);
                     if !p.is_dir() {
                         let msg = if p.exists() {
                             format!("cwd \"{cwd_path}\" exists but is not a directory")
@@ -1109,7 +1165,7 @@ pub(crate) async fn run_shell_child(
     {
         effective_runtime.model = Some(ctx.model_id.0.to_string());
     }
-    // R-259: the model the user set for this child. A copy of the parent and a resumed child keep the one they have.
+    // The model the user set for this child. A copy of the parent and a resumed child keep the one they have.
     let asked_model = (resume_source.is_none() && !fork_pins_parent_model(&request))
         .then(|| {
             let pinned = ctx.subagent_model_overrides.get(&request.subagent_type);
@@ -1235,14 +1291,16 @@ pub(crate) async fn run_shell_child(
     let subagent_id = request.id.clone();
     let child_session_id = acp::SessionId::new(subagent_id.clone());
     let override_cwd = select_override_cwd(resume_source.as_ref(), request.cwd.as_deref());
-    let effective_cwd = resolve_child_cwd(worktree_path.as_deref(), override_cwd, &ctx.parent_cwd)
-        .to_string_lossy()
-        .into_owned();
+    let effective_cwd = fuigo_paths::path_key(&resolve_child_cwd(
+        worktree_path.as_deref(),
+        override_cwd,
+        &ctx.parent_cwd,
+    ));
     let child_session_info = SessionInfo {
         id: child_session_id.clone(),
         cwd: effective_cwd,
     };
-    // R-92(A): the child's cutoffs, decided once here from its live parent's and recorded on its summary. A child resumed
+    // The child's cutoffs, decided once here from its live parent's and recorded on its summary. A child resumed
     // from a stored copy keeps what that copy recorded.
     let child_cutoffs = (resume_source.is_none()).then(|| {
         child_rule_cutoffs(
@@ -1261,9 +1319,9 @@ pub(crate) async fn run_shell_child(
     }
     let parent_session_dir = session::persistence::session_dir(&SessionInfo {
         id: acp::SessionId::new(ctx.parent_session_id.clone()),
-        cwd: ctx.parent_cwd.to_string_lossy().to_string(),
+        cwd: fuigo_paths::path_key(&ctx.parent_cwd),
     });
-    // F5 (design §5.5, Fable M3): the records in the parent's folder go through the parent's writer from the envelope
+    // F5 (design §5.5): the records in the parent's folder go through the parent's writer from the envelope
     // when it is that session's, else to the parent actor; never by path. The clone drops after the last record write.
     let subagent_records = super::SubagentRecords::new(
         &parent_session_dir,
@@ -1456,6 +1514,14 @@ pub(crate) async fn run_shell_child(
     };
     // An `agent` hook's child is announced to no one: the parent fires SubagentStart on this notice, and without it the
     // finish notice is not sent either.
+    // Registered before the notice, which is what makes the parent run the SubagentStart hooks; no hook, no wait.
+    let start_context_rx = (!hook_agent
+        && ctx.parent_cmd_tx.is_some()
+        && ctx.hook_registry.as_ref().is_some_and(|registry| {
+            registry
+                .has_enabled_hooks_for_canonical(fuigo_hooks::event::HookEventName::SubagentStart)
+        }))
+    .then(|| expect_start_context(&ctx.parent_session_id, &subagent_id));
     completion_data.spawned_notification_emitted = !hook_agent;
     if !hook_agent {
         emit_subagent_notification(
@@ -1905,7 +1971,7 @@ pub(crate) async fn run_shell_child(
     });
     let subagent_session_default_agent_profile = Some(definition.name.clone());
     if hook_agent {
-        // Titled before its first prompt, and no title is asked for with the hook's input (R-217).
+        // Titled before its first prompt, and no title is asked for with the hook's input.
         use crate::session::persistence::PersistenceMsg;
         let _ = persistence.tx.send(PersistenceMsg::SkipTitleRequest);
         let title = PersistenceMsg::GeneratedTitle(request.description.clone());
@@ -2138,6 +2204,24 @@ pub(crate) async fn run_shell_child(
         child_handle.cmd_tx.clone(),
         cancel_token.clone(),
     );
+    // SubagentStart context lands ahead of the task prompt. A hook that fails, times out or is late adds nothing.
+    if let Some(rx) = start_context_rx {
+        tokio::select! {
+            () = cancel_token.cancelled() => {}
+            waited = tokio::time::timeout(crate::session::acp_session::SESSION_START_CONTEXT_WAIT, rx) => {
+                match waited {
+                    Ok(Ok(items)) => {
+                        for item in items {
+                            child_handle.chat_state_handle.push_user_message(item);
+                        }
+                    }
+                    Ok(Err(_)) => {}
+                    Err(_) => tracing::warn!(%subagent_id, "SubagentStart hook context was not ready in time; starting without it"),
+                }
+            }
+        }
+        drop(take_start_context(&ctx.parent_session_id, &subagent_id));
+    }
     let (prompt_admitted, prompt_admitted_rx) = oneshot::channel();
     super::resume_window::arm_force_compact(
         &child_handle.force_compact,
@@ -2530,6 +2614,9 @@ pub(crate) async fn run_shell_child(
             }
         }
     }
+    if worktree_path.is_none() && wanted_worktree && !request.owner.is_workflow() {
+        result.output = format!("{SHARED_FOLDER_NOTE}\n\n{}", result.output).into();
+    }
     completion_data.set_persisted_output_dir(persist_subagent_output(&subagent_records, &result));
     persist_subagent_completion(&subagent_records, &result, &gcs_upload_ctx);
     let final_status = result.status().to_string();
@@ -2753,7 +2840,7 @@ pub(crate) async fn dispose_worktree_after_completion(
     final_status: &str,
     subagent_id: &str,
 ) -> Disposal {
-    if keep_hook_worktree(worktree) {
+    if keep_hook_worktree(worktree).await {
         return Disposal::Kept;
     }
     let ref_name = format!("refs/fuigo/subagents/{subagent_id}");
@@ -2852,8 +2939,8 @@ pub(crate) async fn dispose_worktree_after_completion(
     }
 }
 
-/// A new child's recorded cutoffs (R-92(A)): its live parent's, with the copy time of a worktree made for it for project
-/// files (rooted at the child's own project, R-103(3)), and the parent's project cutoff when it works in the parent's
+/// A new child's recorded cutoffs: its live parent's, with the copy time of a worktree made for it for project
+/// files (rooted at the child's own project), and the parent's project cutoff when it works in the parent's
 /// own folder.
 fn child_rule_cutoffs(
     parent_session_id: &str,
@@ -2861,7 +2948,7 @@ fn child_rule_cutoffs(
     child_cwd: &str,
     parent_cwd: &std::path::Path,
 ) -> crate::session::agent_rebuild::SessionCutoffs {
-    let child_cwd = std::path::Path::new(child_cwd);
+    let child_cwd: &std::path::Path = &fuigo_paths::path_from_key(child_cwd);
     crate::session::agent_rebuild::SessionCutoffs::for_child(
         crate::session::agent_rebuild::live_session_cutoffs(parent_session_id),
         worktree_copied_at.map(|at| (at, fuigo_agent::prompt::agents_md::project_root(child_cwd))),
@@ -2878,7 +2965,7 @@ mod f1e_tests;
 mod r98_tests {
     use crate::session::agent_rebuild::{SessionCutoffs, session_cutoffs};
 
-    /// R-98: the wiring `handle_request` uses for a child made in a harness worktree: home rules from its live parent's
+    /// The wiring `handle_request` uses for a child made in a harness worktree: home rules from its live parent's
     /// cutoff, project files from the copy time; in the parent's own folder, the parent's project cutoff.
     #[test]
     fn a_worktree_child_gets_its_parents_rules_and_the_copy_time() {

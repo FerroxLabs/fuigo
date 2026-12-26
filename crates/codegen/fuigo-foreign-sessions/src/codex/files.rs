@@ -262,6 +262,18 @@ fn read_candidate(candidate: Candidate, requested_cwd: &Path) -> Option<ForeignS
     })
 }
 
+/// Whether Codex's stored cwd is the requested one. Windows paths compare without regard to case: Codex stores the
+/// path as typed (`cd c:\\repo`), while the requested one is canonicalized.
+pub(super) fn same_cwd(stored: &Path, requested: &Path) -> bool {
+    if cfg!(windows) {
+        stored
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&requested.to_string_lossy())
+    } else {
+        stored == requested
+    }
+}
+
 fn qualify_candidate(
     candidate: &Candidate,
     requested_cwd: &Path,
@@ -271,7 +283,7 @@ fn qualify_candidate(
         return None;
     }
     let stored_cwd = metadata.cwd.clone()?;
-    if Path::new(&stored_cwd) != requested_cwd {
+    if !same_cwd(Path::new(&stored_cwd), requested_cwd) {
         return None;
     }
     let source = metadata.source?;
@@ -355,4 +367,19 @@ fn user_message(payload: &Value) -> Option<&str> {
     let trimmed = text.trim_start();
     (!trimmed.starts_with("<environment_context>") && !trimmed.starts_with("<user_instructions>"))
         .then_some(text)
+}
+
+#[cfg(test)]
+mod same_cwd_tests {
+    use super::*;
+
+    #[test]
+    fn a_differently_cased_path_matches_only_on_windows() {
+        assert!(same_cwd(Path::new("/repo/app"), Path::new("/repo/app")));
+        assert_eq!(
+            same_cwd(Path::new("C:\\Repo\\App"), Path::new("c:\\repo\\app")),
+            cfg!(windows),
+            "case-insensitive on Windows (unproven until the Windows CI leg runs it), exact elsewhere"
+        );
+    }
 }

@@ -91,7 +91,7 @@ serial_test = { workspace = true }
 # `test-util` enables `tokio::time::pause` / `advance`, required by
 # the deterministic timing tests in `liveness.rs`.
 tokio = { workspace = true, features = ["test-util"] }
-# R-449: a direct MCP call's image preview is written through a real session writer.
+# A direct MCP call's image preview is written through a real session writer.
 fuigo-session-writer = { workspace = true }
 image = { workspace = true, features = ["png"] }
 

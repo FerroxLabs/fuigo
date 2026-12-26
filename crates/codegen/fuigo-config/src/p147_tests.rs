@@ -145,7 +145,7 @@ fn the_allowlist_names_only_files_fuigo_reads() {
     }
 }
 
-/// Astra r1 #4: in TOML the default is kept only where the key is resolved at use (an MCP server's `env`, `args`,
+/// In TOML the default is kept only where the key is resolved at use (an MCP server's `env`, `args`,
 /// `headers`, a model's `api_key`); a command, URL or any other setting gets its default at load.
 #[test]
 fn a_defaulted_reference_is_kept_only_where_the_key_is_resolved() {
@@ -184,7 +184,7 @@ fn a_defaulted_reference_is_kept_only_where_the_key_is_resolved() {
     assert_eq!(v["ui"]["theme"].as_str(), Some("dark"));
 }
 
-/// Astra r1 #3: a kept default is expanded once, like any default: an escaped `$$D` stays the text `$D` however many
+/// A kept default is expanded once, like any default: an escaped `$$D` stays the text `$D` however many
 /// load passes run, and a default from another variable is read once.
 #[test]
 fn a_kept_default_is_expanded_exactly_once() {
@@ -205,7 +205,7 @@ fn a_kept_default_is_expanded_exactly_once() {
     assert_eq!(read_first_party_key_references(&from_var, Some(KEY)), KEY);
 }
 
-/// Astra r2 N1: only a model's own `api_key` keeps the reference; a map entry merely named `api_key` (a query
+/// Only a model's own `api_key` keeps the reference; a map entry merely named `api_key` (a query
 /// parameter, an extra header) is an ordinary setting and gets its default. N2: where the default is taken
 /// (`apply_first_party_key_defaults`), a `$` that an expansion put before the reference stays one `$`.
 #[test]

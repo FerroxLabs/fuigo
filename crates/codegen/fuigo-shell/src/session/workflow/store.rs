@@ -119,7 +119,7 @@ impl WorkflowRunStore {
                 } else if state.status == super::tracker::WorkflowRunStatus::Active
                     && !store.journal_is_v2(&state)
                 {
-                    // Only a v2 journal can resume past a restart (F1 §3.2, R-12(e)); a pre-v2 one would stop at
+                    // Only a v2 journal can resume past a restart (F1 §3.2); a pre-v2 one would stop at
                     // its legacy boundary, so it keeps the terminal path it had in 1.0.50.
                     state.status = super::tracker::WorkflowRunStatus::Interrupted;
                     state.pause_message = Some(
@@ -510,7 +510,7 @@ mod tests {
         writer.await.unwrap();
     }
 
-    /// R-12(e): a run active at the restart restores as resumable only when its journal is v2. A pre-v2
+    /// A run active at the restart restores as resumable only when its journal is v2. A pre-v2
     /// journal keeps the terminal `Interrupted` path, since its resume would stop at the legacy boundary.
     #[test]
     fn restore_pauses_only_runs_with_a_v2_journal() {

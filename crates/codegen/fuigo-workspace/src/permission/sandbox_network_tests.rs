@@ -1238,6 +1238,37 @@ async fn ended_epoch_refuses_its_holds_and_leaves_later_epochs_parked() {
     assert_eq!(Ok(Ok(true)), answered(theirs).await);
 }
 
+/// The caller hears which answer was applied before the parked connection does, so whatever it records for the
+/// call (a note for the model) is in place by the time the command sees its refusal.
+#[tokio::test]
+async fn the_applied_answer_is_handed_over_before_the_connection_hears_it() {
+    let harness = harness(SandboxMode::Enforce, true).await;
+    let mut parked = ask(&harness, "https://by-row.example").await;
+    let [hold_id]: [String; 1] = harness.sink.hold_ids().try_into().unwrap();
+    harness.view.set_rows([net_grant(
+        "by-row.example",
+        None,
+        GrantDecision::Deny,
+        Expiry::Never,
+    )]);
+    let mut seen = None;
+    let applied = harness.decider.settle_hold_then(
+        &hold_id,
+        HoldAnswer::Allow,
+        &WebFetchDomains::default(),
+        |applied| {
+            assert!(
+                parked.try_recv().is_err(),
+                "the connection heard the answer first"
+            );
+            seen = Some(applied);
+        },
+    );
+    assert_eq!(Some(HoldAnswer::Deny), applied);
+    assert_eq!(Some(HoldAnswer::Deny), seen);
+    assert_eq!(Ok(Ok(false)), answered(parked).await);
+}
+
 /// An answer is judged again when it lands: an `Allow` on a card whose origin a deny row or a
 /// `disallowed_web_fetch_domains` entry now refuses is applied as a `Deny`, and the caller is
 /// told which answer was applied. A `Deny` is applied as given, and so is an `Allow` nothing

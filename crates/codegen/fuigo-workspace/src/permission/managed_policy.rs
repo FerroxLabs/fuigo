@@ -444,7 +444,7 @@ pub(super) fn resolve_managed_settings_with(
             Ok(json) => apply_policy_source(&mut ms, json, &source.path, ownership),
             Err(_) => {
                 apply_unreadable_policy_source(&mut ms, &source.path, ownership);
-                // P183 round 9 (H2): an ADMIN layer that cannot be trusted and has no validated copy denies every tool
+                // An ADMIN layer that cannot be trusted and has no validated copy denies every tool
                 // (the Claude file did it above; the TOML files' copies are enforced by the requirements path)
                 if ownership == PolicyLayerOwnership::Admin
                     && source.tier != fuigo_config::policy_sources::PolicyLayerTier::Vendor

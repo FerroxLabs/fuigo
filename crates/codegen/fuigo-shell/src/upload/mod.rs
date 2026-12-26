@@ -6,7 +6,7 @@ pub use feedback_archive::scrub_upload_text;
 /// Idempotent; called where an agent is built, where the upload queue is spawned and by `fuigo trace`.
 pub fn install_upload_scrub() {
     fuigo_file_utils::payload_filter::install(scrub_upload_text);
-    // Astra r2 #2: a gzipped tar the queue uploads (a memory archive spilled before this fix and recovered at
+    // A gzipped tar the queue uploads (a memory archive spilled before this fix and recovered at
     // startup) gets its text members scrubbed too; a gzip that is not a tar is sent as it is.
     fuigo_file_utils::payload_filter::install_archive(|archive| {
         feedback_archive::scrub_upload_tar_gz(archive).ok()

@@ -34,7 +34,7 @@ mod tests;
 #[cfg(test)]
 thread_local! {
     /// Test seam: runs once on the copying thread right after the source's chat history was read, before the witness
-    /// recovery and the transcript staging, so a test can interleave a source write there (P111, Astra r7 #2, r8 #1).
+    /// recovery and the transcript staging, so a test can interleave a source write there (r8 #1).
     static AFTER_SOURCE_CHAT_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -216,7 +216,7 @@ impl<'a> UpdateLineWriter<'a> {
         let envelope = SessionUpdateEnvelope::from_update(&update).map_err(invalid_data)?;
         let mut line = serde_json::to_vec(&envelope).map_err(invalid_data)?;
         line.push(b'\n');
-        // S2 (Grok r2 A#4/Ga#3): the staged transcript sits under sessions/<cwd>/ and survives a killed fork for a
+        // S2: the staged transcript sits under sessions/<cwd>/ and survives a killed fork for a
         // day, so each line goes through the at-rest layer before it is staged.
         self.writer
             .write_all(&fuigo_secrets::at_rest::transform_whole(&line))?;
@@ -351,15 +351,15 @@ impl JsonlStorageAdapter {
         // Appends are not the only thing that happens to a live source. A rewrite of the chat history (a rewind, a
         // compaction) replaces the file without those locks, so the chat history is fingerprinted and checked again once the
         // transcript is staged, before the target exists: a history replaced in between refuses the copy instead of
-        // pairing one generation's history with another's transcript (P111, Astra r6).
+        // pairing one generation's history with another's transcript.
         // The same holds for a compaction that commits after the snapshot: its marker lands in the transcript before its
         // separate rewrite of the chat history runs. A marker in what was appended after the snapshot refuses the copy too,
-        // since the compaction witness (read next) may already describe it (P111, Astra r7 #2). A fork_filter copy keeps no
-        // transcript and skips the scan (Astra r8 #4).
+        // since the compaction witness (read next) may already describe it. A fork_filter copy keeps no
+        // transcript and skips the scan.
         let snapshot = self.snapshot_source(source_info, !options.fork_filter)?;
         let source_chat_path = self.chat_file(source_info);
         // The bytes fingerprinted are also the ones the compaction witness is judged against below, so a compaction
-        // rewrite that lands in between (and keeps those bytes as its prefix) cannot make them look current (Astra r8 #1).
+        // rewrite that lands in between (and keeps those bytes as its prefix) cannot make them look current.
         let chat_bytes_seen = snapshot.chat_bytes;
         let chat_seen = chat_bytes_seen.as_deref().map(chat_fingerprint_of);
         let (mut chat_to_copy, mut skipped_chat_lines): (Vec<ConversationItem>, usize) =
@@ -491,7 +491,7 @@ impl JsonlStorageAdapter {
         let target_dir = target.dir().to_path_buf();
         // The target id may be the caller's (`newSessionId`). A session already stored under it is never overwritten:
         // the copy claims the target by creating its summary exclusively, so of two copies to one id only one proceeds,
-        // and a refused copy has written nothing (P111, Astra r4).
+        // and a refused copy has written nothing.
         self.claim_copy_target(target_info, target)?;
 
         let copied_updates = if options.fork_filter {
@@ -1102,7 +1102,7 @@ fn chat_file_still_starts_with(path: &Path, seen: Option<&(u64, String)>) -> io:
 ///
 /// Anything else is refused by the caller. In particular a history with unmarked turns after its summary (written
 /// before prompt markers) followed by marked ones: the truncation cuts at the first marker past the target, keeping
-/// the unmarked turns between the target and that marker (Astra r4).
+/// the unmarked turns between the target and that marker.
 fn marked_cut_is_exact(chat: &[ConversationItem], target_prompt_index: usize) -> bool {
     let keep = conversation_truncate_for_prompt(chat, target_prompt_index + 1);
     if let Some(ConversationItem::User(user)) = chat.get(keep)
@@ -1338,7 +1338,7 @@ fn private_staging_dir(parent: &Path) -> io::Result<ForkStaging> {
     }
     // F5-A: fork staging in `sessions/<cwd>/`, beside (never inside) any session folder: no session's writer owns
     // it, and the target folder must not exist before the coherence check (P111). Moved in by `move_in` (§5.3).
-    // at-rest: writer fork staging (Grok r2 A4): every line written into it goes through at_rest::transform_whole (UpdateLineWriter::copy_line)
+    // at-rest: writer fork staging: every line written into it goes through at_rest::transform_whole (UpdateLineWriter::copy_line)
     let dir = builder.tempdir_in(parent)?;
     // The lock is taken under another name and only then renamed to `.lock` (the lock stays with the open file), so a
     // `.lock` a sweep can open is always one its copy has locked at some point: a copy suspended before it holds its
@@ -1453,7 +1453,7 @@ fn fork_summary(
         },
         sandbox_profile: source.sandbox_profile,
         sandbox_profile_explicit: source.sandbox_profile_explicit,
-        // F3-SNAP-14 (R-87): a fork keeps the approval mode it was forked under
+        // A fork keeps the approval mode it was forked under
         permission_mode: source.permission_mode,
         reasoning_effort: source.reasoning_effort,
         context_window: source.context_window,
@@ -1477,9 +1477,9 @@ fn fork_summary(
         },
         // 1.0.36 item a: a fork of a governed session stays governed by the same launch policy.
         permission_policy: source.permission_policy,
-        // R-92(A), R-103(1): a fork records its source's cutoffs; a source written before the fields gives its
+        // A fork records its source's cutoffs; a source written before the fields gives its
         // `created_at`, what its own backfill would record. Only a fork that copied a new worktree judges that tree
-        // from the copy time, recorded with the tree's root (R-103(3)).
+        // from the copy time, recorded with the tree's root.
         rules_cutoff: source.rules_cutoff.or(Some(source.created_at)),
         project_rules_cutoff: options
             .project_rules_cutoff
@@ -1495,9 +1495,9 @@ fn fork_summary(
             ),
             None => source.project_rules_root,
         },
-        // R-104 (6): a copy that keeps the parent's model keeps the user's pin on it.
+        // A copy that keeps the parent's model keeps the user's pin on it.
         model_pinned: source.model_pinned && options.new_model_id.is_none(),
-        // R-132: a fork or worktree copy keeps the parent's cap while it keeps the parent's model.
+        // A fork or worktree copy keeps the parent's cap while it keeps the parent's model.
         auto_window: source.auto_window && options.new_model_id.is_none(),
     };
     if options.session_kind.is_none()

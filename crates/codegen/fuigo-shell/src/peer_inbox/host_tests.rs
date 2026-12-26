@@ -453,12 +453,71 @@ async fn status_of_a_group_writable_home_yields_the_message_with_the_armed_home(
 #[test]
 fn an_unreadable_config_leaves_the_dashboard_registry_off() {
     use super::host::resolve_dashboard_registry;
-    assert!(!resolve_dashboard_registry(Err(std::io::Error::other(
-        "expected `=`, found newline"
-    ))));
+    let broken = Err(std::io::Error::other("expected `=`, found newline"));
+    assert!(!resolve_dashboard_registry(broken).value);
     let off: toml::Value = toml::from_str("[features]\ndashboard_registry = false\n").unwrap();
-    assert!(!resolve_dashboard_registry(Ok(off)));
-    assert!(resolve_dashboard_registry(Ok(toml::Value::Table(
-        Default::default()
-    ))));
+    assert!(!resolve_dashboard_registry(Ok(off)).value);
+    let empty = toml::Value::Table(Default::default());
+    assert!(resolve_dashboard_registry(Ok(empty)).value);
+}
+
+/// The default serves the registry from a terminal only; a value somebody set counts in every process.
+#[test]
+fn only_a_terminal_serves_the_registry_by_default() {
+    use super::host::registry_serves;
+    use fuigo_config_types::{Feature, FeatureSources};
+    let serves = |sources: FeatureSources| {
+        let setting = Feature::DashboardRegistry.resolve(sources);
+        (
+            registry_serves(&setting, true),
+            registry_serves(&setting, false),
+        )
+    };
+    assert_eq!(serves(FeatureSources::default()), (true, false), "default");
+    for value in [true, false] {
+        let set = Some(value);
+        for sources in [
+            FeatureSources {
+                pin: set,
+                ..Default::default()
+            },
+            FeatureSources {
+                env: set,
+                ..Default::default()
+            },
+            FeatureSources {
+                config: set,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(serves(sources), (value, value), "{sources:?}");
+        }
+    }
+}
+
+/// A settings refresh re-reads `features.dashboard_registry`, so the registry follows an edit without a restart; whether
+/// the host runs stays as the process started.
+#[test]
+fn a_settings_refresh_re_resolves_the_dashboard_registry() {
+    use super::host::{dashboard_registry_enabled, host_runs};
+    if std::env::var_os("FUIGO_DASHBOARD_REGISTRY").is_some() {
+        return; // The environment tier outranks the config this test edits.
+    }
+    let host_before = host_runs();
+    let off: toml::Value = toml::from_str("[features]\ndashboard_registry = false\n").unwrap();
+    let on: toml::Value = toml::from_str("[features]\ndashboard_registry = true\n").unwrap();
+    let mut cfg = crate::agent::config::Config::new_from_toml_cfg(&on).unwrap();
+    cfg.re_resolve_runtime_fields(&off, None);
+    assert!(!dashboard_registry_enabled(), "the refresh turned it off");
+    assert_eq!(host_runs(), host_before, "the host is not stopped");
+    cfg.re_resolve_runtime_fields(&on, None);
+    assert!(dashboard_registry_enabled(), "and back on");
+    assert_eq!(host_runs(), host_before, "the host is not started");
+    // The refresh keeps where the value came from: with the key gone, the default serves from a terminal only.
+    let unset = toml::Value::Table(Default::default());
+    cfg.re_resolve_runtime_fields(&unset, None);
+    assert!(
+        !dashboard_registry_enabled(),
+        "this process has no terminal"
+    );
 }

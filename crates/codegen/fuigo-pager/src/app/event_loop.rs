@@ -315,10 +315,12 @@ struct AgentLoadOutcome {
     /// A reconnect re-spawns the session actor, which re-pins the fire mode, so the pre-reconnect value can be stale.
     /// Adopt the reloaded one or `/loop` describes a runtime the new actor will not use.
     scheduler_background_loops: Option<bool>,
-    /// R-112 (4): the mode the shell reports the session runs in, when the reconnect load asked for it.
+    /// The mode the shell reports the session runs in, when the reconnect load asked for it.
     reported_permission_mode: Option<super::actions::PermissionModeKind>,
     /// `fuigo/planReviewRestoring` from the reload response (see `TaskResult::SessionLoaded::plan_review_restoring`).
     plan_review_restoring: bool,
+    /// `fuigo/folderTrustReload` owed on the reload response: a trust grant made while the connection was down.
+    reload_owed: bool,
 }
 
 /// Fields of the reconnect `session/load`, derived from the agent being reloaded.
@@ -363,7 +365,7 @@ fn plan_reconnect_load(
     if let Some(ref cursor) = agent.last_seen_event_id {
         meta["cursor"] = serde_json::Value::String(cursor.clone());
     }
-    // R-112 (4): the reconnect makes a resume still in flight stale, so its report of the session's mode would be lost:
+    // The reconnect makes a resume still in flight stale, so its report of the session's mode would be lost:
     // ask the shell again.
     if agent.mode_report_owed {
         meta[effects::RESTORE_PERMISSION_MODE_META] = serde_json::Value::Bool(true);
@@ -410,7 +412,7 @@ fn finish_reconnect(
     // See `SessionReload` for the outcome handling
     // Each window resolves on ITS load outcome (one broken session must not discard the other tabs' replayed transcripts)
     // Then a mid-reconnect running turn is adopted, mirroring the `SessionLoaded` adoption in dispatch.rs
-    // R-112 (4): the modes the reconnect loads that asked again were told.
+    // The modes the reconnect loads that asked again were told.
     let mut reported_modes: std::collections::HashMap<_, _> = outcome
         .loads
         .iter()
@@ -420,6 +422,12 @@ fn finish_reconnect(
         .loads
         .iter()
         .filter(|l| l.success && l.plan_review_restoring)
+        .map(|l| l.agent_id)
+        .collect();
+    let owed_reloads: Vec<_> = outcome
+        .loads
+        .iter()
+        .filter(|l| l.success && l.reload_owed)
         .map(|l| l.agent_id)
         .collect();
     let mut loads: std::collections::HashMap<_, _> = outcome
@@ -471,12 +479,25 @@ fn finish_reconnect(
             let effects = dispatch::notes::release_held_btw_after_load(app, *id);
             app.pending_effects.extend(effects);
         }
-        // R-112 (4): a reconnect load that asked again applies the report after the reload window, so the
+        // A reconnect load that asked again applies the report after the reload window, so the
         // notice survives the replay.
         if reported_mode.is_some() {
             dispatch::apply_reported_permission_mode(app, *id, reported_mode);
         }
     }
+
+    // A folder-trust grant made while the connection was down: its reload is owed, as after a first load.
+    for id in owed_reloads {
+        if let Some(session_id) = app
+            .agents
+            .get(&id)
+            .and_then(|a| a.session.session_id.clone())
+        {
+            super::folder_trust_reload::mark_owed(app, id, &session_id);
+        }
+    }
+    let owed = super::folder_trust_reload::poll(app);
+    app.pending_effects.extend(owed);
 
     if agent_ids.is_empty() {
         // Nothing was reloaded (no open sessions at reconnect).
@@ -1312,7 +1333,7 @@ fn minimal_will_open_session(term_state: &TerminalState, app: &AppView) -> bool 
         && !app.is_zdr_blocked()
 }
 
-/// Backlog fence in front of the stale-state timer handlers (P196 round 3, Astra r2 HIGH and the turn-end class).
+/// Backlog fence in front of the stale-state timer handlers.
 ///
 /// The cancel-resend and the turn-end reconcile read state that an already-buffered ACP message (a `prompt_complete`)
 /// would change. When one of them first becomes due, the fence captures a finite boundary FOR THAT REQUEST (round 4:
@@ -1321,7 +1342,7 @@ fn minimal_will_open_session(term_state: &TerminalState, app: &AppView) -> bool 
 /// messages have actually been PROCESSED (`note_processed` counts progress, never attempts), while every unrelated
 /// timer keeps running. Messages that arrive after the capture are not waited on, so a flood cannot extend the wait.
 ///
-/// Round 4 (Astra r3): the time cap NEVER releases the handler (a timeout cannot prove that a buffered completion is
+/// Round 4: the time cap NEVER releases the handler (a timeout cannot prove that a buffered completion is
 /// absent). At `CAP` the loop ESCALATES instead (`escalated`): ACP gets priority over input until the boundary is
 /// reached. The fence releases only when the boundary is reached, nothing is buffered (queue empty or closed), or the
 /// request is gone. A request that is re-issued (new key) gets a fresh boundary; a resolved one is dropped.
@@ -1390,7 +1411,7 @@ impl StaleStateFence {
     }
 }
 
-/// Reverse-fairness bound (P196 round 3, Astra r2 MEDIUM): after `MAX` consecutive timer wins the next pass disables
+/// Reverse-fairness bound: after `MAX` consecutive timer wins the next pass disables
 /// the timer arms so ACP, task results and input are polled first. A lowest-priority always-ready arm in `run()` then
 /// restores the timers if nothing else was ready, so a due timer is delayed by at most one pass.
 #[derive(Debug, Default)]
@@ -1415,7 +1436,7 @@ impl TimerStreak {
     }
 }
 
-/// Wheel-stream fairness (P196 round 3, Astra r2 MEDIUM): continuous input must not keep the scroll clock off forever.
+/// Wheel-stream fairness: continuous input must not keep the scroll clock off forever.
 /// After one input batch has been processed the scroll clock may advance even if more input is already queued.
 #[derive(Debug, Default)]
 struct ScrollGate {
@@ -1571,6 +1592,7 @@ pub(crate) async fn run(
     // The dashboard itself is NOT gated on this flag (it renders local sessions regardless)
     // `leader_mode` only controls whether we additionally poll the leader roster (see the roster-poll arm below)
     app.leader_mode = connection.leader_status_rx.is_some();
+    let leader_flag_notes = connection.leader_flag_notes;
     app.screen_mode = term_state.screen_mode;
     // `AppView::new` precedes the terminal's resolved screen mode
     // Rebuild the registry at this I/O boundary; the later config-aware rebuild preserves this mode while adding the optional mouse-reporting action
@@ -2135,6 +2157,19 @@ pub(crate) async fn run(
             &mut app.startup_warnings,
             fuigo_shell::config::block_outside_without_sandbox_now(&app.cwd).await,
         );
+        // Leader mode: the stderr lines about flags the leader ignores are gone once the TUI takes the screen. Show
+        // them on the welcome screen, and in the first session on screen (or after quitting) as a leader notice.
+        for note in leader_flag_notes {
+            app.startup_warnings.push(crate::startup::StartupWarning {
+                severity: crate::startup::WarningSeverity::Warning,
+                message: note.clone(),
+                action: None,
+            });
+            app.note_leader_notice(note);
+        }
+        // `--deny` kept this process out of the leader: the stderr line is painted over, so say it here too.
+        app.startup_warnings
+            .extend(crate::app::leader_skipped_by_deny_warning());
         // An explicit default that needs Flux Router while only a subscription is connected: say why.
         if let Some(explicit) = fuigo_shell::config::load_agent_config_disk_only()
             .ok()
@@ -2411,7 +2446,7 @@ pub(crate) async fn run(
     // P196: see `StaleStateFence`; `acp_first_pass` makes the next pass skip the animation arm so the ACP arm runs first.
     let mut stale_fence = StaleStateFence::default();
     let mut acp_first_pass = false;
-    // P196 round 3: `TimerStreak` (reverse fairness) and `ScrollGate` (wheel stream under continuous input).
+    // `TimerStreak` (reverse fairness) and `ScrollGate` (wheel stream under continuous input).
     let mut timer_streak = TimerStreak::default();
     let mut timer_won = false;
     let mut scroll_gate = ScrollGate::default();
@@ -2505,7 +2540,7 @@ pub(crate) async fn run(
             _ => None,
         };
         app.pinned_local_resume =
-            session_id.map(|id| (id.clone(), std::path::PathBuf::from(project)));
+            session_id.map(|id| (id.clone(), fuigo_paths::path_from_key(project)));
     }
     let startup_action = match &materialized {
         MaterializedStartup::Resume {
@@ -2769,7 +2804,7 @@ pub(crate) async fn run(
         if !session_load_barrier.is_empty() && acp_peek.is_none() {
             acp_peek = acp_rx.try_recv().ok();
         }
-        // P196 round 4: past the cap the fence serves ACP ahead of input until its captured boundary is reached.
+        // Past the cap the fence serves ACP ahead of input until its captured boundary is reached.
         let acp_escalated = stale_fence.escalated(
             std::time::Instant::now(),
             acp_rx.len() + usize::from(acp_peek.is_some()),
@@ -3135,7 +3170,7 @@ pub(crate) async fn run(
                     }
                     PriorityWake::AnimationTick => {
                         animation_tick_at = None;
-                        // Astra r2 HIGH: a due cancel-resend or turn-end reconcile waits until the ACP messages that were
+                        // A due cancel-resend or turn-end reconcile waits until the ACP messages that were
                         // already buffered when it became due have been processed (`StaleStateFence`: progress, not attempts).
                         let buffered = acp_rx.len() + usize::from(acp_peek.is_some());
                         let stale_due = stale_state_due(&app);
@@ -3337,12 +3372,21 @@ pub(crate) async fn run(
                         "Background update check: newer version available"
                     );
                     let latest = update.latest_version;
-                    app.pending_update_version = Some(latest.clone());
-                    // The full TUI shows this on the welcome screen, which minimal has none of
-                    // Commit a one-line update notice into native scrollback instead
-                    // `app`, not `term_state`: the mode can switch at runtime
-                    if app.screen_mode.is_minimal() {
-                        dispatch::commit_minimal_update_notice(&mut app, &latest);
+                    // A manager-owned install is only told the command: ctrl+u must not restart for it.
+                    // The full TUI shows this on the welcome screen, which minimal has none of: commit a
+                    // one-line notice into native scrollback instead (`app`, not `term_state`: the mode can
+                    // switch at runtime).
+                    let minimal = app.screen_mode.is_minimal();
+                    if let Some(command) = update.manual_command {
+                        if minimal {
+                            dispatch::commit_minimal_manual_update_notice(&mut app, &latest, &command);
+                        }
+                        app.manual_update = Some((latest.clone(), command));
+                    } else {
+                        app.pending_update_version = Some(latest.clone());
+                        if minimal {
+                            dispatch::commit_minimal_update_notice(&mut app, &latest);
+                        }
                     }
                     presenter.request(false);
                 }
@@ -3732,6 +3776,7 @@ pub(crate) async fn run(
                                                 plan_review_restoring: effects::plan_review_restoring(
                                                     resp.meta.as_ref(),
                                                 ),
+                                                reload_owed: super::folder_trust_reload::owed_in_meta(resp.meta.as_ref()),
                                             });
                                         }
                                         Err(e) => {
@@ -3744,6 +3789,7 @@ pub(crate) async fn run(
                                                 scheduler_background_loops: None,
                                                 reported_permission_mode: None,
                                                 plan_review_restoring: false,
+                                                reload_owed: false,
                                             });
                                         }
                                     }
@@ -3815,7 +3861,7 @@ pub(crate) async fn run(
                 presenter.request(false);
             }
 
-            // P196 round 3: lowest-priority always-ready arm, enabled only on the pass after `TimerStreak::MAX` timer
+            // Lowest-priority always-ready arm, enabled only on the pass after `TimerStreak::MAX` timer
             // wins. Everything above it (ACP, tasks, input) had its chance; if none was ready the loop restarts with the timers back on.
             _ = std::future::ready(()), if !timers_enabled => {}
 
@@ -4072,7 +4118,7 @@ fn flush_pending_stall(stall_rollup: &mut super::event_loop_stall::StallRollup) 
 /// How long quit waits for permission mode saves that already started.
 const QUIT_MODE_SAVE_WAIT: Duration = Duration::from_secs(2);
 
-/// R-154: on quit, a loosening that already began to write `config.toml` finishes (dropping its task would not stop the
+/// On quit, a loosening that already began to write `config.toml` finishes (dropping its task would not stop the
 /// commit), and is put back when its window default no longer applies (its tab closed meanwhile). Returns at once when no
 /// such save is running; past [`QUIT_MODE_SAVE_WAIT`] the rest is left as it is.
 pub(crate) async fn settle_started_mode_saves(tasks: &mut JoinSet<TaskResult>, app: &mut AppView) {
@@ -4127,12 +4173,17 @@ pub(super) async fn finish_loop_run(
 ) -> RunResult {
     flush_pending_stall(stall_rollup);
     if let Some(left) = app.cancelled_sign_in.take()
-        && let Some(provider) = left.provider
+        && let crate::app::app_view::SignInKind::Subscription(provider) = left.provider
         && let Ok(store) = fuigo_shell::auth::subscription::default_store()
     {
-        // Aborting the task is not enough: an approved code may already be in its exchange (R-197)
+        // Aborting the task is not enough: an approved code may already be in its exchange
         store.supersede_sign_ins(provider);
     }
+    // A Flux key already minted in a running exchange is saved before the runtime goes away.
+    fuigo_shell::auth::flux_signin::wait_for_exchanges(
+        fuigo_shell::auth::flux_signin::EXCHANGE_QUIT_WAIT,
+    )
+    .await;
     settle_started_mode_saves(tasks, app).await;
     finish_run(app)
 }
@@ -4301,6 +4352,17 @@ async fn drain_and_process(
             live_events =
                 super::xt_filter::filter_with_fragment_wait(xt_filter, live_events, input_rx).await;
         }
+    }
+
+    // Over SSH the connect could not know the terminal draws images; once its XTVERSION reply says so, tell the agent
+    if xt_filter.previews_turned_on()
+        && let Ok(params) = serde_json::value::RawValue::from_string("{}".to_owned())
+    {
+        let notice = agent_client_protocol::ExtNotification::new(
+            fuigo_shell::session::notifications::INLINE_IMAGE_PREVIEWS_ON_METHOD,
+            params.into(),
+        );
+        let _ = fuigo_acp_lib::acp_send(notice, &app.acp_tx).await;
     }
 
     // The /gboom game tracks keys by press/release, so it needs the release events that `coalesce_rapid_keys` strips (and it never pastes)
@@ -5014,7 +5076,7 @@ pub(crate) fn session_flags_for_effects(
     app: &mut AppView,
     effs: &[super::actions::Effect],
 ) -> effects::SessionFlags {
-    // R-124 (1): a load runs the loading tab's own mode (a new tab was seeded from the window default); only a new
+    // A load runs the loading tab's own mode (a new tab was seeded from the window default); only a new
     // session takes the window default.
     let loading_tab = effs.iter().find_map(|e| match e {
         super::actions::Effect::LoadSession { agent_id, .. }
@@ -5122,11 +5184,11 @@ pub(crate) fn process_effects(
             before,
         } = eff
         {
-            // R-146 (1): one mode change in flight per tab; a later one starts (owner check, save, send, restore) only
+            // One mode change in flight per tab; a later one starts (owner check, save, send, restore) only
             // once the one before it has ended.
             let (ended_tx, ended) = tokio::sync::oneshot::channel::<()>();
             let earlier = app.mode_change_chain.insert(before.tab, ended);
-            // R-152 (Fable R7 M3): the tab's newest change; an older loosening still queued or checking does nothing.
+            // The tab's newest change; an older loosening still queued or checking does nothing.
             let latest = app
                 .mode_change_latest
                 .entry(before.tab)
@@ -5135,7 +5197,7 @@ pub(crate) fn process_effects(
             if !matches!(persist, super::actions::PermissionModePersist::Restore(_)) {
                 latest.store(before.request, std::sync::atomic::Ordering::SeqCst);
             }
-            // R-154: what voids this change's write before it happens: a later window default, or the tab closed or
+            // What voids this change's write before it happens: a later window default, or the tab closed or
             // bound to another session (swept after each dispatch).
             let window = app.confirmed_modes.window_guard();
             let void = session_id.as_ref().map(|sid| {
@@ -6121,7 +6183,7 @@ mod tests {
         assert_eq!(plan.meta["autoMode"], serde_json::json!(false));
     }
 
-    /// R-112 (4), Fable M1: a reconnect drops the result of a resume still in flight (its attempt is now stale), so the
+    /// A reconnect drops the result of a resume still in flight (its attempt is now stale), so the
     /// reconnect load asks the shell for the session's mode again; a tab whose resume already applied the report does not.
     #[test]
     fn reconnect_after_a_lost_restoring_load_asks_for_the_mode_again() {
@@ -6302,6 +6364,7 @@ mod tests {
                     scheduler_background_loops: None,
                     reported_permission_mode: None,
                     plan_review_restoring: false,
+                    reload_owed: false,
                 }],
             },
         );
@@ -6403,6 +6466,7 @@ mod tests {
                         scheduler_background_loops: None,
                         reported_permission_mode: None,
                         plan_review_restoring: restoring,
+                        reload_owed: false,
                     }],
                 },
             );
@@ -6421,7 +6485,7 @@ mod tests {
         }
     }
 
-    /// R-451 (3), Grok BLOCK steps 3-4: a reconnect or a load while the plan turn of a restored review's decision runs
+    /// A reconnect or a load while the plan turn of a restored review's decision runs
     /// (the load names `plan-resume-*` as running; this pane does not adopt it) keeps the queued row behind that turn:
     /// the load's own drain sends nothing, so nothing is sent over the plan turn. Its end sends the row once. Also when
     /// the decision was made elsewhere and this pane never saw it. A plan turn whose end this load already replayed (the
@@ -6516,6 +6580,7 @@ mod tests {
                             scheduler_background_loops: None,
                             reported_permission_mode: None,
                             plan_review_restoring: false,
+                            reload_owed: false,
                         }],
                     },
                 )
@@ -6582,7 +6647,7 @@ mod tests {
         r404_btw_reconnect_during_resume(false);
     }
 
-    /// R-415: the bridge fails a lost history request BEFORE the status change, so the failure is handled with
+    /// The bridge fails a lost history request BEFORE the status change, so the failure is handled with
     /// `reconnect_pending` still false. The question stays held, the reconnect asks once more, and only that answer releases it.
     #[test]
     fn r415_btw_history_lost_before_the_status_change_waits_for_the_reconnect() {
@@ -6666,6 +6731,7 @@ mod tests {
                     scheduler_background_loops: None,
                     reported_permission_mode: None,
                     plan_review_restoring: false,
+                    reload_owed: false,
                 }],
             },
         );
@@ -6684,6 +6750,52 @@ mod tests {
         );
         assert_eq!(sends(&released), 1);
         assert!(app.agents[&id].session.pending_prompts.is_empty());
+    }
+
+    /// A folder-trust grant made while the connection was down is owed to the reloaded session: the reconnect load's
+    /// answer says so, and the reload is taken up as after a first load.
+    #[test]
+    fn a_reconnect_load_that_owes_a_folder_trust_reload_takes_it_up() {
+        let mut app = crate::app::app_view::tests::test_app();
+        dispatch::dispatch(Action::LoadSession("sess-1".into(), None, false), &mut app);
+        let ActiveView::Agent(id) = app.active_view else {
+            panic!("tab")
+        };
+        assert!(
+            app.agents[&id].session.session_id.is_some(),
+            "premise: the tab shows its session"
+        );
+        app.agents.get_mut(&id).unwrap().begin_session_reload(7);
+        app.reconnect_pending = true;
+        let _ = finish_reconnect(
+            &mut app,
+            7,
+            &[id],
+            ReinitOutcome {
+                init_ok: true,
+                loads: vec![AgentLoadOutcome {
+                    agent_id: id,
+                    success: true,
+                    running_prompt_id: None,
+                    scheduler_background_loops: None,
+                    reported_permission_mode: None,
+                    plan_review_restoring: false,
+                    reload_owed: true,
+                }],
+            },
+        );
+        assert!(
+            app.agents[&id].folder_trust_reload.is_some(),
+            "the reload the grant owes is taken up"
+        );
+        // The session is idle, so the reload starts now: its close request is sent.
+        assert!(
+            app.pending_effects.iter().any(|e| matches!(
+                e,
+                crate::app::actions::Effect::FolderTrustClose { agent_id, .. } if *agent_id == id
+            )),
+            "the owed reload sends its close request"
+        );
     }
 
     // ── reconnect_restore_outcome ────────────────────────────────────────
@@ -7036,7 +7148,7 @@ mod tests {
             if let Some(agent) = app.agents.get_mut(&id) {
                 agent
                     .inline_media_ids
-                    .insert(std::path::PathBuf::from("/tmp/media.png"), 5);
+                    .insert(std::path::PathBuf::from("/tmp/media.png").into(), 5);
                 agent.last_placed_ids.insert(5);
             }
         };
@@ -8764,7 +8876,7 @@ mod tests {
         assert!(!gate.scroll_ok(false));
     }
 
-    // ---- P196 round 4 (Astra r3) ----
+    // ---- P196 round 4 ----
 
     /// Item 1: every combination of the inner gates, all futures ready. The first live branch in priority order must
     /// win; when none is live the call stays pending (it never panics and never resolves).

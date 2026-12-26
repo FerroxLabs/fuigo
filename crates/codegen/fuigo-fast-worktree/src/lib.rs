@@ -35,6 +35,7 @@ mod nfs;
 mod nfs;
 #[cfg(target_os = "linux")]
 mod overlay;
+pub mod start_record;
 pub mod sync;
 #[cfg(test)]
 mod test_support;
@@ -100,8 +101,8 @@ pub use git::operand::{
     validate_worktree_name,
 };
 pub use git::{
-    KeepReason, Reclaim, reclaimable_after_snapshot, remove_stale_worktree_registration,
-    remove_stale_worktree_registrations_under,
+    KeepReason, Reclaim, is_registered_worktree, reclaimable_after_snapshot,
+    remove_stale_worktree_registration, remove_stale_worktree_registrations_under,
 };
 pub use metrics::{
     grove_wt_create_count, grove_wt_create_last_duration_ns, record_grove_wt_create,
@@ -133,6 +134,9 @@ pub use worktree::{STRATEGY_GROVE_FUSE, STRATEGY_GROVE_NFS, STRATEGY_NFS, is_gro
 pub fn count_tracked_files(repo_path: &std::path::Path) -> anyhow::Result<usize> {
     let repo = gix::discover(repo_path)
         .map_err(|e| anyhow::anyhow!("failed to discover git repo: {e}"))?;
+    if let Some(damaged) = git::status::damaged_index(repo.git_dir(), repo.object_hash()) {
+        return Err(damaged);
+    }
     let index = repo
         .index_or_load_from_head()
         .map_err(|e| anyhow::anyhow!("failed to load git index: {e}"))?;

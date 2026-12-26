@@ -200,7 +200,9 @@ impl SessionActor {
         {
             return Err(());
         }
-        Ok(if attributable {
+        // Cut calls alone never make another prompt's bill incomplete: clients that do not ask for them are not told
+        let only_cut = !incomplete && by_model.iter().all(|(_, totals)| totals.is_only_cut());
+        Ok(if attributable || only_cut {
             SubagentUsageApply::AttributedToPrompt
         } else {
             SubagentUsageApply::SessionOnly
@@ -913,6 +915,11 @@ impl SessionActor {
                         finished_marginal,
                     );
                 }
+                // Taken before the hooks run; dropped unsent on any path below, the child starts without context.
+                let start_context = crate::agent::subagent::take_start_context(
+                    &self.session_info.id.0,
+                    subagent_id,
+                );
                 let envelope = self.fire_hook(
                     fuigo_hooks::event::HookEventName::SubagentStart,
                     None,
@@ -926,14 +933,49 @@ impl SessionActor {
                 );
                 let hook_registry_snapshot = self.hook_registry.borrow().clone();
                 if let Some(registry) = hook_registry_snapshot {
-                    let ctx = self.hook_run_ctx();
-                    let _ = fuigo_hooks::dispatcher::dispatch_non_blocking(
-                        &registry,
-                        fuigo_hooks::event::HookEventName::SubagentStart,
-                        &envelope,
-                        &ctx,
-                    )
-                    .await;
+                    // Off the actor loop, so parallel children's hooks run side by side: each child's 5 s wait
+                    // then covers its own hook, not its siblings' hooks queued ahead of it.
+                    let (session_id, workspace_root) = (
+                        self.session_info.id.0.to_string(),
+                        self.hook_resolved_workspace_root.to_string(),
+                    );
+                    let (process_scope, mcp, model) = {
+                        let ctx = self.hook_run_ctx();
+                        (ctx.process_scope, ctx.mcp, ctx.model)
+                    };
+                    tokio::task::spawn_local(async move {
+                        let ctx = fuigo_hooks::runner::RunContext {
+                            session_id: &session_id,
+                            workspace_root: &workspace_root,
+                            process_scope,
+                            mcp,
+                            model,
+                        };
+                        let mut output = fuigo_hooks::dispatcher::ObserveOutput::default();
+                        let _ = fuigo_hooks::dispatcher::dispatch_observe(
+                            &registry,
+                            fuigo_hooks::event::HookEventName::SubagentStart,
+                            &envelope,
+                            &ctx,
+                            &mut output,
+                        )
+                        .await;
+                        if let Some(tx) = start_context {
+                            let items = output
+                                .context
+                                .iter()
+                                .map(|c| {
+                                    super::reminders::wrap_hook_note_item(
+                                        fuigo_hooks::event::HookEventName::SubagentStart,
+                                        HookNoteKind::Context,
+                                        &c.hook_name,
+                                        &c.text,
+                                    )
+                                })
+                                .collect();
+                            let _ = tx.send(items);
+                        }
+                    });
                 }
             }
             FuigoSessionUpdate::SubagentFinished {
@@ -960,6 +1002,7 @@ impl SessionActor {
                     }
                 }
                 if self.goal_harness_enabled() && self.goal_tracker.lock().snapshot().is_some() {
+                    self.refresh_goal_spend().await;
                     let current_tokens = self.chat_state_handle.get_total_tokens().await as i64;
                     let (tokens_used, finished_marginal) = self.goal_tokens(current_tokens);
                     let notify = self.goal_notify_sender();
@@ -1307,8 +1350,11 @@ impl SessionActor {
             update,
             meta: Some(meta),
         };
-        let persisted_update =
-            crate::session::storage::SessionUpdate::Fuigo(Box::new(notification.clone()));
+        let mut stored = notification.clone();
+        if let FuigoSessionUpdate::TurnCompleted { usage, .. } = &mut stored.update {
+            *usage = usage.take().and_then(|usage| usage.into_stored());
+        }
+        let persisted_update = crate::session::storage::SessionUpdate::Fuigo(Box::new(stored));
         match durability {
             crate::session::storage::jsonl::AppendDurability::Buffered => {
                 let _ = self

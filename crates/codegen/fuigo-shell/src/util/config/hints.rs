@@ -159,7 +159,7 @@ pub fn resolve_hints(
     user: Option<&TomlValue>,
     managed: Option<&TomlValue>,
 ) -> ResolvedHints {
-    // P183 round 8: an admin policy file that is broken with no validated copy could have pinned these preferences; the most
+    // An admin policy file that is broken with no validated copy could have pinned these preferences; the most
     // conservative value (never open a worktree on its own) applies, not the default
     if !fuigo_config::broken_admin_files().is_empty() {
         return ResolvedHints {

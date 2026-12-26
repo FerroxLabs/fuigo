@@ -264,7 +264,7 @@ fn content_key(spec: &HookSpec) -> (HookEventName, String, String, String) {
         spec.command_raw.clone().unwrap_or_default(),
         // An `mcp_tool` handler has neither, so its target stands in (two different tools are two hooks).
         spec.url_raw.clone().unwrap_or_else(|| {
-            // A `prompt` or `agent` handler has none of them, so all that decides how it runs does (R-222), its timeout
+            // A `prompt` or `agent` handler has none of them, so all that decides how it runs does, its timeout
             // included. JSON keeps the parts apart.
             if let Some(prompt) = &spec.prompt {
                 return serde_json::json!([
@@ -919,7 +919,7 @@ mod tests {
         assert!(!registry.hooks_for(HookEventName::PreToolUse)[0].fail_closed);
     }
 
-    /// R-222: a model hook is a duplicate only of one that runs exactly the same, so no gate vanishes behind a near twin.
+    /// A model hook is a duplicate only of one that runs exactly the same, so no gate vanishes behind a near twin.
     #[test]
     fn model_hooks_are_duplicates_only_when_they_run_the_same() {
         let load = |handlers: &[serde_json::Value]| {

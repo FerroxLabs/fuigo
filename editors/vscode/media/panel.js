@@ -17,12 +17,24 @@
   const scroll = () => { log.scrollTop = log.scrollHeight; };
   const add = (e) => { log.appendChild(e); scroll(); return e; };
 
-  function stream(kind, text) {
-    if (!current || current.kind !== kind) current = { kind, el: add(el('div', 'msg ' + kind + (kind === 'agent' ? ' md' : ''), '')), raw: '' };
-    current.raw += text;
-    if (kind === 'agent') current.el.innerHTML = fuigoMarkdown.render(current.raw);
+  // Chunks only grow `raw`; the bubble is repainted at most once per frame, and at once when the stream ends.
+  let frame = 0;
+  function paint() {
+    frame = 0;
+    if (!current || !current.dirty) return;
+    current.dirty = false;
+    if (current.kind === 'agent') current.el.innerHTML = fuigoMarkdown.render(current.raw);
     else current.el.textContent = current.raw;
     scroll();
+  }
+  function endStream() { paint(); current = null; }
+
+  function stream(kind, text) {
+    if (current && current.kind !== kind) endStream();
+    if (!current) current = { kind, el: add(el('div', 'msg ' + kind + (kind === 'agent' ? ' md' : ''), '')), raw: '', dirty: false };
+    current.raw += text;
+    current.dirty = true;
+    if (!frame) frame = window.requestAnimationFrame(paint);
   }
 
   const STATUS = { pending: '…', in_progress: '⟳', completed: '✓', failed: '✗' };
@@ -41,7 +53,7 @@
       head.addEventListener('click', () => { body.hidden = !body.hidden; });
       t = { card, status, title, body };
       tools.set(u.toolCallId, t);
-      current = null;
+      endStream();
     }
     if (u.title) t.title.textContent = u.title;
     if (u.status) { t.status.textContent = STATUS[u.status] || u.status; t.card.dataset.status = u.status; }
@@ -54,7 +66,7 @@
   }
 
   function plan(entries) {
-    if (!planEl) { planEl = add(el('div', 'plan')); current = null; }
+    if (!planEl) { planEl = add(el('div', 'plan')); endStream(); }
     planEl.replaceChildren(el('div', 'plan-head', 'Plan'));
     const ul = el('ul');
     for (const e of entries || []) {
@@ -80,14 +92,14 @@
     const m = ev.data;
     switch (m.type) {
       case 'update': onUpdate(m.update); break;
-      case 'user': current = null; planEl = null; add(el('div', 'msg user', m.text)); break;
+      case 'user': endStream(); planEl = null; add(el('div', 'msg user', m.text)); break;
       case 'busy': stop.hidden = !m.busy; send.disabled = m.busy; break;
       case 'turnEnd':
-        current = null;
+        endStream();
         if (m.stopReason && m.stopReason !== 'end_turn') add(el('div', 'notice', m.stopReason === 'cancelled' ? 'Turn stopped.' : 'Turn ended: ' + m.stopReason));
         break;
-      case 'error': current = null; add(el('div', 'notice error', m.text)); break;
-      case 'notice': current = null; add(el('div', 'notice', m.text)); break;
+      case 'error': endStream(); add(el('div', 'notice error', m.text)); break;
+      case 'notice': endStream(); add(el('div', 'notice', m.text)); break;
       case 'clear': log.replaceChildren(); tools.clear(); current = null; planEl = null; break;
       case 'modes':
         mode.replaceChildren(...(m.modes || []).map((x) => { const o = el('option', null, x.name || x.id); o.value = x.id; if (x.description) o.title = x.description; return o; }));

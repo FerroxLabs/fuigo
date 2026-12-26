@@ -109,7 +109,7 @@ fn acp_error_to_io_kind(err: &acp::Error) -> Option<std::io::ErrorKind> {
 mod tests {
     use super::*;
 
-    /// P166/S12, Astra r1 HIGH: the ACP backend now takes the bounded path, and an over-cap client response is refused.
+    /// The ACP backend now takes the bounded path, and an over-cap client response is refused.
     #[tokio::test]
     async fn bounded_read_refuses_an_over_cap_response() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -144,7 +144,7 @@ mod tests {
         client.abort();
     }
 
-    /// R-55: the client's file system is on another machine, so a write through it reports its identity as
+    /// The client's file system is on another machine, so a write through it reports its identity as
     /// unavailable, never a look at this machine's disk (which may hold an unrelated file at that path).
     #[allow(
         clippy::disallowed_methods,

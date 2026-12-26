@@ -400,11 +400,32 @@ async fn handle_notification(
         }
         ToolNotification::FileWritten(written) => {
             let prompt_index = *config.prompt_index.lock().await;
+            // What the path held before and after, as git blob ids, for the rewind's continuity check. A file that
+            // existed with bytes the tool could not report is unknown, never absent.
+            {
+                use fuigo_workspace::session::file_state::BlobState;
+                let before = match (&written.previous_content, written.is_new_file) {
+                    (Some(text), _) => BlobState::of(text.as_bytes()),
+                    (None, true) => BlobState::Absent,
+                    (None, false) => BlobState::Unknown,
+                };
+                config
+                    .file_state_tracker
+                    .record_tool_write(
+                        prompt_index,
+                        &written.absolute_path,
+                        &config.cwd,
+                        before,
+                        BlobState::of(written.content.as_bytes()),
+                    )
+                    .await;
+            }
             config.hunk_tracker_handle.record_agent_write(
                 written.absolute_path.clone(),
                 written.content.clone(),
                 prompt_index,
                 written.previous_content.clone(),
+                written.is_new_file,
             );
             if written.previous_content.is_some() || written.is_new_file {
                 config

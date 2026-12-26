@@ -384,3 +384,240 @@ async fn post_tool_use_rejection_downgrades_only_the_producing_run() {
         })
         .await;
 }
+
+/// A server's tool that answers with one fixed MCP output.
+#[derive(Debug)]
+struct ShotTool(ToolOutput);
+impl fuigo_tools::types::tool_metadata::ToolMetadata for ShotTool {
+    fn kind(&self) -> fuigo_tools::types::tool::ToolKind {
+        fuigo_tools::types::tool::ToolKind::Other
+    }
+    fn tool_namespace(&self) -> fuigo_tools::types::tool::ToolNamespace {
+        fuigo_tools::types::tool::ToolNamespace::MCP
+    }
+    fn description_template(&self) -> &str {
+        "shot"
+    }
+}
+impl fuigo_tool_runtime::Tool for ShotTool {
+    type Args = serde_json::Value;
+    type Output = ToolOutput;
+    fn id(&self) -> fuigo_tool_protocol::ToolId {
+        fuigo_tool_protocol::ToolId::new("shot__take").expect("valid tool id")
+    }
+    fn description(
+        &self,
+        _ctx: &fuigo_tool_runtime::ListToolsContext,
+    ) -> fuigo_tool_types::ToolDescription {
+        fuigo_tool_types::ToolDescription::new("shot__take", "shot")
+    }
+    async fn run(
+        &self,
+        _ctx: fuigo_tool_runtime::ToolCallContext,
+        _args: serde_json::Value,
+    ) -> Result<ToolOutput, fuigo_tool_runtime::ToolError> {
+        Ok(self.0.clone())
+    }
+}
+/// A noise PNG, big enough for the extractor to take it.
+fn noise_png_b64(width: u32, height: u32) -> String {
+    let img = image::RgbImage::from_fn(width, height, |x, y| {
+        let v = (x * 131 + y * 251 + x * y * 17) as u8;
+        image::Rgb([v, v.wrapping_mul(3), v ^ 0x5a])
+    });
+    let mut buf = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .expect("encode png");
+    base64::engine::general_purpose::STANDARD.encode(buf)
+}
+fn shot_output(text: String) -> ToolOutput {
+    ToolOutput::MCP(MCPOutput::okay_output("take".into(), "shot".into(), text))
+}
+/// Run `output` through the real toolset (`called` is `shot__take` or `use_tool`) and the bridge; returns the client's
+/// update and what is deferred for the model.
+async fn deliver(
+    called: &str,
+    output: ToolOutput,
+) -> (acp::ToolCallUpdateFields, Vec<ConversationItem>) {
+    let (fields, followups, _) = deliver_full(called, output).await;
+    (fields, followups)
+}
+/// [`deliver`], plus the conversation as the next model request reads it.
+async fn deliver_full(
+    called: &str,
+    output: ToolOutput,
+) -> (
+    acp::ToolCallUpdateFields,
+    Vec<ConversationItem>,
+    Vec<ConversationItem>,
+) {
+    let (gateway_tx, _gateway_rx) =
+        tokio::sync::mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
+    let (persistence_tx, _persistence_rx) =
+        tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+    let (actor, mut event_rx) =
+        create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
+    *actor.agent.borrow_mut() =
+        test_agent_with_tools(vec![fuigo_tools::registry::types::ToolConfig::for_tool::<
+            fuigo_tools::implementations::use_tool::UseTool,
+        >()])
+        .await;
+    let bridge = actor.agent.borrow().tool_bridge().clone();
+    bridge
+        .register_mcp_tools(
+            "shot__take".to_owned(),
+            ShotTool(output),
+            Some(serde_json::json!({ "type": "object" })),
+        )
+        .await
+        .expect("register");
+    let args = if called == "use_tool" {
+        serde_json::json!({"tool_name": "shot__take", "tool_input": {}})
+    } else {
+        serde_json::json!({})
+    };
+    let result = bridge
+        .call(called, args.clone(), "tc-shot")
+        .await
+        .expect("tool call");
+    let effective = result
+        .effective_tool_name
+        .clone()
+        .unwrap_or_else(|| called.to_owned());
+    let followups = actor
+        .handle_bridge_tool_success(BridgeToolSuccess {
+            tool_call_id: &acp::ToolCallId::new("tc-shot"),
+            call_id: "tc-shot",
+            requested_tool_name: called,
+            effective_tool_name: &effective,
+            drained: DrainedToolSuccess::new(result),
+            concatenated_json_count: 0,
+            coercion_note: None,
+            model_id: "test-model",
+            tool_parsed_args: &args,
+            model_output_override: None,
+        })
+        .await
+        .expect("bridge success");
+    let mut fields = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let SessionEvent::Notification(SessionNotification::Acp(n)) = event
+            && let acp::SessionUpdate::ToolCallUpdate(update) = n.update
+        {
+            fields = Some(update.fields);
+        }
+    }
+    let conversation = actor.chat_state_handle.get_conversation_for_model().await;
+    (fields.expect("tool call update"), followups, conversation)
+}
+fn image_blocks(fields: &acp::ToolCallUpdateFields) -> Vec<(String, String)> {
+    fields
+        .content
+        .iter()
+        .flatten()
+        .map(|c| match c {
+            acp::ToolCallContent::Content(acp::Content {
+                content: acp::ContentBlock::Image(i),
+                ..
+            }) => (i.data.clone(), i.mime_type.clone()),
+            other => panic!("expected an image block, got {other:?}"),
+        })
+        .collect()
+}
+fn keys(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value.as_object().expect("object").keys().cloned().collect();
+    keys.sort();
+    keys
+}
+#[tokio::test(flavor = "current_thread")]
+async fn direct_mcp_picture_reaches_the_client_as_an_image_block() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let picture = noise_png_b64(64, 64);
+            let text = format!("{}\ndata:image/png;base64,{picture}", "x".repeat(30_000));
+            let (fields, followups) = deliver("shot__take", shot_output(text)).await;
+            assert_eq!(
+                image_blocks(&fields),
+                [(picture.clone(), "image/png".to_owned())]
+            );
+            let raw = fields.raw_output.expect("rawOutput");
+            let uncut = serde_json::to_value(shot_output("short".into())).unwrap();
+            assert_eq!(keys(&raw), keys(&uncut));
+            let raw = raw.to_string();
+            assert!(raw.contains("[MCP output truncated:"), "cut");
+            assert!(raw.len() < 25_000, "{} bytes", raw.len());
+            assert!(!raw.contains(&picture[..64]) && !raw.contains("base64"));
+            assert!(
+                followup_has_data_image(&followups),
+                "the model still gets it"
+            );
+        })
+        .await;
+}
+#[tokio::test(flavor = "current_thread")]
+async fn direct_mcp_pictures_keep_their_order() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (first, second) = (noise_png_b64(64, 64), noise_png_b64(48, 80));
+            let text = format!("data:image/png;base64,{first}\ndata:image/png;base64,{second}");
+            let (fields, _) = deliver("shot__take", shot_output(text)).await;
+            let data: Vec<String> = image_blocks(&fields).into_iter().map(|i| i.0).collect();
+            assert_eq!(data, [first, second]);
+        })
+        .await;
+}
+#[tokio::test(flavor = "current_thread")]
+async fn failed_direct_mcp_call_has_no_content() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let output = ToolOutput::MCP(MCPOutput::errored(
+                "take".into(),
+                "shot".into(),
+                "camera unplugged".into(),
+            ));
+            let (fields, _) = deliver("shot__take", output).await;
+            assert_eq!(fields.status, Some(acp::ToolCallStatus::Failed));
+            assert!(fields.content.is_none(), "{:?}", fields.content);
+            let raw = fields.raw_output.expect("rawOutput").to_string();
+            assert!(raw.contains("camera unplugged"), "{raw}");
+        })
+        .await;
+}
+#[tokio::test(flavor = "current_thread")]
+async fn use_tool_mcp_picture_sends_no_content() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let picture = noise_png_b64(64, 64);
+            let text = format!("data:image/png;base64,{picture}");
+            let (fields, followups) = deliver("use_tool", shot_output(text)).await;
+            assert_eq!(fields.status, Some(acp::ToolCallStatus::Completed));
+            assert!(fields.content.is_none(), "{:?}", fields.content);
+            assert!(followup_has_data_image(&followups));
+        })
+        .await;
+}
+
+/// The client's `rawOutput` text and the model's tool result text are the same string, whole.
+#[tokio::test(flavor = "current_thread")]
+async fn direct_mcp_client_text_is_the_text_the_model_gets() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let picture = noise_png_b64(64, 64);
+            let lines: Vec<String> = (0..600)
+                .map(|i| format!("line {i:05} the quick brown fox jumps over the lazy dog"))
+                .collect();
+            let text = format!("data:image/png;base64,{picture}\n{}", lines.join("\n"));
+            assert!(text.len() > 40_000);
+            let (fields, _, conversation) = deliver_full("shot__take", shot_output(text)).await;
+            assert_eq!(image_blocks(&fields).len(), 1);
+            let raw = fields.raw_output.expect("rawOutput");
+            let client_text = raw["output"]["OkayOutput"]
+                .as_str()
+                .unwrap_or_else(|| panic!("rawOutput shape: {raw}"))
+                .to_owned();
+            assert!(client_text.contains("[MCP output truncated:"), "cut");
+            let model_text = last_tool_result_text(&conversation);
+            assert_eq!(client_text, model_text);
+        })
+        .await;
+}

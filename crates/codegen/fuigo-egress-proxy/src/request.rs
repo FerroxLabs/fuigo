@@ -169,11 +169,13 @@ pub(crate) async fn read_head<S: AsyncRead + Unpin>(
     max: usize,
 ) -> Result<(Vec<u8>, Vec<u8>), ProxyError> {
     let mut bytes = Vec::new();
+    // Where the next scan starts: three bytes back, so a terminator split across reads is still seen.
+    let mut scanned = 0;
     loop {
-        if let Some(end) = bytes
+        if let Some(end) = bytes[scanned..]
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
-            .map(|index| index + 4)
+            .map(|index| scanned + index + 4)
         {
             if end > max {
                 return Err(ProxyError::TooLarge);
@@ -189,6 +191,7 @@ pub(crate) async fn read_head<S: AsyncRead + Unpin>(
         if count == 0 {
             return Err(ProxyError::Malformed);
         }
+        scanned = bytes.len().saturating_sub(3);
         bytes.extend_from_slice(&buffer[..count]);
     }
 }

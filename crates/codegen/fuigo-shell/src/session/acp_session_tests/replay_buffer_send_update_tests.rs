@@ -150,6 +150,7 @@ pub(super) async fn make_replay_send_update_fixture() -> ReplaySendUpdateFixture
             auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
             overflow_compactions_since_response: std::cell::Cell::new(0),
             ineffective: Default::default(),
+            size_floor: Default::default(),
             size_refused: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode: fuigo_chat_state::CompactionMode::Transcript,

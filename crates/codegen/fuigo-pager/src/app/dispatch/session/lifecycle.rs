@@ -268,10 +268,10 @@ fn abandon_agent_as_unused_husk(app: &mut AppView, id: AgentId) -> Vec<Effect> {
         .map(|a| {
             (
                 a.session.session_id.clone(),
-                a.session.cwd.display().to_string(),
+                fuigo_paths::path_key(&a.session.cwd),
             )
         })
-        .unwrap_or((None, app.cwd.display().to_string()));
+        .unwrap_or((None, fuigo_paths::path_key(&app.cwd)));
     remove_agent_and_cleanup(app, id);
     let mut effects = unregister_session_effect(session_id.clone());
     if let Some(session_id) = session_id {
@@ -332,7 +332,7 @@ pub(crate) fn reveal_home_session_for_peer_delivery(app: &mut AppView, id: Agent
         app.optimistic_home_husk = None;
     }
 }
-/// A phone acted on session `id` (a prompt, an answer, or `new` from it; R-441 (1)): it is no longer an unused husk,
+/// A phone acted on session `id` (a prompt, an answer, or `new` from it): it is no longer an unused husk,
 /// whatever view is open, so no Ctrl+N, resume or load deletes it; on Welcome it comes on screen as for a peer message.
 pub(crate) fn keep_session_a_phone_used(app: &mut AppView, id: AgentId) {
     if app.home_session_agent == Some(id) {
@@ -760,7 +760,7 @@ pub(in crate::app::dispatch) fn dispatch_delete_current_session_answered(
     };
     let Some((session_id, cwd, running_bg_tasks)) = app.agents.get(&id).and_then(|agent| {
         let session_id = agent.session.session_id.clone()?;
-        let cwd = agent.session.cwd.display().to_string();
+        let cwd = fuigo_paths::path_key(&agent.session.cwd);
         let running_bg_tasks: Vec<String> = agent
             .session
             .bg_tasks
@@ -837,8 +837,9 @@ pub(in crate::app::dispatch) fn dispatch_trust_folder(app: &mut AppView) -> Vec<
                     persist: fuigo_workspace::folder_trust::PersistStatus::NotSaved { error },
                     ..
                 } => format!(
-                    "Couldn't save folder trust ({error}), so this folder stays untrusted. Check that your Fuigo home \
-                     ($FUIGO_HOME, default ~/.fuigo) is writable, then press y again (or n to continue untrusted)."
+                    "Couldn't save folder trust ({error}), so this folder stays untrusted.{} Check that your Fuigo \
+                     home ($FUIGO_HOME, default ~/.fuigo) is writable, then press y again (or n to continue untrusted).",
+                    super::super::status::sandbox_write_hint(&error.to_string())
                 ),
                 _ => outcome.to_string(),
             };
@@ -858,7 +859,8 @@ pub(in crate::app::dispatch) fn dispatch_decline_trust_folder(app: &mut AppView)
     if let Err(error) = fuigo_workspace::folder_trust::decline_folder_trust_key(workspace) {
         app.show_toast(&format!(
             "Couldn't save your answer ({error}): this folder stays untrusted until Fuigo exits and will be asked \
-             about again next time."
+             about again next time.{}",
+            super::super::status::sandbox_write_hint(&error.to_string())
         ));
     }
     finish_trust(app)
@@ -1392,7 +1394,7 @@ pub(in crate::app::dispatch) fn handle_session_created(
         }
         effects.push(Effect::RegisterActiveSession {
             session_id: session_id_clone,
-            cwd: agent.session.cwd.display().to_string(),
+            cwd: fuigo_paths::path_key(&agent.session.cwd),
         });
         notify_session_ready(&app.notification_service, agent);
         note_peek_page_flip(app, agent_id, drain.page_flip_entry);
@@ -1516,7 +1518,7 @@ pub(in crate::app::dispatch) fn handle_worktree_session_created(
         }
         effects.push(Effect::RegisterActiveSession {
             session_id: session_id_clone,
-            cwd: agent.session.cwd.display().to_string(),
+            cwd: fuigo_paths::path_key(&agent.session.cwd),
         });
         notify_session_ready(&app.notification_service, agent);
         note_peek_page_flip(app, agent_id, drain.page_flip_entry);
@@ -1616,7 +1618,7 @@ pub(in crate::app::dispatch) fn handle_session_failed(
         .agents
         .get(&agent_id)
         .is_some_and(|a| a.session.session_id.is_none() && a.session.forked_from.is_none());
-    // W-TUI-115 (R-193): a tab opened to implement an approved plan stays, with the plan in its own prompt box.
+    // W-TUI-115: a tab opened to implement an approved plan stays, with the plan in its own prompt box.
     let keeps_plan = is_orphan
         && app
             .agents

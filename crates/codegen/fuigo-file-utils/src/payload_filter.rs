@@ -27,7 +27,7 @@ pub fn install(filter: PayloadFilter) {
     let _ = FILTER.set(filter);
 }
 
-/// Install this process's archive filter, applied by the upload queue to gzip artifacts (Astra r2 #2: a memory
+/// Install this process's archive filter, applied by the upload queue to gzip artifacts (a memory
 /// archive spilled by an earlier version and recovered at startup). The first installation wins.
 pub fn install_archive(filter: ArchiveFilter) {
     let _ = ARCHIVE_FILTER.set(filter);
@@ -197,7 +197,7 @@ mod tests {
         }
     }
 
-    /// P149 (S14/K16, Astra r1 #2): with the process's filter installed, text sent by `upload_bytes`, by
+    /// P149 (S14/K16): with the process's filter installed, text sent by `upload_bytes`, by
     /// `upload_file` and by the upload queue's worker (the path workspace uploads and recovered spills take) carries
     /// the filtered bytes; a binary payload is sent unchanged; the file on disk is not rewritten.
     #[tokio::test]
@@ -252,7 +252,7 @@ mod tests {
                 0,
             )
             .await;
-        // Astra r2 #2: a gzip artifact in the queue (a recovered memory-archive spill) goes through the archive filter.
+        // A gzip artifact in the queue (a recovered memory-archive spill) goes through the archive filter.
         let raw_archive: Vec<u8> = [&[0x1fu8, 0x8b][..], b"p149-archive-raw"].concat();
         let _ = queue
             .enqueue_bytes_blocking(
@@ -298,7 +298,7 @@ mod tests {
         );
     }
 
-    /// P149 (S14/K16, Astra r2 #2/r3 #6): a text spill recovered from an earlier run (written unfiltered) is sent
+    /// P149: a text spill recovered from an earlier run (written unfiltered) is sent
     /// through the filter by the queue worker, not as it was found.
     #[tokio::test]
     async fn a_recovered_text_spill_is_filtered_before_it_is_sent() {
@@ -375,7 +375,7 @@ mod tests {
         );
     }
 
-    /// P149 (S14/K16, Astra r3 #6): a text file the queue compresses (zstd, at upload time) is compressed from the
+    /// P149 (S14/K16): a text file the queue compresses (zstd, at upload time) is compressed from the
     /// filtered copy, so the stream the proxy receives, once decompressed, carries no marker.
     #[tokio::test]
     async fn a_compressed_queued_text_file_is_filtered_before_it_is_compressed() {

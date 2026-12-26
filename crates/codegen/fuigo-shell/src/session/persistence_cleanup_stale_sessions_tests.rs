@@ -423,7 +423,7 @@ fn mark_session_live_never_follows_a_symlinked_summary() {
     assert_eq!(age.unix_seconds(), mtime.unix_seconds());
 }
 
-// ── Astra r1 (HIGH): another process attaching an idle session while the sweep is deciding ──
+// Another process attaching an idle session while the sweep is deciding ──
 
 /// A live actor anywhere holds `turn_owner.lock` shared for its whole life: its session is never removed, however
 /// long it has been idle.
@@ -514,7 +514,7 @@ fn an_idle_session_whose_lock_file_is_a_symlink_is_kept() {
     assert!(!target.exists(), "the link's target is never created");
 }
 
-// ── Astra r2/r3 (HIGH): an attach that starts after the sweep's last look ──
+// An attach that starts after the sweep's last look ──
 
 /// The sweep holds the session's sweep lock exclusively from its last look until the session has left its path. An attach that
 /// starts in that window waits in `mark_session_live` (asynchronously) and then finds no session; it never marks or
@@ -623,7 +623,7 @@ fn an_attach_never_waits_for_an_actor_or_a_recovery() {
     );
 }
 
-/// Astra r3: once the session has left its path nothing can be opened there, so no attach can create a fresh
+/// Once the session has left its path nothing can be opened there, so no attach can create a fresh
 /// `turn_owner.lock` (a file the sweep's locks do not cover) and start an actor in the tree being deleted. The removal
 /// renames the whole folder first, atomically.
 #[test]
@@ -1041,7 +1041,7 @@ fn an_identity_repair_in_progress_cannot_erase_an_attachs_mark() {
     drop(repair);
 
     assert!(outcome.is_ok(), "{outcome:?}");
-    // P176 (Astra r2): released first, so the timestamp alone must keep the session (a held mark keeps it anyway)
+    // P176: released first, so the timestamp alone must keep the session (a held mark keeps it anyway)
     drop(outcome);
     assert!(
         mtime(&idle.join("updates.jsonl")) > SystemTime::now() - Duration::from_secs(3600),
@@ -1139,7 +1139,7 @@ fn a_waiting_attach_survives_the_unlinked_lock_and_finds_nothing() {
         assert!(block_on(mark_session_live(&idle)).is_ok(), "{rule}");
 
         assert!(outcome.is_ok(), "{rule}: {outcome:?}");
-        // P176 (Astra r2): the waiter's mark holds the unlinked lock file; Windows deletes it once that closes
+        // P176: the waiter's mark holds the unlinked lock file; Windows deletes it once that closes
         drop(outcome);
         assert_eq!(1, stats.sessions_removed, "{rule}: {stats:?}");
         assert!(!idle.exists(), "{rule}");
@@ -1486,7 +1486,7 @@ fn a_removal_folder_with_fresh_activity_is_kept() {
     assert!(fresh_leftover.join("updates.jsonl").is_file());
 }
 
-// ── P176 Astra r1 (HIGH): a second sweep and the first one's put-back ──
+// A second sweep and the first one's put-back ──
 
 /// A rename after which a second sweep of the whole tree runs, and then a mark whose descriptor was opened before the
 /// rename lands on the moved folder.
@@ -1577,7 +1577,7 @@ fn a_removal_folder_whose_session_lock_is_held_is_left_alone() {
     drop(lock);
 }
 
-// ── P176 Astra r3 (MEDIUM): the put-back never replaces what took the session's path ──
+// The put-back never replaces what took the session's path ──
 
 /// A rename that, once it has moved the session, leaves an EMPTY folder at its old path: a creator that recreated the
 /// session folder and has not written into it yet.

@@ -189,7 +189,7 @@ pub(crate) fn bind_model_at(
 /// leaves the file byte-identical.
 ///
 /// The ONE way this module writes: [`left_behind`] runs here on every edit, whatever `apply` did, so no write path can
-/// move a credential to another origin by leaving the check out (R-237 (1)).
+/// move a credential to another origin by leaving the check out.
 fn edit_provider_at(
     path: &Path,
     id: &str,
@@ -296,7 +296,7 @@ impl<'a> Meant<'a> {
     }
 }
 
-/// R-221 (1), R-237 (1): an edit never sends an old credential to another origin. The effective address of the provider,
+/// An edit never sends an old credential to another origin. The effective address of the provider,
 /// and of every model bound to it, is compared before and after; where the origin changed, `Err` names the first setting
 /// that would go along. Never its value.
 ///
@@ -524,7 +524,7 @@ fn apply_typed_endpoint(
         ))
     };
     let providers = subtable_mut(root, "model_providers", true)?;
-    // An empty table is an entry without a credential, and stays one (R-237 (3)).
+    // An empty table is an entry without a credential, and stays one.
     let is_new = !providers.contains_key(entry.id);
     let provider = subtable_mut(providers, entry.id, false)?;
     if provider.contains_key("api_base_url") {

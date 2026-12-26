@@ -53,6 +53,10 @@ pub(crate) fn merge_events(events: impl IntoIterator<Item = DebouncedEvent>) -> 
                 .entry(path)
                 .and_modify(|existing| match (*existing, kind) {
                     (_, FsEventKind::Removed) => *existing = FsEventKind::Removed,
+                    // Replaced within one batch (atomic save): the file exists afterwards
+                    (FsEventKind::Removed, FsEventKind::Created | FsEventKind::Modified) => {
+                        *existing = kind
+                    }
                     (FsEventKind::Created, FsEventKind::Modified) => {}
                     (FsEventKind::Modified, FsEventKind::Created) => {
                         *existing = FsEventKind::Created
@@ -74,4 +78,47 @@ pub(crate) fn merge_events(events: impl IntoIterator<Item = DebouncedEvent>) -> 
         .collect();
     merged.extend(rename_events);
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{CreateKind, Event, ModifyKind, RemoveKind};
+    use std::time::Instant;
+
+    fn ev(kind: EventKind, path: &str) -> DebouncedEvent {
+        DebouncedEvent::new(
+            Event::new(kind).add_path(PathBuf::from(path)),
+            Instant::now(),
+        )
+    }
+
+    fn kind_of(events: &[RawFsEvent], path: &str) -> Option<FsEventKind> {
+        let path = PathBuf::from(path);
+        events
+            .iter()
+            .find(|e| e.paths.contains(&path))
+            .map(|e| e.kind)
+    }
+
+    #[test]
+    fn removed_then_created_or_modified_in_one_batch_leaves_the_file_present() {
+        let merged = merge_events([
+            ev(EventKind::Remove(RemoveKind::File), "/a"),
+            ev(EventKind::Create(CreateKind::File), "/a"),
+            ev(EventKind::Remove(RemoveKind::File), "/b"),
+            ev(EventKind::Modify(ModifyKind::Any), "/b"),
+        ]);
+        assert_eq!(kind_of(&merged, "/a"), Some(FsEventKind::Created));
+        assert_eq!(kind_of(&merged, "/b"), Some(FsEventKind::Modified));
+    }
+
+    #[test]
+    fn created_then_removed_stays_removed() {
+        let merged = merge_events([
+            ev(EventKind::Create(CreateKind::File), "/a"),
+            ev(EventKind::Remove(RemoveKind::File), "/a"),
+        ]);
+        assert_eq!(kind_of(&merged, "/a"), Some(FsEventKind::Removed));
+    }
 }

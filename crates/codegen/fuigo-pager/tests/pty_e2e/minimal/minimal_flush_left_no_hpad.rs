@@ -69,6 +69,11 @@ async fn minimal_flush_left_no_hpad() {
     // Close the dropdown and clear the prompt so quit isn't intercepted
     harness.inject_keys(b"\x1b").expect("esc closes dropdown");
     harness.update(Duration::from_millis(100));
+    // Esc keeps the typed text, so the next prompt would become "/trarun ..."
+    harness
+        .inject_keys(b"\x15")
+        .expect("Ctrl+U clears the prompt");
+    harness.update(Duration::from_millis(100));
 
     // Permission modal: a scripted `run_terminal_command` tool call (no --yolo) opens the permission modal that replaces the prompt
     // Its rows must be flush-left too; previously the whole modal sat at the layout hpad (2 columns in)
@@ -92,7 +97,7 @@ async fn minimal_flush_left_no_hpad() {
         "permission modal",
     );
     // Allow once (Enter on the preselected row, P152) so the turn settles, then wait for idle.
-    // The card opened within the typing window of the prompt's Enter, so an Enter now is held as typing (audit S9-F4).
+    // The card opened within the typing window of the prompt's Enter, so an Enter now is held as typing.
     // A user reads the card first: let the window pass, then answer.
     harness.update(Duration::from_millis(1000));
     harness.inject_keys(b"\r").expect("allow once");

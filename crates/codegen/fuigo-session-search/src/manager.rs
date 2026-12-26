@@ -23,7 +23,9 @@ use crate::db::{
     with_search_index, with_search_index_blocking,
 };
 use crate::doc::{FileStamp, UpsertOutcome, build_session_doc, upsert_unless_unchanged};
-use crate::fts::{META_KEY_BOOTSTRAP_CLAIM, META_KEY_LAST_BOOTSTRAP, SessionSearchRow};
+use crate::fts::{
+    META_KEY_BOOTSTRAP_CLAIM, META_KEY_LAST_BOOTSTRAP, QueryResult, SessionSearchRow,
+};
 #[cfg(test)]
 use crate::fts::{META_KEY_SCHEMA_VERSION, SessionSearchIndex};
 use crate::recovery;
@@ -259,11 +261,14 @@ pub async fn execute_search(
     let offset = req.offset;
     let include_content = req.include_content;
     let query_owned = query.to_string();
+    let root_owned = root_dir.to_path_buf();
 
     let (query_result, claim_in_flight) = tokio::task::spawn_blocking(move || {
+        let journal = fuigo_sqlite_journal::JournalMode::for_db_path(&db_path);
         with_search_index(&db_path, |index| {
-            let result =
+            let mut result =
                 index.query(&query_owned, cwd.as_deref(), limit, offset, include_content)?;
+            drop_vanished_sessions(index, &root_owned, journal, &mut result);
             let claim_in_flight = index.get_meta(META_KEY_BOOTSTRAP_CLAIM)?.is_some()
                 && index.get_meta(META_KEY_LAST_BOOTSTRAP)?.is_none();
             Ok((result, claim_in_flight))
@@ -283,6 +288,34 @@ pub async fn execute_search(
         total_estimate: query_result.total_estimate,
         bootstrapping: healed || manager.progress.is_bootstrapping() || claim_in_flight,
     })
+}
+
+/// On a network mount (`journal` is `Truncate`), drop the hits whose session folder is gone from disk and evict them
+/// from the index: every host there has its own index, so a session another host deleted stays in this one. One stat
+/// per hit on the page; only a definite `NotFound` counts, any other error leaves the row alone. A local home keeps
+/// one index, which the delete itself updates, so it pays no stats.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "manager.rs: only stats a session folder to see whether it still exists; nothing is created, read or written inside it"
+)]
+fn drop_vanished_sessions(
+    index: &crate::fts::SessionSearchIndex,
+    root_dir: &Path,
+    journal: fuigo_sqlite_journal::JournalMode,
+    result: &mut QueryResult,
+) {
+    if journal != fuigo_sqlite_journal::JournalMode::Truncate {
+        return;
+    }
+    result.results.retain(|row| {
+        let folder = fuigo_config::sessions_cwd_dir_in(root_dir, &row.cwd).join(&row.session_id);
+        let gone =
+            matches!(std::fs::metadata(&folder), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        if gone {
+            let _ = index.delete_doc(&row.session_id);
+        }
+        !gone
+    });
 }
 
 /// Remove one session from an index built earlier, whether or not this process indexes.
@@ -537,6 +570,54 @@ mod tests {
             title: title.to_string(),
             updates_path: None,
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "manager.rs test: builds a session folder under a temp home so the existence check has one to find"
+    )]
+    fn hits_whose_session_folder_is_gone_are_dropped_and_evicted_on_a_network_home() {
+        use fuigo_sqlite_journal::JournalMode;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = search_db_path(tmp.path());
+        let kept = test_session("kept", "/ws", "findme kept");
+        let gone = test_session("gone", "/ws", "findme gone");
+        std::fs::create_dir_all(fuigo_config::sessions_cwd_dir_in(tmp.path(), "/ws").join("kept"))
+            .unwrap();
+        with_search_index(&db_path, |index| {
+            index.upsert_doc(&build_session_doc(&kept, String::new()))?;
+            index.upsert_doc(&build_session_doc(&gone, String::new()))?;
+            let mut result = index.query("findme", None, 10, 0, false)?;
+            assert_eq!(result.results.len(), 2);
+            drop_vanished_sessions(index, tmp.path(), JournalMode::Wal, &mut result);
+            assert_eq!(
+                result.results.len(),
+                2,
+                "a local home's results are not checked"
+            );
+            assert_eq!(
+                index.query("findme", None, 10, 0, false)?.results.len(),
+                2,
+                "nor evicted"
+            );
+            drop_vanished_sessions(index, tmp.path(), JournalMode::Truncate, &mut result);
+            assert_eq!(
+                result
+                    .results
+                    .iter()
+                    .map(|r| r.session_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["kept"]
+            );
+            assert_eq!(
+                index.query("findme", None, 10, 0, false)?.results.len(),
+                1,
+                "evicted"
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

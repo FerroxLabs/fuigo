@@ -10,6 +10,36 @@ use fuigo_telemetry::session_end::{self, Phase, SharedSessionEndTimer};
 pub(super) fn yolo_toggle_report(was: bool, actual: bool) -> Option<bool> {
     (was != actual).then_some(actual)
 }
+/// How many images the "no longer sent" note announces for an `ImageBudget` event.
+/// `evicted` is recounted from the whole history for every request, so a byte-limit eviction is announced once, when it
+/// first starts (`left_out_before == 0`); a count-limit eviction announces each increase.
+pub(super) fn images_to_announce(
+    evicted: usize,
+    left_out_before: usize,
+    byte_trigger: bool,
+) -> usize {
+    if byte_trigger && left_out_before > 0 {
+        0
+    } else {
+        evicted.saturating_sub(left_out_before)
+    }
+}
+#[cfg(test)]
+mod images_to_announce_tests {
+    use super::images_to_announce;
+    #[test]
+    fn byte_limit_announces_only_the_first_eviction() {
+        assert_eq!(images_to_announce(3, 0, true), 3);
+        assert_eq!(images_to_announce(4, 3, true), 0);
+        assert_eq!(images_to_announce(9, 4, true), 0);
+    }
+    #[test]
+    fn count_limit_announces_every_increase() {
+        assert_eq!(images_to_announce(4, 0, false), 4);
+        assert_eq!(images_to_announce(8, 4, false), 4);
+        assert_eq!(images_to_announce(8, 8, false), 0);
+    }
+}
 #[cfg(test)]
 mod yolo_toggle_report_tests {
     use super::yolo_toggle_report;
@@ -56,7 +86,7 @@ mod permission_mode_order_tests {
         &actor.permission_mode_order
     }
 
-    /// R-112 (2): the order is per session. One session holding its order (a slow session folder) never stalls another
+    /// The order is per session. One session holding its order (a slow session folder) never stalls another
     /// session's mode change.
     #[tokio::test(flavor = "current_thread")]
     async fn one_sessions_order_never_stalls_another() {
@@ -442,7 +472,7 @@ impl StartupTasks {
         }
     }
 }
-/// F3-SNAP-14 (R-99): a change to a session's approval mode, as requested (the setter applies the pin and the Auto gate).
+/// A change to a session's approval mode, as requested (the setter applies the pin and the Auto gate).
 pub(super) enum PermissionModeChange {
     Yolo(bool),
     Auto(bool),
@@ -451,14 +481,14 @@ pub(super) enum PermissionModeChange {
     FromCli,
 }
 impl SessionActor {
-    /// F3-SNAP-14 (R-99): the one path that changes a session's effective approval mode. It applies `change` and stores
+    /// The one path that changes a session's effective approval mode. It applies `change` and stores
     /// the mode the session then runs in (after the pin and the Auto gate) when the stored marker differs. `None` changes
     /// nothing and stores the mode the session started in (a command-line flag, a headless resume, the default).
     pub(super) async fn set_permission_mode(&self, change: Option<PermissionModeChange>) {
         let at_start = change.is_none();
         let explicit = matches!(change, Some(PermissionModeChange::FromCli))
             || (at_start && self.startup_hints.explicit_permission_mode);
-        // R-106 (1): only the owner's spawn stores its start mode; a foreign load never loosens the stored one.
+        // Only the owner's spawn stores its start mode; a foreign load never loosens the stored one.
         if at_start && self.startup_hints.foreign_start {
             return;
         }
@@ -475,7 +505,7 @@ impl SessionActor {
         let mode = crate::session::persistence::effective_permission_mode(&self.permissions);
         let stored = crate::session::persistence::stored_permission_mode(&self.session_info).await;
         // No marker, and an older build's `default`, read as ask, except at the start of an explicit command-line mode
-        // (R-106 (2)), which stores even `ask` over them.
+        // which stores even `ask` over them.
         let stored_mode = if explicit {
             stored.as_deref()
         } else {
@@ -568,7 +598,7 @@ pub(super) async fn run_session(
         });
     }
     let _workflow_watch = crate::config::watcher::ProjectDiscoveryWatcher::start(
-        std::path::Path::new(session.session_info.cwd.as_str()),
+        &session.session_info.cwd_path(),
         &crate::util::fuigo_home::fuigo_home(),
     )
     .map(|(mut watcher, mut changes)| {
@@ -651,7 +681,7 @@ pub(super) async fn run_session(
             mcp_state.set_client_event_tx(Some(event_tx));
         }
         let dispatcher_session_id = session.session_info.id.0.to_string();
-        let dispatcher_cwd = std::path::PathBuf::from(session.session_info.cwd.as_str());
+        let dispatcher_cwd = session.session_info.cwd_path();
         let dispatcher_gateway = session.notifications.gateway.clone();
         let dispatcher_mcp_state = Arc::clone(&session.mcp_state);
         let shutdown_state = crate::session::mcp_dispatcher::new_shutdown_state();
@@ -677,10 +707,10 @@ pub(super) async fn run_session(
             } else {
                 None
             };
-        // R-137 (1): `tools/list_changed` re-lists run one at a time, off the dispatcher; a weak handle so this task
+        // `tools/list_changed` re-lists run one at a time, off the dispatcher; a weak handle so this task
         // does not keep the session alive.
         let (relist_tx, mut relist_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        // R-144 (3): init queues a re-list here for a server whose `list_changed` arrived while it was still cached.
+        // Init queues a re-list here for a server whose `list_changed` arrived while it was still cached.
         session.mcp_state.lock().await.relist_tx = Some(relist_tx.clone());
         let relist_session = Arc::downgrade(&session);
         tokio::task::spawn_local(async move {
@@ -735,9 +765,13 @@ pub(super) async fn run_session(
     let mut dream_task = DreamTask(None);
     tokio::pin!(dream_check_sleep);
     let mut deferred_start = DeferredStart::new();
-    // F3-SNAP-14 (R-99): a session that spawns, resumes or loads in a mode other than its stored one stores it before
+    // A session that spawns, resumes or loads in a mode other than its stored one stores it before
     // the first command, so the marker never lags the mode the session runs in.
     session.set_permission_mode(None).await;
+    // The as-you-type suggestion in flight: a newer one replaces it.
+    let mut ai_suggest: Option<tokio::task::JoinHandle<()>> = None;
+    // How many older images the last request left out; every request reports its own count, the user hears of a rise.
+    let mut images_left_out = 0;
     loop {
         tokio::select! {
                 biased;
@@ -832,6 +866,19 @@ pub(super) async fn run_session(
                                     "evicted": evicted,
                                 })),
                             );
+                            let newly_left_out =
+                                images_to_announce(evicted, images_left_out, needs_image_compaction);
+                            images_left_out = evicted;
+                            if newly_left_out > 0 {
+                                session
+                                    .send_fuigo_notification(FuigoSessionUpdate::ImageDropped {
+                                        notes: vec![format!(
+                                            "{newly_left_out} older image(s) are no longer sent to the model, to keep \
+                                             each request within its limit. Attach an image again if it is still needed."
+                                        )],
+                                    })
+                                    .await;
+                            }
                         }
                         Some(fuigo_chat_state::ChatStateEvent::PromptIndexChanged { .. }) |
                         Some(fuigo_chat_state::ChatStateEvent::TokensUpdated { .. }) => {
@@ -1059,8 +1106,8 @@ pub(super) async fn run_session(
                             session.handle_session_mode(session_mode).await;
                             let _ = responds_to.send(());
                         }
-                        SessionCommand::SetSessionModel { sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, context_window_selection, supported_context_windows, auto, origin_auto, responds_to } => {
-                            let updated_model_id = session.handle_set_session_model(sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, crate::session::ContextWindowSwitch { selection: context_window_selection, supported: supported_context_windows, auto, origin_auto }).await;
+                        SessionCommand::SetSessionModel { sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, context_window_selection, supported_context_windows, auto, origin_auto, catalog_key, responds_to } => {
+                            let updated_model_id = session.handle_set_session_model(sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, crate::session::ContextWindowSwitch { selection: context_window_selection, supported: supported_context_windows, auto, origin_auto }, catalog_key).await;
                             let _ = responds_to.send(updated_model_id);
                         }
                         // Off the actor loop: a switch hook may run up to its timeout, and cancels must still land.
@@ -1074,13 +1121,16 @@ pub(super) async fn run_session(
                             let session = session.clone();
                             tokio::task::spawn_local(async move { session.handle_post_model_switch(switch).await });
                         }
-                        SessionCommand::SetReasoningEffort { effort, stands_in, responds_to } => {
-                            let result = session.handle_set_reasoning_effort(effort, stands_in).await;
+                        SessionCommand::SetReasoningEffort { effort, stands_in, catalog_key, responds_to } => {
+                            let result = session.handle_set_reasoning_effort(effort, stands_in, catalog_key).await;
                             let _ = responds_to.send(result);
                         }
                         SessionCommand::RebuildAgentForDefinition { definition, responds_to } => {
                             let outcome = session.handle_rebuild_agent_for_definition(definition).await
-                                .map(|()| session.agent.borrow().tool_bridge().toolset().builtin_tool_names());
+                                .map(|()| crate::session::agent_rebuild::reported_tool_names(
+                                    session.agent.borrow().tool_bridge(),
+                                    session.rebuild_spec.mcp_configured.load(std::sync::atomic::Ordering::Relaxed),
+                                ));
                             let _ = responds_to.send(outcome);
                         }
                         SessionCommand::OverrideModelName { model_name, extra_headers, context_window } => {
@@ -1101,7 +1151,7 @@ pub(super) async fn run_session(
                                 session.signals_handle().set_primary_model(&model_name);
                                 cfg.model = model_name.clone();
                                 session.compaction.density.take();
-                                // R-181: the lifetime belongs to the model entry, not to the session.
+                                // The lifetime belongs to the model entry, not to the session.
                                 cfg.prompt_cache_ttl = session
                                     .models_manager
                                     .catalog_entry(&model_name)
@@ -1124,6 +1174,18 @@ pub(super) async fn run_session(
                                     });
                                 }
                                 // Credentials changed under a possibly-unchanged model id.
+                                session.invalidate_model_auth_memo();
+                            }
+                        }
+                        SessionCommand::ReplaceApiKey { old, new } => {
+                            let model = session.chat_state_handle.get_sampling_config().await.map(|c| c.model);
+                            let mut credentials = session.chat_state_handle.get_credentials().await;
+                            // The same string can also be a model's own key, which stays.
+                            if credentials.api_key.as_deref() == Some(old.as_str())
+                                && !model.is_some_and(|m| crate::agent::config::model_keeps_own_key(&m))
+                            {
+                                credentials.api_key = Some(new);
+                                session.chat_state_handle.update_credentials(credentials);
                                 session.invalidate_model_auth_memo();
                             }
                         }
@@ -1200,7 +1262,7 @@ pub(super) async fn run_session(
                             // Report the folder-trust verdict so the flag matches the gated registry built above
                             let project_trusted =
                                 crate::agent::folder_trust::project_scope_allowed(
-                                    std::path::Path::new(&session.session_info.cwd),
+                                    &session.session_info.cwd_path(),
                                 );
 
                             let _ = respond_to.send(fuigo_hooks_plugins_types::HooksListResponse {
@@ -1473,7 +1535,7 @@ pub(super) async fn run_session(
                         SessionCommand::RefreshSkillBaseline => {
                             let s = session.clone();
                             tokio::task::spawn_local(async move {
-                                let cwd = s.tool_context.cwd.as_path().to_string_lossy();
+                                let cwd = s.tool_context.cwd.key();
                                 let skills_config = crate::util::config::load_config().await.skills;
                                 let pr = s.plugin_registry.borrow().clone();
                                 let project_trusted = crate::agent::folder_trust::project_scope_allowed(
@@ -1523,7 +1585,7 @@ pub(super) async fn run_session(
                             session.apply_auto_mode(enabled).await;
                         }
                         SessionCommand::ApplyStoredPermissionMode => {
-                            // R-106 (1): a foreign load started this actor in its default without storing it; the
+                            // A foreign load started this actor in its default without storing it; the
                             // owner's load runs the stored mode. Read here, behind every mode change queued before.
                             if session.startup_hints.foreign_start
                                 && let Some(mode) = crate::session::persistence::restorable_permission_mode(
@@ -1537,7 +1599,7 @@ pub(super) async fn run_session(
                             }
                         }
                         SessionCommand::StorePermissionModeFromCli { yolo, auto } => {
-                            // R-124 (3): the flag's mode runs (each apply reports the actual state), then is stored.
+                            // The flag's mode runs (each apply reports the actual state), then is stored.
                             session.apply_yolo_mode(yolo).await;
                             session.apply_auto_mode(auto).await;
                             session.set_permission_mode(Some(PermissionModeChange::FromCli)).await;
@@ -1571,6 +1633,12 @@ pub(super) async fn run_session(
                         SessionCommand::GetRewindPoints { respond_to } => {
                             let response = session.get_rewind_points().await;
                             let _ = respond_to.send(response);
+                        }
+                        SessionCommand::RewindUndo { run, respond_to } => {
+                            let s = session.clone();
+                            tokio::task::spawn_local(async move {
+                                let _ = respond_to.send(s.handle_rewind_undo(run).await);
+                            });
                         }
                         SessionCommand::GetRewindFileCounts { respond_to } => {
                             let _ = respond_to.send(session.rewind_file_counts().await);
@@ -1724,7 +1792,7 @@ pub(super) async fn run_session(
                             if let Some(reminder) = reminder {
                                 session.push_or_queue_system_reminder(&reminder);
                             }
-                            // Grok r4 #4: a DIFFERENT park holds the session now (this release is stale): its
+                            // A DIFFERENT park holds the session now (this release is stale): its
                             // owed work moves to that park and nothing is reopened, compacted or kicked.
                             let Err(owed) = crate::session::quiesce::hand_over_owed(
                                 session.session_info.id.0.as_ref(),
@@ -1815,7 +1883,7 @@ pub(super) async fn run_session(
                             for notice in crate::session::agent_mcp::apply_agent_mcp_overlay(
                                 &mut mcp_servers,
                                 session.agent.borrow().definition(),
-                                std::path::Path::new(&session.session_info.cwd),
+                                &session.session_info.cwd_path(),
                             ) {
                                 session.tell_config_notice(notice);
                             }
@@ -1836,7 +1904,7 @@ pub(super) async fn run_session(
                             // `McpClientEvent::ConfigDiff` can then fan out right after the in-memory swap
                             // The emit happens without holding the `mcp_state` lock
                             // MC-03: only admitted servers are installed; a changed one is held (its old process stops).
-                            // The gate's file I/O runs before the state lock, off the reactor (review Astra M4).
+                            // The gate's file I/O runs before the state lock, off the reactor.
                             let admission = crate::session::mcp_admission::admit_off_reactor(
                                 session.session_info.id.0.to_string(),
                                 mcp_servers,
@@ -1934,7 +2002,7 @@ pub(super) async fn run_session(
                             }
 
                             // MC-03: the toggled-on object passes the gate like any other install, on the blocking pool
-                            // before the state lock (review Astra M4). The merge turn held above keeps anything else from
+                            // before the state lock. The merge turn held above keeps anything else from
                             // rewriting `configs` between the copy above and the install below.
                             let admission = crate::session::mcp_admission::admit_off_reactor(
                                 session.session_info.id.0.to_string(),
@@ -1947,7 +2015,7 @@ pub(super) async fn run_session(
                                 // Snapshot the dispatcher sender under the lock so the emit below survives any later mutation
                                 (diff, mcp_state.client_event_tx())
                             };
-                            // Review Fable confirm 2: turned on but still held is not success.
+                            // Turned on but still held is not success.
                             let outcome: Result<(), acp::Error> =
                                 crate::session::mcp_admission::toggle_outcome(&admission, &server_name, enabled)
                                     .map_err(crate::acp_error::invalid_params);
@@ -1995,10 +2063,10 @@ pub(super) async fn run_session(
 
                             let session_for_mcp = session.clone();
                             let sname = server_name.clone();
-                            let session_cwd = session.session_info.cwd.clone();
+                            let session_cwd = session.session_info.cwd_path();
                             tokio::task::spawn_local(async move {
                                 session_for_mcp.ensure_mcp_tools_initialized().await;
-                                // Grok r2 A3: this delayed save never records an approval of what is on disk NOW
+                                // This delayed save never records an approval of what is on disk NOW
                                 // (it may have changed during init); turning off still withdraws one.
                                 let approval = if enabled {
                                     crate::util::config::CampaignApproval::Keep
@@ -2008,7 +2076,7 @@ pub(super) async fn run_session(
                                 if let Err(e) = crate::util::config::save_mcp_server_enabled_in(
                                     &sname,
                                     enabled,
-                                    std::path::Path::new(&session_cwd),
+                                    &session_cwd,
                                     approval,
                                 )
                                 .await
@@ -2024,7 +2092,7 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::ToggleMcpTool { server_name, tool_name, enabled, is_managed_gateway, respond_to } => {
                             if is_managed_gateway {
-                                let mut disabled_tools = crate::util::config::get_all_mcp_disabled_tools(std::path::Path::new(&session.session_info.cwd));
+                                let mut disabled_tools = crate::util::config::get_all_mcp_disabled_tools(&session.session_info.cwd_path());
                                 if tool_name.is_empty() {
                                     let set = disabled_tools
                                         .entry(crate::util::config::MANAGED_GATEWAY_DISABLED_CONNECTORS_KEY.to_string())
@@ -2289,7 +2357,7 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::GetManagedGatewayDisabledTools { respond_to } => {
                             let disabled_tools = crate::util::config::get_all_mcp_disabled_tools(
-                                std::path::Path::new(&session.session_info.cwd),
+                                &session.session_info.cwd_path(),
                             );
                             let _ = respond_to.send(disabled_tools);
                         }
@@ -2490,10 +2558,18 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::AISuggest { prefix, cwd, model_override, respond_to } => {
                             let s = session.clone();
-                            tokio::task::spawn_local(async move {
-                                let result = s.handle_ai_suggest(&prefix, &cwd, model_override.as_deref()).await;
+                            let task = tokio::task::spawn_local(async move {
+                                let mut respond_to = respond_to;
+                                // The requester stopped waiting (its short timeout, or a dropped connection): stop the model call
+                                let result = tokio::select! {
+                                    result = s.handle_ai_suggest(&prefix, &cwd, model_override.as_deref()) => result,
+                                    () = respond_to.closed() => return,
+                                };
                                 let _ = respond_to.send(result);
                             });
+                            if let Some(superseded) = ai_suggest.replace(task) {
+                                superseded.abort();
+                            }
                         }
                         SessionCommand::SuggestPrompt { model_override, respond_to } => {
                             let s = session.clone();

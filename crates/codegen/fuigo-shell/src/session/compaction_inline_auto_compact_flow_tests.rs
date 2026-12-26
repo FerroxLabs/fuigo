@@ -460,6 +460,7 @@ pub(in crate::session::acp_session) async fn create_test_actor(
             auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
             overflow_compactions_since_response: std::cell::Cell::new(0),
             ineffective: Default::default(),
+            size_floor: Default::default(),
             size_refused: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode: fuigo_chat_state::CompactionMode::Transcript,
@@ -1250,6 +1251,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     true,
                     85.into(),
                     Default::default(),
+                    None,
                 )
                 .await
                 .expect("compact failure is log-only; the switch must succeed");
@@ -2630,6 +2632,7 @@ async fn actor_with_prepared_client() -> (
             true,
             85.into(),
             Default::default(),
+            None,
         )
         .await
         .expect("switch");
@@ -2639,7 +2642,7 @@ async fn actor_with_prepared_client() -> (
         .expect("client");
     (actor, server, client)
 }
-/// Astra r2 #5 (a): a compaction request prepared before the park but sent after it must wait for the unpark.
+/// A compaction request prepared before the park but sent after it must wait for the unpark.
 #[tokio::test(flavor = "current_thread")]
 async fn compaction_request_prepared_before_a_park_is_not_sent_while_parked() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -2691,7 +2694,7 @@ async fn compaction_request_prepared_before_a_park_is_not_sent_while_parked() {
         })
         .await;
 }
-/// Astra r2 #5 (c): a subagent's compaction retry (the sampler's next attempt) waits while its PARENT is parked.
+/// A subagent's compaction retry (the sampler's next attempt) waits while its PARENT is parked.
 #[tokio::test(flavor = "current_thread")]
 async fn subagent_compaction_retry_is_not_sent_while_the_parent_is_parked() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -2753,7 +2756,7 @@ async fn subagent_compaction_retry_is_not_sent_while_the_parent_is_parked() {
         })
         .await;
 }
-/// Astra r2 #5 (b): a prefire pass-1 dispatched before the park but running after it makes no model call.
+/// A prefire pass-1 dispatched before the park but running after it makes no model call.
 #[tokio::test(flavor = "current_thread")]
 async fn prefire_pass1_dispatched_before_a_park_makes_no_model_call_while_parked() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -3152,7 +3155,7 @@ async fn fluxfit_no_summary_request_is_over_80_percent_of_the_window() {
     assert!(told);
 }
 
-/// Dense text and a trimmed turn (Astra H3): the last request was 30K by our estimate and 60K by the provider's count,
+/// Dense text and a trimmed turn: the last request was 30K by our estimate and 60K by the provider's count,
 /// the untrimmed history is 90K by our estimate. The limit is 80K of the provider's tokens, so 40K of ours.
 #[tokio::test(flavor = "current_thread")]
 async fn fluxfit_the_limit_follows_the_provider_count_of_the_request_that_was_sent() {
@@ -3267,7 +3270,7 @@ async fn fluxfit_the_limit_counts_the_images_inside_tool_results() {
     assert!((50_000..=80_000).contains(&size), "{size}");
 }
 
-/// The reserve of 32,768 tokens is larger than a 16K window (Astra H2). Most of the history has to survive the fit.
+/// The reserve of 32,768 tokens is larger than a 16K window. Most of the history has to survive the fit.
 #[tokio::test(flavor = "current_thread")]
 async fn fluxfit_a_16k_window_keeps_a_useful_part_of_its_history() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -3307,7 +3310,7 @@ async fn fluxfit_the_last_rung_is_sent_even_when_nothing_fits() {
     assert!(told);
 }
 
-/// Both passes of the two-pass path go through the same check (Astra H1): a tail of 90K is not sent, a small one is.
+/// Both passes of the two-pass path go through the same check: a tail of 90K is not sent, a small one is.
 #[tokio::test(flavor = "current_thread")]
 async fn fluxfit_a_two_pass_request_over_the_limit_is_not_sent() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -3406,7 +3409,7 @@ async fn fluxfit_the_trigger_is_75_where_flux_cuts_unless_the_user_set_a_number(
         .await;
 }
 
-/// R-311: we hold Flux's own tiers at 129,024 and Flux allows them far more, so nothing is cut there. Above the floor,
+/// We hold Flux's own tiers at 129,024 and Flux allows them far more, so nothing is cut there. Above the floor,
 /// where only the user's own window can put them, the rule applies.
 #[tokio::test(flavor = "current_thread")]
 async fn fluxfit_a_router_tier_counts_only_above_its_floor() {
@@ -3523,7 +3526,7 @@ async fn fluxfit_back_on_flux_auto_the_resolved_threshold_is_in_force_again() {
         .await;
 }
 
-/// What the provider counted for a model is forgotten when the session leaves it, also when it comes back (Astra R3).
+/// What the provider counted for a model is forgotten when the session leaves it, also when it comes back.
 #[tokio::test(flavor = "current_thread")]
 async fn fluxfit_a_model_switch_there_and_back_forgets_the_density() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -3550,6 +3553,7 @@ async fn fluxfit_a_model_switch_there_and_back_forgets_the_density() {
                         true,
                         85.into(),
                         Default::default(),
+                        None,
                     )
                     .await
                     .expect("switch");
@@ -3845,7 +3849,7 @@ async fn r381_growth_rearms_ineffective_compaction() {
     .await;
 }
 
-/// R-414: everything after the last sampled assistant turn that the model has not read, as `unseen` builds it.
+/// Everything after the last sampled assistant turn that the model has not read, as `unseen` builds it.
 async fn r414_compact(
     window: u64,
     unseen: impl FnOnce(&fuigo_chat_state::ChatStateHandle),
@@ -4120,7 +4124,7 @@ async fn r414_trimming_route_shortens_results_below_the_trim_limit() {
     .await;
 }
 
-/// R-436 (6): the size refusal holds only until the history or the window changes. More unread text keeps it (it
+/// The size refusal holds only until the history or the window changes. More unread text keeps it (it
 /// still cannot fit); a rewind that removes the oversized message lifts it, and automatic compaction works again.
 #[tokio::test(flavor = "current_thread")]
 async fn r436_size_refusal_lifts_after_a_rewind_removes_the_oversized_message() {
@@ -4346,6 +4350,201 @@ async fn the_room_before_the_summary_counts_the_system_message() {
         );
         let after = serde_json::to_value(chat.get_conversation_for_model().await).unwrap();
         assert_eq!(after, before, "the history is unchanged");
+    })
+    .await;
+}
+
+/// Gives the model a `max_request_bytes` the way the config or an embedding app does (`None` removes it).
+async fn set_request_limit(actor: &SessionActor, limit: Option<u64>) {
+    let chat = &actor.chat_state_handle;
+    let mut config = chat.get_sampling_config().await.unwrap();
+    config.max_request_bytes = limit.and_then(std::num::NonZeroU64::new);
+    chat.update_sampling_config(config);
+}
+
+async fn text_request_bytes(actor: &SessionActor) -> u64 {
+    fuigo_chat_state::estimate_text_request_bytes(
+        &actor.chat_state_handle.get_conversation_for_model().await,
+        &actor.side_call_tool_specs().await,
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn growing_text_chat_compacts_before_passing_the_request_size_limit() {
+    with_compaction_test(async {
+        let (actor, _server, _observed) = compaction_actor(
+            2_000_000,
+            80,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("start"),
+            ],
+        )
+        .await;
+        set_request_limit(&actor, Some(200_000)).await;
+        let mut compactions = 0;
+        for turn in 0..40 {
+            actor
+                .chat_state_handle
+                .push_user_message(ConversationItem::user(format!(
+                    "{turn} {}",
+                    "q".repeat(12_000)
+                )));
+            if let Some(trigger) = actor.check_auto_compact_needed().await {
+                compactions += 1;
+                actor.run_auto_compaction(trigger, false).await.unwrap();
+            }
+            let bytes = text_request_bytes(&actor).await;
+            assert!(
+                bytes < 200_000,
+                "turn {turn}: {bytes} bytes would pass the limit"
+            );
+            actor
+                .chat_state_handle
+                .push_assistant_response(ConversationItem::assistant("a".repeat(12_000)));
+        }
+        assert!(
+            compactions >= 2,
+            "480 KB of text went through a 200 KB limit with {compactions} compactions"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_request_size_limit_leaves_compaction_to_the_window() {
+    with_compaction_test(async {
+        let (actor, _server, _observed) = compaction_actor(
+            2_000_000,
+            80,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("q".repeat(300_000)),
+            ],
+        )
+        .await;
+        assert!(
+            actor.check_auto_compact_needed().await.is_none(),
+            "no limit: nothing changes"
+        );
+        set_request_limit(&actor, Some(200_000)).await;
+        assert!(
+            actor.check_auto_compact_needed().await.is_some(),
+            "the same text passes a configured limit"
+        );
+    })
+    .await;
+}
+
+/// Runs the pre-sampling check and the compaction it asks for; true when one ran.
+async fn compact_if_due(actor: &std::sync::Arc<SessionActor>) -> bool {
+    let Some(trigger) = actor.check_auto_compact_needed().await else {
+        return false;
+    };
+    actor.run_auto_compaction(trigger, false).await.unwrap();
+    true
+}
+
+/// One more prompt of `bytes` and its short answer.
+fn push_exchange(actor: &SessionActor, bytes: usize) {
+    let chat = &actor.chat_state_handle;
+    chat.push_user_message(ConversationItem::user("q".repeat(bytes)));
+    chat.push_assistant_response(ConversationItem::assistant("ok"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn request_size_limit_compacts_once_when_the_fixed_parts_are_already_over() {
+    with_compaction_test(async {
+        let (actor, _server, _observed) = compaction_actor(
+            2_000_000,
+            80,
+            vec![
+                ConversationItem::system("x".repeat(170_000)),
+                ConversationItem::user("start"),
+                ConversationItem::assistant("noted"),
+            ],
+        )
+        .await;
+        set_request_limit(&actor, Some(200_000)).await;
+        assert!(compact_if_due(&actor).await);
+        assert!(
+            text_request_bytes(&actor).await >= 160_000,
+            "the system prompt alone is over the threshold"
+        );
+        for turn in 0..3 {
+            push_exchange(&actor, 2_000);
+            assert!(
+                !compact_if_due(&actor).await,
+                "turn {turn}: no second compaction"
+            );
+        }
+        // A tenth of the threshold (16,000 bytes) of growth allows one more.
+        push_exchange(&actor, 20_000);
+        assert!(compact_if_due(&actor).await);
+        push_exchange(&actor, 2_000);
+        assert!(!compact_if_due(&actor).await);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn request_size_limit_compacts_again_only_after_the_request_has_grown() {
+    with_compaction_test(async {
+        let (actor, _server, _observed) = compaction_actor(
+            2_000_000,
+            80,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("q".repeat(190_000)),
+            ],
+        )
+        .await;
+        set_request_limit(&actor, Some(200_000)).await;
+        assert!(compact_if_due(&actor).await);
+        assert!(
+            text_request_bytes(&actor).await >= 160_000,
+            "the message being answered is kept whole"
+        );
+        assert!(!compact_if_due(&actor).await, "nothing changed");
+        actor
+            .chat_state_handle
+            .push_assistant_response(ConversationItem::assistant("read it"));
+        assert!(!compact_if_due(&actor).await, "a short reply is no growth");
+        push_exchange(&actor, 20_000);
+        assert!(compact_if_due(&actor).await);
+        assert!(text_request_bytes(&actor).await < 160_000);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_paste_followed_by_a_tool_call_is_compacted_once_the_chat_has_grown() {
+    with_compaction_test(async {
+        let (actor, _server, _observed) = compaction_actor(
+            2_000_000,
+            80,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("start"),
+                ConversationItem::assistant("noted"),
+                ConversationItem::user("q".repeat(190_000)),
+                ConversationItem::assistant_tool_calls(vec![fuigo_sampling_types::ToolCall {
+                    id: "call_paste".into(),
+                    name: "read_file".to_string(),
+                    arguments: "{}".into(),
+                }]),
+                ConversationItem::tool_result("call_paste", "short"),
+            ],
+        )
+        .await;
+        set_request_limit(&actor, Some(200_000)).await;
+        assert!(compact_if_due(&actor).await);
+        actor
+            .chat_state_handle
+            .push_assistant_response(ConversationItem::assistant("done"));
+        push_exchange(&actor, 20_000);
+        assert!(compact_if_due(&actor).await, "the chat has grown");
+        assert!(text_request_bytes(&actor).await < 160_000);
     })
     .await;
 }
