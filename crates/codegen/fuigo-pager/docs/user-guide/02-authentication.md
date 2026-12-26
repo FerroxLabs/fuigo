@@ -138,6 +138,13 @@ credentials protected by OS permissions. Refreshes are serialized between Fuigo
 processes and persisted atomically. A failed or interrupted refresh can require a
 new login; Fuigo will not reuse a potentially consumed refresh token.
 
+A program that starts Fuigo with its own `FUIGO_HOME` can keep using your sign-ins: set
+`FUIGO_SUBSCRIPTIONS_PATH` to the absolute path of the real folder, for example
+`$HOME/.fuigo/subscriptions`. Credentials, their lock and the cached model lists then live
+there, and `fuigo logout` clears that folder. A missing folder means "not signed in"; a
+relative path, a link or another user's folder is refused, and Fuigo does not fall back to
+the default folder. Under a sandbox profile the folder must exist before Fuigo starts. Commands and tool servers that Fuigo starts do not receive the variable.
+
 ```bash
 # Clear the current Fuigo session and every locally stored subscription account:
 fuigo logout

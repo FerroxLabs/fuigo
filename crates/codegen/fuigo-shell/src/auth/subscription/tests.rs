@@ -2304,3 +2304,96 @@ async fn a_new_sign_in_supersedes_the_old_one_first_then_waits_for_its_port() {
     drop(old);
     assert_eq!(attempt_parts(&next.await.unwrap().unwrap()).0, port);
 }
+
+/// `FUIGO_SUBSCRIPTIONS_PATH`: two private homes share the user's own store. Both list its models, a renewal lands in its
+/// file, and two at once renew once.
+#[tokio::test]
+async fn a_private_home_uses_and_renews_the_named_store() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let provider = SubscriptionProvider::Chatgpt;
+    let temp = tempfile::tempdir().unwrap();
+    let [owner, first, second] = ["owner", "first", "second"].map(|name| temp.path().join(name));
+    for home in [&owner, &first, &second] {
+        std::fs::create_dir(home).unwrap();
+    }
+    catalog::test_sign_in(&owner, provider, "a", &["gpt-x"]).await;
+    // Expires within the renewal margin.
+    SubscriptionStore::new(&owner)
+        .save(record(provider, "a"))
+        .await
+        .unwrap();
+    assert!(catalog::signed_in(&first).is_empty());
+
+    let _env =
+        fuigo_test_support::EnvGuard::set("FUIGO_SUBSCRIPTIONS_PATH", owner.join("subscriptions"));
+    for home in [&first, &second] {
+        let listed = catalog::signed_in(home);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].model_ids, ["gpt-x"]);
+    }
+    let server = server(move |_| response(provider, "a")).await;
+    let renew = |home: &Path| {
+        let store = SubscriptionStore::new(home);
+        let client = flow::TokenClient::local(provider, server.endpoint.clone());
+        async move { store.access_with(provider, None, client).await }
+    };
+    let (a, b) = tokio::join!(renew(&first), renew(&second));
+    assert!(a.is_ok() && b.is_ok());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        on_disk(&owner, provider, "a")["refresh_token"],
+        "fake-refresh-2"
+    );
+    assert!(!first.join("subscriptions").exists());
+    assert!(!second.join("subscriptions").exists());
+}
+
+/// A missing named folder is "not signed in" and is not created by listing; a relative or linked one is refused by the
+/// list and the request alike, never replaced by the home's own store.
+#[tokio::test]
+async fn a_missing_named_store_is_signed_out_and_an_unsafe_one_is_refused() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let provider = SubscriptionProvider::Chatgpt;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    catalog::test_sign_in(&home, provider, "own", &["gpt-x"]).await;
+
+    let named = temp.path().join("named");
+    {
+        let _env = fuigo_test_support::EnvGuard::set("FUIGO_SUBSCRIPTIONS_PATH", &named);
+        let store = SubscriptionStore::new(&home);
+        assert!(catalog::signed_in(&home).is_empty());
+        assert!(store.status(provider).await.unwrap().is_empty());
+        assert!(!named.exists());
+        store.save(record(provider, "a")).await.unwrap();
+        assert!(named.join("credentials.json").exists());
+    }
+    let mut unsafe_dirs = vec![std::path::PathBuf::from("relative-store")];
+    #[cfg(unix)]
+    {
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&named, &link).unwrap();
+        unsafe_dirs.push(link.join(""));
+        unsafe_dirs.push(link);
+    }
+    for dir in unsafe_dirs {
+        let _env = fuigo_test_support::EnvGuard::set("FUIGO_SUBSCRIPTIONS_PATH", &dir);
+        let store = SubscriptionStore::new(&home);
+        assert!(catalog::signed_in(&home).is_empty(), "{}", dir.display());
+        assert!(catalog::cached_context_windows(&home, provider).is_empty());
+        assert!(matches!(
+            store.save(record(provider, "a")).await,
+            Err(SubscriptionError::Storage)
+        ));
+        assert!(matches!(
+            store.access(provider, None).await,
+            Err(SubscriptionError::Storage)
+        ));
+        assert!(dir.is_absolute() || !dir.exists());
+    }
+}

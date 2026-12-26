@@ -2808,3 +2808,24 @@ fn remote_store_case_variants_are_denied_on_windows() {
         });
     });
 }
+
+/// `FUIGO_SUBSCRIPTIONS_PATH`: a store outside the fuigo home stays closed to commands, inside a writable root too; under
+/// writes-only it stays write-protected.
+#[test]
+fn a_subscription_store_outside_the_fuigo_home_is_closed_to_commands() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let f = Fixture::new("subscriptions-override");
+    let dir = f.ws.join("accounts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = canonical_path(&dir).join("credentials.json");
+    let policy = f.build(&[], None);
+    assert!(policy.would_allow(&Blocked::FsWrite { path: path.clone() }));
+    let _env = fuigo_test_support::EnvGuard::set("FUIGO_SUBSCRIPTIONS_PATH", &dir);
+    let policy = f.build(&[], None);
+    assert!(!policy.would_allow(&Blocked::FsWrite { path: path.clone() }));
+    assert!(!policy.would_allow(&Blocked::FsRead { path: path.clone() }));
+    let policy = policy.writes_only(&f.fuigo_home);
+    assert!(!policy.would_allow(&Blocked::FsWrite { path }));
+}

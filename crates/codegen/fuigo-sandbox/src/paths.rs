@@ -75,12 +75,21 @@ pub(crate) fn temp_writable_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// The subscription store outside the fuigo home (`FUIGO_SUBSCRIPTIONS_PATH`), which the profiles grant as they grant the
+/// fuigo home: token renewal writes it. Only an existing real folder, so a grant neither creates one nor follows a link.
+pub(crate) fn subscriptions_override() -> Option<PathBuf> {
+    fuigo_dirs::subscriptions_dir_override().filter(|dir| {
+        dir.is_absolute() && std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+    })
+}
+
 // ── Essential writable paths ────────────────────────────────────────────────
 
 /// Writable directory paths for the workspace profile (full `fuigo_home()` and temp).
 /// Device files are handled separately via `allow_file` in `to_capability_set_with_config`.
 pub(crate) fn essential_writable_paths(workspace: &Path) -> Vec<PathBuf> {
     let mut paths = vec![workspace.to_path_buf(), fuigo_home()];
+    paths.extend(subscriptions_override());
     paths.extend(temp_writable_paths());
     paths
 }
@@ -109,6 +118,7 @@ fn strict_writable_paths(workspace: &Path, persistence_off: bool) -> Vec<PathBuf
 /// Device files are handled separately via `allow_file` in `to_capability_set_with_config`.
 pub(crate) fn essential_writable_paths_minimal() -> Vec<PathBuf> {
     let mut paths = vec![fuigo_home()];
+    paths.extend(subscriptions_override());
     paths.extend(temp_writable_paths());
     paths
 }
@@ -129,5 +139,35 @@ mod r2_tests {
             off.contains(&workspace.to_path_buf()),
             "the workspace stays writable: {off:?}"
         );
+    }
+
+    /// Token renewal under a sandbox profile: a real `FUIGO_SUBSCRIPTIONS_PATH` folder is granted, a relative, missing or
+    /// linked one is not.
+    #[test]
+    fn a_real_subscription_store_outside_the_home_is_granted() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let grants = |dir: &Path| {
+            let _env = fuigo_test_support::EnvGuard::set("FUIGO_SUBSCRIPTIONS_PATH", dir);
+            let dir = dir.to_path_buf();
+            let all = [
+                essential_writable_paths(Path::new("/work/space")),
+                essential_writable_paths_minimal(),
+            ];
+            all.map(|paths| paths.contains(&dir))
+        };
+        assert_eq!(grants(&real), [true, true]);
+        assert_eq!(grants(&temp.path().join("missing")), [false, false]);
+        assert_eq!(grants(Path::new("relative")), [false, false]);
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(grants(&link), [false, false]);
+        }
     }
 }

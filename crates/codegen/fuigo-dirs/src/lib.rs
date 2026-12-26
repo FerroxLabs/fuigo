@@ -80,6 +80,20 @@ pub fn resolve_fuigo_home_with_source() -> Option<(PathBuf, FuigoHomeSource)> {
     )
 }
 
+/// `$FUIGO_SUBSCRIPTIONS_PATH` as given when non-empty: a subscription store outside the fuigo home, for a launcher that
+/// runs Fuigo with a private home but the user's own sign-ins. Its readers refuse a relative or linked folder; a trailing
+/// separator, which would make the link check follow the link, is dropped.
+pub fn subscriptions_dir_override() -> Option<PathBuf> {
+    std::env::var_os("FUIGO_SUBSCRIPTIONS_PATH")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(&dir).components().collect())
+}
+
+/// The subscription store of `fuigo_home`: [`subscriptions_dir_override`], else `<fuigo_home>/subscriptions`.
+pub fn subscriptions_dir(fuigo_home: &Path) -> PathBuf {
+    subscriptions_dir_override().unwrap_or_else(|| fuigo_home.join("subscriptions"))
+}
+
 /// The default `<home>/.fuigo`, used when `$FUIGO_HOME` is unset.
 pub fn default_fuigo_home() -> PathBuf {
     fuigo_home_in(&home_dir().unwrap_or_else(|| PathBuf::from(".")))

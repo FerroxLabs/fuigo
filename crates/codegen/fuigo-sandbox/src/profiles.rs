@@ -800,6 +800,7 @@ impl ProfileName {
                 // Landlock cannot carve children out of a write grant, so fuigo_home itself stays off read_write
                 // Only sessions/ is writable; events JSONL lives there
                 .chain(std::iter::once(fuigo_home()))
+                .chain(crate::paths::subscriptions_override())
                 .collect();
 
                 Ok(SandboxProfile {

@@ -360,6 +360,10 @@ impl SandboxPolicy {
             build_cache_trees: build_cache_trees_for(inputs.user_home),
             unread_git_metadata: floor.unread_git_metadata,
         };
+        if let Some(dir) = fuigo_dirs::subscriptions_dir_override().filter(|dir| dir.is_absolute())
+        {
+            policy.protect_subscriptions(&dir);
+        }
         let denies: Vec<&GrantSubject> = inputs
             .grants
             .iter()
@@ -372,6 +376,16 @@ impl SandboxPolicy {
             }
         }
         Ok(policy)
+    }
+
+    /// A subscription store outside the fuigo home is as closed to commands as the fuigo home's own credentials.
+    fn protect_subscriptions(&mut self, dir: &Path) {
+        let path = canonical_path(dir);
+        let (ReadPolicy::AllExcept { deny } | ReadPolicy::Roots { deny, .. }) = &mut self.read;
+        deny.push(DenyEntry::Path(path.clone()));
+        self.protected.push(Protected::Path { path });
+        self.protected.sort();
+        self.protected.dedup();
     }
 
     /// R-108 (1), "writes-only": the hub policy the block-outside switch engages (never an explicit `enforce`). Reads,

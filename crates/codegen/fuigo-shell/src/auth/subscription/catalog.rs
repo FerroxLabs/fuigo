@@ -87,8 +87,7 @@ pub fn sanitize_ids(ids: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 fn cache_path(home: &Path, provider: SubscriptionProvider) -> std::path::PathBuf {
-    home.join("subscriptions")
-        .join(format!("models-{}.json", provider.name()))
+    fuigo_dirs::subscriptions_dir(home).join(format!("models-{}.json", provider.name()))
 }
 
 /// Cached full context windows by model id; ids the provider gave no size for are absent.
@@ -96,6 +95,9 @@ pub fn cached_context_windows(
     home: &Path,
     provider: SubscriptionProvider,
 ) -> std::collections::BTreeMap<String, u64> {
+    if SubscriptionStore::new(home).check_override().is_err() {
+        return Default::default();
+    }
     let Ok(bytes) = std::fs::read(cache_path(home, provider)) else {
         return Default::default();
     };

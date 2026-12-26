@@ -124,7 +124,7 @@ pub struct SubscriptionStore {
 impl SubscriptionStore {
     pub fn new(fuigo_home: &Path) -> Self {
         Self {
-            root: fuigo_home.join("subscriptions"),
+            root: fuigo_dirs::subscriptions_dir(fuigo_home),
             #[cfg(test)]
             write_faults: Default::default(),
             #[cfg(test)]
@@ -145,6 +145,7 @@ impl SubscriptionStore {
         reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
     )]
     fn prepare(&self) -> Result<()> {
+        self.check_override()?;
         std::fs::create_dir_all(self.root.parent().ok_or(SubscriptionError::Storage)?)
             .map_err(|_| SubscriptionError::Storage)?;
         let mut builder = std::fs::DirBuilder::new();
@@ -158,21 +159,44 @@ impl SubscriptionStore {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err(SubscriptionError::Storage),
         }
+        self.check_root()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| SubscriptionError::Storage)?;
+        }
+        Ok(())
+    }
+    /// The root is a real folder of this user, not a link.
+    fn check_root(&self) -> Result<()> {
         let meta = std::fs::symlink_metadata(&self.root).map_err(|_| SubscriptionError::Storage)?;
         if !meta.is_dir() || meta.file_type().is_symlink() {
             return Err(SubscriptionError::Storage);
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            use std::os::unix::fs::MetadataExt;
             // SAFETY: geteuid has no preconditions.
             if meta.uid() != unsafe { libc::geteuid() } {
                 return Err(SubscriptionError::Storage);
             }
-            std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| SubscriptionError::Storage)?;
         }
         Ok(())
+    }
+    /// A folder named by `FUIGO_SUBSCRIPTIONS_PATH` is absolute and, once it exists, passes [`Self::check_root`]. The
+    /// lock-free readers check it too: they must not list models whose requests [`Self::lock`] then refuses.
+    pub(super) fn check_override(&self) -> Result<()> {
+        if fuigo_dirs::subscriptions_dir_override().is_none() {
+            return Ok(());
+        }
+        if !self.root.is_absolute() {
+            return Err(SubscriptionError::Storage);
+        }
+        match std::fs::symlink_metadata(&self.root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => self.check_root(),
+        }
     }
     #[allow(
         clippy::disallowed_methods,
@@ -207,6 +231,7 @@ impl SubscriptionStore {
         }
     }
     fn read(&self) -> Result<Records> {
+        self.check_override()?;
         reject_symlink(&self.path())?;
         ensure_owner_only_permissions(&self.path()).map_err(|_| SubscriptionError::Storage)?;
         match std::fs::read(self.path()) {

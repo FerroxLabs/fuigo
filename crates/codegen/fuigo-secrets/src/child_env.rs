@@ -74,6 +74,7 @@ pub const FUIGO_INTERNAL_CREDENTIAL_ENV_VARS: &[&str] = &[
     // The saved login as inline JSON (key, user id, e-mail, team ids), and the file that holds it.
     "FUIGO_AUTH",
     "FUIGO_AUTH_PATH",
+    "FUIGO_SUBSCRIPTIONS_PATH",
     // Managed-deployment and extra first-party request credentials.
     "FUIGO_DEPLOYMENT_KEY",
     "FUIGO_EXTRA_AUTH_KEY",
