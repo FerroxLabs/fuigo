@@ -308,7 +308,7 @@ impl MvpAgent {
             || self.auth_manager.current_or_expired().is_some_and(|a| a.is_fuigo_auth())
     }
     /// `true` for session-based ACP auth methods.
-    fn is_session_based_auth(&self) -> bool {
+    pub(super) fn is_session_based_auth(&self) -> bool {
         self.auth_method_id
             .load()
             .as_deref()
@@ -1528,12 +1528,14 @@ impl MvpAgent {
             meta: None,
         };
         if let Ok(params) = serde_json::value::to_raw_value(&notification) {
-            let _ = self
-                .gateway
-                .ext_notification(
-                    acp::ExtNotification::new("fuigo/session_notification", params.into()),
-                )
-                .await;
+            let notification = acp::ExtNotification::new("fuigo/session_notification", params.into());
+            if new.0.is_empty() {
+                // A refusal follows at once: without the wait it can overtake this notice.
+                let sent = self.gateway.send_request(notification);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sent).await;
+            } else {
+                let _ = self.gateway.ext_notification(notification).await;
+            }
         }
     }
     /// [`Self::resolve_model_id`] for a model asked for by name. While a list that may name it is missing, another model's

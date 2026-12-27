@@ -210,13 +210,14 @@ impl SessionActor {
             // Take the context and a bridge handle in one short borrow, then render: a
             // `Ref<Agent>` parked across the render await would make a harness rebuild's
             // `borrow_mut` panic.
-            let (ctx, bridge) = {
+            let (mut ctx, bridge) = {
                 let agent = self.agent.borrow();
                 (
                     agent.prompt_context_for_definition(def),
                     std::sync::Arc::clone(agent.tool_bridge()),
                 )
             };
+            ctx.mcp_tools_offered = self.mcp_tools_offered().await;
             let Some(template) = ctx.render(&bridge).await else {
                 tracing::warn!(
                     session_id = %self.session_info.id.0,

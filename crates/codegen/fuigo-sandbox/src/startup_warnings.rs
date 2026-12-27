@@ -135,6 +135,8 @@ mod tests {
                 .map(str::trim)
                 .filter(|line| !line.is_empty() && !line.starts_with("//"))
                 // The process environment is hardened first: it touches only the environment and starts no thread.
+                // A PDF reader child runs and exits here; any other start only looks at its arguments.
+                .filter(|line| *line != "fuigo_workspace::dispatch_pdf_read();")
                 .find(|line| !HARDEN_FIRST.contains(line))
                 .unwrap();
             assert_eq!(

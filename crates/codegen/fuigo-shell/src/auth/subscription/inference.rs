@@ -9,6 +9,7 @@ impl SubscriptionProvider {
         match self {
             Self::Chatgpt => SubscriptionKind::Chatgpt,
             Self::Xai => SubscriptionKind::Xai,
+            Self::Plan => SubscriptionKind::Plan,
         }
     }
 }
@@ -68,6 +69,7 @@ pub(crate) fn bind_endpoint_subscription(entry: &mut crate::agent::config::Model
     let provider = match kind {
         SubscriptionKind::Chatgpt => SubscriptionProvider::Chatgpt,
         SubscriptionKind::Xai => SubscriptionProvider::Xai,
+        SubscriptionKind::Plan => return,
     };
     let mut binding = crate::auth::AuthProviderRef::unresolved(endpoint_binding_name(provider));
     binding.attach_trusted_config(Some(&crate::auth::AuthProviderConfig {
@@ -93,11 +95,12 @@ impl SubscriptionResolver for Resolver {
                     "subscription auth conflicts with API-key or command configuration",
                 ));
             }
-            let access = default_store()
-                .map_err(|_| auth_error(self.provider))?
+            let store = default_store().map_err(|_| auth_error(self.provider))?;
+            let access = store
                 .access(self.provider, self.account.as_deref())
                 .await
                 .map_err(|e| sampling_error(self.provider, e))?;
+            let fresh = store.fresh_sign_in(&access);
             Ok(SubscriptionBearer::new(
                 access
                     .bearer()
@@ -105,7 +108,8 @@ impl SubscriptionResolver for Resolver {
                     .to_owned(),
                 access.account,
                 access.expires_at,
-            ))
+            )
+            .with_fresh_sign_in(fresh))
         })
     }
 }
@@ -117,6 +121,19 @@ pub(super) fn sampling_error(
         // A local TLS fault is not a credential problem; "run fuigo login" would send the
         // user the wrong way. The file path is logged by `flow`.
         SubscriptionError::LocalTls(_) => local_tls_error(),
+        SubscriptionError::RouteClosed(status) if provider == SubscriptionProvider::Chatgpt => {
+            fuigo_sampling_types::SamplingError::ChatgptRouteClosed(Some(status))
+        }
+        SubscriptionError::Plan(text) => {
+            fuigo_sampling_types::SamplingError::InvalidConfiguration(text)
+        }
+        SubscriptionError::Http(_) | SubscriptionError::Network | SubscriptionError::Timeout
+            if provider == SubscriptionProvider::Plan =>
+        {
+            fuigo_sampling_types::SamplingError::InvalidConfiguration(
+                "ChatGPT could not renew this session. Try again later.",
+            )
+        }
         _ => auth_error(provider),
     }
 }
@@ -129,6 +146,9 @@ fn local_tls_error() -> fuigo_sampling_types::SamplingError {
 /// subscription never moves the turn to an API key or to Flux Router, and the text says so.
 pub(crate) fn auth_error(provider: SubscriptionProvider) -> fuigo_sampling_types::SamplingError {
     fuigo_sampling_types::SamplingError::InvalidConfiguration(match provider {
+        SubscriptionProvider::Plan => {
+            "ChatGPT plan credentials unavailable. Sign in again with /login."
+        }
         SubscriptionProvider::Chatgpt => {
             "ChatGPT subscription credentials unavailable: sign in again with /login (or `fuigo login --provider chatgpt`), or pick another model with /model. Fuigo does not fall back to an API key or Flux Router."
         }
@@ -149,7 +169,10 @@ pub(crate) fn configure(
     sampler.subscription = Some(kind.sampling_kind());
     // P192: ChatGPT's subscription endpoint speaks only Responses (its transport accepts nothing
     // but `POST …/codex/responses`); any other protocol could only fail closed on every turn.
-    if kind == SubscriptionProvider::Chatgpt {
+    if kind == SubscriptionProvider::Plan {
+        sampler.programmatic_tool_calling = false;
+    }
+    if kind != SubscriptionProvider::Xai {
         sampler.api_backend = fuigo_sampling_types::ApiBackend::Responses;
     }
     sampler.subscription_resolver = Some(std::sync::Arc::new(Resolver {
@@ -190,6 +213,7 @@ pub(crate) async fn models(
     let recipient = match provider {
         SubscriptionProvider::Chatgpt => Recipient::ChatGptInference,
         SubscriptionProvider::Xai => Recipient::XaiInference,
+        SubscriptionProvider::Plan => Recipient::PlanInference,
     };
     let client = super::flow::subscription_client(recipient)?;
     let request = model_request(&client, provider, &access)?;
@@ -197,11 +221,24 @@ pub(crate) async fn models(
         let response = client.execute(request).await.map_err(|error| {
             super::flow::transport_error(&error, super::flow::configured_ca_bundle())
         })?;
-        super::flow::read_json_response(response, MODEL_CATALOG_MAX_BYTES).await
+        if provider == SubscriptionProvider::Plan && !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = flow::read_body(response, 65536).await.unwrap_or_default();
+            return Err(SubscriptionError::Plan(
+                fuigo_sampler::subscription::plan_error_message(status, &body["error"]),
+            ));
+        }
+        super::flow::read_json_response(response, MODEL_CATALOG_MAX_BYTES, provider, false).await
     })
     .await
     .map_err(|_| SubscriptionError::Timeout)??;
-    parse_models(provider, &body)
+    let mut models = parse_models(provider, &body)?;
+    if provider == SubscriptionProvider::Plan {
+        for model in &mut models {
+            model.plan_account = Some(access.account.clone());
+        }
+    }
+    Ok(models)
 }
 
 /// `fuigo models --provider X`: print the IDs, and refresh the cache `/model` reads.
@@ -218,7 +255,7 @@ pub async fn cli_models(provider: SubscriptionProvider) -> Result<()> {
     }
     Ok(())
 }
-fn model_request(
+pub(super) fn model_request(
     client: &fuigo_extra_ca::subscription::SubscriptionClient,
     provider: SubscriptionProvider,
     access: &SubscriptionAccess,
@@ -246,22 +283,23 @@ fn model_request(
 /// (ChatGPT lists both; no xAI size field is confirmed in this tree, so xAI reads the same names
 /// and gets none until it reports one. `effective_context_window_percent` is not carried: no
 /// model-entry field holds it.)
-fn parse_models(
+pub(super) fn parse_models(
     provider: SubscriptionProvider,
     body: &serde_json::Value,
 ) -> Result<Vec<super::catalog::CatalogModel>> {
     let list = body
         .get(match provider {
-            SubscriptionProvider::Chatgpt => "models",
+            SubscriptionProvider::Chatgpt | SubscriptionProvider::Plan => "models",
             SubscriptionProvider::Xai => "data",
         })
         .and_then(|v| v.as_array())
         .ok_or(SubscriptionError::InvalidCredentials)?;
     list.iter()
+        .filter(|item| provider != SubscriptionProvider::Plan || item["visibility"] == "list")
         .map(|item| {
             let id = item
                 .get(match provider {
-                    SubscriptionProvider::Chatgpt => "slug",
+                    SubscriptionProvider::Chatgpt | SubscriptionProvider::Plan => "slug",
                     SubscriptionProvider::Xai => "id",
                 })
                 .and_then(|v| v.as_str())
@@ -269,8 +307,18 @@ fn parse_models(
                 .map(str::to_owned)
                 .ok_or(SubscriptionError::InvalidCredentials)?;
             let size = |k: &str| item.get(k).and_then(|v| v.as_u64()).filter(|w| *w > 0);
+            let display_name = if provider == SubscriptionProvider::Plan {
+                item["display_name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+                    .map(str::to_owned)
+            } else {
+                None
+            };
             Ok(super::catalog::CatalogModel {
                 id,
+                display_name,
+                plan_account: None,
                 context_window: size("max_context_window").or_else(|| size("context_window")),
             })
         })
@@ -393,8 +441,13 @@ mod tests {
             });
             let client = fuigo_extra_ca::build_reqwest_client(|b| b).unwrap();
             let response = client.get(&url).send_checked().await.unwrap();
-            let parsed =
-                super::super::flow::read_json_response(response, MODEL_CATALOG_MAX_BYTES).await;
+            let parsed = super::super::flow::read_json_response(
+                response,
+                MODEL_CATALOG_MAX_BYTES,
+                SubscriptionProvider::Chatgpt,
+                false,
+            )
+            .await;
             assert_eq!(parsed.is_ok(), accepted);
             if let Ok(body) = parsed {
                 assert_eq!(
@@ -405,7 +458,14 @@ mod tests {
             if accepted {
                 let response = client.get(&url).send_checked().await.unwrap();
                 assert!(
-                    super::super::flow::read_response(response).await.is_err(),
+                    super::super::flow::read_json_response(
+                        response,
+                        super::super::flow::TOKEN_MAX_BYTES,
+                        SubscriptionProvider::Chatgpt,
+                        true,
+                    )
+                    .await
+                    .is_err(),
                     "token-response cap must remain smaller"
                 );
             }

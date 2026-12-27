@@ -1,9 +1,101 @@
 use axum::{Json, Router, extract::State, routing::post};
+use fuigo_test_support::{MockInferenceServer, ScriptedResponse};
 use fuigo_tools::computer::local::{LocalFs, LocalTerminalBackend};
 use fuigo_tools::computer::types::{AsyncFileSystem, TerminalBackend};
 use fuigo_tools::notification::ToolNotificationHandle;
 use fuigo_tools::registry::types::{SessionContext, ToolConfig, ToolServerConfig};
 use serde_json::{Value, json};
+
+async fn search_with_reply(status: u16, reply: Value) -> fuigo_chat_state::ChatStateHandle {
+    let server = MockInferenceServer::start().await.unwrap();
+    server.enqueue_response("/v1/responses", ScriptedResponse::json(status, reply));
+    let chat = super::support::spawn_test_chat_state(
+        256_000,
+        Box::new(fuigo_chat_state::NullChatPersistence),
+    );
+    chat.record_token_usage(81);
+    let mut spec = crate::session::agent_rebuild::test_rebuild_spec_default();
+    let cfg = std::sync::Arc::get_mut(&mut spec).unwrap();
+    cfg.chat_state_handle = chat.clone();
+    cfg.web_search_config = fuigo_tools::implementations::web_search::WebSearchConfig::Enabled {
+        api_key: "fixture".into(),
+        base_url: server.url(),
+        model: "requested".into(),
+        extra_headers: Default::default(),
+        alpha_test_key: None,
+        allowed_domains: None,
+        excluded_domains: None,
+    };
+    let mut def = fuigo_agent::AgentDefinition::builtin_defaults("local", "search");
+    def.tools = vec!["web_search".into()];
+    let agent = spec.build_agent(def).await.unwrap();
+    let result = agent
+        .tool_bridge()
+        .call("web_search", json!({"query": "example"}), "search")
+        .await;
+    assert_eq!(result.is_ok(), status == 200);
+    assert_eq!(server.request_count(), 1);
+    chat
+}
+
+fn search_reply() -> Value {
+    json!({
+        "id": "reply", "object": "response", "created_at": 1,
+        "status": "completed", "model": "served", "output": []
+    })
+}
+
+#[tokio::test]
+async fn search_records_the_served_model_once_without_growing_context() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut reply = search_reply();
+            reply["usage"] = json!({
+                "input_tokens": 13, "input_tokens_details": {"cached_tokens": 5},
+                "output_tokens": 7, "output_tokens_details": {"reasoning_tokens": 3},
+                "total_tokens": 20, "cost_in_usd_ticks": 42
+            });
+            let chat = search_with_reply(200, reply).await;
+            let ledger = chat.try_get_session_usage().await.unwrap();
+            assert_eq!(ledger.totals.model_calls, 1);
+            let row = &ledger.by_model["served"];
+            assert_eq!((row.input_tokens, row.output_tokens), (13, 7));
+            assert_eq!((row.cached_read_tokens, row.reasoning_tokens), (5, 3));
+            assert_eq!(row.cost_usd_ticks, Some(42));
+            assert_eq!(chat.try_get_prompt_usage().await.unwrap(), Some(ledger));
+            assert_eq!(chat.get_total_tokens().await, 81);
+            assert!(chat.get_last_turn_usage().await.is_none());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn failed_search_keeps_reported_usage_without_guessing_a_price() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let reply = json!({"usage": {"input_tokens": 6, "output_tokens": 1}});
+            let chat = search_with_reply(500, reply).await;
+            let ledger = chat.try_get_session_usage().await.unwrap();
+            assert_eq!(ledger.totals.model_calls, 1);
+            assert_eq!(ledger.by_model["requested"].total_tokens(), 7);
+            assert_eq!(ledger.totals.cost_usd_ticks, None);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn search_without_usage_leaves_both_ledgers_empty() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chat = search_with_reply(200, search_reply()).await;
+            assert_eq!(
+                chat.try_get_session_usage().await.unwrap(),
+                fuigo_chat_state::UsageLedger::default()
+            );
+            assert!(chat.try_get_prompt_usage().await.unwrap().is_none());
+        })
+        .await;
+}
 
 #[tokio::test]
 async fn web_search_uses_model_override_from_config_end_to_end() {

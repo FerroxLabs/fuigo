@@ -463,7 +463,8 @@ async fn the_wait_for_a_model_is_bounded() {
                 .send_modify(|lists| lists.loading = 1);
         }
         let start = tokio::time::Instant::now();
-        mgr.wait_for_model_inner("not-listed", remote_fetch).await;
+        mgr.wait_for_model_inner("not-listed", remote_fetch, false)
+            .await;
         assert_eq!(start.elapsed(), bound, "remote_fetch={remote_fetch}");
         let incomplete = mgr.model_lists_incomplete_inner("not-listed", remote_fetch);
         assert_eq!(incomplete, remote_fetch);
@@ -617,6 +618,14 @@ async fn provider_lists_count_one_by_one() {
     .await;
     assert!(incomplete("gw/some-model") && incomplete("gw-key/some-model"));
     assert!(!incomplete("a-typo") && !incomplete("other/some-model"));
+    mgr.wait_for_model_inner("gw-key/some-model", true, true)
+        .await;
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        3,
+        "retry the failed provider once"
+    );
+    assert!(incomplete("gw/some-model"));
     // A later refresh is not waited for again.
     mgr.spawn_provider_model_refresh();
     assert!(!incomplete("a-typo"));

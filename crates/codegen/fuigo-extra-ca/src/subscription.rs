@@ -20,6 +20,8 @@ use reqwest::{Client, ClientBuilder, Method, Request, RequestBuilder, Response, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recipient {
     ChatGptAuth,
+    PlanAuth,
+    PlanInference,
     ChatGptInference,
     XaiAuth,
     XaiInference,
@@ -32,7 +34,8 @@ impl Recipient {
     /// name its client's egress guard admits.
     fn host(self) -> &'static str {
         match self {
-            Self::ChatGptAuth => "auth.openai.com",
+            Self::ChatGptAuth | Self::PlanAuth => "auth.openai.com",
+            Self::PlanInference => "api.openai.com",
             Self::ChatGptInference => "chatgpt.com",
             Self::XaiAuth => "auth.x.ai",
             Self::XaiInference => "api.x.ai",
@@ -51,6 +54,12 @@ impl Recipient {
         }
         let paths: &[&str] = match self {
             Self::ChatGptAuth => &["/oauth/token"],
+            Self::PlanAuth => &[
+                "/api/accounts/authorize",
+                "/api/accounts/oauth/token",
+                "/.well-known/openid-configuration",
+            ],
+            Self::PlanInference => &["/v1/models", "/v1/responses"],
             Self::ChatGptInference => {
                 &["/backend-api/codex/responses", "/backend-api/codex/models"]
             }
@@ -83,6 +92,7 @@ impl Recipient {
 pub struct SubscriptionClient {
     client: Client,
     recipient: Recipient,
+    discovered: Option<(Method, Url)>,
 }
 
 impl SubscriptionClient {
@@ -113,7 +123,30 @@ impl SubscriptionClient {
         Ok(Self {
             client: extend(builder).build()?,
             recipient,
+            discovered: None,
         })
+    }
+
+    /// Pin one JWKS or revocation URL from the issuer's discovery response.
+    pub fn plan_endpoint(&self, method: Method, endpoint: &str) -> Option<Self> {
+        let url = Url::parse(endpoint).ok()?;
+        if self.recipient != Recipient::PlanAuth
+            || (method != Method::GET && method != Method::POST)
+            || url.scheme() != "https"
+            || url.host_str() != Some(self.recipient.host())
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.as_str() != endpoint
+            || self.recipient.accepts(&url)
+        {
+            return None;
+        }
+        let mut pinned = self.clone();
+        pinned.discovered = Some((method, url));
+        Some(pinned)
     }
 
     /// reqwest moves URL userinfo into an `Authorization: Basic` header before
@@ -129,7 +162,23 @@ impl SubscriptionClient {
 
     #[allow(clippy::disallowed_methods)] // Exact URL check before proxy/DNS dispatch; redirects disabled.
     pub async fn execute(&self, request: Request) -> Result<Response, DispatchError> {
-        if !self.recipient.accepts(request.url()) {
+        let allowed = match &self.discovered {
+            Some((method, url)) => request.method() == method && request.url() == url,
+            None => {
+                self.recipient.accepts(request.url())
+                    && match self.recipient {
+                        Recipient::PlanAuth | Recipient::PlanInference => {
+                            let post = matches!(
+                                request.url().path(),
+                                "/api/accounts/oauth/token" | "/v1/responses"
+                            );
+                            request.method() == if post { Method::POST } else { Method::GET }
+                        }
+                        _ => true,
+                    }
+            }
+        };
+        if !allowed {
             return Err(DispatchError::Denied("subscription recipient rejected"));
         }
         self.client
@@ -222,8 +271,47 @@ mod tests {
         }
     }
     #[test]
+    fn plan_discovery_stays_on_the_issuer_and_pins_one_url() {
+        let auth = SubscriptionClient::new(Recipient::PlanAuth).unwrap();
+        for url in [
+            "http://auth.openai.com/keys",
+            "https://auth.openai.com:8443/keys",
+            "https://auth.openai.com.evil.test/keys",
+            "https://example@auth.openai.com/keys",
+            "https://auth.openai.com/keys?query",
+            "https://auth.openai.com/keys#fragment",
+            "https://auth.openai.com/api/accounts/oauth/token",
+        ] {
+            assert!(auth.plan_endpoint(Method::GET, url).is_none());
+        }
+        let url = "https://auth.openai.com/fixture-keys";
+        let client = auth.plan_endpoint(Method::GET, url).unwrap();
+        assert_eq!(
+            client.discovered,
+            Some((Method::GET, Url::parse(url).unwrap()))
+        );
+    }
+
+    #[test]
     fn subscription_recipients_are_exact() {
         for (recipient, allowed) in [
+            (
+                Recipient::PlanAuth,
+                "https://auth.openai.com/api/accounts/authorize",
+            ),
+            (
+                Recipient::PlanAuth,
+                "https://auth.openai.com/api/accounts/oauth/token",
+            ),
+            (
+                Recipient::PlanAuth,
+                "https://auth.openai.com/.well-known/openid-configuration",
+            ),
+            (Recipient::PlanInference, "https://api.openai.com/v1/models"),
+            (
+                Recipient::PlanInference,
+                "https://api.openai.com/v1/responses",
+            ),
             (
                 Recipient::ChatGptAuth,
                 "https://auth.openai.com/oauth/token",

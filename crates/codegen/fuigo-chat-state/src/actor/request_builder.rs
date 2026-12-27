@@ -5,7 +5,7 @@ use fuigo_sampling_types::{ConversationItem, ConversationRequest, ToolSpec, Trac
 use super::ChatStateActor;
 use crate::events::ChatStateEvent;
 use crate::image_budget::{
-    ImageBudgetOutcome, apply_image_budget_with_limits, image_budget_limits,
+    ImageBudgetOutcome, apply_image_budget_with_limits, request_image_limits,
 };
 use crate::types::PruningConfig;
 
@@ -59,14 +59,10 @@ impl ChatStateActor {
             self.rebase_turn_capture_offset();
         }
         // The tool definitions travel in the same body as the conversation, so they come off the budget.
-        let tool_bytes: usize = tool_definitions
-            .iter()
-            .map(|tool| serde_json::to_vec(tool).map_or(0, |bytes| bytes.len() + 1))
-            .sum();
-        let (trigger_bytes, reclaim_target_bytes) =
-            image_budget_limits(self.state.sampling_config.max_request_bytes);
-        let trigger_bytes = trigger_bytes.saturating_sub(tool_bytes);
-        let reclaim_target_bytes = reclaim_target_bytes.saturating_sub(tool_bytes);
+        let (trigger_bytes, reclaim_target_bytes) = request_image_limits(
+            self.state.sampling_config.max_request_bytes,
+            &tool_definitions,
+        );
         let budgeted = apply_image_budget_with_limits(
             self.state.conversation.clone(),
             trigger_bytes,

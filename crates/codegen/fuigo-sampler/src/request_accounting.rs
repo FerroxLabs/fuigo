@@ -1,12 +1,110 @@
 //! Constant-space, local-only per-attempt receipts. Uses the existing sampling
 //! log sink; no extra inference, prompt text, credentials, or background queue.
-use fuigo_sampling_types::{ConversationRequest, RequestPurpose, TokenUsage};
-use serde::Serialize;
+use fuigo_sampling_types::{
+    ApiBackend, ConversationRequest, ConversationResponse, RequestPurpose, TokenUsage, Usage,
+    messages::MessagesUsage,
+};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 tokio::task_local! {
+    static CALL_USAGE: RefCell<CallUsage>;
     static CURRENT: Arc<Mutex<Receipt>>;
     static ON_LIABILITY: Box<dyn Fn(bool) + Send + Sync>;
+}
+
+struct CallUsage {
+    backend: ApiBackend,
+    model: String,
+    usage: Option<TokenUsage>,
+    cost: Option<i64>,
+    record: Box<dyn Fn(String, TokenUsage, Option<i64>) + Send>,
+}
+
+impl Drop for CallUsage {
+    fn drop(&mut self) {
+        if let Some(usage) = self.usage.take() {
+            (self.record)(std::mem::take(&mut self.model), usage, self.cost);
+        }
+    }
+}
+
+impl crate::SamplingClient {
+    // Reports are cumulative, and a timeout can drop the future after the last report.
+    pub async fn conversation_collect_with_usage(
+        &self,
+        request: ConversationRequest,
+        record: impl Fn(String, TokenUsage, Option<i64>) + Send + 'static,
+    ) -> fuigo_sampling_types::Result<ConversationResponse> {
+        let call = CallUsage {
+            backend: self.api_backend(),
+            model: request.model.clone().unwrap_or_default(),
+            usage: None,
+            cost: None,
+            record: Box::new(record),
+        };
+        CALL_USAGE
+            .scope(RefCell::new(call), self.conversation_collect(request))
+            .await
+    }
+}
+
+pub(crate) fn observe_usage(model: &str, usage: &TokenUsage, cost: Option<i64>) {
+    let _ = CALL_USAGE.try_with(|call| {
+        let mut call = call.borrow_mut();
+        if !model.is_empty() {
+            model.clone_into(&mut call.model);
+        }
+        call.usage = Some(usage.clone());
+        call.cost = fuigo_sampling_types::reported_cost_ticks(cost).or(call.cost);
+    });
+}
+
+pub fn responses_usage(usage: &serde_json::Value) -> Option<TokenUsage> {
+    let tokens = |path: &str| u32::try_from(usage.pointer(path)?.as_u64()?).ok();
+    let prompt_tokens = tokens("/input_tokens")?;
+    let completion_tokens = tokens("/output_tokens")?;
+    Some(TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens.saturating_add(completion_tokens),
+        cached_prompt_tokens: tokens("/input_tokens_details/cached_tokens").unwrap_or_default(),
+        reasoning_tokens: tokens("/output_tokens_details/reasoning_tokens").unwrap_or_default(),
+        cache_creation_prompt_tokens: 0,
+    })
+}
+
+pub(crate) fn observe_error_usage(body: &[u8]) {
+    let Ok(backend) = CALL_USAGE.try_with(|call| call.borrow().backend.clone()) else {
+        return;
+    };
+    let Ok(reply) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return;
+    };
+    let reply = reply.get("response").unwrap_or(&reply);
+    let Some(usage) = reply.get("usage") else {
+        return;
+    };
+    let tokens = match backend {
+        ApiBackend::Responses => responses_usage(usage),
+        ApiBackend::ChatCompletions => Usage::deserialize(usage).ok().map(TokenUsage::from),
+        ApiBackend::Messages => MessagesUsage::deserialize(usage).ok().map(|u| {
+            crate::stream::messages::message_usage(
+                u.input_tokens,
+                u.cache_read_input_tokens,
+                u.cache_creation_input_tokens,
+                u.output_tokens,
+            )
+        }),
+    };
+    if let Some(tokens) = tokens {
+        observe_usage(
+            reply["model"].as_str().unwrap_or_default(),
+            &tokens,
+            usage["cost_in_usd_ticks"].as_i64(),
+        );
+    }
 }
 
 /// Runs `call` and tells `on_change` whether its model request may be charged: `true` when the request is sent, `false`

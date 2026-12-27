@@ -191,7 +191,7 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
     ),
     (
         "fuigo-shell/src/agent/mvp_agent/agent_ops.rs",
-        6,
+        7,
         Coverage::Session("session info, workspace ops, announcements, relay refusal notices"),
     ),
     (

@@ -168,11 +168,11 @@ impl fuigo_tool_runtime::Tool for ReadTool {
 
         // ── Resolve path (single lock acquisition) ─────────────────
         let cwd = resolve_cwd(&ctx, &resources).await?;
-        let (display_cwd, fs) = {
-            let res = resources.lock().await;
+        let (display_cwd, fs, versions) = {
+            let mut res = resources.lock().await;
             let display_cwd = res.get::<DisplayCwd>().map(|d| d.0.clone());
             let fs = res.require::<FileSystem>()?.0.clone();
-            (display_cwd, fs)
+            (display_cwd, fs, res.file_versions())
         };
         let resolved = resolve_model_path(&cwd, display_cwd.as_deref(), &input.file_path);
         let path = crate::util::fs::canonicalize_with_timeout(resolved.clone()).await;
@@ -247,15 +247,21 @@ impl fuigo_tool_runtime::Tool for ReadTool {
             crate::implementations::fuigo_build::read_file::bytes_to_metadata(&file_bytes)
             && meta.is_image()
         {
-            return Ok(crate::implementations::read_file::image::image_read_output(
+            let hash = blake3::hash(&file_bytes);
+            let output = crate::implementations::read_file::image::image_read_output(
                 file_bytes,
                 meta.mime_type,
             )
-            .await);
+            .await;
+            if matches!(output, ReadFileOutput::ImageContent(_)) {
+                versions.remember(&path, hash);
+            }
+            return Ok(output);
         }
 
         // Check for PDF by extension (magic-byte detection doesn't always catch PDFs).
         if extension == "pdf" {
+            versions.remember(&path, blake3::hash(&file_bytes));
             let image_b64 = general_purpose::STANDARD.encode(&file_bytes);
             return Ok(ReadFileOutput::ImageContent(ImageContent {
                 data: image_b64,
@@ -374,6 +380,7 @@ impl fuigo_tool_runtime::Tool for ReadTool {
         );
 
         let raw_output = raw_lines.join("\n");
+        versions.remember(&path, blake3::hash(&file_bytes));
 
         Ok(ReadFileOutput::FileContent(FileContent {
             content: formatted,

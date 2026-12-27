@@ -1243,6 +1243,7 @@ pub(crate) async fn spawn_session_actor(
             &session_writer,
         ),
         working_directory: tool_context.cwd.as_path().to_path_buf(),
+        chat_state_handle: chat_state_handle.clone(),
         terminal_backend: terminal_backend.clone(),
         fs_backend: fs_backend.clone(),
         tools_notification_handle: tools_notification_handle.clone(),

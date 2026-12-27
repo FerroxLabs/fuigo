@@ -65,6 +65,7 @@ pub struct ProviderStatus {
     pub flux_operated: bool,
     /// The Flux row opens the browser sign-in (see `flux_signin::available`).
     pub flux_browser_signin: bool,
+    pub plan_accounts: Option<Vec<crate::auth::subscription::SubscriptionStatus>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,6 +92,7 @@ pub struct Connection {
 pub enum PickerChoice {
     Flux,
     Chatgpt,
+    Plan(usize),
     Xai,
     ProviderKey,
     Sso,
@@ -148,6 +150,10 @@ impl ProviderStatus {
             sso_configured,
             flux_operated: false,
             flux_browser_signin: false,
+            plan_accounts: crate::auth::subscription::plan_enabled().then(|| {
+                crate::auth::subscription::SubscriptionStore::new(home)
+                    .status_sync(SubscriptionProvider::Plan)
+            }),
         }
     }
 
@@ -294,8 +300,15 @@ impl ProviderStatus {
             ready,
             state,
         });
-        for provider in SubscriptionProvider::ALL {
+        for provider in SubscriptionProvider::ALL.into_iter().chain(
+            self.plan_accounts
+                .as_ref()
+                .map(|_| SubscriptionProvider::Plan),
+        ) {
             let (ready, state) = match self.subscription(provider) {
+                Some(s) if provider == SubscriptionProvider::Plan => (true, format!("signed in · account {} · Manage usage https://chatgpt.com/settings/usage", s.accounts[0])),
+                None if provider == SubscriptionProvider::Plan && self.plan_accounts.iter().flatten().any(|a| a.selected && a.expires_at != 0) =>
+                    (false, "signed in, plan use unavailable. Choose /login, a Flux Router model or your own key.".into()),
                 Some(_) => (true, "signed in".to_string()),
                 None => (false, "not signed in: /login".to_string()),
             };
@@ -373,6 +386,40 @@ impl ProviderStatus {
                 label: "Provider API key...".to_string(),
             },
         ];
+        if let Some(accounts) = &self.plan_accounts {
+            for (i, account) in accounts.iter().enumerate() {
+                let active = if account.selected && account.expires_at > 0 {
+                    " (active)"
+                } else {
+                    ""
+                };
+                rows.push(PickerRow {
+                    choice: PickerChoice::Plan(i + 1),
+                    label: format!(
+                        "Continue with ChatGPT · account {}{active}",
+                        account.account
+                    ),
+                });
+            }
+            rows.push(PickerRow {
+                choice: PickerChoice::Plan(0),
+                label: if accounts.is_empty() {
+                    "Continue with ChatGPT"
+                } else {
+                    "Continue with ChatGPT · add account"
+                }
+                .into(),
+            });
+            if modal
+                && self.subscription(SubscriptionProvider::Plan).is_none()
+                && accounts.iter().any(|a| a.selected && a.expires_at > 0)
+            {
+                rows.push(PickerRow {
+                    choice: PickerChoice::SignOut(SubscriptionProvider::Plan),
+                    label: "Sign out of ChatGPT plan".into(),
+                });
+            }
+        }
         if self.sso_configured {
             rows.push(PickerRow {
                 choice: PickerChoice::Sso,
@@ -417,6 +464,7 @@ impl ProviderStatus {
                 PickerChoice::Flux => "fuigo login --provider flux",
                 PickerChoice::Chatgpt => "fuigo login --provider chatgpt",
                 PickerChoice::Xai => "fuigo login --provider xai",
+                PickerChoice::Plan(_) => "fuigo login --provider chatgpt-plan",
                 PickerChoice::ProviderKey => "fuigo login --provider openai|anthropic|google|...",
                 PickerChoice::Sso => "fuigo login --provider sso",
                 PickerChoice::SignOut(_) | PickerChoice::SignOutFlux | PickerChoice::Exit => {

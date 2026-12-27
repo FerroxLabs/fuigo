@@ -949,7 +949,12 @@ fn usage_limit_lines(
         .map(|message| muted_line(theme, *message))
         .collect();
 
-    if state.ctx.chat_kind {
+    if state.ctx.billing_redirect_url.as_deref() == Some("https://chatgpt.com/settings/usage") {
+        lines.push(plain(
+            theme,
+            fuigo_shell::auth::subscription::PLAN_USAGE.to_string(),
+        ));
+    } else if state.ctx.chat_kind {
         // Gateway chat sessions have no Build coding credits to show.
     } else if !state.ctx.usage_visible {
         lines.push(muted_line(theme, "Usage limits are managed by your team."));

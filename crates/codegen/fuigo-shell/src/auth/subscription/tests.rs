@@ -55,7 +55,7 @@ fn token(provider: SubscriptionProvider, account: &str, expiry: u64) -> String {
             value["https://api.openai.com/auth"] =
                 serde_json::json!({"chatgpt_account_id": account})
         }
-        SubscriptionProvider::Xai => value["sub"] = account.into(),
+        SubscriptionProvider::Xai | SubscriptionProvider::Plan => value["sub"] = account.into(),
     }
     format!(
         "header.{}.fake",
@@ -91,7 +91,7 @@ fn attempt_parts(attempt: &LoginAttempt) -> (u16, String, String, String) {
         params["code_challenge"].clone(),
     )
 }
-async fn callback_request(address: std::net::SocketAddr, target: &str) -> String {
+pub(super) async fn callback_request(address: std::net::SocketAddr, target: &str) -> String {
     let mut socket = TcpStream::connect(address).await.unwrap();
     socket
         .write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
@@ -1499,6 +1499,147 @@ async fn refresh_succeeds_next(store: &SubscriptionStore, provider: Subscription
         .expect("a cleared marker must let the credential refresh itself");
     assert!(access.bearer().is_ok());
     assert_eq!(live.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn chatgpt_client_refusal_at_login_and_renewal_keeps_the_saved_credential() {
+    let provider = SubscriptionProvider::Chatgpt;
+    let temp = tempfile::tempdir().unwrap();
+    let store = SubscriptionStore::new(temp.path());
+    store.save(record(provider, "a")).await.unwrap();
+    let server = raw_server(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n{\"error\":\"invalid_client\",\"error_description\":\"ignored\"}").await;
+    let client = flow::TokenClient::local(provider, server.endpoint.clone());
+    let login = client.exchange("", "", "").await.unwrap_err();
+    assert!(matches!(login, SubscriptionError::RouteClosed(400)));
+    assert!(
+        login
+            .to_string()
+            .starts_with("OpenAI no longer accepts this ChatGPT sign-in.")
+    );
+    assert!(!login.to_string().contains("ignored"));
+    let renewal = store.access_with(provider, None, client).await.unwrap_err();
+    assert!(matches!(renewal, SubscriptionError::RouteClosed(400)));
+    let err = inference::sampling_error(provider, renewal);
+    assert_eq!(err.to_string(), login.to_string());
+    let data = crate::sampling::error::map_sampling_err_to_acp(err)
+        .data
+        .unwrap();
+    assert_eq!(data["subscription_route_closed"], true);
+    assert_eq!(data["subscription_provider"], "chatgpt");
+    assert_eq!(*server.hits.lock().unwrap(), 2);
+    assert!(!pending_on_disk(temp.path(), provider, "a"));
+    refresh_succeeds_next(&store, provider).await;
+    let other = flow::TokenClient::local(SubscriptionProvider::Xai, server.endpoint.clone());
+    assert!(matches!(
+        other.exchange("", "", "").await,
+        Err(SubscriptionError::Http(400))
+    ));
+}
+
+#[tokio::test]
+async fn oauth_error_in_a_success_body_is_still_a_refusal() {
+    let provider = SubscriptionProvider::Chatgpt;
+    let endpoint = server(|_| serde_json::json!({"error":"invalid_client"})).await;
+    let client = flow::TokenClient::local(provider, endpoint.endpoint.clone());
+    assert!(matches!(
+        client.exchange("", "", "").await,
+        Err(SubscriptionError::RouteClosed(200))
+    ));
+}
+
+#[tokio::test]
+async fn chatgpt_grant_failures_keep_the_latch_and_rate_limits_clear_it() {
+    let provider = SubscriptionProvider::Chatgpt;
+    for (reply, status) in [
+        (&b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n{\"error\":\"invalid_grant\",\"error_description\":\"invalid_client\"}"[..], 400),
+        (&b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"refresh_token_expired\"}}"[..], 401),
+        (&b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"refresh_token_reused\"}}"[..], 401),
+        (&b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"refresh_token_revoked\"}}"[..], 401),
+        (&b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n"[..], 401),
+        (&b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"[..], 403),
+        (&b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n{\"error\":\"invalid_client\"}"[..], 429),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SubscriptionStore::new(temp.path());
+        store.save(record(provider, "a")).await.unwrap();
+        let server = raw_server(reply).await;
+        let client = flow::TokenClient::local(provider, server.endpoint.clone());
+        let err = store.access_with(provider, None, client).await.unwrap_err();
+        assert_eq!(err.to_string(), format!("subscription token request failed (HTTP {status}); no provider fallback was attempted"));
+        assert!(matches!(err, SubscriptionError::Http(s) if s == status));
+        assert_eq!(pending_on_disk(temp.path(), provider, "a"), status != 429);
+        assert_eq!(*server.hits.lock().unwrap(), 1);
+    }
+}
+
+#[test]
+fn chatgpt_local_failures_keep_their_exact_sampling_messages() {
+    let chat = SubscriptionProvider::Chatgpt;
+    for error in [
+        SubscriptionError::Network,
+        SubscriptionError::Storage,
+        SubscriptionError::LockTimeout,
+        SubscriptionError::LoginRequired,
+        SubscriptionError::InvalidCredentials,
+        SubscriptionError::AmbiguousExchange,
+        SubscriptionError::Http(400),
+        SubscriptionError::Http(401),
+        SubscriptionError::Http(403),
+        SubscriptionError::Http(429),
+    ] {
+        let err = inference::sampling_error(chat, error);
+        assert!(!err.is_retryable());
+        assert_eq!(
+            err.to_string(),
+            "invalid client configuration: ChatGPT subscription credentials unavailable: sign in again with /login (or `fuigo login --provider chatgpt`), or pick another model with /model. Fuigo does not fall back to an API key or Flux Router."
+        );
+        let data = crate::sampling::error::map_sampling_err_to_acp(err)
+            .data
+            .unwrap();
+        assert!(data.get("subscription_route_closed").is_none());
+        assert!(data.get("subscription_provider").is_none());
+    }
+    let tls = inference::sampling_error(chat, SubscriptionError::LocalTls("detail".into()));
+    assert!(!tls.is_retryable());
+    assert_eq!(
+        tls.to_string(),
+        "invalid client configuration: subscription local TLS/CA configuration error (the HTTPS client could not be built, or the provider certificate did not verify against the configured CA bundle); check the file named by FUIGO_EXTRA_CA_BUNDLE or SSL_CERT_FILE (the log names it); not a credential or network problem"
+    );
+}
+
+#[tokio::test]
+async fn fresh_sign_in_matches_only_the_credential_just_saved_in_this_process() {
+    use std::sync::atomic::Ordering;
+    let provider = SubscriptionProvider::Chatgpt;
+    let temp = tempfile::tempdir().unwrap();
+    let store = SubscriptionStore::new(temp.path());
+    let first = server(move |_| response(provider, "first")).await;
+    tui_sign_in(&store, provider, first.endpoint.clone()).await;
+    let access = store
+        .access_with(
+            provider,
+            None,
+            flow::TokenClient::local(provider, first.endpoint.clone()),
+        )
+        .await
+        .unwrap();
+    let fresh = store.fresh_sign_in(&access).unwrap();
+    assert!(fresh.load(Ordering::Relaxed));
+    let second = server(move |_| response(provider, "second")).await;
+    tui_sign_in(&store, provider, second.endpoint.clone()).await;
+    assert!(!fresh.load(Ordering::Relaxed));
+    assert!(store.fresh_sign_in(&access).is_none());
+    let next = store
+        .access_with(
+            provider,
+            None,
+            flow::TokenClient::local(provider, second.endpoint.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(store.fresh_sign_in(&next).unwrap().load(Ordering::Relaxed));
+    store.supersede_sign_ins(provider);
+    assert!(store.fresh_sign_in(&next).is_none());
 }
 
 #[tokio::test]

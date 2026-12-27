@@ -516,6 +516,9 @@ impl ModelState {
             .current_route_label()
             .filter(|r| r != FLUX_ROUTE_LABEL)?;
         let name = self.current_model_name()?;
+        if route == "ChatGPT plan" {
+            return Some(fuigo_shell::auth::subscription::PLAN_USAGE.into());
+        }
         Some(format!("Using {name} \u{b7} {route}. /model changes it."))
     }
 

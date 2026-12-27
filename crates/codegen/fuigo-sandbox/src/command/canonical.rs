@@ -119,6 +119,7 @@ pub(crate) fn is_within_store(path: &Path, root: &Path) -> bool {
                 [
                     fuigo_config::REMOTE_PAIRING_DIR,
                     fuigo_config::REMOTE_AUTH_DIR,
+                    "subscriptions",
                 ]
                 .iter()
                 .any(|store| name.eq_ignore_ascii_case(store))

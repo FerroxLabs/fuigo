@@ -713,3 +713,33 @@ fn fluxfit_other_refusals_do_not_step_the_ladder() {
         );
     }
 }
+
+/// A rate-limited summary request keeps the provider's retry-after on the error that `/compact` returns.
+#[test]
+fn a_failed_summary_error_carries_the_providers_upstream_facts() {
+    let mut err = api_error(StatusCode::TOO_MANY_REQUESTS, "usage limit reached");
+    if let SamplingError::Api {
+        upstream_details, ..
+    } = &mut err
+    {
+        upstream_details.retry_after_s = Some(1800);
+    }
+    let failure = classify_sampling_error(err);
+    let upstream = failure_upstream(&failure);
+    assert_eq!(upstream.http_status, Some(429));
+    assert_eq!(upstream.retry_after_s, Some(1800));
+
+    // The error the engine rebuilds from text has no `upstream`; the facts go back on it and nothing else changes.
+    let rebuilt = crate::acp_error::compaction("compact failed: usage limit reached");
+    let before = rebuilt.data.clone().unwrap();
+    let out = with_upstream(rebuilt, &upstream);
+    let data = out.data.unwrap();
+    assert_eq!(data["upstream"]["retry_after_s"], 1800);
+    assert_eq!(data["upstream"]["http_status"], 429);
+    for key in before.as_object().unwrap().keys() {
+        assert_eq!(data[key], before[key], "field {key} changed");
+    }
+    // No facts, no new key.
+    let plain = with_upstream(crate::acp_error::compaction("x"), &Default::default());
+    assert!(plain.data.unwrap().get("upstream").is_none());
+}

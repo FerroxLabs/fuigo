@@ -109,10 +109,10 @@ impl fuigo_tool_runtime::Tool for WriteTool {
 
         let (cwd, display_cwd, fs, notification_handle) = {
             let cwd = crate::types::tool_metadata::resolve_cwd(&ctx, &resources).await?;
-            let res = resources.lock().await;
+            let mut res = resources.lock().await;
             let display_cwd = res.get::<DisplayCwd>().map(|d| d.0.clone());
             let fs = res.require::<FileSystem>()?.0.clone();
-            let notification_handle = res.require::<NotificationHandle>()?.0.clone();
+            let notification_handle = res.file_edits()?;
             (cwd, display_cwd, fs, notification_handle)
         };
         let tool_call_id = ctx.call_id.as_str().to_owned();
@@ -154,8 +154,6 @@ impl fuigo_tool_runtime::Tool for WriteTool {
             tracing::warn!(path = %path.display(), "write: overwriting a file larger than 256 MB; no rewind snapshot is kept");
         }
         let prior = crate::notification::types::PriorContent::from_read(read);
-        let existed = prior.existed();
-        let old_content = prior.previous_content();
 
         // ── Create parent directories if needed ──────────────────
         if let Some(parent) = path.parent()
@@ -170,6 +168,9 @@ impl fuigo_tool_runtime::Tool for WriteTool {
             })?;
         }
 
+        if let Err(msg) = notification_handle.check_overwrite(&path, &prior) {
+            return Ok(SearchReplaceOutput::InvalidInput(msg));
+        }
         // ── Write the file ───────────────────────────────────────
         let identity = fs
             .write_file_identity(&path, input.content.as_bytes())
@@ -181,6 +182,8 @@ impl fuigo_tool_runtime::Tool for WriteTool {
                 )
             })?;
 
+        let existed = prior.existed();
+        let old_content = prior.previous_content();
         // ── Send FileWritten notification ────────────────────────
         notification_handle.send_file_written(FileWritten {
             tool_call_id,
@@ -257,8 +260,13 @@ mod tests {
 
     use super::*;
     use crate::computer::local::LocalFs;
+    use crate::implementations::{
+        codex, fuigo_build, fuigo_build_concise, fuigo_build_hashline, opencode,
+    };
     use crate::notification::types::ToolNotificationHandle;
+    use crate::types::output::ReadFileOutput;
     use crate::types::resources::Resources;
+    use serde_json::json;
     use tempfile::TempDir;
 
     /// Set up Resources with real filesystem for tests.
@@ -268,6 +276,145 @@ mod tests {
         resources.insert(FileSystem(Arc::new(LocalFs)));
         resources.insert(NotificationHandle(ToolNotificationHandle::noop()));
         resources
+    }
+
+    async fn call<T: fuigo_tool_runtime::Tool>(
+        shared: &SharedResources,
+        tool: T,
+        args: serde_json::Value,
+    ) -> T::Output {
+        let input = serde_json::from_value(args).unwrap();
+        tool.run(test_ctx(shared.clone()), input).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn partial_reads_guard_the_whole_file_until_a_successful_reread() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("a.txt");
+        let write = json!({"file_path": "./a.txt", "content": "replacement\n"});
+        for reader in ["read_file", "concise", "read", "codex", "hashline"] {
+            std::fs::write(&path, "first\r\nolder\r\n").unwrap();
+            let modified = path.metadata().unwrap().modified().unwrap();
+            let (handle, mut rx) = ToolNotificationHandle::channel();
+            let mut resources = test_resources(tmp.path());
+            resources.insert(NotificationHandle(handle));
+            let shared = resources.into_shared();
+            let args = json!({"target_file": "a.txt", "limit": 1});
+            let read = json!({"filePath": path, "limit": 1});
+            let result = match reader {
+                "read_file" => call(&shared, fuigo_build::ReadFileTool, args).await,
+                "concise" => call(&shared, fuigo_build_concise::ReadFileConciseTool, args).await,
+                "read" => call(&shared, opencode::OpenCodeReadTool, read.clone()).await,
+                "codex" => {
+                    let args = json!({"files": [{"path": path, "limit": 1}]});
+                    call(&shared, codex::CodexReadFileTool, args).await
+                }
+                _ => call(&shared, fuigo_build_hashline::HashlineReadTool, args).await,
+            };
+            assert!(matches!(result, ReadFileOutput::FileContent(fc)
+                if fc.content.contains("first") && !fc.content.contains("older")));
+
+            std::fs::write(&path, "first\r\nnewer\r\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            let bad = json!({"filePath": path, "offset": 99});
+            assert!(matches!(
+                call(&shared, opencode::OpenCodeReadTool, bad).await,
+                ReadFileOutput::FileReadError(_)
+            ));
+            for _ in 0..2 {
+                let result = call(&shared, WriteTool, write.clone()).await;
+                assert!(
+                    matches!(result, SearchReplaceOutput::InvalidInput(msg)
+                        if msg.contains("changed since") && msg.contains("Read it again")),
+                    "{reader}"
+                );
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"first\r\nnewer\r\n");
+            assert!(rx.try_recv().is_err());
+            assert!(matches!(
+                call(&shared, opencode::OpenCodeReadTool, read).await,
+                ReadFileOutput::FileContent(_)
+            ));
+            assert!(matches!(
+                call(&shared, WriteTool, write.clone()).await,
+                SearchReplaceOutput::EditsApplied(_)
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), b"replacement\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn edits_refresh_the_session_version_and_blind_overwrites_respect_it() {
+        use crate::computer::local::file_system::AFTER_WRITE;
+        use SearchReplaceOutput::{EditsApplied, InvalidInput};
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("a.txt");
+        let shared = test_resources(tmp.path()).into_shared();
+        let write = json!({"file_path": "a.txt", "content": "one\n"});
+        assert!(matches!(
+            call(&shared, WriteTool, write.clone()).await,
+            EditsApplied(_)
+        ));
+        let edit = json!({"filePath": "a.txt", "oldString": "one", "newString": "two"});
+        assert!(matches!(
+            call(&shared, opencode::OpenCodeEditTool, edit).await,
+            EditsApplied(_)
+        ));
+        let replace = json!({"file_path": "a.txt", "old_string": "", "new_string": "three\n"});
+        let hashline =
+            json!({"file_path": "a.txt", "edits": [{"op": "write", "content": "four\n"}]});
+        assert!(matches!(
+            call(&shared, fuigo_build::SearchReplaceTool, replace.clone()).await,
+            EditsApplied(_)
+        ));
+        assert!(matches!(
+            call(
+                &shared,
+                fuigo_build_hashline::HashlineEditTool,
+                hashline.clone()
+            )
+            .await,
+            EditsApplied(_)
+        ));
+        assert!(matches!(
+            call(&shared, WriteTool, write.clone()).await,
+            EditsApplied(_)
+        ));
+        std::fs::write(&path, "external\n").unwrap();
+        let other = test_resources(tmp.path()).into_shared();
+        AFTER_WRITE.lock().unwrap().push((path.clone(), |p| {
+            std::fs::write(p, "formatted\n").unwrap();
+        }));
+        let result = call(&other, WriteTool, write.clone()).await;
+        AFTER_WRITE.lock().unwrap().retain(|(p, _)| p != &path);
+        assert!(matches!(result, EditsApplied(_)));
+        assert!(matches!(
+            call(&other, WriteTool, write.clone()).await,
+            InvalidInput(_)
+        ));
+        assert!(matches!(
+            call(&shared, fuigo_build::SearchReplaceTool, replace).await,
+            InvalidInput(_)
+        ));
+        assert!(matches!(
+            call(&shared, fuigo_build_hashline::HashlineEditTool, hashline).await,
+            InvalidInput(_)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"formatted\n");
+        let read = json!({"target_file": "a.txt"});
+        assert!(matches!(
+            call(&other, fuigo_build::ReadFileTool, read).await,
+            ReadFileOutput::FileContent(_)
+        ));
+        assert!(matches!(
+            call(&other, WriteTool, write).await,
+            EditsApplied(_)
+        ));
     }
 
     /// A command that swaps the file right after the write lands cannot make the recorded identity match:

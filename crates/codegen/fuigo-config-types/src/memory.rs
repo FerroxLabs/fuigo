@@ -99,6 +99,7 @@ pub struct MemoryDreamSettings {
     pub min_sessions: Option<u64>,
     pub stale_lock_secs: Option<u64>,
     pub check_interval_secs: Option<u64>,
+    pub insights: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -385,6 +386,8 @@ pub struct MemoryDreamConfig {
     /// `None` disables it (dream only at session end or via /dream).
     /// When set, the session actor checks dream gates on this interval.
     pub check_interval_secs: Option<u64>,
+    /// Whether a dream also writes a friction report and suggested fixes, from the same model call.
+    pub insights: bool,
 }
 
 impl Default for MemoryDreamConfig {
@@ -395,6 +398,7 @@ impl Default for MemoryDreamConfig {
             min_sessions: 5,
             stale_lock_secs: 3600,
             check_interval_secs: Some(3600),
+            insights: false,
         }
     }
 }
@@ -766,6 +770,9 @@ impl MemoryConfig {
                         None => defaults.dream.check_interval_secs,
                     },
                 },
+                insights: dream
+                    .and_then(|settings| settings.insights)
+                    .unwrap_or(defaults.dream.insights),
             },
             flush: MemoryFlushConfig {
                 enabled: flush.enabled.unwrap_or(defaults.flush.enabled),

@@ -2608,6 +2608,70 @@ async fn busyloop_terminal_prompt_blocks_expired_token_preflight_for_helpers() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn inline_compaction_returns_the_chatgpt_refusal_to_the_prompt() {
+    use fuigo_sampling_types::{DispatchGate, SamplingError};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (actor, _rx) = make_actor_with_auth_manager(None).await;
+            let id = actor.session_info.id.to_string();
+            super::sampler_turn::bind_refusal_prompt(&id, &actor.refusal_prompt);
+            let gate =
+                super::sampler_turn::ParkGate::new(id, super::sampler_turn::CallRole::Main, None);
+            assert!(gate.on_refusal(&SamplingError::ChatgptRouteClosed(Some(400))));
+            let err = actor
+                .end_prompt_on_compaction_refusal(crate::acp_error::compaction("failed"))
+                .await;
+            assert!(actor.is_terminal_prompt_refusal(&err));
+            let data = err.data.unwrap();
+            assert_eq!(data["subscription_route_closed"], true);
+            assert_eq!(data["subscription_provider"], "chatgpt");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn chatgpt_refusals_end_the_prompt_without_reauth_or_resubmission() {
+    use fuigo_sampler::SamplingErrorInfo;
+    use fuigo_sampling_types::SamplingError;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (error, closed) in [
+                (SamplingError::ChatgptRouteClosed(Some(401)), true),
+                (SamplingError::ChatgptSignInRefused(Some(401)), false),
+            ] {
+                let (actor, _rx) = make_actor_with_auth_manager(None).await;
+                let wire = serde_json::to_value(SamplingErrorInfo::from(&error)).unwrap();
+                let info = serde_json::from_value(wire).unwrap();
+                let err = actor
+                    .handle_sampling_failure(
+                        info,
+                        0,
+                        transient_state(0, true),
+                        false,
+                        TurnParkState::Fresh,
+                    )
+                    .await
+                    .err()
+                    .expect("terminal refusal");
+                assert_eq!(err.code, acp::Error::internal_error().code);
+                let data = err.data.unwrap();
+                assert_eq!(data["message"], error.to_string());
+                assert_eq!(data["upstream"]["http_status"], 401);
+                assert!(actor.refusal_prompt.lock().unwrap().wake_exempt);
+                assert!(data.get("http_status").is_none());
+                if closed {
+                    assert_eq!(data["subscription_route_closed"], true);
+                    assert_eq!(data["subscription_provider"], "chatgpt");
+                } else {
+                    assert!(data.get("subscription_route_closed").is_none());
+                    assert!(data.get("subscription_provider").is_none());
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn r3_fa6_static_401_flux_minus_32000_non_flux_parent() {
     tokio::task::LocalSet::new()
         .run_until(async {

@@ -425,7 +425,7 @@ pub(crate) async fn apply_pick(
     let updated_model = rx
         .await
         .map_err(|_| crate::acp_error::session_unavailable("failed to set session model"))??;
-    agent.set_stands_in(&session_id, false);
+    agent.model_selected(&session_id, &asked);
     agent.with_resident_mut(&session_id, |handle| {
         handle.model_id = model_id.clone();
         handle.reasoning_effort = applied_effort;

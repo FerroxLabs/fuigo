@@ -920,6 +920,8 @@ async fn apply_retry_decision(
                 | SamplingError::StreamError { .. }
                 | SamplingError::Auth { .. }
                 | SamplingError::InvalidConfiguration(_)
+                | SamplingError::ChatgptRouteClosed(_)
+                | SamplingError::ChatgptSignInRefused(_)
                 | SamplingError::MtlsConfiguration(_)
                 | SamplingError::Http(_)
                 | SamplingError::Serialization(_)
@@ -1405,7 +1407,7 @@ fn retag(event: SamplingEvent, _request_id: &RequestId) -> SamplingEvent {
 
 /// Reconstruct a [`SamplingError`] from a [`SamplingErrorInfo`] when there is no captured raw error in the cell.
 /// The L2 transform fires synthesised Failed events for idle timeouts, `ResponseFailed`, and server error events.
-fn synthesize_from_info(info: &SamplingErrorInfo) -> SamplingError {
+pub(crate) fn synthesize_from_info(info: &SamplingErrorInfo) -> SamplingError {
     match info.kind {
         SamplingErrorKind::IdleTimeout => SamplingError::IdleTimeout {
             elapsed_secs: info
@@ -1414,6 +1416,12 @@ fn synthesize_from_info(info: &SamplingErrorInfo) -> SamplingError {
                 .find_map(|tok| tok.strip_suffix('s').and_then(|n| n.parse::<u64>().ok()))
                 .unwrap_or(0),
         },
+        SamplingErrorKind::ChatgptRouteClosed => {
+            SamplingError::ChatgptRouteClosed(info.upstream().http_status)
+        }
+        SamplingErrorKind::ChatgptSignInRefused => {
+            SamplingError::ChatgptSignInRefused(info.upstream().http_status)
+        }
         SamplingErrorKind::Auth => SamplingError::Auth {
             message: info.message.clone(),
             credential: info.credential,

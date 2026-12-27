@@ -31,7 +31,7 @@ pub(super) fn dispatch_logout(app: &mut AppView) -> Vec<Effect> {
 fn supersede_subscription_sign_ins() {
     use fuigo_shell::auth::subscription::{SubscriptionProvider, default_store};
     if let Ok(store) = default_store() {
-        for provider in SubscriptionProvider::ALL {
+        for provider in SubscriptionProvider::available() {
             store.supersede_sign_ins(provider);
         }
     }
@@ -400,6 +400,7 @@ pub(super) fn dispatch_cancel_picker(app: &mut AppView) -> Vec<Effect> {
 pub(super) fn dispatch_sign_in_subscription(
     app: &mut AppView,
     provider: fuigo_shell::auth::subscription::SubscriptionProvider,
+    account: Option<usize>,
 ) -> Vec<Effect> {
     if !matches!(app.active_view, ActiveView::Welcome) {
         app.auth_return_view = Some(app.active_view);
@@ -412,19 +413,25 @@ pub(super) fn dispatch_sign_in_subscription(
     app.auth_code_input.reset();
     app.sign_in_notice = None;
     app.subscription_signin = SignInKind::Subscription(provider);
+    let plan = provider == fuigo_shell::auth::subscription::SubscriptionProvider::Plan;
     app.set_auth_state(AuthState::Authenticating {
         request_seq,
         handle: None,
         auth_url: None,
-        mode: AuthMode::Pending,
-    });
-    effects.extend([
-        Effect::SubscriptionSignIn {
-            request_seq,
-            provider,
+        mode: if plan {
+            AuthMode::Command
+        } else {
+            AuthMode::Pending
         },
-        Effect::PollSubscriptionUrl { request_seq },
-    ]);
+    });
+    effects.push(Effect::SubscriptionSignIn {
+        request_seq,
+        provider,
+        account,
+    });
+    if !plan {
+        effects.push(Effect::PollSubscriptionUrl { request_seq });
+    }
     effects
 }
 
@@ -741,7 +748,24 @@ fn finish_cancelled_sign_in(
         vec![]
     };
     show_notice_off_welcome(app);
+    show_plan_notice(app, provider);
     effects
+}
+
+fn show_plan_notice(app: &mut AppView, provider: SignInKind) {
+    use fuigo_shell::auth::subscription::{PLAN_NOTICE, SubscriptionProvider, take_plan_notice};
+    if provider != SignInKind::Subscription(SubscriptionProvider::Plan) || !take_plan_notice() {
+        return;
+    }
+    if matches!(app.active_view, ActiveView::Agent(_) | ActiveView::Welcome) {
+        let _ = super::status::dispatch_show_release_notes(
+            app,
+            "You're using your ChatGPT plan".into(),
+            format!("{PLAN_NOTICE}\n\nGot it (Esc)"),
+        );
+    } else {
+        app.show_toast(PLAN_NOTICE);
+    }
 }
 
 /// The notice line is on the welcome screen only: anywhere else it is a toast.
@@ -940,7 +964,8 @@ pub(super) fn handle_auth_complete(
         app.picker_modal = false;
         app.picker_page = crate::app::pending_menu::PickerPage::Main;
         app.refresh_sign_in_status();
-        if let SignInKind::Subscription(provider) = std::mem::take(&mut app.subscription_signin) {
+        let sign_in = std::mem::take(&mut app.subscription_signin);
+        if let SignInKind::Subscription(provider) = sign_in {
             let explicit = fuigo_shell::config::load_agent_config_disk_only()
                 .ok()
                 .and_then(|config| config.models.default);
@@ -987,10 +1012,12 @@ pub(super) fn handle_auth_complete(
             if app.usage_visible {
                 effects.push(Effect::FetchAppBilling { nonce: 0 });
             }
+            show_plan_notice(app, sign_in);
             effects.extend(retry_effects);
             return effects;
         }
 
+        show_plan_notice(app, sign_in);
         // Request bundle status only; the shell auto-syncs after auth
         let mut effects = dispatch(Action::RequestBundleStatus, app);
 

@@ -792,6 +792,7 @@ async fn provider_helper_env_scrubs_first_party_credentials() {
         "FUIGO_AUTH",
         "FUIGO_AUTH_PATH",
         "FUIGO_SUBSCRIPTIONS_PATH",
+        "FUIGO_CHATGPT_PLAN",
         "FUIGO_DEPLOYMENT_KEY",
         "FUIGO_EXTRA_AUTH_KEY",
         "FUIGO_TRACE_UPLOAD_CREDENTIALS_FILE",

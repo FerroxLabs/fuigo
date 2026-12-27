@@ -323,6 +323,7 @@ impl RemoteRoots {
         for name in [
             fuigo_config::REMOTE_PAIRING_DIR,
             fuigo_config::REMOTE_AUTH_DIR,
+            "subscriptions",
         ] {
             let written = home.join(name);
             roots.push(fold_lexically(&written));
@@ -714,6 +715,7 @@ mod tests {
         for dir in [
             fuigo_config::REMOTE_PAIRING_DIR,
             fuigo_config::REMOTE_AUTH_DIR,
+            "subscriptions",
         ] {
             let path = home.join(dir);
             std::fs::create_dir(&path).unwrap();

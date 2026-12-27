@@ -140,9 +140,7 @@ pub struct AgentBuilder {
     memory_global_path: Option<String>,
     memory_workspace_path: Option<String>,
     is_non_interactive: bool,
-    /// Whether any MCP server (local config, client-passed, in-process SDK, managed) is configured
-    /// for this session at build time. When false the MCP meta-tools are not advertised.
-    mcp_configured: bool,
+    mcp_tools_offered: bool,
     system_prompt_label: String,
     session_env: Option<Arc<HashMap<String, String>>>,
     state_path: Option<PathBuf>,
@@ -304,7 +302,7 @@ impl AgentBuilder {
             memory_global_path: None,
             memory_workspace_path: None,
             is_non_interactive: false,
-            mcp_configured: true,
+            mcp_tools_offered: true,
             system_prompt_label: crate::prompt::context::DEFAULT_SYSTEM_PROMPT_LABEL.to_string(),
             session_env: None,
             state_path: None,
@@ -465,16 +463,14 @@ impl AgentBuilder {
         self.memory_workspace_path = workspace_path;
         self
     }
+    /// Whether the model is offered the MCP search and use tools; the prompt names them only then. Defaults to true.
+    pub fn with_mcp_tools_offered(mut self, value: bool) -> Self {
+        self.mcp_tools_offered = value;
+        self
+    }
     /// Mark this session as non-interactive (headless / SDK / stdio / generic-ACP).
     /// Suppresses prompt sections that assume a human at the TUI prompt (the `! <command>` shell-prefix tip and the `<user_guide>` TUI pointer).
     /// Stamps `non_interactive` into the ask_user_question params so an unanswered questionnaire returns no-operator text instead of "user declined".
-    /// Whether MCP servers are configured for the session. False drops `search_tool`/`use_tool`
-    /// from the advertised toolset (they can only reach MCP servers). Defaults to true so hosts
-    /// that do not compute the signal keep the tools.
-    pub fn with_mcp_configured(mut self, value: bool) -> Self {
-        self.mcp_configured = value;
-        self
-    }
     pub fn with_is_non_interactive(mut self, value: bool) -> Self {
         self.is_non_interactive = value;
         self
@@ -972,13 +968,6 @@ impl AgentBuilder {
                 });
             }
         }
-        if !self.mcp_configured {
-            // search_tool/use_tool only reach MCP servers; with none configured at
-            // session start they are dead schema bytes in every request.
-            tool_config.tools.retain(|tool| {
-                !matches!(tool.kind, Some(ToolKind::SearchTool | ToolKind::UseTool))
-            });
-        }
         apply_workflow_tool_gates(&mut tool_config, self.background_workflows_enabled);
         let task_tool_id = format!(
             "{}:{}",
@@ -1409,6 +1398,7 @@ impl AgentBuilder {
             ),
             is_non_interactive: self.is_non_interactive,
             system_prompt_label: self.system_prompt_label,
+            mcp_tools_offered: self.mcp_tools_offered,
         };
         let system_prompt = prompt_context
             .render(&tool_bridge)
@@ -2312,7 +2302,6 @@ mod tests {
     async fn tool_names(
         definition: crate::config::AgentDefinition,
         non_interactive: bool,
-        mcp_configured: bool,
     ) -> Vec<String> {
         use fuigo_tools::computer::local::LocalTerminalBackend;
         use fuigo_tools::notification::ToolNotificationHandle;
@@ -2323,7 +2312,6 @@ mod tests {
         )
         .from_definition(definition)
         .with_is_non_interactive(non_interactive)
-        .with_mcp_configured(mcp_configured)
         .build()
         .await
         .expect("agent should build");
@@ -2338,12 +2326,8 @@ mod tests {
     /// tools (no keybind); an interactive session keeps all of them.
     #[tokio::test]
     async fn non_interactive_build_drops_todo_write_and_injected_plan_mode_tools() {
-        let headless = tool_names(
-            crate::config::AgentDefinition::default_fuigo_build(),
-            true,
-            true,
-        )
-        .await;
+        let headless =
+            tool_names(crate::config::AgentDefinition::default_fuigo_build(), true).await;
         for dropped in ["todo_write", "enter_plan_mode", "exit_plan_mode"] {
             assert!(
                 !headless.contains(&dropped.to_string()),
@@ -2351,12 +2335,8 @@ mod tests {
             );
         }
         assert!(headless.contains(&"read_file".to_string()));
-        let interactive = tool_names(
-            crate::config::AgentDefinition::default_fuigo_build(),
-            false,
-            true,
-        )
-        .await;
+        let interactive =
+            tool_names(crate::config::AgentDefinition::default_fuigo_build(), false).await;
         for kept in ["todo_write", "enter_plan_mode", "exit_plan_mode"] {
             assert!(
                 interactive.contains(&kept.to_string()),
@@ -2368,12 +2348,7 @@ mod tests {
     /// session that asked for it keeps them.
     #[tokio::test]
     async fn non_interactive_plan_profile_keeps_plan_mode_tools() {
-        let names = tool_names(
-            crate::config::AgentDefinition::fuigo_build_plan(),
-            true,
-            true,
-        )
-        .await;
+        let names = tool_names(crate::config::AgentDefinition::fuigo_build_plan(), true).await;
         for kept in ["enter_plan_mode", "exit_plan_mode"] {
             assert!(
                 names.contains(&kept.to_string()),
@@ -2386,12 +2361,8 @@ mod tests {
         );
         // A curated non-plan profile that lists the plan tools itself (the pager's default
         // `fuigo -p` profile) is not an explicit plan request: headless strips them.
-        let ask_user = tool_names(
-            crate::config::AgentDefinition::fuigo_build_ask_user(),
-            true,
-            true,
-        )
-        .await;
+        let ask_user =
+            tool_names(crate::config::AgentDefinition::fuigo_build_ask_user(), true).await;
         for dropped in ["enter_plan_mode", "exit_plan_mode", "todo_write"] {
             assert!(
                 !ask_user.contains(&dropped.to_string()),
@@ -2401,7 +2372,6 @@ mod tests {
         let ask_user_tui = tool_names(
             crate::config::AgentDefinition::fuigo_build_ask_user(),
             false,
-            true,
         )
         .await;
         for kept in ["enter_plan_mode", "exit_plan_mode", "todo_write"] {
@@ -2410,32 +2380,6 @@ mod tests {
                 "interactive ask-user profile keeps {kept}; got {ask_user_tui:?}"
             );
         }
-    }
-    /// With no MCP server configured the meta-tools are not advertised; with one they are.
-    #[tokio::test]
-    async fn mcp_meta_tools_follow_the_configured_signal() {
-        let without = tool_names(
-            crate::config::AgentDefinition::default_fuigo_build(),
-            false,
-            false,
-        )
-        .await;
-        assert!(
-            !without
-                .iter()
-                .any(|n| n == "search_tool" || n == "use_tool"),
-            "no MCP configured: search_tool/use_tool must be absent; got {without:?}"
-        );
-        let with = tool_names(
-            crate::config::AgentDefinition::default_fuigo_build(),
-            false,
-            true,
-        )
-        .await;
-        assert!(
-            with.contains(&"search_tool".to_string()) && with.contains(&"use_tool".to_string()),
-            "MCP configured: search_tool/use_tool must be present; got {with:?}"
-        );
     }
     async fn build_with_tools(tools: Vec<String>, disallowed: Vec<String>) -> crate::agent::Agent {
         use fuigo_tools::computer::local::LocalTerminalBackend;
@@ -3408,7 +3352,6 @@ mod tests {
             )
             .from_definition(def)
             .with_write_file_enabled(true)
-            .with_mcp_configured(true)
             .with_peer_messaging_tools(true)
             .with_backend_search(true)
             .build()
@@ -4229,7 +4172,6 @@ mod read_only_subagent_tests {
         .from_definition(definition)
         .with_prompt_audience(audience)
         .with_subagents_enabled(true)
-        .with_mcp_configured(true)
         .with_image_gen_config(ImageGenConfig::Enabled {
             api_key: "k".into(),
             base_url: "http://127.0.0.1:1".into(),

@@ -5634,6 +5634,40 @@ async fn build_request_budgets_images_against_the_models_request_cap() {
     assert!(evicted >= 1);
 }
 
+/// A request that repeats the main one's beginning (the status line) gets the same pictures the main request sent.
+#[tokio::test]
+async fn budgeted_model_conversation_matches_the_main_request() {
+    use fuigo_sampling_types::ContentPart;
+
+    let history = (0..4)
+        .map(|n| {
+            ConversationItem::user_with_parts(vec![
+                ContentPart::Text {
+                    text: format!("shot {n}").into(),
+                },
+                ContentPart::Image {
+                    url: format!("data:image/png;base64,{}", "A".repeat(10_000_000)).into(),
+                },
+            ])
+        })
+        .collect::<Vec<_>>();
+    let mut config = test_config();
+    config.max_request_bytes = NonZeroU64::new(30_000_000);
+    let h = TestHarness::with_config(history, config);
+    let main = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    let side = h.handle.get_budgeted_conversation_for_model(&[]).await;
+    let json = |items: &[ConversationItem]| serde_json::to_string(items).unwrap();
+    assert!(
+        json(&main.items).matches("base64,").count() < 4,
+        "the main request kept all 40 MB of pictures"
+    );
+    assert_eq!(json(&side), json(&main.items));
+}
+
 /// The tool definitions are part of the body that is sent, so a large set of them lowers the point at which images go.
 #[tokio::test]
 async fn build_request_counts_tool_definitions_against_the_request_cap() {

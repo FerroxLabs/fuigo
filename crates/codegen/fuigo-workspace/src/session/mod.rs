@@ -647,6 +647,7 @@ impl WorkspaceSession {
         new_toolset: Arc<FinalizedToolset>,
     ) {
         let old_toolset = self.toolset();
+        new_toolset.inherit_file_versions(&old_toolset).await;
         let old_terminal = {
             let res = old_toolset.resources.lock().await;
             res.get::<fuigo_tools::types::resources::Terminal>()

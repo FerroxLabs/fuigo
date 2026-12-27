@@ -15,14 +15,14 @@
 //!   category + key string — used by the gRPC `SetToolOptions` / `GetToolOptions`
 //!   RPCs.
 use crate::computer::types::{AsyncFileSystem, TerminalBackend};
-use crate::notification::types::ToolNotificationHandle;
+use crate::notification::types::{FileWritten, PriorContent, ToolNotificationHandle};
 /// The per-command sandbox hook, injected by the daemon like [`Terminal`] and [`FileSystem`];
 /// spawn sites that read `Resources` look it up here.
 pub use crate::sandbox_launch::SandboxLaunchHook;
 use serde::Serialize;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 /// Marker trait for types that can be stored in `Resources`.
@@ -974,6 +974,85 @@ impl std::fmt::Debug for NotificationHandle {
         f.debug_struct("NotificationHandle").finish()
     }
 }
+/// Session-local, never persisted. A deletion is distinct from writing an empty file.
+#[derive(Clone, Default)]
+pub(crate) struct FileVersions(Arc<parking_lot::Mutex<HashMap<PathBuf, Option<blake3::Hash>>>>);
+
+impl FileVersions {
+    fn key(path: &Path) -> PathBuf {
+        dunce::canonicalize(path).unwrap_or_else(|_| normalize_lexically(path))
+    }
+
+    pub(crate) fn remember(&self, path: &Path, hash: blake3::Hash) {
+        let key = Self::key(path);
+        self.0.lock().insert(key, Some(hash));
+    }
+}
+
+pub(crate) struct FileEdits {
+    versions: FileVersions,
+    notifications: ToolNotificationHandle,
+}
+
+impl Resources {
+    pub(crate) fn file_versions(&mut self) -> FileVersions {
+        self.get_or_default::<FileVersions>().clone()
+    }
+
+    pub(crate) fn file_edits(&mut self) -> Result<FileEdits, fuigo_tool_runtime::ToolError> {
+        let handle = self.require::<NotificationHandle>()?.0.clone();
+        Ok(self.file_edits_with(handle))
+    }
+
+    pub(crate) fn file_edits_with(&mut self, notifications: ToolNotificationHandle) -> FileEdits {
+        FileEdits {
+            versions: self.file_versions(),
+            notifications,
+        }
+    }
+}
+
+impl FileEdits {
+    pub(crate) fn check_overwrite(&self, path: &Path, prior: &PriorContent) -> Result<(), String> {
+        match prior {
+            PriorContent::Text(text) => self.check_text(path, text),
+            PriorContent::Absent | PriorContent::Unrestorable => Ok(()),
+        }
+    }
+
+    pub(crate) fn check_text(&self, path: &Path, text: &str) -> Result<(), String> {
+        if text.len() > crate::implementations::fuigo_build::read_file::MAX_READ_SOURCE_BYTES {
+            return Ok(());
+        }
+        let key = FileVersions::key(path);
+        let seen = self.versions.0.lock().get(&key).copied();
+        if seen.is_some_and(|hash| hash != Some(blake3::hash(text.as_bytes()))) {
+            return Err(format!(
+                "{} changed since you last read or wrote it. Read it again before overwriting it.",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remember_write(&self, path: &Path, content: &str) {
+        // Record the bytes we wrote even if a hook has already changed the file.
+        self.versions
+            .remember(path, blake3::hash(content.as_bytes()));
+    }
+
+    pub(crate) fn send_file_written(&self, written: FileWritten) {
+        self.remember_write(&written.absolute_path, &written.content);
+        self.notifications.send_file_written(written);
+    }
+
+    pub(crate) fn send_file_deleted(&self, deleted: FileWritten) {
+        let key = FileVersions::key(&deleted.absolute_path);
+        self.versions.0.lock().insert(key, None);
+        self.notifications.send_file_written(deleted);
+    }
+}
+
 /// File system abstraction.
 pub struct FileSystem(pub Arc<dyn AsyncFileSystem>);
 impl std::fmt::Debug for FileSystem {

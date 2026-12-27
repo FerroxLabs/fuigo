@@ -81,6 +81,18 @@ enum BlockType {
     RedactedThinking,
 }
 
+pub(crate) fn message_usage(input: u32, read: u32, created: u32, output: u32) -> TokenUsage {
+    let prompt_tokens = input.saturating_add(read).saturating_add(created);
+    TokenUsage {
+        prompt_tokens,
+        completion_tokens: output,
+        total_tokens: prompt_tokens.saturating_add(output),
+        reasoning_tokens: 0,
+        cached_prompt_tokens: read,
+        cache_creation_prompt_tokens: created,
+    }
+}
+
 /// Transform a raw Anthropic Messages API stream into a stream of [`SamplingEvent`]s.
 ///
 /// Yields exactly one terminal event ([`SamplingEvent::Completed`] or [`SamplingEvent::Failed`]) per request.
@@ -189,6 +201,16 @@ pub fn stream_messages<'a>(
                     final_input_tokens = message.usage.input_tokens;
                     final_cache_read_input_tokens = message.usage.cache_read_input_tokens;
                     final_cache_creation_input_tokens = message.usage.cache_creation_input_tokens;
+                    crate::request_accounting::observe_usage(
+                        &message.model,
+                        &message_usage(
+                            final_input_tokens,
+                            final_cache_read_input_tokens,
+                            final_cache_creation_input_tokens,
+                            message.usage.output_tokens,
+                        ),
+                        None,
+                    );
                     // Yield the real id, model, and input usage before any content
                     // Partial-mode framing then emits them on the real `message_start` instead of a synthesized placeholder
                     yield SamplingEvent::ResponseStarted {
@@ -592,6 +614,16 @@ pub fn stream_messages<'a>(
                     if let Some(cache_creation) = usage.cache_creation_input_tokens {
                         final_cache_creation_input_tokens = cache_creation;
                     }
+                    crate::request_accounting::observe_usage(
+                        final_model.as_deref().unwrap_or_default(),
+                        &message_usage(
+                            final_input_tokens,
+                            final_cache_read_input_tokens,
+                            final_cache_creation_input_tokens,
+                            final_output_tokens,
+                        ),
+                        None,
+                    );
                 }
 
                 // The terminal event ends the read (see `drain_after_terminal` below)
@@ -665,22 +697,13 @@ pub fn stream_messages<'a>(
 
         // ── Build the final response ─────────────────────────────────
         let model_id = final_model.unwrap_or_default();
-        // Match the OAI Responses convention: prompt_tokens holds the full prompt, cached_prompt_tokens counts cache hits only
-        let total_prompt_tokens = final_input_tokens
-            .saturating_add(final_cache_read_input_tokens)
-            .saturating_add(final_cache_creation_input_tokens);
-        let usage = if total_prompt_tokens > 0 || final_output_tokens > 0 {
-            Some(TokenUsage {
-                prompt_tokens: total_prompt_tokens,
-                completion_tokens: final_output_tokens,
-                total_tokens: total_prompt_tokens.saturating_add(final_output_tokens),
-                reasoning_tokens: 0,
-                cached_prompt_tokens: final_cache_read_input_tokens,
-                cache_creation_prompt_tokens: final_cache_creation_input_tokens,
-            })
-        } else {
-            None
-        };
+        let tokens = message_usage(
+            final_input_tokens,
+            final_cache_read_input_tokens,
+            final_cache_creation_input_tokens,
+            final_output_tokens,
+        );
+        let usage = (tokens.total_tokens > 0).then_some(tokens);
 
         let stop_reason = if matches!(
             final_stop_reason,

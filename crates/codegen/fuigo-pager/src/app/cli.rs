@@ -6,11 +6,11 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 /// What `fuigo login --provider` accepts. `sso` is the deployment's OIDC / external-provider path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginTarget {
     Flux,
     Chatgpt,
-    #[value(alias = "grok")]
+    Plan,
     Xai,
     Openai,
     Anthropic,
@@ -20,6 +20,33 @@ pub enum LoginTarget {
     Deepseek,
     Mistral,
     Sso,
+}
+
+impl clap::ValueEnum for LoginTarget {
+    fn value_variants<'a>() -> &'a [Self] {
+        use LoginTarget::*;
+        const ALL: &[LoginTarget] = &[
+            Flux, Chatgpt, Xai, Openai, Anthropic, Google, Groq, Openrouter, Deepseek, Mistral,
+            Sso, Plan,
+        ];
+        if fuigo_shell::auth::subscription::plan_enabled() {
+            ALL
+        } else {
+            &ALL[..ALL.len() - 1]
+        }
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        use clap::builder::PossibleValue;
+        Some(match self {
+            Self::Flux => PossibleValue::new("flux"),
+            Self::Chatgpt => PossibleValue::new("chatgpt"),
+            Self::Plan => PossibleValue::new("chatgpt-plan"),
+            Self::Xai => PossibleValue::new("xai").alias("grok"),
+            Self::Sso => PossibleValue::new("sso"),
+            key => PossibleValue::new(key.key_provider_id()?),
+        })
+    }
 }
 
 impl LoginTarget {
@@ -2519,6 +2546,24 @@ mod tests {
             ],
         ] {
             assert!(PagerArgs::try_parse_cli_from(argv.iter().copied()).is_err());
+        }
+    }
+
+    #[test]
+    fn chatgpt_plan_commands_require_opt_in() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        for enabled in [false, true] {
+            let _guard = fuigo_test_support::EnvGuard::set(
+                "FUIGO_CHATGPT_PLAN",
+                if enabled { "1" } else { "0" },
+            );
+            for command in ["login", "logout", "models"] {
+                let args =
+                    PagerArgs::try_parse_from(["fuigo", command, "--provider", "chatgpt-plan"]);
+                assert_eq!(args.is_ok(), enabled);
+            }
         }
     }
 

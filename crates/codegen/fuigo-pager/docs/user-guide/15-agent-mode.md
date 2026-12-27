@@ -207,6 +207,8 @@ Every error reply the agent itself produces carries `data` as an object. The exc
 | `error_kind`  | always, in an agent-built reply | Stable machine tag for the failure (see below).                                          |
 | `http_status` | on existing status-bearing error classes | Legacy upstream status; deliberately absent on `-32003` (429). |
 | `upstream` | on terminal sampling failures | Typed upstream facts, independent of the display message (frozen format below). |
+| `subscription_route_closed` | only on `chatgpt_route_closed` | `true` when OpenAI explicitly rejects this sign-in method. Offer another model instead of repeating login. |
+| `subscription_provider` | together with `subscription_route_closed` | `"chatgpt"` identifies the affected subscription. |
 | `promptUsage` | when usage was recorded         | Tokens and spend the failed prompt still consumed.                                       |
 | `code`        | on some failures                | A finer machine code a client can match on, for example `local_workspace_chat_only` or `FS_DISK_QUOTA_EXCEEDED`. |
 
@@ -231,6 +233,8 @@ Some failures add more structured fields next to these, for example the executio
 
 `error_kind` values for a failed model request: `empty_response` (the model returned no visible output, for example reasoning only), `idle_timeout` (the model stopped streaming), `http` (transport failure), `api` (the provider rejected the request), `auth`, `rate_limited`, `serialization`, `max_tokens_truncation`, `doom_loop_detected`, and `cancelled` (the request was cancelled before it produced a result).
 
+The model error kinds `chatgpt_route_closed` and `chatgpt_sign_in_refused` keep the HTTP status in `data.upstream.http_status` when known. A 401 or 403 before the new credential's first successful model response can produce `chatgpt_sign_in_refused`. It carries neither subscription field. Fuigo keeps the credential and leaves the model choice to the user.
+
 `error_kind` values for failures inside the agent:
 
 | `error_kind`           | Meaning                                                                                          |
@@ -251,18 +255,30 @@ New values can be added in later releases, so treat an unknown `error_kind` as a
 models. A `session/set_model` (or the `model` config option) for a model not listed yet waits up to 10 seconds for the
 lists to load. If a list fails or takes longer, the `-32602` error's `data.message` says the model list could not be
 loaded: try again. Closing the session, the client leaving, or a later model change ends the wait with `-32800`. A
-`session/prompt` sent meanwhile waits too and runs on the picked model; if the change is refused, the prompt runs on the
-session's model after a `model_auto_switched` update says so. `session/cancel` ends the prompt, not the model change.
+`session/prompt` sent meanwhile waits too and runs on the picked model. If the change is refused, the previous
+model and any existing block stay in effect. `session/cancel` ends the prompt, not the model change.
 
-A model asked for with `_meta.modelId`, `-m`, `FUIGO_DEFAULT_MODEL` or `[models] default`, or saved with a session that
-is loaded or forked, and not listed yet is pending: `models.currentModelId` is the model in effect, and the
-`_meta["fuigo/pendingModel"]` of the `session/new`, `session/load` or `session/resume` result names the one asked for.
-When the lists confirm it, the usual `model_changed` update follows, before a waiting prompt runs. Otherwise the session
-keeps its model and one `model_auto_switched` update names both models and the reason. The model asked for is still the
-one saved with the session, so the next `session/load` asks for it again. A name that only an effort of
-another model sends (`flux-reasoning` when no list names it) runs that model at that effort: `currentModelId` is then
-that model, the effort shows which variant, and the requests and the `_meta.model` of a `session/set_model` answer carry
-the variant's own id.
+**Pinned models.** A nonempty `_meta.modelId` on `session/new` pins the session to that model, including after
+`session/load` or `session/resume`. Creating the session can succeed while the model is unavailable. Before refusing
+`session/prompt`, the agent sends one `model_auto_switched` update. An empty `new_model_id` means the session is
+blocked and no switch took place. The update names the requested model in `previous_model_id` and explains why in
+`reason`.
+
+| Prompt error | `data.code` | What to do |
+|---|---|---|
+| `-32600` | `model_unavailable` | The model is missing or disallowed. Choose another with `session/set_model` or retry when available. |
+| `-32603` | `model_list_unavailable` | The list failed to load or timed out. Retry the prompt to check the list again. |
+
+A refused prompt makes no model calls and adds no message to the session history. You can resend it in the same session.
+
+While a choice is pending, `models.currentModelId` names the current model and `_meta["fuigo/pendingModel"]` names the
+requested one. When the choice succeeds, a `model_changed` update arrives before a waiting prompt runs. Unpinned
+defaults from the leader, `-m`, `FUIGO_DEFAULT_MODEL` or `[models] default` can still fall back to another model.
+A `model_auto_switched` update with a nonempty `new_model_id` names the replacement.
+
+If only a particular effort level of another model sends the requested name, the agent selects that model and effort.
+`currentModelId` names the parent model. Requests and the `_meta.model` of a `session/set_model` response carry the
+variant's own ID.
 
 Side questions, recaps, suggestions and compaction asked for meanwhile wait as a prompt does. A model set for a subagent
 waits for the lists too; if it cannot be used, a `model_auto_switched` update on the subagent's session says so.

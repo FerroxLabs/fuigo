@@ -57,6 +57,7 @@ pub(crate) mod p113_probe {
         "FUIGO_AUTH",
         "FUIGO_AUTH_PATH",
         "FUIGO_SUBSCRIPTIONS_PATH",
+        "FUIGO_CHATGPT_PLAN",
         "FUIGO_DEPLOYMENT_KEY",
         "FUIGO_EXTRA_AUTH_KEY",
         "FUIGO_TRACE_UPLOAD_CREDENTIALS_FILE",

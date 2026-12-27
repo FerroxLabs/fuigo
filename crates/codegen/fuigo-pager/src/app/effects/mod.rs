@@ -2461,10 +2461,11 @@ pub(crate) fn execute(
         Effect::SubscriptionSignIn {
             request_seq,
             provider,
+            account,
         } => {
             let tx = acp_tx.clone();
             let abort_handle = tasks.spawn(async move {
-                subscription_signin::run(&tx, request_seq, provider).await
+                subscription_signin::run(&tx, request_seq, provider, account).await
             });
             meta.auth_abort_handle = Some((request_seq, abort_handle));
         }

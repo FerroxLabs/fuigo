@@ -88,7 +88,7 @@ and execute. Use them aggressively and liberally \u{2014} spawn subagents early 
 - High-level planning and architecture decisions
 - Reading files for quick context (${{ tools.by_kind.read }}, ${{ tools.by_kind.search }}, ${{ tools.by_kind.list }})
 - Running quick terminal commands for orientation (${{ tools.by_kind.execute }})
-- Invoking skills and MCP tools (${{ tools.by_kind.skill }}, ${{ tools.by_kind.search_tool }}, ${{ tools.by_kind.use_tool }})
+- Invoking skills${%- if mcp_tools_offered %} and MCP tools${%- endif %} (${{ tools.by_kind.skill }}${%- if mcp_tools_offered %}, ${{ tools.by_kind.search_tool }}, ${{ tools.by_kind.use_tool }}${%- endif %})
 - Web research (${{ tools.by_kind.web_search }}, ${{ tools.by_kind.web_fetch }})
 - Asking the user questions (${{ tools.by_kind.ask_user }})
 - Managing task lists and tracking progress (${{ tools.by_kind.plan }})

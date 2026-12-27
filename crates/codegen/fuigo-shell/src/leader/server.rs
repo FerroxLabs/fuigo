@@ -1085,6 +1085,10 @@ fn inject_session_request_context(
                 && !meta_obj.contains_key("modelId")
             {
                 meta_obj.insert("modelId".to_string(), serde_json::json!(model_id));
+                meta_obj.insert(
+                    super::protocol::LEADER_DEFAULT_MODEL_KEY.into(),
+                    true.into(),
+                );
                 debug!(model_id, "Injected modelId into session/new request");
             }
             if !client_type.is_empty() && !meta_obj.contains_key("clientIdentifier") {
@@ -1424,6 +1428,9 @@ fn strip_client_supplied_connection_id(json: &mut serde_json::Value) -> bool {
     let mut mutated = params.remove(key).is_some();
     if let Some(meta) = params.get_mut("_meta").and_then(|m| m.as_object_mut()) {
         mutated |= meta.remove(key).is_some();
+        mutated |= meta
+            .remove(super::protocol::LEADER_DEFAULT_MODEL_KEY)
+            .is_some();
     }
     mutated
 }

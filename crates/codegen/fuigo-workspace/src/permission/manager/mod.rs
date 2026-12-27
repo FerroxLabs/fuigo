@@ -100,7 +100,9 @@ mod request_classification;
 mod u35_classify_tests;
 
 mod sandbox_card_causes;
-pub use bash_grants::{always_allow_row_is_effective, always_allow_scope_persists};
+pub use bash_grants::{
+    always_allow_row_is_effective, always_allow_rule, always_allow_scope_persists,
+};
 use bash_grants::{
     bash_glob_covers_script, bash_grant_segments, persist_bash_always_allow, whole_script_grant,
 };

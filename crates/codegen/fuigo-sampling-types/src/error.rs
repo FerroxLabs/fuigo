@@ -147,8 +147,22 @@ const SERIALIZATION_DISPLAY_PREFIX: &str = "serialization error: ";
 /// Sharing the const with the `#[error(...)]` template prevents drift.
 pub const MAX_TOKENS_TRUNCATION_MESSAGE: &str = "response truncated by max_tokens";
 
+pub const CHATGPT_ROUTE_CLOSED: &str = "OpenAI no longer accepts this ChatGPT sign-in. Choose a Flux Router model or a model with your own key: /model (add a key with /login).";
+const CHATGPT_SIGN_IN_REFUSED: &str = "OpenAI also refused the new ChatGPT sign-in. Choose a Flux Router model or a model with your own key: /model (add a key with /login).";
+pub const MODEL_CLI_HINT: &str =
+    " From the command line, use `fuigo --model <model>` and `fuigo login --provider <provider>`.";
+
+pub fn chatgpt_route_closed(code: Option<&str>) -> bool {
+    const CLOSED_CODES: &[&str] = &["invalid_client"];
+    code.is_some_and(|code| CLOSED_CODES.contains(&code))
+}
+
 #[derive(Debug, Error)]
 pub enum SamplingError {
+    #[error("{CHATGPT_ROUTE_CLOSED}{MODEL_CLI_HINT}")]
+    ChatgptRouteClosed(Option<u16>),
+    #[error("{CHATGPT_SIGN_IN_REFUSED}{MODEL_CLI_HINT}")]
+    ChatgptSignInRefused(Option<u16>),
     #[error("{message}")]
     Auth {
         message: String,
@@ -407,6 +421,17 @@ impl SamplingError {
                 u.http_status = (*status != 0).then_some(*status).or(u.http_status);
                 u
             }
+            Self::ChatgptRouteClosed(status) | Self::ChatgptSignInRefused(status) => {
+                UpstreamError {
+                    http_status: *status,
+                    classification: Some(crate::refusal::Classification {
+                        action: crate::refusal::Action::Stop,
+                        reason: crate::refusal::CHATGPT_SIGN_IN.into(),
+                        wait: "-".into(),
+                    }),
+                    ..Default::default()
+                }
+            }
             Self::StreamError { upstream, .. } => upstream.clone(),
             _ => UpstreamError::default(),
         }
@@ -546,6 +571,8 @@ impl SamplingError {
             SamplingError::Api { .. }
             | SamplingError::Auth { .. }
             | SamplingError::InvalidConfiguration(_)
+            | SamplingError::ChatgptRouteClosed(_)
+            | SamplingError::ChatgptSignInRefused(_)
             | SamplingError::MtlsConfiguration(_)
             | SamplingError::Http(_)
             | SamplingError::Serialization(_)
@@ -565,6 +592,7 @@ impl SamplingError {
         match self {
             SamplingError::Auth { .. } => false,
             SamplingError::InvalidConfiguration(_) => false,
+            SamplingError::ChatgptRouteClosed(_) | SamplingError::ChatgptSignInRefused(_) => false,
             SamplingError::MtlsConfiguration(_) => false,
             SamplingError::Http(err) => is_retryable_reqwest(err),
             SamplingError::Serialization(_) => false,
@@ -656,6 +684,8 @@ impl SamplingError {
             // Explicit so a new variant must state its size classification.
             SamplingError::Auth { .. }
             | SamplingError::InvalidConfiguration(_)
+            | SamplingError::ChatgptRouteClosed(_)
+            | SamplingError::ChatgptSignInRefused(_)
             | SamplingError::MtlsConfiguration(_)
             | SamplingError::Http(_)
             | SamplingError::Serialization(_)
@@ -680,6 +710,8 @@ impl SamplingError {
             // Explicit so a new variant must state its size classification.
             SamplingError::Auth { .. }
             | SamplingError::InvalidConfiguration(_)
+            | SamplingError::ChatgptRouteClosed(_)
+            | SamplingError::ChatgptSignInRefused(_)
             | SamplingError::MtlsConfiguration(_)
             | SamplingError::Http(_)
             | SamplingError::Serialization(_)
@@ -1329,10 +1361,31 @@ pub fn try_parse_stream_error(data: &str) -> Option<SamplingError> {
 }
 
 pub fn try_parse_stream_error_for_request(data: &str, flux_routed: bool) -> Option<SamplingError> {
+    try_parse_stream_error_for_route(data, flux_routed, false)
+}
+
+pub fn try_parse_stream_error_for_route(
+    data: &str,
+    flux_routed: bool,
+    chatgpt: bool,
+) -> Option<SamplingError> {
     // Responses errors can be top-level events or nested under response.error.
     // Intercept before the typed backend drops provider_specific_fields.
     let envelope = crate::selective_error::from_slice(data.as_bytes())?;
     let event_type = envelope["type"].as_str().unwrap_or_default();
+    if chatgpt {
+        let code = match event_type {
+            "response.failed" => envelope["response"]["error"]["code"].as_str(),
+            "response.error" | "error" => envelope["error"]["code"]
+                .as_str()
+                .or_else(|| envelope["code"].as_str()),
+            "" => envelope["error"]["code"].as_str(),
+            _ => None,
+        };
+        if chatgpt_route_closed(code) {
+            return Some(SamplingError::ChatgptRouteClosed(None));
+        }
+    }
     if flux_routed
         && (event_type == "response.failed"
             || event_type == "response.error"

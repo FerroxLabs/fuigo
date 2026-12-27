@@ -34,6 +34,7 @@ const PENDING: &str = "fuigo/pendingModel";
 struct List {
     status: Arc<(Mutex<Option<u16>>, Condvar)>,
     asked: Arc<AtomicUsize>,
+    returned: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl List {
@@ -53,7 +54,8 @@ impl List {
                         .expect("wait")
                         .expect("released");
                     let rows: Vec<Value> = [AUTO, LISTED, FAST, REASONING]
-                        .iter()
+                        .into_iter()
+                        .chain(list.returned.load(Ordering::SeqCst).then_some(UNKNOWN))
                         .map(|id| json!({ "id": id, "object": "model" }))
                         .collect();
                     let body = json!({ "object": "list", "data": rows }).to_string();
@@ -1108,6 +1110,11 @@ async fn two_sessions_each_have_their_own_pick() {
 impl Cold {
     /// The session's saved `summary.json`.
     fn summary(&self, sid: &str) -> Value {
+        let text = std::fs::read(self.summary_path(sid)).expect("summary");
+        serde_json::from_slice(&text).expect("json")
+    }
+
+    fn summary_path(&self, sid: &str) -> std::path::PathBuf {
         let mut folders = vec![self.dirs[0].path().join("sessions")];
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
@@ -1115,8 +1122,7 @@ impl Cold {
                 if path.is_dir() {
                     folders.push(path);
                 } else if path.ends_with(format!("{sid}/summary.json")) {
-                    let text = std::fs::read(&path).expect("summary");
-                    return serde_json::from_slice(&text).expect("json");
+                    return path;
                 }
             }
         }
@@ -1148,6 +1154,213 @@ impl Cold {
             load["result"]["_meta"][PENDING].clone(),
         )
     }
+}
+
+impl Cold {
+    async fn loaded(config: &str, provider: &MockInferenceServer) -> Self {
+        let url = provider.url();
+        let mut cold = Self::start_with(&[], &[("FUIGO_MODELS_BASE_URL", &url)], config).await;
+        cold.release(200);
+        let list = cold
+            .call("_fuigo/models/list", json!({"refresh": "force"}))
+            .await;
+        assert!(list["result"].to_string().contains(AUTO), "{list}");
+        cold
+    }
+
+    fn assert_pin(&self, sid: &str, id: &str) {
+        let saved = self.summary(sid);
+        assert_eq!(saved["current_model_id"], id);
+        assert_eq!(saved["model_pinned"], true);
+    }
+
+    async fn refused(
+        &mut self,
+        sid: &str,
+        id: &str,
+        prompt: &str,
+        reason: &str,
+        provider: &MockInferenceServer,
+    ) {
+        let reply = self.reply(prompt).await;
+        let retry = reason == "list_failed";
+        let (rpc, kind, code, message) = if retry {
+            (
+                -32603,
+                "internal",
+                "model_list_unavailable",
+                format!(
+                    "The model list could not be loaded, so \"{id}\" may exist and you should try again."
+                ),
+            )
+        } else {
+            (
+                -32600,
+                "invalid_request",
+                "model_unavailable",
+                format!(
+                    "Model \"{id}\" is unavailable. Choose another model or retry when it returns."
+                ),
+            )
+        };
+        assert_eq!(
+            reply,
+            json!({
+                "jsonrpc": "2.0", "id": prompt,
+                "error": {"code": rpc, "message": message, "data": {
+                    "message": message, "error_kind": kind, "code": code,
+                    "reason": reason, "model_id": id, "retryable": retry
+                }}
+            })
+        );
+        let frames = self.frames(&["model_auto_switched", sid]);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0] < self.frames(&[&format!("\"id\":\"{prompt}\"")])[0]);
+        let notice: Value = serde_json::from_str(&self.client.transcript()[frames[0]]).unwrap();
+        let update = &notice["params"]["update"];
+        assert_eq!(update["previous_model_id"], id);
+        assert_eq!(update["new_model_id"], "");
+        assert!(update["reason"].as_str().unwrap().contains("blocked"));
+        self.assert_pin(sid, id);
+        assert_eq!(provider.request_count(), 0, "including side calls");
+        assert!(
+            self.server.request_bodies().is_empty(),
+            "no calls via the default endpoint"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn named_new_missing_never_samples() {
+    let provider = MockInferenceServer::start().await.unwrap();
+    let mut cold = Cold::loaded("", &provider).await;
+    let (sid, _, _) = cold
+        .session_with(json!({"modelId": UNKNOWN, "fuigo/leaderDefaultModel": true}))
+        .await;
+    cold.assert_pin(&sid, UNKNOWN);
+    let prompt = cold.prompt(&sid).await;
+    cold.refused(&sid, UNKNOWN, &prompt, "not_listed", &provider)
+        .await;
+
+    cold.list.returned.store(true, Ordering::SeqCst);
+    let list = cold
+        .call("_fuigo/models/list", json!({"refresh": "force"}))
+        .await;
+    assert!(list["result"].to_string().contains(UNKNOWN), "{list}");
+    let again = cold.prompt(&sid).await;
+    assert_eq!(cold.reply(&again).await["result"]["stopReason"], "end_turn");
+    let turns = provider
+        .requests()
+        .into_iter()
+        .filter(|r| r.header("x-fuigo-turn-idx").is_some())
+        .map(|r| r.body.unwrap()["model"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(turns, [json!(UNKNOWN)]);
+    assert_eq!(cold.model(&sid).await, UNKNOWN);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn named_new_denied_stays_named() {
+    let provider = MockInferenceServer::start().await.unwrap();
+    let config = format!("[models]\nallowed_models = [\"{AUTO}\"]\n");
+    let mut cold = Cold::loaded(&config, &provider).await;
+    let (sid, _, _) = cold.session_with(json!({"modelId": LISTED})).await;
+    cold.assert_pin(&sid, LISTED);
+    let prompt = cold.prompt(&sid).await;
+    cold.refused(&sid, LISTED, &prompt, "not_allowed", &provider)
+        .await;
+    let set = cold.set_model(&sid, AUTO).await;
+    assert!(cold.reply(&set).await.get("result").is_some());
+    let again = cold.prompt(&sid).await;
+    assert_eq!(cold.reply(&again).await["result"]["stopReason"], "end_turn");
+    assert!(turns_in(&provider, PROMPT).contains(&AUTO.to_owned()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::disallowed_methods, reason = "test-owned home")]
+async fn failed_list_recovers_on_next_prompt() {
+    let mut seed = Cold::start(&[], &[]).await;
+    let (sid, _, _) = seed.session_with(json!({"modelId": LISTED})).await;
+    seed.release(200);
+    let first = seed.prompt_with(&sid, "FIRST-TURN").await;
+    assert_eq!(seed.reply(&first).await["result"]["stopReason"], "end_turn");
+    seed.assert_pin(&sid, LISTED);
+    drop(seed.client);
+    let _ = std::fs::remove_file(seed.dirs[0].path().join("models_cache.json"));
+    let provider = MockInferenceServer::start().await.unwrap();
+    let control = MockInferenceServer::start().await.unwrap();
+    let list = List::default();
+    let url = list.serve();
+    let mut cold = Cold::launch(
+        control,
+        list,
+        url,
+        seed.dirs,
+        &[],
+        &[("FUIGO_MODELS_BASE_URL", &provider.url())],
+        &ORDINARY[..2],
+    )
+    .await;
+    assert_eq!(cold.load(&sid).await.1, LISTED);
+    let prompt = cold.prompt(&sid).await;
+    cold.model(&sid).await;
+    cold.release(500);
+    cold.refused(&sid, LISTED, &prompt, "list_failed", &provider)
+        .await;
+
+    let before = cold.list.asked.load(Ordering::SeqCst);
+    cold.release(200);
+    let again = cold.prompt(&sid).await;
+    assert_eq!(cold.reply(&again).await["result"]["stopReason"], "end_turn");
+    assert_eq!(cold.list.asked.load(Ordering::SeqCst), before + 1);
+    assert_eq!(cold.model(&sid).await, LISTED);
+    let turns: Vec<_> = provider
+        .requests()
+        .into_iter()
+        .filter(|r| r.header("x-fuigo-turn-idx").is_some())
+        .collect();
+    assert_eq!(turns.len(), 1);
+    let body = turns[0].body.as_ref().unwrap();
+    assert_eq!(body["model"], LISTED);
+    let history = body
+        .get("messages")
+        .or_else(|| body.get("input"))
+        .expect("history");
+    assert_eq!(history.to_string().matches(PROMPT).count(), 1);
+    let close = cold.call("session/close", json!({"sessionId": sid})).await;
+    assert!(close.get("result").is_some());
+    let history = cold.summary_path(&sid).with_file_name("chat_history.jsonl");
+    let saved = std::fs::read_to_string(history).unwrap();
+    // The provider echoes the prompt, so only the user's own lines count.
+    let asked = saved
+        .lines()
+        .filter(|line| line.starts_with(r#"{"type":"user""#) && line.contains(PROMPT));
+    assert_eq!(asked.count(), 1, "{saved}");
+    cold.assert_pin(&sid, LISTED);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn available_pin_does_not_wait_for_an_unrelated_list() {
+    let mut cold = Cold::start_without(&[], &[], &ORDINARY, "").await;
+    let (sid, current, pending) = cold.session_with(json!({"modelId": AUTO})).await;
+    assert_eq!(current, AUTO);
+    assert_eq!(pending, Value::Null);
+    if cold.server.request_count_for("/v1/models") == 0 {
+        cold.send("_fuigo/models/list", json!({"refresh": "revalidate"}))
+            .await;
+    }
+    cold.until(&sid, "the list is held", |c| {
+        c.server.request_count_for("/v1/models") > 0
+    })
+    .await;
+    let before = cold.server.request_count_for("/v1/models");
+    let prompt = cold.prompt(&sid).await;
+    let reply = tokio::time::timeout(Duration::from_secs(4), cold.reply(&prompt))
+        .await
+        .expect("no catalog wait");
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    assert_eq!(cold.server.request_count_for("/v1/models"), before);
+    cold.only_on(AUTO, PROMPT);
 }
 
 /// The client that started the session is gone while its model is pending: the session still gets that model.
@@ -1384,6 +1597,28 @@ async fn two_clients_of_one_leader_each_run_their_model() {
                         "{text} on {model}: {turns:?}"
                     );
                 }
+
+                // The leader remembers this request as a default even though the setter refused it.
+                let client = &clients[0].conn;
+                let missing = acp::SetSessionModelRequest::new(sessions[0].clone(), UNKNOWN);
+                client
+                    .set_session_model(missing)
+                    .await
+                    .expect_err("missing model");
+                let new = client
+                    .new_session(acp::NewSessionRequest::new(cwd))
+                    .await
+                    .unwrap();
+                assert_eq!(new.meta.expect("default pending")[PENDING], UNKNOWN);
+                let fallback = new.models.unwrap().current_model_id;
+                let text = "LEADER-DEFAULT";
+                let block = acp::ContentBlock::Text(acp::TextContent::new(text));
+                let reply = client
+                    .prompt(acp::PromptRequest::new(new.session_id, vec![block]))
+                    .await
+                    .unwrap();
+                assert_eq!(reply.stop_reason, acp::StopReason::EndTurn);
+                assert!(turns_in(server, text).contains(&fallback.0.to_string()));
             })
         })
         .await;

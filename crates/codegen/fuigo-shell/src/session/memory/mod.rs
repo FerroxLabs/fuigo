@@ -9,7 +9,7 @@ pub mod hooks;
 
 pub use fuigo_memory::{
     EndpointScopedCredentials, MemoryBackendImpl, MemoryBackendParams, MemoryIndex, MemoryScope,
-    MemorySearchSource, MemoryStorage, archive, backend, chunker, dream, dream_lock,
-    embed_missing_chunks, embedding, index, init_sqlite_vec, mmr, noop_memory_observation_sink,
-    query_expansion, schema, search, storage, text_utils, watcher,
+    MemorySearchSource, MemoryStorage, archive, backend, chunker, dream, dream_insights,
+    dream_lock, embed_missing_chunks, embedding, index, init_sqlite_vec, mmr,
+    noop_memory_observation_sink, query_expansion, schema, search, storage, text_utils, watcher,
 };

@@ -1237,44 +1237,32 @@ async fn persist_permission_mode_acp_notification_fires_once_on_best_effort() {
              SettingPersistFailedBestEffort (Err), got {result:?}",
         );
 }
-/// WithRollback: notification count matches disk outcome (1 on Ok, 0 on Err).
 #[tokio::test]
-async fn persist_permission_mode_acp_notification_gated_on_disk_for_with_rollback() {
+async fn a_loosening_notifies_once_even_when_the_file_cannot_be_written() {
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
     }
-    use agent_client_protocol as acp;
-    let _guard = setup_fuigo_home_in_tempdir();
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let counter = spawn_fake_acp_agent(rx);
-    let session_id = Some(acp::SessionId::new(Arc::from("test-session")));
-    let result = persist_permission_mode_and_notify(
+    for blocked in [false, true] {
+        let home = setup_fuigo_home_in_tempdir();
+        if blocked {
+            std::fs::create_dir(home.path().join("config.toml.lock")).unwrap();
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let counter = spawn_fake_acp_agent(rx);
+        let result = persist_permission_mode_and_notify(
             "always-approve",
-            session_id,
+            Some(acp::SessionId::new("test-session")),
             PermissionModePersist::WithRollback("ask"),
             TEST_BEFORE,
             tx,
-        )
-        .await;
-    tokio::task::yield_now().await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let count = counter.load(Ordering::SeqCst);
-    match result {
-        TaskResult::SettingPersisted { .. } => {
-            assert_eq!(
-                    count, 1,
-                    "WithRollback + disk Ok must fire ACP notification exactly once",
-                );
-        }
-        TaskResult::PermissionModeSaveFailed { .. } => {
-            assert_eq!(
-                    count, 0,
-                    "WithRollback + disk Err must SUPPRESS the ACP notification \
-                     (Issue 3 — keeps agent and pager state consistent on rollback)",
-                );
-        }
-        other => {
-            panic!("expected SettingPersisted or PermissionModeSaveFailed, got {other:?}")
+        ).await;
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        match (blocked, result) {
+            (false, TaskResult::SettingPersisted { key: "permission_mode", .. }) => {}
+            (true, TaskResult::SettingPersistFailedBestEffort { key: "permission_mode", error }) => {
+                assert!(!error.acknowledge().is_empty());
+            }
+            (_, other) => panic!("blocked={blocked}: {other:?}"),
         }
     }
 }

@@ -11185,14 +11185,18 @@ async fn r109_a_pinned_model_missing_at_load_keeps_the_pin_and_blocks_the_prompt
                 acp::PromptRequest::new(sid.clone(), vec![acp::ContentBlock::Text(acp::TextContent::new("hi"))]),
             )
             .await
-                .expect("a blocked prompt ends the turn");
-            assert!(matches!(response.stop_reason, acp::StopReason::EndTurn));
+            .expect_err("a blocked prompt is refused");
+            assert_eq!(response.code, acp::Error::invalid_request().code);
+            let data = response.data.expect("model error");
+            assert_eq!(data["code"], "model_unavailable");
+            assert_eq!(data["reason"], "not_listed");
+            assert_eq!(data["model_id"], "fuigo-build-old");
             let note = loop {
                 let note = tokio::time::timeout(std::time::Duration::from_secs(10), notes.recv())
                     .await
                     .expect("the client is told")
                     .expect("gateway open");
-                if note.contains("no longer available") && note.contains("fuigo-build-old") {
+                if note.contains("Session blocked") && note.contains("fuigo-build-old") {
                     break note;
                 }
             };
@@ -11200,6 +11204,48 @@ async fn r109_a_pinned_model_missing_at_load_keeps_the_pin_and_blocks_the_prompt
             assert!(agent.session_model_pinned(&sid), "the pin survives the blocked prompt");
         })
         .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_pinned_restore_keeps_the_block_on_retry() {
+    tokio::task::LocalSet::new().run_until(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, _notes) = catalog_drop_agent(dir.path(), vec![vec!["requested", "default"]]);
+        agent.models_manager.refresh_if_new_etag("catalog".into()).await;
+        wait_until("catalog", || agent.models_manager.names_model("requested")).await;
+        let sid = acp::SessionId::new("failed-restore");
+        let mut handle = make_test_handle("default", false, None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        handle.cmd_tx = tx;
+        handle.info.id = sid.clone();
+        let mut saved = crate::session::persistence::Summary::new(&handle.info, acp::ModelId::new("requested")).unwrap();
+        saved.model_pinned = true;
+        agent.insert_resident(&sid, handle);
+        let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = attempts.clone();
+        tokio::task::spawn_local(async move {
+            use crate::session::SessionCommand as C;
+            while let Some(command) = rx.recv().await {
+                match command {
+                    C::GetActiveAgent { responds_to } => { let _ = responds_to.send(None); }
+                    C::SetSessionModel { responds_to, .. } => {
+                        count.set(count.get() + 1);
+                        let _ = responds_to.send(Err(crate::acp_error::session_unavailable("restore failed")));
+                    }
+                    C::Prompt { .. } => panic!("sent to the stand-in"),
+                    _ => {}
+                }
+            }
+        });
+        agent.restore_persisted_model(&sid, &saved, None).await;
+        assert_eq!(agent.session_registry.unavailable_model(&sid).as_ref(), Some(&saved.current_model_id));
+        let prompt = acp::PromptRequest::new(sid.clone(), vec![acp::ContentBlock::Text(acp::TextContent::new("hi"))]);
+        let error = acp::Agent::prompt(&agent, prompt).await.expect_err("retry failed");
+        assert_eq!(error.data.unwrap()["message"], "restore failed");
+        assert_eq!(attempts.get(), 2);
+        assert!(agent.session_model_pinned(&sid));
+        assert_eq!(agent.session_registry.unavailable_model(&sid), Some(saved.current_model_id));
+    }).await;
 }
 
 /// The last pick wins also while the earlier one is in its `PreModelSwitch` hook: the hook's answer comes too

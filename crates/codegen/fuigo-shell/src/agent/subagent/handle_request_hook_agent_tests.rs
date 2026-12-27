@@ -653,7 +653,6 @@ async fn lock_down_drops_every_tool_but_read_search_and_list() {
     )
     .from_definition(definition)
     .with_write_file_enabled(true)
-    .with_mcp_configured(true)
     .with_backend_search(true)
     .build()
     .await

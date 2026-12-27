@@ -929,6 +929,7 @@ The key ones. See the README for the complete list.
 | Variable | Description |
 |----------|-------------|
 | `FUIGO_HOME` | Override config directory (default: `~/.fuigo`) |
+| `FUIGO_PATH_PREPEND` | Set this when starting Fuigo to put tool folders first in the PATH of local shell commands after login files run. Separate folders with `:` on Unix or `;` on Windows. Use absolute paths outside the project. Fuigo ignores relative paths and asks before each command if a folder is inside the project. |
 | `FUIGO_SUBSCRIPTIONS_PATH` | Absolute path of the ChatGPT/Grok sign-in folder (default: `$FUIGO_HOME/subscriptions`); see [Authentication](02-authentication.md) |
 | `FUIGO_MANAGED_HOOKS_ONLY` | Any non-empty value except `0` runs only managed hooks for this process, like `allow_managed_hooks_only = true`; see [Embedding Fuigo](14-headless-mode.md#embedding-fuigo) |
 | `FUIGO_RESPECT_GITIGNORE` | Force gitignore filtering on (`1`) or off (`0`); overrides `[tools] respect_gitignore` |

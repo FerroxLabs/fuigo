@@ -864,6 +864,7 @@ pub(crate) const FIRST_PARTY_CREDENTIAL_ENV_VARS: &[&str] = &[
     "FUIGO_AUTH",
     "FUIGO_AUTH_PATH",
     "FUIGO_SUBSCRIPTIONS_PATH",
+    "FUIGO_CHATGPT_PLAN",
     "FUIGO_DEPLOYMENT_KEY",
     "FUIGO_EXTRA_AUTH_KEY",
     "FUIGO_TRACE_UPLOAD_CREDENTIALS_FILE",
@@ -4503,13 +4504,23 @@ pub(crate) fn subscription_model_overrides(
 ) -> Vec<(String, ConfigModelOverride)> {
     let mut out = Vec::new();
     for signed in crate::auth::subscription::catalog::signed_in(home) {
+        let plan = signed.provider == crate::auth::subscription::SubscriptionProvider::Plan;
+        let names = plan.then(|| crate::auth::subscription::catalog::plan_names(home));
         for id in &signed.model_ids {
+            let name = names.as_ref().and_then(|names| names.get(id)).unwrap_or(id);
             out.push((
                 signed.provider.model_key(id),
                 ConfigModelOverride {
-                    model: Some(id.clone()),
+                    // The turn resolver keys on model and URL. Keep a key-paid twin distinct until dispatch.
+                    model: Some(if plan {
+                        signed.provider.model_key(id)
+                    } else {
+                        id.clone()
+                    }),
                     base_url: Some(signed.provider.endpoint().to_string()),
-                    name: Some(format!("{id} ({})", signed.provider.label())),
+                    name: Some(format!("{name} ({})", signed.provider.label())),
+                    api_backend: plan.then_some(ApiBackend::Responses),
+                    programmatic_tool_calling: plan.then_some(false),
                     ..Default::default()
                 },
             ));
@@ -4702,7 +4713,20 @@ pub(crate) fn resolve_model_list(
         if effective.api_backend.is_some() {
             explicit_api_backend_keys.insert(key.clone());
         }
-        let mut entry = effective.apply(key, base, &cfg.endpoints);
+        let plan = crate::auth::subscription::SubscriptionProvider::Plan;
+        let plan_row = !cfg.config_models.contains_key(key)
+            && key.starts_with("chatgpt-plan/")
+            && effective.model.as_ref() == Some(key)
+            && effective.base_url.as_deref() == Some(plan.endpoint());
+        let mut entry = effective.apply(key, if plan_row { None } else { base }, &cfg.endpoints);
+        if plan_row {
+            let mut binding = crate::auth::AuthProviderRef::unresolved("ChatGPT plan".into());
+            binding.attach_trusted_config(Some(&crate::auth::AuthProviderConfig {
+                subscription: Some(plan),
+                ..Default::default()
+            }));
+            entry.auth_provider = Some(binding);
+        }
         if effective.agent_type.is_some() {
             explicit_agent_type.insert(key.clone());
         }
@@ -4732,6 +4756,14 @@ pub(crate) fn resolve_model_list(
         resolved.insert(key.clone(), entry);
     }
     for (key, entry) in resolved.iter_mut() {
+        if entry
+            .auth_provider
+            .as_ref()
+            .and_then(|p| p.subscription_provider())
+            == Some(crate::auth::subscription::SubscriptionProvider::Plan)
+        {
+            continue;
+        }
         // P192: an endpoint binding revived from bytes has no table to re-attach; drop it
         // and let `bind_endpoint_subscription` below re-derive it from the entry as it is now.
         if entry.auth_provider.as_ref().is_some_and(|p| {
@@ -4868,14 +4900,19 @@ fn reported_windows<'a>(
         );
     }
     if let Some(home) = fuigo_dirs::resolve_fuigo_home() {
-        for p in crate::auth::subscription::SubscriptionProvider::ALL {
+        for p in crate::auth::subscription::SubscriptionProvider::available() {
             let cached = crate::auth::subscription::catalog::cached_context_windows(
                 std::path::Path::new(&home),
                 p,
             );
             for (id, w) in cached {
                 if let Some(w) = std::num::NonZeroU64::new(w) {
-                    add((id, pair_endpoint(p.endpoint())), w);
+                    let model = if p == crate::auth::subscription::SubscriptionProvider::Plan {
+                        p.model_key(&id)
+                    } else {
+                        id
+                    };
+                    add((model, pair_endpoint(p.endpoint())), w);
                 }
             }
         }

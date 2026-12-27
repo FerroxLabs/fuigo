@@ -17,7 +17,7 @@ const IFACE: &str = "org.freedesktop.login1.Manager";
 
 /// Linux listener handle.
 ///
-/// The worker lives until the signal stream closes or the process exits.
+/// The worker lives until the first registration fails or the process exits.
 /// Callbacks hold a weak owner reference, so dropping this handle needs no join.
 pub(crate) struct Listener {
     #[cfg(test)]
@@ -52,6 +52,7 @@ impl Listener {
 
 // Includes authentication, Hello, proxy construction and signal subscription. Dropping a timed-out future releases the pending socket.
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(1);
+const RECONNECT_DELAY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 
 async fn take_inhibitor(proxy: &zbus::Proxy<'_>) -> Option<zbus::zvariant::OwnedFd> {
     tokio::time::timeout(
@@ -71,30 +72,48 @@ async fn take_inhibitor(proxy: &zbus::Proxy<'_>) -> Option<zbus::zvariant::Owned
     .ok()
 }
 
+async fn register() -> zbus::Result<(zbus::Proxy<'static>, zbus::proxy::SignalStream<'static>)> {
+    let conn = zbus::Connection::system().await?;
+    let proxy = zbus::Proxy::new_owned(conn, DEST, PATH, IFACE).await?;
+    let signals = proxy.receive_signal("PrepareForSleep").await?;
+    Ok((proxy, signals))
+}
+
 async fn listen(callback: PowerCallback, registered: Box<dyn FnOnce(bool) + Send>) {
-    let registration = async {
-        let conn = zbus::Connection::system().await?;
-        let proxy = zbus::Proxy::new_owned(conn, DEST, PATH, IFACE).await?;
-        let signals = proxy.receive_signal("PrepareForSleep").await?;
-        Ok::<_, zbus::Error>((proxy, signals))
-    };
-    let (proxy, mut signals) = match tokio::time::timeout(REGISTRATION_TIMEOUT, registration).await
-    {
-        Ok(Ok(connected)) => connected,
-        result => {
-            if result.is_err() {
-                tracing::warn!(
-                    "System bus registration timed out; power events unavailable for this run"
-                );
+    let mut registered = Some(registered);
+    loop {
+        match tokio::time::timeout(REGISTRATION_TIMEOUT, register()).await {
+            Ok(Ok((proxy, signals))) => {
+                if let Some(registered) = registered.take() {
+                    registered(true);
+                }
+                relay(&callback, &proxy, signals).await;
             }
-            registered(false);
-            return;
+            result => {
+                if let Some(registered) = registered.take() {
+                    if result.is_err() {
+                        tracing::warn!(
+                            "System bus registration timed out; power events unavailable for this run"
+                        );
+                    }
+                    registered(false);
+                    return;
+                }
+            }
         }
-    };
-    registered(true);
+        // The bus can drop a working connection; connect again rather than lose sleep events for the rest of the run.
+        tokio::time::sleep(RECONNECT_DELAY).await;
+    }
+}
+
+async fn relay(
+    callback: &PowerCallback,
+    proxy: &zbus::Proxy<'_>,
+    mut signals: zbus::proxy::SignalStream<'_>,
+) {
     // Inhibition is optional: even a stalled Inhibit call must leave the
     // connected signal listener working after its own deadline.
-    let mut inhibitor = take_inhibitor(&proxy).await;
+    let mut inhibitor = take_inhibitor(proxy).await;
     while let Some(msg) = signals.next().await {
         let Ok(about_to_sleep) = msg.body().deserialize::<bool>() else {
             continue;
@@ -106,7 +125,7 @@ async fn listen(callback: PowerCallback, registered: Box<dyn FnOnce(bool) + Send
             inhibitor = None;
         } else {
             callback(PowerEvent::DidWake);
-            inhibitor = take_inhibitor(&proxy).await;
+            inhibitor = take_inhibitor(proxy).await;
         }
     }
     drop(inhibitor);
@@ -229,6 +248,101 @@ mod startup_tests {
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn listener_reconnects_after_the_bus_drops_it() {
+        const CHILD: &str = "FUIGO_POWER_RECONNECT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            if std::process::Command::new("dbus-daemon")
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                eprintln!("skipped: no dbus-daemon");
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "imp::startup_tests::listener_reconnects_after_the_bus_drops_it",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(
+                    "DBUS_SYSTEM_BUS_ADDRESS",
+                    format!("unix:path={}", dir.path().join("bus").display()),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap();
+        let path = address.strip_prefix("unix:path=").unwrap().to_owned();
+        let start_bus = || {
+            let _ = std::fs::remove_file(&path);
+            let bus = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--address", &address])
+                .spawn()
+                .unwrap();
+            while std::os::unix::net::UnixStream::connect(&path).is_err() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            bus
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Announces sleep until the listener hears it, as logind would.
+        let hears_sleep = || {
+            let logind = zbus::blocking::connection::Builder::address(address.as_str())
+                .unwrap()
+                .name(super::DEST)
+                .unwrap()
+                .build()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                logind
+                    .emit_signal(
+                        None::<&str>,
+                        super::PATH,
+                        super::IFACE,
+                        "PrepareForSleep",
+                        &true,
+                    )
+                    .unwrap();
+                if rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+                    return true;
+                }
+                if Instant::now() > deadline {
+                    return false;
+                }
+            }
+        };
+        let mut bus = start_bus();
+        let _listener = super::Listener::start_with_status(
+            Box::new(move |_| tx.send(()).unwrap()),
+            Box::new(|_| {}),
+        );
+        let first = hears_sleep();
+        bus.kill().unwrap();
+        bus.wait().unwrap();
+        while rx.try_recv().is_ok() {}
+        let mut bus = start_bus();
+        let second = hears_sleep();
+        bus.kill().unwrap();
+        bus.wait().unwrap();
+        assert!(first, "the listener never heard the first bus");
+        assert!(
+            second,
+            "the listener did not come back after the bus dropped it"
         );
     }
 

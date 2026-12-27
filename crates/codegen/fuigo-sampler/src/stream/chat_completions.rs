@@ -123,7 +123,9 @@ pub fn stream_chat_completions<'a>(
                     (_, Some(n)) => Some(n),
                     (prev, None) => prev,
                 };
-                usage = Some(u.into());
+                let tokens = TokenUsage::from(u);
+                crate::request_accounting::observe_usage(&model, &tokens, cost_usd_ticks);
+                usage = Some(tokens);
                 yield SamplingEvent::AttemptAccounting {
                     request_id: request_id.clone(),
                     accounting: fuigo_sampling_types::AttemptAccounting {

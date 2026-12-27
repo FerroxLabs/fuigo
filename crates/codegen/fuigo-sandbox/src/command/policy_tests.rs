@@ -2796,6 +2796,10 @@ fn r130_writes_only_keeps_the_fuigo_credentials_write_denied() {
         "credentials.json",
         "mcp_credentials.json",
         "subscriptions/credentials.json",
+        "subscriptions/credentials-plan.json",
+        // The whole folder: the temporary files of a sign-in hold credentials too.
+        "subscriptions/models-x.json",
+        "subscriptions/.tmpAb12Cd",
     ] {
         let path = f.fuigo_home.join(rel);
         assert!(
@@ -2804,7 +2808,7 @@ fn r130_writes_only_keeps_the_fuigo_credentials_write_denied() {
         );
         assert!(policy.would_allow(&Blocked::FsRead { path }), "read {rel}");
     }
-    for rel in ["notes.txt", "logs/fuigo.log", "subscriptions/models-x.json"] {
+    for rel in ["notes.txt", "logs/fuigo.log"] {
         let path = f.fuigo_home.join(rel);
         assert!(
             policy.would_allow(&Blocked::FsWrite { path }),

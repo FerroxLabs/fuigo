@@ -2570,7 +2570,7 @@ fn dispatch_subscription_if_requested(args: &PagerArgs) -> bool {
     let early_login = matches!(
         command,
         Command::Login {
-            provider: Some(LoginTarget::Chatgpt | LoginTarget::Xai),
+            provider: Some(LoginTarget::Chatgpt | LoginTarget::Xai | LoginTarget::Plan),
             status: false,
             ..
         }
@@ -2600,6 +2600,7 @@ fn dispatch_subscription_if_requested(args: &PagerArgs) -> bool {
                 } => {
                     let provider = match target {
                         LoginTarget::Chatgpt => subscription::SubscriptionProvider::Chatgpt,
+                        LoginTarget::Plan => subscription::SubscriptionProvider::Plan,
                         _ => subscription::SubscriptionProvider::Xai,
                     };
                     subscription::cli_login(provider).await?;
@@ -2668,7 +2669,8 @@ fn install_cli_openrouter_attribution(args: &PagerArgs) -> bool {
 }
 
 fn main() {
-    // SAFETY: first operation at process entry, before any worker threads exist.
+    fuigo_workspace::dispatch_pdf_read();
+    // SAFETY: normal startup is still single-threaded.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     unsafe {
         start_env::harden()
@@ -3343,15 +3345,37 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
                     return Ok(HeadlessOutcome::Finished);
                 }
                 init_tracing_simple("cli");
-                fuigo_shell::auth::subscription::default_store()?
+                let subscriptions = fuigo_shell::auth::subscription::default_store()?
                     .logout_all()
-                    .await?;
-                fuigo_tty_utils::cli_println!(
-                    "All subscription credentials removed locally; provider tokens were not revoked."
-                );
+                    .await;
+                let mut failure = None;
+                match subscriptions {
+                    Err(fuigo_shell::auth::subscription::SubscriptionError::Revocation) => {
+                        fuigo_tty_utils::cli_eprintln!(
+                            "{}",
+                            fuigo_shell::auth::subscription::SubscriptionError::Revocation
+                        );
+                    }
+                    Err(error) => failure = Some(error),
+                    Ok(()) if fuigo_shell::auth::subscription::plan_enabled() => {
+                        fuigo_tty_utils::cli_println!(
+                            "Signed out of ChatGPT plan. Other subscription credentials were removed locally only."
+                        );
+                    }
+                    Ok(()) => fuigo_tty_utils::cli_println!(
+                        "All subscription credentials removed locally; provider tokens were not revoked."
+                    ),
+                }
                 let config = fuigo_shell::config::load_agent_config_disk_only()
                     .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                fuigo_shell::auth::run_cli_logout(&config).await?;
+                let logout = fuigo_shell::auth::run_cli_logout(&config).await;
+                if let Some(error) = failure {
+                    if let Err(other) = logout {
+                        anyhow::bail!("{error}. {other}");
+                    }
+                    return Err(error.into());
+                }
+                logout?;
                 fuigo_shell::instrumentation::finalize_and_exit(stdout_exit_code());
             }
             Command::Wrap(ref wrap_args) => {

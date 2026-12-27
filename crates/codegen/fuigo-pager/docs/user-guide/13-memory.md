@@ -277,7 +277,14 @@ enabled = true     # Run automatic consolidation (default: false -- off unless y
 min_hours = 24     # Minimum hours between consolidations
 min_sessions = 5   # Minimum sessions since the last consolidation
 check_interval_secs = 3600 # Also check the gates hourly
+insights = false   # true: also write a friction report and suggested fixes
 ```
+
+### Dream Insights
+
+This is **off by default**. With `insights = true`, Dream also writes in the same model call a short friction report and a list of suggested fixes (a project instruction, a memory note or a permission rule). They are stored in the workspace memory folder under `.insights/`; they are not indexed or injected, and nothing is applied.
+
+The evidence is one small file per session in `sessions/`: how often you answered a permission prompt for each rule, how many turns you cancelled and how many tool calls failed. It leaves your machine only as part of Dream's own model request, at most 4,000 characters inside the existing input limit; the extra instructions and answer make each run cost a little more. While it is off, nothing is counted and Dream sends exactly the request it sent before.
 
 ---
 
@@ -433,6 +440,7 @@ To edit memory from the shell, open the files in your editor directly -- for exa
 | `min_sessions` | `5` | Minimum sessions since the last consolidation |
 | `stale_lock_secs` | `3600` | Seconds before a stale consolidation lock is reclaimed |
 | `check_interval_secs` | `3600` | Periodic Dream-gate check interval in seconds. Set `0` to disable periodic checks. |
+| `insights` | `false` | Also write a friction report and suggested fixes when Dream runs |
 
 ### Flush Settings (`[compaction.memory_flush]`)
 

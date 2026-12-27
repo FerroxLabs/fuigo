@@ -42,7 +42,7 @@ use fuigo_tools::implementations::fuigo_build::task::types::{SubagentEvent, Task
 use fuigo_tools::implementations::fuigo_build::video_gen::VideoGenConfig;
 use fuigo_tools::implementations::fuigo_build::web_fetch::WebFetchConfig;
 use fuigo_tools::implementations::lsp::LspBackend;
-use fuigo_tools::implementations::web_search::WebSearchConfig;
+use fuigo_tools::implementations::web_search::{WebSearchConfig, client::WebSearchClient};
 use fuigo_tools::notification::ToolNotificationHandle;
 use fuigo_tools::types::SharedApiKeyProvider;
 use fuigo_tools::types::compat::CompatConfig;
@@ -83,6 +83,7 @@ pub(crate) struct AgentRebuildSpec {
     pub memory_global_path: Option<String>,
     pub memory_workspace_path: Option<String>,
     pub memory_backend: Option<Arc<dyn MemoryBackend>>,
+    pub chat_state_handle: fuigo_chat_state::ChatStateHandle,
     pub web_search_config: WebSearchConfig,
     /// `[toolset.web_search]` domain policy, resolved once at spawn.
     /// It is applied to both search paths (the hosted `tool_overrides` merge and the client-side `WebSearchConfig`) so they never diverge.
@@ -327,6 +328,7 @@ impl AgentRebuildSpec {
             memory_global_path,
             memory_workspace_path,
             memory_backend,
+            chat_state_handle,
             web_search_config,
             web_search_domains,
             backend_search,
@@ -370,13 +372,15 @@ impl AgentRebuildSpec {
             mcp_state,
             managed_gateway_tool_client,
             is_non_interactive,
-            mcp_configured: _,
+            mcp_configured,
             system_prompt_label,
             owner_session_id,
             parent_scheduler_handle,
             rule_cutoffs,
         } = self.as_ref();
-        let _ = mcp_state;
+        // Offered once a server was configured at start or has arrived since (the tools stay registered meanwhile).
+        let mcp_tools_offered = mcp_configured.load(std::sync::atomic::Ordering::Relaxed)
+            || !mcp_state.lock().await.configs.is_empty();
         #[allow(unused_variables)]
         let is_cursor_template =
             crate::session::is_cursor_system_template(&definition.system_prompt);
@@ -403,6 +407,7 @@ impl AgentRebuildSpec {
         .with_memory_enabled(*memory_enabled)
         .with_memory_paths(memory_global_path.clone(), memory_workspace_path.clone())
         .with_is_non_interactive(*is_non_interactive)
+        .with_mcp_tools_offered(mcp_tools_offered)
         .with_system_prompt_label(system_prompt_label.clone())
         .with_session_env(session_env.clone())
         .with_state_path(bridge_state_path.clone())
@@ -487,6 +492,19 @@ impl AgentRebuildSpec {
         agent
             .tool_bridge()
             .update_resources_with(|resources| {
+                if let Some(client) = resources.get_mut::<WebSearchClient>() {
+                    let chat = chat_state_handle.clone();
+                    client.set_usage_recorder(Arc::new(move |model, usage| {
+                        if let Some(tokens) = fuigo_sampler::responses_usage(usage) {
+                            chat.record_model_call_usage(
+                                Some(model.to_owned()),
+                                tokens,
+                                None,
+                                usage["cost_in_usd_ticks"].as_i64(),
+                            );
+                        }
+                    }));
+                }
                 resources
                     .insert(
                         TaskModelValidator::new(move |requested| {
@@ -600,6 +618,7 @@ pub(crate) fn test_rebuild_spec_default() -> Arc<AgentRebuildSpec> {
         memory_global_path: None,
         memory_workspace_path: None,
         memory_backend: None,
+        chat_state_handle: fuigo_chat_state::ChatStateHandle::noop(),
         web_search_config: WebSearchConfig::default(),
         web_search_domains: None,
         backend_search: false,
@@ -974,6 +993,43 @@ mod tests {
             .expect("the build seeds the tracker");
         let items = tracker.instructions_for(&root.join(touched), None).await;
         (texts, items)
+    }
+    /// The lead agent's text names the tool search only while it is offered; a server that arrives later is named by the next build.
+    #[tokio::test(flavor = "current_thread")]
+    async fn lead_agent_text_follows_the_tool_search_offer() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let spec = test_rebuild_spec_default();
+                assert!(
+                    !spec
+                        .mcp_configured
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                );
+                let before = spec
+                    .build_agent(AgentDefinition::fuigo_build_orchestrator())
+                    .await
+                    .expect("build");
+                assert!(
+                    !before.system_prompt().contains("search_tool"),
+                    "no server: the text must not name the tool search"
+                );
+                spec.mcp_configured
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let after = spec
+                    .build_agent(AgentDefinition::fuigo_build_orchestrator())
+                    .await
+                    .expect("build");
+                let prompt = after.system_prompt();
+                assert!(
+                    prompt.contains("search_tool") && prompt.contains("use_tool"),
+                    "a server arrived: the next build names both"
+                );
+            })
+            .await;
     }
     /// Every build seeds the session's MCP preview flag into the tool resources, shared, so an attach that
     /// changes it reaches the tools without a rebuild.

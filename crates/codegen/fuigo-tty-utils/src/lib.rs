@@ -52,6 +52,7 @@
 use std::collections::HashMap;
 use std::io;
 
+pub mod child_limits;
 mod child_wait;
 pub use child_wait::{is_child_wait_identity_uncertain, spawn_child_reaper, wait_child_bounded};
 
@@ -969,6 +970,31 @@ impl ProcessGroup {
                 disarmed: std::sync::Mutex::new(false),
             })
         }
+    }
+
+    /// Keep kill-on-close even when the optional job memory ceiling is unavailable.
+    #[cfg(windows)]
+    pub fn set_job_memory_limit(&self, bytes: usize) -> io::Result<()> {
+        use windows::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
+        info.JobMemoryLimit = bytes;
+        // SAFETY: the live job borrows a fully initialized structure of the specified size.
+        unsafe {
+            SetInformationJobObject(
+                self.job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .map_err(io::Error::other)
     }
 
     pub fn attach(&mut self, child: &tokio::process::Child) -> io::Result<()> {

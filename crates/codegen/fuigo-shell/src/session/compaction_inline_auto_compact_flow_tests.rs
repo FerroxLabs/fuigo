@@ -4548,3 +4548,42 @@ async fn a_large_paste_followed_by_a_tool_call_is_compacted_once_the_chat_has_gr
     })
     .await;
 }
+
+/// An hourly limit is not "out of credits": the notice names the limit and the wait, and a spent balance still says credits.
+#[test]
+fn suppression_notice_for_a_time_limit_is_not_a_credit_message() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let upstream = fuigo_sampling_types::error::UpstreamError {
+        http_status: Some(429),
+        retry_after_s: Some(2700),
+        ..Default::default()
+    };
+    let limit = SessionActor::suppress_notification_for(
+        SuppressReason::CreditBlock,
+        "compact failed: usage limit reached",
+        &upstream,
+    );
+    assert!(!limit.contains("credits"), "{limit}");
+    assert!(
+        limit.contains("usage limit") && limit.contains("45 minutes"),
+        "{limit}"
+    );
+    let no_wait = SessionActor::suppress_notification_for(
+        SuppressReason::CreditBlock,
+        "compact failed: usage limit reached",
+        &Default::default(),
+    );
+    assert!(
+        no_wait.contains("usage limit") && !no_wait.contains("Try again"),
+        "{no_wait}"
+    );
+    let balance = SessionActor::suppress_notification_for(
+        SuppressReason::CreditBlock,
+        "compact failed: out of credits",
+        &upstream,
+    );
+    assert!(balance.contains("Add credits"), "{balance}");
+}

@@ -1350,6 +1350,12 @@ pub(super) fn handle_prompt_response(
     // Take any stashed adoption now; it is applied after `finish_turn` clears `current_prompt_id` below
     let pending_adoption = app.pending_running_adoptions.remove(&agent_id);
     if let Some(agent) = app.agents.get_mut(&agent_id) {
+        let model_notice = result.as_ref().err().is_some_and(|message| {
+            super::auth::trailing_session_events(&agent.scrollback).any(|(_, event)| {
+                matches!(event, SessionEvent::ModelUnavailable { new_model_id, reason, .. }
+                    if new_model_id.is_empty() && reason.contains(message.as_str()))
+            })
+        });
         // Discard PromptResponses that don't belong to the currently active prompt
         // They belong to a turn the user rewound, or to a queued prompt that never became the running turn
         //
@@ -1438,17 +1444,21 @@ pub(super) fn handle_prompt_response(
                         .map(|e| e.text.trim().to_string())
                         .filter(|t| !t.is_empty());
                     let line = match text {
+                        Some(text) if model_notice => queued_text_rows(&text),
                         Some(text) => format!(
                             "Your message was not sent: {}.\n{}",
                             fuigo_tty_utils::untrusted(detail),
                             queued_text_rows(&text)
                         ),
+                        None if model_notice => String::new(),
                         None => format!(
                             "Your message was not sent: {}.",
                             fuigo_tty_utils::untrusted(detail)
                         ),
                     };
-                    agent.scrollback.push_block(RenderBlock::system(line));
+                    if !line.is_empty() {
+                        agent.scrollback.push_block(RenderBlock::system(line));
+                    }
                 }
                 // This prompt's RPC resolved without becoming the running turn (removed, cancelled, rewound)
                 // Retire its optimistic echo so a later `fuigo/queue/changed` broadcast can't re-pin a stale placeholder and reorder the queue
@@ -1585,7 +1595,8 @@ pub(super) fn handle_prompt_response(
         // A dedicated prompt/modal/banner replaces the generic TurnFailed marker and error toast
         // The cases: rate limit, free-usage paywall, model incompatibility, credit 402/403, 401 re-auth, context overflow, and disk-full
         // A formatted RequestFailed banner from RetryState also counts
-        let dedicated_ux_shown = rate_limited
+        let dedicated_ux_shown = model_notice
+            || rate_limited
             || free_usage_blocked
             || model_incompatible
             || credit_limit_blocked

@@ -160,6 +160,7 @@ pub(crate) fn dispatch(action: Action, app: &mut AppView) -> Vec<Effect> {
                 | Action::SwitchAccount
                 | Action::OpenSignInPicker
                 | Action::SignInSubscription(_)
+                | Action::SignInPlan(_)
                 | Action::SignOutSubscription(_)
                 | Action::SignInFlux
                 | Action::SignOutFlux
@@ -1481,7 +1482,12 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::SubmitAuthCode(code) => dispatch_submit_auth_code(app, code),
         Action::OpenSignInPicker => dispatch_open_sign_in_picker(app),
         Action::CancelPicker => dispatch_cancel_picker(app),
-        Action::SignInSubscription(provider) => dispatch_sign_in_subscription(app, provider),
+        Action::SignInSubscription(provider) => dispatch_sign_in_subscription(app, provider, None),
+        Action::SignInPlan(index) => dispatch_sign_in_subscription(
+            app,
+            fuigo_shell::auth::subscription::SubscriptionProvider::Plan,
+            Some(index),
+        ),
         Action::CancelSignIn => dispatch_cancel_sign_in(app),
         Action::SignOutSubscription(provider) => dispatch_sign_out_subscription(app, provider),
         Action::SignInFlux => dispatch_sign_in_flux(app),

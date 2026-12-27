@@ -106,6 +106,7 @@ fn protected_table_is_pinned() {
         "/opt/ws-fixture/u/.fuigo/lsp.json",
         "/opt/ws-fixture/u/.fuigo/extensions",
         "/opt/ws-fixture/u/.fuigo/pager.toml",
+        "/opt/ws-fixture/u/.fuigo/subscriptions",
         // the Remote pairing and sign-in stores (REM/R1)
         "/opt/ws-fixture/u/.fuigo/remote",
         "/opt/ws-fixture/u/.fuigo/auth-remote",

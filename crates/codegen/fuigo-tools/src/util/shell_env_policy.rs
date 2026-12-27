@@ -496,6 +496,8 @@ pub(crate) fn t05_fresh_process(test_name: &str) -> bool {
     }
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join(".bashrc"), "export OpEnAi_ApI_KeY=fake-rc\nexport T05_BENIGN=kept\nalias t05_alias='printf alias-ok'\nt05_fn() { printf function-ok; }\n").unwrap();
+    // Ubuntu greets the first login of the day and exports MOTD_SHOWN, so two logins would differ.
+    std::fs::write(home.path().join(".hushlogin"), "").unwrap();
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
     cmd.arg(test_name)
         .args(["--test-threads=1", "--nocapture"])

@@ -1542,6 +1542,11 @@ impl FinalizedToolset {
     pub async fn update_resource<T: Send + Sync + 'static>(&self, resource: T) {
         self.resources.lock().await.insert(resource);
     }
+    /// Keep observations across a toolset replacement within the same session.
+    pub async fn inherit_file_versions(&self, previous: &Self) {
+        let versions = previous.resources.lock().await.file_versions();
+        self.update_resource(versions).await;
+    }
     /// Seed many resources under one lock. The closure runs under the lock; keep it to plain inserts.
     pub async fn update_resources_with(
         &self,

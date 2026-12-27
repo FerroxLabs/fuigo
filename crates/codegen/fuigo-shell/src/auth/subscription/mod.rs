@@ -8,6 +8,8 @@ pub mod catalog;
 mod flow;
 pub(crate) mod inference;
 mod manual;
+mod plan;
+pub use plan::{PLAN_NOTICE, PLAN_USAGE, plan_enabled, plan_sign_in_for_tui, take_plan_notice};
 mod storage;
 #[allow(
     clippy::disallowed_methods,
@@ -18,31 +20,39 @@ mod tests;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 pub(in crate::auth) use flow::serve_callback;
-pub use flow::{LoginAttempt, cli_login, sign_in_for_tui};
+pub use flow::{LoginAttempt, cli_login, cli_plan_login, sign_in_for_tui};
 pub use inference::cli_models;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 pub use storage::SubscriptionStore;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    clap::ValueEnum,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SubscriptionProvider {
     Chatgpt,
-    #[value(alias = "grok")]
     Xai,
+    #[serde(rename = "chatgpt-plan", skip_deserializing)]
+    Plan,
+}
+
+impl clap::ValueEnum for SubscriptionProvider {
+    fn value_variants<'a>() -> &'a [Self] {
+        if plan_enabled() {
+            &[Self::Chatgpt, Self::Xai, Self::Plan]
+        } else {
+            &Self::ALL
+        }
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        let value = clap::builder::PossibleValue::new(self.name());
+        Some(if *self == Self::Xai {
+            value.alias("grok")
+        } else {
+            value
+        })
+    }
 }
 
 impl SubscriptionProvider {
@@ -50,16 +60,18 @@ impl SubscriptionProvider {
         match self {
             Self::Chatgpt => "chatgpt",
             Self::Xai => "xai",
+            Self::Plan => "chatgpt-plan",
         }
     }
     fn issuer(self) -> &'static str {
         match self {
-            Self::Chatgpt => "https://auth.openai.com",
+            Self::Chatgpt | Self::Plan => "https://auth.openai.com",
             Self::Xai => "https://auth.x.ai",
         }
     }
     fn client_id(self) -> &'static str {
         match self {
+            Self::Plan => "dynamic_agent_client",
             Self::Chatgpt => "app_EMoamEEZ73f0CkXaXp7hrann",
             Self::Xai => "b1a00492-073a-47ea-816f-4c329264a828",
         }
@@ -67,18 +79,23 @@ impl SubscriptionProvider {
     fn scope(self) -> &'static str {
         match self {
             Self::Chatgpt => "openid profile email offline_access",
+            Self::Plan => {
+                "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+            }
             Self::Xai => "openid profile email offline_access grok-cli:access api:access",
         }
     }
     fn token_url(self) -> &'static str {
         match self {
             Self::Chatgpt => "https://auth.openai.com/oauth/token",
+            Self::Plan => "https://auth.openai.com/api/accounts/oauth/token",
             Self::Xai => "https://auth.x.ai/oauth2/token",
         }
     }
     fn authorize_url(self) -> &'static str {
         match self {
             Self::Chatgpt => "https://auth.openai.com/oauth/authorize",
+            Self::Plan => "https://auth.openai.com/api/accounts/authorize",
             Self::Xai => "https://auth.x.ai/oauth2/authorize",
         }
     }
@@ -97,6 +114,8 @@ pub enum SubscriptionError {
     InvalidCredentials,
     #[error("subscription token request failed (HTTP {0}); no provider fallback was attempted")]
     Http(u16),
+    #[error("{}", fuigo_sampling_types::SamplingError::ChatgptRouteClosed(None))]
+    RouteClosed(u16),
     #[error("subscription token request was not sent to the provider")]
     Network,
     /// This machine's TLS configuration stopped the request before any bytes were sent:
@@ -124,6 +143,14 @@ pub enum SubscriptionError {
     Listener,
     #[error("subscription terminal input unavailable")]
     Terminal,
+    #[error("{0}")]
+    Plan(&'static str),
+    #[error(
+        "Signed out locally. OpenAI revocation was not confirmed. Disconnect Fuigo in ChatGPT settings."
+    )]
+    Revocation,
+    #[error("The session expired. Sign in again with ChatGPT.")]
+    ExpiredGrant,
 }
 pub type Result<T> = std::result::Result<T, SubscriptionError>;
 
@@ -137,10 +164,8 @@ impl SubscriptionError {
     /// Only meaningful for errors returned by the refresh exchange itself.
     pub(super) fn may_have_consumed_refresh_token(&self) -> bool {
         match self {
-            // A non-success status is returned by `read_json_response` before the body is
-            // read: the provider refused outright. 4xx other than 429 means it rejected the
-            // token itself, so a re-login is genuinely required; 429, 5xx and any other
-            // non-success status mean it never processed the token.
+            // A refused client was never authorized to rotate the refresh token.
+            Self::RouteClosed(_) => false,
             Self::Http(code) => (400..500).contains(code) && *code != 429,
             // The request never left this host: egress denial, DNS, connect or TLS
             // handshake failure (`flow::exchange_send_error` reports anything later as
@@ -160,6 +185,9 @@ impl SubscriptionError {
             | Self::Cancelled
             | Self::Timeout
             | Self::Listener
+            | Self::Revocation
+            | Self::ExpiredGrant
+            | Self::Plan(_)
             | Self::Terminal => true,
         }
     }
@@ -183,7 +211,7 @@ impl std::fmt::Debug for Credential {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SubscriptionStatus {
     pub provider: SubscriptionProvider,
     pub account: String,

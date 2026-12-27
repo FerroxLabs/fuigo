@@ -9,8 +9,10 @@
 //!   ├── MEMORY.md                         # Global curated knowledge
 //!   └── {workspace_hash}/                 # Per-workspace (blake3(cwd)[..16])
 //!       ├── MEMORY.md                     # Project-level curated knowledge
+//!       ├── .insights/                    # Dream report and suggestion queue (never indexed)
 //!       └── sessions/
-//!           └── YYYY-MM-DD-{slug}-{sid8}.md  # Session logs
+//!           ├── YYYY-MM-DD-{slug}-{sid8}.md  # Session logs
+//!           └── {sid8}.signals.json          # Per-session friction counts
 //! ```
 //!
 //! ## Feature Flag
@@ -24,6 +26,7 @@ pub mod chunker;
 mod cjk;
 mod decode;
 pub mod dream;
+pub mod dream_insights;
 pub mod dream_lock;
 pub mod embedding;
 pub mod flush;
@@ -120,6 +123,8 @@ pub async fn embed_missing_chunks(
 #[cfg(test)]
 mod quality_tests;
 
+#[cfg(test)]
+mod dream_insights_tests;
 #[cfg(test)]
 mod filter_tests;
 #[cfg(test)]

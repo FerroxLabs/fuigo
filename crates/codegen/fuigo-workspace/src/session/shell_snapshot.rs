@@ -100,6 +100,7 @@ const SECRET_NAMES: &[&str] = &[
     ".pgpass",
     ".git-credentials",
     "credentials.json",
+    "credentials-plan.json",
     "auth.json",
 ];
 

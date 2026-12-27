@@ -425,10 +425,11 @@ async fn read_one(
         }
 
         // 2. Read file via AsyncFileSystem.
-        let fs;
-        {
-            fs = resources.lock().await.require::<FileSystem>()?.0.clone();
-        }
+        let (fs, versions) = {
+            let mut res = resources.lock().await;
+            let fs = res.require::<FileSystem>()?.0.clone();
+            (fs, res.file_versions())
+        };
         let mut file_bytes = match crate::implementations::fuigo_build::read_file::read_tool_source(
             fs.as_ref(),
             &path,
@@ -444,12 +445,17 @@ async fn read_one(
             }
         };
 
+        let source_hash = blake3::hash(&file_bytes);
         // Images, PDFs and binary files take the shared path of the other read tools, never lossy text.
         if let Ok(meta) = read_file::bytes_to_metadata(&file_bytes)
             && meta.is_image()
         {
             if read_file::should_embed_as_conversation_image(&path, &file_bytes, &meta.mime_type) {
-                return Ok(read_file::image_read_output(file_bytes, meta.mime_type).await);
+                let output = read_file::image_read_output(file_bytes, meta.mime_type).await;
+                if matches!(output, ReadFileOutput::ImageContent(_)) {
+                    versions.remember(&path, source_hash);
+                }
+                return Ok(output);
             }
             let Some(svg) = read_file::extract_svg_text(&file_bytes) else {
                 return Ok(ReadFileOutput::ImageSizeError(
@@ -466,22 +472,10 @@ async fn read_one(
             .to_lowercase();
         if read_file::is_pdf_file(&file_bytes, &extension) {
             // As text, so offset/limit page through it like any other file.
-            let output = read_file::run_document_extraction(
-                file_bytes,
-                &path,
-                "PDF",
-                read_file::MAX_PDF_BYTES,
-                read_file::PDF_PROCESS_TIMEOUT,
-                |bytes| {
-                    read_file::extract_pdf_plain_text_cursor(bytes)
-                        .map(read_file::raw_text_to_file_content)
-                },
-            )
-            .await?;
-            let ReadFileOutput::FileContent(text) = output else {
-                return Ok(output);
+            file_bytes = match read_file::pdf::pdf_cursor_text(file_bytes).await {
+                Ok(text) => text.into_bytes(),
+                Err(error) => return Ok(ReadFileOutput::FileReadError(error)),
             };
-            file_bytes = text.raw_output.into_bytes();
         } else if crate::util::binary::is_binary(&extension, &file_bytes) {
             return Ok(ReadFileOutput::FileReadError(format!(
                 "Cannot read binary file: {}",
@@ -559,6 +553,7 @@ async fn read_one(
             };
 
         // 7. Return.
+        versions.remember(&path, source_hash);
         Ok(ReadFileOutput::FileContent(FileContent {
             content,
             content_concise: None,
@@ -1375,6 +1370,40 @@ mod tests {
         };
         assert!(text.content.starts_with("L1: "), "{}", text.content);
         assert!(text.content.contains("First") && text.content.contains("Second"));
+    }
+
+    #[tokio::test]
+    async fn extracted_pages_use_the_same_offsets_and_limits_as_plain_text() {
+        let tmp = TempDir::new().unwrap();
+        let pdf = read_file::make_test_pdf(&["First", "Second"]);
+        let text = read_file::extract_pdf_plain_text_cursor(pdf.clone()).unwrap();
+        let path = tmp.path().join("input.pdf");
+        let plain = tmp.path().join("input.txt");
+        std::fs::write(&path, pdf).unwrap();
+        std::fs::write(&plain, text).unwrap();
+        let resources = test_resources(tmp.path()).into_shared();
+        let input = |file_path: &std::path::Path| CodexReadFileInput {
+            files: None,
+            file_path: file_path.to_string_lossy().to_string(),
+            offset: 2,
+            limit: 3,
+            mode: ReadMode::Slice,
+            indentation: None,
+        };
+        let actual = read_one(&resources, input(&path), MAX_READ_BYTES)
+            .await
+            .unwrap();
+        let mut expected = read_one(&resources, input(&plain), MAX_READ_BYTES)
+            .await
+            .unwrap();
+        let ReadFileOutput::FileContent(fc) = &mut expected else {
+            panic!("expected line selection");
+        };
+        fc.absolute_path = path;
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
     }
 
     #[tokio::test]

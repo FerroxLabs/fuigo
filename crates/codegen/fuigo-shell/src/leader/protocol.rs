@@ -180,6 +180,7 @@ pub struct ClientId(pub u64);
 /// and `fuigo/yolo_mode_changed` notifications. Only the leader writes it: any client-supplied value is stripped first.
 /// Set by the leader (never by a client) on a `session/load`/`session/resume` `_meta` when another still-connected client drives that session.
 pub const LEADER_FOREIGN_DRIVER_KEY: &str = "fuigo/leaderForeignDriverLive";
+pub(crate) const LEADER_DEFAULT_MODEL_KEY: &str = "fuigo/leaderDefaultModel";
 pub const LEADER_CONNECTION_ID_KEY: &str = "fuigo/leaderConnectionId";
 /// `_meta` key carrying the reconnect token: leader to client in a `session/new` / owning-load response, and back from the
 /// client in the `session/load` it sends after reconnecting to the leader. Never logged; the leader strips it from every

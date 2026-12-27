@@ -34,7 +34,7 @@ use crate::types::requirements::Expr;
 use crate::types::resources::Resources;
 #[allow(unused_imports)]
 use crate::types::resources::{
-    Cwd, DisplayCwd, FileSystem, NotificationHandle, SharedResources, resolve_model_path,
+    Cwd, DisplayCwd, FileEdits, FileSystem, NotificationHandle, SharedResources, resolve_model_path,
 };
 use crate::types::tool::{ToolKind, ToolNamespace};
 
@@ -196,11 +196,11 @@ impl fuigo_tool_runtime::Tool for EditTool {
         let cwd = resolve_cwd(&ctx, &resources).await?;
 
         let (display_cwd, fs, notification_handle) = {
-            let res = resources.lock().await;
+            let mut res = resources.lock().await;
             (
                 res.get::<DisplayCwd>().map(|d| d.0.clone()),
                 res.require::<FileSystem>()?.0.clone(),
-                res.require::<NotificationHandle>()?.0.clone(),
+                res.file_edits()?,
             )
         };
         let tool_call_id = ctx.call_id.as_str().to_owned();
@@ -280,7 +280,7 @@ async fn ensure_parent_dirs(path: &std::path::Path) -> Result<(), fuigo_tool_run
 async fn handle_new_file_creation(
     input: &EditInput,
     fs: &Arc<dyn AsyncFileSystem>,
-    notification_handle: &crate::notification::types::ToolNotificationHandle,
+    notification_handle: &FileEdits,
     tool_call_id: &str,
     path: &std::path::Path,
 ) -> Result<SearchReplaceOutput, fuigo_tool_runtime::ToolError> {
@@ -307,6 +307,9 @@ async fn handle_new_file_creation(
     // An empty or unreadable file is not a new one: an undo of a new file deletes it.
     let prior = crate::notification::types::PriorContent::from_read(read);
 
+    if let Err(msg) = notification_handle.check_overwrite(path, &prior) {
+        return Ok(SearchReplaceOutput::InvalidInput(msg));
+    }
     // Create parent directories if needed.
     ensure_parent_dirs(path).await?;
 
@@ -378,7 +381,7 @@ async fn handle_replacement(
     input: &EditInput,
     resources: SharedResources,
     fs: &Arc<dyn AsyncFileSystem>,
-    notification_handle: &crate::notification::types::ToolNotificationHandle,
+    notification_handle: &FileEdits,
     tool_call_id: &str,
     path: &std::path::Path,
     replace_all: bool,

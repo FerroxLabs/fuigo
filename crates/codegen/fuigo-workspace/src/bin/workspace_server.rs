@@ -344,7 +344,8 @@ fn prepare_workspace_boundary(cwd: &std::path::Path) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
-    // SAFETY: first operation at process entry, before any worker threads exist.
+    fuigo_workspace::dispatch_pdf_read();
+    // SAFETY: normal startup is still single-threaded.
     unsafe { fuigo_sandbox::consume_startup_warnings() };
     // S2 (SL-06): Fuigo's own secret-named environment values are recorded before anything is written at rest.
     fuigo_secrets::at_rest::capture_env();

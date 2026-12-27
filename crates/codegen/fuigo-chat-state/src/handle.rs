@@ -543,6 +543,27 @@ impl ChatStateHandle {
         crate::compaction_utils::drop_peer_state_markers(self.get_conversation().await)
     }
 
+    /// [`Self::get_conversation_for_model`] after the image budget the main request applies (same limits, the tools on
+    /// the budget, applied before the markers go, as there). A request that repeats the main one's beginning to reuse
+    /// its prompt cache then sends the same pictures and stays under the same limits.
+    pub async fn get_budgeted_conversation_for_model(
+        &self,
+        tools: &[fuigo_sampling_types::ToolSpec],
+    ) -> Vec<ConversationItem> {
+        let max_request_bytes = self
+            .get_sampling_config()
+            .await
+            .and_then(|config| config.max_request_bytes);
+        let (trigger_bytes, reclaim_target_bytes) =
+            crate::image_budget::request_image_limits(max_request_bytes, tools);
+        let budgeted = crate::image_budget::apply_image_budget_with_limits(
+            self.get_conversation().await,
+            trigger_bytes,
+            reclaim_target_bytes,
+        );
+        crate::compaction_utils::drop_peer_state_markers(budgeted.items)
+    }
+
     /// Get current prompt index.
     pub async fn get_prompt_index(&self) -> usize {
         self.query("GetPromptIndex", |reply| ChatStateCommand::GetPromptIndex {

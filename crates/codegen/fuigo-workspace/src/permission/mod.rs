@@ -93,8 +93,8 @@ pub(crate) fn init_metrics() {
 }
 pub use manager::{
     AUTO_DENY_CONSECUTIVE_LIMIT, AUTO_DENY_TOTAL_LIMIT, ModeView, PermissionHandle,
-    always_allow_scope_persists, default_always_allow_scope, default_always_deny_scope,
-    minimum_always_allow_scope, reasons, spawn_permission_manager,
+    always_allow_rule, always_allow_scope_persists, default_always_allow_scope,
+    default_always_deny_scope, minimum_always_allow_scope, reasons, spawn_permission_manager,
     spawn_permission_manager_with_hub,
 };
 pub use peer_denials::{

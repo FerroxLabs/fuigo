@@ -89,6 +89,7 @@ impl MvpAgent {
     /// Close waits its turn behind prompt intake; every wait spends from [`CLOSE_TOTAL_BUDGET`].
     pub(crate) async fn close_active_session(&self, id: &acp::SessionId) -> CloseOutcome {
         let deadline = tokio::time::Instant::now() + CLOSE_TOTAL_BUDGET;
+        let _ = self.prompt_cancels.send(id.clone());
         self.close_model_pick(id);
         self.wait_for_load_to_settle(id, stage_budget(deadline, CLOSE_ATTACH_SETTLE_WAIT))
             .await;

@@ -44,6 +44,19 @@ If a different `fuigo` earlier on your `PATH` is another version, the welcome sc
 
 ---
 
+## Continue with ChatGPT
+
+OpenAI offers Sign in with ChatGPT in preview for locally hosted open-source apps.
+It is off by default. In your own `~/.fuigo/config.toml`, set `chatgpt_plan = true`
+under `[features]`, or start Fuigo with `FUIGO_CHATGPT_PLAN=1`.
+Choose **Continue with ChatGPT** in `/login` or run `fuigo login --provider chatgpt-plan`.
+Select a **ChatGPT plan** model in `/model` to use your plan or credits.
+[Manage usage](https://chatgpt.com/settings/usage) in ChatGPT.
+
+Fuigo keeps these accounts separately in `$FUIGO_HOME/subscriptions/credentials-plan.json`.
+While enabled, `fuigo logout --provider chatgpt-plan` requests revocation before
+clearing the tokens. It keeps the registration for next time.
+
 ## ChatGPT and Grok subscriptions
 
 Subscription login is explicit and separate from Fuigo's existing API-key and

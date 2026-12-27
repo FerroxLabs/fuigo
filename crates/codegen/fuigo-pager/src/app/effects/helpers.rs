@@ -214,6 +214,9 @@ pub(super) fn format_acp_error(err: &acp::Error, is_api_key_auth: bool) -> Strin
     if verdicts.as_ref().is_some_and(|v| v.disk_full) {
         return sanitize_user_error(fuigo_fast_worktree::ENOSPC_OS_MESSAGE);
     }
+    if fuigo_shell::acp_error::is_model_unavailable(err) {
+        return sanitize_user_error_whole(&err.message);
+    }
     if i32::from(err.code) == RATE_LIMITED_ERROR_CODE {
         let detail = error_data_detail(err);
         return sanitize_user_error(
@@ -1718,15 +1721,16 @@ async fn permission_mode_result(
         }
         // A newer change asked for while the session was being told, or while this save waited for the file,
         // wins; nothing of this one is saved.
+        let confirmed = Some(PermissionModeResult::Saved { value: config_str });
         let saved = if superseded() {
-            Ok(false)
+            Ok(None)
         } else if save_value().is_none() {
             // The tab still confirms, but a later window default keeps the file.
-            Ok(true)
+            Ok(confirmed)
         } else {
             queue_config_write(async move {
                 if superseded() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let mut skipped = false;
                 let result = fuigo_shell::util::config::update_config_as_user(|cfg| {
@@ -1735,11 +1739,19 @@ async fn permission_mode_result(
                         cfg.ui.permission_mode = Some(value.to_string());
                     }
                 }).await;
-                if skipped { Ok(false) } else { result.map(|()| true).map_err(|e| e.to_string()) }
+                match result {
+                    _ if skipped => Ok(None),
+                    Ok(()) => Ok(confirmed),
+                    Err(_) if superseded() => Ok(None),
+                    Err(e) if tab_waits && e.is::<fuigo_shell::util::config::ConfigWriteFailure>() => {
+                        Ok(Some(PermissionModeResult::SessionOnly { error: WriteFailure::pending(e.to_string()) }))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
             }).await
         };
-        if let Ok(true) = saved {
-            return PermissionModeResult::Saved { value: config_str };
+        if let Ok(Some(result)) = saved {
+            return result;
         }
         // A tab that waited is not loosened after all, so its session goes straight back (a tightening).
         let mut back = Ok(());

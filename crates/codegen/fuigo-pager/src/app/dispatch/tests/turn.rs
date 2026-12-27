@@ -23,6 +23,42 @@ fn demote_dispatch_keeps_turn_session_and_execute_guards() {
     assert!(dispatch(Action::DemoteToBackground, &mut app).is_empty());
 }
 
+#[test]
+fn blocked_model_notice_is_the_only_prompt_error() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    dispatch(Action::SendPrompt("hello".into()), &mut app);
+    let agent = app.agents.get_mut(&id).unwrap();
+    let prompt_id = agent.session.current_prompt_id.clone();
+    let reason = "Session blocked. Model unavailable. Use /model to choose a model.";
+    let event = SessionEvent::ModelUnavailable {
+        previous_model_id: "requested".into(),
+        new_model_id: String::new(),
+        reason: reason.into(),
+    };
+    let before = agent.scrollback.len();
+    agent
+        .scrollback
+        .push_block(RenderBlock::session_event(event));
+    dispatch(
+        Action::TaskComplete(TaskResult::PromptResponse {
+            agent_id: id,
+            result: Err("Model unavailable".into()),
+            http_status: None,
+            verdicts: None,
+            prompt_id,
+        }),
+        &mut app,
+    );
+    let agent = &app.agents[&id];
+    assert!(!agent.session.state.is_turn_running());
+    assert_eq!(agent.scrollback.len(), before + 1);
+    let RenderBlock::SessionEvent(block) = &agent.scrollback.entry(before).unwrap().block else {
+        panic!("missing blocked notice");
+    };
+    assert_eq!(block.event.message(), reason);
+}
+
 /// Regression (leader mode): a queued prompt's parked `session/prompt` RPC can resolve as an *error*.
 /// For example, the leader drops its `respond_to` when the prompt is removed from the shared queue.
 /// That surfaces as `Internal error: "session failed to respond"`.

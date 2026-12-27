@@ -396,6 +396,9 @@ pub fn format_sampling_error(err: &SamplingError, retry_count: Option<u32>) -> S
                 retry_prefix, msg
             )
         }
+        SamplingError::ChatgptRouteClosed(_) | SamplingError::ChatgptSignInRefused(_) => {
+            err.to_string()
+        }
         SamplingError::MtlsConfiguration(msg) => {
             format!(
                 "{}Invalid mTLS configuration: {}. Please check the model endpoint and certificate directory.",
@@ -536,6 +539,8 @@ pub(crate) fn clone_error(err: &SamplingError) -> SamplingError {
             upstream: upstream.clone(),
         },
         SamplingError::InvalidConfiguration(msg) => SamplingError::InvalidConfiguration(msg),
+        SamplingError::ChatgptRouteClosed(status) => SamplingError::ChatgptRouteClosed(*status),
+        SamplingError::ChatgptSignInRefused(status) => SamplingError::ChatgptSignInRefused(*status),
         SamplingError::MtlsConfiguration(msg) => SamplingError::MtlsConfiguration(msg.clone()),
         SamplingError::Http(e) => SamplingError::EventStreamError(e.to_string()),
         SamplingError::Serialization(e) => SamplingError::serialization_message(e),
