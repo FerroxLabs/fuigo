@@ -3,6 +3,7 @@
 //! spawned task and owns all mutable state, so no locks are needed.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -844,6 +845,7 @@ impl LocalTerminalActor {
         );
         self.hook_exports
             .apply(&mut plain, self.shell_env_policy.as_ref());
+        apply_host_path(&mut plain, self.shell_env_policy.as_ref());
         judge_spawn_env(&plain, Vec::new, env_check)?;
         crate::sandbox_launch::prepare(
             self.sandbox_hook(),
@@ -1055,6 +1057,10 @@ impl LocalTerminalActor {
         // The persistent backend restores login state from its snapshot, so no
         // login-env layering here.
         apply_child_env(&mut plain, self.shell_env_policy.as_ref(), None, env);
+        // A failed login capture leaves no snapshot to carry the prefix until the first dump.
+        if shell_state.snapshot.is_empty() {
+            apply_host_path(&mut plain, self.shell_env_policy.as_ref());
+        }
         let receipt = crate::sandbox_launch::prepare_restoring(
             self.sandbox_hook(),
             &mut plain,
@@ -3752,7 +3758,7 @@ fn layer_request_env(
     }
 }
 
-/// Login `PATH` goes last so rc-file additions win, unless the policy filters `PATH`.
+/// Login `PATH` wins over request values unless the policy filters `PATH`.
 #[cfg(unix)]
 fn layer_login_path(
     cmd: &mut tokio::process::Command,
@@ -3762,6 +3768,45 @@ fn layer_login_path(
     if let Some(path) = login_env.and_then(|l| l.get("PATH"))
         && active_policy.is_none_or(|p| p.allows_with_inherit("PATH"))
     {
+        cmd.env("PATH", path);
+    }
+}
+
+pub(super) fn host_path(
+    policy: Option<&crate::util::ShellEnvironmentPolicy>,
+    env: impl FnOnce() -> Vec<(OsString, OsString)>,
+) -> Option<OsString> {
+    let prepend = std::env::var_os("FUIGO_PATH_PREPEND");
+    if prepend.as_ref()?.is_empty() || policy.is_some_and(|p| !p.allows_with_inherit("PATH")) {
+        return None;
+    }
+    let (_, path) = env()
+        .into_iter()
+        .rev()
+        .find(|(name, _)| name.to_str().is_some_and(crate::util::spawn::is_path_var))?;
+    merge_path(&path, prepend.as_deref())
+}
+
+/// Only deduplicate the host's folders. Empty or repeated entries in the old PATH still matter.
+fn merge_path(path: &OsStr, prepend: Option<&OsStr>) -> Option<OsString> {
+    let mut first = Vec::new();
+    for folder in std::env::split_paths(prepend?) {
+        if folder.is_absolute() && !first.contains(&folder) {
+            first.push(folder);
+        }
+    }
+    if first.is_empty() {
+        return None;
+    }
+    let rest = std::env::split_paths(path).filter(|folder| !first.contains(folder));
+    std::env::join_paths(first.iter().cloned().chain(rest)).ok()
+}
+
+fn apply_host_path(
+    cmd: &mut tokio::process::Command,
+    policy: Option<&crate::util::ShellEnvironmentPolicy>,
+) {
+    if let Some(path) = host_path(policy, || crate::sandbox_launch::child_env(cmd, [])) {
         cmd.env("PATH", path);
     }
 }
@@ -3910,6 +3955,7 @@ fn spawn_shell_command(
         plain.arg("-c").arg(&wrapped_command).current_dir(cwd);
         apply_child_env(&mut plain, shell_env_policy, login_env, env);
         sandbox.hook_exports.apply(&mut plain, shell_env_policy);
+        apply_host_path(&mut plain, shell_env_policy);
         judge_spawn_env(&plain, Vec::new, sandbox.env_check)?;
         crate::sandbox_launch::prepare(
             sandbox.hook,
@@ -3960,6 +4006,7 @@ fn spawn_shell_command(
         cmd.envs(crate::util::pager_env());
         sandbox.hook_exports.apply(&mut cmd, shell_env_policy);
         crate::util::apply_fuigo_agent_marker(&mut cmd);
+        apply_host_path(&mut cmd, shell_env_policy);
         // u37: the child never sees an empty `PATH` segment, and the judge sees what the child gets.
         crate::sandbox_launch::normalize_child_path(&mut cmd);
         judge_spawn_env(&cmd, Vec::new, sandbox.env_check).map_err(std::io::Error::from)?;
@@ -4075,7 +4122,7 @@ mod cli_facing_unchanged_tests;
 mod tests {
     use super::*;
     use crate::computer::types::TaskKind;
-    use std::ffi::OsString;
+    use fuigo_test_support::env::{EnvGuard, rerun_in_own_process};
     use std::path::PathBuf;
 
     /// Audit L4: the detached drain keeps at most `DETACHED_DRAIN_MAX_BYTES`, however much the child writes.
@@ -4636,6 +4683,152 @@ mod tests {
             env.get("FUIGO_TEST_REQUEST").map(String::as_str),
             Some("keep-request")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_path_merges_only_absolute_folders() {
+        let path = OsStr::new("/bin::/tools:/bin:/extra:relative");
+        let prepend = OsStr::new(":/extra:relative:/tools::/extra");
+        assert_eq!(
+            merge_path(path, Some(prepend)),
+            Some(OsString::from("/extra:/tools:/bin::/bin:relative"))
+        );
+        for value in [None, Some(OsStr::new("")), Some(OsStr::new("::.:relative"))] {
+            assert_eq!(merge_path(path, value), None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_path_merges_windows_path_before_normalization() {
+        if rerun_in_own_process() {
+            return;
+        }
+        let _prepend = EnvGuard::set("FUIGO_PATH_PREPEND", r#"C:\tools;local;"D:\a;b";C:\tools"#);
+        let mut cmd = tokio::process::Command::new("shell");
+        cmd.env("Path", r"C:\bin;;C:\tools;");
+        apply_host_path(&mut cmd, None);
+        crate::sandbox_launch::normalize_child_path(&mut cmd);
+        let paths: Vec<_> = crate::sandbox_launch::child_env(&cmd, [])
+            .into_iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(OsStr::new("PATH")))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(paths, [OsString::from(r#"C:\tools;"D:\a;b";C:\bin"#)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_path_respects_policy_and_unset_path() {
+        use crate::util::{EnvironmentVariablePattern, ShellEnvironmentPolicy};
+
+        if rerun_in_own_process() {
+            return;
+        }
+        let _prepend = EnvGuard::set("FUIGO_PATH_PREPEND", "/tools");
+        let policy = ShellEnvironmentPolicy {
+            exclude: vec![EnvironmentVariablePattern::new_case_insensitive("PATH")],
+            set: HashMap::from([("PATH".into(), "/fixed".into())]),
+            ..Default::default()
+        };
+        let mut cmd = tokio::process::Command::new("shell");
+        apply_child_env(&mut cmd, Some(&policy), None, &HashMap::new());
+        apply_host_path(&mut cmd, Some(&policy));
+        assert!(
+            cmd.as_std()
+                .get_envs()
+                .any(|(k, v)| k == "PATH" && v == Some(OsStr::new("/fixed")))
+        );
+        cmd.env_remove("PATH");
+        apply_host_path(&mut cmd, None);
+        assert!(
+            cmd.as_std()
+                .get_envs()
+                .any(|(k, v)| k == "PATH" && v.is_none())
+        );
+    }
+
+    #[cfg(unix)]
+    async fn check_host_path_after_login(persistent_shell: bool, login_shell_capture: bool) {
+        if rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".bashrc"),
+            "export PATH=/login/bin:/usr/bin:/bin\nexport FUIGO_PATH_PREPEND=/rc\n",
+        )
+        .unwrap();
+        std::fs::write(home.path().join(".bash_profile"), ". \"$HOME/.bashrc\"\n").unwrap();
+        let _home = EnvGuard::set("HOME", home.path());
+        let _shell = EnvGuard::set("SHELL", "/bin/bash");
+        let _login = EnvGuard::set(ENV_LOGIN_ENV, "1");
+        let _path = EnvGuard::set("PATH", "/usr/bin:/bin:/tools");
+        let _prepend = EnvGuard::set("FUIGO_PATH_PREPEND", "/tools");
+        let backend = LocalTerminalBackend::new_inner(LocalTerminalConfig {
+            persistent_shell,
+            login_shell_capture,
+            ..Default::default()
+        });
+        let probe = "printf '%s' \"$PATH\"";
+        crate::sandbox_launch::install_env_judge(|_, env, _| {
+            env.iter()
+                .any(|(k, v)| k == "PATH" && v.starts_with("/tools:"))
+                .then(|| "PATH".to_owned())
+        });
+        let mut checked = make_request(probe);
+        checked.approved_without_grant = true;
+        let Err(refused) = backend.run(checked).await else {
+            panic!("the permission check missed the host PATH");
+        };
+        assert!(refused.to_string().contains("PATH"));
+
+        let mut request = make_request(probe);
+        request
+            .env
+            .insert("FUIGO_PATH_PREPEND".into(), "/request".into());
+        let result = backend.run(request).await.unwrap();
+        assert_eq!(result.combined_output, "/tools:/login/bin:/usr/bin:/bin");
+
+        if persistent_shell {
+            let export = make_request("export PATH=/later:/usr/bin:/bin");
+            assert_eq!(backend.run(export).await.unwrap().exit_code, Some(0));
+            let result = backend.run(make_request(probe)).await.unwrap();
+            assert_eq!(result.combined_output, "/later:/usr/bin:/bin");
+
+            std::fs::write(home.path().join(".bash_profile"), "exit 0\n").unwrap();
+            let fallback = LocalTerminalBackend::with_persistent_shell();
+            let result = fallback.run(make_request(probe)).await.unwrap();
+            assert_eq!(result.combined_output, "/tools:/usr/bin:/bin");
+        } else {
+            backend
+                .apply_hook_exports(
+                    home.path(),
+                    "export PATH=/hook:/usr/bin:/bin FUIGO_PATH_PREPEND=/other".into(),
+                )
+                .await;
+            let result = backend.run(make_request(probe)).await.unwrap();
+            assert_eq!(result.combined_output, "/tools:/hook:/usr/bin:/bin");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn static_shell_prepends_host_path_after_login() {
+        check_host_path_after_login(false, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plain_shell_prepends_host_path_after_login() {
+        check_host_path_after_login(false, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persistent_shell_prepends_host_path_only_at_login() {
+        check_host_path_after_login(true, false).await;
     }
 
     #[cfg(unix)]

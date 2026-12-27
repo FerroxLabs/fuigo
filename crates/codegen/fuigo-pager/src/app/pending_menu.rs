@@ -36,6 +36,7 @@ pub enum PendingMenuRow {
     SignOutFlux,
     /// Sign in with a ChatGPT or Grok subscription.
     SignIn(SubscriptionProvider),
+    Plan(usize),
     /// The list of provider API keys.
     ProviderKeys,
     /// Single sign-on. Only present when an issuer or external auth command is configured.
@@ -173,6 +174,7 @@ pub fn pending_menu_rows(status: &ProviderStatus, modal: bool) -> Vec<PendingMen
             PickerChoice::Flux => PendingMenuRow::EnterApiKey,
             PickerChoice::Chatgpt => PendingMenuRow::SignIn(SubscriptionProvider::Chatgpt),
             PickerChoice::Xai => PendingMenuRow::SignIn(SubscriptionProvider::Xai),
+            PickerChoice::Plan(index) => PendingMenuRow::Plan(index),
             PickerChoice::ProviderKey => PendingMenuRow::ProviderKeys,
             PickerChoice::Sso => PendingMenuRow::Login,
             PickerChoice::SignOut(provider) => PendingMenuRow::SignOut(provider),

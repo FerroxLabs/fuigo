@@ -456,12 +456,23 @@ impl ShellState {
         let snapshot_raw = parse_after_marker(&full_output, INIT_STATE_MARKER);
 
         match parse_dump(shell, snapshot_raw) {
-            Some((parsed_cwd, rest)) => Ok(Self {
-                cwd: parsed_cwd,
-                trust: ReplayTrust::default(),
-                snapshot: rest,
-                shell,
-            }),
+            Some((parsed_cwd, rest)) => {
+                let mut state = Self {
+                    cwd: parsed_cwd,
+                    trust: ReplayTrust::default(),
+                    snapshot: rest,
+                    shell,
+                };
+                // Change only the initial replay so later PATH exports survive.
+                if let Some(path) =
+                    super::terminal::host_path(shell_env_policy, || state.restored_exports())
+                {
+                    let mut exports = HookExports::default();
+                    exports.0.insert(b"PATH".to_vec(), Some(path.into_vec()));
+                    state.apply_exports(&exports);
+                }
+                Ok(state)
+            }
             None => {
                 // Dump failed or was killed — use empty state with the given cwd.
                 tracing::warn!("shell state init: dump markers missing, using empty state");

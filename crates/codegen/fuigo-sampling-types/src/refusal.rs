@@ -32,6 +32,8 @@ pub struct Classification {
     pub action: Action,
     pub wait: String,
 }
+pub const CHATGPT_SIGN_IN: &str = "chatgptSignIn";
+
 impl Classification {
     pub fn is_terminal(&self) -> bool {
         matches!(self.action, Action::Stop | Action::Pause)
@@ -42,7 +44,7 @@ impl Classification {
         self.is_terminal()
             && !matches!(
                 self.reason.as_str(),
-                "replyEnded" | "billingDegraded" | "waitOver"
+                "replyEnded" | "billingDegraded" | "waitOver" | CHATGPT_SIGN_IN
             )
     }
     pub fn refresh_eligible(&self, status: u16, refreshable: bool) -> bool {

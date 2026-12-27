@@ -43,6 +43,9 @@ use fuigo_mermaid::{
     MermaidTheme, RenderLimits, RenderParams, RenderedDiagram, SubprocessError, default_engine,
     render_checked, run_with_timeout,
 };
+use fuigo_tty_utils::child_limits::{self, CHILD_WATCHDOG_EXIT_CODE};
+#[cfg(test)]
+use fuigo_tty_utils::child_limits::{CHILD_WATCHDOG_SLACK, child_watchdog_deadline};
 use indexmap::IndexMap;
 
 use crate::app::agent_view::AgentView;
@@ -315,19 +318,8 @@ pub fn render_via_subprocess(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .envs(fuigo_tty_utils::pager_env());
-    // The child runs under an `RLIMIT_AS` cap (see `cap_child_address_space`)
-    // jemalloc (the default global allocator) pre-reserves virtual address space that scales with its arena count (default ~4×ncpus)
-    // On a many-core box that reservation can approach the cap at startup and abort every render
-    // The child is short-lived and allocates from one thread
-    // Pinning it to a single arena thus keeps the reservation well under the cap regardless of host core count
-    // Scoped to the child; the parent pager keeps default arenas
-    // `_RJEM_MALLOC_CONF` matches tikv-jemalloc-sys's `_rjem_` symbol prefix and `MALLOC_CONF` its unprefixed build; both are inert if unread
-    // Linux-gated like the cap; the Linux e2e lane is the runtime gate
     #[cfg(target_os = "linux")]
-    {
-        cmd.env("_RJEM_MALLOC_CONF", "narenas:1")
-            .env("MALLOC_CONF", "narenas:1");
-    }
+    child_limits::single_arena(&mut cmd);
     // setsid/console detach via the sanctioned helper (never a raw pre_exec).
     fuigo_tty_utils::detach_std_command(&mut cmd);
 
@@ -396,24 +388,6 @@ fn is_render_subcommand(argv: &[std::ffi::OsString]) -> bool {
     argv.get(1).and_then(|a| a.to_str()) == Some(MERMAID_RENDER_SUBCOMMAND)
 }
 
-/// Slack added to the parent's forwarded wall-clock budget for the render child's self-watchdog.
-/// The parent's kill normally fires first.
-/// The watchdog only matters when the parent died abruptly (SIGKILL, `panic = "abort"`, quit) and so cannot kill the child itself.
-/// Generous enough that a healthy render (well under the budget) never trips it.
-const CHILD_WATCHDOG_SLACK: Duration = Duration::from_secs(3);
-
-/// Exit code the child's self-watchdog hard-exits with when a render outlives its budget.
-/// Distinct from the child's normal failure exit (1).
-/// The parent can thus tell a watchdog self-destruct apart from an ordinary render error ([`map_run_result`]).
-const CHILD_WATCHDOG_EXIT_CODE: i32 = 2;
-
-/// The child's self-watchdog deadline for a given forwarded parent budget.
-/// Always strictly *after* the parent's wall-clock kill (`budget + slack`), so the self-destruct only ever fires once the parent is already gone.
-/// Pure so the derivation is unit-testable without starting a real watchdog thread.
-fn child_watchdog_deadline(forwarded_budget: Duration) -> Duration {
-    forwarded_budget + CHILD_WATCHDOG_SLACK
-}
-
 /// Upper bound on the render child's address space (Linux).
 /// Bounds a pathological dagre dummy-node explosion over a crafted flowchart of at most 64 KiB.
 /// It cannot spike host memory inside the wall-clock window: hitting the cap aborts on allocation failure instead of growing toward host OOM.
@@ -428,68 +402,16 @@ const CHILD_ADDRESS_SPACE_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// The worker/child unit tests drive the smaller pieces ([`parse_render_args`], [`render_and_write`]) directly, so they never start the watchdog.
 ///
 /// Backstops behind the parent's wall-clock kill:
-///  * a portable watchdog thread that hard-exits if a render outlives [`child_watchdog_deadline`]
+///  * a portable watchdog thread that hard-exits if a render outlives [`child_limits::child_watchdog_deadline`]
 ///    (so an abruptly-dead parent cannot leave a CPU-spinning orphan);
 ///  * on Linux, an address-space cap (bounds a memory-explosion render) and a parent-death signal (the child dies with the parent immediately).
 fn install_child_backstops(forwarded_budget: Duration) {
     #[cfg(target_os = "linux")]
     {
-        cap_child_address_space();
-        install_parent_death_signal();
+        let _ = child_limits::cap_child_address_space(CHILD_ADDRESS_SPACE_CAP_BYTES);
+        child_limits::install_parent_death_signal();
     }
-
-    let deadline = child_watchdog_deadline(forwarded_budget);
-    // Best-effort: if the thread can't spawn, the parent's kill still bounds us.
-    let _ = std::thread::Builder::new()
-        .name("mermaid-render-watchdog".to_string())
-        .spawn(move || {
-            std::thread::sleep(deadline);
-            // Still alive well past the budget means a runaway render or a dead parent left us spinning
-            // Hard-exit so we can't become an uncontainable orphan (a healthy render exits long before this)
-            std::process::exit(CHILD_WATCHDOG_EXIT_CODE);
-        });
-}
-
-/// Cap the child's address space so a memory-explosion render aborts instead of growing toward host OOM.
-/// Best-effort and only ever *lowers* the soft limit (raising the hard limit needs privilege).
-/// Linux-only: macOS over-reserves virtual address space, so an `RLIMIT_AS` this size would false-positive on a normal process.
-/// Windows has no equivalent here; both rely on the wall-clock kill plus the watchdog above.
-#[cfg(target_os = "linux")]
-fn cap_child_address_space() {
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: get/setrlimit read+write the local `lim`; no aliasing, no other
-    // memory effects.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_AS, &mut lim) != 0 {
-            return;
-        }
-        // Respect any existing (lower) hard limit; never raise it
-        // `rlim_t` is `u64` on Linux, so the cap const needs no cast
-        let cap = if lim.rlim_max == libc::RLIM_INFINITY {
-            CHILD_ADDRESS_SPACE_CAP_BYTES
-        } else {
-            CHILD_ADDRESS_SPACE_CAP_BYTES.min(lim.rlim_max)
-        };
-        if lim.rlim_cur == libc::RLIM_INFINITY || lim.rlim_cur > cap {
-            lim.rlim_cur = cap;
-            let _ = libc::setrlimit(libc::RLIMIT_AS, &lim);
-        }
-    }
-}
-
-/// Ask the kernel to SIGKILL this child if its parent (the pager) dies, so an abruptly-killed parent doesn't strand the child.
-/// Complements the watchdog, which covers the race where the parent died before this call.
-/// Linux-only.
-#[cfg(target_os = "linux")]
-fn install_parent_death_signal() {
-    // SAFETY: prctl(PR_SET_PDEATHSIG, …) only sets the calling process's
-    // parent-death signal; it reads/writes no caller memory.
-    unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
-    }
+    let _ = child_limits::start_watchdog("mermaid-render-watchdog", forwarded_budget);
 }
 
 /// The parsed `__mermaid-render` child argv.
@@ -498,7 +420,7 @@ struct RenderArgs {
     theme_dark: bool,
     width: u32,
     quality: MermaidRenderQuality,
-    /// The parent's forwarded wall-clock budget, from which the child derives its self-watchdog deadline ([`child_watchdog_deadline`]).
+    /// The parent's forwarded wall-clock budget, from which the child derives its self-watchdog deadline ([`child_limits::child_watchdog_deadline`]).
     /// Defaults to [`RENDER_TIMEOUT`] when `--deadline-ms` is absent.
     deadline: Duration,
 }

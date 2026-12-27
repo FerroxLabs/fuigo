@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -99,7 +100,12 @@ fn stash() -> std::sync::MutexGuard<'static, Stash> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-type SignInGenerations = BTreeMap<(PathBuf, SubscriptionProvider), u64>;
+#[derive(Default)]
+struct SignInState {
+    generation: u64,
+    fresh: Option<(blake3::Hash, Arc<AtomicBool>)>,
+}
+type SignInGenerations = BTreeMap<(PathBuf, SubscriptionProvider), SignInState>;
 /// Counts, per store and provider, the sign-outs and new sign-ins of this process. A TUI sign-in remembers the number it
 /// started at; once that has moved on, its late save is refused (see `SubscriptionStore::save_at`).
 fn sign_in_generations() -> std::sync::MutexGuard<'static, SignInGenerations> {
@@ -113,6 +119,7 @@ fn sign_in_generations() -> std::sync::MutexGuard<'static, SignInGenerations> {
 #[derive(Clone)]
 pub struct SubscriptionStore {
     root: PathBuf,
+    home: PathBuf,
     /// Test-only fault injection: while non-zero, each `write` fails and decrements it.
     #[cfg(test)]
     pub(super) write_faults: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -125,6 +132,7 @@ impl SubscriptionStore {
     pub fn new(fuigo_home: &Path) -> Self {
         Self {
             root: fuigo_dirs::subscriptions_dir(fuigo_home),
+            home: fuigo_home.to_owned(),
             #[cfg(test)]
             write_faults: Default::default(),
             #[cfg(test)]
@@ -169,7 +177,7 @@ impl SubscriptionStore {
         Ok(())
     }
     /// The root is a real folder of this user, not a link.
-    fn check_root(&self) -> Result<()> {
+    pub(super) fn check_root(&self) -> Result<()> {
         let meta = std::fs::symlink_metadata(&self.root).map_err(|_| SubscriptionError::Storage)?;
         if !meta.is_dir() || meta.file_type().is_symlink() {
             return Err(SubscriptionError::Storage);
@@ -202,7 +210,7 @@ impl SubscriptionStore {
         clippy::disallowed_methods,
         reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
     )]
-    async fn lock(&self) -> Result<File> {
+    pub(super) async fn lock(&self) -> Result<File> {
         self.prepare()?;
         let path = self.root.join("credentials.lock");
         reject_symlink(&path)?;
@@ -231,12 +239,18 @@ impl SubscriptionStore {
         }
     }
     fn read(&self) -> Result<Records> {
+        self.read_file(&self.path())
+    }
+    pub(super) fn read_file<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        path: &Path,
+    ) -> Result<T> {
         self.check_override()?;
-        reject_symlink(&self.path())?;
-        ensure_owner_only_permissions(&self.path()).map_err(|_| SubscriptionError::Storage)?;
-        match std::fs::read(self.path()) {
+        reject_symlink(path)?;
+        ensure_owner_only_permissions(path).map_err(|_| SubscriptionError::Storage)?;
+        match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| SubscriptionError::Storage),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Records::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
             Err(_) => Err(SubscriptionError::Storage),
         }
     }
@@ -244,7 +258,7 @@ impl SubscriptionStore {
         clippy::disallowed_methods,
         reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
     )]
-    fn write(&self, records: &Records) -> Result<()> {
+    pub(super) fn write_file(&self, path: &Path, records: &impl Serialize) -> Result<()> {
         #[cfg(test)]
         if self
             .write_faults
@@ -257,7 +271,7 @@ impl SubscriptionStore {
         {
             return Err(SubscriptionError::Storage);
         }
-        reject_symlink(&self.path())?;
+        reject_symlink(path)?;
         let mut temp =
             // at-rest: outside-roots the auth store, not under sessions/ or logs/
             tempfile::NamedTempFile::new_in(&self.root).map_err(|_| SubscriptionError::Storage)?;
@@ -267,8 +281,7 @@ impl SubscriptionStore {
         temp.write_all(&bytes)
             .and_then(|_| temp.as_file().sync_all())
             .map_err(|_| SubscriptionError::Storage)?;
-        temp.persist(self.path())
-            .map_err(|_| SubscriptionError::Storage)?;
+        temp.persist(path).map_err(|_| SubscriptionError::Storage)?;
         #[cfg(test)]
         if self
             .fsync_faults
@@ -287,16 +300,28 @@ impl SubscriptionStore {
             .map_err(|_| SubscriptionError::Storage)?;
         Ok(())
     }
+    fn write(&self, records: &Records) -> Result<()> {
+        self.write_file(&self.path(), records)
+    }
+    pub(super) fn local_store(&self) -> Self {
+        Self {
+            root: self.home.join("subscriptions"),
+            ..self.clone()
+        }
+    }
+    pub(super) fn plan_path(&self) -> PathBuf {
+        self.root.join("credentials-plan.json")
+    }
     /// `write`, retried across a short transient fault. Used only where the provider has
     /// already issued the credential being written, so giving up early would lose it.
-    async fn write_retrying(&self, records: &Records) -> Result<()> {
-        let mut result = self.write(records);
+    pub(super) async fn write_retrying(&self, path: &Path, records: &impl Serialize) -> Result<()> {
+        let mut result = self.write_file(path, records);
         for delay in PERSIST_RETRY_DELAYS {
             if result.is_ok() {
                 break;
             }
             tokio::time::sleep(delay).await;
-            result = self.write(records);
+            result = self.write_file(path, records);
         }
         result
     }
@@ -304,18 +329,30 @@ impl SubscriptionStore {
     /// a task nothing can stop, and must not be saved after a sign-out or over a newer sign-in. Returns the new number.
     pub fn supersede_sign_ins(&self, provider: SubscriptionProvider) -> u64 {
         let mut generations = sign_in_generations();
-        let generation = generations
+        let state = generations
             .entry((self.root.clone(), provider))
             .or_default();
-        *generation += 1;
-        *generation
+        if let Some((_, fresh)) = state.fresh.take() {
+            fresh.store(false, Ordering::Relaxed);
+        }
+        state.generation += 1;
+        state.generation
     }
     /// How often sign-ins to `provider` were superseded in this process.
     pub fn sign_in_generation(&self, provider: SubscriptionProvider) -> u64 {
         sign_in_generations()
             .get(&(self.root.clone(), provider))
-            .copied()
+            .map(|state| state.generation)
             .unwrap_or_default()
+    }
+    pub(super) fn fresh_sign_in(&self, access: &SubscriptionAccess) -> Option<Arc<AtomicBool>> {
+        let states = sign_in_generations();
+        let (hash, fresh) = states
+            .get(&(self.root.clone(), access.provider))?
+            .fresh
+            .as_ref()?;
+        (fresh.load(Ordering::Relaxed) && *hash == blake3::hash(access.token.as_bytes()))
+            .then(|| fresh.clone())
     }
     #[cfg(test)]
     pub(super) async fn save(&self, credential: Credential) -> Result<()> {
@@ -335,17 +372,33 @@ impl SubscriptionStore {
         }
         let mut records = self.read()?;
         let key = self.stash_key(credential.provider, &credential.account);
+        let fresh = (credential.provider == SubscriptionProvider::Chatgpt)
+            .then(|| blake3::hash(credential.access_token.as_bytes()));
         let entry = records.entry(credential.provider).or_default();
         entry.selected = Some(credential.account.clone());
         entry
             .accounts
             .insert(credential.account.clone(), credential);
         self.write(&records)?;
+        if let Some(hash) = fresh {
+            let mut states = sign_in_generations();
+            let state = states
+                .entry((self.root.clone(), SubscriptionProvider::Chatgpt))
+                .or_default();
+            if generation.is_none_or(|g| g == state.generation)
+                && let Some((_, old)) = state.fresh.replace((hash, Arc::new(AtomicBool::new(true))))
+            {
+                old.store(false, Ordering::Relaxed);
+            }
+        }
         // A fresh login supersedes anything a failed refresh left in memory.
         stash().entries.remove(&key);
         Ok(())
     }
     pub async fn status(&self, provider: SubscriptionProvider) -> Result<Vec<SubscriptionStatus>> {
+        if provider == SubscriptionProvider::Plan {
+            return self.local_store().plan_status();
+        }
         if !self.root.exists() {
             return Ok(Vec::new());
         }
@@ -375,6 +428,9 @@ impl SubscriptionStore {
     /// unreadable store reads as "not signed in". Never use it to authorise a request;
     /// [`Self::access`] is the only credential path.
     pub fn status_sync(&self, provider: SubscriptionProvider) -> Vec<SubscriptionStatus> {
+        if provider == SubscriptionProvider::Plan {
+            return self.local_store().plan_status().unwrap_or_default();
+        }
         if !self.root.exists() {
             return Vec::new();
         }
@@ -398,13 +454,13 @@ impl SubscriptionStore {
             })
             .collect()
     }
-    /// Remove every local subscription credential, retaining the stable lock file.
+    /// Sign out of all subscriptions, retaining the stable lock file.
     ///
     /// Takes the same cross-process lock every refresh holds for its whole read / exchange /
     /// write window, so no refresh can write a credential back after this returns. Deletes
-    /// only inside this store's directory: `credentials.json`, and any `.tmp*` file a write
+    /// only inside the stores: `credentials.json`, and any temporary file a write
     /// interrupted by a crash left behind (each is a full copy of the records; no write is
-    /// in flight while the lock is held). Nothing is revoked at the provider.
+    /// in flight while the lock is held). Only ChatGPT plan sessions support revocation.
     #[allow(
         clippy::disallowed_methods,
         reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
@@ -413,25 +469,46 @@ impl SubscriptionStore {
         for provider in SubscriptionProvider::ALL {
             self.supersede_sign_ins(provider);
         }
+        let client = if plan_enabled() {
+            flow::TokenClient::new(SubscriptionProvider::Plan)
+        } else {
+            Err(SubscriptionError::Revocation)
+        };
+        let plan_result = self.local_store().plan_logout(None, client).await;
         let forget_all = || {
             stash().entries.retain(|(root, _, _), _| root != &self.root);
         };
         forget_all();
         if !self.root.exists() {
-            return Ok(());
+            return plan_result;
         }
         let _lock = self.lock().await?;
         // A refresh may have returned a credential to the stash while we waited.
         forget_all();
         reject_symlink(&self.path())?;
-        let mut removed = match std::fs::remove_file(self.path()) {
+        let removed = match std::fs::remove_file(self.path()) {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => return Err(SubscriptionError::Storage),
         };
+        self.sweep_temps(removed)?;
+        for provider in SubscriptionProvider::ALL {
+            self.forget_model_cache(provider);
+        }
+        plan_result
+    }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "credential temp files under the locked subscription store"
+    )]
+    pub(super) fn sweep_temps(&self, mut removed: bool) -> Result<()> {
         for entry in std::fs::read_dir(&self.root).map_err(|_| SubscriptionError::Storage)? {
             let entry = entry.map_err(|_| SubscriptionError::Storage)?;
-            let orphan = entry.file_name().to_string_lossy().starts_with(".tmp")
+            let orphan = entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix(".tmp")
+                .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
                 && entry.file_type().is_ok_and(|kind| kind.is_file());
             if orphan {
                 std::fs::remove_file(entry.path()).map_err(|_| SubscriptionError::Storage)?;
@@ -445,9 +522,6 @@ impl SubscriptionStore {
                 .map_err(|_| SubscriptionError::Storage)?;
         }
         let _ = removed;
-        for provider in SubscriptionProvider::ALL {
-            self.forget_model_cache(provider);
-        }
         Ok(())
     }
     /// The cached model list is only meaningful while an account is signed in; drop it with the last one.
@@ -456,7 +530,7 @@ impl SubscriptionStore {
         clippy::disallowed_methods,
         reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
     )]
-    fn forget_model_cache(&self, provider: SubscriptionProvider) {
+    pub(super) fn forget_model_cache(&self, provider: SubscriptionProvider) {
         let _ = std::fs::remove_file(self.root.join(format!("models-{}.json", provider.name())));
     }
     /// Omitted account removes only this provider; named logout preserves siblings.
@@ -465,6 +539,15 @@ impl SubscriptionStore {
         provider: SubscriptionProvider,
         account: Option<&str>,
     ) -> Result<()> {
+        if provider == SubscriptionProvider::Plan {
+            if !plan_enabled() {
+                return Err(SubscriptionError::LoginRequired);
+            }
+            return self
+                .local_store()
+                .plan_logout(account, flow::TokenClient::new(provider))
+                .await;
+        }
         self.supersede_sign_ins(provider);
         // An explicit sign-out also ends any session-only credential. Cleared again once the
         // lock is held: a refresh holds it while it has the stash out and may put it back
@@ -531,6 +614,9 @@ impl SubscriptionStore {
         account: Option<&str>,
         client: flow::TokenClient,
     ) -> Result<SubscriptionAccess> {
+        if provider == SubscriptionProvider::Plan {
+            return self.local_store().plan_access(account, client).await;
+        }
         let _lock = self.lock().await?;
         let mut records = self.read()?; // Always reload AFTER acquiring the cross-process lock.
         let entry = records
@@ -557,7 +643,7 @@ impl SubscriptionStore {
                 .unwrap()
                 .accounts
                 .insert(account.clone(), stashed.credential.clone());
-            match self.write_retrying(&records).await {
+            match self.write_retrying(&self.path(), &records).await {
                 Ok(()) => {
                     tracing::info!(
                         provider = provider.name(),
@@ -642,7 +728,7 @@ impl SubscriptionStore {
         // write must not discard what it issued: the disk keeps the latch (or, after a failed
         // directory fsync, the new record; see `Unpersisted`), so the old token is never
         // presented again, and this process keeps the new credential, loudly.
-        if let Err(error) = self.write_retrying(&records).await {
+        if let Err(error) = self.write_retrying(&self.path(), &records).await {
             tracing::warn!(
                 provider = provider.name(),
                 %error,

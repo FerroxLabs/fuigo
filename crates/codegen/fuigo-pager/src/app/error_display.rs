@@ -15,6 +15,7 @@ pub(crate) enum WireErrorType {
     /// P42: the session token was withheld because the destination may not receive it. Fixed by
     /// configuration (`[endpoints]`), never by retrying or signing in, so its copy carries no retry advice.
     AuthDestinationRefused,
+    ChatgptSignIn,
     ContextLength,
     EncryptedContentMismatch,
     DiskFull,
@@ -68,6 +69,7 @@ impl From<fuigo_shell::sampling::error::SamplingErrorKind> for WireErrorType {
         use fuigo_shell::sampling::error::SamplingErrorKind as K;
         match kind {
             K::Auth => Self::Auth,
+            K::ChatgptRouteClosed | K::ChatgptSignInRefused => Self::ChatgptSignIn,
             K::Http => Self::Http,
             K::Api => Self::Api,
             K::Serialization => Self::Serialization,
@@ -213,6 +215,11 @@ pub(crate) fn format_request_failure_typed(
             .flatten()
     });
     let wire = refine_untyped_wire(wire, untyped, status, verdicts);
+    let raw = if wire == WireErrorType::ChatgptSignIn {
+        raw.trim_end_matches(fuigo_sampling_types::error::MODEL_CLI_HINT)
+    } else {
+        raw
+    };
     let extracted = extract_error_detail(raw);
     let mut class = classify(status, wire);
     // A status-less `api` error proves no server fault (a 403 content-safety block arrives this way): its readable detail is the message
@@ -397,6 +404,7 @@ fn classify(status: Option<u16>, wire: WireErrorType) -> Classified {
             Some(API_NEXT_STEP),
             Some(API_SERVER_FAULT_WHY),
         ),
+        WireErrorType::ChatgptSignIn => ("Request denied", None, None),
         WireErrorType::AuthTransient => (
             "Authentication temporarily unavailable",
             Some("Try sending again in a moment."),
@@ -970,6 +978,36 @@ mod tests {
             formatted.message(),
             "Request denied (403): Access to the chat endpoint is denied"
         );
+    }
+
+    #[test]
+    fn chatgpt_refusals_show_both_choices_without_retry_advice() {
+        use fuigo_sampling_types::SamplingError;
+        for (kind, error, expected) in [
+            (
+                "chatgpt_route_closed",
+                SamplingError::ChatgptRouteClosed(Some(401)),
+                "OpenAI no longer accepts this ChatGPT sign-in.",
+            ),
+            (
+                "chatgpt_sign_in_refused",
+                SamplingError::ChatgptSignInRefused(Some(403)),
+                "OpenAI also refused the new ChatGPT sign-in.",
+            ),
+        ] {
+            let raw = error.to_string();
+            assert!(raw.contains("fuigo --model") && raw.contains("fuigo login --provider"));
+            let formatted = format_request_failure(None, wire_error_kind(Some(kind)), &raw);
+            assert_eq!(
+                formatted.detail,
+                format!(
+                    "{expected} Choose a Flux Router model or a model with your own key: /model (add a key with /login)."
+                )
+            );
+            assert!(
+                !fuigo_shell::extensions::notification::is_reauthable_failure(Some(kind), &raw)
+            );
+        }
     }
 
     #[test]

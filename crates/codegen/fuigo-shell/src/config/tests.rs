@@ -777,6 +777,20 @@ check_interval_secs = 600
     });
 }
 #[test]
+fn memory_dream_insights_on_unless_turned_off() {
+    without_fuigo_memory(|| {
+        for (toml_str, expected) in [
+            ("", true),
+            ("[memory.dream]\nenabled = true", true),
+            ("[memory.dream]\ninsights = false", false),
+        ] {
+            let config: toml::Value = toml::from_str(toml_str).unwrap();
+            let mem = MemoryConfig::resolve(false, false, &config, None);
+            assert_eq!(mem.dream.insights, expected, "{toml_str}");
+        }
+    });
+}
+#[test]
 fn memory_dream_config_remote_override_when_toml_absent() {
     without_fuigo_memory(|| {
         let config = toml::Value::Table(toml::map::Map::new());

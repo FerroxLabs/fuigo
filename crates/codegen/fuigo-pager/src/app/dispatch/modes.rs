@@ -453,45 +453,52 @@ fn send_unless_held(effect: Effect) -> Vec<Effect> {
     }
 }
 
-/// A pending loosening of `tab` to `canonical` was confirmed (saved, and the session told): apply it to the tab and
-/// the window default, through the same by-id writer the rollback uses, and drain the tab's queue when it turns yolo on.
-/// The window default is written only if no change tightened it since the request (tighten instant wins). Returns
-/// whether the window default was written, or `None` when nothing applies, with the effects that settle it instead.
-/// The result settles only its own `request`. A request a change on the tab superseded applies nothing (that
-/// change's save follows it, one change in flight per tab) and puts a looser saved default back. One whose tab is gone or runs another session puts a looser
-/// saved default back to the window's. a request asked before the tab had a session was held, not saved, and is
-/// sent only once the session exists ([`send_held_loosening`]), so every result names a session.
+/// Apply the session's confirmed mode to the tab, and to the window default only on a successful save.
 pub(super) fn apply_confirmed_loosening(
     app: &mut AppView,
     tab: crate::app::agent::AgentId,
     request: u64,
     canonical: &'static str,
+    save_error: Option<&str>,
 ) -> (Option<bool>, Vec<Effect>) {
-    let Some(agent) = app.agents.get(&tab) else {
-        return (None, restore_saved_default(app, tab, canonical));
+    let put_back = |app: &AppView| match save_error {
+        None => restore_saved_default(app, tab, canonical),
+        Some(_) => vec![],
     };
-    let session = agent.session.session_id.clone();
     let Some(pending) = settle_pending_loosening(app, tab, request) else {
-        // Superseded while its save ran; the saved value is put back (the newer change's save follows).
-        return (None, restore_saved_default(app, tab, canonical));
+        return (None, put_back(app));
     };
-    if session != pending.session {
-        return (None, restore_saved_default(app, tab, canonical));
-    }
-    let Some(agent) = app.agents.get(&tab) else {
-        return (None, vec![]);
+    let Some(agent) = app
+        .agents
+        .get(&tab)
+        .filter(|a| a.session.session_id == pending.session)
+    else {
+        return (None, put_back(app));
     };
     let previous_state = agent.session.is_yolo();
     let in_plan = agent.plan_mode_pending.unwrap_or(agent.plan_mode_active);
-    let now = permission_mode_snapshot(app, tab);
-    let write_window = saved_window_applies(app, &pending);
-    // This change was saved; when its window default does not apply, the saved default goes back to the window's.
+    let mut now = permission_mode_snapshot(app, tab);
+    let write_window = save_error.is_none() && saved_window_applies(app, &pending);
     let restore = if write_window {
         app.confirmed_modes.note_window_request(request);
         vec![]
     } else {
-        restore_saved_default(app, tab, canonical)
+        put_back(app)
     };
+    // A tab loosening can also have tightened the window immediately.
+    if save_error.is_some()
+        && now.window_canonical() == canonical
+        && app
+            .confirmed_modes
+            .window_guard()
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == request
+        && crate::app::actions::ModeSaves::lock(&app.confirmed_modes.saves())
+            .tightened_since(request)
+            .is_none()
+    {
+        now = pending.before;
+    }
     let window = if write_window {
         crate::app::actions::PermissionModeSnapshot {
             tab,
@@ -515,11 +522,30 @@ pub(super) fn apply_confirmed_loosening(
             agent.show_mode_switch_banner(mode_banner_name(canonical));
         }
     }
-    let toast = match crate::app::actions::PermissionModeKind::from_canonical(canonical) {
+    let mut toast = match crate::app::actions::PermissionModeKind::from_canonical(canonical) {
         Some(kind) if kind.is_always_approve() && in_plan => YOLO_ON_UNDER_PLAN_TOAST.to_string(),
         Some(kind) => permission_mode_toast(kind),
         None => return (Some(write_window), restore),
     };
+    if let Some(error) = save_error {
+        let reason = super::status::save_error_for_toast(error);
+        let plan = in_plan && canonical == "always-approve";
+        let suffix = if plan {
+            format!(". {toast}")
+        } else {
+            String::new()
+        };
+        toast = format!(
+            "\u{26A0} Permission mode {canonical} for this session only: could not save it as the default ({reason}){suffix}"
+        );
+        // The person may look at another tab by now; the warning belongs to this one.
+        if app.active_view != crate::app::app_view::ActiveView::Agent(tab)
+            && let Some(agent) = app.agents.get_mut(&tab)
+        {
+            agent.show_toast(&toast);
+            return (Some(write_window), restore);
+        }
+    }
     app.show_toast(&toast);
     (Some(write_window), restore)
 }

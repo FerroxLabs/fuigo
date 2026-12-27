@@ -31,7 +31,10 @@ pub fn scrub_acp_error(mut err: acp::Error) -> acp::Error {
         // agent built (frozen wire goldens pin it) and a client reads the text, as before.
         return err;
     }
-    stamp_error_verdicts(&mut err);
+    // A client-supplied model id is not an upstream failure to classify.
+    if !crate::acp_error::is_model_unavailable(&err) {
+        stamp_error_verdicts(&mut err);
+    }
     sent_credentials::scrub_in_place(&mut err.message);
     match err.data.as_mut() {
         Some(serde_json::Value::String(text)) => {
@@ -466,6 +469,20 @@ mod tests {
         assert_eq!(data["error_kind"], "auth");
         assert_eq!(data["rule"], "p70b-unit-cred-0001");
         assert_eq!(data["http_status"], 401);
+    }
+
+    #[test]
+    fn unavailable_model_data_keeps_its_wire_shape_after_scrubbing() {
+        sent_credentials::record("sample-private-value");
+        for reason in ["list_timeout", "not_allowed"] {
+            let error = crate::acp_error::model_unavailable("sample-private-value", reason);
+            let out = scrub_acp_error(error);
+            assert!(out.message.contains("<redacted>"));
+            let data = out.data.unwrap();
+            assert_eq!(data["message"], out.message);
+            assert_eq!(data.as_object().unwrap().len(), 6);
+            assert_eq!(data["reason"], reason);
+        }
     }
 
     #[test]

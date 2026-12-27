@@ -136,6 +136,12 @@ impl SessionActor {
         let mut total_chunks_at_end = 0usize;
         if let Some(storage) = self.memory.storage() {
             let _save = session_end::timed_child(timer, Phase::MemorySave, span.span());
+            if self.memory.save_on_end
+                && self.memory.dream_config.insights
+                && let Ok(generation) = storage.generation()
+            {
+                self.save_session_signals(&storage, generation).await;
+            }
             let conversation = self.chat_state_handle.get_conversation_for_model().await;
             let result = crate::session::memory::hooks::on_session_end(
                 &storage,
@@ -174,6 +180,58 @@ impl SessionActor {
         }
         let telem = self.memory.telemetry_snapshot();
         self.emit_memory_session_summary(&telem, total_chunks_at_end, session_end_result);
+    }
+
+    /// Count a permission prompt for the dream, by the rule its "always allow" option stands for. Only a prompt the user
+    /// really answered counts: not an automatic approval, a hook's answer, a cancel or a failed prompt.
+    pub(super) fn count_permission_prompt(
+        &self,
+        event: Option<&fuigo_workspace::permission::PermissionEvent>,
+        decision: &Decision,
+        access: &AccessKind,
+    ) {
+        let allowed = match decision {
+            Decision::Allow => true,
+            Decision::Reject(_) => false,
+            _ => return,
+        };
+        if self.memory.is_enabled()
+            && self.memory.dream_config.insights
+            && event.is_some_and(|e| {
+                e.user_prompted && e.prompt_outcome.as_deref().is_some_and(|o| o != "error")
+            })
+            && let Some(rule) = fuigo_workspace::permission::always_allow_rule(access)
+        {
+            self.signals_handle()
+                .record_permission_prompt(rule, allowed);
+        }
+    }
+
+    /// Write this session's friction signals beside its memory logs, for the next dream to read. They stay on this
+    /// machine. Best effort: a failure is logged.
+    async fn save_session_signals(&self, storage: &MemoryStorage, generation: (u64, u64)) {
+        let handle = self.signals_handle();
+        let Some(totals) = handle.snapshot().await else {
+            return;
+        };
+        let signals = crate::session::memory::dream_insights::Signals {
+            prompts: handle.take_permission_prompts().await,
+            cancels: totals.cancellation_count.into(),
+            tool_errors: totals.tool_failure_count.into(),
+        };
+        if let Err(error) = storage.with_generation(generation, || {
+            crate::session::memory::dream_insights::write_signals(
+                storage,
+                &self.session_info.id.0,
+                &signals,
+            )
+        }) {
+            tracing::warn!(
+                target: fuigo_telemetry::memory_log::TARGET,
+                %error,
+                "MEMORY_SIGNALS: could not be saved"
+            );
+        }
     }
 
     /// Reindex a single file and embed any new chunks.
@@ -403,11 +461,20 @@ impl SessionActor {
             Err(_) => return DreamAttempt::Skipped("existing memory could not be read"),
         };
 
-        let dream_msg = match build_dream_user_message_checked(
-            sessions_dir,
-            sessions,
-            existing_memory.as_deref(),
-        ) {
+        let insights = self.memory.dream_config.insights;
+        let input = if insights {
+            // Not the running session's signals: they are still growing.
+            let running = MemoryStorage::session_suffix(&self.session_info.id.0);
+            build_dream_user_message_with_signals(
+                sessions_dir,
+                sessions,
+                existing_memory.as_deref(),
+                Some(&running),
+            )
+        } else {
+            build_dream_user_message_checked(sessions_dir, sessions, existing_memory.as_deref())
+        };
+        let dream_msg = match input {
             Ok(msg) => msg,
             Err(reason) => {
                 tracing::info!(
@@ -449,10 +516,15 @@ impl SessionActor {
             }
         };
 
+        let (memory_part, insights_part) = if insights {
+            crate::session::memory::dream_insights::split_dream_response(&model_response)
+        } else {
+            (model_response.as_str(), None)
+        };
         let result = match storage.with_generation(generation, || {
             Ok(execute_dream(
                 storage,
-                &model_response,
+                memory_part,
                 sessions.len(),
                 existing_memory.as_deref().unwrap_or(""),
             ))
@@ -537,6 +609,33 @@ impl SessionActor {
             }
         };
 
+        // Only once the sources are recorded as processed: after a failure the same sessions come back, and would give
+        // the same suggestions twice. Insights never change the dream's own result.
+        if !marker_failed
+            && !matches!(result.status, DreamStatus::Failed(_))
+            && let Some(part) = insights_part
+        {
+            match storage.with_generation(generation, || {
+                crate::session::memory::dream_insights::save_insights(
+                    storage,
+                    part,
+                    &dream_msg,
+                    &check_suggested_rule,
+                )
+            }) {
+                Ok(added) => tracing::info!(
+                    target: fuigo_telemetry::memory_log::TARGET,
+                    added,
+                    "{log_prefix}: insights saved"
+                ),
+                Err(error) => tracing::warn!(
+                    target: fuigo_telemetry::memory_log::TARGET,
+                    %error,
+                    "{log_prefix}: insights could not be saved"
+                ),
+            }
+        }
+
         let dream_result_str = if marker_failed {
             "failed: success marker could not be saved; retry remains open".into()
         } else {
@@ -584,7 +683,9 @@ impl SessionActor {
         let request = ConversationRequest {
             purpose: fuigo_sampling_types::RequestPurpose::Memory,
             items: vec![
-                ConversationItem::system(crate::session::memory::dream::DREAM_SYSTEM_PROMPT),
+                ConversationItem::system(crate::session::memory::dream::dream_system_prompt(
+                    self.memory.dream_config.insights,
+                )),
                 ConversationItem::user(user_message),
             ],
             model: Some(model),
@@ -594,8 +695,11 @@ impl SessionActor {
             x_fuigo_agent_id: Some(fuigo_telemetry::id::agent_id()),
             ..Default::default()
         };
+        let chat = self.chat_state_handle.clone();
         let response = sampling_client
-            .conversation_collect(request)
+            .conversation_collect_with_usage(request, move |model, usage, cost| {
+                chat.record_model_call_usage(Some(model), usage, None, cost);
+            })
             .await
             .map_err(|e| {
                 crate::acp_error::internal_error(format!("dream model call failed: {e}"))
@@ -869,6 +973,13 @@ impl SessionActor {
             }
         };
 
+        // Also when nothing was worth a log: a routine session is where the repeated prompts are.
+        if self.memory.dream_config.insights
+            && let Some(storage) = self.memory.storage()
+        {
+            self.save_session_signals(&storage, flush_generation).await;
+        }
+
         tracing::info!(target: fuigo_telemetry::memory_log::TARGET, outcome = %outcome, "MEMORY_FLUSH: completed");
         let flush_outcome = if outcome.starts_with("written") {
             "written"
@@ -1052,6 +1163,28 @@ impl SessionActor {
     }
 }
 
+/// Whether a rule the dream suggests can be used, and if so whether it covers everything its tool does. Text that names
+/// no tool parses as a rule for any tool, which no suggestion may be.
+fn check_suggested_rule(rule: &str, action: &str) -> Option<bool> {
+    use fuigo_workspace::permission::types::{RuleAction, ToolFilter};
+    let action = match action {
+        "allow" => RuleAction::Allow,
+        "ask" => RuleAction::Ask,
+        "deny" => RuleAction::Deny,
+        _ => return None,
+    };
+    let parsed = fuigo_workspace::permission::rules::parse_permission_rule(rule, action).ok()?;
+    if parsed.tool == ToolFilter::Any {
+        return None;
+    }
+    Some(
+        parsed
+            .pattern
+            .as_deref()
+            .is_none_or(fuigo_workspace::permission::bash_glob_is_catchall),
+    )
+}
+
 /// Why a memory flush failed.
 ///
 /// Not only the `warn` record: the detail is formatted into `skipped: {detail}`, which becomes the
@@ -1063,6 +1196,145 @@ impl SessionActor {
 /// every `data` as an object -- so every failure told the user `memory flush failed` and nothing else.
 fn memory_flush_error_detail(err: &acp::Error) -> String {
     crate::sampling::error::acp_error_message(err)
+}
+
+#[cfg(test)]
+mod dream_usage_tests {
+    use super::super::support::create_test_actor;
+    use fuigo_sampling_types::ApiBackend;
+    use fuigo_test_support::{MockInferenceServer, ScriptedResponse, SseEvent, sse};
+    use serde_json::json;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    async fn dream(
+        backend: ApiBackend,
+        reply: ScriptedResponse,
+        succeeds: bool,
+    ) -> fuigo_chat_state::UsageLedger {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let server = MockInferenceServer::start().await.unwrap();
+                let path = match backend {
+                    ApiBackend::ChatCompletions => "/v1/chat/completions",
+                    ApiBackend::Responses => "/v1/responses",
+                    ApiBackend::Messages => "/v1/messages",
+                };
+                server.enqueue_response(path, reply);
+                let (gateway, _updates) = unbounded_channel();
+                let (persistence, _writes) = unbounded_channel();
+                let actor = create_test_actor(91, 256_000, 85, gateway, persistence).await;
+                let chat = &actor.chat_state_handle;
+                let mut config = chat.get_sampling_config().await.unwrap();
+                config.base_url = server.url();
+                config.api_backend = backend;
+                chat.update_sampling_config(config);
+                let mut creds = chat.get_credentials().await;
+                creds.api_key = Some("fixture".into());
+                chat.update_credentials(creds);
+
+                let result = actor.run_dream_model_call("summarize").await;
+                assert_eq!(result.is_ok(), succeeds, "{result:?}");
+                assert_eq!(server.request_count(), 1);
+                assert_eq!(chat.get_total_tokens().await, 91);
+                assert_eq!(chat.get_estimated_total_tokens().await, 91);
+                assert!(chat.get_last_turn_usage().await.is_none());
+                let ledger = chat.try_get_session_usage().await.unwrap();
+                let prompt = chat.try_get_prompt_usage().await.unwrap();
+                assert_eq!(
+                    prompt.as_ref(),
+                    (ledger.totals.model_calls > 0).then_some(&ledger)
+                );
+                ledger
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn dream_records_one_call_under_the_served_model_without_growing_context() {
+        let reply = ScriptedResponse::sse(sse::responses_api_script_exact("done", "served"));
+        let ledger = dream(ApiBackend::Responses, reply, true).await;
+        assert_eq!(ledger.totals.model_calls, 1);
+        let row = &ledger.by_model["served"];
+        assert_eq!((row.input_tokens, row.output_tokens), (10, 5));
+        assert_eq!(row.cost_usd_ticks, None);
+    }
+
+    #[tokio::test]
+    async fn dream_counts_a_failed_terminal_reply() {
+        let failed = json!({
+            "type": "response.failed", "sequence_number": 1,
+            "response": {
+                "id": "reply", "object": "response", "created_at": 1,
+                "status": "failed", "model": "served", "output": [],
+                "error": {"code": "server_error", "message": "failed"},
+                "usage": {
+                    "input_tokens": 9, "input_tokens_details": {"cached_tokens": 4},
+                    "output_tokens": 2, "output_tokens_details": {"reasoning_tokens": 1},
+                    "total_tokens": 11, "cost_in_usd_ticks": 29
+                }
+            }
+        });
+        let reply = ScriptedResponse::sse(vec![SseEvent::data(failed.to_string())]);
+        let ledger = dream(ApiBackend::Responses, reply, false).await;
+        assert_eq!(ledger.totals.model_calls, 1);
+        assert_eq!(ledger.by_model["served"].total_tokens(), 11);
+        assert_eq!(ledger.totals.cost_usd_ticks, Some(29));
+    }
+
+    #[tokio::test]
+    async fn dream_keeps_only_the_last_report_when_the_stream_fails() {
+        let mut events = sse::chat_completion_script_exact("partial", "served");
+        events.pop();
+        let report = json!({
+            "id": "reply", "object": "chat.completion.chunk", "created": 1,
+            "model": "served", "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4,
+                      "total_tokens": 14, "cost_in_usd_ticks": 37}
+        });
+        events.push(SseEvent::data(report.to_string()));
+        events.push(SseEvent::data(r#"{"error":{"message":"failed"}}"#));
+        let ledger = dream(
+            ApiBackend::ChatCompletions,
+            ScriptedResponse::sse(events),
+            false,
+        )
+        .await;
+        assert_eq!(ledger.totals.model_calls, 1);
+        assert_eq!(ledger.by_model["served"].total_tokens(), 14);
+        assert_eq!(ledger.totals.cost_usd_ticks, Some(37));
+    }
+
+    #[tokio::test]
+    async fn dream_keeps_usage_on_a_provider_error() {
+        let body = json!({
+            "error": {"message": "failed"}, "model": "served",
+            "usage": {"input_tokens": 8, "output_tokens": 2, "cache_read_input_tokens": 3,
+                      "cache_creation_input_tokens": 5}
+        });
+        let ledger = dream(
+            ApiBackend::Messages,
+            ScriptedResponse::json(500, body),
+            false,
+        )
+        .await;
+        assert_eq!(ledger.totals.model_calls, 1);
+        let row = &ledger.by_model["served"];
+        assert_eq!((row.input_tokens, row.output_tokens), (16, 2));
+        assert_eq!((row.cached_read_tokens, row.cache_creation_tokens), (3, 5));
+    }
+
+    #[tokio::test]
+    async fn dream_without_usage_records_nothing() {
+        let mut events = sse::chat_completion_script_exact("done", "served");
+        events.retain(|event| !event.data.contains("\"usage\""));
+        let ledger = dream(
+            ApiBackend::ChatCompletions,
+            ScriptedResponse::sse(events),
+            true,
+        )
+        .await;
+        assert_eq!(ledger, fuigo_chat_state::UsageLedger::default());
+    }
 }
 
 #[cfg(test)]

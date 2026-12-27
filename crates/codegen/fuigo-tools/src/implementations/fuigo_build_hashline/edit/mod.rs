@@ -322,7 +322,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
 
         let tool_call_id = ctx.call_id.as_str().to_owned();
         let (cwd, display_cwd, fs, scheme, hints_enabled, hint_deny_globs, notification_handle) = {
-            let res = resources.lock().await;
+            let mut res = resources.lock().await;
             let cwd = match ctx.extensions.get::<fuigo_tool_runtime::Cwd>() {
                 Some(dir) => dir.0.clone(),
                 None => res.require::<Cwd>()?.0.clone(),
@@ -349,7 +349,7 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                 scheme,
                 hints_enabled,
                 hint_deny_globs,
-                notification_handle,
+                res.file_edits_with(notification_handle),
             )
         };
 
@@ -392,6 +392,12 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                         let prior = crate::notification::types::PriorContent::from_read(
                             fs.read_file(&joined_path).await,
                         );
+                        if let Err(msg) = notification_handle.check_overwrite(&joined_path, &prior)
+                        {
+                            return Ok(crate::types::output::SearchReplaceOutput::InvalidInput(
+                                msg,
+                            ));
+                        }
                         let identity = match fs
                             .write_file_identity(&joined_path, content.as_bytes())
                             .await
@@ -507,6 +513,11 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
         let apply_result = apply::apply_edits(&old_content, &input.edits, &path, &*scheme);
 
         if let Some(ref new_content) = apply_result.new_content {
+            if matches!(input.edits.as_slice(), [HashlineOp::Write { .. }])
+                && let Err(msg) = notification_handle.check_text(&path, &old_content)
+            {
+                return Ok(crate::types::output::SearchReplaceOutput::InvalidInput(msg));
+            }
             match fs.write_file_identity(&path, new_content.as_bytes()).await {
                 // Reported as the other file tools report a write, so a rewind restores it.
                 Ok(identity) => notification_handle.send_file_written(FileWritten {

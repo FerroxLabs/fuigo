@@ -2,7 +2,7 @@
 
 use std::num::{NonZeroU64, NonZeroUsize};
 
-use fuigo_sampling_types::{ApiBackend, ContentPart, ConversationItem};
+use fuigo_sampling_types::{ApiBackend, ContentPart, ConversationItem, ToolSpec};
 
 /// Replaces an inline image evicted to keep the request body under the proxy's
 /// 50 MB limit. Phrased so the model treats the image as gone rather than
@@ -159,6 +159,23 @@ pub fn image_budget_limits(max_request_bytes: Option<NonZeroU64>) -> (usize, usi
         .unwrap_or(usize::MAX)
         .max(MIN_REQUEST_BYTES);
     (cap - TRIGGER_HEADROOM_BYTES, cap / 2)
+}
+
+/// [`image_budget_limits`] for a request that also carries `tools`: their serialized bytes travel in the same body,
+/// so they come off both marks. The main request and the status-line request share this, so they evict alike.
+pub fn request_image_limits(
+    max_request_bytes: Option<NonZeroU64>,
+    tools: &[ToolSpec],
+) -> (usize, usize) {
+    let tool_bytes: usize = tools
+        .iter()
+        .map(|tool| serde_json::to_vec(tool).map_or(0, |bytes| bytes.len() + 1))
+        .sum();
+    let (trigger_bytes, reclaim_target_bytes) = image_budget_limits(max_request_bytes);
+    (
+        trigger_bytes.saturating_sub(tool_bytes),
+        reclaim_target_bytes.saturating_sub(tool_bytes),
+    )
 }
 
 /// Applies the trigger and reclaim target derived from `max_request_bytes`.

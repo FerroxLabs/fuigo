@@ -866,7 +866,8 @@ async fn recording_a_large_untracked_file_does_not_read_it_into_memory() {
         file.set_len(600 << 20).unwrap();
         let before = peak_kb();
         record_start(&repo, &wt);
-        let grew = (peak_kb() - before) / 1024;
+        // The kernel only estimates VmHWM: a second reading can be slightly lower.
+        let grew = peak_kb().saturating_sub(before) / 1024;
         assert!(start_record_of(&wt)["files"]["data.bin"].is_array());
         assert!(
             grew < 200,
@@ -1155,7 +1156,8 @@ async fn saving_a_large_file_does_not_read_it_into_memory() {
         std::fs::write(wt.join("data.bin"), "small\n").unwrap();
         let before = peak_kb();
         let out = apply(&wt, mode).await;
-        let grew = (peak_kb() - before) / 1024;
+        // The kernel only estimates VmHWM: a second reading can be slightly lower.
+        let grew = peak_kb().saturating_sub(before) / 1024;
         assert!(grew < 200, "{mode:?}: a 600 MB file took {grew} MB");
         assert_eq!(out["status"], "success", "{out}");
         assert_eq!(read(&repo.join("data.bin")), "small\n", "{out}");

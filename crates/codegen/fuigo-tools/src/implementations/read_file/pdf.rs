@@ -2,10 +2,15 @@
 
 use std::fmt::Write as _;
 
-use base64::Engine as _;
-use base64::engine::general_purpose;
+mod fixture;
+mod process;
+mod worker;
+pub use fixture::make_test_pdf;
+use worker::Operation;
+#[doc(hidden)]
+pub use worker::dispatch_pdf_read;
 
-use crate::types::output::{FileContent, PdfPageImage, PdfPageImages, ReadFileOutput};
+use crate::types::output::{FileContent, ReadFileOutput};
 
 use super::metadata::{bytes_to_metadata, is_pdf_magic};
 
@@ -20,7 +25,7 @@ pub const PDF_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Maximum pages per read_file call when using explicit `pages` param.
 pub const PDF_MAX_PAGES_PER_READ: usize = 20;
 
-/// Shared async wrapper for document extraction (PDF, PPTX, etc.).
+/// Shared async wrapper for in-process document extraction.
 pub async fn run_document_extraction<F>(
     file_bytes: Vec<u8>,
     path: &std::path::Path,
@@ -89,9 +94,9 @@ pub(crate) async fn handle_pdf(
     pages: Option<String>,
     format: Option<&str>,
 ) -> Result<ReadFileOutput, fuigo_tool_runtime::ToolError> {
-    let extract_text = match format {
-        None | Some("image") => false,
-        Some("text") => true,
+    let op = match format {
+        None | Some("image") => Operation::Images(pages),
+        Some("text") => Operation::Text(pages),
         Some(other) => {
             return Ok(ReadFileOutput::FileReadError(format!(
                 "Invalid format '{}'. Supported values: 'image' (default), 'text'.",
@@ -100,22 +105,13 @@ pub(crate) async fn handle_pdf(
         }
     };
 
-    run_document_extraction(
-        file_bytes,
-        path,
-        "PDF",
-        MAX_PDF_BYTES,
-        PDF_PROCESS_TIMEOUT,
-        move |bytes| {
-            if extract_text {
-                extract_pdf_text(bytes, pages.as_deref())
-            } else {
-                let file_size = bytes.len();
-                render_pdf_pages(bytes, pages.as_deref(), file_size)
-            }
-        },
-    )
-    .await
+    let mut output = process::read(file_bytes, op)
+        .await
+        .unwrap_or_else(ReadFileOutput::FileReadError);
+    if let ReadFileOutput::FileContent(fc) = &mut output {
+        fc.absolute_path = path.to_path_buf();
+    }
+    Ok(output)
 }
 
 /// Parse a page range specification into sorted, deduplicated 0-based page indices.
@@ -151,6 +147,14 @@ pub fn parse_page_range(spec: &str, page_count: usize) -> Result<Vec<usize>, Str
                 ));
             }
             let end = end.min(page_count);
+            // Bound expansion even when validating a page count supplied by the child.
+            if end - start >= PDF_MAX_PAGES_PER_READ {
+                return Err(format!(
+                    "requested {} pages, maximum is {} per call",
+                    end - start + 1,
+                    PDF_MAX_PAGES_PER_READ
+                ));
+            }
             for p in start..=end {
                 pages.push(p - 1);
             }
@@ -182,100 +186,6 @@ pub fn parse_page_range(spec: &str, page_count: usize) -> Result<Vec<usize>, Str
     Ok(pages)
 }
 
-fn open_pdf_document(bytes: Vec<u8>) -> Result<(pdf_oxide::PdfDocument, usize), String> {
-    let doc = pdf_oxide::PdfDocument::from_bytes(bytes)
-        .map_err(|e| format!("Failed to open PDF: {e}"))?;
-
-    let page_count = doc
-        .page_count()
-        .map_err(|e| format!("Failed to read PDF page count: {e}"))?;
-
-    if page_count == 0 {
-        return Err("PDF has no pages".to_string());
-    }
-
-    Ok((doc, page_count))
-}
-
-fn open_pdf_and_resolve_pages(
-    bytes: Vec<u8>,
-    pages_spec: Option<&str>,
-) -> Result<(pdf_oxide::PdfDocument, usize, Vec<usize>), String> {
-    let (doc, page_count) = open_pdf_document(bytes)?;
-
-    let page_indices = match pages_spec {
-        Some(spec) => parse_page_range(spec, page_count)?,
-        None => {
-            if page_count > PDF_AUTO_READ_THRESHOLD {
-                return Err(format!(
-                    "PDF has {} pages which exceeds the {} page auto-read limit. \
-                     Use the `pages` parameter to specify which pages to read \
-                     (e.g. pages=\"1-5\"). Maximum {} pages per call.",
-                    page_count, PDF_AUTO_READ_THRESHOLD, PDF_MAX_PAGES_PER_READ
-                ));
-            }
-            (0..page_count).collect()
-        }
-    };
-
-    Ok((doc, page_count, page_indices))
-}
-
-pub(crate) fn render_pdf_pages(
-    bytes: Vec<u8>,
-    pages_spec: Option<&str>,
-    file_size: usize,
-) -> Result<ReadFileOutput, String> {
-    let (doc, page_count, page_indices) = open_pdf_and_resolve_pages(bytes, pages_spec)?;
-
-    let mut opts = pdf_oxide::rendering::RenderOptions::with_dpi(PDF_RENDER_DPI)
-        .as_jpeg(PDF_RENDER_JPEG_QUALITY);
-    opts.max_output_pixels = PDF_RENDER_MAX_PIXELS;
-
-    let (pages, missing_pages) = draw_pages(&page_indices, |page_idx| {
-        pdf_oxide::rendering::render_page(&doc, page_idx, &opts)
-            .map(|image| image.data)
-            .map_err(|e| e.to_string())
-    })?;
-
-    Ok(ReadFileOutput::PdfPageImages(PdfPageImages {
-        pages,
-        total_pages: page_count,
-        file_size,
-        missing_pages,
-    }))
-}
-
-/// Draws each page with `draw`. A page that cannot be drawn (an error, or no data) is listed as missing instead of
-/// coming out blank; only when no page at all could be drawn is that an error.
-fn draw_pages(
-    page_indices: &[usize],
-    mut draw: impl FnMut(usize) -> Result<Vec<u8>, String>,
-) -> Result<(Vec<PdfPageImage>, Vec<usize>), String> {
-    let mut pages = Vec::with_capacity(page_indices.len());
-    let mut missing = Vec::new();
-    let mut first_failure = None;
-    for &page_idx in page_indices {
-        match draw(page_idx) {
-            Ok(data) if !data.is_empty() => pages.push(PdfPageImage {
-                data: general_purpose::STANDARD.encode(&data),
-                mime_type: "image/jpeg".to_string(),
-                page_number: page_idx + 1,
-            }),
-            outcome => {
-                let why = outcome.err().unwrap_or_else(|| "no picture".to_string());
-                first_failure
-                    .get_or_insert(format!("Failed to render page {}: {why}", page_idx + 1));
-                missing.push(page_idx + 1);
-            }
-        }
-    }
-    match first_failure {
-        Some(failure) if pages.is_empty() => Err(failure),
-        _ => Ok((pages, missing)),
-    }
-}
-
 pub fn raw_text_to_file_content(text: String) -> ReadFileOutput {
     let total_lines = text.matches('\n').count() + 1;
     let mut content = String::new();
@@ -298,83 +208,27 @@ pub fn raw_text_to_file_content(text: String) -> ReadFileOutput {
     })
 }
 
-enum PageTextStyle {
-    FuigoBuild,
-    Cursor { total_pages: usize },
-}
-
-fn append_page_body(text: &mut String, doc: &pdf_oxide::PdfDocument, page_idx: usize) {
-    match doc.extract_text(page_idx) {
-        Ok(page_text) => text.push_str(&page_text),
-        Err(e) => {
-            writeln!(
-                text,
-                "[Failed to extract text from page {}: {e}]",
-                page_idx + 1
-            )
-            .ok();
-        }
-    }
-}
-
-fn extract_page_texts(
-    doc: &pdf_oxide::PdfDocument,
-    page_indices: &[usize],
-    style: PageTextStyle,
-) -> Result<String, String> {
-    let mut text = String::new();
-    for (i, &page_idx) in page_indices.iter().enumerate() {
-        if i > 0 {
-            text.push('\n');
-        }
-        match style {
-            PageTextStyle::FuigoBuild => {
-                writeln!(&mut text, "--- Page {} ---", page_idx + 1).ok();
-            }
-            PageTextStyle::Cursor { .. } => {}
-        }
-        append_page_body(&mut text, doc, page_idx);
-        if let PageTextStyle::Cursor { total_pages } = style {
-            text.push_str("\n\n");
-            let _ = writeln!(&mut text, "-- {} of {} --", page_idx + 1, total_pages);
-            if i + 1 < page_indices.len() {
-                text.push('\n');
-            }
-        }
-    }
-    Ok(text)
-}
-
-fn extract_pdf_plain_text(bytes: Vec<u8>, style: PageTextStyle) -> Result<String, String> {
-    let (doc, page_count) = open_pdf_document(bytes)?;
-    let page_indices: Vec<usize> = (0..page_count).collect();
-    let style = match style {
-        PageTextStyle::FuigoBuild => PageTextStyle::FuigoBuild,
-        PageTextStyle::Cursor { .. } => PageTextStyle::Cursor {
-            total_pages: page_count,
-        },
-    };
-    extract_page_texts(&doc, &page_indices, style)
-}
-
-/// Extract plain text from all PDF pages (no auto-read page limit).
-#[cfg(test)]
-pub(crate) fn extract_pdf_plain_text_all(bytes: Vec<u8>) -> Result<String, String> {
-    extract_pdf_plain_text(bytes, PageTextStyle::FuigoBuild)
-}
-
 /// Plain text from all PDF pages in the `Read` format.
 pub fn extract_pdf_plain_text_cursor(bytes: Vec<u8>) -> Result<String, String> {
-    extract_pdf_plain_text(bytes, PageTextStyle::Cursor { total_pages: 0 })
+    // A caller may already be inside a runtime, including a single-threaded one.
+    std::thread::Builder::new()
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(pdf_cursor_text(bytes))
+        })
+        .map_err(|e| format!("Could not start the PDF helper: {e}"))?
+        .join()
+        .map_err(|_| "PDF helper failed".to_owned())?
 }
 
-pub(crate) fn extract_pdf_text(
-    bytes: Vec<u8>,
-    pages_spec: Option<&str>,
-) -> Result<ReadFileOutput, String> {
-    let (doc, _page_count, page_indices) = open_pdf_and_resolve_pages(bytes, pages_spec)?;
-    let text = extract_page_texts(&doc, &page_indices, PageTextStyle::FuigoBuild)?;
-    Ok(raw_text_to_file_content(text))
+pub(crate) async fn pdf_cursor_text(bytes: Vec<u8>) -> Result<String, String> {
+    match process::read(bytes, Operation::All).await? {
+        ReadFileOutput::FileContent(fc) => Ok(fc.raw_output),
+        _ => Err("Invalid PDF text reply".into()),
+    }
 }
 
 /// Three-tier PDF detection: infer metadata, magic bytes, or extension.
@@ -384,88 +238,18 @@ pub fn is_pdf_file(file_bytes: &[u8], extension: &str) -> bool {
         || extension == "pdf"
 }
 
-/// Minimal multi-page PDF fixture for unit tests.
-pub fn make_test_pdf(page_texts: &[&str]) -> Vec<u8> {
-    let mut pdf = Vec::new();
-    pdf.extend_from_slice(b"%PDF-1.4\n");
-
-    let mut offsets = Vec::new();
-
-    offsets.push(pdf.len());
-    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-
-    let page_count = page_texts.len();
-    let kids: Vec<String> = (0..page_count)
-        .map(|i| format!("{} 0 R", 3 + i * 3))
-        .collect();
-    offsets.push(pdf.len());
-    let pages_obj = format!(
-        "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
-        kids.join(" "),
-        page_count
-    );
-    pdf.extend_from_slice(pages_obj.as_bytes());
-
-    for (i, text) in page_texts.iter().enumerate() {
-        let page_obj = 3 + i * 3;
-        let content_obj = 4 + i * 3;
-        let font_obj = 5 + i * 3;
-
-        let stream_content = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
-        let stream_len = stream_content.len();
-
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(
-            format!(
-                "{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
-                 /Contents {content_obj} 0 R /Resources << /Font << /F1 {font_obj} 0 R >> >> >>\nendobj\n"
-            )
-            .as_bytes(),
-        );
-
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(
-            format!(
-                "{content_obj} 0 obj\n<< /Length {stream_len} >>\nstream\n{stream_content}\nendstream\nendobj\n"
-            )
-            .as_bytes(),
-        );
-
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(
-            format!(
-                "{font_obj} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
-            )
-            .as_bytes(),
-        );
-    }
-
-    let xref_offset = pdf.len();
-    let total_objects = 2 + page_count * 3 + 1;
-    pdf.extend_from_slice(format!("xref\n0 {total_objects}\n").as_bytes());
-    pdf.extend_from_slice(b"0000000000 65535 f \n");
-    for offset in &offsets {
-        pdf.extend_from_slice(format!("{:010} 00000 n \n", offset).as_bytes());
-    }
-
-    pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-            total_objects, xref_offset
-        )
-        .as_bytes(),
-    );
-
-    pdf
-}
-
 #[allow(
     clippy::disallowed_methods,
     reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
 )]
 #[cfg(test)]
 mod tests {
+    use super::worker::{
+        draw_pages, extract_pdf_plain_text_all, extract_pdf_text, render_pdf_pages,
+    };
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose;
 
     #[test]
     fn extract_pdf_plain_text_all_reads_every_page() {
@@ -610,29 +394,5 @@ mod tests {
         let pixels = u64::from(img.width()) * u64::from(img.height());
         assert!(pixels <= PDF_RENDER_MAX_PIXELS + 10_000, "{pixels} pixels");
         assert!(pixels > PDF_RENDER_MAX_PIXELS / 2, "{pixels} pixels");
-    }
-
-    #[tokio::test]
-    async fn a_timed_out_pdf_says_what_to_try_instead() {
-        let out = run_document_extraction(
-            Vec::new(),
-            std::path::Path::new("slow.pdf"),
-            "PDF",
-            MAX_PDF_BYTES,
-            std::time::Duration::from_millis(10),
-            |_| {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                Err("late".to_string())
-            },
-        )
-        .await
-        .unwrap();
-        let ReadFileOutput::FileReadError(msg) = out else {
-            panic!("expected an error");
-        };
-        assert!(
-            msg.contains("timed out") && msg.contains("format='text'"),
-            "{msg}"
-        );
     }
 }

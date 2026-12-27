@@ -336,7 +336,9 @@ fn map_sampling_err_to_acp_inner(err: SamplingError) -> acp::Error {
                 kind,
             ))
         }
-        SamplingError::MaxTokensTruncation => {
+        SamplingError::ChatgptRouteClosed(_)
+        | SamplingError::ChatgptSignInRefused(_)
+        | SamplingError::MaxTokensTruncation => {
             acp::Error::internal_error().data(terminal_error_data(err.to_string(), None, kind))
         }
         SamplingError::IdleTimeout { elapsed_secs } => {
@@ -431,6 +433,10 @@ pub(crate) fn terminal_error_data(
 ) -> serde_json::Value {
     let mut data = error_data_with_status(message, http_status);
     data[ERROR_KIND_DATA_KEY] = serde_json::json!(kind.as_str());
+    if kind == SamplingErrorKind::ChatgptRouteClosed {
+        data["subscription_route_closed"] = true.into();
+        data["subscription_provider"] = "chatgpt".into();
+    }
     data["upstream"] = serde_json::json!(fuigo_sampling_types::error::UpstreamError {
         http_status,
         ..Default::default()
@@ -756,6 +762,8 @@ mod tests {
         use SamplingErrorKind as K;
         let all = [
             K::Auth,
+            K::ChatgptRouteClosed,
+            K::ChatgptSignInRefused,
             K::Http,
             K::Api,
             K::Serialization,
@@ -770,6 +778,8 @@ mod tests {
             // Exhaustive: a new kind refuses to compile until it is listed above
             match kind {
                 K::Auth
+                | K::ChatgptRouteClosed
+                | K::ChatgptSignInRefused
                 | K::Http
                 | K::Api
                 | K::Serialization

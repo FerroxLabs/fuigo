@@ -215,7 +215,7 @@ impl fuigo_tool_runtime::Tool for HashlineReadTool {
                 // on full-file context (chunk fingerprints span multiple
                 // lines), so we need complete content even for windowed reads.
                 let (full_content, scheme, max_lines) = {
-                    let res = resources.lock().await;
+                    let mut res = resources.lock().await;
                     let params = res
                         .get::<Params<HashlineSchemeParams>>()
                         .cloned()
@@ -233,7 +233,11 @@ impl fuigo_tool_runtime::Tool for HashlineReadTool {
                         )
                         .await
                         {
-                            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                            Ok(bytes) => {
+                                res.file_versions()
+                                    .remember(&fc.absolute_path, blake3::hash(&bytes));
+                                String::from_utf8_lossy(&bytes).into_owned()
+                            }
                             Err(_) => fc.raw_output.clone(),
                         };
                     let ml = res

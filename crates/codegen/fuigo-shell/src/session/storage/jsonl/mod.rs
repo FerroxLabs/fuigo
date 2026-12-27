@@ -1837,6 +1837,7 @@ impl JsonlStorageAdapter {
         info: &Info,
         model_id: acp::ModelId,
         workflow_child: Option<crate::session::persistence::WorkflowChild>,
+        model_pinned: bool,
     ) -> io::Result<Summary> {
         use crate::session::persistence::{Activation, check_activation};
         self.create_session_dir_owner_only(info)?;
@@ -1868,6 +1869,7 @@ impl JsonlStorageAdapter {
         } else {
             tracing::info!("Creating new session in JSONL");
             let mut summary = Summary::new(info, model_id)?;
+            summary.model_pinned = model_pinned;
             summary.workflow_child = workflow_child;
             summary.session_tool_policy = crate::session::tool_policy::ToolPolicy::Fresh;
             let (profile, explicit) = fuigo_sandbox::session_profile_stamp();
@@ -1895,7 +1897,7 @@ impl StorageAdapter for JsonlStorageAdapter {
         self.owner(info)
     }
     async fn init_session(&self, info: &Info, model_id: acp::ModelId) -> io::Result<Summary> {
-        self.init_session_for(info, model_id, None).await
+        self.init_session_for(info, model_id, None, false).await
     }
     async fn update_session_title(&self, info: &Info, session_title: String) -> io::Result<()> {
         self.apply_summary_patch(

@@ -2503,6 +2503,13 @@ mod context_window_switch_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/disk_full_tests.rs"]
 mod disk_full_tests;
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
+)]
+#[cfg(test)]
+#[path = "acp_session_tests/dream_insights_tests.rs"]
+mod dream_insights_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/empty_response_retry_status_tests.rs"]
 mod empty_response_retry_status_tests;

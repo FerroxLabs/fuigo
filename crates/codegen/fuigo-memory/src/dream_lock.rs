@@ -84,6 +84,15 @@ impl DreamGuard {
     }
 }
 
+/// The source hashes recorded by successful consolidations, by source name.
+pub(crate) fn processed_sources(sessions_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    sessions_dir
+        .parent()
+        .and_then(|p| fs::read_to_string(p.join(".dream-consolidated")).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 /// Returns sorted file stems of `.md` files in `sessions_dir` modified after `since`, excluding the current session (`exclude_sid8`).
 pub fn sessions_since(
     sessions_dir: &Path,
@@ -96,11 +105,7 @@ pub fn sessions_since(
         Err(e) => return Err(e),
     };
 
-    let marker = sessions_dir.parent().map(|p| p.join(".dream-consolidated"));
-    let processed: std::collections::BTreeMap<String, String> = marker
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let processed = processed_sources(sessions_dir);
     let mut result = Vec::new();
     for entry in entries {
         let entry = entry?;

@@ -84,6 +84,7 @@ pub const OWN_PROCESS_KEYS: &[&str] = &[
     "FUIGO_AUTH_PATH",
     // Redirects every subscription store, whatever home the test gives it.
     "FUIGO_SUBSCRIPTIONS_PATH",
+    "FUIGO_CHATGPT_PLAN",
     "HOME",
     "USERPROFILE",
     "FUIGO_CLI_CHAT_PROXY_BASE_URL",

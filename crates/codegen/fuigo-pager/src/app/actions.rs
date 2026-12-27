@@ -799,6 +799,7 @@ pub enum Action {
     CancelPicker,
     /// Start the browser sign-in for a ChatGPT or Grok subscription.
     SignInSubscription(fuigo_shell::auth::subscription::SubscriptionProvider),
+    SignInPlan(usize),
     /// Abandon a sign-in in progress and return to the picker.
     CancelSignIn,
     /// Remove a signed-in subscription from this machine (`/login`). Tokens are deleted locally, not revoked.
@@ -1203,13 +1204,10 @@ pub struct SharedQueueTarget {
 }
 /// Persist-and-notify behavior for [`Effect::PersistPermissionMode`].
 ///
-/// Both variants write to `~/.fuigo/config.toml` and route ACP
-/// `fuigo/yolo_mode_changed` notifications.
-/// The ACP notification is gated on disk-write success when `WithRollback` is used.
+/// A loosening reaches the session before the default is saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionModePersist {
-    /// Typed-setter path: on disk-write failure, revert in-memory state to the prior canonical (`&'static str`).
-    /// ACP notification is suppressed on failure so the agent never sees the optimistic value.
+    /// Typed setter with the prior tab mode for rollback on refusal.
     /// The soft-default latch is NOT restored; a failed persist leaves the mode user-claimed until restart, matching the cycle path.
     WithRollback(&'static str),
     /// Cycle-mode path: no clean single-field rollback.
@@ -1248,12 +1246,14 @@ impl PermissionModeSnapshot {
         }
     }
 }
-/// Every way a permission mode save can end. Only `Saved` (saved as the default and sent to the session)
-/// confirms the change; each other result goes back to the last confirmed state.
+/// Every way a permission mode save can end.
 #[derive(Debug)]
 pub enum PermissionModeResult {
     Saved {
         value: &'static str,
+    },
+    SessionOnly {
+        error: crate::config_write_queue::WriteFailure,
     },
     Refused {
         session_id: acp::SessionId,
@@ -1327,10 +1327,12 @@ impl PermissionModeResult {
                     error,
                 }
             }
-            Self::BestEffortSaveFailed { error } => TaskResult::SettingPersistFailedBestEffort {
-                key: "permission_mode",
-                error,
-            },
+            Self::SessionOnly { error } | Self::BestEffortSaveFailed { error } => {
+                TaskResult::SettingPersistFailedBestEffort {
+                    key: "permission_mode",
+                    error,
+                }
+            }
             // Settled in the resolved arm and never forwarded; nothing was saved, so nothing to show.
             Self::Superseded => TaskResult::SettingPersisted {
                 key: "permission_mode",
@@ -2452,6 +2454,7 @@ pub enum Effect {
     /// the model list and authenticate. Aborting the task cancels the attempt.
     SubscriptionSignIn {
         request_seq: u64,
+        account: Option<usize>,
         provider: fuigo_shell::auth::subscription::SubscriptionProvider,
     },
     /// Sign in with Flux Router in the browser; the URL is published for [`Effect::PollSubscriptionUrl`].

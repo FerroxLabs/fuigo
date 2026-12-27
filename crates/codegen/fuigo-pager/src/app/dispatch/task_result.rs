@@ -1256,6 +1256,14 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         TaskResult::SubscriptionSignedOut { provider, error } => {
             app.refresh_sign_in_status();
             app.sign_in_notice = Some(match error {
+                None if provider == fuigo_shell::auth::subscription::SubscriptionProvider::Plan => {
+                    "Signed out of ChatGPT plan.".into()
+                }
+                Some(e)
+                    if provider == fuigo_shell::auth::subscription::SubscriptionProvider::Plan =>
+                {
+                    e
+                }
                 None => format!(
                     "Signed out of {}. Its tokens were removed from this machine; they were not revoked at the provider.",
                     provider.label()
@@ -1271,6 +1279,14 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             } = &app.auth_state
                 && *current_seq == request_seq
             {
+                if matches!(
+                    app.subscription_signin,
+                    crate::app::app_view::SignInKind::Subscription(
+                        fuigo_shell::auth::subscription::SubscriptionProvider::Plan
+                    )
+                ) {
+                    app.refresh_sign_in_status();
+                }
                 app.set_auth_state(AuthState::Pending { error: Some(error) });
                 app.auth_code_input.reset();
             }
@@ -2244,20 +2260,17 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         } => {
             use crate::app::actions::PermissionModeResult as R;
             crate::app::actions::ModeSaves::lock(&app.confirmed_modes.saves()).settle(request);
-            // R-140 ("loosen waits, tighten instant"): a loosened part (tab or window default) is not applied yet; a
-            // tightened tab already is. one classification over every result, with no wildcard, keyed on the
-            // tab. Only a change saved and told to the session confirms. A tab that waited has nothing to undo; a tab
-            // that tightened stays tighter (with a warning) when the save or the send failed, and goes back to the last
-            // confirmed state when the change was refused or the leader is out of date (the session never changed).
-            enum Settle {
-                Confirm,
+            // The session and window can confirm independently when a default write fails.
+            enum Settle<'a> {
+                Confirm(Option<&'a str>),
                 Abandon(Option<String>),
                 KeepTighter(String),
                 RollBack,
                 Superseded,
             }
             let settle = match (&result, tab_waits) {
-                (R::Saved { .. }, _) => Settle::Confirm,
+                (R::Saved { .. }, _) => Settle::Confirm(None),
+                (R::SessionOnly { error }, _) => Settle::Confirm(Some(&error.message)),
                 // A later change on the tab was asked first; this one did nothing, so says nothing.
                 (R::Superseded, _) => Settle::Superseded,
                 (R::SaveFailed { error, .. }, true) => {
@@ -2285,11 +2298,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             let mut effects = vec![];
             let mut forward = matches!(result, R::Saved { .. });
             match settle {
-                Settle::Confirm => {
+                Settle::Confirm(save_error) => {
                     // A superseded loosening applies nothing and confirms nothing.
                     let window = if loosening {
-                        let (window, settle_effects) =
-                            super::modes::apply_confirmed_loosening(app, tab, request, canonical);
+                        let (window, settle_effects) = super::modes::apply_confirmed_loosening(
+                            app, tab, request, canonical, save_error,
+                        );
                         effects = settle_effects;
                         window
                     } else {
@@ -2355,7 +2369,10 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             if forward {
                 effects.extend(dispatch_task_result(result.into_task_result(), app));
-            } else if let R::SaveFailed { error, .. } | R::NotNotified { error, .. } = result {
+            } else if let R::SaveFailed { error, .. }
+            | R::NotNotified { error, .. }
+            | R::SessionOnly { error } = result
+            {
                 error.acknowledge();
             }
             effects

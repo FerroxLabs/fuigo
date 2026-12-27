@@ -15,6 +15,8 @@ pub trait ModelDispatchGate: Send + Sync {
 /// Shared handle to a session's dispatch veto.
 pub type SharedModelDispatchGate = std::sync::Arc<dyn ModelDispatchGate>;
 
+type UsageRecorder = std::sync::Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
+
 /// A minimal, purpose-built HTTP client for calling the Responses API
 /// with web search capability.
 #[derive(Clone)]
@@ -39,6 +41,7 @@ pub struct WebSearchClient {
     attribution_callback: Option<SharedAttributionCallback>,
     /// The session's veto; `None` for callers outside a session.
     dispatch_gate: Option<SharedModelDispatchGate>,
+    usage_recorder: Option<UsageRecorder>,
 }
 impl WebSearchClient {
     /// Create a new web search client from `WebSearchConfig::Enabled`.
@@ -111,6 +114,7 @@ impl WebSearchClient {
             configured_api_key,
             attribution_callback: None,
             dispatch_gate: None,
+            usage_recorder: None,
         })
     }
     /// Resolve the effective domain filters for a request.
@@ -215,6 +219,23 @@ impl WebSearchClient {
         self.dispatch_gate = gate;
         self
     }
+    pub fn set_usage_recorder(&mut self, recorder: UsageRecorder) {
+        self.usage_recorder = Some(recorder);
+    }
+    // Even an error or an unusable search result can carry a provider bill.
+    fn read_reply(&self, bytes: &[u8]) -> Result<serde_json::Value, serde_json::Error> {
+        let reply: serde_json::Value = serde_json::from_slice(bytes)?;
+        if let Some(record) = &self.usage_recorder
+            && let Some(usage) = reply.get("usage")
+        {
+            let model = reply["model"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&self.model);
+            record(model, usage);
+        }
+        Ok(reply)
+    }
     /// Called immediately before the request is sent, after the credential await.
     fn check_open_before_send(&self) -> Result<(), fuigo_tool_runtime::ToolError> {
         match &self.dispatch_gate {
@@ -285,12 +306,27 @@ impl WebSearchClient {
                     .await
                     .map_err(|e| exec_err(format!("HTTP request failed: {e}")))?;
                 let status = response.status();
+                if status.is_success() {
+                    let bytes = response
+                        .bytes()
+                        .await
+                        .map_err(|e| exec_err(format!("Failed to read response body: {e}")))?;
+                    return self
+                        .read_reply(&bytes)
+                        .and_then(parse_response)
+                        .map_err(|e| exec_err(format!("Failed to parse response: {e}")));
+                }
                 if status == reqwest::StatusCode::UNAUTHORIZED {
                     self.record_401_attribution(Some(&sent_bearer));
-                    let body = response
-                        .text()
-                        .await
-                        .unwrap_or_else(|_| "Failed to read error body".to_string());
+                }
+                let busy = matches!(status.as_u16(), 429 | 503) && retries < MAX_BUSY_RETRIES;
+                let wait = busy.then(|| busy_wait(response.headers(), retries));
+                let body = response
+                    .text()
+                    .await
+                    .unwrap_or_else(|_| "Failed to read error body".to_string());
+                let _ = self.read_reply(body.as_bytes());
+                if status == reqwest::StatusCode::UNAUTHORIZED {
                     return Err(fuigo_tool_runtime::ToolError::unauthorized(format!(
                         "Responses API returned 401 Unauthorized: {body}"
                     ))
@@ -299,20 +335,6 @@ impl WebSearchClient {
                         "status": 401,
                     })));
                 }
-                if status.is_success() {
-                    let bytes = response
-                        .bytes()
-                        .await
-                        .map_err(|e| exec_err(format!("Failed to read response body: {e}")))?;
-                    return parse_response(&bytes)
-                        .map_err(|e| exec_err(format!("Failed to parse response: {e}")));
-                }
-                let busy = matches!(status.as_u16(), 429 | 503) && retries < MAX_BUSY_RETRIES;
-                let wait = busy.then(|| busy_wait(response.headers(), retries));
-                let body = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| "Failed to read error body".to_string());
                 match wait {
                     Some(wait) => wait,
                     None => {
@@ -375,8 +397,7 @@ fn busy_wait(headers: &reqwest::header::HeaderMap, retries: u32) -> std::time::D
 }
 /// Parse a reply. A search entry some hosts send without an `action` gets an empty search one, which the typed
 /// response requires; nothing else about the entry changes.
-fn parse_response(bytes: &[u8]) -> Result<rs::Response, serde_json::Error> {
-    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+fn parse_response(mut value: serde_json::Value) -> Result<rs::Response, serde_json::Error> {
     if let Some(output) = value.get_mut("output").and_then(|o| o.as_array_mut()) {
         for item in output {
             if item.get("type").and_then(|t| t.as_str()) == Some("web_search_call")

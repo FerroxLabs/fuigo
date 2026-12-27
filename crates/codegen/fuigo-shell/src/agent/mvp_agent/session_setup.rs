@@ -637,7 +637,10 @@ impl MvpAgent {
         let mut unlisted_model: Option<String> = None;
         let session_initial_model = chat_initial_model(is_chat_kind, custom_model_id);
         let build_custom_model_id = if is_chat_kind { None } else { custom_model_id };
-        let campaign_nudge = if is_chat_kind {
+        let leader_default = self.leader_mode && arguments.meta.as_ref()
+            .is_some_and(|meta| meta.contains_key(crate::leader::protocol::LEADER_DEFAULT_MODEL_KEY));
+        let client_named = build_custom_model_id.is_some() && !leader_default;
+        let campaign_nudge = if is_chat_kind || client_named {
             None
         } else {
             crate::util::config::campaign_driven_models_default().filter(|c| {
@@ -675,9 +678,11 @@ impl MvpAgent {
                 Ok(_) => {
                     tracing::warn!(
                         requested_model = custom_model,
-                        "Requested model not allowed by allowed_models; falling back to current default model"
+                        "Requested model not allowed by allowed_models"
                     );
-                    if !campaign_nudged {
+                    if client_named {
+                        unlisted_model = Some(custom_model.to_string());
+                    } else if !campaign_nudged {
                         disallowed_custom = Some(custom_model.to_string());
                     }
                     None
@@ -685,8 +690,7 @@ impl MvpAgent {
                 Err(_) => {
                     tracing::warn!(
                         requested_model = custom_model,
-                        fallback_model = %self.models_manager.current_model_id().0,
-                        "Requested model not found, falling back to current default model"
+                        "Requested model not found in the current list"
                     );
                     if !campaign_nudged {
                         unlisted_model = Some(custom_model.to_string());
@@ -784,6 +788,7 @@ impl MvpAgent {
                 unlisted_model
                     .as_ref()
                     .map_or(model_id, |model| acp::ModelId::new(model.clone())),
+                client_named,
                 crate::session::persistence::SessionDeps {
                     sampling_client: summary_client,
                     storage_mode: self.storage_mode.get(),
@@ -815,14 +820,18 @@ impl MvpAgent {
             fs_write: client_fs_write,
         } = self.resolve_client_caps(arguments.meta.as_ref(), init);
         // Before the spawn, which saves the session's model unless it stands in.
-        self.set_stands_in(&session_id, unlisted_model.is_some());
+        if client_named && let Some(id) = custom_model_id {
+            self.require_session_model(&session_id, &acp::ModelId::new(id));
+        } else {
+            self.set_stands_in(&session_id, unlisted_model.is_some());
+        }
         let start_pick = unlisted_model.map(|model| {
             self.register_model_pick(
                 &session_id,
                 &acp::ModelId::new(model),
                 // The session outlives the client that started it, and so does its model.
                 None,
-                custom_model_id.is_some(),
+                client_named,
             )
         });
         let spawn_res = {
@@ -931,10 +940,6 @@ impl MvpAgent {
             });
             match switched {
                 Ok(_) => {
-                    // The client named this model (a campaign default is not the user's pick).
-                    if !campaign_nudged {
-                        self.pin_session_model(&session_id).await;
-                    }
                     tracing::debug!(session_id = %session_id.0, "new_session: set_session_model")
                 }
                 Err(err) => {
@@ -1637,7 +1642,11 @@ impl MvpAgent {
             {
                 saved_pick = Some(self.register_saved_pick(&session_id, &summary));
             }
-            self.set_stands_in(&session_id, saved_pick.is_some());
+            if summary.model_pinned && saved_pick.is_none() {
+                self.require_session_model(&session_id, &summary.current_model_id);
+            } else {
+                self.set_stands_in(&session_id, saved_pick.is_some());
+            }
             let profile_model = self.spawn_and_register_session(
                 init,
                 SessionSpawnOptions {
@@ -2409,7 +2418,10 @@ impl MvpAgent {
         session_id: &acp::SessionId,
         summary: &crate::session::persistence::Summary,
     ) -> Rc<ModelPick> {
-        self.register_model_pick(session_id, &summary.current_model_id, None, false)
+        if summary.model_pinned {
+            self.require_session_model(session_id, &summary.current_model_id);
+        }
+        self.register_model_pick(session_id, &summary.current_model_id, None, summary.model_pinned)
     }
     /// Whether a saved session's model is not in the catalog while a list that may name it is missing, or while no list
     /// is coming at all (a pinned model then blocks the prompts).
@@ -2439,7 +2451,26 @@ impl MvpAgent {
         let persisted_model = summary.current_model_id.clone();
         let models = self.models_manager.models();
         let available = self.models_manager.available();
-        self.session_registry.take_unavailable_model(&session_id);
+        if summary.model_pinned {
+            self.require_session_model(&session_id, &persisted_model);
+            // Saved as an effort's own id, with that effort: its model is all there. Otherwise only once the lists had their time.
+            let wanted = match self.models_manager.effort_variant(&persisted_model.0) {
+                Some((parent, effort)) if pick.is_some() || summary.reasoning_effort == Some(effort) => parent,
+                _ => persisted_model.clone(),
+            };
+            if let Err(error) = self.usable_model(&wanted) {
+                if let Some(handle) = self.resident_handle(&session_id) {
+                    handle.context_window_selection.store(
+                        summary.context_window.map_or(0, std::num::NonZeroU64::get),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                return Err(error);
+            }
+        } else {
+            self.pinned_model_sessions.borrow_mut().remove(&session_id);
+            self.session_registry.take_unavailable_model(&session_id);
+        }
         let resolved_catalog_key = resolve_catalog_key(&models, &persisted_model);
         tracing::debug!(
             session_id = %session_id.0,
@@ -2450,13 +2481,13 @@ impl MvpAgent {
             available_keys = ?available.keys().take(10).collect::<Vec<_>>(),
             "load_session: restoring persisted model (debug)"
         );
-        // A pinned model that left the catalog is kept and blocks prompts; never a fallback, never an unpin.
-        let mut left_pinned = false;
         // An unpinned session moved off its saved model at load had an automatic switch.
         let mut fell_back = false;
         // A list that could not be loaded removed nothing: the saved model stays saved, for the next load.
         // Also a load of a session already on it (no pick): it is not moved off.
-        let fallback = if self.saved_model_is_pending(summary) {
+        let fallback = if summary.model_pinned {
+            Fallback::Keep(persisted_model.clone())
+        } else if self.saved_model_is_pending(summary) {
             Fallback::Unverified
         } else {
             crate::agent::models::fallback_for_unavailable(&persisted_model, &models, &available)
@@ -2466,17 +2497,6 @@ impl MvpAgent {
                 .set(!matches!(fallback, Fallback::Keep(_) | Fallback::Unverified));
         }
         let model_id = match fallback {
-            Fallback::SameFamily(_) | Fallback::Blocked(_) if summary.model_pinned => {
-                tracing::warn!(
-                    session_id = %session_id.0,
-                    persisted = %persisted_model.0,
-                    "Pinned model no longer available — keeping the pin and blocking prompts for this session"
-                );
-                self.session_registry
-                    .set_unavailable_model(&session_id, persisted_model.clone());
-                left_pinned = true;
-                persisted_model.clone()
-            }
             // Only an effort of another model sends this name: the switch needs the name for the effort.
             Fallback::Keep(_) if self.models_manager.effort_variant(&persisted_model.0).is_some() => {
                 persisted_model
@@ -2568,27 +2588,6 @@ impl MvpAgent {
             final_model_id = %model_id.0,
             "load_session: resolved final model_id for set_session_model"
         );
-        // The user's pin survives resume, unless the load had to leave the pinned model.
-        let pin_kept = summary.model_pinned
-            && (model_id == summary.current_model_id || resolved_catalog_key.as_ref() == Some(&model_id));
-        self.pinned_model_sessions.borrow_mut().remove(&session_id);
-        if pin_kept {
-            self.pinned_model_sessions
-                .borrow_mut()
-                .insert(session_id.clone());
-        } else if summary.model_pinned {
-            self.persist_model_pin(&session_id, false).await;
-        }
-        if left_pinned {
-            // Keep the saved window selection, so the restore when the model returns has it.
-            if let Some(handle) = self.resident_handle(&session_id) {
-                handle.context_window_selection.store(
-                    summary.context_window.map_or(0, std::num::NonZeroU64::get),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            }
-            return Ok(acp::SetSessionModelResponse::new());
-        }
         let auto_window = summary.auto_window || fell_back;
         {
             let _timer = crate::instrumentation_timer!("session.restore_model");
@@ -2872,6 +2871,19 @@ impl MvpAgent {
                 ?error,
                 "could not record the model pin in the session summary"
             );
+        }
+    }
+
+    fn require_session_model(&self, id: &acp::SessionId, model: &acp::ModelId) {
+        self.pinned_model_sessions.borrow_mut().insert(id.clone());
+        self.set_stands_in(id, true);
+        self.session_registry.set_unavailable_model(id, model.clone());
+    }
+
+    pub(crate) fn model_selected(&self, id: &acp::SessionId, model: &acp::ModelId) {
+        self.set_stands_in(id, false);
+        if self.session_model_pinned(id) && self.session_registry.unavailable_model(id).as_ref() == Some(model) {
+            self.session_registry.take_unavailable_model(id);
         }
     }
 

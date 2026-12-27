@@ -226,6 +226,7 @@ pub const FUIGO_HOME_PROTECTED_NAMES: &[&str] = &[
     "pager.toml",
     fuigo_config::REMOTE_PAIRING_DIR,
     fuigo_config::REMOTE_AUTH_DIR,
+    "subscriptions",
 ];
 
 /// Home-relative files that run or reconfigure code on the next login, build, install or editor

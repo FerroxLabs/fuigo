@@ -54,7 +54,7 @@ pub(super) fn open_usage_info_modal(
         return vec![];
     };
     let usage_visible = app.usage_visible;
-    let redirect_url = app.usage_billing_redirect_url.clone();
+    let mut redirect_url = app.usage_billing_redirect_url.clone();
     let tier = app.subscription_tier.clone();
     let show_resolved_model = app.show_resolved_model;
     let Some(agent) = app.agents.get_mut(&id) else {
@@ -67,6 +67,9 @@ pub(super) fn open_usage_info_modal(
         return vec![];
     }
 
+    if agent.session.models.current_route_label().as_deref() == Some("ChatGPT plan") {
+        redirect_url = Some("https://chatgpt.com/settings/usage".into());
+    }
     let billing_reachable = usage_visible && !agent.chat_kind && redirect_url.is_none();
     let nonce = next_usage_fetch_nonce();
     let mut state = UsageInfoModalState::new(

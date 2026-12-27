@@ -3212,6 +3212,7 @@ mod tests {
         for directory in [
             fuigo_config::REMOTE_PAIRING_DIR,
             fuigo_config::REMOTE_AUTH_DIR,
+            "subscriptions",
         ] {
             let path = home.join(directory);
             std::fs::create_dir(&path).unwrap();

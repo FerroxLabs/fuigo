@@ -298,6 +298,8 @@ impl SamplingErrorInfo {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SamplingErrorKind {
     Auth,
+    ChatgptRouteClosed,
+    ChatgptSignInRefused,
     Http,
     Api,
     Serialization,
@@ -317,6 +319,8 @@ impl SamplingErrorKind {
     pub fn as_str(self) -> &'static str {
         match self {
             SamplingErrorKind::Auth => "auth",
+            SamplingErrorKind::ChatgptRouteClosed => "chatgpt_route_closed",
+            SamplingErrorKind::ChatgptSignInRefused => "chatgpt_sign_in_refused",
             SamplingErrorKind::Http => "http",
             SamplingErrorKind::Api => "api",
             SamplingErrorKind::Serialization => "serialization",
@@ -341,6 +345,8 @@ impl std::str::FromStr for SamplingErrorKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
             "auth" => Self::Auth,
+            "chatgpt_route_closed" => Self::ChatgptRouteClosed,
+            "chatgpt_sign_in_refused" => Self::ChatgptSignInRefused,
             "http" => Self::Http,
             "api" => Self::Api,
             "serialization" => Self::Serialization,
@@ -370,6 +376,13 @@ impl From<&SamplingError> for SamplingErrorInfo {
 
         let (kind, status_code, retry_after_secs, model_metadata) = match err {
             SamplingError::Auth { .. } => (SamplingErrorKind::Auth, None, None, None),
+            // Keep the status in upstream only. A top-level 401 asks clients to sign in again.
+            SamplingError::ChatgptRouteClosed(_) => {
+                (SamplingErrorKind::ChatgptRouteClosed, None, None, None)
+            }
+            SamplingError::ChatgptSignInRefused(_) => {
+                (SamplingErrorKind::ChatgptSignInRefused, None, None, None)
+            }
             SamplingError::InvalidConfiguration(_) | SamplingError::MtlsConfiguration(_) => {
                 (SamplingErrorKind::Api, None, None, None)
             }
@@ -689,6 +702,8 @@ mod tests {
         use SamplingErrorKind::*;
         let all = [
             Auth,
+            ChatgptRouteClosed,
+            ChatgptSignInRefused,
             Http,
             Api,
             Serialization,
@@ -704,8 +719,9 @@ mod tests {
             // That failure is the reminder to also extend `all` and `from_str`
             // Only variants listed in `all` are round-trip-checked; the compiler cannot force those two edits
             match kind {
-                Auth | Http | Api | Serialization | IdleTimeout | RateLimited | EmptyResponse
-                | MaxTokensTruncation | DoomLoopDetected | Cancelled => {}
+                Auth | ChatgptRouteClosed | ChatgptSignInRefused | Http | Api | Serialization
+                | IdleTimeout | RateLimited | EmptyResponse | MaxTokensTruncation
+                | DoomLoopDetected | Cancelled => {}
             }
             assert_eq!(kind.as_str().parse(), Ok(kind));
         }

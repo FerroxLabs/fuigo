@@ -2416,26 +2416,6 @@ fn resume_reporting(
     tab
 }
 
-/// Run the save `effects` asked for against `tx`, as the effect runner does.
-async fn save_effect(effects: &[Effect], tx: fuigo_acp_lib::AcpAgentTx) -> TaskResult {
-    let (canonical, session_id, persist, before) = effects
-        .iter()
-        .find_map(|e| match e {
-            Effect::PersistPermissionMode {
-                canonical,
-                session_id,
-                persist,
-                before,
-            } => Some((*canonical, session_id.clone(), *persist, *before)),
-            _ => None,
-        })
-        .expect("the mode change is saved");
-    crate::app::effects::persist_permission_mode_and_notify(
-        canonical, session_id, persist, before, tx,
-    )
-    .await
-}
-
 /// FUIGO_HOME in a temp dir, or (`writable` false) a plain file, so saving `ui.permission_mode` fails.
 fn mode_save_home(writable: bool) -> tempfile::TempDir {
     crate::test_util::require_own_process_for("FUIGO_HOME");
@@ -2504,8 +2484,7 @@ async fn refused_or_unsaved_change_on_a_restored_tab_keeps_the_window_default() 
     }
 }
 
-/// R-112 (1), Grok: always-approve on tab B under an Ask default, then a switch to a restored Auto tab A before the
-/// leader's refusal (or the failed save) arrives. Tab B goes back to Ask, tab A keeps its own Auto, and `/new` is Ask.
+/// A change on B settles on B even when a restored Auto tab is in view.
 #[tokio::test]
 async fn refused_or_unsaved_change_after_a_tab_switch_keeps_the_window_default() {
     use crate::app::actions::PermissionModeKind as K;
@@ -2536,13 +2515,11 @@ async fn refused_or_unsaved_change_after_a_tab_switch_keeps_the_window_default()
         } else {
             spawn_owner_check_agent(|| Ok(())).0
         };
-        let result = save_effect(&effects, tx).await;
+        let result = tracked_save(&effects, tx).await;
         dispatch(Action::TaskComplete(result), &mut app);
         let (b, a) = (&app.agents[&tab_b].session, &app.agents[&tab_a].session);
-        assert!(
-            !b.is_yolo() && !b.is_auto(),
-            "refused={refused}: tab B is back in Ask"
-        );
+        assert_eq!((b.is_yolo(), b.is_auto()), (!refused, false));
+        assert!(!app.confirmed_modes.tracking());
         assert!(
             a.is_auto() && !a.is_yolo(),
             "refused={refused}: tab A keeps its own Auto"
@@ -2744,7 +2721,7 @@ async fn refused_change_after_switching_to_a_confirmed_auto_tab_keeps_the_window
             "{case}: tab A keeps its Auto"
         );
         let b = &app.agents[&tab_b].session;
-        assert!(!b.is_yolo() && !b.is_auto(), "{case}: tab B is back in Ask");
+        assert_eq!((b.is_yolo(), b.is_auto()), (!refused, false), "{case}");
         assert_eq!(
             new_tab_flags(&mut app),
             (false, false),
@@ -2788,10 +2765,11 @@ enum FirstChangeEnds {
 
 /// From a confirmed Auto, Always-Approve then Ask are in flight. The first ends in
 /// `ends` and the second is refused, in either order of the results. Neither was confirmed, so the tab, the window default
-/// and `/new` end at Auto, and the session was never told about either change.
+/// and `/new` end at Auto.
 async fn failed_change_and_refusal(ends: FirstChangeEnds, refusal_first: bool) {
     use crate::app::actions::PermissionModeKind as K;
-    let _home = mode_save_home(false);
+    let home = mode_save_home(true);
+    std::fs::write(home.path().join("config.toml"), "[invalid").expect("invalid config");
     let mut app = test_app_with_agent();
     app.auto_mode_gate = true;
     app.yolo_policy_block = None;
@@ -2851,7 +2829,7 @@ async fn failed_change_and_refusal(ends: FirstChangeEnds, refusal_first: bool) {
         "{case}: /new is Auto"
     );
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    // A loosening is told first, so one whose save then fails is told once more, back to the tab's mode.
+    // An invalid config is a refused edit, so the session goes back to Auto.
     let told = match ends {
         FirstChangeEnds::SaveFailed | FirstChangeEnds::ShiftTabSaveFailed => 2,
         _ => 0,
@@ -3621,12 +3599,9 @@ async fn run_mode_only(app: &mut AppView, effects: Vec<Effect>) {
     run_mode_effects(app, effects).await;
 }
 
-/// R-152, stop rule: a loosening asked for before the tab has a session saves nothing until it is confirmed. Every way it
-/// ends without a confirm (refused, an old leader, the save failed, a fork that failed before or after the change's
-/// first pass, the tab closed, quit, a load bound the tab) leaves `config.toml` byte-identical (Astra R7
-/// H2), and the tab and `/new` at the confirmed Ask.
+/// A held request leaves the default alone unless the session and the save both succeed.
 #[tokio::test]
-async fn every_unconfirmed_pre_session_loosening_leaves_the_config_byte_identical() {
+async fn a_pre_session_loosening_without_a_save_leaves_the_config_byte_identical() {
     use crate::app::actions::PermissionModeKind as K;
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
@@ -3727,7 +3702,7 @@ async fn every_unconfirmed_pre_session_loosening_leaves_the_config_byte_identica
             "{exit}: /new is Ask"
         );
         if let Some(agent) = app.agents.get(&tab) {
-            assert!(!agent.session.is_yolo(), "{exit}: the tab stays Ask");
+            assert_eq!(agent.session.is_yolo(), exit == "save failed", "{exit}");
         }
     }
 }
@@ -4022,31 +3997,184 @@ async fn quit_while_a_loosening_is_being_told_leaves_the_file_at_the_confirmed_m
     }
 }
 
-/// Tab A in Ask asks for Always-Approve; its session has it, but the save fails. The session is put straight
-/// back to Ask (a tightening), and the tab stays Ask.
 #[tokio::test]
-async fn a_loosening_whose_save_fails_after_the_ack_puts_the_session_back() {
+async fn a_failed_default_write_confirms_only_the_requesting_session() {
+    use crate::app::actions::{ModeSaves, PermissionModeKind as K};
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = mode_save_home(true);
+    let config = home.path().join("config.toml");
+    let lock = home.path().join("config.toml.lock");
+    const SEED: &str = "[ui]\npermission_mode = \"ask\"\n";
+    std::fs::write(&config, SEED).expect("seed");
+    std::fs::create_dir(&lock).expect("block the write lock");
+    let mut app = app_in_mode(K::Ask);
+    let tab = AgentId(0);
+    app.agents.get_mut(&tab).unwrap().plan_mode_active = true;
+    let mut rx = queue_one_permission(&mut app, tab);
+    let (tx, log) = slow_notify_leader();
+    app.acp_tx = tx;
+    let loosen = dispatch(Action::SetPermissionMode(K::AlwaysApprove), &mut app);
+    run_mode_only(&mut app, loosen).await;
+    assert_eq!(*log.lock().expect("log"), ["told always-approve"]);
+    let agent = &app.agents[&tab];
+    assert!(agent.session.is_yolo());
+    assert!(agent.pending_permission_modes.is_empty());
+    assert_eq!(
+        agent.mode_switch_banner.as_ref().map(|(m, _)| m.as_str()),
+        Some("Switched to mode: Always-Approve")
+    );
+    assert!(matches!(
+        rx.try_recv().expect("answered").expect("approved").outcome,
+        acp::RequestPermissionOutcome::Selected(_)
+    ));
+    let toast = read_toast(&app);
+    assert!(toast.contains("always-approve for this session only"));
+    assert!(toast.contains("could not save it as the default"));
+    assert!(toast.contains("plan mode still blocks file edits"));
+    assert!(!app.confirmed_modes.tracking());
+    assert!(!ModeSaves::lock(&app.confirmed_modes.saves()).any_started());
+    assert_eq!(app.current_ui.permission_mode.as_deref(), Some("ask"));
+    assert_eq!(new_tab_flags(&mut app), (false, false));
+    let created = dispatch(Action::NewSession, &mut app);
+    assert_eq!(create_overrides(&created), [None]);
+    assert_eq!(tab_mode(&app), "ask");
+    assert!(app.agents[&tab].session.is_yolo());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), SEED);
+    std::fs::remove_dir(lock).expect("unblock saves");
+    fuigo_shell::util::config::set_show_timeline(true)
+        .await
+        .unwrap();
+    let saved = std::fs::read_to_string(config).unwrap();
+    assert!(saved.contains("permission_mode = \"ask\""));
+    assert!(!saved.contains("always-approve"));
+}
+
+#[tokio::test]
+async fn a_session_only_warning_stays_on_the_tab_that_changed() {
+    use crate::app::actions::PermissionModeKind as K;
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = mode_save_home(true);
+    std::fs::create_dir(home.path().join("config.toml.lock")).expect("block the write lock");
+    let mut app = app_in_mode(K::Ask);
+    let tab = AgentId(0);
+    let (tx, _log) = slow_notify_leader();
+    app.acp_tx = tx;
+    let loosen = dispatch(Action::SetPermissionMode(K::AlwaysApprove), &mut app);
+    dispatch(Action::NewSession, &mut app);
+    run_mode_only(&mut app, loosen).await;
+    let shown = |agent: &crate::app::agent_view::AgentView| {
+        agent
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("for this session only"))
+    };
+    assert!(shown(&app.agents[&tab]));
+    assert!(
+        app.agents
+            .iter()
+            .filter(|(id, _)| **id != tab)
+            .all(|(_, a)| !shown(a))
+    );
+    assert!(app.agents.len() > 1);
+}
+
+#[tokio::test]
+async fn a_session_only_change_respects_the_previous_or_a_newer_window_default() {
     use crate::app::actions::PermissionModeKind as K;
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
     }
     let _home = mode_save_home(false);
-    let mut app = test_app();
-    app.auto_mode_gate = true;
-    app.yolo_policy_block = None;
-    app.default_yolo = false;
-    app.current_ui.permission_mode = Some("ask".into());
-    let tab = resume_reporting(&mut app, "sess-r154-save", K::Ask);
+    for newer in [false, true] {
+        let mut app = app_in_mode(K::AlwaysApprove);
+        let tab = resume_reporting(&mut app, "resumed", K::Ask);
+        let effects = dispatch(Action::SetPermissionMode(K::Auto), &mut app);
+        assert_eq!(new_tab_flags(&mut app), (false, true));
+        let result = tracked_save(&effects, owner_allows()).await;
+        if newer {
+            switch_to_agent(&mut app, AgentId(0), SwitchCause::Picker);
+            dispatch_confirmed(Action::SetPermissionMode(K::Ask), &mut app);
+        }
+        dispatch(Action::TaskComplete(result), &mut app);
+        assert!(app.agents[&tab].session.is_auto());
+        assert_eq!(new_tab_flags(&mut app), (!newer, false));
+        assert!(!app.confirmed_modes.tracking());
+    }
+}
+
+#[tokio::test]
+async fn repeating_then_tightening_a_session_only_mode_settles() {
+    use crate::app::actions::PermissionModeKind as K;
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = mode_save_home(false);
+    let mut app = app_in_mode(K::Ask);
     let (tx, log) = slow_notify_leader();
     app.acp_tx = tx;
-    let loosen = dispatch(Action::SetPermissionMode(K::AlwaysApprove), &mut app);
-    run_mode_only(&mut app, loosen).await;
+    for (action, kind) in [
+        (Action::SetPermissionMode(K::Auto), K::Auto),
+        (Action::SetPermissionMode(K::Auto), K::Auto),
+        (Action::CycleMode, K::AlwaysApprove),
+        (Action::SetPermissionMode(K::Ask), K::Ask),
+    ] {
+        let effects = dispatch(action, &mut app);
+        run_mode_only(&mut app, effects).await;
+        assert_eq!(tab_mode(&app), kind.as_canonical());
+        assert_eq!(new_tab_flags(&mut app), (false, false));
+        assert!(app.agents[&AgentId(0)].pending_permission_modes.is_empty());
+        assert!(!app.confirmed_modes.tracking());
+    }
     assert_eq!(
         *log.lock().expect("log"),
-        ["told always-approve", "told ask"]
+        ["told auto", "told auto", "told always-approve", "told ask"]
     );
-    assert!(!app.agents[&tab].session.is_yolo());
-    assert!(app.agents[&tab].pending_permission_modes.is_empty());
+}
+
+#[tokio::test]
+async fn a_pinned_mode_is_refused_even_when_the_default_cannot_be_written() {
+    use crate::app::actions::PermissionModeKind as K;
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = mode_save_home(true);
+    std::fs::write(
+        home.path().join("requirements.toml"),
+        "[ui]\ndisable_bypass_permissions_mode = true\n",
+    )
+    .unwrap();
+    std::fs::create_dir(home.path().join("config.toml.lock")).unwrap();
+    let mut app = app_in_mode(K::Ask);
+    app.yolo_policy_block = fuigo_workspace::permission::resolution::yolo_disabled_by_policy();
+    let mut rx = queue_one_permission(&mut app, AgentId(0));
+    let effects = dispatch(Action::SetPermissionMode(K::AlwaysApprove), &mut app);
+    assert!(effects.is_empty());
+    assert_eq!(read_toast(&app), POLICY_WARNING);
+    assert_eq!(tab_mode(&app), "ask");
+    assert!(rx.try_recv().is_err());
+    assert!(!app.confirmed_modes.tracking());
+}
+
+#[tokio::test]
+async fn a_closed_tab_with_a_failed_write_needs_no_restore() {
+    use crate::app::actions::PermissionModeKind as K;
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = mode_save_home(false);
+    let mut app = test_app_with_two_agents();
+    let effects = dispatch(Action::SetPermissionMode(K::AlwaysApprove), &mut app);
+    let result = tracked_save(&effects, owner_allows()).await;
+    dispatch_sessions_confirm_close(&mut app, AgentId(0));
+    assert!(!app.agents.contains_key(&AgentId(0)));
+    let more = dispatch(Action::TaskComplete(result), &mut app);
+    assert!(mode_requests(&more).is_empty());
+    assert!(!app.confirmed_modes.tracking());
+    assert_eq!(new_tab_flags(&mut app), (false, false));
 }
 
 /// A load binds `tab` to session `sid`, which runs in Ask.
@@ -4741,10 +4869,13 @@ fn restore_respects_yolo_policy_pin() {
     }
 }
 
-/// W-TUI-80 under R-140: a restore the leader refuses, or that could not be saved, leaves the tab and the window in Ask.
-#[test]
-fn a_refused_restore_stays_in_ask() {
+#[tokio::test]
+async fn only_a_refused_plan_restore_stays_in_ask() {
     use crate::app::actions::PermissionModeKind as K;
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = mode_save_home(false);
     for refused in [true, false] {
         let mut app = app_in_mode(K::Auto);
         nudge_jump_to_plan(&mut app);
@@ -4753,10 +4884,10 @@ fn a_refused_restore_stays_in_ask() {
         let result = if refused {
             mode_change_result(&effects, false)
         } else {
-            mode_save_failed(&effects, "disk full")
+            tracked_save(&effects, owner_allows()).await
         };
         dispatch(Action::TaskComplete(result), &mut app);
-        assert_eq!(tab_mode(&app), "ask", "refused={refused}");
+        assert_eq!(tab_mode(&app), if refused { "ask" } else { "auto" });
         assert_eq!(new_tab_flags(&mut app), (false, false), "refused={refused}");
     }
 }
@@ -4978,11 +5109,13 @@ fn clear_context_abandons_the_old_review_and_prompts_only_the_new_tab() {
     assert!(app.agents[&AgentId(1)].session.pending_prompts.is_empty());
 }
 
-/// W-TUI-115 under R-140 and R-152: the new tab shows and uses Ask until the earlier mode is confirmed; a refusal or a
-/// failed save leaves it, the window and the old tab in Ask.
-#[test]
-fn clear_context_new_tab_waits_in_ask_for_the_mode_from_before_plan() {
+#[tokio::test]
+async fn clear_context_new_tab_waits_in_ask_for_the_mode_from_before_plan() {
     use crate::app::actions::PermissionModeKind as K;
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = mode_save_home(false);
     for (kind, result) in [
         (K::Auto, "confirmed"),
         (K::AlwaysApprove, "confirmed"),
@@ -5019,12 +5152,17 @@ fn clear_context_new_tab_waits_in_ask_for_the_mode_from_before_plan() {
                 dispatch(Action::TaskComplete(refused), &mut app);
             }
             _ => {
-                let failed = mode_save_failed(&effects, "disk full");
+                let failed = tracked_save(&effects, owner_allows()).await;
                 dispatch(Action::TaskComplete(failed), &mut app);
             }
         }
         if result != "confirmed" {
-            assert_eq!(tab_mode(&app), "ask", "{result}");
+            let expected = if result == "refused" {
+                "ask"
+            } else {
+                kind.as_canonical()
+            };
+            assert_eq!(tab_mode(&app), expected, "{result}");
             assert_eq!(new_tab_flags(&mut app), (false, false), "{result}");
         }
         app.active_view = ActiveView::Agent(AgentId(0));

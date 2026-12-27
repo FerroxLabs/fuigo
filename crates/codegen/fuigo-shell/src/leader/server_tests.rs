@@ -1994,6 +1994,32 @@ fn inject_capabilities_adds_default_model_to_session_new() {
 }
 
 #[test]
+fn only_the_leader_can_mark_an_injected_default() {
+    let key = crate::leader::protocol::LEADER_DEFAULT_MODEL_KEY;
+    for named in [false, true] {
+        let mut request = serde_json::json!({
+            "method": AGENT_METHOD_NAMES.session_new,
+            "params": {"_meta": {(key): named}}
+        });
+        if named {
+            request["params"]["_meta"]["modelId"] = "requested".into();
+        }
+        let caps = ClientCapabilities {
+            default_model: Some("default".into()),
+            ..Default::default()
+        };
+        stamp_inbound_client_identity(&mut request, "", ClientId(1));
+        inject_session_request_context(&mut request, &caps, "", ClientId(1));
+        let meta = &request["params"]["_meta"];
+        assert_eq!(meta["modelId"], if named { "requested" } else { "default" });
+        assert_eq!(
+            meta.get(key).and_then(serde_json::Value::as_bool),
+            (!named).then_some(true)
+        );
+    }
+}
+
+#[test]
 fn inject_capabilities_adds_both_yolo_and_model() {
     let payload = format!(
         r#"{{"jsonrpc":"2.0","method":"{}","id":1,"params":{{"cwd":"/tmp"}}}}"#,

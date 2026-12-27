@@ -195,6 +195,43 @@ pub fn invalid_request(message: impl Into<String>) -> acp::Error {
     )
 }
 
+pub fn is_model_unavailable(err: &acp::Error) -> bool {
+    matches!(
+        err.data.as_ref().and_then(|d| d["code"].as_str()),
+        Some("model_unavailable" | "model_list_unavailable")
+    )
+}
+
+pub(crate) fn model_unavailable(id: &str, reason: &str) -> acp::Error {
+    let retryable = matches!(reason, "list_failed" | "list_timeout");
+    let (rpc, kind, code, message) = if retryable {
+        let message = format!(
+            "The model list could not be loaded, so \"{id}\" may exist and you should try again."
+        );
+        (
+            acp::Error::internal_error(),
+            AcpErrorKind::Internal,
+            "model_list_unavailable",
+            message,
+        )
+    } else {
+        let message = format!(
+            "Model \"{id}\" is unavailable. Choose another model or retry when it returns."
+        );
+        (
+            acp::Error::invalid_request(),
+            AcpErrorKind::InvalidRequest,
+            "model_unavailable",
+            message,
+        )
+    };
+    acp::Error::new(rpc.code.into(), message.clone()).data(error_data_with_fields(
+        kind,
+        message,
+        serde_json::json!({"code": code, "reason": reason, "model_id": id, "retryable": retryable}),
+    ))
+}
+
 /// `-32601` method not found, kind `invalid_request`.
 pub fn method_not_found(message: impl Into<String>) -> acp::Error {
     typed(

@@ -112,6 +112,8 @@ pub(super) fn transient_retry_eligible(error: &fuigo_sampler::SamplingErrorInfo)
                     .is_ok_and(fuigo_sampling_types::is_retryable_api_status)
         }),
         SamplingErrorKind::Auth
+        | SamplingErrorKind::ChatgptRouteClosed
+        | SamplingErrorKind::ChatgptSignInRefused
         | SamplingErrorKind::Serialization
         | SamplingErrorKind::RateLimited
         | SamplingErrorKind::EmptyResponse
@@ -580,6 +582,14 @@ impl SessionActor {
         let effective = resolve_configured_cutoff(seed, self.tool_overrides.borrow().as_ref());
         self.resolved_tool_overrides
             .store((!effective.is_empty()).then(|| std::sync::Arc::new(effective)));
+    }
+
+    /// Whether the model is offered the MCP search and use tools: a server was configured at start or has arrived since.
+    pub(super) async fn mcp_tools_offered(&self) -> bool {
+        self.rebuild_spec
+            .mcp_configured
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || !self.mcp_state.lock().await.configs.is_empty()
     }
 
     pub(super) async fn prepare_tool_definitions_inner(&self) -> Vec<ToolDefinition> {
@@ -1684,7 +1694,10 @@ impl SessionActor {
             .await
             .map(|c| (c.model, c.base_url))
             .unwrap_or_default();
-        if let Some(launch) = crate::auth::launch_credential()
+        let chatgpt_refusal =
+            classification.reason == fuigo_sampling_types::refusal::CHATGPT_SIGN_IN;
+        if !chatgpt_refusal
+            && let Some(launch) = crate::auth::launch_credential()
             && (matches!(error.kind, SamplingErrorKind::Auth) || upstream.http_status == Some(401))
             && self.model_auth_state(&failed_model_id).0.byok
                 != crate::agent::auth_method::ModelByok::Byok
@@ -2129,7 +2142,10 @@ impl SessionActor {
         let client_version = fuigo_version::VERSION;
 
         // 5c. Legacy WebLogin auth: always show a deprecation message regardless of error type.
-        if auth_mode == crate::auth::AuthMode::WebLogin && classification.reason != "homeKey" {
+        if !chatgpt_refusal
+            && auth_mode == crate::auth::AuthMode::WebLogin
+            && classification.reason != "homeKey"
+        {
             let msg = format!(
                 "{detailed_message}\n\n\
                  You are using a deprecated authentication method (WebLogin).\n\
@@ -3196,7 +3212,7 @@ impl SessionActor {
             && self.refusal_prompt.lock().unwrap().state
                 == fuigo_sampling_types::refusal::PromptState::Terminal
     }
-    /// A compaction call that ends the prompt with a terminal Flux refusal returns that refusal, through the path a
+    /// A compaction call that ends the prompt with a terminal refusal returns that refusal, through the path a
     /// main-call refusal takes, instead of a compaction failure the caller would log before the main request is
     /// blocked with a generic error. Anything else comes back unchanged.
     pub(crate) async fn end_prompt_on_compaction_refusal(
@@ -3210,7 +3226,9 @@ impl SessionActor {
         else {
             return failure;
         };
-        if !info.upstream().flux_routed
+        let upstream = info.upstream();
+        if (!upstream.flux_routed
+            && upstream.classification().reason != fuigo_sampling_types::refusal::CHATGPT_SIGN_IN)
             || self.refusal_prompt.lock().unwrap().state
                 != fuigo_sampling_types::refusal::PromptState::Terminal
         {

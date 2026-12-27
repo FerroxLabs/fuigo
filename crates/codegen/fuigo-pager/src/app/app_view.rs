@@ -5332,6 +5332,7 @@ fn dispatch_pending_menu_action(
         Some(PendingMenuRow::EnterApiKey) => InputOutcome::Action(Action::EnterApiKey),
         Some(PendingMenuRow::FluxSignIn) => InputOutcome::Action(Action::SignInFlux),
         Some(PendingMenuRow::SignOutFlux) => InputOutcome::Action(Action::SignOutFlux),
+        Some(PendingMenuRow::Plan(index)) => InputOutcome::Action(Action::SignInPlan(index)),
         Some(PendingMenuRow::SignIn(provider)) => {
             InputOutcome::Action(Action::SignInSubscription(provider))
         }

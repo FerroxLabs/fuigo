@@ -58,6 +58,16 @@ pub struct WriteFailure {
 }
 
 impl WriteFailure {
+    pub(crate) fn pending(message: String) -> Self {
+        static NEXT_FAILURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_FAILURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PENDING_FAILURES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, message.clone()));
+        Self { id, message }
+    }
+
     /// A failure reported directly to the requester (not held for exit).
     pub(crate) fn unqueued(message: impl Into<String>) -> Self {
         Self {
@@ -98,7 +108,6 @@ impl WriteQueue {
         &self,
         write: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> tokio::sync::oneshot::Receiver<Result<T, WriteFailure>> {
-        static NEXT_FAILURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move |cannot_run: Option<String>| {
             let result = match cannot_run {
@@ -114,14 +123,7 @@ impl WriteQueue {
                 }
                 Some(reason) => Err(reason),
             };
-            let result = result.map_err(|message| {
-                let id = NEXT_FAILURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                PENDING_FAILURES
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((id, message.clone()));
-                WriteFailure { id, message }
-            });
+            let result = result.map_err(WriteFailure::pending);
             let _ = tx.send(result);
         });
         // The lock is held only to enqueue (or start the worker), which keeps

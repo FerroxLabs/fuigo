@@ -61,6 +61,8 @@ pub use config::{
 pub use error::{WorkspaceError, WorkspaceResult};
 pub use file_system::*;
 pub use fuigo_hunk_tracker::HunkTrackerHandle;
+#[doc(hidden)]
+pub use fuigo_tools::implementations::read_file::pdf::dispatch_pdf_read;
 pub use fuigo_workspace_client::WorkspaceClient;
 pub use fuigo_workspace_types::WorkspaceEvent;
 pub use handle::{

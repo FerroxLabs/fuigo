@@ -133,7 +133,7 @@ jobs:
           echo "VSIX=$VSIX" >> "$GITHUB_ENV"
       # The same VSIX bytes go to both registries.
       - name: Publish to the VS Code Marketplace
-        run: npx --no-install vsce publish --oidc --packagePath "$VSIX"
+        run: npx --no-install vsce publish --oidc --skip-duplicate --packagePath "$VSIX"
       # Open VSX only accepts a trusted publisher for an extension that already exists, so the first version goes up
       # with OVSX_PAT; once the trusted publisher is registered the secret is deleted and this falls through to OIDC.
       - name: Publish to Open VSX

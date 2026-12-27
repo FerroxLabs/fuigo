@@ -75,6 +75,7 @@ pub const FUIGO_INTERNAL_CREDENTIAL_ENV_VARS: &[&str] = &[
     "FUIGO_AUTH",
     "FUIGO_AUTH_PATH",
     "FUIGO_SUBSCRIPTIONS_PATH",
+    "FUIGO_CHATGPT_PLAN",
     // Managed-deployment and extra first-party request credentials.
     "FUIGO_DEPLOYMENT_KEY",
     "FUIGO_EXTRA_AUTH_KEY",

@@ -20,6 +20,9 @@ use indexmap::IndexMap;
 /// `vendor/model` and `model` are the same model; case is not significant.
 pub(crate) fn canonical_model_id(wire: &str) -> String {
     let t = wire.trim().to_ascii_lowercase();
+    if t.starts_with("chatgpt-plan/") {
+        return t;
+    }
     t.rsplit('/').next().unwrap_or(&t).to_string()
 }
 
@@ -63,6 +66,9 @@ impl RouteChoice {
     pub(crate) fn word(&self) -> String {
         match self.route.kind {
             RouteKind::Flux => "flux".to_string(),
+            RouteKind::Subscription if self.route.label == "ChatGPT plan" => {
+                "chatgpt-plan".to_string()
+            }
             _ => self
                 .route
                 .label

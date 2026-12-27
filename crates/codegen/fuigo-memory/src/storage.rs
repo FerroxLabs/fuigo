@@ -855,7 +855,7 @@ pub(crate) fn update_file(path: &Path, update: impl FnOnce(&str) -> String) -> s
     update_file_checked(path, |old| Ok(update(old)))
 }
 
-fn update_file_checked(
+pub(crate) fn update_file_checked(
     path: &Path,
     update: impl FnOnce(&str) -> std::io::Result<String>,
 ) -> std::io::Result<()> {

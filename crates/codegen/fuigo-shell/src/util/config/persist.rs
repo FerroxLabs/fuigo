@@ -555,6 +555,11 @@ where
     update_config_inner(f, true, None).await
 }
 
+/// Only locking or replacing the file failed, as distinct from refusing the edit.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ConfigWriteFailure(String);
+
 #[allow(
     clippy::disallowed_methods,
     reason = "1.0.47 S2 by-path atomic write: a config file, outside the at-rest roots (sessions/, logs/)"
@@ -568,8 +573,13 @@ where
     let path = user_config_path();
     let lock_path = fuigo_config::fs_atomic::config_lock_path(&path);
     let write_err = |e: EditError<std::convert::Infallible>, path: &std::path::Path| match e {
-        EditError::Lock(e) => anyhow::Error::from(e),
-        EditError::Write(e) => anyhow::anyhow!("failed to write {}: {e}", path.display()),
+        EditError::Lock(e) => {
+            let failure = ConfigWriteFailure(e.to_string());
+            anyhow::Error::from(e).context(failure)
+        }
+        EditError::Write(e) => {
+            ConfigWriteFailure(format!("failed to write {}: {e}", path.display())).into()
+        }
         EditError::Edit(never) => match never {},
     };
     // `f` decides on this (async) side, as it borrows from the caller; every
@@ -638,8 +648,9 @@ where
     let (lock, read) = {
         let (path, lock_path) = (path.clone(), lock_path.clone());
         tokio::task::spawn_blocking(move || {
-            let lock = fuigo_config::fs_atomic::lock_file_for_write(&lock_path)?;
-            Ok::<_, std::io::Error>((lock, std::fs::read(&path)))
+            let lock = fuigo_config::fs_atomic::lock_file_for_write(&lock_path)
+                .map_err(|e| write_err(EditError::Lock(e), &path))?;
+            Ok::<_, anyhow::Error>((lock, std::fs::read(&path)))
         })
         .await
         .map_err(|e| anyhow::anyhow!("config read task failed: {e}"))??
@@ -658,7 +669,7 @@ where
         let _locks = (lock, guard);
         fuigo_config::fs_atomic::stage_atomically_from_existing(&path, &contents, 0o600)
             .and_then(StagedReplacement::commit)
-            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))
+            .map_err(|e| write_err(EditError::Write(e), &path))
     })
     .await
     .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))??;

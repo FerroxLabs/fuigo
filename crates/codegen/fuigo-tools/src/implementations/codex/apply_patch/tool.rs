@@ -14,7 +14,7 @@ use crate::notification::types::{FileWritten, PriorContent};
 use crate::types::output::{ApplyPatchFileResult, ApplyPatchOutput};
 use crate::types::requirements::Expr;
 #[allow(unused_imports)]
-use crate::types::resources::{Cwd, FileSystem, NotificationHandle, SharedResources};
+use crate::types::resources::{Cwd, FileEdits, FileSystem, NotificationHandle, SharedResources};
 use crate::types::tool::{ToolKind, ToolNamespace};
 
 use super::errors::ParseError;
@@ -320,6 +320,7 @@ async fn compute_all_changes(
     resolve: &(dyn Fn(&std::path::Path) -> PathBuf + Sync),
     fs: &Arc<dyn AsyncFileSystem>,
     hunks: &[Hunk],
+    edits: &FileEdits,
 ) -> Result<Vec<FileChange>, String> {
     let mut changes = Vec::new();
 
@@ -328,6 +329,7 @@ async fn compute_all_changes(
             Hunk::AddFile { path, contents } => {
                 let resolved = resolve(path);
                 let prior = PriorContent::from_read(read_tool_source(fs.as_ref(), &resolved).await);
+                edits.check_overwrite(&resolved, &prior)?;
                 changes.push(FileChange::Add {
                     path: resolved,
                     content: contents.clone(),
@@ -388,6 +390,7 @@ async fn compute_all_changes(
                         let dest_prior = PriorContent::from_read(
                             read_tool_source(fs.as_ref(), &resolved_dest).await,
                         );
+                        edits.check_overwrite(&resolved_dest, &dest_prior)?;
                         changes.push(FileChange::Move {
                             source_path: resolved,
                             dest_path: resolved_dest,
@@ -675,9 +678,9 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
         let (cwd, fs, notification_handle);
         {
             cwd = crate::types::tool_metadata::resolve_cwd(&ctx, &resources).await?;
-            let res = resources.lock().await;
+            let mut res = resources.lock().await;
             fs = res.require::<FileSystem>()?.0.clone();
-            notification_handle = res.require::<NotificationHandle>()?.0.clone();
+            notification_handle = res.file_edits()?;
         }
         let tool_call_id = ctx.call_id.as_str().to_owned();
 
@@ -710,10 +713,11 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
             )));
         }
         let _edit_locks = crate::util::lock_path::lock_edit_paths(&target_paths, &cwd).await;
-        let changes = match compute_all_changes(&resolve, &fs, &parsed.hunks).await {
-            Ok(c) => c,
-            Err(msg) => return Ok(ApplyPatchOutput::ApplicationError(msg)),
-        };
+        let changes =
+            match compute_all_changes(&resolve, &fs, &parsed.hunks, &notification_handle).await {
+                Ok(c) => c,
+                Err(msg) => return Ok(ApplyPatchOutput::ApplicationError(msg)),
+            };
         // Write only what was judged: the permission request carried `patch_target_paths` of this same patch, so a
         // change outside that list (a parser/apply drift) is refused before anything is written.
         let judged: Vec<PathBuf> = patch_target_paths(&parsed.hunks)
@@ -790,7 +794,7 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             .await
                             .map_err(|e| (idx, e.to_string()))?;
 
-                        notification_handle.send_file_written(FileWritten {
+                        notification_handle.send_file_deleted(FileWritten {
                             tool_call_id: tool_call_id.clone(),
                             absolute_path: path.clone(),
                             content: String::new(),
@@ -840,6 +844,9 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             });
                             return Err((idx, e.to_string()));
                         }
+                        if let Some(dest) = rename_to {
+                            notification_handle.remember_write(dest, new_content);
+                        }
 
                         file_results.push(ApplyPatchFileResult {
                             path: path.clone(),
@@ -883,7 +890,7 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             .await
                             .map_err(|e| (idx, e.to_string()))?;
                         // Notify source (deleted).
-                        notification_handle.send_file_written(FileWritten {
+                        notification_handle.send_file_deleted(FileWritten {
                             tool_call_id: tool_call_id.clone(),
                             absolute_path: source_path.clone(),
                             content: String::new(),
@@ -1330,6 +1337,43 @@ mod tests {
             }
         }
         out
+    }
+
+    #[tokio::test]
+    async fn stale_add_or_move_destination_stops_the_entire_patch() {
+        use fuigo_tool_runtime::Tool;
+        let tmp = TempDir::new().unwrap();
+        let (shared, mut rx) = resources_with_channel(tmp.path());
+        let setup = wrap_patch("*** Add File: a.txt\n+original\n*** Add File: b.txt\n+source");
+        let result = ApplyPatchTool
+            .run(test_ctx(shared.clone()), make_input(&setup))
+            .await
+            .unwrap();
+        assert!(matches!(result, ApplyPatchOutput::Success { .. }));
+        assert_eq!(written(&mut rx).len(), 2);
+        std::fs::write(tmp.path().join("a.txt"), "external\n").unwrap();
+        for overwrite in [
+            "*** Add File: a.txt\n+replacement",
+            "*** Update File: b.txt\n*** Move to: a.txt\n@@\n-source\n+replacement",
+        ] {
+            let patch = wrap_patch(&format!("*** Add File: dir/new.txt\n+new\n{overwrite}"));
+            let result = ApplyPatchTool
+                .run(test_ctx(shared.clone()), make_input(&patch))
+                .await
+                .unwrap();
+            assert!(matches!(result, ApplyPatchOutput::ApplicationError(msg)
+                if msg.contains("a.txt") && msg.contains("Read it again")));
+            assert!(!tmp.path().join("dir").exists());
+            assert_eq!(
+                std::fs::read(tmp.path().join("a.txt")).unwrap(),
+                b"external\n"
+            );
+            assert_eq!(
+                std::fs::read(tmp.path().join("b.txt")).unwrap(),
+                b"source\n"
+            );
+            assert!(written(&mut rx).is_empty());
+        }
     }
 
     /// Every path apply_patch writes reports what the write left there (an update, an add, a

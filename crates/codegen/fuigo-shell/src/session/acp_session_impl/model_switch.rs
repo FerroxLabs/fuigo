@@ -436,6 +436,11 @@ impl SessionActor {
         let list_was_withheld = !self.instructions_built_trusted.get();
         let rebuilt_trusted = new_agent.built_project_trusted();
         let new_scheduler = toolset_scheduler_handle(&new_agent).await;
+        new_agent
+            .tool_bridge()
+            .toolset()
+            .inherit_file_versions(&self.tool_bridge_handle().toolset())
+            .await;
         *self.agent.borrow_mut() = new_agent;
         // The old toolset's drop cancelled its scheduler: park and child spawn must reach the new one.
         self.scheduler_handle_live.set(new_scheduler);

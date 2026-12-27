@@ -136,11 +136,22 @@ const FIRST_CATALOG_BUDGET: std::time::Duration =
 /// The providers' own model lists ([`ModelsManager::spawn_provider_model_refresh`]).
 #[derive(Default)]
 struct ProviderLists {
-    /// Refreshes under way that began before the first load was over; only those are waited for.
+    /// Initial loads and retries of a failed provider list that prompts wait for.
     loading: usize,
     loaded: bool,
     /// The providers whose last answer was a failure.
     failed: std::collections::HashSet<String>,
+}
+
+impl ProviderLists {
+    fn failed_for(&self, id: &str) -> bool {
+        id.split_once('/').is_some_and(|(provider, _)| {
+            self.failed.contains(provider)
+                || provider
+                    .strip_suffix("-key")
+                    .is_some_and(|p| self.failed.contains(p))
+        })
+    }
 }
 
 /// Progress of the first real-catalog load.
@@ -148,6 +159,7 @@ struct ProviderLists {
 enum CatalogProgress {
     Pending,
     Failed,
+    TimedOut,
     Ready,
 }
 
@@ -264,7 +276,7 @@ impl FetchAttemptGuard {
         // Count first: a waiter that sees `Pending` must also see the attempt.
         inner.fetches_in_flight.fetch_add(1, Ordering::AcqRel);
         inner.catalog_progress.send_if_modified(|p| {
-            let supersede = *p == CatalogProgress::Failed;
+            let supersede = matches!(*p, CatalogProgress::Failed | CatalogProgress::TimedOut);
             if supersede {
                 *p = CatalogProgress::Pending;
             }
@@ -1053,7 +1065,7 @@ impl ModelsManager {
         let mut progress = self.inner.catalog_progress.subscribe();
         match *progress.borrow() {
             CatalogProgress::Ready => return true,
-            CatalogProgress::Failed => return false,
+            CatalogProgress::Failed | CatalogProgress::TimedOut => return false,
             CatalogProgress::Pending => {}
         }
         if !remote_fetch_enabled {
@@ -1086,15 +1098,24 @@ impl ModelsManager {
         self.wait_for_model_inner(
             model_id,
             crate::util::config::resolve_remote_fetch_enabled(),
+            false,
         )
         .await
     }
 
-    async fn wait_for_model_inner(&self, model_id: &str, remote_fetch_enabled: bool) {
+    async fn wait_for_model_inner(&self, model_id: &str, remote_fetch_enabled: bool, retry: bool) {
         let mut reloads = self.subscribe_catalog_reload();
         let mut providers = self.inner.provider_lists.subscribe();
+        let retry_provider = retry && remote_fetch_enabled && {
+            let lists = providers.borrow();
+            lists.loading == 0 && lists.failed_for(model_id)
+        };
+        if retry_provider {
+            self.refresh_provider_lists(true);
+        }
         if !self.has_fetched_real_catalog()
-            && self.inner.fetches_in_flight.load(Ordering::Acquire) == 0
+            && (self.inner.fetches_in_flight.load(Ordering::Acquire) == 0
+                || (retry && *self.inner.catalog_progress.borrow() != CatalogProgress::Pending))
             && self.catalog_fetch_has_credential()
         {
             self.spawn_fetch_inner(None, remote_fetch_enabled);
@@ -1145,14 +1166,24 @@ impl ModelsManager {
         }
         let flux = *self.inner.catalog_progress.borrow() != CatalogProgress::Ready;
         let lists = self.inner.provider_lists.borrow();
-        (flux && self.catalog_fetch_has_credential())
-            || lists.loading > 0
-            || id.split_once('/').is_some_and(|(provider, _)| {
-                lists.failed.contains(provider)
-                    || provider
-                        .strip_suffix("-key")
-                        .is_some_and(|provider| lists.failed.contains(provider))
-            })
+        (flux && self.catalog_fetch_has_credential()) || lists.loading > 0 || lists.failed_for(id)
+    }
+
+    pub(crate) fn list_timed_out(&self) -> bool {
+        let progress = *self.inner.catalog_progress.borrow();
+        self.inner.provider_lists.borrow().loading > 0
+            || progress == CatalogProgress::TimedOut
+            || (progress == CatalogProgress::Pending
+                && self.inner.fetches_in_flight.load(Ordering::Acquire) > 0)
+    }
+
+    pub(crate) async fn retry_model_list(&self, id: &str) {
+        self.wait_for_model_inner(
+            id,
+            crate::util::config::resolve_remote_fetch_enabled(),
+            true,
+        )
+        .await;
     }
 
     /// The list cached for this account, however old, stands in until the next one arrives when it names `id`: nothing
@@ -1466,6 +1497,7 @@ impl ModelsManager {
         auth: Option<FuigoAuth>,
         fetch_auth: ModelFetchAuth,
         revalidate: Option<u64>,
+        generation: u64,
     ) -> Option<(Option<IndexMap<String, ModelEntry>>, bool)> {
         let credential = credential_fingerprint(auth.as_ref());
         if self.auth_gate_blocks(credential) {
@@ -1514,6 +1546,12 @@ impl ModelsManager {
             }
             Ok(ModelsFetchOutcome::Unavailable) => None,
             Err(_elapsed) => {
+                let cat = self.inner.catalog.read();
+                if cat.generation == generation && !cat.has_fetched_real_catalog {
+                    self.inner
+                        .catalog_progress
+                        .send_replace(CatalogProgress::TimedOut);
+                }
                 tracing::warn!(
                     timeout_secs = crate::http::STARTUP_FETCH_TIMEOUT.as_secs(),
                     "model catalog fetch timed out"
@@ -1716,11 +1754,15 @@ impl ModelsManager {
     /// The same for the user's own `[model_providers.<id>]` entries with a base URL and an `env_key` or command
     /// `auth` (W-CLI-44): they need no Fuigo login.
     pub fn spawn_provider_model_refresh(&self) {
+        self.refresh_provider_lists(false);
+    }
+
+    fn refresh_provider_lists(&self, retry: bool) {
         let mgr = self.clone();
         // Before the spawn, so a request right behind startup sees that lists are coming.
         let first_load = self.inner.provider_lists.send_if_modified(|lists| {
-            lists.loading += usize::from(!lists.loaded);
-            !lists.loaded
+            lists.loading += usize::from(retry || !lists.loaded);
+            retry || !lists.loaded
         });
         tokio::spawn(async move {
             let (providers, auth_providers) = {
@@ -1969,7 +2011,13 @@ impl ModelsManager {
             let cfg = mgr.inner.cfg.read().clone();
             let fetch_auth = mgr.choose_fetch_auth(&cfg.endpoints);
             let Some((new_prefetched, _)) = mgr
-                .fetch_throttled(cfg.endpoints.clone(), auth, fetch_auth, validated)
+                .fetch_throttled(
+                    cfg.endpoints.clone(),
+                    auth,
+                    fetch_auth,
+                    validated,
+                    generation,
+                )
                 .await
             else {
                 return;
@@ -2013,7 +2061,7 @@ impl ModelsManager {
             })),
         );
         let Some((new_prefetched, cached)) = self
-            .fetch_throttled(cfg.endpoints.clone(), auth, fetch_auth, None)
+            .fetch_throttled(cfg.endpoints.clone(), auth, fetch_auth, None, generation)
             .await
         else {
             return false;

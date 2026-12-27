@@ -99,6 +99,7 @@ pub async fn run(target: Option<LoginTarget>, status: bool) -> anyhow::Result<Ne
 fn subscription_of(t: LoginTarget) -> Option<SubscriptionProvider> {
     match t {
         LoginTarget::Chatgpt => Some(SubscriptionProvider::Chatgpt),
+        LoginTarget::Plan => Some(SubscriptionProvider::Plan),
         LoginTarget::Xai => Some(SubscriptionProvider::Xai),
         _ => None,
     }
@@ -111,7 +112,7 @@ async fn sign_in(target: LoginTarget) -> anyhow::Result<Next> {
             flux().await?;
             Ok(Next::Done)
         }
-        LoginTarget::Chatgpt | LoginTarget::Xai => {
+        LoginTarget::Chatgpt | LoginTarget::Xai | LoginTarget::Plan => {
             subscription::cli_login(subscription_of(target).expect("subscription target")).await?;
             Ok(Next::Done)
         }
@@ -391,6 +392,10 @@ async fn picker() -> anyhow::Result<Next> {
         Some(PickerChoice::Flux) => sign_in(LoginTarget::Flux).await,
         Some(PickerChoice::Chatgpt) => sign_in(LoginTarget::Chatgpt).await,
         Some(PickerChoice::Xai) => sign_in(LoginTarget::Xai).await,
+        Some(PickerChoice::Plan(account)) => {
+            subscription::cli_plan_login(Some(account)).await?;
+            Ok(Next::Done)
+        }
         Some(PickerChoice::Sso) => Ok(Next::Sso),
         Some(PickerChoice::Exit) => Ok(Next::Done),
         Some(PickerChoice::ProviderKey) => provider_key_list(&status).await,

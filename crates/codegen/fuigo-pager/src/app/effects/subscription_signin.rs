@@ -73,6 +73,8 @@ pub(super) fn send_code(seq: u64, code: String) {
 /// [`SubscriptionError`] is fixed and carries no token, URL or response body.
 pub(super) fn failure_text(provider: SubscriptionProvider, error: &SubscriptionError) -> String {
     match error {
+        SubscriptionError::RouteClosed(_) => fuigo_sampling_types::error::CHATGPT_ROUTE_CLOSED.into(),
+        SubscriptionError::Plan(text) => (*text).to_owned(),
         SubscriptionError::Cancelled | SubscriptionError::Timeout => {
             format!("{} sign-in did not finish. Choose it again to retry.", provider.label())
         }
@@ -98,18 +100,22 @@ fn begin(seq: u64, provider: SubscriptionProvider) -> tokio::sync::mpsc::Unbound
     code_rx
 }
 
-pub(super) async fn run(tx: &AcpAgentTx, seq: u64, provider: SubscriptionProvider) -> TaskResult {
+pub(super) async fn run(tx: &AcpAgentTx, seq: u64, provider: SubscriptionProvider, account: Option<usize>) -> TaskResult {
     let code_rx = begin(seq, provider);
-    let result = subscription::sign_in_for_tui(
-        provider,
-        |url| {
-            if let Some(s) = shared().as_mut().filter(|s| s.seq == seq) {
-                s.url = Some(url);
-            }
-        },
-        code_rx,
-    )
-    .await;
+    let result = if provider == SubscriptionProvider::Plan {
+        subscription::plan_sign_in_for_tui(account).await
+    } else {
+        subscription::sign_in_for_tui(
+            provider,
+            |url| {
+                if let Some(s) = shared().as_mut().filter(|s| s.seq == seq) {
+                    s.url = Some(url);
+                }
+            },
+            code_rx,
+        )
+        .await
+    };
     if let Err(error) = result {
         shared().take_if(|s| s.seq == seq);
         return TaskResult::AuthFailed {
@@ -154,14 +160,13 @@ async fn adopt(tx: &AcpAgentTx, seq: u64) -> TaskResult {
     .await
 }
 
-/// Remove the provider's stored accounts (local only; nothing is revoked), then have the agent rebuild
-/// its model list so the provider's models leave `/model`.
+/// Rebuild the model list after signing out, even when remote revocation was not confirmed.
 pub(super) async fn sign_out(tx: &AcpAgentTx, provider: SubscriptionProvider) -> TaskResult {
     let error = match subscription::default_store() {
         Ok(store) => store.logout(provider, None).await.err().map(|e| e.to_string()),
         Err(e) => Some(e.to_string()),
     };
-    if error.is_none() {
+    if error.is_none() || provider == SubscriptionProvider::Plan {
         let reload = acp::ExtRequest::new(
             "fuigo/internal/reload_models",
             serde_json::value::to_raw_value(&serde_json::json!({}))
@@ -178,6 +183,35 @@ pub(super) async fn sign_out(tx: &AcpAgentTx, provider: SubscriptionProvider) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plan_sign_out_clears_every_registration() {
+        if fuigo_test_support::env::rerun_in_own_process() { return; }
+        let home = tempfile::tempdir().unwrap();
+        let _home = fuigo_test_support::EnvGuard::set("FUIGO_HOME", home.path());
+        let _switch = fuigo_test_support::EnvGuard::set("FUIGO_CHATGPT_PLAN", "1");
+        let root = home.path().join("subscriptions");
+        std::fs::create_dir_all(&root).unwrap();
+        let registration = |id: &str| serde_json::json!({
+            "client_id":id, "subject":id,
+            "tokens":{"access_token":"initial","scope":"chatgpt.tokens.use.direct",
+                      "expires_at":4102444800_u64,"refresh_pending":false}
+        });
+        let data = serde_json::json!({
+            "ext_agent_host_id":format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "selected":0, "welcomed":true, "registrations":[registration("first"), registration("second")]
+        });
+        let path = root.join("credentials-plan.json");
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let result = sign_out(&tx, SubscriptionProvider::Plan).await;
+        assert!(matches!(result, TaskResult::SubscriptionSignedOut { error: Some(e), .. }
+            if e == SubscriptionError::Revocation.to_string()));
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let rows = saved["registrations"].as_array().unwrap();
+        assert!(rows.len() == 2 && rows.iter().all(|r| r["tokens"].is_null()));
+    }
 
     #[test]
     #[serial_test::serial(subscription_signin_shared)]
@@ -267,6 +301,14 @@ mod tests {
             assert_eq!(agent.await.unwrap(), expected, "early: {early}");
             assert!(shared().is_none());
         }
+    }
+
+    #[test]
+    fn closed_chatgpt_sign_in_offers_model_and_key_choices() {
+        assert_eq!(
+            failure_text(SubscriptionProvider::Chatgpt, &SubscriptionError::RouteClosed(400)),
+            "OpenAI no longer accepts this ChatGPT sign-in. Choose a Flux Router model or a model with your own key: /model (add a key with /login)."
+        );
     }
 
     #[test]

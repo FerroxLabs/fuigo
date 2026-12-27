@@ -137,11 +137,20 @@ pub struct PromptContext {
     /// Not the UI picker name. Defaults to [`DEFAULT_SYSTEM_PROMPT_LABEL`].
     #[serde(default = "default_system_prompt_label")]
     pub system_prompt_label: String,
+    /// Whether the model is offered the MCP search and use tools. The lead agent's text names them only then.
+    #[serde(default = "mcp_tools_offered_default", skip_serializing_if = "is_true")]
+    pub mcp_tools_offered: bool,
 }
 /// Default identity on trim-tool-descriptions (`You are Fuigo released by Ferrox Labs`).
 pub const DEFAULT_SYSTEM_PROMPT_LABEL: &str = "Fuigo";
 fn default_system_prompt_label() -> String {
     DEFAULT_SYSTEM_PROMPT_LABEL.to_string()
+}
+fn mcp_tools_offered_default() -> bool {
+    true
+}
+fn is_true(value: &bool) -> bool {
+    *value
 }
 fn is_template_override_none(t: &TemplateOverride) -> bool {
     matches!(t, TemplateOverride::None)
@@ -179,6 +188,7 @@ impl Default for PromptContext {
             current_date: None,
             is_non_interactive: false,
             system_prompt_label: default_system_prompt_label(),
+            mcp_tools_offered: true,
         }
     }
 }
@@ -231,6 +241,7 @@ impl PromptContext {
             "is_non_interactive": self.is_non_interactive,
             "system_prompt_label": self.system_prompt_label.as_str(),
             "include_browser_verification": self.include_browser_verification,
+            "mcp_tools_offered": self.mcp_tools_offered,
         })
     }
     /// Render the full system prompt via `ToolBridge`.
@@ -312,7 +323,40 @@ mod tests {
             current_date: None,
             is_non_interactive: false,
             system_prompt_label: default_system_prompt_label(),
+            mcp_tools_offered: true,
         }
+    }
+    /// The lead agent's text names the search and use tools only while the model is offered them.
+    #[test]
+    fn lead_agent_text_names_the_tool_search_only_when_offered() {
+        use fuigo_tools::types::tool::ToolKind;
+        let tools = [
+            (ToolKind::Skill, "skill"),
+            (ToolKind::SearchTool, "search_tool"),
+            (ToolKind::UseTool, "use_tool"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k, v.to_string()))
+        .collect();
+        let renderer = TemplateRenderer::new(tools, Default::default());
+        let mut ctx = PromptContext {
+            prompt_mode: PromptMode::Full,
+            prompt_body: crate::config::AgentDefinition::fuigo_build_orchestrator().prompt_body,
+            ..test_context()
+        };
+        ctx.mcp_tools_offered = false;
+        let hidden = ctx.render_with_renderer(&renderer).unwrap();
+        assert!(
+            !hidden.contains("search_tool") && !hidden.contains("use_tool"),
+            "{hidden}"
+        );
+        assert!(hidden.contains("Invoking skills (skill)"), "{hidden}");
+        ctx.mcp_tools_offered = true;
+        let offered = ctx.render_with_renderer(&renderer).unwrap();
+        assert!(
+            offered.contains("(skill, search_tool, use_tool)"),
+            "{offered}"
+        );
     }
     #[test]
     fn standard_primary_template_renders_browser_verification_only_when_flagged() {
@@ -614,6 +658,7 @@ mod tests {
             current_date: None,
             is_non_interactive: false,
             system_prompt_label: default_system_prompt_label(),
+            mcp_tools_offered: true,
         }
     }
     #[test]

@@ -2778,6 +2778,10 @@ impl AgentView {
         };
         // The route Fuigo uses is part of the answer to "which model am I on": "Grok 4.7 \u{b7} Grok subscription".
         let model_label = match self.session.models.current_route_label() {
+            Some(route) if route == "ChatGPT plan" => format!(
+                "{model_label} · {}",
+                fuigo_shell::auth::subscription::PLAN_USAGE
+            ),
             Some(route) => format!("{model_label} \u{b7} {route}"),
             None => model_label,
         };

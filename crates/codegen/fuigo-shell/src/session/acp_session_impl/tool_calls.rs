@@ -2770,6 +2770,7 @@ impl SessionActor {
             approved_without_grant = resolution.approved_without_grant();
             let manager_event = resolution.event;
             let decision = resolution.decision;
+            self.count_permission_prompt(manager_event.as_ref(), &decision, &access_kind);
             // Flush the hit and store this denial now (not at the batch end), so a crash inside a batch keeps it.
             self.flush_laundering_hits();
             self.persist_peer_state().await;

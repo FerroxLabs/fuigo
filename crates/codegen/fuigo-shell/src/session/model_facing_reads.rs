@@ -33,9 +33,14 @@ pub(crate) async fn title_refresh_conversation(handle: &ChatStateHandle) -> Vec<
     handle.get_conversation_for_model().await
 }
 
-/// The turn summary input (the model sees this history plus the instruction).
-pub(crate) async fn turn_summary_conversation(handle: &ChatStateHandle) -> Vec<ConversationItem> {
-    handle.get_conversation_for_model().await
+/// The turn summary input (the model sees this history plus the instruction): the model-facing history under the same
+/// image budget as the main request (`tools` are the ones the request carries), so its beginning is what the main
+/// request sent and it never passes a limit the main request keeps.
+pub(crate) async fn turn_summary_conversation(
+    handle: &ChatStateHandle,
+    tools: &[fuigo_sampling_types::ToolSpec],
+) -> Vec<ConversationItem> {
+    handle.get_budgeted_conversation_for_model(tools).await
 }
 
 /// The goal evaluator's bounded transcript.
@@ -120,12 +125,41 @@ mod tests {
 
     #[tokio::test]
     async fn turn_summary_input_holds_no_marker() {
-        let items = turn_summary_conversation(&handle_with(marker_history())).await;
+        let items = turn_summary_conversation(&handle_with(marker_history()), &[]).await;
         assert!(
             !has_marker(&items),
             "markers reached the turn summary input"
         );
         assert!(super::super::helpers::turn_summary::last_user_anchor(&items).is_some());
+    }
+
+    /// The status-line request repeats the main request's beginning, so it must not send pictures the main one left out.
+    #[tokio::test]
+    async fn turn_summary_input_keeps_to_the_request_image_limit() {
+        use fuigo_sampling_types::ContentPart;
+        let mut history = vec![ConversationItem::system("sys")];
+        history.extend((0..6).map(|n| {
+            ConversationItem::user_with_parts(vec![
+                ContentPart::Text {
+                    text: format!("shot {n}").into(),
+                },
+                ContentPart::Image {
+                    url: format!("data:image/png;base64,{}", "A".repeat(10_000_000)).into(),
+                },
+            ])
+        }));
+        let pictures = |items: &[ConversationItem]| {
+            serde_json::to_string(items)
+                .unwrap()
+                .matches("data:image")
+                .count()
+        };
+        assert_eq!(pictures(&history), 6);
+        let items = turn_summary_conversation(&handle_with(history), &[]).await;
+        assert!(
+            pictures(&items) < 6,
+            "60 MB of pictures passed the request size limit"
+        );
     }
 
     #[tokio::test]
@@ -150,7 +184,7 @@ mod tests {
         let want = json(&plain);
         assert_eq!(json(&handle.get_conversation_for_model().await), want);
         assert_eq!(json(&title_refresh_conversation(&handle).await), want);
-        assert_eq!(json(&turn_summary_conversation(&handle).await), want);
+        assert_eq!(json(&turn_summary_conversation(&handle, &[]).await), want);
         assert_eq!(json(&laziness_source_items(&handle).await), want);
     }
 

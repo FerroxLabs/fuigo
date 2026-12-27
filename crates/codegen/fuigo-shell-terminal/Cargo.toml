@@ -12,7 +12,8 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
 portable-pty = "0.9"
-process-wrap = { version = "9.0.0", features = ["tokio1", "job-object", "creation-flags"] }
+# 9.1 uses windows 0.62, the workspace 0.61: the types passed to it would no longer match.
+process-wrap = { version = "~9.0.0", features = ["tokio1", "job-object", "creation-flags"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shlex = { workspace = true }

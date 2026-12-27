@@ -4,7 +4,7 @@
 //!
 //! Uses a channel-based actor pattern to avoid locks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::doom_loop_telemetry::merge_tightest_trigger;
 use super::inference_metrics::{InferenceLatencyStats, compute_percentiles};
+use crate::session::memory::dream_insights::PromptCount;
 
 /// Sample the process resident-set high-water mark in bytes.
 ///
@@ -539,6 +540,14 @@ pub enum SignalEvent {
     /// Bare echo/printf command executed via the bash tool.
     RecordBareEcho,
 
+    /// The user answered a permission prompt for this rule.
+    RecordPermissionPrompt {
+        rule: String,
+        allowed: bool,
+    },
+    /// Return and clear the permission prompts counted since the last take.
+    TakePermissionPrompts(oneshot::Sender<BTreeMap<String, PromptCount>>),
+
     // === Git/PR Metric Events ===
     /// Successful `git commit` statement in a bash tool call.
     RecordGitCommit,
@@ -644,6 +653,20 @@ impl SessionSignalsHandle {
     /// Runs independently of doom loop detector config.
     pub(crate) fn record_bare_echo(&self) {
         let _ = self.tx.send(SignalEvent::RecordBareEcho);
+    }
+
+    /// Count a permission prompt the user answered.
+    pub(crate) fn record_permission_prompt(&self, rule: String, allowed: bool) {
+        let _ = self
+            .tx
+            .send(SignalEvent::RecordPermissionPrompt { rule, allowed });
+    }
+
+    /// The permission prompts counted since the last call, by rule.
+    pub(crate) async fn take_permission_prompts(&self) -> BTreeMap<String, PromptCount> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(SignalEvent::TakePermissionPrompts(tx));
+        rx.await.unwrap_or_default()
     }
 
     // === Git/PR Metric Methods ===
@@ -998,6 +1021,9 @@ pub struct SessionSignalsActor {
     agent_files_set: HashSet<std::path::PathBuf>,
     /// Distinct files touched by human (for dedup)
     human_files_set: HashSet<std::path::PathBuf>,
+    /// Permission prompts per rule. Kept out of [`SessionSignals`], which is synced to the backend: a rule holds
+    /// command text and stays on this machine.
+    permission_prompts: BTreeMap<String, PromptCount>,
 }
 
 impl SessionSignalsActor {
@@ -1044,6 +1070,7 @@ impl SessionSignalsActor {
             last_completed_turn_tool_outcomes: Vec::new(),
             agent_files_set: HashSet::new(),
             human_files_set: HashSet::new(),
+            permission_prompts: BTreeMap::new(),
         };
         (handle, actor)
     }
@@ -1151,6 +1178,17 @@ impl SessionSignalsActor {
                         tool_call_id,
                         duration_ms,
                     });
+                }
+                SignalEvent::RecordPermissionPrompt { rule, allowed } => {
+                    let count = self.permission_prompts.entry(rule).or_default();
+                    if allowed {
+                        count.allowed += 1;
+                    } else {
+                        count.denied += 1;
+                    }
+                }
+                SignalEvent::TakePermissionPrompts(respond_to) => {
+                    let _ = respond_to.send(std::mem::take(&mut self.permission_prompts));
                 }
                 SignalEvent::RecordBareEcho => {
                     self.signals.bash_bare_echo_count += 1;

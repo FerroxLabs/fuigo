@@ -1357,14 +1357,7 @@ impl acp::Agent for MvpAgent {
         {
             return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
         }
-        let _implicit_unpark = if crate::session::quiesce::entry(arguments.session_id.0.as_ref()).is_some() {
-            // A prompt whose session is still parked after the unpark attempt fails here.
-            crate::extensions::session_park::implicit_unpark(self, &handle, arguments.session_id.0.as_ref())
-                .await?
-        } else {
-            None
-        };
-        if self.models_manager.allowlist_excludes_all() {
+        if self.models_manager.allowlist_excludes_all() && !self.session_model_pinned(&arguments.session_id) {
             let message =
                 crate::agent::models::allowlist_excludes_all_message(&self.cfg.borrow());
             self.send_model_auto_switched(
@@ -1381,13 +1374,20 @@ impl acp::Agent for MvpAgent {
         let dispatch_lock = self.dispatch_lock(&arguments.session_id);
         let dispatch_guard = dispatch_lock.lock().await;
         let pick = self.model_pick(&arguments.session_id).or(pick);
-        if !self.model_pick_settled(&arguments.session_id, pick, cancels).await {
+        if !self.model_pick_settled(&arguments.session_id, pick, cancels).await? {
             return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
         }
+        let _implicit_unpark = if crate::session::quiesce::entry(arguments.session_id.0.as_ref()).is_some() {
+            // A prompt whose session is still parked after the unpark attempt fails here.
+            crate::extensions::session_park::implicit_unpark(self, &handle, arguments.session_id.0.as_ref())
+                .await?
+        } else {
+            None
+        };
         let latched_model = self
             .session_registry
             .unavailable_model(&arguments.session_id);
-        if let Some(unavailable_model) = latched_model {
+        if let Some(unavailable_model) = latched_model && !self.session_model_pinned(&arguments.session_id) {
             let models = self.models_manager.models();
             let available = self.models_manager.available();
             let restore_model_id = selectable_catalog_key_for_persisted(
@@ -1450,21 +1450,13 @@ impl acp::Agent for MvpAgent {
                     }),
                     ),
                 );
-                let notice = if self.session_model_pinned(&arguments.session_id) {
-                    format!(
-                        "Model \"{}\" is no longer available; choose a model.",
-                        unavailable_model.0
-                    )
-                } else {
-                    "Your previous model is no longer available and could not \
-                     be switched to a compatible model. Please start a new session."
-                        .to_string()
-                };
+                let notice = "Your previous model is no longer available and could not \
+                     be switched to a compatible model. Please start a new session.";
                 self.send_model_auto_switched(
                         &arguments.session_id,
                         &acp::ModelId::new(String::new()),
                         &acp::ModelId::new(String::new()),
-                        &notice,
+                        notice,
                     )
                     .await;
                 return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
@@ -3745,7 +3737,7 @@ impl MvpAgent {
         });
     }
     /// The model of `id` if a user may run it here.
-    fn usable_model(&self, id: &acp::ModelId) -> Result<ModelEntry, acp::Error> {
+    pub(super) fn usable_model(&self, id: &acp::ModelId) -> Result<ModelEntry, acp::Error> {
         let model = self.resolve_asked_model(id)?;
         if !model.info.user_selectable {
             return Err(crate::acp_error::invalid_params(
@@ -3777,28 +3769,84 @@ impl MvpAgent {
         session_id: &acp::SessionId,
         pick: Option<Rc<ModelPick>>,
         mut cancels: tokio::sync::broadcast::Receiver<acp::SessionId>,
-    ) -> bool {
-        let Some(mut pick) = pick else { return true };
+    ) -> Result<bool, acp::Error> {
         let cancelled = async {
             while !matches!(cancels.recv().await, Ok(cancelled) if cancelled == *session_id) {}
         };
         tokio::pin!(cancelled);
-        loop {
+        let retry = pick.is_none();
+        let mut pending = pick;
+        while let Some(pick) = pending {
             let end = tokio::select! {
                 biased;
                 end = pick.ended() => end,
-                _ = &mut cancelled => return false,
+                _ = &mut cancelled => return Ok(false),
             };
             match end {
-                PickEnd::Landed(_) => return true,
-                PickEnd::Closed => return false,
-                PickEnd::Replaced(next) => pick = next,
+                PickEnd::Landed(_) => break,
+                PickEnd::Closed => return Ok(false),
+                PickEnd::Replaced(next) => pending = Some(next),
                 PickEnd::Refused(error) => {
                     self.announce_refused_pick(session_id, &pick, &error).await;
-                    return true;
+                    break;
                 }
             }
         }
+        if !self.session_model_pinned(session_id) {
+            return Ok(true);
+        }
+        let Some(handle) = self.resident_handle(session_id) else { return Ok(false) };
+        let blocked = self.session_registry.unavailable_model(session_id);
+        let id = blocked.as_ref().unwrap_or(&handle.model_id);
+        let models = &self.models_manager;
+        if blocked.is_none() && !models.allowlist_excludes_all() && self.usable_model(id).is_ok() {
+            return Ok(true);
+        }
+        self.session_registry.set_unavailable_model(session_id, id.clone());
+        // A pick already waited for the lists within this prompt's budget.
+        if retry && self.resolve_asked_model(id).is_err() && models.model_lists_incomplete(&id.0) {
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => return Ok(false),
+                _ = models.retry_model_list(&id.0) => {}
+            }
+            if self.session_registry.unavailable_model(session_id).as_ref() != Some(id) {
+                return Ok(self.is_resident(session_id) && self.session_registry.unavailable_model(session_id).is_none());
+            }
+        }
+        let error = if !models.allowlist_excludes_all() && self.usable_model(id).is_ok() {
+            use crate::agent::handlers::model_switch;
+            match model_switch::apply(
+                self,
+                acp::SetSessionModelRequest::new(session_id.clone(), id.clone()),
+                model_switch::SwitchEffort::Preserve,
+                model_switch::SwitchContextWindow::Preserve,
+                model_switch::ConfigNotice::Send,
+                Some(crate::session::ModelSwitchOrigin::Restore { auto: None }),
+            ).await {
+                Ok(_) => return Ok(true),
+                Err(error) => error,
+            }
+        } else if models.names_model(&id.0) || models.allowlist_excludes_all()
+            || (models.model_in_catalog(&id.0) && !models.model_lists_incomplete(&id.0))
+        {
+            crate::acp_error::model_unavailable(&id.0, "not_allowed")
+        } else if self.is_session_based_auth() && self.auth_manager.current_or_expired().is_none() {
+            crate::acp_error::auth_required(crate::agent::auth_method::AUTH_ERROR_SESSION_EXPIRED)
+        } else if models.subscribe_auth_notice().borrow().is_some() {
+            crate::acp_error::auth_required(crate::agent::auth_method::AUTH_ERROR_API_KEY)
+        } else if models.model_lists_incomplete(&id.0) {
+            let reason = if models.list_timed_out() { "list_timeout" } else { "list_failed" };
+            crate::acp_error::model_unavailable(&id.0, reason)
+        } else {
+            crate::acp_error::model_unavailable(&id.0, "not_listed")
+        };
+        let reason = format!(
+            "Session blocked. {} Use /model to choose a model.",
+            crate::sampling::error::acp_error_text(&error)
+        );
+        self.send_model_auto_switched(session_id, id, &acp::ModelId::new(""), &reason).await;
+        Err(error)
     }
     /// Wait until no pick of the session is under way.
     pub(crate) async fn side_call_pick_settled(&self, session_id: &acp::SessionId) {
@@ -3813,6 +3861,9 @@ impl MvpAgent {
         let Some(used) = self.resident_handle(session_id).map(|handle| handle.model_id) else {
             return;
         };
+        if self.session_model_pinned(session_id) && self.session_registry.unavailable_model(session_id).is_some() {
+            return;
+        }
         if used == pick.model_id || pick.announced.replace(true) {
             return;
         }
@@ -3851,7 +3902,7 @@ impl MvpAgent {
                     // A pick that ended otherwise meanwhile speaks for itself.
                     _ if pick.end.borrow().is_some() => {}
                     Ok(response) => {
-                        if pick.pin.get() {
+                        if pick.pin.get() && !agent.session_model_pinned(session_id) {
                             agent.pin_session_model(session_id).await;
                         }
                         pick.end(PickEnd::Landed(response));

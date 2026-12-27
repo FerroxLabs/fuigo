@@ -3928,6 +3928,7 @@ pub(crate) struct SessionDeps {
 pub(crate) async fn new(
     info: &Info,
     model_id: acp::ModelId,
+    model_pinned: bool,
     deps: SessionDeps,
     session_writer: fuigo_session_writer::SessionWriter,
 ) -> io::Result<PersistenceHandle> {
@@ -3953,10 +3954,14 @@ pub(crate) async fn new(
     }
     // F5-C4 (design §5.5): the persistence task writes as a clone of the session's live writer; the clone drops with
     // the task (the session's end), inside the close budget (§6.1).
-    let storage: Box<dyn StorageAdapter> =
-        Box::new(JsonlStorageAdapter::with_root(root_dir).with_writer(session_writer));
-
-    let mut summary = storage.init_session(info, model_id.clone()).await?;
+    let storage = JsonlStorageAdapter::with_root(root_dir).with_writer(session_writer);
+    let mut summary = storage
+        .init_session_for(info, model_id.clone(), None, model_pinned)
+        .await?;
+    if model_pinned && !summary.model_pinned {
+        write_model_pinned(info, true).await?;
+    }
+    let storage: Box<dyn StorageAdapter> = Box::new(storage);
     touch_worktree_for_session(info).await;
 
     // Stamp the claimed kind only on a summary that has none yet: a dir left by a crash keeps its persisted kind (init_session already loaded it)
@@ -4056,7 +4061,7 @@ pub(crate) async fn new_with_explicit_dir(
     let storage = JsonlStorageAdapter::with_explicit_session_dir(session_writer.dir().to_owned())
         .with_writer(session_writer);
     let mut summary = storage
-        .init_session_for(info, model_id.clone(), workflow_child)
+        .init_session_for(info, model_id.clone(), workflow_child, false)
         .await?;
     let storage: Box<dyn StorageAdapter> = Box::new(storage);
     touch_worktree_for_session(info).await;

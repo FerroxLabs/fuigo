@@ -45,6 +45,8 @@ ACP clients can set `"_meta": { "yoloMode": true }` on `session/new`. See [Agent
 
 **Interactive TUI:** `Shift+Tab` / `Ctrl+O`, `/always-approve` or `/auto`, or `/settings` ([shortcuts](03-keyboard-shortcuts.md), [commands](04-slash-commands.md)).
 
+If Fuigo can’t write a less restrictive mode to `config.toml`, it warns you and keeps the mode for this session only, so `/new` still uses the previous default.
+
 **CLI:**
 
 ```bash

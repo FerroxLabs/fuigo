@@ -731,9 +731,10 @@ async fn run_read_one(
     invoking_param_names: &crate::types::resources::InvokingToolParamNames,
     byte_budget: usize,
 ) -> Result<ReadFileOutput, fuigo_tool_runtime::ToolError> {
-    let (cwd, display_cwd, fs, hints_enabled, hint_deny_globs);
+    let (cwd, display_cwd, fs, versions, hints_enabled, hint_deny_globs);
     {
-        let res = resources.lock().await;
+        let mut res = resources.lock().await;
+        versions = res.file_versions();
         cwd = match cwd_override {
             Some(ref dir) => dir.clone(),
             None => res.require::<Cwd>()?.0.clone(),
@@ -842,6 +843,7 @@ async fn run_read_one(
             });
         }
     };
+    let source_hash = blake3::hash(&file_bytes);
     if let Ok(metadata) = bytes_to_metadata(&file_bytes)
         && metadata.is_image()
     {
@@ -850,11 +852,15 @@ async fn run_read_one(
             &file_bytes,
             &metadata.mime_type,
         ) {
-            return Ok(crate::implementations::read_file::image::image_read_output(
+            let output = crate::implementations::read_file::image::image_read_output(
                 file_bytes,
                 metadata.mime_type,
             )
-            .await);
+            .await;
+            if matches!(output, ReadFileOutput::ImageContent(_)) {
+                versions.remember(&path, source_hash);
+            }
+            return Ok(output);
         }
         if let Some(svg_text) = crate::implementations::read_file::extract_svg_text(&file_bytes) {
             file_bytes = svg_text.into_bytes();
@@ -870,11 +876,20 @@ async fn run_read_one(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    if is_pdf_file(&file_bytes, &extension) {
-        return handle_pdf(file_bytes, &path, input.pages, input.format.as_deref()).await;
-    }
-    if extension == "pptx" {
-        return handle_pptx(file_bytes, &path).await;
+    let pdf = is_pdf_file(&file_bytes, &extension);
+    if pdf || extension == "pptx" {
+        let output = if pdf {
+            handle_pdf(file_bytes, &path, input.pages, input.format.as_deref()).await?
+        } else {
+            handle_pptx(file_bytes, &path).await?
+        };
+        if matches!(
+            output,
+            ReadFileOutput::FileContent(_) | ReadFileOutput::PdfPageImages(_)
+        ) {
+            versions.remember(&path, source_hash);
+        }
+        return Ok(output);
     }
     if crate::util::binary::is_binary(&extension, &file_bytes) {
         tracing::info!(
@@ -891,6 +906,7 @@ async fn run_read_one(
     }
     let file_content = String::from_utf8_lossy(&file_bytes).into_owned();
     if file_content.is_empty() {
+        versions.remember(&path, source_hash);
         let stored_offset = stored_read_offset(input.offset);
         return Ok(ReadFileOutput::FileContent(FileContent {
             content: String::new(),
@@ -1008,6 +1024,7 @@ async fn run_read_one(
             concise.push_str(&hint);
         }
     }
+    versions.remember(&path, source_hash);
     Ok(ReadFileOutput::FileContent(FileContent {
         content,
         content_concise,

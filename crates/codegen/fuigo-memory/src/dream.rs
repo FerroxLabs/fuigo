@@ -109,6 +109,18 @@ nothing about the current conversation.
 
 If the session logs contain nothing worth persisting, respond with NO_REPLY.";
 
+/// The dream's system prompt; with `insights` it also asks for the insights part.
+pub fn dream_system_prompt(insights: bool) -> String {
+    if insights {
+        format!(
+            "{DREAM_SYSTEM_PROMPT}\n\n{}",
+            crate::dream_insights::INSIGHTS_PROMPT
+        )
+    } else {
+        DREAM_SYSTEM_PROMPT.to_owned()
+    }
+}
+
 /// Outcome of a dream consolidation attempt.
 #[derive(Debug)]
 pub struct DreamResult {
@@ -139,6 +151,8 @@ pub struct DreamMessage {
     pub processed_stems: Vec<String>,
     /// Exact source snapshots retained for the successful processing receipt.
     pub source_snapshots: Vec<(String, String)>,
+    /// The signals included in `content`, by session suffix: the evidence a permission suggestion is checked against.
+    pub signals: std::collections::BTreeMap<String, crate::dream_insights::Signals>,
 }
 
 /// Returns `true` if the content is scaffold boilerplate that should not be fed to the dream model as existing memory context.
@@ -232,6 +246,45 @@ pub fn build_dream_user_message_checked(
     stems: &[String],
     existing_memory: Option<&str>,
 ) -> Result<DreamMessage, DreamInputError> {
+    build_message(sessions_dir, stems, existing_memory, None)
+}
+
+/// The same input for a dream that also writes insights: the sessions' signals are added inside the same size cap, and
+/// the insights marker is removed, so only the model can write one. Signals never decide whether the dream runs.
+pub fn build_dream_user_message_with_signals(
+    sessions_dir: &Path,
+    stems: &[String],
+    existing_memory: Option<&str>,
+    exclude_sid8: Option<&str>,
+) -> Result<DreamMessage, DreamInputError> {
+    let signals = crate::dream_insights::read_signals(sessions_dir, stems, exclude_sid8);
+    let mut message = build_message(
+        sessions_dir,
+        stems,
+        existing_memory,
+        Some(signals.block.len()),
+    )?;
+    if !signals.block.is_empty() {
+        let content = format!("{}\n\n{}", message.content, signals.block);
+        if crate::safety::is_safe_memory(&content) {
+            message.content = content;
+            message.source_snapshots.extend(signals.snapshots);
+            message.signals = signals.by_session;
+        } else {
+            tracing::warn!(target: LOG, "DREAM_BUILD_MESSAGE: signals excluded by the memory content filter");
+        }
+    }
+    Ok(message)
+}
+
+/// `signals_len` is `Some` for a dream with insights: the size its signals take from the cap.
+fn build_message(
+    sessions_dir: &Path,
+    stems: &[String],
+    existing_memory: Option<&str>,
+    signals_len: Option<usize>,
+) -> Result<DreamMessage, DreamInputError> {
+    let max_chars = MAX_DREAM_INPUT_CHARS - signals_len.unwrap_or(0);
     let existing_len = existing_memory.map_or(0, str::len);
     let mut buf = String::with_capacity(existing_len + stems.len().min(10) * 2000);
 
@@ -295,17 +348,21 @@ pub fn build_dream_user_message_checked(
             processed_stems.push(stem.clone());
             source_snapshots.push((stem.clone(), content));
 
-            if buf.len() >= MAX_DREAM_INPUT_CHARS {
+            if buf.len() >= max_chars {
                 tracing::warn!(
                     target: LOG,
                     sessions_read = processed_stems.len(),
                     total = stems.len(),
                     chars = buf.len(),
-                    "DREAM_BUILD_MESSAGE: truncated input at {MAX_DREAM_INPUT_CHARS} chars"
+                    "DREAM_BUILD_MESSAGE: truncated input at {max_chars} chars"
                 );
                 break;
             }
         }
+    }
+    if signals_len.is_some() {
+        // Before the check below, so it judges the text the model will read.
+        buf = crate::dream_insights::strip_marker(&buf);
     }
     // Separately admitted parts (a file name, the end of one session, the start of the
     // next) can still form a rejected phrase once joined: judge the model input as a whole.
@@ -335,6 +392,7 @@ pub fn build_dream_user_message_checked(
         content: buf,
         processed_stems,
         source_snapshots,
+        signals: Default::default(),
     })
 }
 
@@ -464,6 +522,7 @@ mod tests {
             min_sessions: 5,
             stale_lock_secs: 3600,
             check_interval_secs: None,
+            insights: true,
         }
     }
 

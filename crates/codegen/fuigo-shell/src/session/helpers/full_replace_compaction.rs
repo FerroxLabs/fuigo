@@ -36,6 +36,8 @@ use crate::session::helpers::session_compact::{
 struct SamplerState {
     last_success: Option<CompactOutput>,
     last_attempted_items: Option<Vec<ConversationItem>>,
+    /// The provider facts of the latest failed attempt; empty after an attempt that did not fail at the provider.
+    last_upstream: fuigo_sampling_types::error::UpstreamError,
 }
 
 impl SamplerState {
@@ -109,6 +111,11 @@ impl ShellCompactionSampler {
         self.state.lock().unwrap().last_success.take()
     }
 
+    /// What the provider said about the latest failed attempt (its code, the retry-after seconds), if anything.
+    pub(crate) fn last_upstream(&self) -> fuigo_sampling_types::error::UpstreamError {
+        self.state.lock().unwrap().last_upstream.clone()
+    }
+
     /// Take the exact image-budgeted items from the latest transport attempt.
     pub(crate) fn take_last_attempted_items(&self) -> Option<Vec<ConversationItem>> {
         self.state.lock().unwrap().last_attempted_items.take()
@@ -134,7 +141,11 @@ impl CompactionSampler for ShellCompactionSampler {
             self.sampling_config.max_request_bytes,
             self.compaction_tool_tokens,
         );
-        self.state.lock().unwrap().record_attempt(&chat_history);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.record_attempt(&chat_history);
+            state.last_upstream = Default::default();
+        }
 
         match generate_session_compact(
             chat_history,
@@ -159,7 +170,11 @@ impl CompactionSampler for ShellCompactionSampler {
                     thinking: String::new(),
                 })
             }
-            Err(failure) => Err(compact_failure_to_sample_error(failure)),
+            Err(failure) => {
+                self.state.lock().unwrap().last_upstream =
+                    crate::session::helpers::session_compact::failure_upstream(&failure);
+                Err(compact_failure_to_sample_error(failure))
+            }
         }
     }
 }

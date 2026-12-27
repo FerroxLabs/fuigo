@@ -6,6 +6,7 @@ use futures_util::future::BoxFuture;
 use reqwest::{Request, Response};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,12 +14,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub enum SubscriptionKind {
     Chatgpt,
     Xai,
+    Plan,
 }
 impl SubscriptionKind {
     pub fn base_url(self) -> &'static str {
         match self {
             Self::Chatgpt => "https://chatgpt.com/backend-api/codex",
             Self::Xai => "https://api.x.ai/v1",
+            Self::Plan => "https://api.openai.com/v1",
         }
     }
     /// The subscription whose own inference endpoint `base_url` names (P192), or `None`.
@@ -50,6 +53,7 @@ impl SubscriptionKind {
         match self {
             Self::Chatgpt => Recipient::ChatGptInference,
             Self::Xai => Recipient::XaiInference,
+            Self::Plan => Recipient::PlanInference,
         }
     }
     fn accepts(self, request: &Request) -> bool {
@@ -65,6 +69,7 @@ pub struct SubscriptionBearer {
     token: String,
     account: String,
     expires_at: u64,
+    fresh: Option<Arc<AtomicBool>>,
 }
 impl std::fmt::Debug for SubscriptionBearer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -77,7 +82,12 @@ impl SubscriptionBearer {
             token,
             account,
             expires_at,
+            fresh: None,
         }
+    }
+    pub fn with_fresh_sign_in(mut self, fresh: Option<Arc<AtomicBool>>) -> Self {
+        self.fresh = fresh;
+        self
     }
 }
 pub trait SubscriptionResolver: Send + Sync + std::fmt::Debug {
@@ -93,7 +103,8 @@ pub(crate) fn adapt_body(kind: SubscriptionKind, body: &mut serde_json::Value) -
     if kind == SubscriptionKind::Xai {
         return Ok(());
     }
-    let body = body
+    let value = body;
+    let body = value
         .as_object_mut()
         .ok_or(SamplingError::InvalidConfiguration(
             "invalid subscription request body",
@@ -136,6 +147,83 @@ pub(crate) fn adapt_body(kind: SubscriptionKind, body: &mut serde_json::Value) -
             "You are Fuigo, a coding assistant.".into(),
         );
     }
+    if kind == SubscriptionKind::Plan {
+        if let Some(slug) = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.strip_prefix("chatgpt-plan/"))
+            .map(str::to_owned)
+        {
+            body.insert("model".into(), slug.into());
+        }
+        let input = body
+            .get_mut("input")
+            .ok_or(SamplingError::InvalidConfiguration(
+                "Missing ChatGPT input.",
+            ))?;
+        if let Some(text) = input.as_str() {
+            *input = serde_json::json!([{"role":"user","content":text}]);
+        }
+        let items = input
+            .as_array_mut()
+            .ok_or(SamplingError::InvalidConfiguration(
+                "Invalid ChatGPT input.",
+            ))?;
+        items.retain_mut(|item| {
+            if let Some(parts) = item.get_mut("content").and_then(|v| v.as_array_mut()) {
+                parts.retain(|p| {
+                    matches!(
+                        p["type"].as_str(),
+                        Some(
+                            "input_text" | "output_text" | "input_image" | "input_file" | "refusal"
+                        )
+                    )
+                });
+                if parts.is_empty() {
+                    return false;
+                }
+            }
+            matches!(
+                item["type"].as_str(),
+                None | Some(
+                    "message"
+                        | "reasoning"
+                        | "function_call"
+                        | "function_call_output"
+                        | "custom_tool_call"
+                        | "custom_tool_call_output"
+                        | "web_search_call"
+                )
+            )
+        });
+        if let Some(tools) = body.get_mut("tools").and_then(|v| v.as_array_mut()) {
+            tools.retain(|t| match t["type"].as_str() {
+                Some("web_search") => true,
+                Some("function" | "custom") => !matches!(
+                    t["name"].as_str(),
+                    Some(
+                        "image_gen"
+                            | "image_edit"
+                            | "image_to_video"
+                            | "reference_to_video"
+                            | "video_gen"
+                            | "tool_search"
+                            | "programmatic_tool_calling"
+                            | "web_search"
+                            | "WebSearch"
+                    )
+                ),
+                _ => false,
+            });
+        }
+        if body
+            .get("tool_choice")
+            .is_some_and(|choice| !choice.is_string())
+        {
+            body.remove("tool_choice");
+        }
+        group_tools_for_plan(value);
+    }
     Ok(())
 }
 
@@ -145,8 +233,6 @@ const PLAN_NAMESPACE: &str = "fuigo";
 /// Turns a body [`adapt_body`] made for the Codex backend into the form `api.openai.com/v1/responses` takes with a
 /// ChatGPT plan token: function and custom tools only inside a namespace, and past calls naming that namespace as the
 /// provider returned them. Hosted tools (web search) stay where they are. Tool names do not change.
-// shortcut: not wired to a provider yet, add when the plan sign-in lands
-#[cfg_attr(not(test), allow(dead_code))]
 fn group_tools_for_plan(body: &mut serde_json::Value) {
     let kind = |item: &serde_json::Value| {
         item.get("type")
@@ -190,7 +276,7 @@ fn authorize_request(
     request: &mut Request,
     bearer: SubscriptionBearer,
     kind: SubscriptionKind,
-) -> Result<()> {
+) -> Result<Option<Arc<AtomicBool>>> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -230,7 +316,7 @@ fn authorize_request(
         })?;
         request.headers_mut().insert("chatgpt-account-id", account);
     }
-    Ok(())
+    Ok(bearer.fresh)
 }
 
 /// Bounds the wait for response headers; `None` leaves it unbounded (non-streaming calls).
@@ -288,11 +374,16 @@ pub(crate) async fn dispatch(
                 SamplingError::InvalidConfiguration(
                     "execution deadline exhausted during subscription authentication",
                 )
-            })??
+            })?
     } else {
-        resolver.resolve().await?
+        resolver.resolve().await
     };
-    authorize_request(&mut request, bearer, kind)?;
+    if let Err(error @ SamplingError::ChatgptRouteClosed(_)) = &bearer
+        && let Some(gate) = gate
+    {
+        gate.on_refusal(error);
+    }
+    let fresh = authorize_request(&mut request, bearer?, kind)?;
     crate::sent_credentials::record_request(&request, &[]);
     crate::request_accounting::clamp_deadline(&mut request)?;
     let client = subscription_client(kind.recipient())?;
@@ -318,7 +409,7 @@ pub(crate) async fn dispatch(
         )
         .await?
         .map_err(|error| crate::client::dispatch_error(error, header_timeout.is_some()))?;
-        return classify(response, flux_routed).await;
+        return classify(response, flux_routed, kind, fresh).await;
     }
     // The resolver awaits above may have outlasted a park: re-check right before the send.
     if let Some(gate) = gate {
@@ -338,7 +429,7 @@ pub(crate) async fn dispatch(
         forget_subscription_client(kind.recipient());
     }
     let response = sent?;
-    match classify(response, flux_routed).await {
+    match classify(response, flux_routed, kind, fresh).await {
         Err(mut error) => {
             error.assert_boundary_classified();
             if gate.is_some_and(|g| g.on_refusal(&error))
@@ -381,9 +472,19 @@ const NO_API_KEY_FALLBACK_ADVICE: &str =
 /// status line is the provider refusing before any completion was produced, which is a
 /// different thing from P14's ambiguous exchange (a read that failed *after* a 2xx, where the
 /// reply may have been generated and lost). Nothing in this function can reach a 2xx body.
-async fn classify(mut response: Response, flux_routed: bool) -> Result<Response> {
+async fn classify(
+    mut response: Response,
+    flux_routed: bool,
+    kind: SubscriptionKind,
+    fresh: Option<Arc<AtomicBool>>,
+) -> Result<Response> {
     let status = response.status();
     if status.is_success() {
+        if kind == SubscriptionKind::Chatgpt
+            && let Some(fresh) = fresh
+        {
+            response.extensions_mut().insert(fresh);
+        }
         return Ok(response);
     }
     crate::request_accounting::not_charged();
@@ -393,7 +494,32 @@ async fn classify(mut response: Response, flux_routed: bool) -> Result<Response>
     let retry_after_secs = crate::client::extract_retry_after(status, response.headers());
     let should_retry = crate::client::extract_should_retry(response.headers());
     let model_metadata = crate::client::extract_model_metadata(response.headers());
-    let (body, _) = read_bounded_error_body(&mut response).await;
+    let (body, complete) = read_bounded_error_body(&mut response).await;
+    if kind == SubscriptionKind::Chatgpt && status.is_client_error() && status.as_u16() != 429 {
+        if complete
+            && let Ok(error) = serde_json::from_slice::<serde_json::Value>(&body)
+            && fuigo_sampling_types::error::chatgpt_route_closed(
+                error["error"]["code"]
+                    .as_str()
+                    .or_else(|| error["code"].as_str()),
+            )
+        {
+            return Err(SamplingError::ChatgptRouteClosed(Some(status.as_u16())));
+        }
+        if matches!(status.as_u16(), 401 | 403)
+            && fresh.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(SamplingError::ChatgptSignInRefused(Some(status.as_u16())));
+        }
+    }
+    if kind == SubscriptionKind::Plan {
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        return Err(plan_error(
+            Some(status),
+            &value["error"],
+            response.headers(),
+        ));
+    }
     // Only structured JSON envelopes survive `user_facing_api_error_message`; HTML edge pages
     // and plain-text dumps become status copy, so a raw body can never reach a log or the user.
     let provider = fuigo_sampling_types::user_facing_api_error_message(status, &body);
@@ -408,6 +534,125 @@ async fn classify(mut response: Response, flux_routed: bool) -> Result<Response>
         upstream_type: fuigo_sampling_types::error::parse_error_type(&body),
         upstream_details: upstream_headers.with_body(status.as_u16(), &body),
     })
+}
+
+// Only known codes and fixed advice cross the boundary. An error message can echo credentials.
+fn plan_failure(error: &serde_json::Value, status: u16) -> (u16, &'static str, bool) {
+    match error["code"].as_str().unwrap_or_default() {
+        "subscription_sharing_user_not_eligible" => (
+            403,
+            "This account or workspace is not eligible for ChatGPT plan use.",
+            true,
+        ),
+        "subscription_sharing_usage_limit_exceeded" => (
+            429,
+            "ChatGPT usage limit reached. Manage usage at https://chatgpt.com/settings/usage.",
+            true,
+        ),
+        "subscription_sharing_usage_unavailable" => {
+            (503, "ChatGPT could not check usage. Try again later.", true)
+        }
+        "subscription_sharing_user_unavailable" => (
+            503,
+            "ChatGPT account information is temporarily unavailable.",
+            true,
+        ),
+        "subscription_sharing_unsupported_capability" => (
+            400,
+            match error["param"].as_str() {
+                Some("model") => "Choose a model available on your ChatGPT plan.",
+                Some("tools") => "This tool is unavailable on the ChatGPT plan route.",
+                _ => "This request uses a capability unavailable on the ChatGPT plan route.",
+            },
+            true,
+        ),
+        "subscription_sharing_route_not_supported" => {
+            (403, "ChatGPT does not support this request route.", true)
+        }
+        "subscription_sharing_invalid_user" => (
+            401,
+            "ChatGPT could not verify the selected account. Check your sign-in.",
+            true,
+        ),
+        "chatpass_v2_scope_not_authorized" => (
+            403,
+            "ChatGPT has not granted permission for this operation.",
+            true,
+        ),
+        "chatpass_v2_invalid_authorization_context" => (
+            403,
+            "ChatGPT rejected the client authorization context.",
+            true,
+        ),
+        _ => (
+            status,
+            match status {
+                401 => "Check your ChatGPT account and plan permission.",
+                403 => "ChatGPT policy or regional restrictions prevent this request.",
+                429 => {
+                    "ChatGPT usage limit reached. Manage usage at https://chatgpt.com/settings/usage."
+                }
+                503 => "ChatGPT routing is temporarily unavailable.",
+                _ => "ChatGPT could not complete this request.",
+            },
+            false,
+        ),
+    }
+}
+
+pub fn plan_error_message(status: u16, error: &serde_json::Value) -> &'static str {
+    plan_failure(error, status).1
+}
+
+fn plan_error(
+    status: Option<reqwest::StatusCode>,
+    error: &serde_json::Value,
+    headers: &reqwest::header::HeaderMap,
+) -> SamplingError {
+    let (expected, advice, known) = plan_failure(error, status.map_or(400, |s| s.as_u16()));
+    let status = status.unwrap_or_else(|| reqwest::StatusCode::from_u16(expected).unwrap());
+    let mut message = advice.to_owned();
+    if let Some(id) = headers.get("x-request-id").and_then(|v| v.to_str().ok())
+        && id.starts_with("req_")
+        && id.len() <= 80
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        message.push_str(&format!(" Request ID {id}."));
+    }
+    let code = error["code"].as_str().filter(|_| known);
+    let mut details =
+        fuigo_sampling_types::error::UpstreamError::default().with_body(status.as_u16(), b"{}");
+    details.code = code.map(str::to_owned);
+    SamplingError::Api {
+        status,
+        message,
+        model_metadata: None,
+        retry_after_secs: crate::client::extract_retry_after(status, headers),
+        should_retry: (expected != 503).then_some(false),
+        error_code: code.map(fuigo_sampling_types::ApiErrorCode::parse),
+        upstream_state: None,
+        upstream_type: None,
+        upstream_details: details,
+    }
+}
+
+pub(crate) fn plan_stream_error(
+    data: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<SamplingError> {
+    let event: serde_json::Value = serde_json::from_str(data).ok()?;
+    let error = match event["type"].as_str() {
+        Some("response.failed") => &event["response"]["error"],
+        Some("response.incomplete") => {
+            return Some(SamplingError::InvalidConfiguration(
+                "ChatGPT returned an incomplete response.",
+            ));
+        }
+        Some("error") if event["error"].is_null() => &event,
+        _ if event["error"].is_object() => &event["error"],
+        _ => return None,
+    };
+    Some(plan_error(None, error, headers))
 }
 
 /// Bounded, best-effort read of an error body. A read that fails or times out partway yields
@@ -433,6 +678,7 @@ pub(crate) async fn read_bounded_error_body(response: &mut Response) -> (Vec<u8>
     })
     .await
     .unwrap_or(false);
+    crate::request_accounting::observe_error_usage(&body);
     (body, complete)
 }
 
@@ -495,9 +741,16 @@ pub(crate) fn retain_reasoning_for_model(
 /// output array. Preserve those items, including encrypted reasoning and call IDs.
 #[derive(Default)]
 pub(crate) struct CodexOutput {
+    fresh: Option<Arc<AtomicBool>>,
     items: std::collections::BTreeMap<u32, fuigo_sampling_types::rs::OutputItem>,
 }
 impl CodexOutput {
+    pub(crate) fn new(response: &mut Response) -> Self {
+        Self {
+            fresh: response.extensions_mut().remove(),
+            ..Default::default()
+        }
+    }
     pub(crate) fn observe(&mut self, event: &mut fuigo_sampling_types::rs::ResponseStreamEvent) {
         use fuigo_sampling_types::rs::ResponseStreamEvent as Event;
         let response = match event {
@@ -505,7 +758,12 @@ impl CodexOutput {
                 self.items.insert(done.output_index, done.item.clone());
                 return;
             }
-            Event::ResponseCompleted(done) => &mut done.response,
+            Event::ResponseCompleted(done) => {
+                if let Some(fresh) = self.fresh.take() {
+                    fresh.store(false, Ordering::Relaxed);
+                }
+                &mut done.response
+            }
             Event::ResponseIncomplete(done) => &mut done.response,
             Event::ResponseFailed(done) => &mut done.response,
             _ => return,

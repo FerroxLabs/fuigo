@@ -294,6 +294,7 @@ static SENSITIVE_QUERY_PARAMS: &[&str] = &[
     "code",
     "code_verifier",
     "id_token",
+    "id_token_hint",
     "key",
     "password",
     "refresh_token",
@@ -3585,7 +3586,7 @@ mod tests {
     }
 
     /// The query values the oracle treats as secret: its own copy of the list, so a change on one side shows.
-    const ORACLE_SECRET_KEYS: [&str; 16] = [
+    const ORACLE_SECRET_KEYS: [&str; 17] = [
         "access_token",
         "api_key",
         "assertion",
@@ -3594,6 +3595,7 @@ mod tests {
         "code",
         "code_verifier",
         "id_token",
+        "id_token_hint",
         "key",
         "password",
         "refresh_token",

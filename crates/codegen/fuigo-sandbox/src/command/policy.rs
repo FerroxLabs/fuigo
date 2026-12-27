@@ -659,13 +659,17 @@ pub fn daemon_tmp_dirs() -> &'static [ServedRoot] {
 
 /// The fuigo home's credential stores, write-protected under writes-only: each as a glob that takes its
 /// lock and temp names too, and the file itself when the home cannot be spelled as a glob.
-const FUIGO_HOME_CREDENTIALS: [(&str, &str); 4] = [
+const FUIGO_HOME_CREDENTIALS: [(&str, &str); 5] = [
     ("auth*", "auth.json"),
     ("credentials*", "credentials.json"),
     ("mcp_credentials*", "mcp_credentials.json"),
     (
         "subscriptions/credentials*",
         "subscriptions/credentials.json",
+    ),
+    (
+        "subscriptions/credentials*",
+        "subscriptions/credentials-plan.json",
     ),
 ];
 
@@ -704,6 +708,7 @@ fn read_denies_for(
     for name in [
         fuigo_config::REMOTE_PAIRING_DIR,
         fuigo_config::REMOTE_AUTH_DIR,
+        "subscriptions",
     ] {
         let written = fuigo_home.join(name);
         let resolved = canonical_path(&written);

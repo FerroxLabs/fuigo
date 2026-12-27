@@ -7,6 +7,7 @@ use crate::permission::bash_command_splitting::{
     try_parse_shell, try_parse_word_only_commands_sequence, unwrap_wrappers,
 };
 use crate::permission::state::PermissionState;
+use crate::permission::types::AccessKind;
 
 /// Whether accepting the always-allow row at scope `n` (the first `n` highlighted words) persists a grant that replays.
 /// The left/right arrows use this to skip scopes that would save nothing.
@@ -169,6 +170,40 @@ pub fn always_allow_row_is_effective(cmd: &str) -> bool {
         super::BashGrantOpts::PRE_CLASSIFIER,
     )
     .is_some_and(|(decision, _)| matches!(decision, crate::permission::types::Decision::Allow))
+}
+
+/// The permission rule that says what the prompt's "Always allow" option for `access` grants, or `None` when the option
+/// is not offered or no rule says the same. A rule matches by prefix, so a command whose grant is pinned to the exact
+/// text (`rm`, `git push`, an interpreter) has none: the rule would cover more than the grant.
+pub fn always_allow_rule(access: &AccessKind) -> Option<String> {
+    // Characters with a meaning in rule syntax would change what the rule covers.
+    let literal = |s: &str| {
+        !s.is_empty()
+            && !s.chars().any(|c| {
+                c.is_control() || matches!(c, '(' | ')' | '\\' | '*' | '?' | '[' | ']' | '{' | '}')
+            })
+    };
+    match access {
+        AccessKind::Bash(cmd) => {
+            if !always_allow_row_is_effective(cmd) {
+                return None;
+            }
+            let words = primary_command_from_script(cmd)?.highlighted_words;
+            if super::always_allow_scope_pinned(&words) {
+                return None;
+            }
+            let scope = words[..super::default_always_allow_scope(&words)].join(" ");
+            literal(&scope).then(|| format!("Bash({scope}:*)"))
+        }
+        AccessKind::MCPTool { name, .. } => {
+            (literal(name) && name.contains("__")).then(|| format!("mcp__{name}"))
+        }
+        AccessKind::WebFetch(url) => {
+            let host = super::normalize_domain(url::Url::parse(url).ok()?.host_str()?);
+            literal(&host).then(|| format!("WebFetch(domain:{host})"))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

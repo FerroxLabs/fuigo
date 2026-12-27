@@ -357,6 +357,7 @@ fn deserialize_response_event(data: &str) -> Result<Option<rs::ResponseStreamEve
                     return Ok(Some(event));
                 }
             }
+            crate::request_accounting::observe_error_usage(data.as_bytes());
             return Err(serde_failure(
                 "ResponseStreamEvent from stream",
                 &first_err,
@@ -376,6 +377,10 @@ fn apply_terminal_event_overrides(event: &mut rs::ResponseStreamEvent, data: &st
     let response = match event {
         rs::ResponseStreamEvent::ResponseCompleted(e) => &mut e.response,
         rs::ResponseStreamEvent::ResponseIncomplete(e) => &mut e.response,
+        rs::ResponseStreamEvent::ResponseFailed(_) => {
+            crate::request_accounting::observe_error_usage(data.as_bytes());
+            return;
+        }
         _ => return,
     };
     // Re-parse for fields async_openai's types omit (context total, cost ticks).
@@ -1207,6 +1212,15 @@ impl SamplingClient {
     /// Pre-computes the default request headers.
     /// This does not perform any network I/O.
     pub fn new(mut config: SamplerConfig) -> Result<Self> {
+        // A session can outlive sign-out or a switch change. Never dispatch its plan row as an API-key request.
+        if config.model.starts_with("chatgpt-plan/")
+            && config.subscription != Some(crate::subscription::SubscriptionKind::Plan)
+            && config.base_url == crate::subscription::SubscriptionKind::Plan.base_url()
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "subscription login required for the selected provider/account",
+            ));
+        }
         if config.subscription.is_some() {
             config.api_key = None;
             config.bearer_resolver = None;
@@ -2069,6 +2083,7 @@ impl SamplingClient {
                         if let Some(stream_error) = parse_boundary_stream_error(
                             data,
                             upstream_headers.flux_routed,
+                            false,
                             refusal_gate.as_deref(),
                         ) {
                             Some(Err(stream_error))
@@ -2082,6 +2097,9 @@ impl SamplingClient {
                                         }
                                     })
                                     .map_err(|e| {
+                                        crate::request_accounting::observe_error_usage(
+                                            data.as_bytes(),
+                                        );
                                         serde_failure(
                                             "ChatCompletionChunk from stream",
                                             &e,
@@ -2181,7 +2199,13 @@ impl SamplingClient {
         &self,
         mut request: CreateResponseWrapper,
     ) -> Result<rs::Response> {
-        if self.subscription == Some(crate::subscription::SubscriptionKind::Chatgpt) {
+        if matches!(
+            self.subscription,
+            Some(
+                crate::subscription::SubscriptionKind::Chatgpt
+                    | crate::subscription::SubscriptionKind::Plan
+            )
+        ) {
             let (mut events, _, _) = self.create_response_stream(request).await?;
             while let Some(event) = events.next().await {
                 match event? {
@@ -2490,7 +2514,19 @@ impl SamplingClient {
         }
 
         let model_metadata = extract_model_metadata(response.headers());
+        let mut codex_output = matches!(
+            self.subscription,
+            Some(
+                crate::subscription::SubscriptionKind::Chatgpt
+                    | crate::subscription::SubscriptionKind::Plan
+            )
+        )
+        .then(|| crate::subscription::CodexOutput::new(&mut response));
+        let chatgpt_route =
+            self.subscription == Some(crate::subscription::SubscriptionKind::Chatgpt);
 
+        let plan_headers = (self.subscription == Some(crate::subscription::SubscriptionKind::Plan))
+            .then(|| response.headers().clone());
         let byte_stream = strip_leading_bom(limit_stream_bytes(
             response.bytes_stream(),
             MAX_STREAM_BYTES,
@@ -2500,9 +2536,6 @@ impl SamplingClient {
         let refusal_gate = self.dispatch_gate.clone();
 
         let doom_loop_for_stream = doom_loop.clone();
-        let mut codex_output = (self.subscription
-            == Some(crate::subscription::SubscriptionKind::Chatgpt))
-        .then(crate::subscription::CodexOutput::default);
 
         // The scan item is an `Option`: `Some(None)` skips an absorbed doom-loop event without terminating the stream (`filter_map` below)
         // An outer `None` still ends the stream
@@ -2518,12 +2551,21 @@ impl SamplingClient {
                             return std::future::ready(None);
                         }
 
-                        tracing::info!(
-                            target: crate::sampling_log::TARGET,
-                            event = "sse_chunk",
-                            backend = "responses",
-                            data = %data,
-                        );
+                        if let Some(headers) = &plan_headers {
+                            if let Some(error) =
+                                crate::subscription::plan_stream_error(data, headers)
+                            {
+                                *had_transport_error = true;
+                                return std::future::ready(Some(Some(Err(error))));
+                            }
+                        } else {
+                            tracing::info!(
+                                target: crate::sampling_log::TARGET,
+                                event = "sse_chunk",
+                                backend = "responses",
+                                data = %data,
+                            );
+                        }
 
                         // Intercept the non-standard doom-loop event before typed deserialization
                         // async-openai's event enum does not know it and would fail to parse it
@@ -2537,6 +2579,7 @@ impl SamplingClient {
                         } else if let Some(stream_error) = parse_boundary_stream_error(
                             data,
                             upstream_headers.flux_routed,
+                            chatgpt_route,
                             refusal_gate.as_deref(),
                         ) {
                             Some(Some(Err(stream_error)))
@@ -2870,6 +2913,7 @@ impl SamplingClient {
                         if let Some(stream_error) = parse_boundary_stream_error(
                             data,
                             upstream_headers.flux_routed,
+                            false,
                             refusal_gate.as_deref(),
                         ) {
                             Some(Some(Err(stream_error)))
@@ -2882,11 +2926,14 @@ impl SamplingClient {
                             {
                                 Ok(Some(event)) => Some(Some(Ok(event))),
                                 Ok(None) => Some(None),
-                                Err(e) => Some(Some(Err(serde_failure(
-                                    "MessageStreamEvent from stream",
-                                    &e,
-                                    data.len(),
-                                )))),
+                                Err(e) => {
+                                    crate::request_accounting::observe_error_usage(data.as_bytes());
+                                    Some(Some(Err(serde_failure(
+                                        "MessageStreamEvent from stream",
+                                        &e,
+                                        data.len(),
+                                    ))))
+                                }
                             }
                         }
                     }
@@ -3178,6 +3225,14 @@ impl SamplingClient {
             let response = result
                 .map(|(response, _metrics)| response)
                 .map_err(stream_collect_error)?;
+            if let Some(usage) = &response.usage {
+                let model = response.assistant().and_then(|a| a.model_id.as_deref());
+                crate::request_accounting::observe_usage(
+                    model.unwrap_or_default(),
+                    usage,
+                    response.cost_usd_ticks,
+                );
+            }
             apply_length_policy(length_policy, response)
         };
         let result = receipt.scope(collect).await;
@@ -3235,13 +3290,9 @@ pub(crate) fn apply_length_policy(
 
 /// Rebuild `Api` from stream-collected info, preserving status, `Retry-After`, and `x-should-retry` (kind is lost on this path).
 fn stream_collect_error(info: SamplingErrorInfo) -> SamplingError {
-    if info.kind == crate::events::SamplingErrorKind::Auth {
-        return SamplingError::Auth {
-            status: info.upstream().http_status.unwrap_or(0),
-            upstream: info.upstream(),
-            message: info.message,
-            credential: info.credential,
-        };
+    use crate::SamplingErrorKind::*;
+    if matches!(info.kind, Auth | ChatgptRouteClosed | ChatgptSignInRefused) {
+        return crate::actor::request_task::synthesize_from_info(&info);
     }
     SamplingError::Api {
         status: info
@@ -6154,10 +6205,12 @@ mod p70b_body_preview_tests {
 fn parse_boundary_stream_error(
     data: &str,
     flux_routed: bool,
+    chatgpt: bool,
     gate: Option<&dyn fuigo_sampling_types::DispatchGate>,
 ) -> Option<SamplingError> {
     let mut error =
-        fuigo_sampling_types::error::try_parse_stream_error_for_request(data, flux_routed)?;
+        fuigo_sampling_types::error::try_parse_stream_error_for_route(data, flux_routed, chatgpt)?;
+    crate::request_accounting::observe_error_usage(data.as_bytes());
     error.assert_boundary_classified();
     if gate.is_some_and(|g| g.on_refusal(&error))
         && !error.is_terminal_refusal()

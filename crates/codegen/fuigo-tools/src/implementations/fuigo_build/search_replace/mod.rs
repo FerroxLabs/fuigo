@@ -14,6 +14,7 @@
 pub(crate) mod helpers;
 mod versions;
 use crate::notification::types::FileWritten;
+use crate::register_resource;
 use crate::types::output::{
     SearchReplaceEditContextInformation, SearchReplaceEditDetail, SearchReplaceEditsApplied,
     SearchReplaceOutput,
@@ -21,13 +22,12 @@ use crate::types::output::{
 use crate::types::requirements::{Expr, ToolParamsRequirement, ToolRequirement};
 #[allow(unused_imports)]
 use crate::types::resources::{
-    Cwd, DisplayCwd, FileSystem, GitignoreFilter, NotificationHandle, Params, PathNotFoundHints,
-    RespectGitignore, SharedResources, display_cwd_or_cwd, resolve_model_path,
+    Cwd, DisplayCwd, FileEdits, FileSystem, GitignoreFilter, NotificationHandle, Params,
+    PathNotFoundHints, RespectGitignore, SharedResources, display_cwd_or_cwd, resolve_model_path,
 };
 use crate::types::template_renderer::TemplateRenderer;
 use crate::types::tool::{ToolKind, ToolNamespace};
 use crate::util::truncate_str_with_marker;
-use crate::{notification::types::ToolNotificationHandle, register_resource};
 use helpers::{
     NormalizedMatchResult, build_edit_details, find_normalized_match_positions,
     replace_normalized_matches, replace_using_positions,
@@ -163,14 +163,14 @@ pub(crate) async fn run_search_replace(
     let tool_call_id = ctx.call_id.as_str().to_owned();
     let (cwd, display_cwd, fs, notification_handle, hints_enabled, hint_deny_globs);
     {
-        let res = resources.lock().await;
+        let mut res = resources.lock().await;
         cwd = match cwd_override {
             Some(ref dir) => dir.clone(),
             None => res.require::<Cwd>()?.0.clone(),
         };
         display_cwd = res.get::<DisplayCwd>().map(|d| d.0.clone());
         fs = res.require::<FileSystem>()?.0.clone();
-        notification_handle = res.require::<NotificationHandle>()?.0.clone();
+        notification_handle = res.file_edits()?;
         hints_enabled = res.get::<PathNotFoundHints>().is_some_and(|h| h.0);
         hint_deny_globs = crate::types::resources::deny_read_globs_for_call(ctx, &res);
     }
@@ -334,7 +334,7 @@ async fn handle_new_file_creation(
     input: &SearchReplaceInput,
     resources: SharedResources,
     fs: &std::sync::Arc<dyn crate::computer::types::AsyncFileSystem>,
-    notification_handle: &ToolNotificationHandle,
+    notification_handle: &FileEdits,
     tool_call_id: &str,
     path: &std::path::Path,
     cwd: &std::path::Path,
@@ -377,6 +377,9 @@ async fn handle_new_file_creation(
             "{} is empty, which is only allowed when creating a new file or when the file is empty.",
             old_string_name
         )));
+    }
+    if let Err(msg) = notification_handle.check_overwrite(path, &prior) {
+        return Ok(SearchReplaceOutput::InvalidInput(msg));
     }
     let identity = match fs
         .write_file_identity(path, input.new_string.as_bytes())
@@ -632,7 +635,7 @@ async fn handle_replacement(
     input: &SearchReplaceInput,
     resources: SharedResources,
     fs: &std::sync::Arc<dyn crate::computer::types::AsyncFileSystem>,
-    notification_handle: &ToolNotificationHandle,
+    notification_handle: &FileEdits,
     tool_call_id: &str,
     path: &std::path::Path,
     cwd: &std::path::Path,
@@ -1046,6 +1049,7 @@ impl fuigo_tool_runtime::Tool for SearchReplaceTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notification::types::ToolNotificationHandle;
     use crate::types::tool_metadata::{test_ctx, test_ctx_with_call_id};
     use crate::{computer::local::LocalFs, types::resources::Resources};
     use std::sync::Arc;

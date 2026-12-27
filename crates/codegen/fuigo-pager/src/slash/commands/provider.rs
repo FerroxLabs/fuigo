@@ -1355,6 +1355,7 @@ mod tests {
             sso_configured: false,
             flux_operated: false,
             flux_browser_signin: false,
+            plan_accounts: None,
         }
     }
 

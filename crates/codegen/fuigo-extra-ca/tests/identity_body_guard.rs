@@ -120,6 +120,10 @@ const EXPECTED: &[(&str, usize)] = &[
     ("crates/codegen/fuigo-mcp/src/servers_tests.rs", 14),
     ("crates/codegen/fuigo-mixpanel/src/lib.rs", 1),
     ("crates/codegen/fuigo-pager-bin/tests/remote_cli.rs", 1), // Synthetic local pairing record.
+    (
+        "crates/codegen/fuigo-pager-bin/tests/subscription_logout.rs",
+        1,
+    ), // Made-up local sign-in file of a sign-out test, never a request body.
     ("crates/codegen/fuigo-pager-minimal/src/panel.rs", 1), // P77: `hostname: None` in a session-row fixture; local UI
     ("crates/codegen/fuigo-pager-pty-harness/src/flows.rs", 2),
     (
@@ -341,8 +345,8 @@ const EXPECTED: &[(&str, usize)] = &[
     ), // T6 local pager tab in a task result fixture.
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/turn.rs",
-        8,
-    ), // REM/R3 s13: +1 in-process AgentId of the restored-review turn-end `TaskResult::PromptResponse` fixture (pager tab key, never a request body).
+        9,
+    ), // 1.0.56: +1 in-process AgentId of the blocked-model notice test (pager tab key, never a request body). REM/R3 s13: +1 in-process AgentId of the restored-review turn-end `TaskResult::PromptResponse` fixture (pager tab key, never a request body).
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/voice.rs",
         4,

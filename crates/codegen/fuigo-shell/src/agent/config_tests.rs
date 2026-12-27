@@ -10288,6 +10288,8 @@ async fn a_user_table_without_context_window_keeps_the_cached_subscription_windo
         home.path(),
         SubscriptionProvider::Chatgpt,
         &[CatalogModel {
+            plan_account: None,
+            display_name: None,
             id: "gpt-6.2-astra".into(),
             context_window: Some(872_000),
         }],
@@ -10409,6 +10411,8 @@ async fn resolve_with_cached_subscription_window(
         home.path(),
         SubscriptionProvider::Chatgpt,
         &[CatalogModel {
+            plan_account: None,
+            display_name: None,
             id: "gpt-6.2-astra".into(),
             context_window: Some(872_000),
         }],
@@ -10479,6 +10483,8 @@ async fn chatgpt_signed_in(window: Option<u64>) -> fuigo_test_support::FuigoHome
         home.path(),
         SubscriptionProvider::Chatgpt,
         &[CatalogModel {
+            plan_account: None,
+            display_name: None,
             id: "gpt-6.2-astra".into(),
             context_window: window,
         }],

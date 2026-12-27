@@ -2519,6 +2519,7 @@ The agent persists all session updates automatically. Clients can reconnect and 
 | `FUIGO_OIDC_ISSUER`              | OIDC issuer URL (alternative to config file). See [OIDC](#oidc-customer-sso)                             |
 | `FUIGO_OIDC_CLIENT_ID`           | OIDC client ID (alternative to config file). See [OIDC](#oidc-customer-sso)                              |
 | `FUIGO_HOME`                     | Override config directory (default: `~/.fuigo`)                                                           |
+| `FUIGO_PATH_PREPEND`             | Put tool folders first in the PATH of local shell commands after login files run. Use absolute paths outside the project, separated by `:` on Unix or `;` on Windows. |
 | `FUIGO_SUBAGENTS`                | Enable (`1`) or disable (`0`) subagent/task tool support                                                 |
 | `FUIGO_MEMORY`                   | Enable (`1`) or disable (`0`) cross-session memory                                                       |
 | `FUIGO_AGENT`                    | Custom agent definition path or name (see [Agent Profiles](#agent-profiles))                             |

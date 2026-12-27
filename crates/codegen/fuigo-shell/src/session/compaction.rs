@@ -1008,8 +1008,10 @@ impl SessionActor {
                 .unwrap_or(crate::session::helpers::session_compact::CompactErrorKind::Failed);
             let detail =
                 Self::user_facing_compact_error(&crate::sampling::error::acp_error_message(&e));
-            return Err(e.data(
-                crate::session::helpers::session_compact::compact_error_data(kind, &detail),
+            let upstream = crate::sampling::error::upstream_from_acp(&e);
+            return Err(crate::session::helpers::session_compact::with_upstream(
+                e.data(crate::session::helpers::session_compact::compact_error_data(kind, &detail)),
+                &upstream,
             ));
         }
         use crate::extensions::notification::SessionUpdate as FuigoSessionUpdate;
@@ -1070,6 +1072,24 @@ impl SessionActor {
         estimated_tokens: u64,
         context_window: u64,
     ) {
+        self.suppress_auto_compaction_with(
+            reason,
+            detail,
+            &Default::default(),
+            estimated_tokens,
+            context_window,
+        )
+        .await;
+    }
+    /// [`Self::suppress_auto_compaction`] with what the provider said about the failure, so the notice fits it.
+    async fn suppress_auto_compaction_with(
+        &self,
+        reason: SuppressReason,
+        detail: &str,
+        upstream: &fuigo_sampling_types::error::UpstreamError,
+        estimated_tokens: u64,
+        context_window: u64,
+    ) {
         let new_state = reason.suppress_state();
         if self
             .compaction
@@ -1097,7 +1117,7 @@ impl SessionActor {
             );
             self.send_fuigo_notification(
                 crate::extensions::notification::SessionUpdate::AutoCompactFailed {
-                    error: Self::suppress_notification_message(reason, detail),
+                    error: Self::suppress_notification_for(reason, detail, upstream),
                 },
             )
             .await;
@@ -1105,8 +1125,26 @@ impl SessionActor {
     }
     /// Text for the suppression notification, canned per reason; `Other` carries the real error.
     /// Starts lowercase; the renderer prepends its own headline.
+    #[cfg(test)]
     fn suppress_notification_message(reason: SuppressReason, detail: &str) -> String {
+        Self::suppress_notification_for(reason, detail, &Default::default())
+    }
+    /// A usage limit that lifts with time is not a credit problem: say so, with the wait when the provider gave one.
+    fn suppress_notification_for(
+        reason: SuppressReason,
+        detail: &str,
+        upstream: &fuigo_sampling_types::error::UpstreamError,
+    ) -> String {
         match reason {
+            SuppressReason::CreditBlock if Self::is_time_limit(detail, upstream) => {
+                let wait = upstream
+                    .retry_after_s
+                    .map(|s| format!(" Try again in about {}.", Self::wait_text(s)))
+                    .unwrap_or_default();
+                format!(
+                    "you've reached a usage limit.{wait} Auto-compaction resumes once it lifts."
+                )
+            }
             SuppressReason::CreditBlock => {
                 "out of credits or over your spending limit. Add credits and retry.".to_string()
             }
@@ -1116,6 +1154,25 @@ impl SessionActor {
             SuppressReason::Size => "this conversation is too large to compact.".to_string(),
             SuppressReason::Schema => "this conversation can't be summarized.".to_string(),
             SuppressReason::Other => Self::failure_with_retry_guidance(detail),
+        }
+    }
+    /// A limit that resets with time (an hourly cap, a 429) and not a spent balance.
+    fn is_time_limit(detail: &str, upstream: &fuigo_sampling_types::error::UpstreamError) -> bool {
+        let m = detail.to_ascii_lowercase();
+        let balance = ["out of credits", "usage balance exhausted", "spending"]
+            .iter()
+            .any(|w| m.contains(w));
+        let limit = upstream.http_status == Some(429)
+            || upstream.retry_after_s.is_some()
+            || m.contains("rate limit")
+            || m.contains("usage limit");
+        limit && !balance
+    }
+    fn wait_text(secs: u64) -> String {
+        match secs {
+            0..=119 => format!("{secs} seconds"),
+            120..=7199 => format!("{} minutes", secs.div_ceil(60)),
+            _ => format!("{} hours", (secs + 1800) / 3600),
         }
     }
     /// Retry/new-session guidance headline, normalized detail on its own line.
@@ -1953,9 +2010,10 @@ impl SessionActor {
                         last_failure_outcome = CompactionOutcome::Deterministic;
                         if auto_trigger {
                             let reason = Self::classify_suppress_reason(&message);
-                            self.suppress_auto_compaction(
+                            self.suppress_auto_compaction_with(
                                 reason,
                                 &message,
+                                &sampler.last_upstream(),
                                 estimated_input_tokens,
                                 context_window,
                             )
@@ -2019,9 +2077,12 @@ impl SessionActor {
                     telemetry.last_rejected_summary.as_deref(),
                     last_error.as_ref(),
                 );
-                return Err(last_error.unwrap_or_else(|| {
-                    crate::acp_error::compaction("compaction failed: unknown error")
-                }));
+                return Err(crate::session::helpers::session_compact::with_upstream(
+                    last_error.unwrap_or_else(|| {
+                        crate::acp_error::compaction("compaction failed: unknown error")
+                    }),
+                    &sampler.last_upstream(),
+                ));
             }
         };
         let generate_session_compact = compact_output.content.clone();

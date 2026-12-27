@@ -548,7 +548,7 @@ fn contains_credentials(text: &str) -> bool {
     //   credential-sized (8+ characters), so a documented `?key=...` passes.
     static EXTRA: LazyLock<Regex> = LazyLock::new(|| {
         compile(
-            r#"(?i)\b(?:https?://(?:[^\s/@:]*:[^\s/@]{8,}|[^\s/@:]{20,})@|(?:sk|xai)-[a-z0-9_-]{17,}|(?:api key|oauth_code)\s*[:=]\s*["']?[^\s"',&]{8,})|[?#&](?:access_token|api_key|assertion|auth|client_secret|code|code_verifier|id_token|key|password|refresh_token|requested_token|session_id|subject_token|token)=[^\s&#"'`<>]{8,}"#,
+            r#"(?i)\b(?:https?://(?:[^\s/@:]*:[^\s/@]{8,}|[^\s/@:]{20,})@|(?:sk|xai)-[a-z0-9_-]{17,}|(?:api key|oauth_code)\s*[:=]\s*["']?[^\s"',&]{8,})|[?#&](?:access_token|api_key|assertion|auth|client_secret|code|code_verifier|id_token|id_token_hint|key|password|refresh_token|requested_token|session_id|subject_token|token)=[^\s&#"'`<>]{8,}"#,
         )
     });
     // Shapes whose acceptance depends on the value, kept at the floors the previous
@@ -559,7 +559,7 @@ fn contains_credentials(text: &str) -> bool {
     // passes), and a JWT longer than 50 characters.
     static SHAPED: LazyLock<Regex> = LazyLock::new(|| {
         compile(
-            r#"(?i)\b(?P<name>password|api[ _]?key|access_token|refresh_token|client_secret|oauth_code|secret|token)(?P<quoted>["']?)\s*(?P<sep>[:=]+)(?P<ws>\s*)(?:(?P<vq>["'])(?P<qval>[^"'\n]+)|(?P<assign>[^\s"',&;]+))|\bbearer\s+(?P<bearer>[a-z0-9._~+/=-]+)|\b(?P<jwt>eyj[a-z0-9_-]*\.[a-z0-9_-]*\.[a-z0-9_-]*)"#,
+            r#"(?i)\b(?P<name>password|api[ _]?key|access_token|refresh_token|id_token|id_token_hint|code_verifier|client_secret|oauth_code|secret|token)(?P<quoted>["']?)\s*(?P<sep>[:=]+)(?P<ws>\s*)(?:(?P<vq>["'])(?P<qval>[^"'\n]+)|(?P<assign>[^\s"',&;]+))|\bbearer\s+(?P<bearer>[a-z0-9._~+/=-]+)|\b(?P<jwt>eyj[a-z0-9_-]*\.[a-z0-9_-]*\.[a-z0-9_-]*)"#,
         )
     });
     EXTRA.is_match(text)

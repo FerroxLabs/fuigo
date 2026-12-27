@@ -19,6 +19,7 @@ struct Resolver {
     endpoint: String,
     calls: AtomicUsize,
     expired: bool,
+    fresh: Option<Arc<AtomicBool>>,
 }
 impl SubscriptionResolver for Resolver {
     fn resolve(&self) -> BoxFuture<'_, Result<SubscriptionBearer>> {
@@ -28,7 +29,8 @@ impl SubscriptionResolver for Resolver {
                 format!("fake-token-{n}"),
                 "account-a".into(),
                 if self.expired { 0 } else { u64::MAX },
-            ))
+            )
+            .with_fresh_sign_in(self.fresh.clone()))
         })
     }
     fn test_endpoint(&self) -> Option<String> {
@@ -74,6 +76,7 @@ fn resolver(server: &Server) -> Arc<Resolver> {
         endpoint: server.endpoint.clone(),
         calls: AtomicUsize::new(0),
         expired: false,
+        fresh: None,
     })
 }
 fn config(kind: SubscriptionKind, resolver: Arc<Resolver>) -> SamplerConfig {
@@ -94,7 +97,11 @@ fn request(input: serde_json::Value) -> CreateResponseWrapper {
 
 #[tokio::test]
 async fn subscription_two_turn_tool_continuation_refreshes_and_preserves_reasoning() {
-    for kind in [SubscriptionKind::Chatgpt, SubscriptionKind::Xai] {
+    for kind in [
+        SubscriptionKind::Chatgpt,
+        SubscriptionKind::Xai,
+        SubscriptionKind::Plan,
+    ] {
         let server = server(None).await;
         let resolver = resolver(&server);
         let client = SamplingClient::new(config(kind, resolver.clone())).unwrap();
@@ -135,10 +142,7 @@ async fn subscription_two_turn_tool_continuation_refreshes_and_preserves_reasoni
         assert_eq!(received.len(), 2);
         assert_eq!(client.subscription_kind(), Some(kind));
         for (index, (headers, body)) in received.iter().enumerate() {
-            assert_eq!(
-                headers["authorization"],
-                format!("Bearer fake-token-{}", index + 1)
-            );
+            assert!(headers["authorization"] == format!("Bearer fake-token-{}", index + 1));
             assert!(!headers.contains_key("x-api-key"));
             assert!(!headers.contains_key("x-fuigo-conv-id"));
             assert_eq!(
@@ -164,6 +168,12 @@ async fn subscription_two_turn_tool_continuation_refreshes_and_preserves_reasoni
         );
         assert_eq!(received[1].1["input"][1]["call_id"], "call1");
         assert_eq!(received[1].1["input"][2]["call_id"], "call1");
+        if kind == SubscriptionKind::Plan {
+            assert_eq!(received[0].1["tools"][0]["type"], "namespace");
+            assert_eq!(received[0].1["tools"][0]["tools"][0]["name"], "echo");
+            assert_eq!(received[1].1["input"][1]["namespace"], "fuigo");
+            assert_eq!(received[1].1["input"][1]["name"], "echo");
+        }
     }
 }
 #[tokio::test]
@@ -219,6 +229,16 @@ async fn subscription_records_the_bearer_it_sent_for_the_sink_scrub() {
 async fn subscription_wrong_host_expired_and_deserialized_configs_fail_closed() {
     let server = server(None).await;
     let resolver = resolver(&server);
+    let mut plan = config(SubscriptionKind::Plan, resolver.clone());
+    plan.base_url = SubscriptionKind::Chatgpt.base_url().into();
+    assert!(
+        SamplingClient::new(plan)
+            .unwrap()
+            .create_response_stream(request("hello".into()))
+            .await
+            .is_err()
+    );
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
     let mut wrong = config(SubscriptionKind::Chatgpt, resolver.clone());
     wrong.base_url = "https://api.fluxrouter.ai/v1".into();
     assert!(
@@ -233,6 +253,7 @@ async fn subscription_wrong_host_expired_and_deserialized_configs_fail_closed() 
         endpoint: server.endpoint.clone(),
         calls: AtomicUsize::new(0),
         expired: true,
+        fresh: None,
     });
     assert!(
         SamplingClient::new(config(SubscriptionKind::Xai, expired))
@@ -391,6 +412,7 @@ async fn subscription_codex_empty_terminal_output_reaches_real_stream_transform(
         endpoint,
         calls: AtomicUsize::new(0),
         expired: false,
+        fresh: None,
     });
     let client = SamplingClient::new(config(SubscriptionKind::Chatgpt, resolver)).unwrap();
     let response = client
@@ -554,6 +576,155 @@ async fn subscription_error(kind: SubscriptionKind, server: &Server) -> Sampling
         .await
         .err()
         .expect("a non-2xx subscription response must produce an error")
+}
+
+#[tokio::test]
+async fn only_an_explicit_chatgpt_code_closes_the_route() {
+    for body in [
+        r#"{"error":{"code":"invalid_client","message":"ignored"}}"#,
+        r#"{"code":"invalid_client","error":"ignored"}"#,
+    ] {
+        let server = error_server(StatusCode::FORBIDDEN, vec![], body.into()).await;
+        let err = subscription_error(SubscriptionKind::Chatgpt, &server).await;
+        assert!(matches!(err, SamplingError::ChatgptRouteClosed(Some(403))));
+        assert!(!err.to_string().contains("ignored"));
+        assert!(!err.is_retryable());
+        assert!(matches!(
+            crate::retry::classify_error(&err, 0, 3, 2),
+            crate::retry::RetryDecision::Fatal(SamplingError::ChatgptRouteClosed(Some(403)))
+        ));
+        let other = subscription_error(SubscriptionKind::Xai, &server).await;
+        assert!(matches!(other, SamplingError::Api { .. }));
+        assert_eq!(server.received.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn ordinary_chatgpt_denials_keep_the_provider_detail_and_advice() {
+    for (status, body, detail) in [
+        (401, "", "Request failed (HTTP 401)."),
+        (403, "", "Request failed (HTTP 403)."),
+        (
+            403,
+            r#"{"error":{"message":"user not eligible"}}"#,
+            "user not eligible",
+        ),
+        (
+            401,
+            r#"{"error":{"code":"invalid_grant","message":"expired"}}"#,
+            "expired",
+        ),
+        (
+            401,
+            r#"{"error":{"message":"invalid_client"}}"#,
+            "invalid_client",
+        ),
+        (
+            403,
+            r#"{"error":{"type":"invalid_client","message":"denied"}}"#,
+            "invalid_client: denied",
+        ),
+        (
+            403,
+            r#"{"error":{"code":"invalid_client ","message":"limited"}}"#,
+            "limited",
+        ),
+        (
+            429,
+            r#"{"error":{"code":"invalid_client","message":"limit"}}"#,
+            "limit",
+        ),
+        (
+            429,
+            r#"{"error":{"code":"rate_limit_exceeded","message":"limit"}}"#,
+            "limit",
+        ),
+    ] {
+        let server = error_server(StatusCode::from_u16(status).unwrap(), vec![], body.into()).await;
+        let err = subscription_error(SubscriptionKind::Chatgpt, &server).await;
+        assert_eq!(err.is_retryable(), status == 429);
+        assert_eq!(err.is_auth_error(), status == 401);
+        let SamplingError::Api { message, .. } = err else {
+            panic!("ordinary refusal")
+        };
+        assert_eq!(
+            message,
+            format!(
+                "{detail} Check login, model access and subscription limits. No API-key fallback was attempted."
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn fresh_chatgpt_hint_lasts_until_a_completed_response() {
+    let fresh = Arc::new(AtomicBool::new(true));
+    let client = |kind, server: &Server| {
+        let mut r = resolver(server);
+        Arc::get_mut(&mut r).unwrap().fresh = Some(fresh.clone());
+        SamplingClient::new(config(kind, r)).unwrap()
+    };
+    let chat = SubscriptionKind::Chatgpt;
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let denied = error_server(status, vec![], String::new()).await;
+        let err = client(chat, &denied)
+            .create_response(request("hello".into()))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, SamplingError::ChatgptSignInRefused(Some(s)) if s == status.as_u16())
+        );
+        assert!(!err.to_string().contains("sign in again"));
+        let other = client(SubscriptionKind::Xai, &denied)
+            .create_response_stream(request("hello".into()))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(other, SamplingError::Api { .. }));
+    }
+    let explicit = error_server(
+        StatusCode::UNAUTHORIZED,
+        vec![],
+        r#"{"error":{"code":"invalid_client"}}"#.into(),
+    )
+    .await;
+    assert!(matches!(
+        client(chat, &explicit)
+            .create_response(request("hello".into()))
+            .await,
+        Err(SamplingError::ChatgptRouteClosed(Some(401)))
+    ));
+    for event in [
+        r#"{"type":"response.failed","response":{"error":{"code":"invalid_client"}}}"#,
+        r#"{"type":"error","code":"invalid_client","message":"ignored"}"#,
+    ] {
+        let failed = error_server(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            format!("data: {event}\n\n"),
+        )
+        .await;
+        assert!(matches!(
+            client(chat, &failed)
+                .create_response(request("hello".into()))
+                .await,
+            Err(SamplingError::ChatgptRouteClosed(None))
+        ));
+        assert!(fresh.load(Ordering::Relaxed));
+    }
+    let success = server(None).await;
+    client(chat, &success)
+        .create_response(request("hello".into()))
+        .await
+        .unwrap();
+    let denied = error_server(StatusCode::UNAUTHORIZED, vec![], String::new()).await;
+    assert!(matches!(
+        client(chat, &denied)
+            .create_response(request("hello".into()))
+            .await,
+        Err(SamplingError::Api { .. })
+    ));
 }
 
 /// A transient 5xx is the case the hardcoded veto broke: it is safe to retry because `classify`
@@ -866,6 +1037,7 @@ async fn subscription_stream_times_out_when_headers_never_arrive() {
         endpoint,
         calls: AtomicUsize::new(0),
         expired: false,
+        fresh: None,
     });
     let client = SamplingClient::new(SamplerConfig {
         idle_timeout_secs: Some(1),
@@ -892,6 +1064,7 @@ async fn subscription_transport_failure_is_a_retryable_network_error() {
         endpoint,
         calls: AtomicUsize::new(0),
         expired: false,
+        fresh: None,
     });
     let charged = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = charged.clone();
@@ -925,4 +1098,94 @@ fn subscription_client_is_built_once_per_recipient() {
         &other,
         &subscription_client(Recipient::XaiInference).unwrap()
     ));
+}
+
+#[test]
+fn plan_requests_keep_chat_images_and_omit_unsupported_features() {
+    let image = serde_json::json!({"type":"input_image","image_url":"data:image/png;base64,AA=="});
+    let mut body = serde_json::json!({
+        "model":"chatgpt-plan/example", "store":true, "stream":false, "previous_response_id":"old",
+        "max_output_tokens":30, "temperature":1, "service_tier":"fast", "metadata":{},
+        "input":[{"role":"system","content":"instructions"},
+            {"role":"user","content":[image,{"type":"input_audio"}]},
+            {"type":"tool_search_call"}],
+        "tools":[{"type":"image_generation"},{"type":"computer_use"},{"type":"file_search"},
+            {"type":"programmatic_tool_calling"},{"type":"tool_search"},{"type":"mcp"},
+            {"type":"code_interpreter"},{"type":"function","name":"image_gen"},
+            {"type":"function","name":"web_search"},{"type":"function","name":"read"}],
+    });
+    adapt_body(SubscriptionKind::Plan, &mut body).unwrap();
+    assert_eq!(body["model"], "example");
+    assert_eq!(body["store"], false);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["input"][0]["role"], "developer");
+    assert_eq!(body["input"][1]["content"], serde_json::json!([image]));
+    assert_eq!(body["input"].as_array().unwrap().len(), 2);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tools"][0]["tools"][0]["name"], "read");
+    for key in [
+        "previous_response_id",
+        "max_output_tokens",
+        "temperature",
+        "service_tier",
+        "metadata",
+    ] {
+        assert!(body.get(key).is_none());
+    }
+    assert!(SubscriptionKind::for_endpoint(SubscriptionKind::Plan.base_url()).is_none());
+}
+
+#[tokio::test]
+async fn plan_denials_are_safe_before_and_during_streaming() {
+    let mut messages = std::collections::HashSet::new();
+    for (code, status) in [
+        ("subscription_sharing_user_not_eligible", 403),
+        ("subscription_sharing_usage_limit_exceeded", 429),
+        ("subscription_sharing_usage_unavailable", 503),
+        ("subscription_sharing_unsupported_capability", 400),
+        ("subscription_sharing_route_not_supported", 403),
+        ("subscription_sharing_invalid_user", 401),
+        ("chatpass_v2_scope_not_authorized", 403),
+        ("chatpass_v2_invalid_authorization_context", 403),
+        ("subscription_sharing_user_unavailable", 503),
+    ] {
+        let status = StatusCode::from_u16(status).unwrap();
+        let body =
+            serde_json::json!({"error":{"code":code,"message":"private response","param":"tools"}});
+        let http = error_server(status, vec![], body.to_string()).await;
+        let failure = subscription_error(SubscriptionKind::Plan, &http).await;
+        let event = serde_json::json!({"type":"response.failed","response":body});
+        let stream = error_server(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            format!("data: {event}\n\n"),
+        )
+        .await;
+        let client =
+            SamplingClient::new(config(SubscriptionKind::Plan, resolver(&stream))).unwrap();
+        let (mut events, _, _) = client
+            .create_response_stream(request("hello".into()))
+            .await
+            .unwrap();
+        let streamed = events.next().await.unwrap().err().unwrap();
+        assert!(messages.insert(failure.to_string()));
+        for error in [failure, streamed] {
+            assert!(
+                matches!(&error, SamplingError::Api { status: actual, error_code: Some(c), .. }
+                if actual == &status && c.as_str() == code)
+            );
+            assert_eq!(
+                error.is_retry_vetoed(),
+                status != StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(!format!("{error} {error:?}").contains("private response"));
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("https://chatgpt.com/settings/usage")
+                );
+            }
+        }
+    }
 }

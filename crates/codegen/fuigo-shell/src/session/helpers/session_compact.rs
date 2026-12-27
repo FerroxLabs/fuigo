@@ -140,6 +140,32 @@ impl CompactFailure {
     }
 }
 
+/// The provider's facts (`data.upstream`: its code, the retry-after seconds) that a failed summary request carried.
+pub(crate) fn failure_upstream(
+    failure: &CompactFailure,
+) -> fuigo_sampling_types::error::UpstreamError {
+    match failure {
+        CompactFailure::Overflow(err)
+        | CompactFailure::Deterministic(err)
+        | CompactFailure::Transient(err) => crate::sampling::error::upstream_from_acp(err),
+        CompactFailure::Cancelled => Default::default(),
+    }
+}
+
+/// Adds `data.upstream` to a compaction error, next to what it already carries; nothing else in `data` changes.
+pub(crate) fn with_upstream(
+    mut err: acp::Error,
+    upstream: &fuigo_sampling_types::error::UpstreamError,
+) -> acp::Error {
+    if !upstream.is_empty()
+        && let Some(data) = err.data.as_mut().and_then(|d| d.as_object_mut())
+    {
+        data.entry("upstream")
+            .or_insert(serde_json::json!(upstream));
+    }
+    err
+}
+
 // Single definition so turn-path and compaction size detection can't drift.
 pub(crate) use fuigo_compaction::is_context_length_error;
 
@@ -267,6 +293,8 @@ fn classify_sampling_error(err: SamplingError) -> CompactFailure {
     let deterministic = match &err {
         SamplingError::Auth { .. }
         | SamplingError::InvalidConfiguration(_)
+        | SamplingError::ChatgptRouteClosed(_)
+        | SamplingError::ChatgptSignInRefused(_)
         | SamplingError::MtlsConfiguration(_)
         | SamplingError::Serialization(_)
         | SamplingError::IdleTimeout { .. }

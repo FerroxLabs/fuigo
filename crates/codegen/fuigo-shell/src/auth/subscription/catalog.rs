@@ -18,6 +18,10 @@ const MAX_MODEL_IDS: usize = 200;
 struct Cache {
     fetched_at: u64,
     ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    names: std::collections::BTreeMap<String, String>,
     /// Full context window per id; absent in caches written before sizes were kept.
     #[serde(default)]
     context_windows: std::collections::BTreeMap<String, u64>,
@@ -28,15 +32,23 @@ struct Cache {
 pub struct CatalogModel {
     pub id: String,
     pub context_window: Option<u64>,
+    pub plan_account: Option<String>,
+    pub display_name: Option<String>,
 }
 
 impl SubscriptionProvider {
     pub const ALL: [SubscriptionProvider; 2] = [Self::Chatgpt, Self::Xai];
+    pub fn available() -> impl Iterator<Item = Self> {
+        Self::ALL
+            .into_iter()
+            .chain(plan_enabled().then_some(Self::Plan))
+    }
     /// Human name used by every surface.
     pub fn label(self) -> &'static str {
         match self {
             Self::Chatgpt => "ChatGPT subscription",
             Self::Xai => "Grok subscription",
+            Self::Plan => "ChatGPT plan",
         }
     }
     /// The `/provider` spelling.
@@ -44,10 +56,11 @@ impl SubscriptionProvider {
         match self {
             Self::Chatgpt => "chatgpt-subscription",
             Self::Xai => "grok-subscription",
+            Self::Plan => self.name(),
         }
     }
     pub fn from_provider_slug(slug: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.provider_slug() == slug)
+        Self::available().find(|p| p.provider_slug() == slug)
     }
     /// The inference endpoint (an exact-recipient subscription endpoint).
     pub fn endpoint(self) -> &'static str {
@@ -58,7 +71,7 @@ impl SubscriptionProvider {
     pub fn max_context_window(self) -> Option<std::num::NonZeroU64> {
         match self {
             Self::Chatgpt => std::num::NonZeroU64::new(872_000),
-            Self::Xai => None,
+            Self::Xai | Self::Plan => None,
         }
     }
     /// Catalogue key of one of this provider's models, e.g. `xai/grok-4`.
@@ -87,7 +100,21 @@ pub fn sanitize_ids(ids: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 fn cache_path(home: &Path, provider: SubscriptionProvider) -> std::path::PathBuf {
-    fuigo_dirs::subscriptions_dir(home).join(format!("models-{}.json", provider.name()))
+    let dir = if provider == SubscriptionProvider::Plan {
+        home.join("subscriptions")
+    } else {
+        fuigo_dirs::subscriptions_dir(home)
+    };
+    dir.join(format!("models-{}.json", provider.name()))
+}
+
+pub(crate) fn plan_names(home: &Path) -> std::collections::BTreeMap<String, String> {
+    std::fs::read(cache_path(home, SubscriptionProvider::Plan))
+        .ok()
+        .filter(|b| b.len() <= 1024 * 1024)
+        .and_then(|b| serde_json::from_slice::<Cache>(&b).ok())
+        .map(|c| c.names)
+        .unwrap_or_default()
 }
 
 /// Cached full context windows by model id; ids the provider gave no size for are absent.
@@ -118,6 +145,16 @@ pub fn cached_model_ids(home: &Path, provider: SubscriptionProvider) -> Vec<Stri
         return Vec::new();
     }
     serde_json::from_slice::<Cache>(&bytes)
+        .ok()
+        .filter(|c| {
+            provider != SubscriptionProvider::Plan
+                || SubscriptionStore::new(home)
+                    .status_sync(provider)
+                    .iter()
+                    .any(|s| {
+                        s.selected && !s.login_required && Some(&s.account) == c.account.as_ref()
+                    })
+        })
         .map(|c| sanitize_ids(c.ids))
         .unwrap_or_default()
 }
@@ -145,8 +182,15 @@ pub fn write_cached_model_ids(
                 .map(|w| (m.id.clone(), w))
         })
         .collect();
+    let names = models
+        .iter()
+        .filter(|m| ids.contains(&m.id))
+        .filter_map(|m| Some((m.id.clone(), m.display_name.clone()?)))
+        .collect();
     let body = serde_json::to_string(&Cache {
         fetched_at: now(),
+        names,
+        account: models.first().and_then(|m| m.plan_account.clone()),
         ids,
         context_windows,
     })
@@ -158,6 +202,9 @@ pub fn catalog_is_stale(home: &Path, provider: SubscriptionProvider) -> bool {
     let Ok(bytes) = std::fs::read(cache_path(home, provider)) else {
         return true;
     };
+    if provider == SubscriptionProvider::Plan && cached_model_ids(home, provider).is_empty() {
+        return true;
+    }
     serde_json::from_slice::<Cache>(&bytes)
         .map(|c| now().saturating_sub(c.fetched_at) > CATALOG_STALE_SECS)
         .unwrap_or(true)
@@ -176,13 +223,14 @@ pub struct SignedIn {
 /// Every subscription with a usable stored credential (`login_required == false`).
 pub fn signed_in(home: &Path) -> Vec<SignedIn> {
     let store = SubscriptionStore::new(home);
-    SubscriptionProvider::ALL
-        .into_iter()
+    SubscriptionProvider::available()
         .filter_map(|provider| {
             let mut live: Vec<_> = store
                 .status_sync(provider)
                 .into_iter()
-                .filter(|s| !s.login_required)
+                .filter(|s| {
+                    !s.login_required && (provider != SubscriptionProvider::Plan || s.selected)
+                })
                 .collect();
             if live.is_empty() {
                 return None;
@@ -291,6 +339,8 @@ pub(crate) async fn test_sign_in(
     let models: Vec<CatalogModel> = ids
         .iter()
         .map(|s| CatalogModel {
+            plan_account: None,
+            display_name: None,
             id: (*s).to_owned(),
             context_window: None,
         })
@@ -366,6 +416,8 @@ mod tests {
     fn written_windows_round_trip_beside_the_ids() {
         let dir = tempfile::tempdir().unwrap();
         let model = |id: &str, w| CatalogModel {
+            plan_account: None,
+            display_name: None,
             id: id.into(),
             context_window: w,
         };
@@ -467,6 +519,8 @@ mod tests {
         let path = cache_path(home, provider);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let body = serde_json::to_string(&Cache {
+            account: None,
+            names: Default::default(),
             fetched_at: now() - age,
             ids: ids.iter().map(|s| (*s).to_owned()).collect(),
             context_windows: Default::default(),
@@ -502,6 +556,8 @@ mod tests {
             async move {
                 Ok(["grok-5", "grok-4"]
                     .map(|id| CatalogModel {
+                        plan_account: None,
+                        display_name: None,
                         id: id.into(),
                         context_window: None,
                     })

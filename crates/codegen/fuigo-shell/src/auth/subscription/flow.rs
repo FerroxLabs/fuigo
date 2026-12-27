@@ -9,9 +9,9 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 pub(super) struct TokenClient {
     provider: SubscriptionProvider,
-    client: SubscriptionClient,
+    pub(super) client: SubscriptionClient,
     #[cfg(test)]
-    endpoint: Option<String>,
+    pub(super) endpoint: Option<String>,
     /// Test-only stand-in for the process-wide CA bundle selection, which is read once per
     /// process and may be set by any other test in the binary.
     #[cfg(test)]
@@ -21,6 +21,7 @@ impl TokenClient {
     pub(super) fn new(provider: SubscriptionProvider) -> Result<Self> {
         let recipient = match provider {
             SubscriptionProvider::Chatgpt => Recipient::ChatGptAuth,
+            SubscriptionProvider::Plan => Recipient::PlanAuth,
             SubscriptionProvider::Xai => Recipient::XaiAuth,
         };
         Ok(Self {
@@ -53,7 +54,8 @@ impl TokenClient {
         }
     }
     async fn post(&self, form: &[(&str, &str)]) -> Result<serde_json::Value> {
-        tokio::time::timeout(Duration::from_secs(25), async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let response = tokio::time::timeout_at(deadline, async {
             #[cfg(test)]
             if let Some(endpoint) = &self.endpoint {
                 use fuigo_extra_ca::dispatch::AsyncRequestBuilderExt;
@@ -63,13 +65,12 @@ impl TokenClient {
                     }),
                     self.ca_bundle(),
                 )?;
-                let response = client
+                return client
                     .post(endpoint)
                     .form(form)
                     .send_checked()
                     .await
-                    .map_err(|error| exchange_send_error(&error, self.ca_bundle()))?;
-                return read_response(response).await;
+                    .map_err(|error| exchange_send_error(&error, self.ca_bundle()));
             }
             let request = self
                 .client
@@ -78,17 +79,23 @@ impl TokenClient {
                 .form(form)
                 .build()
                 .map_err(|_| SubscriptionError::Network)?;
-            let response = self
-                .client
+            self.client
                 .execute(request)
                 .await
-                .map_err(|error| exchange_send_error(&error, self.ca_bundle()))?;
-            read_response(response).await
+                .map_err(|error| exchange_send_error(&error, self.ca_bundle()))
         })
         .await
-        // The deadline can elapse after the provider received the request, so this is
-        // ambiguous, not a send failure.
-        .map_err(|_| SubscriptionError::AmbiguousExchange)?
+        .map_err(|_| SubscriptionError::AmbiguousExchange)??;
+        let status = response.status();
+        let body = read_json_response(response, TOKEN_MAX_BYTES, self.provider, true);
+        // Losing a success body can lose a rotated refresh token. A refusal keeps its status.
+        match tokio::time::timeout_at(deadline, body).await {
+            Err(_) if !status.is_success() => Err(SubscriptionError::Http(status.as_u16())),
+            Err(_) | Ok(Err(SubscriptionError::Network)) => {
+                Err(SubscriptionError::AmbiguousExchange)
+            }
+            Ok(result) => result,
+        }
     }
     pub(super) async fn exchange(
         &self,
@@ -211,25 +218,59 @@ fn local_tls(bundle: Option<(&str, OsString)>, what: &str) -> SubscriptionError 
     tracing::warn!(%detail, "subscription local TLS/CA configuration error");
     SubscriptionError::LocalTls(detail)
 }
-/// Token-exchange responses only. The success status is already in hand here, so the one
-/// `Network` this can produce is a body read that failed *after* the provider answered:
-/// a rotated single-use refresh token is then gone along with the reply we lost. Report
-/// that as ambiguous so the refresh path latches instead of treating it as a send failure.
+pub(super) const TOKEN_MAX_BYTES: usize = 65_536;
+
+/// Losing the body of a success can lose a rotated refresh token, so that is ambiguous, not a send failure.
 pub(super) async fn read_response(response: reqwest::Response) -> Result<serde_json::Value> {
-    read_json_response(response, 65536)
+    read_json_response(response, TOKEN_MAX_BYTES, SubscriptionProvider::Plan, true)
         .await
         .map_err(|error| match error {
             SubscriptionError::Network => SubscriptionError::AmbiguousExchange,
             other => other,
         })
 }
+
 pub(super) async fn read_json_response(
+    response: reqwest::Response,
+    max_bytes: usize,
+    provider: SubscriptionProvider,
+    token_exchange: bool,
+) -> Result<serde_json::Value> {
+    use fuigo_sampling_types::error::chatgpt_route_closed;
+    let status = response.status();
+    let chatgpt = provider == SubscriptionProvider::Chatgpt;
+    if status.is_success() {
+        let body = read_body(response, max_bytes).await?;
+        if chatgpt
+            && token_exchange
+            && body.get("access_token").is_none()
+            && chatgpt_route_closed(body["error"].as_str())
+        {
+            return Err(SubscriptionError::RouteClosed(status.as_u16()));
+        }
+        return Ok(body);
+    }
+    if chatgpt
+        && status.is_client_error()
+        && status.as_u16() != 429
+        && let Ok(Ok(body)) =
+            tokio::time::timeout(Duration::from_secs(5), read_body(response, TOKEN_MAX_BYTES)).await
+        && (token_exchange && chatgpt_route_closed(body["error"].as_str())
+            || chatgpt_route_closed(
+                body["error"]["code"]
+                    .as_str()
+                    .or_else(|| body["code"].as_str()),
+            ))
+    {
+        return Err(SubscriptionError::RouteClosed(status.as_u16()));
+    }
+    Err(SubscriptionError::Http(status.as_u16()))
+}
+
+pub(super) async fn read_body(
     mut response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<serde_json::Value> {
-    if !response.status().is_success() {
-        return Err(SubscriptionError::Http(response.status().as_u16()));
-    }
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -287,6 +328,7 @@ fn parse_credential(provider: SubscriptionProvider, body: serde_json::Value) -> 
     }
     let get_account = |claim: &serde_json::Value| -> Option<String> {
         let value = match provider {
+            SubscriptionProvider::Plan => return None,
             SubscriptionProvider::Chatgpt => claim
                 .get("https://api.openai.com/auth")?
                 .get("chatgpt_account_id"),
@@ -356,7 +398,7 @@ const CALLBACK_PORT_WAIT: Duration = Duration::from_secs(2);
 fn callback_port(provider: SubscriptionProvider) -> u16 {
     match provider {
         SubscriptionProvider::Chatgpt => 1455,
-        SubscriptionProvider::Xai => 0,
+        SubscriptionProvider::Xai | SubscriptionProvider::Plan => 0,
     }
 }
 
@@ -427,7 +469,8 @@ enum CallbackRequest {
     /// malformed or unfinished request): answered, if possible, and ignored.
     Ignored,
     /// This attempt's state with the authorization code.
-    Code(String),
+    Code(String, Vec<String>),
+    Denied,
     /// This attempt's state without a usable code (for example the user declined): final.
     Rejected,
 }
@@ -509,14 +552,26 @@ async fn read_callback(
     }
     let fields: Vec<_> = url.query_pairs().collect();
     let states: Vec<_> = fields.iter().filter(|(k, _)| k == "state").collect();
-    let codes: Vec<_> = fields.iter().filter(|(k, _)| k == "code").collect();
     if !(states.len() == 1 && states[0].1 == state) {
         let _ = stream.write_all(BAD_REQUEST).await;
         return CallbackRequest::Ignored;
     }
+    if fields
+        .iter()
+        .any(|(k, v)| k == "error" && v == "access_denied")
+    {
+        let _ = stream.write_all(BAD_REQUEST).await;
+        return CallbackRequest::Denied;
+    }
+    let codes: Vec<_> = fields.iter().filter(|(k, _)| k == "code").collect();
     if codes.len() == 1 && !codes[0].1.is_empty() && !fields.iter().any(|(k, _)| k == "error") {
         let _ = stream.write_all(RECEIVED).await;
-        CallbackRequest::Code(codes[0].1.to_string())
+        let ids = fields
+            .iter()
+            .filter(|(k, _)| k == "client_id")
+            .map(|(_, v)| v.to_string())
+            .collect();
+        CallbackRequest::Code(codes[0].1.to_string(), ids)
     } else {
         let _ = stream.write_all(BAD_REQUEST).await;
         CallbackRequest::Rejected
@@ -566,6 +621,7 @@ impl LoginAttempt {
             .map_err(|_| SubscriptionError::Listener)?
             .port();
         let (host, path) = match provider {
+            SubscriptionProvider::Plan => return Err(SubscriptionError::LoginRequired),
             SubscriptionProvider::Chatgpt => ("localhost", "/auth/callback"),
             SubscriptionProvider::Xai => ("127.0.0.1", "/callback"),
         };
@@ -718,6 +774,24 @@ pub(in crate::auth) async fn serve_callback(
     path: &str,
     state: &str,
 ) -> Result<String> {
+    callback_fields(v4, v6, path, state)
+        .await
+        .map(|(code, _)| code)
+        .map_err(|e| {
+            if matches!(e, SubscriptionError::Plan(_)) {
+                SubscriptionError::Callback
+            } else {
+                e
+            }
+        })
+}
+
+pub(super) async fn callback_fields(
+    v4: &TcpListener,
+    v6: Option<&TcpListener>,
+    path: &str,
+    state: &str,
+) -> Result<(String, Vec<String>)> {
     use futures::StreamExt;
     let expected_path = path;
     let mut pending = futures::stream::FuturesUnordered::new();
@@ -746,7 +820,8 @@ pub(in crate::auth) async fn serve_callback(
             },
             Some(request) = pending.next() => match request {
                 CallbackRequest::Ignored => {}
-                CallbackRequest::Code(code) => return Ok(code),
+                CallbackRequest::Code(code, ids) => return Ok((code, ids)),
+                CallbackRequest::Denied => return Err(plan::NO_PERMISSION),
                 CallbackRequest::Rejected => return Err(SubscriptionError::Callback),
             },
         }
@@ -755,6 +830,9 @@ pub(in crate::auth) async fn serve_callback(
 
 pub async fn cli_login(provider: SubscriptionProvider) -> Result<()> {
     let store = default_store()?;
+    if provider == SubscriptionProvider::Plan {
+        return cli_plan_login(None).await;
+    }
     let attempt = LoginAttempt::start(provider).await?;
     fuigo_tty_utils::cli_eprintln!(
         "Sign in to {} for Fuigo. Credentials will be stored only by Fuigo.\n{}",
@@ -784,6 +862,18 @@ pub async fn cli_login(provider: SubscriptionProvider) -> Result<()> {
     // only the unix prompt owns a tty guard; this still ends its scope
     drop(prompt);
     outcome?;
+    login_summary(provider).await
+}
+
+pub async fn cli_plan_login(account: Option<usize>) -> Result<()> {
+    plan::login(account).await?;
+    if plan::take_plan_notice() {
+        fuigo_tty_utils::cli_eprintln!("{PLAN_NOTICE}");
+    }
+    login_summary(SubscriptionProvider::Plan).await
+}
+
+async fn login_summary(provider: SubscriptionProvider) -> Result<()> {
     // Sign-in is the only step: fetch the model list now so `/model` and the welcome screen
     // have it, then say what happens next. Nothing here is written to config.toml.
     let fetched = super::catalog::refresh_catalog(provider).await.is_ok();
@@ -852,6 +942,9 @@ pub async fn sign_in_for_tui(
     code_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) -> Result<()> {
     let store = default_store()?;
+    if provider == SubscriptionProvider::Plan {
+        return plan::plan_sign_in_for_tui(None).await;
+    }
     let attempt = LoginAttempt::start_superseding(
         &store,
         provider,
