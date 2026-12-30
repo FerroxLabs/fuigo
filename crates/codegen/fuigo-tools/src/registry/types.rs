@@ -2250,6 +2250,10 @@ impl FinalizedToolset {
         });
         Ok(())
     }
+    pub fn has_tools_with_prefix(&self, prefix: &str) -> bool {
+        let tools = self.tools.read();
+        tools.iter().any(|t| t.client_name.starts_with(prefix))
+    }
     pub fn unregister_tools_by_prefix(&self, prefix: &str) -> usize {
         let mut tools = self.tools.write();
         let before = tools.len();

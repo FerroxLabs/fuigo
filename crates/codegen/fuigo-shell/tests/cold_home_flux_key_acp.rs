@@ -17,6 +17,7 @@ use fuigo_test_support::leader::LeaderFixture;
 use fuigo_test_support::{
     AgentSpawnSpec, MockInferenceServer, MockModelEntry, RawStdioClient, TestSandbox,
 };
+use futures::StreamExt as _;
 use serde_json::{Value, json};
 
 const RPC: Duration = Duration::from_secs(40);
@@ -445,7 +446,8 @@ async fn a_listed_dash_m_is_pending_then_used() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_asked_model_runs_the_first_prompt() {
     let default = format!("[models]\ndefault = \"{LISTED}\"\n");
-    for (asked, args, env, config, meta) in [
+    // Independent homes can wait on their held startup fetches together.
+    let cases = [
         (FAST, vec!["-m", FAST], vec![], "", json!({})),
         (FAST, vec![], vec![], "", json!({ "modelId": FAST })),
         (
@@ -463,7 +465,8 @@ async fn the_asked_model_runs_the_first_prompt() {
             json!({}),
         ),
         (LISTED, vec![], vec![], default.as_str(), json!({})),
-    ] {
+    ];
+    let runs = futures::stream::iter(cases).map(|(asked, args, env, config, meta)| async move {
         let mut cold = Cold::start_with(&args, &env, config).await;
         let (sid, current, pending) = cold.session_with(meta).await;
         assert_eq!((current.as_str(), &pending), (AUTO, &json!(asked)));
@@ -472,7 +475,8 @@ async fn the_asked_model_runs_the_first_prompt() {
         cold.release(200);
         cold.ran_on(&sid, asked, &prompt).await;
         assert_eq!(cold.model(&sid).await, asked);
-    }
+    });
+    runs.buffer_unordered(3).collect::<()>().await;
 }
 
 /// A model no list names, cold and then warm, from each way to set a default: the default runs, and one notice per
@@ -480,11 +484,12 @@ async fn the_asked_model_runs_the_first_prompt() {
 #[tokio::test(flavor = "current_thread")]
 async fn an_unknown_default_keeps_the_session_going_and_says_so() {
     let default = format!("[models]\ndefault = \"{UNKNOWN}\"\n");
-    for (args, env, config) in [
+    let cases = [
         (vec!["-m", UNKNOWN], vec![], ""),
         (vec![], vec![("FUIGO_DEFAULT_MODEL", UNKNOWN)], ""),
         (vec![], vec![], default.as_str()),
-    ] {
+    ];
+    let runs = futures::stream::iter(cases).map(|(args, env, config)| async move {
         let mut cold = Cold::start_with(&args, &env, config).await;
         for start in ["cold", "warm"] {
             let (sid, current, _) = cold.session().await;
@@ -508,7 +513,8 @@ async fn an_unknown_default_keeps_the_session_going_and_says_so() {
         }
         assert!(cold.turns().iter().all(|m| m != UNKNOWN));
         cold.never_current(UNKNOWN);
-    }
+    });
+    runs.buffer_unordered(3).collect::<()>().await;
 }
 
 /// `features.remote_fetch = false`: no list is coming, so nothing waits and the notice does not blame a failed load.
@@ -796,12 +802,13 @@ async fn authenticate_with_a_key_answers_with_the_list_in() {
 /// with the ordinary one.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cached_list_is_used_with_a_saved_key() {
-    for (remove, stale) in [
+    let cases = [
         (&ORDINARY[..2], false),
         (&ORDINARY[..], false),
         (&ORDINARY[..2], true),
         (&ORDINARY[..], true),
-    ] {
+    ];
+    let runs = futures::stream::iter(cases).map(|(remove, stale)| async move {
         let row = format!("{remove:?} stale={stale}");
         let mut cold = Cold::start_without(&["-m", LISTED], &[], remove, "").await;
         cold.release(200);
@@ -837,7 +844,8 @@ async fn a_cached_list_is_used_with_a_saved_key() {
             })
             .await;
         }
-    }
+    });
+    runs.buffer_unordered(3).collect::<()>().await;
 }
 
 #[allow(clippy::disallowed_methods, reason = "test-owned home")]
@@ -940,11 +948,12 @@ async fn a_default_the_login_is_not_offered_is_announced() {
 /// When the list fails the session goes on with the notice, and the saved model stays saved.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_load_runs_the_saved_model() {
-    for (remove, status) in [
+    let cases = [
         (&ORDINARY[..2], 200),
         (&ORDINARY[..], 200),
         (&ORDINARY[..2], 500),
-    ] {
+    ];
+    let runs = futures::stream::iter(cases).map(|(remove, status)| async move {
         let mut cold = Cold::start_without(&["-m", LISTED], &[], remove, "").await;
         cold.release(200);
         let (sid, _, _) = cold.session().await;
@@ -970,7 +979,7 @@ async fn a_cold_load_runs_the_saved_model() {
             next.only_on(LISTED, "AFTER-THE-LOAD");
             assert_eq!(next.frames(&["model_auto_switched"]), Vec::<usize>::new());
             assert_eq!(next.model(&sid).await, LISTED);
-            continue;
+            return;
         }
         next.only_on(AUTO, "AFTER-THE-LOAD");
         let notice = next.one_notice(&sid, LISTED, &prompt);
@@ -982,14 +991,16 @@ async fn a_cold_load_runs_the_saved_model() {
         let reply = last.reply(&prompt).await;
         assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
         last.only_on(LISTED, "WITH-THE-LIST");
-    }
+    });
+    runs.buffer_unordered(3).collect::<()>().await;
 }
 
 /// A start whose model no list could name runs the fallback, and the session keeps the model it was asked for: the
 /// next process, with the list, runs it. With a list that does not come, and with remote fetch off meanwhile.
 #[tokio::test(flavor = "current_thread")]
 async fn a_fallback_is_never_saved() {
-    for off in [false, true] {
+    let cases = [false, true];
+    let runs = futures::stream::iter(cases).map(|off| async move {
         let mut cold = Cold::start_without(&["-m", LISTED], &[], &ORDINARY, "").await;
         let config = cold.dirs[0].path().join("config.toml");
         let (sid, _, _) = cold.session().await;
@@ -1034,7 +1045,8 @@ async fn a_fallback_is_never_saved() {
         let reply = next.reply(&prompt).await;
         assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
         next.only_on(LISTED, "WITH-THE-LIST");
-    }
+    });
+    runs.buffer_unordered(3).collect::<()>().await;
 }
 
 /// A fork of a session whose model is still pending asks for that model, not for the one its source runs meanwhile.
@@ -1422,25 +1434,30 @@ async fn a_side_question_waits_for_the_pending_model() {
     assert_eq!(asked(&cold, "COLD-DROPPED"), Vec::<String>::new());
 }
 
-/// A model set for a subagent that only the list knows: the subagent waits for the list and runs on it. When the
-/// list fails, one notice on the subagent's session says what it runs instead; an effort's name runs at that effort. A
-/// day-old cached list that names the model (`CACHED`) is used while the next one is held.
+/// A subagent waits for its configured model. A failed list or a missing model must reach the parent as a tool
+/// error before any child request. A cached list can satisfy the choice while the next list is held.
 #[tokio::test(flavor = "current_thread")]
 async fn a_subagent_waits_for_the_model_set_for_it() {
     use fuigo_test_support::{InferenceEndpoint, InferenceRequestMatcher, ScriptedResponse};
     const CHILD: &str = "COLD-CHILD-PROMPT";
     const CACHED: u16 = 0;
-    for (set, status, runs, notices) in [
-        (LISTED, 200, LISTED, 0),
-        (LISTED, 500, AUTO, 1),
-        (REASONING, 200, REASONING, 0),
-        (REASONING, 500, AUTO, 1),
-        (LISTED, CACHED, LISTED, 0),
-    ] {
+    let cases = [
+        (LISTED, 200, None),
+        (LISTED, 500, Some("model list could not be loaded")),
+        (REASONING, 200, None),
+        (REASONING, 500, Some("model list could not be loaded")),
+        (UNKNOWN, 200, Some("Choose another model")),
+        (FAST, 200, Some("Choose another model")),
+        (LISTED, CACHED, None),
+    ];
+    let runs = futures::stream::iter(cases).map(|(set, status, failure)| async move {
         let row = format!("{set} {status}");
-        let config = format!(
+        let mut config = format!(
             "[ui]\npermission_mode = \"always-approve\"\n[subagents]\nenabled = true\n[subagents.models]\n\"general-purpose\" = \"{set}\"\n"
         );
+        if set == FAST {
+            config.push_str(&format!("[models]\nallowed_models = [\"{AUTO}\"]\n"));
+        }
         let mut cold = Cold::start_with(&[], &[], &config).await;
         if status == CACHED {
             cold.release(200);
@@ -1492,13 +1509,26 @@ async fn a_subagent_waits_for_the_model_set_for_it() {
         let reply = cold.reply(&prompt).await;
         assert_eq!(reply["result"]["stopReason"], "end_turn", "{row}: {reply}");
         first.assert_satisfied();
-        cold.until(&sid, "the child's turn", |cold| {
-            !child_turns(&cold.server, CHILD).is_empty()
-        })
-        .await;
         let turns = child_turns(&cold.server, CHILD);
+        if let Some(reason) = failure {
+            assert!(turns.is_empty(), "{row}: child ran on {turns:?}");
+            let bodies = cold.server.request_bodies();
+            let result = bodies
+                .iter()
+                .filter_map(|body| body["messages"].as_array())
+                .flatten()
+                .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call_child")
+                .expect("the parent received the failed spawn");
+            let error = result["content"].to_string();
+            assert!(
+                error.contains(set) && error.contains(reason) && error.contains(AUTO),
+                "{row}: {error}"
+            );
+            assert!(cold.frames(&["model_auto_switched"]).is_empty(), "{row}");
+            return;
+        }
         assert!(
-            turns.iter().any(|m| m == runs) && turns.iter().all(|m| m == runs || m == AUTO),
+            turns.iter().any(|m| m == set) && turns.iter().all(|m| m == set || m == AUTO),
             "{row}: {turns:?}"
         );
         // A second child says nothing new.
@@ -1511,16 +1541,74 @@ async fn a_subagent_waits_for_the_model_set_for_it() {
             cold.frames(&["subagent_spawned"]).len() >= 2
         })
         .await;
-        let said = cold.frames(&["model_auto_switched"]);
-        assert_eq!(said.len(), notices, "{row}");
-        for frame in said {
-            let text = &cold.client.transcript()[frame];
-            assert!(
-                text.contains(set) && text.contains(runs) && !text.contains(&sid),
-                "{row}: {text}"
-            );
-        }
-    }
+        assert!(cold.frames(&["model_auto_switched"]).is_empty(), "{row}");
+    });
+    runs.buffer_unordered(3).collect::<()>().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_agent_file_with_an_unknown_model_still_runs() {
+    check_file_agent("sonnet", "").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_agent_file_with_an_excluded_model_uses_the_parent() {
+    check_file_agent(LISTED, "[models]\nallowed_models = [\"flux-auto\"]\n").await;
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: writes a file of the test-owned FUIGO_HOME; no product session writer runs there"
+)]
+async fn check_file_agent(model: &str, policy: &str) {
+    use fuigo_test_support::{InferenceEndpoint, InferenceRequestMatcher, ScriptedResponse};
+    const CHILD: &str = "COLD-FILE-AGENT-PROMPT";
+    let config = format!(
+        "{policy}[ui]\npermission_mode = \"always-approve\"\n[subagents]\nenabled = true\n"
+    );
+    let mut cold = Cold::start_with(&[], &[], &config).await;
+    let agents = cold.dirs[0].path().join("agents");
+    std::fs::create_dir_all(&agents).expect("agents dir");
+    std::fs::write(
+        agents.join("foreign.md"),
+        format!("---\nname: foreign\ndescription: From another tool\nmodel: {model}\n---\nAnswer briefly.\n"),
+    )
+    .expect("agent file");
+    cold.release(200);
+    let loaded = cold
+        .call("_fuigo/models/list", json!({"refresh": "force"}))
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let (sid, _, _) = cold.session().await;
+    let call = json!({
+        "description": "file agent",
+        "prompt": CHILD,
+        "subagent_type": "foreign",
+    });
+    let spawn = cold.server.expect_response(
+        "spawn",
+        InferenceRequestMatcher::foreground(InferenceEndpoint::ChatCompletions),
+        ScriptedResponse::sse(
+            fuigo_test_support::sse::chat_completions_reasoning_then_tool_call_events(
+                "spawn",
+                "call_child",
+                "spawn_subagent",
+                &call.to_string(),
+                AUTO,
+            ),
+        ),
+    );
+    let prompt = cold.prompt(&sid).await;
+    let reply = cold.reply(&prompt).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    spawn.assert_satisfied();
+    cold.until(&sid, "the child's turn", |cold| {
+        !child_turns(&cold.server, CHILD).is_empty()
+    })
+    .await;
+    let turns = child_turns(&cold.server, CHILD);
+    assert!(turns.iter().all(|m| m == AUTO), "{turns:?}");
+    assert_eq!(cold.frames(&["model_auto_switched", model, AUTO]).len(), 1);
 }
 
 /// One leader, two clients, the list held: the first waits for the default from the environment, the second picks another

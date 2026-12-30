@@ -273,6 +273,26 @@ pub fn fit_conversation_to_budget(
     }
     head
 }
+/// `next`, cut to about half of `refused` where it is not clearly smaller: the server's limit can be far below the window.
+/// The steps sized by the window are at least 6% apart and stay as they are.
+/// `None` when nothing is left to cut, as the same request would get the same refusal.
+pub fn fit_below_refused(
+    next: Vec<ConversationItem>,
+    refused: &[ConversationItem],
+) -> Option<Vec<ConversationItem>> {
+    let size = |items: &[ConversationItem]| items.iter().map(estimate_item_tokens).sum::<u64>();
+    let before = size(refused);
+    if size(&next) < before / 20 * 19 {
+        return Some(next);
+    }
+    let system: u64 = refused
+        .iter()
+        .filter(|i| matches!(i, ConversationItem::System(_)))
+        .map(estimate_item_tokens)
+        .sum();
+    let fitted = fit_conversation_to_budget(next, system + (before - system) / 2);
+    (size(&fitted) < before).then_some(fitted)
+}
 /// Keep the most-recent turn but truncate its content to `budget` (with its owning `tool_use`) instead of dropping it.
 fn recover_truncated_tail_unit(
     mut body: Vec<ConversationItem>,
@@ -615,6 +635,37 @@ pub fn is_real_user_turn(item: &ConversationItem) -> bool {
         _ => false,
     }
 }
+/// Earlier user messages a summary did not get whole: `(any, one that never got an answer)`.
+/// The last one is not counted, as it stays in the history word for word, and neither is what `tail` keeps.
+pub fn messages_left_out(
+    conversation: &[ConversationItem],
+    summarized: &[ConversationItem],
+    tail: &[ConversationItem],
+) -> (bool, bool) {
+    let mut left_out = (false, false);
+    let mut answered = false;
+    let mut last_seen = false;
+    for item in conversation.iter().rev() {
+        if matches!(item, ConversationItem::Assistant(_)) {
+            answered = true;
+        }
+        if !is_real_user_turn(item) {
+            continue;
+        }
+        let query = extract_user_query(&item.text_content());
+        if last_seen
+            && !summarized.iter().chain(tail).any(|i| {
+                matches!(i, ConversationItem::User(_)) && i.text_content().contains(&query)
+            })
+        {
+            left_out.0 = true;
+            left_out.1 |= !answered;
+        }
+        last_seen = true;
+        answered = false;
+    }
+    left_out
+}
 /// The unseen tail and which of the two items the compacted head holds ahead of the summary stayed in it.
 #[derive(Default)]
 pub struct UnseenTail {
@@ -815,6 +866,7 @@ pub fn extract_messages_since_last_user(
         .filter_map(|item| match item {
             ConversationItem::Assistant(a) => Some(ConversationItem::Assistant(a.clone())),
             ConversationItem::ToolResult(t) => Some(ConversationItem::ToolResult(ToolResultItem {
+                screen: None,
                 tool_call_id: t.tool_call_id.clone(),
                 content: std::sync::Arc::<str>::from("Tool call omitted..."),
                 images: Vec::new(),
@@ -853,6 +905,7 @@ pub fn extract_messages_since_last_real_user(
         .filter_map(|item| match item {
             ConversationItem::Assistant(a) => Some(ConversationItem::Assistant(a.clone())),
             ConversationItem::ToolResult(t) => Some(ConversationItem::ToolResult(ToolResultItem {
+                screen: None,
                 tool_call_id: t.tool_call_id.clone(),
                 content: std::sync::Arc::<str>::from("Tool call omitted..."),
                 images: Vec::new(),
@@ -926,6 +979,7 @@ fn extract_messages_since_last_compaction_anchor(
             }
             ConversationItem::ToolResult(result) => {
                 Some(ConversationItem::ToolResult(ToolResultItem {
+                    screen: None,
                     tool_call_id: result.tool_call_id.clone(),
                     content: std::sync::Arc::<str>::from("Tool call omitted..."),
                     images: Vec::new(),

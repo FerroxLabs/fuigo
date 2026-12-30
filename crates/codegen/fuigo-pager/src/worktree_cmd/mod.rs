@@ -279,6 +279,7 @@ async fn cmd_rm(
     force: bool,
     dry_run: bool,
 ) -> Result<()> {
+    let mut failed = false;
     for id_or_path in &ids {
         let resp: Result<RemoveResponse> = ext_call(
             tx,
@@ -303,14 +304,26 @@ async fn cmd_rm(
                         "  removed: {}",
                         fuigo_tty_utils::untrusted(path)
                     );
+                } else if cfg!(windows) {
+                    failed = true;
+                    fuigo_tty_utils::cli_eprintln!(
+                        "  worktree was not removed: {}",
+                        fuigo_tty_utils::untrusted(path)
+                    );
                 }
             }
-            Err(e) => fuigo_tty_utils::cli_eprintln!(
-                "  error removing {}: {}",
-                fuigo_tty_utils::untrusted(id_or_path),
-                fuigo_tty_utils::untrusted(e)
-            ),
+            Err(e) => {
+                failed = true;
+                fuigo_tty_utils::cli_eprintln!(
+                    "  error removing {}: {}",
+                    fuigo_tty_utils::untrusted(id_or_path),
+                    fuigo_tty_utils::untrusted(e)
+                );
+            }
         }
+    }
+    if cfg!(windows) && failed {
+        bail!("one or more worktrees could not be removed");
     }
     Ok(())
 }
@@ -573,6 +586,23 @@ mod tests {
         let params: serde_json::Value = serde_json::from_str(req.params.get()).unwrap();
         assert_eq!(params["maxAge"], "7d");
         assert_eq!(params["dryRun"], true);
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rm_reports_failure_after_trying_every_worktree() {
+        let (tx, mut seen) = spawn_ext_agent(serde_json::json!({"error": {"message": "busy"}}));
+        let ids = vec!["first".to_owned(), "second".to_owned()];
+        assert!(cmd_rm(&tx, ids, true, false).await.is_err());
+        assert_eq!(seen.try_recv().unwrap().1["idOrPath"], "first");
+        assert_eq!(seen.try_recv().unwrap().1["idOrPath"], "second");
+
+        let (tx, _seen) = spawn_ext_agent(serde_json::json!({"result": {"removed": false}}));
+        assert!(
+            cmd_rm(&tx, vec!["kept".into()], false, false)
+                .await
+                .is_err()
+        );
+        cmd_rm(&tx, vec!["kept".into()], false, true).await.unwrap();
     }
     #[test]
     fn ext_request_builds_remove_with_id_or_path() {

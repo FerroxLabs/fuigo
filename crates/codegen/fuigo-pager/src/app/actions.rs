@@ -544,6 +544,7 @@ pub enum Action {
     RefreshModels,
     AutoModeSetup,
     SavePreset(String),
+    ComputerControl(Option<bool>),
     ApplyPreset {
         model_id: acp::ModelId,
         effort: Option<ReasoningEffort>,
@@ -563,6 +564,7 @@ pub enum Action {
     },
     /// Cancel the currently running turn.
     CancelTurn,
+    CancelTopLevelTurn(AgentId),
     /// User confirmed a cancel-turn choice from the panel.
     CancelTurnChoice(crate::views::modal::CancelTurnChoice),
     /// Kill a background task by task_id.
@@ -2282,6 +2284,10 @@ pub enum Effect {
     RefreshModels {
         force: bool,
     },
+    ComputerControl {
+        enabled: Option<bool>,
+        report_to: ConfigWriteReport,
+    },
     SavePreset {
         path: std::path::PathBuf,
         slot: String,
@@ -3088,6 +3094,10 @@ pub enum TaskResult {
     ModelsRefreshed {
         force: bool,
         success: bool,
+    },
+    ComputerControl {
+        report_to: ConfigWriteReport,
+        result: Result<String, crate::config_write_queue::WriteFailure>,
     },
     PresetSaved {
         slot: String,

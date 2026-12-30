@@ -70,9 +70,6 @@ pub async fn assert_plan_approval_restored_after_resume() -> Result<()> {
         .context("setup turn expectation timeout")?;
 
     // Quit and reap BEFORE seeding so the still-live shell cannot re-persist and clobber the seeded state
-    first.inject_keys(b"\x11").context("ctrl-q once")?;
-    first.update(Duration::from_millis(200));
-    first.inject_keys(b"\x11").context("ctrl-q confirm")?;
     first.quit().context("reap first pager")?;
 
     let seeded = seed_parked_approval(content.home()).context("seed parked approval")?;
@@ -117,7 +114,9 @@ pub async fn assert_plan_approval_restored_after_resume() -> Result<()> {
     resumed
         .inject_keys(b"\x1b")
         .context("press Esc to focus the preview")?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    resumed
+        .wait_for_text(":copy plan", Duration::from_secs(5))
+        .context("preview shortcuts after Esc")?;
     resumed.inject_keys(b"a").context("press 'a' to approve")?;
     resumed
         .wait_for_text(IMPLEMENT_SENTINEL, Duration::from_secs(30))

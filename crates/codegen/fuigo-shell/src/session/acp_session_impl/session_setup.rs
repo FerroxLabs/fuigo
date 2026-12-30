@@ -28,7 +28,7 @@ impl SessionActor {
             );
             let mut mapped = crate::acp_error::auth_required(msg);
             if let Some(data) = mapped.data.as_mut() {
-                data["upstream"] = serde_json::json!(err.upstream());
+                crate::sampling::error::add_upstream_data(data, &err.upstream());
             }
             return mapped;
         }

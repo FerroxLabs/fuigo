@@ -217,7 +217,9 @@ Like any path-based sandbox, workspace write protection does not revoke access t
 >   directory where the scan stopped. The launch scan starts at each glob's
 >   literal prefix and includes gitignored and hidden files, so on very large
 >   workspaces prefer anchored globs (`certs/**/*.pem` scans only `certs/`)
->   over bare `**` patterns.
+>   over bare `**` patterns. If Fuigo warns that too many denied paths may
+>   prevent startup, deny the folder itself to hide everything in it, including
+>   files added later.
 
 ---
 

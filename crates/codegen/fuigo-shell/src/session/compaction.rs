@@ -27,9 +27,13 @@ use fuigo_chat_state::compaction_utils::{
     CompactedHistoryInput, CompactionAttempt, build_compacted_history, is_degenerate_summary,
     prepare_conversation_for_verbatim_summarization, sanitize_compacted_history,
 };
+use fuigo_sampler::retry::StepSends;
 use fuigo_sampling_types::{ApiBackend, ConversationItem, SamplingConfig};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+
+const SUMMARY_ATTEMPTS: u32 = 3;
+
 /// Prefix on the early-guard failure payloads below; the user-facing normalizer strips it (the renderer prepends its own headline).
 const COMPACTION_FAILED_GUARD_PREFIX: &str = "Compaction failed: ";
 /// Human-readable "next fire" for a scheduled loop in the compaction reminder.
@@ -160,6 +164,8 @@ pub(super) struct CompactionSettings {
     summary_limit: u64,
     request_limit: u64,
     flux_trims: bool,
+    /// The server just refused the question itself for its size (413).
+    size_refused: bool,
 }
 
 pub(super) struct AutoCompactAttempt {
@@ -351,6 +357,7 @@ impl SessionActor {
             summary_limit,
             request_limit,
             flux_trims,
+            size_refused: false,
         }
     }
 
@@ -595,6 +602,10 @@ impl SessionActor {
                     "two_pass: waited for in-flight prefire pass1 before pass2"
                 );
             }
+        }
+        // With only one summary left, use the single pass that can report its failure.
+        if StepSends::summary_room() < 2 {
+            return None;
         }
         let cache = self.compaction.prefire.take()?;
         let live = self.chat_state_handle.get_conversation().await;
@@ -912,7 +923,9 @@ impl SessionActor {
             .count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        if !self.agent.borrow().compaction_policy().memory_flush_enabled {
+        if StepSends::summary_room() <= SUMMARY_ATTEMPTS
+            || !self.agent.borrow().compaction_policy().memory_flush_enabled
+        {
             return;
         }
         let last_flush = self
@@ -928,7 +941,8 @@ impl SessionActor {
             compaction_count,
         ) {
             let snapshot = self.snapshot_memory_flush_state().await;
-            tokio::task::spawn_local({
+            let step = StepSends::background(SUMMARY_ATTEMPTS + 1);
+            tokio::task::spawn_local(step.scope({
                 let session = self.clone();
                 async move {
                     if session.run_memory_flush(trigger, Some(snapshot)).await {
@@ -938,7 +952,7 @@ impl SessionActor {
                             .store(compaction_count, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-            });
+            }));
         }
     }
     /// Tag the current `session.compact` span with `mode` (and `detail`, for `segments`), the A/B variant key for grouping outcomes in telemetry.
@@ -951,6 +965,12 @@ impl SessionActor {
         }
     }
     /// Handle a manual `/compact`: summarize the conversation so the context shrinks.
+    pub(crate) async fn run_compact(
+        self: &Arc<Self>,
+        user_context: Option<String>,
+    ) -> Result<(), acp::Error> {
+        StepSends::run_compaction(self.run_manual_compact(user_context)).await
+    }
     #[tracing::instrument(
         name = "session.compact",
         skip_all,
@@ -965,7 +985,7 @@ impl SessionActor {
             error = tracing::field::Empty,
         )
     )]
-    pub(crate) async fn run_compact(
+    async fn run_manual_compact(
         self: &Arc<Self>,
         user_context: Option<String>,
     ) -> Result<(), acp::Error> {
@@ -1278,7 +1298,7 @@ impl SessionActor {
             Some(401),
             fuigo_sampler::SamplingErrorKind::Auth,
         );
-        data["upstream"] = serde_json::json!(upstream);
+        crate::sampling::error::add_upstream_data(&mut data, &upstream);
         acp::Error::auth_required().data(crate::acp_error::typed_error_data(Some(data), "auth"))
     }
     /// Clear [`SUPPRESS_AUTH`] on login/token refresh (credit suppress waits for a 200).
@@ -1618,7 +1638,6 @@ impl SessionActor {
             ),
             self.goal_compaction_user_context(),
         );
-        let max_retries = 3u32;
         let retry_delay_secs = 3u64;
         // The sampler's credential preflight can update chat state before the attempt starts.
         let (sampling_config, sampling_client) = self
@@ -1648,6 +1667,9 @@ impl SessionActor {
         } else {
             Vec::new()
         };
+        const HISTORY_LEFT_OUT_NOTE: &str = "\n\nSome earlier user messages were too large for this summary and are missing from it, in whole or in part.";
+        const UNANSWERED_LEFT_OUT_NOTE: &str = "\n\nAn earlier user message was too large, never got an answer and is missing from this summary, in whole or in part. \
+If the user refers to it, say that you have not read all of it and ask for it in smaller parts.";
         const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
         let verbatim_input_enabled = self.compaction.verbatim_input && !lossy_input;
         let mut simplified_messages = if verbatim_input_enabled {
@@ -1831,12 +1853,16 @@ impl SessionActor {
                     .await);
             }
         }
-        let fr_config = fuigo_compaction::FullReplaceConfig {
-            max_attempts: max_retries,
-            retry_delay_secs,
-            sampling_timeout_secs: 0,
-        };
         let mut request_turns = simplified_messages.clone();
+        // A summary carries the same conversation plus its instructions, so the whole one would be refused as well.
+        if settings.size_refused
+            && let Some(turns) = fuigo_chat_state::compaction_utils::fit_below_refused(
+                request_turns.clone(),
+                &input_conversation,
+            )
+        {
+            request_turns = turns;
+        }
         let mut input_overflow_rejections: u32 = 0;
         let two_pass_output = self
             .try_two_pass_pass2_apply(
@@ -1878,7 +1904,8 @@ impl SessionActor {
                 )
                 .await;
             }
-            let sampled = if over && input_stage != InputStage::Lossy {
+            let kept_back = over && input_stage != InputStage::Lossy;
+            let sampled = if kept_back {
                 Err(fuigo_compaction::FullReplaceError::Sampler {
                     message: format!(
                         "{COMPACT_FAILED_PREFIX}over the limit of {input_limit} tokens"
@@ -1891,7 +1918,11 @@ impl SessionActor {
                     &sampler,
                     &request_turns,
                     user_context.as_deref(),
-                    &fr_config,
+                    &fuigo_compaction::FullReplaceConfig {
+                        max_attempts: SUMMARY_ATTEMPTS.min(StepSends::summary_room()),
+                        retry_delay_secs,
+                        sampling_timeout_secs: 0,
+                    },
                     &observer,
                 )
                 .await
@@ -1941,33 +1972,21 @@ impl SessionActor {
                         return self.emit_compact_cancelled(auto_trigger && !idle).await;
                     }
                     if context_overflow {
-                        let next_stage = match input_stage {
-                            InputStage::Verbatim => Some(InputStage::VerbatimFitted),
-                            InputStage::VerbatimFitted => Some(InputStage::Lossy),
-                            InputStage::Lossy => None,
-                        };
-                        if let Some(stage) = next_stage {
-                            input_overflow_rejections += 1;
-                            fuigo_telemetry::session_ctx::log_event(
-                                fuigo_telemetry::events::CompactionRetryDegraded {
-                                    trigger,
-                                    reason: "input_overflow",
-                                    from_stage: Some(input_stage.as_str()),
-                                    to_stage: Some(stage.as_str()),
-                                    summary_chars: None,
-                                    attempt: observer.attempt_count(),
-                                    context_window,
-                                    compaction_id: compaction.compaction_id.clone(),
-                                },
-                            );
-                            tracing::warn!(
-                                session_id = %self.session_info.id.0,
-                                ?stage,
-                                error = %message,
-                                "Compaction input overflowed deterministically; stepping down the input ladder to avoid an incompactable state"
-                            );
+                        if StepSends::summary_room() == 0 {
+                            last_failure_outcome = CompactionOutcome::Deterministic;
+                            last_error = Some(crate::acp_error::compaction(message));
+                            break;
+                        }
+                        let mut stage = input_stage;
+                        let mut next = None;
+                        while next.is_none() {
+                            stage = match stage {
+                                InputStage::Verbatim => InputStage::VerbatimFitted,
+                                InputStage::VerbatimFitted => InputStage::Lossy,
+                                InputStage::Lossy => break,
+                            };
                             let conv = self.chat_state_handle.get_conversation().await;
-                            request_turns = match stage {
+                            let turns = match stage {
                                 InputStage::VerbatimFitted => {
                                     let verbatim = fuigo_chat_state::compaction_utils::prepare_conversation_for_verbatim_summarization(
                                         conv,
@@ -1990,6 +2009,36 @@ impl SessionActor {
                                     unreachable!("ladder only steps forward")
                                 }
                             };
+                            next = if kept_back {
+                                Some(turns)
+                            } else {
+                                fuigo_chat_state::compaction_utils::fit_below_refused(
+                                    turns,
+                                    &request_turns,
+                                )
+                            };
+                        }
+                        if let Some(turns) = next {
+                            input_overflow_rejections += 1;
+                            fuigo_telemetry::session_ctx::log_event(
+                                fuigo_telemetry::events::CompactionRetryDegraded {
+                                    trigger,
+                                    reason: "input_overflow",
+                                    from_stage: Some(input_stage.as_str()),
+                                    to_stage: Some(stage.as_str()),
+                                    summary_chars: None,
+                                    attempt: observer.attempt_count(),
+                                    context_window,
+                                    compaction_id: compaction.compaction_id.clone(),
+                                },
+                            );
+                            tracing::warn!(
+                                session_id = %self.session_info.id.0,
+                                ?stage,
+                                error = %message,
+                                "Compaction input overflowed deterministically; stepping down the input ladder to avoid an incompactable state"
+                            );
+                            request_turns = turns;
                             input_stage = stage;
                             continue;
                         }
@@ -2518,7 +2567,36 @@ impl SessionActor {
                 .is_some(),
             "compaction: last-turn image context"
         );
-        let transcript_hint = self.transcript_hint();
+        if !compaction_state_context
+            .images
+            .last_turn_image_parts
+            .is_empty()
+        {
+            // The smaller request tries the question's images again.
+            self.compaction
+                .left_out
+                .borrow_mut()
+                .remove("questionImages");
+        }
+        let mut transcript_hint = self.transcript_hint();
+        if !two_pass_used {
+            let (any, unanswered) = fuigo_chat_state::compaction_utils::messages_left_out(
+                &conversation,
+                &request_turns,
+                &unseen.items,
+            );
+            if any {
+                let mut left_out = self.compaction.left_out.borrow_mut();
+                left_out.insert("history");
+                let note = if unanswered {
+                    left_out.insert("unansweredMessage");
+                    UNANSWERED_LEFT_OUT_NOTE
+                } else {
+                    HISTORY_LEFT_OUT_NOTE
+                };
+                transcript_hint.get_or_insert_default().push_str(note);
+            }
+        }
         let summary_count = self
             .compaction
             .count
@@ -2865,8 +2943,9 @@ impl SessionActor {
         let cfg = self
             .lower_compaction_window(err, reported_window, cfg)
             .await;
-        let settings =
+        let mut settings =
             self.compaction_settings(cfg, self.chat_state_handle.sampling_config_revision());
+        settings.size_refused = err.status_code == Some(413);
         self.refresh_ineffective_compaction(&settings).await;
         (!self.compaction.is_suppressed()).then(|| settings.attempt(tokens))
     }
@@ -3012,6 +3091,9 @@ impl SessionActor {
         attempt: AutoCompactAttempt,
         lossy_input: bool,
     ) -> Result<(), acp::Error> {
+        if StepSends::summary_room() == 0 {
+            return Ok(());
+        }
         let AutoCompactAttempt {
             trigger: trigger_info,
             settings,

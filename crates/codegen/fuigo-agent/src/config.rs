@@ -1347,6 +1347,10 @@ pub(crate) fn tool_id_eq(entry: &str, id: &str) -> bool {
 pub(crate) fn tool_id_matches(list: &[String], id: &str) -> bool {
     list.iter().any(|e| tool_id_eq(e, id))
 }
+/// The computer and browser tools. The session adds them itself, so they are in neither the registry nor `tool_config`.
+pub(crate) fn is_screen_tool(name: &str) -> bool {
+    matches!(name, "apps" | "computer") || name.starts_with("agent_browser_")
+}
 /// What `[toolset] disabled` removes, as `disallowed_tools` entries, and the notes for names that remove nothing.
 /// A tool goes by its id or by the name the model sees (`spawn_subagent` for `task`).
 pub fn resolve_disabled_tools(names: &[String], own: &[ToolConfig]) -> (Vec<String>, Vec<String>) {
@@ -1368,6 +1372,7 @@ pub fn resolve_disabled_tools(names: &[String], own: &[ToolConfig]) -> (Vec<Stri
             AGENT_TASK_CLASSIFIER_RE.is_match(name)
                 // Run by the provider, so not in the registry
                 || name == "x_search"
+                || is_screen_tool(name)
                 || own.iter().any(|tc| tool_id_eq(name, &tc.id))
                 // No session of this build runs the OpenCode set (`bash`, `edit`), so those names would do nothing
                 || registered
@@ -1539,7 +1544,7 @@ impl AgentDefinition {
     /// Whether a hosted/server-side tool `id` survives the agent's own `disallowed_tools`/`tools` and the session clamp.
     /// Hosted tools aren't in `tool_config`, so they're gated by name here.
     /// The gate is strict: no compat-name mapping or unresolved-entry fallback like the function path.
-    pub(crate) fn hosted_tool_allowed(&self, id: &str) -> bool {
+    pub fn hosted_tool_allowed(&self, id: &str) -> bool {
         if self.only_reads_files
             || self.has_empty_curated_toolset()
             || tool_id_matches(&self.disallowed_tools, id)

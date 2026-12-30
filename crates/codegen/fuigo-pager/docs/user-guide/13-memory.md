@@ -263,17 +263,17 @@ The `/dream` command consolidates scattered memory fragments into organized topi
 /dream
 ```
 
-Dream proposes a consolidated workspace memory from session logs and existing entries. `/dream` requires memory to be enabled. Raw session sources remain available after consolidation, and the previous workspace memory is saved privately under `.memory-recovery/` before replacement. Recovery files are not indexed or injected.
+Dream automatically rewrites project memory in `MEMORY.md` from session logs and existing notes before you review any additional suggestions. `/dream` requires memory to be enabled. Raw session sources remain available after consolidation, and the previous workspace memory is saved privately under `.memory-recovery/` before replacement. Recovery files are not indexed or injected.
 
 Only one Dream run owns a workspace at a time, with ownership acquired before the model call. Failed or cancelled runs preserve the sources and do not record success; a result is rejected if its input changed while the model was working.
 
 ### Auto-Dream
 
-Dream is **off by default**. Turn it on with `enabled = true`, and Fuigo then defers the startup check until the session loop is running and checks periodically. Once enabled, consolidation runs when enough time has passed and enough sessions have accumulated:
+Dream is **off by default** outside Fuigo’s own terminal app, where automatic Dream and insights turn on after the one-time notice unless you set them yourself in `config.toml`.
 
 ```toml
 [memory.dream]
-enabled = true     # Run automatic consolidation (default: false -- off unless you set this)
+enabled = true     # Run automatic consolidation
 min_hours = 24     # Minimum hours between consolidations
 min_sessions = 5   # Minimum sessions since the last consolidation
 check_interval_secs = 3600 # Also check the gates hourly
@@ -282,7 +282,9 @@ insights = false   # true: also write a friction report and suggested fixes
 
 ### Dream Insights
 
-This is **off by default**. With `insights = true`, Dream also writes in the same model call a short friction report and a list of suggested fixes (a project instruction, a memory note or a permission rule). They are stored in the workspace memory folder under `.insights/`; they are not indexed or injected, and nothing is applied.
+With `insights = true`, Dream also writes in the same model call a short friction report and a list of suggested fixes (a project instruction, a memory note or a permission rule). They are stored in the workspace memory folder under `.insights/` and are not indexed or injected. If `/dream` leaves an edited or unrecognized `.insights/report.md` in place, rename it to let Dream write a new report next time.
+
+In `/memory`, press `r` to review each change, then `a` to accept, `r` to reject or `l` for later, and use `u` on an accepted change to undo it if the file and project folder are unchanged. You can undo an unchanged memory note from any worktree that shares it. Dream skips linked project notes and refuses to write through links to `.memory-recovery/` or `.insights/`.
 
 The evidence is one small file per session in `sessions/`: how often you answered a permission prompt for each rule, how many turns you cancelled and how many tool calls failed. It leaves your machine only as part of Dream's own model request, at most 4,000 characters inside the existing input limit; the extra instructions and answer make each run cost a little more. While it is off, nothing is counted and Dream sends exactly the request it sent before.
 
@@ -432,6 +434,8 @@ To edit memory from the shell, open the files in your editor directly -- for exa
 | `min_score` | `0.9` | Score threshold for first-turn results |
 
 ### Dream Settings (`[memory.dream]`)
+
+Defaults before the terminal notice and in other clients
 
 | Key | Default | Description |
 |-----|---------|-------------|

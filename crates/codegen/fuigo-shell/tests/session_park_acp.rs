@@ -45,10 +45,10 @@ struct Agent {
 
 impl Agent {
     async fn spawn() -> Self {
-        Self::spawn_with_models(vec![MockModelEntry::new(MODEL)]).await
+        Self::spawn_with_models(vec![MockModelEntry::new(MODEL)], &[]).await
     }
 
-    async fn spawn_with_models(models: Vec<MockModelEntry>) -> Self {
+    async fn spawn_with_models(models: Vec<MockModelEntry>, extra_env: &[(&str, &str)]) -> Self {
         let server = MockInferenceServer::start_with_models(models)
             .await
             .expect("start mock server");
@@ -58,6 +58,7 @@ impl Agent {
         let spec = AgentSpawnSpec {
             leading_args: GLOBAL_BYPASS,
             agent_args: AGENT_ARGS,
+            extra_env,
             ..AgentSpawnSpec::default()
         };
         let client = RawStdioClient::spawn_with_spec(&server, &workspace, sandbox, &spec).await;
@@ -660,10 +661,17 @@ async fn park_wire_errors_and_capability() {
 
 /// No timer fires while parked: a scheduler task that comes due while parked does not call the model,
 /// spawn a loop, or write a frame. The next prompt (implicit unpark) folds it into its turn as a reminder.
-/// The scheduler's minimum interval is one minute, so this waits it (the 1 s case is a scheduler unit test).
+/// Start partway into a real one-minute interval, keeping the full observation window after the fire.
 #[tokio::test(flavor = "current_thread")]
 async fn park_folds_a_scheduler_fire_into_the_next_prompt() {
-    let mut agent = Agent::spawn().await;
+    let local = std::env::var_os("FUIGO_BINARY").is_none()
+        && std::env::var_os("CARGO_BIN_EXE_fuigo-pager").is_none();
+    let age = if local { 50 } else { 0 };
+    let mut agent = Agent::spawn_with_models(
+        vec![MockModelEntry::new(MODEL)],
+        &[("FUIGO_TEST_SCHEDULE_AGE_SECS", &age.to_string())],
+    )
+    .await;
     let scheduled = script_tool_call(
         &agent.server,
         "call_sched",
@@ -671,7 +679,7 @@ async fn park_folds_a_scheduler_fire_into_the_next_prompt() {
         json!({ "interval": "1m", "prompt": "Reply with the word p189loop." }),
     );
     let session = agent.connect().await;
-    let created_at = std::time::Instant::now();
+    let started = std::time::Instant::now();
     let reply = agent.prompt(&session, "schedule the loop").await;
     assert_eq!(
         reply["result"]["stopReason"],
@@ -687,8 +695,12 @@ async fn park_folds_a_scheduler_fire_into_the_next_prompt() {
     assert_eq!(park["result"]["parked"], true, "{park}");
     let lines_at_ack = agent.client.transcript().len();
 
-    // Stay parked well past the first fire (one minute after creation).
-    let quiet_for = Duration::from_secs(75).saturating_sub(created_at.elapsed());
+    let until_fire = Duration::from_secs(60 - age);
+    assert!(
+        started.elapsed() < until_fire,
+        "must park before first fire"
+    );
+    let quiet_for = until_fire + Duration::from_secs(15);
     let stray = agent
         .client
         .wait_for_message(
@@ -835,9 +847,11 @@ async fn park_with_a_client_terminal_task_replies() {
 #[tokio::test(flavor = "current_thread")]
 async fn set_model_on_a_parked_session_is_held_and_does_not_unpark() {
     const OTHER: &str = "p189-model-b";
-    let mut agent =
-        Agent::spawn_with_models(vec![MockModelEntry::new(MODEL), MockModelEntry::new(OTHER)])
-            .await;
+    let mut agent = Agent::spawn_with_models(
+        vec![MockModelEntry::new(MODEL), MockModelEntry::new(OTHER)],
+        &[],
+    )
+    .await;
     let session = agent.connect().await;
     let first = agent.prompt(&session, "hello").await;
     assert_eq!(first["result"]["stopReason"], "end_turn", "{first}");
@@ -941,10 +955,13 @@ async fn set_model_on_a_parked_session_is_held_and_does_not_unpark() {
 #[tokio::test(flavor = "current_thread")]
 async fn family_switch_set_model_on_a_parked_session_is_owed_until_the_prompt() {
     const OTHER: &str = "p189-model-fam-b";
-    let mut agent = Agent::spawn_with_models(vec![
-        MockModelEntry::new(MODEL).with_model_family("p189-fam-a"),
-        MockModelEntry::new(OTHER).with_model_family("p189-fam-b"),
-    ])
+    let mut agent = Agent::spawn_with_models(
+        vec![
+            MockModelEntry::new(MODEL).with_model_family("p189-fam-a"),
+            MockModelEntry::new(OTHER).with_model_family("p189-fam-b"),
+        ],
+        &[],
+    )
     .await;
     let session = agent.connect().await;
     let first = agent.prompt(&session, "hello").await;

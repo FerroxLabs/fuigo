@@ -134,6 +134,7 @@ fn flatten_renders_tool_calls_as_lines() {
 fn flatten_truncates_long_fields() {
     let long = "a".repeat(2_000);
     let items = vec![ConversationItem::ToolResult(ToolResultItem {
+        screen: None,
         tool_call_id: "call-1".to_string(),
         content: long.into(),
         images: vec![],

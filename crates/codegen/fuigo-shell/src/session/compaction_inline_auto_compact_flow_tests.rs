@@ -462,6 +462,7 @@ pub(in crate::session::acp_session) async fn create_test_actor(
             ineffective: Default::default(),
             size_floor: Default::default(),
             size_refused: Default::default(),
+            left_out: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode: fuigo_chat_state::CompactionMode::Transcript,
             verbatim_input: true,
@@ -612,6 +613,7 @@ pub(in crate::session::acp_session) async fn create_test_actor(
         recap_epoch: std::cell::Cell::new(0),
         turn_summary_task: std::cell::RefCell::new(None),
         turn_summary_generation: std::cell::Cell::new(0),
+        turn_summary_origin: Default::default(),
         title_refresh_task: std::cell::RefCell::new(None),
         title_refresh_generation: std::cell::Cell::new(0),
         next_title_refresh_idx: std::cell::Cell::new(0),
@@ -619,6 +621,7 @@ pub(in crate::session::acp_session) async fn create_test_actor(
         title_refresh_enabled: crate::session::post_turn_display::PostTurnGate::Off,
         last_sent_tool_specs: std::cell::RefCell::new(None),
         code_mode: Default::default(),
+        screen: None,
         last_switch_auto: std::cell::Cell::new(false),
         session_turn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         streaming_turn_capture: parking_lot::Mutex::new(
@@ -1233,6 +1236,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
                 }]),
                 ConversationItem::ToolResult(fuigo_sampling_types::ToolResultItem {
+                    screen: None,
                     tool_call_id: "call_fuigo_minted_id".to_string(),
                     content: std::sync::Arc::<str>::from("file listing"),
                     images: Vec::new(),
@@ -1412,12 +1416,13 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
                 }]),
                 ConversationItem::ToolResult(fuigo_sampling_types::ToolResultItem {
+                    screen: None,
                     tool_call_id: "call_1".to_string(),
                     content: std::sync::Arc::<str>::from("file listing"),
                     images: Vec::new(),
                 }),
                 ConversationItem::assistant("hi"),
-                ConversationItem::user("compact me"),
+                ConversationItem::user("one long message ".repeat(1_500)),
             ]);
             actor.chat_state_handle.record_token_usage(180_000);
             actor
@@ -1439,9 +1444,11 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
                 "413 must step the input ladder exactly once per stage"
             );
             assert!(!bodies[0].is_empty(), "server must capture request bodies");
-            assert_ne!(
-                bodies[2], bodies[0],
-                "lossy stage must send a degraded input, not the verbatim payload"
+            // Far below the window, so only the refusal says that it is too large.
+            let sizes: Vec<_> = bodies.iter().map(|b| b.len()).collect();
+            assert!(
+                sizes[1] < sizes[0] - 8_000 && sizes[2] < sizes[1] - 4_000,
+                "every step must be clearly smaller than what was refused: {sizes:?}"
             );
             assert_eq!(
                 actor.compaction.auto_compact_suppressed.load(Relaxed),
@@ -2849,6 +2856,51 @@ async fn overflow_recovery_attempts_compaction(
         actor.compaction.overflow_compactions_since_response.get(),
     )
 }
+/// After a 413 for the question the first summary is already smaller; after another overflow it has the whole history.
+#[tokio::test(flavor = "current_thread")]
+async fn the_first_summary_after_a_413_is_smaller_than_the_refused_question() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (status, whole) in [(413, false), (400, true)] {
+                let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+                let actor = Arc::new(
+                    create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await,
+                );
+                let (base_url, requests) = spawn_capturing_status_body_server(
+                    413,
+                    r#"{"error":{"type":"request_error","message":"Request failed."}}"#,
+                )
+                .await;
+                let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                cfg.base_url = base_url;
+                actor.chat_state_handle.update_sampling_config(cfg);
+                let mut history = vec![ConversationItem::system("sys")];
+                history.extend(messages(40));
+                actor.chat_state_handle.replace_conversation(history);
+                let mut error = context_length_error_without_metadata();
+                error.status_code = Some(status);
+                actor
+                    .handle_sampling_failure(
+                        error,
+                        0,
+                        transient_state(0, true),
+                        false,
+                        TurnParkState::Fresh,
+                    )
+                    .await
+                    .err()
+                    .expect("the mock refuses every summary");
+                let first = kept(&requests.lock().unwrap()[0]);
+                assert_eq!(first == 40, whole, "status {status}: {first} of 40");
+            }
+        })
+        .await;
+}
 #[tokio::test(flavor = "current_thread")]
 async fn context_length_error_without_window_header_attempts_compaction() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -3089,6 +3141,7 @@ impl Compaction {
                     };
                     history.push(ConversationItem::ToolResult(
                         fuigo_sampling_types::ToolResultItem {
+                            screen: None,
                             tool_call_id: "shots".to_string(),
                             content: Arc::<str>::from("screenshots"),
                             images: vec![image; self.images],
@@ -3170,10 +3223,13 @@ async fn fluxfit_the_limit_follows_the_provider_count_of_the_request_that_was_se
     }
     .run()
     .await;
-    assert!(!bodies.is_empty());
-    for body in &bodies {
-        assert!((25..=40).contains(&kept(body)), "{}", kept(body));
-    }
+    let counts: Vec<_> = bodies.iter().map(|body| kept(body)).collect();
+    assert!((25..=40).contains(&counts[0]), "{counts:?}");
+    // Both steps have the same limit, so the refused request is cut further instead of sent again.
+    assert!(
+        counts[1..].iter().all(|n| (10..25).contains(n)),
+        "{counts:?}"
+    );
     // Another model's count says nothing about this one, and a count below the estimate never loosens the limit.
     for density in [("old-model", 30_000, 60_000), ("kimi-k2-6", 60_000, 30_000)] {
         let (bodies, _) = Compaction {
@@ -4586,4 +4642,47 @@ fn suppression_notice_for_a_time_limit_is_not_a_credit_message() {
         &upstream,
     );
     assert!(balance.contains("Add credits"), "{balance}");
+}
+
+/// A refused question that never got an answer drops out of the next summary: the result and the model are told.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unanswered_message_missing_from_the_summary_is_reported() {
+    with_compaction_test(async {
+        for (answered, words, expected) in [
+            (false, 140_000, vec!["history", "unansweredMessage"]),
+            (true, 140_000, vec!["history"]),
+            (false, 60_000, vec![]),
+        ] {
+            let mut history = vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("word ".repeat(words)),
+            ];
+            if answered {
+                history.push(ConversationItem::assistant("done"));
+            }
+            let mut question = ConversationItem::user("And now?");
+            question.add_image("data:image/png;base64,AAAA");
+            history.push(question);
+            let (actor, _server, _observed) = compaction_actor(200_000, 20, history).await;
+            let trigger = actor.check_auto_compact_needed().await.unwrap();
+            actor
+                .compaction
+                .left_out
+                .borrow_mut()
+                .insert("questionImages");
+            actor.run_auto_compaction(trigger, true).await.unwrap();
+            let left_out: Vec<_> = actor.compaction.left_out.take().into_iter().collect();
+            assert_eq!(left_out, expected, "answered {answered}, {words} words");
+            let text: String = actor
+                .chat_state_handle
+                .get_conversation()
+                .await
+                .iter()
+                .map(ConversationItem::text_content)
+                .collect();
+            assert!(text.contains("And now?"));
+            assert_eq!(text.contains("never got an answer"), left_out.len() == 2);
+        }
+    })
+    .await;
 }

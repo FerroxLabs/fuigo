@@ -37,7 +37,7 @@ impl DreamLock {
     }
     /// The OS releases this stable lock on drop or process exit. Never steal a live lock by age.
     pub fn acquire(&self, _stale_secs: u64) -> io::Result<Option<DreamGuard>> {
-        fs::create_dir_all(self.path.parent().unwrap())?;
+        super::storage::create_memory_dir(self.path.parent().unwrap())?;
         let mut opts = fs::OpenOptions::new();
         opts.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]

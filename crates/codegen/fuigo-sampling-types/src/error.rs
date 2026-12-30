@@ -996,15 +996,19 @@ pub struct UpstreamError {
     pub resets_at: Option<String>,
     /// Over-cap facts handed to the client as `data.response_headers` / `data.body`; kept out of `data.upstream`.
     #[serde(skip)]
-    pub client_hold: ClientHold,
+    pub client_hold: Box<ClientHold>,
 }
 
-/// The only router facts a client gets besides the typed `upstream` object: the `X-Flux-Hold-Reason` header value and the body's
-/// `provider_specific_fields.code` / `.resets_at`. Each is short, control-character free and copied as is (no vocabulary projection).
+/// The hold header and bounded provider fields sent separately from the typed `upstream` object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientHold {
     pub hold_reason: Option<String>,
+    /// Also used by retry policy. A numeric or otherwise unrecognized flat code is for the client only.
     pub code: Option<String>,
+    pub body_code: Option<serde_json::Value>,
+    pub reason: Option<serde_json::Value>,
+    pub retry_after_seconds: Option<serde_json::Value>,
+    pub available_at: Option<serde_json::Value>,
     pub resets_at: Option<serde_json::Value>,
 }
 
@@ -1017,19 +1021,81 @@ impl ClientHold {
         (!s.is_empty() && s.chars().count() <= Self::MAX_CHARS).then_some(s)
     }
 
-    pub fn from_body(mut self, body: &serde_json::Value) -> Self {
-        let p = if body["error"]["provider_specific_fields"].is_object() {
+    fn scalar(value: &serde_json::Value) -> Option<serde_json::Value> {
+        match value {
+            serde_json::Value::String(s) => Self::bounded(s).map(serde_json::Value::String),
+            serde_json::Value::Number(_) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn provider_fields(body: &serde_json::Value) -> &serde_json::Value {
+        if body["error"]["provider_specific_fields"].is_object() {
             &body["error"]["provider_specific_fields"]
         } else {
             &body["provider_specific_fields"]
+        }
+    }
+
+    pub fn from_body(self, body: &serde_json::Value) -> Self {
+        let p = Self::provider_fields(body);
+        Self {
+            hold_reason: self.hold_reason,
+            code: p["code"].as_str().and_then(Self::bounded),
+            resets_at: Self::scalar(&p["resets_at"]),
+            ..Default::default()
+        }
+    }
+
+    /// The statuses whose limit details go to the client: a daily limit is a 403, most others a 429.
+    pub fn has_limit_fields(status: u16) -> bool {
+        matches!(status, 403 | 429)
+    }
+
+    /// Keep client fields separate from the code and wait used for retries.
+    pub fn with_limit_fields(mut self, body: &serde_json::Value) -> Self {
+        let error = &body["error"];
+        let field = |key: &str| {
+            Self::scalar(&error["provider_specific_fields"][key])
+                .or_else(|| Self::scalar(&error["provider_specific_fields"]["error"][key]))
+                .or_else(|| Self::scalar(&body["provider_specific_fields"][key]))
+                .or_else(|| {
+                    Self::scalar(&error[key])
+                        // Chat puts the HTTP status here; that is not a code.
+                        .filter(|v| {
+                            key != "code"
+                                || !matches!(v.to_string().trim_matches('"'), "403" | "429")
+                        })
+                })
+                .or_else(|| Self::scalar(&body[key]))
         };
-        self.code = p["code"].as_str().and_then(Self::bounded);
-        self.resets_at = match &p["resets_at"] {
-            serde_json::Value::String(s) => Self::bounded(s).map(serde_json::Value::String),
-            n @ serde_json::Value::Number(_) => Some(n.clone()),
-            _ => None,
-        };
+        self.reason = field("reason");
+        // Flux names the wait `retry_after` on most limits; clients always get it as `retry_after_seconds`.
+        self.retry_after_seconds = field("retry_after").or_else(|| field("retry_after_seconds"));
+        self.available_at = field("available_at");
+        self.resets_at = field("resets_at");
+        self.body_code = field("code");
         self
+    }
+
+    pub fn from_data(data: &serde_json::Value) -> Self {
+        let hold = Self {
+            hold_reason: data["response_headers"]["x-flux-hold-reason"]
+                .as_str()
+                .and_then(Self::bounded),
+            ..Default::default()
+        }
+        .from_body(&data["body"]);
+        let limited = |status: &serde_json::Value| {
+            status
+                .as_u64()
+                .is_some_and(|s| u16::try_from(s).is_ok_and(Self::has_limit_fields))
+        };
+        if limited(&data["upstream"]["http_status"]) || limited(&data["http_status"]) {
+            hold.with_limit_fields(&data["body"])
+        } else {
+            hold
+        }
     }
 
     /// `{"x-flux-hold-reason": ..}` when the header was present.
@@ -1037,14 +1103,24 @@ impl ClientHold {
         Some(serde_json::json!({"x-flux-hold-reason": self.hold_reason.as_ref()?}))
     }
 
-    /// `{"provider_specific_fields": {"code"?, "resets_at"?}}` when either was present.
+    /// Omit the body entirely if the provider sent no usable hold fields.
     pub fn body(&self) -> Option<serde_json::Value> {
         let mut p = serde_json::Map::new();
-        if let Some(c) = &self.code {
-            p.insert("code".into(), c.clone().into());
+        for (key, value) in [
+            ("code", &self.body_code),
+            ("reason", &self.reason),
+            ("retry_after_seconds", &self.retry_after_seconds),
+            ("available_at", &self.available_at),
+            ("resets_at", &self.resets_at),
+        ] {
+            if let Some(value) = value {
+                p.insert(key.into(), value.clone());
+            }
         }
-        if let Some(r) = &self.resets_at {
-            p.insert("resets_at".into(), r.clone());
+        if self.body_code.is_none()
+            && let Some(code) = &self.code
+        {
+            p.insert("code".into(), code.clone().into());
         }
         (!p.is_empty()).then(|| serde_json::json!({"provider_specific_fields": p}))
     }
@@ -1116,24 +1192,42 @@ impl UpstreamError {
             headers.insert("retry-after".into(), w.to_string().into());
         }
         let body = crate::selective_error::from_slice(bytes).unwrap_or(serde_json::Value::Null);
+        // flat_body keeps only classification inputs when it wraps a flat 429.
+        let flat_hold = (status == 429 && !body["error"].is_object())
+            .then(|| ClientHold::default().with_limit_fields(&body));
         let body = if status == 429 {
             crate::refusal::flat_body(body, bytes)
         } else {
             body
         };
         let headers = serde_json::Value::Object(headers);
-        let u = crate::refusal::fuigo_upstream(status, &headers, &body);
+        let mut u = crate::refusal::fuigo_upstream(status, &headers, &body);
         let flux_routed = self.flux_routed;
-        let mut client_hold = self.client_hold.clone().from_body(&body);
+        let named = u.client_hold.code.take();
+        if status != 429 {
+            let hold = self.client_hold.from_body(&body);
+            u.client_hold = Box::new(if ClientHold::has_limit_fields(status) {
+                hold.with_limit_fields(&body)
+            } else {
+                hold
+            });
+        } else {
+            if let Some(hold) = flat_hold {
+                u.client_hold = Box::new(hold);
+            }
+            u.client_hold.hold_reason = self.client_hold.hold_reason;
+            u.client_hold.code = ClientHold::provider_fields(&body)["code"]
+                .as_str()
+                .and_then(ClientHold::bounded);
+        }
         // Messages and Responses carry Flux's code in `error.code`; chat's holds the HTTP status there.
         if flux_routed {
-            client_hold.code = client_hold.code.or_else(|| u.client_hold.code.clone());
+            u.client_hold.code = u.client_hold.code.or(named);
         }
         let long_wait = self.limit_retry_after_s;
         self = u;
         self.limit_retry_after_s = long_wait.or(self.limit_retry_after_s);
         self.flux_routed = flux_routed;
-        self.client_hold = client_hold;
         self.state = self.state.or_else(|| parse_error_state(bytes));
         self.error_type = self.error_type.or_else(|| parse_error_type(bytes));
         // Present strings outside the slug grammar are still projected, never

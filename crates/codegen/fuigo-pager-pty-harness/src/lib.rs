@@ -658,7 +658,7 @@ impl PtyHarness {
 
     // ── Lifecycle ────────────────────────────────────────────────────
 
-    /// Send 'q' and wait for the child process to exit (5s timeout, then kill).
+    /// Confirm quit and wait for the child process to exit (5s timeout, then kill).
     pub fn quit(&mut self) -> Result<()> {
         self.pty.quit()
     }

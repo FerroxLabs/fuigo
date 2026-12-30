@@ -1984,6 +1984,7 @@ impl MvpAgent {
             session_registry: SessionRegistry::default(),
             resident_roster_titles: RefCell::new(HashMap::new()),
             initialize_request: OnceLock::new(),
+            screen_hosts: RefCell::default(),
             late_inline_previews: Default::default(),
             share_pool: std::cell::OnceCell::new(),
             display_clients: RefCell::default(),
@@ -2037,6 +2038,7 @@ impl MvpAgent {
             memory_config: None,
             config_watcher_path_tx: None,
             leader_mode: false,
+            embedded_pager: false,
             session_loaders: RefCell::new(HashMap::new()),
             loader_changed: tokio::sync::Notify::new(),
             relay_sync_enabled,
@@ -2116,6 +2118,20 @@ impl MvpAgent {
         }
         instance
     }
+    pub(super) fn detach_screen(&self, id: &acp::SessionId) {
+        if let Some(handle) = self.resident_handle(id) {
+            let mut screen = handle.client_caps.screen.lock();
+            screen.detached = true;
+            if let Some(active) = screen.active.take() {
+                active.cancel();
+                let _ = handle.cmd_tx.send(SessionCommand::Cancel(crate::session::CancelOptions {
+                    trigger: Some(crate::session::CancelTrigger::Client("screen_disconnected".into())),
+                    ..Default::default()
+                }));
+            }
+        }
+    }
+
     /// Handle `fuigo/internal/evict_sessions`: the leader server tells us a client disconnected and these sessions lost their IPC owner.
     ///
     /// **This is the no-evict keystone.** A disconnect must NOT destroy a session.
@@ -2156,6 +2172,9 @@ impl MvpAgent {
             .iter()
             .map(|sid| acp::SessionId::new(sid.clone()))
             .partition(|id| self.session_registry.is_attaching(id));
+        for id in to_check.iter().chain(&attaching) {
+            self.detach_screen(id);
+        }
         for id in &attaching {
             tracing::info!(
                 session_id = %id.0,
@@ -3807,6 +3826,12 @@ impl MvpAgent {
             || (!meta.is_some_and(|m| m.contains_key(crate::leader::protocol::LEADER_CONNECTION_ID_KEY))
                 && self.late_inline_previews.load(std::sync::atomic::Ordering::Relaxed))
     }
+    fn screen_host_for(&self, meta: Option<&acp::Meta>, init: &acp::InitializeRequest) -> bool {
+        let connection = super::session_setup::leader_connection_id(meta);
+        self.screen_hosts.borrow().get(&connection).copied()
+            .unwrap_or_else(|| host_owns_screen(init.client_capabilities.meta.as_ref()))
+    }
+
     /// Assign live prompt echo and MCP image previews for the reused resident actor. Can turn them off.
     pub(super) fn attach_user_message_echo(
         &self,
@@ -3817,6 +3842,17 @@ impl MvpAgent {
         let Some(handle) = self.resident_handle(session_id) else {
             return;
         };
+        if !self.is_foreign_driver_meta(meta) {
+            let hosted = self.screen_host_for(meta, init);
+            handle.client_caps.pager_dream.store(
+                crate::session::memory::pager_session(self.embedded_pager || self.leader_mode, meta) && !hosted,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            handle.client_caps.host_owns_screen.store(hosted, std::sync::atomic::Ordering::Release);
+            let client = meta.and_then(|m| m.get("clientIdentifier")).and_then(|v| v.as_str());
+            handle.client_caps.screen.lock().detached = self.leader_mode
+                && !matches!(client, Some("fuigo-pager" | "fuigo-tui" | "fuigo-shell"));
+        }
         handle
             .set_user_message_echo_wanted(
                 Self::resolve_user_message_echo_capability(meta, init),
@@ -3995,6 +4031,7 @@ impl MvpAgent {
             .into_iter()
             .flatten()
             .any(|m| m.get("fuigo/permissionPrompts").and_then(|v| v.as_bool()) == Some(true));
+        let host_owns_screen = self.screen_host_for(session_meta, init);
         // A TUI launched with a mode flag says so in the session meta; a headless one in its overrides.
         let explicit_permission_mode = session_meta
             .and_then(|m| m.get(super::session_setup::PERMISSION_MODE_FROM_CLI_META))
@@ -4011,6 +4048,7 @@ impl MvpAgent {
                     .feature_sources(crate::agent::config::Feature::IdleCompaction),
             ),
             client_prompts,
+            host_owns_screen,
             foreign_start: self.is_foreign_driver_meta(session_meta),
             explicit_permission_mode,
             ..startup_hints_from_meta(session_meta, init.meta.as_ref())
@@ -4659,6 +4697,11 @@ impl MvpAgent {
             )
             .with_inline_image_previews(self.inline_previews_for(session_meta, init))
             .with_folder_trust_grants(self.folder_trust_grant_tx.clone());
+            client_caps.pager_dream.store(
+                crate::session::memory::pager_session(self.embedded_pager || self.leader_mode, session_meta) && !is_headless
+                    && !host_owns_screen && !startup_hints.foreign_start,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let session_cwd: &std::path::Path = &session_info.cwd_path();
             let fs_watch_caps = crate::session::fs_watch::FsWatchCapabilities::resolve(crate::session::fs_watch::CapabilityInputs {
                 client_notify: fs_notify_config.is_some(),
@@ -5009,5 +5052,29 @@ mod auth_notice_forward_tests {
         assert_eq!(got(cmd_rx.recv().await), "later", "a later episode shows the note again");
         drop(cmd_rx);
         task.await.unwrap();
+    }
+}
+
+/// Only the exact value `true` counts, and only in the client capabilities' own `_meta`.
+pub(super) fn host_owns_screen(capabilities_meta: Option<&acp::Meta>) -> bool {
+    capabilities_meta.and_then(|m| m.get("fuigo/hostOwnsScreen")) == Some(&serde_json::Value::Bool(true))
+}
+
+#[cfg(test)]
+mod host_owns_screen_tests {
+    #[test]
+    fn only_the_exact_value_true_counts() {
+        let read = |v: serde_json::Value| super::host_owns_screen(v.as_object());
+        assert!(read(serde_json::json!({"fuigo/hostOwnsScreen": true})));
+        for other in [
+            serde_json::json!({}),
+            serde_json::json!({"fuigo/hostOwnsScreen": false}),
+            serde_json::json!({"fuigo/hostOwnsScreen": "true"}),
+            serde_json::json!({"fuigo/hostOwnsScreen": 1}),
+            serde_json::json!({"fuigo/permissionPrompts": true}),
+        ] {
+            assert!(!read(other));
+        }
+        assert!(!super::host_owns_screen(None));
     }
 }

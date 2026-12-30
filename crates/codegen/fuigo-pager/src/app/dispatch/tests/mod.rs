@@ -242,6 +242,7 @@ fn test_app() -> AppView {
         welcome_menu_rects: Vec::new(),
         welcome_painted_at: Some(std::time::Instant::now()),
         welcome_frame: None,
+        dream_notice: None,
         welcome_needs_redraw: false,
         welcome_show_changelog_action: false,
         welcome_import_banner_rect: None,

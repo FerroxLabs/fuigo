@@ -238,6 +238,18 @@ Just generate the session_title and nothing else"#,
     request
 }
 
+/// A short opener can miss the task. Wait for a substantive follow-up before spending a refresh.
+pub(crate) fn title_needs_context(conversation: &[ConversationItem]) -> bool {
+    let mut prompts = conversation.iter().filter_map(|item| match item {
+        ConversationItem::User(user) if user.synthetic_reason.is_none() => {
+            let text = title_source_text(&item.text_content());
+            Some(text.split_whitespace().count() >= 4 || text.chars().count() >= 24)
+        }
+        _ => None,
+    });
+    prompts.next() == Some(false) && prompts.any(|detailed| detailed)
+}
+
 /// Instruction turn appended to a conversation snapshot to refresh the auto title.
 /// Like the recap / turn-summary side-calls, all directions live in one reminder-wrapped turn.
 /// The conversation prefix is thus reused verbatim and the prompt cache stays warm.

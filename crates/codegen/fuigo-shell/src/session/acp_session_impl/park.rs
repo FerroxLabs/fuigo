@@ -33,7 +33,7 @@ impl SessionActor {
         if summary_running && let Some(prompt_id) = quiesce::last_turn_summary_prompt(session_id) {
             quiesce::with_current_owed(park, |owed| {
                 self.abort_turn_summary();
-                owed.turn_summary = Some(prompt_id);
+                owed.turn_summary = Some((prompt_id, self.turn_summary_generation.get()));
             });
         }
         let title_running = self
@@ -64,7 +64,9 @@ impl SessionActor {
         if reopen_spawns {
             self.open_subagent_spawn_admission();
         }
-        if let Some(prompt_id) = owed.turn_summary {
+        if let Some((prompt_id, generation)) = owed.turn_summary
+            && generation == self.turn_summary_generation.get()
+        {
             self.restart_turn_summary(prompt_id);
         }
         if owed.title_refresh {

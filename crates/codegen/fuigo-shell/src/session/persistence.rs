@@ -3649,6 +3649,17 @@ fn collect_mcp_stderr_logs(files: &mut Vec<CopiedSessionFile>) {
     }
 }
 
+pub(crate) use fuigo_tools::util::mcp_truncate::SCREEN_PHOTOS;
+
+pub fn is_screen_photo_dir(path: &Path) -> bool {
+    let mut parts = path.iter().rev();
+    Path::new(SCREEN_PHOTOS).iter().rev().all(|name| {
+        parts
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case(name))
+    })
+}
+
 /// Recursively collect all files from `dir` into `files`, using paths relative to `base`.
 /// This captures subdirectories like `prompts/` which contain large-prompt files referenced by truncated chat history entries.
 fn collect_session_files_recursive(base: &Path, dir: &Path, files: &mut Vec<CopiedSessionFile>) {
@@ -3719,7 +3730,10 @@ fn collect_session_files_walk(base: &Path, dir: &Path, files: &mut Vec<CopiedSes
                 }
             };
             files.push(CopiedSessionFile { name, data });
-        } else if file_type.is_dir() && path != base.join(archive_logs::TERMINAL_DIR) {
+        } else if file_type.is_dir()
+            && path != base.join(archive_logs::TERMINAL_DIR)
+            && !is_screen_photo_dir(&path)
+        {
             // `terminal/` is bounded separately (newest first, per-log cap) by `collect_terminal_logs`.
             collect_session_files_walk(base, &path, files);
         }

@@ -319,6 +319,65 @@ fn assert_goal_survives(cause: Cause, run: &'static str) {
 }
 
 #[test]
+fn completion_recovery_stops_on_cancellation_or_refusal_on_either_attempt() {
+    block_on_session(|| {
+        current_thread_local(async {
+            for attempt in 1..=2 {
+                for stop in [acp::StopReason::Cancelled, acp::StopReason::Refusal] {
+                    let server = MockInferenceServer::start().await.unwrap();
+                    if attempt == 2 {
+                        server.enqueue_response(
+                            "/v1/responses",
+                            ScriptedResponse::sse(responses_api_script_exact("unfinished", "test")),
+                        );
+                    }
+                    let last = if stop == acp::StopReason::Cancelled {
+                        ScriptedResponse::sse(responses_api_reasoning_then_tool_call_events(
+                            "edit",
+                            "edit_call",
+                            "search_replace",
+                            EDIT_ARGS,
+                            "test",
+                        ))
+                    } else {
+                        incomplete("refused", "content_filter")
+                    };
+                    server.enqueue_response("/v1/responses", last);
+                    server.set_response("unexpected recovery");
+                    let (gateway, rx) = tokio::sync::mpsc::unbounded_channel();
+                    drain_gateway_cancelling_permission(rx);
+                    let (persistence, rx) = tokio::sync::mpsc::unbounded_channel();
+                    spawn_persistence_stub(rx, || Ok(()));
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let actor = super::disk_full_tests::actor_with_mock_sampler(
+                        &server,
+                        &id,
+                        persistence,
+                        gateway.clone(),
+                        None,
+                        Some(fuigo_acp_lib::AcpAgentGatewaySender::new(gateway)),
+                    )
+                    .await;
+                    let required = test_agent_with_completion_requirement("finish", 2).await;
+                    *actor.agent.borrow_mut() = test_agent_from_config(
+                        fuigo_tools::registry::types::ToolServerConfig {
+                            tools: read_and_edit_toolset(),
+                            behavior_preset: None,
+                        },
+                        required.definition().clone(),
+                        Arc::new(fuigo_tools::computer::local::LocalTerminalBackend::new()),
+                    )
+                    .await;
+                    let result = run_text(&actor, &id, "edit the file").await.unwrap();
+                    assert_eq!(result.stop_reason, stop);
+                    assert_eq!(server.request_count_for("/v1/responses"), attempt);
+                }
+            }
+        });
+    });
+}
+
+#[test]
 fn a_goal_survives_a_user_cancelled_turn() {
     assert_goal_survives(Cause::UserCancel, "p89-goal-cancel");
 }

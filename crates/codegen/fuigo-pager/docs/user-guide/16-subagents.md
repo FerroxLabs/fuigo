@@ -284,7 +284,7 @@ plan = false                         # disable the plan subagent
 explore = "grok-4.6"                 # route explore to a specific model
 ```
 
-Per-type model overrides apply for any parent. Without an override, a subagent inherits the parent's model.
+Per-type model overrides apply for any parent. Without an override, a subagent inherits the parent's model. If that model is unavailable, the subagent stops and tells the parent which model to replace. If only the agent's own file names a model that is unavailable or excluded by `allowed_models`, the subagent runs on the parent's model and a notice says so.
 
 ### Locking Subagents to the Parent Model
 

@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use fuigo_test_support::scripted::ScriptedBody;
 use fuigo_test_support::{
     AgentSpawnSpec, InferenceEndpoint, InferenceRequestMatcher, MockInferenceServer,
     MockModelEntry, RawStdioClient, ScriptedResponse, SseEvent, TestSandbox, sse,
@@ -273,6 +274,30 @@ async fn responses_length() {
 #[tokio::test]
 async fn messages_length() {
     check(Api::Messages, "max_tokens").await;
+}
+
+#[tokio::test]
+async fn interrupted_edits_keep_the_first_write() {
+    let model = "test-model";
+    let calls = [
+        ("one", "search_replace", write("whole.txt")),
+        ("two", "search_replace", write("half.txt")),
+    ];
+    for (api, end) in [(Api::Chat, "tool_calls"), (Api::Messages, "tool_use")] {
+        let mut answer = api.calls(model, &calls, end);
+        let ScriptedBody::Sse(events) = &mut answer.body else {
+            unreachable!()
+        };
+        events.pop();
+        if api == Api::Chat {
+            events.push(SseEvent::data("[DONE]"));
+        }
+        let seen = run(api, model, vec![answer]).await;
+        assert!(seen.ok);
+        assert_eq!(seen.whole.as_deref(), Some("half"));
+        assert!(!seen.files.iter().any(|file| file == "half.txt"));
+        assert!(seen.told > 0 && seen.named > 0);
+    }
 }
 
 /// A patch is raw text, so nothing in it can show that it was cut.

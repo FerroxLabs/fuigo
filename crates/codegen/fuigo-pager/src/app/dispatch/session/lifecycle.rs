@@ -516,6 +516,7 @@ pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
         agent.chat_kind = chat_kind;
         agent.conversation_entry = chat_kind;
         agent.apply_credit_balance(app.credit_balance.clone(), app.auto_topup.clone());
+        agent.starting_mcps = None;
         agent.mcp_init_progress = Some(McpInitProgress {
             total: 0,
             connected: 0,
@@ -1663,6 +1664,7 @@ pub(in crate::app::dispatch) fn handle_session_failed(
     } else if let Some(agent) = app.agents.get_mut(&agent_id) {
         agent.pending_extensions_fetch = false;
         agent.session.prompt_history_loading = false;
+        agent.starting_mcps = None;
         agent.mcp_init_progress = None;
         agent.session.finish_command();
         let elapsed = agent.turn_elapsed();
@@ -1718,6 +1720,7 @@ pub(in crate::app::dispatch) fn handle_worktree_session_failed(
     } else if let Some(agent) = app.agents.get_mut(&agent_id) {
         agent.pending_extensions_fetch = false;
         agent.session.prompt_history_loading = false;
+        agent.starting_mcps = None;
         agent.mcp_init_progress = None;
         agent.session.finish_command();
         let elapsed = agent.turn_elapsed();

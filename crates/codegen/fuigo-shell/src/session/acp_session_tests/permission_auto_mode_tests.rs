@@ -91,6 +91,66 @@ async fn set_auto_mode_path_wires_live_side_query_via_session_actor() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn abandoning_a_running_classifier_frees_the_worker_for_the_next_request() {
+    use fuigo_test_support::{
+        InferenceEndpoint, InferenceRequestMatcher, MockInferenceServer, ScriptedResponse,
+    };
+    use std::time::Duration;
+
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = MockInferenceServer::start().await.unwrap();
+            let verdict = r#"{"thinking":"review","shouldBlock":true,"reason":"outside scope"}"#;
+            let mut first = server.expect_response_blocked(
+                "abandoned classification",
+                InferenceRequestMatcher::auxiliary(InferenceEndpoint::Responses),
+                ScriptedResponse::text(500, "blocked"),
+            );
+            server.set_response(verdict);
+            let (gateway, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence, _prx) = tokio::sync::mpsc::unbounded_channel();
+            let mut actor = create_test_actor(0, 256_000, 85, gateway, persistence).await;
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.base_url = server.url();
+            cfg.api_backend = fuigo_sampling_types::ApiBackend::Responses;
+            actor.chat_state_handle.update_sampling_config(cfg);
+            install_real_permissions(&mut actor);
+            actor.permissions.set_auto_mode(true);
+            let session = Arc::new(actor);
+            session.wire_permission_auto_llm_classifier().await;
+            let request = |id: &'static str| {
+                session.permissions.request(PermissionRequest::new(
+                    AccessKind::MCPTool {
+                        name: "test_server__do_thing".into(),
+                        input: serde_json::Value::Null,
+                    },
+                    acp::ToolCallUpdate::new(acp::ToolCallId::new(id), Default::default()),
+                ))
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    _ = first.wait_blocked() => {}
+                    _ = request("first") => panic!("classification finished before release"),
+                }
+                let decision = request("second").await.decision;
+                assert!(matches!(
+                    decision,
+                    fuigo_workspace::permission::Decision::PolicyDeny(reason)
+                        if reason.contains("outside scope")
+                ));
+                assert_eq!(server.request_count_for("/v1/responses"), 2);
+            })
+            .await
+            .expect("the next request must not wait for the abandoned response");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn spawn_auto_seed_wires_classifier_when_is_auto_mode() {
     let local = tokio::task::LocalSet::new();
     local

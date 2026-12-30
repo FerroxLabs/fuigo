@@ -57,6 +57,7 @@ pub fn stream_chat_completions<'a>(
         let mut model: String = String::new();
         let mut model_fingerprint: Option<String> = None;
         let mut usage: Option<TokenUsage> = None;
+        let mut usage_is_interim = false;
         let mut cost_usd_ticks: Option<i64> = None;
         let mut finish_reason: Option<StopReason> = None;
 
@@ -126,6 +127,7 @@ pub fn stream_chat_completions<'a>(
                 let tokens = TokenUsage::from(u);
                 crate::request_accounting::observe_usage(&model, &tokens, cost_usd_ticks);
                 usage = Some(tokens);
+                usage_is_interim = false;
                 yield SamplingEvent::AttemptAccounting {
                     request_id: request_id.clone(),
                     accounting: fuigo_sampling_types::AttemptAccounting {
@@ -230,6 +232,7 @@ pub fn stream_chat_completions<'a>(
             }
 
             if chunk_has_content {
+                usage_is_interim = true;
                 last_content_chunk_at = Instant::now();
             } else if last_content_chunk_at.elapsed() > idle_timeout {
                 let err = SamplingError::IdleTimeout {
@@ -253,13 +256,14 @@ pub fn stream_chat_completions<'a>(
             })
             .collect();
 
-        // Tool calls override the stop reason unless the provider says it cut the answer: the last call may then hold half of its
-        // input, even when that input parses, so the turn loop must know
-        if !tool_calls.is_empty()
-            && !matches!(
-                finish_reason,
-                Some(StopReason::Length | StopReason::ContentFilter)
-            )
+        if finish_reason.is_none() && usage_is_interim {
+            usage = None;
+        }
+        // Text without a finish reason stays `None`: `SamplingClient::chat_events` knows whether this endpoint always sends one
+        if finish_reason.is_none() && !tool_calls.is_empty() {
+            finish_reason = Some(StopReason::Length);
+        } else if !tool_calls.is_empty()
+            && !matches!(finish_reason, Some(StopReason::Length | StopReason::ContentFilter))
         {
             finish_reason = Some(StopReason::ToolCalls);
         }
@@ -526,6 +530,21 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn text_without_a_finish_reason_keeps_its_text_and_has_no_stop_reason() {
+        let raw = stream::iter([Ok(text_chunk("The next step is to"))]).boxed();
+        let (response, _) = crate::stream::collect_response(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response.assistant_text(), "The next step is to");
+        assert_eq!(response.stop_reason, None);
+    }
+
     /// A finish the provider names as a cut stays visible next to tool calls, whether or not their arguments parse.
     #[tokio::test]
     async fn a_cut_finish_is_kept_next_to_tool_calls() {
@@ -624,6 +643,7 @@ mod tests {
         let raw = stream::iter::<Vec<Result<ChatCompletionChunk, SamplingError>>>(vec![
             Ok(chunk1),
             Ok(chunk2),
+            Ok(final_chunk(FinishReason::ToolCalls)),
         ])
         .boxed();
         let events = collect(stream_chat_completions(

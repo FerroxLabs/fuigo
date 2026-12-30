@@ -333,7 +333,7 @@ fn classify(status: Option<u16>, wire: WireErrorType) -> Classified {
             ),
             413 => (
                 "Request too large",
-                Some("Try a smaller prompt or run /compact."),
+                Some("Shorten the message or take it back with /rewind, or run /compact."),
                 None,
             ),
             429 => (
@@ -1033,7 +1033,7 @@ mod tests {
         );
         assert_eq!(
             formatted.message(),
-            "Request too large (413): Try a smaller prompt or run /compact."
+            "Request too large (413): Shorten the message or take it back with /rewind, or run /compact."
         );
     }
 

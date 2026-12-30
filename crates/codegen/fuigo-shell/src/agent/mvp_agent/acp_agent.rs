@@ -215,6 +215,7 @@ pub(crate) const EXT_METHODS: &[&str] = &[
     "fuigo/workflows/list",
     "fuigo/workspaces/list",
     crate::leader::protocol::SESSION_OWNER_CHECK_METHOD,
+    "fuigo/yolo_mode_changed",
 ];
 
 impl MvpAgent {
@@ -412,10 +413,23 @@ impl acp::Agent for MvpAgent {
         // A client that says nothing is taken as clients were before the capability existed: it displays them.
         // Only an explicit `false` opts out.
         let displays_post_turn = declared(true) || !declared(false);
-        self.display_clients.borrow_mut().initialized(
-            super::session_setup::leader_connection_id(arguments.meta.as_ref()),
-            displays_post_turn,
-        );
+        let connection = super::session_setup::leader_connection_id(arguments.meta.as_ref());
+        let on_demand = arguments.meta.as_ref()
+            .and_then(|m| m.get(crate::session::user_echo::SUMMARY_VIEWS))
+            .and_then(|v| v.as_bool()) == Some(true);
+        self.display_clients.borrow_mut().initialized(connection, displays_post_turn, on_demand);
+        let hosted = super::agent_ops::host_owns_screen(arguments.client_capabilities.meta.as_ref());
+        self.screen_hosts.borrow_mut().insert(connection, hosted);
+        if !hosted && self.cfg.borrow().toolset.screen {
+            crate::session::acp_session::screen::check_driver_updates(
+                client_type,
+                crate::http::origin_client_info_from_meta(arguments.meta.as_ref()).as_ref(),
+                |release| {
+                    // Only a successful driver launch can confirm the staged version.
+                    let _ = release.fetch();
+                },
+            );
+        }
         let supports_terminal_auth = arguments.client_capabilities.auth.terminal;
         if self.initialize_request.set(arguments).is_err() {
             tracing::info!("Initialize called on reconnect (already initialized)");
@@ -1803,6 +1817,10 @@ impl acp::Agent for MvpAgent {
             .get_last_attempt_usage()
             .await;
         turn_usage_span.close();
+        let left_out = stop_result
+            .as_ref()
+            .map(|ok| ok.left_out.clone())
+            .unwrap_or_default();
         let applied_tool_overrides = stop_result
             .as_ref()
             .ok()
@@ -1818,6 +1836,7 @@ impl acp::Agent for MvpAgent {
                 acp::PromptResponse::new(acp::StopReason::Cancelled)
                     .meta(
                         build_prompt_response_meta(PromptResponseMetaArgs {
+                            left_out: left_out.clone(),
                                 session_id: &arguments.session_id.to_string(),
                                 prompt_id: &prompt_id,
                                 total_tokens: 0,
@@ -1937,6 +1956,7 @@ impl acp::Agent for MvpAgent {
         match stop_result {
             Ok(turn_ok) => {
                 let crate::session::commands::PromptTurnOk {
+                    left_out: _,
                     stop_reason,
                     total_tokens,
                     turn_snapshot,
@@ -2372,6 +2392,7 @@ impl acp::Agent for MvpAgent {
                     acp::PromptResponse::new(stop_reason)
                         .meta(
                             build_prompt_response_meta(PromptResponseMetaArgs {
+                                left_out: left_out.clone(),
                                     session_id: &arguments.session_id.to_string(),
                                     prompt_id: &prompt_id,
                                     total_tokens,
@@ -2695,6 +2716,34 @@ impl acp::Agent for MvpAgent {
         // May the caller change this session? The owner (leader mode) or anyone (direct mode); changes nothing.
         if args.method.as_ref() == crate::leader::protocol::SESSION_OWNER_CHECK_METHOD {
             self.ensure_owner_ext(args.params.get(), false, args.method.as_ref())?;
+            return crate::extensions::to_raw_response(&serde_json::json!({ "permissionModeAck": self.leader_mode }));
+        }
+        if args.method.as_ref() == "fuigo/yolo_mode_changed" {
+            // The owner can change between the preflight and this request. Only this request's stamp counts.
+            let params: serde_json::Value = serde_json::from_str(args.params.get())
+                .map_err(crate::acp_error::invalid_params_from)?;
+            let sid = params["sessionId"].as_str().ok_or_else(|| crate::acp_error::invalid_params("missing sessionId"))?;
+            if self.leader_mode && !params[crate::leader::protocol::LEADER_OWNED_SESSIONS_KEY]
+                .as_array().is_some_and(|owned| owned.iter().any(|id| id.as_str() == Some(sid)))
+            {
+                return Err(crate::acp_error::invalid_request("this session is driven by another client"));
+            }
+            let (yolo, auto) = match params["permission_mode"].as_str() {
+                Some("always-approve") => (true, false),
+                Some("auto") => (false, true),
+                Some("ask" | "default") => (false, false),
+                _ => return Err(crate::acp_error::invalid_params("unknown permission mode")),
+            };
+            let queued = self.with_resident_mut(&acp::SessionId::new(sid), |handle| {
+                if handle.cmd_tx.send(SessionCommand::StorePermissionMode { yolo, auto }).is_err() {
+                    return false;
+                }
+                handle.yolo_mode = yolo;
+                true
+            });
+            if queued != Some(true) {
+                return Err(crate::acp_error::invalid_request("the session is no longer running"));
+            }
             return crate::extensions::to_raw_response(&serde_json::json!({}));
         }
         // These run on the session's model beside its turns, so they wait for the pick a prompt waits for.
@@ -3096,6 +3145,16 @@ impl acp::Agent for MvpAgent {
         args: acp::ExtNotification,
     ) -> Result<(), acp::Error> {
         tracing::info!("Received extension notification: method={}", args.method);
+        if args.method.as_ref() == crate::session::user_echo::SUMMARY_VIEWS
+            && let Ok(params) = serde_json::from_str::<serde_json::Value>(args.params.get())
+            && let Some(ids) = params.get("sessions").and_then(|v| v.as_array())
+        {
+            let connection = super::session_setup::leader_connection_id(params.get("_meta").and_then(|m| m.as_object()));
+            if !self.leader_mode || connection.is_some() {
+                let views = ids.iter().filter_map(|id| id.as_str().map(str::to_owned)).collect();
+                self.display_clients.borrow_mut().summary_views(connection, views);
+            }
+        }
         if args.method.as_ref() == "fuigo/yolo_mode_changed"
             && let Ok(params) = serde_json::from_str::<
                 serde_json::Value,
@@ -3121,6 +3180,17 @@ impl acp::Agent for MvpAgent {
             let scope_and_target = |sid: &str, h: &crate::session::SessionHandle| -> bool {
                 target.is_none_or(|t| t == sid) && scope.matches(sid, h)
             };
+            // Only the leader's promotion reset carries this field.
+            if self.leader_mode
+                && let Some(sid) = target
+                && let Some(pager) = params[crate::session::memory::PAGER_DREAM_META].as_bool()
+                && let Some(connection) = params[crate::leader::protocol::LEADER_CONNECTION_ID_KEY].as_u64()
+                && let Some(handle) = self.resident_handle(&acp::SessionId::new(sid))
+                && scope_and_target(sid, &handle)
+            {
+                let hosted = self.screen_hosts.borrow().get(&Some(connection)).copied().unwrap_or(false);
+                handle.client_caps.pager_dream.store(pager && !hosted, std::sync::atomic::Ordering::Relaxed);
+            }
             let permission_mode = params
                 .get("permission_mode")
                 .and_then(|v| v.as_str())
@@ -3232,7 +3302,11 @@ impl acp::Agent for MvpAgent {
             && let Some(connection) = params.get("connectionId").and_then(|v| v.as_u64())
         {
             self.display_clients.borrow_mut().gone(Some(connection));
+            self.screen_hosts.borrow_mut().remove(&Some(connection));
             self.drop_model_picks_of(connection);
+            for sid in params["ownerLeft"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+                self.detach_screen(&acp::SessionId::new(sid));
+            }
             // The leader names the sessions no remaining client draws MCP thumbnails for; they stop saving.
             for sid in params
                 .get("previewsOff")

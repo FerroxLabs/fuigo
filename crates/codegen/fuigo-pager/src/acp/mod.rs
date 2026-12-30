@@ -632,6 +632,7 @@ fn build_initialize_meta(flags: &ConnectFlags) -> serde_json::Value {
         "clientVersion": PAGER_CLIENT_VERSION,
     });
     meta[fuigo_shell::session::POST_TURN_DISPLAY_CAPABILITY] = true.into();
+    meta[fuigo_shell::session::user_echo::SUMMARY_VIEWS] = true.into();
     if let Some(spo) = &flags.system_prompt_override {
         meta["systemPromptOverride"] = serde_json::Value::String(spo.clone());
     }
@@ -1333,11 +1334,12 @@ mod tests {
         assert_eq!(meta["rules"], "Always reply in French.");
     }
 
-    /// The dashboard shows the turn summary and the refreshed title; undeclared, the agent stops making them.
+    /// Older agents understand only the display declaration.
     #[test]
     fn build_initialize_meta_declares_the_post_turn_display() {
         let meta = build_initialize_meta(&ConnectFlags::default());
         assert_eq!(meta["fuigo/postTurnDisplay"], serde_json::json!(true));
+        assert_eq!(meta["fuigo/summaryViews"], serde_json::json!(true));
     }
 
     #[test]

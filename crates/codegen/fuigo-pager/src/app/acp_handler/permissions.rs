@@ -22,7 +22,13 @@ pub(super) fn handle_permission_request(
         return false;
     };
 
+    let screen = screen_question(&perm.request);
+    agent.session.tracker.screen_turn |= screen;
+    // A waiting question needs a person's answer even if it arrives after the load response.
     if agent.session.is_yolo()
+        && !screen
+        && !app.reconnect_pending
+        && !NotificationMeta::from_json(perm.request.meta.as_ref()).is_replay
         && let Some(allow) = perm
             .request
             .options
@@ -209,10 +215,28 @@ fn resolve_subagent_label(agent: &AgentView, session_id: &acp::SessionId) -> Opt
     Some("Child session (untracked):".to_string())
 }
 
+pub(in crate::app) fn screen_question(req: &acp::RequestPermissionRequest) -> bool {
+    req.meta
+        .as_ref()
+        .and_then(|meta| meta.get("fuigo/screen"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 pub(super) fn build_permission_display(
     req: &acp::RequestPermissionRequest,
     bash_highlights: Option<&BashCommandHighlights>,
 ) -> (String, Vec<String>, Option<String>) {
+    if screen_question(req)
+        && let Some(title) = &req.tool_call.fields.title
+    {
+        let mut lines = title.lines();
+        return (
+            lines.next().unwrap_or_default().into(),
+            lines.map(String::from).collect(),
+            None,
+        );
+    }
     let is_bash = bash_highlights.is_some();
 
     let bash_input = req.tool_call.fields.raw_input.as_ref().and_then(|v| {

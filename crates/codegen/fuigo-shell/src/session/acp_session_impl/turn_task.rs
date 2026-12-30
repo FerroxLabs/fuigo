@@ -381,6 +381,15 @@ impl AgentTask {
     ) -> Self {
         let started_at = std::time::Instant::now();
         let identity = TaskIdentity::new(());
+        if let Some(screen) = &session.screen {
+            screen.begin_turn();
+        }
+        // The rest stays until a result has carried it: a turn that ends in an error reports nothing.
+        session
+            .compaction
+            .left_out
+            .borrow_mut()
+            .remove("questionImages");
         // Prompt scope (1.0.48): bind the turn's (promptId, originPromptId) to the turn task when it starts, so every frame
         // the turn emits carries it even if another turn is current by the time the frame is sent.
         let scope = session.prompt_scope_for_turn(&request.prompt_id, &request.input_origin);
@@ -510,6 +519,7 @@ async fn run_task(
     let peer_origin = request.input_origin.as_prompt_origin().clone();
     let result = if blocked {
         Ok(crate::session::commands::PromptTurnOk {
+            left_out: Default::default(),
             stop_reason: acp::StopReason::Cancelled,
             total_tokens: 0,
             turn_snapshot: None,
@@ -519,7 +529,12 @@ async fn run_task(
             tool_overrides: None,
         })
     } else {
-        session.handle_turn_input(request).await
+        let turn = session.handle_turn_input(request);
+        if session.screen.is_some() {
+            super::screen::guard_turn(turn).await
+        } else {
+            turn.await
+        }
     };
     if completed_by_peer && !blocked {
         session.finish_peer_started_turn(&peer_origin, &result);

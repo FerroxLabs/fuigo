@@ -592,15 +592,8 @@ fn reauth_parks(updates: &FuigoUpdates) -> usize {
         .count()
 }
 
-/// Out-of-band recovery: a wire-valid token lands (and the refresh notify fires) once the turn has
-/// announced `parks_for(after)` park cycles (`retryState` Retrying updates).
-///
-/// P42: these tests run on a real clock, where the first recovery dispatch costs real time, so a purely
-/// time-based landing could beat the first parked resubmit. Landing on observed park cycles keeps the
-/// sequence the assertions describe (credential-less send, parked resubmits, authenticated resubmit), with the
-/// longer outage (`after` = 300 s) still producing proportionally more parked cycles than the short one (30 s).
-fn land_fresh_token_after(actor: &Arc<SessionActor>, updates: &FuigoUpdates, after: Duration) {
-    let parks = (after.as_secs() / 15).max(2) as usize;
+/// Wait for the retry notice so the new sign-in cannot beat the first credential-less send.
+fn land_fresh_token_after(actor: &Arc<SessionActor>, updates: &FuigoUpdates, parks: usize) {
     let updates = updates.clone();
     let waker = actor.auth_manager.clone().expect("actor has auth manager");
     tokio::task::spawn_local(async move {
@@ -616,6 +609,79 @@ fn land_fresh_token_after(actor: &Arc<SessionActor>, updates: &FuigoUpdates, aft
             ..FuigoAuth::test_default()
         });
         waker.refresh_notifier().notify_waiters();
+    });
+}
+
+#[test]
+fn sign_in_during_the_wait_resends_the_original_prompt_once() {
+    if !p42_child("sign_in_during_the_wait_resends_the_original_prompt_once") {
+        return;
+    }
+    // Leave the full first wait for a separate login to finish.
+    crate::session::acp_session::auth_retry::TEST_PACE_DIVISOR.store(1, Ordering::Relaxed);
+    on_session_stack(|| {
+        run_current_thread(false, || async {
+            let server = MockInferenceServer::start_with_required_auth(
+                vec![MockModelEntry::new("test")],
+                FRESH_TOKEN,
+            )
+            .await
+            .unwrap();
+            let reply = "Welcome back!";
+            server.set_response(reply);
+            let (dir, am) = expired_auth_manager(Arc::new(DeferredRefreshNeverLands::default()));
+            let (actor, updates) = session_token_actor(&server, am, ActorShape::default()).await;
+            let login = AuthManager::new(dir.path(), FuigoComConfig::default());
+            let prompt = run_prompt_with_cap(&actor, "wait-for-sign-in", 120);
+            tokio::pin!(prompt);
+            tokio::select! {
+                _ = &mut prompt => panic!("turn ended before sign-in"),
+                _ = async {
+                    while reauth_parks(&updates) == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            login
+                .save_new_login_without_enrichment(
+                    FuigoAuth {
+                        key: FRESH_TOKEN.into(),
+                        auth_mode: AuthMode::Oidc,
+                        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                        ..FuigoAuth::test_default()
+                    },
+                    None,
+                )
+                .await
+                .expect("sign in");
+            prompt.await.expect("turn completes");
+
+            let requests = inference_requests(&server);
+            let [initial, resent] = requests.as_slice() else {
+                panic!("expected a rejected request and a single authenticated resend");
+            };
+            assert!(initial.authorization.is_none());
+            assert!(resent.authorization.as_deref() == Some(&format!("Bearer {FRESH_TOKEN}")));
+            let input = &initial.body.as_ref().unwrap()["input"];
+            assert!(input.as_array().unwrap().iter().any(|item| {
+                item["role"] == "user" && item["content"].to_string().contains("hello")
+            }));
+            assert_eq!(&resent.body.as_ref().unwrap()["input"], input);
+
+            let history = actor.chat_state_handle.get_conversation().await;
+            assert_eq!(
+                fuigo_chat_state::compaction_utils::extract_real_user_queries(&history),
+                ["hello"]
+            );
+            assert_eq!(
+                actor
+                    .chat_state_handle
+                    .get_trailing_assistant_report()
+                    .await
+                    .as_deref(),
+                Some(reply)
+            );
+        });
     });
 }
 
@@ -861,7 +927,7 @@ fn parked_turn_does_not_respawn_two_pass_prefire() {
                 ConversationItem::assistant("a2"),
             ]);
             actor.chat_state_handle.record_token_usage(77_000);
-            land_fresh_token_after(&actor, &updates, Duration::from_secs(30));
+            land_fresh_token_after(&actor, &updates, 2);
 
             let outcome = run_prompt_with_cap(&actor, "parked-prefire", 86_400).await;
             assert!(
@@ -933,7 +999,7 @@ fn parked_turn_past_compact_threshold_does_not_auto_compact() {
                 }
                 usage_seeder.record_token_usage(90_000);
             });
-            land_fresh_token_after(&actor, &updates, Duration::from_secs(30));
+            land_fresh_token_after(&actor, &updates, 2);
 
             let outcome = run_prompt_with_cap(&actor, "parked-no-auto-compact", 86_400).await;
             assert_eq!(reauth_parks(&updates), 1);

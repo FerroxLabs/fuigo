@@ -68,6 +68,43 @@ pub(crate) fn config_document_for_edit(
     }
 }
 
+/// `edit` may run more than once: `edit_locked` re-reads and re-applies it when
+/// another writer replaced the file in between, so it must only edit `doc`.
+pub(crate) fn edit_config_at(
+    config_path: &Path,
+    mut edit: impl FnMut(&mut toml_edit::DocumentMut) -> Result<(), String>,
+) -> Result<(), String> {
+    use fuigo_config::fs_atomic::{Edit, EditError};
+    if let Some(parent) = config_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    fuigo_config::fs_atomic::edit_locked(
+        config_path,
+        |bytes| {
+            if config_path.is_symlink() {
+                fuigo_config::write_through::stage_file_atomically(config_path, bytes)
+            } else {
+                fuigo_config::fs_atomic::stage_atomically_from_existing(config_path, bytes, 0o600)
+            }
+        },
+        |current| {
+            let Some(mut doc) = config_document_for_edit(config_path, current) else {
+                return Err("Could not read or parse config.toml".to_string());
+            };
+            edit(&mut doc)?;
+            Ok(Edit::Replace {
+                contents: doc.to_string().into_bytes(),
+                value: (),
+            })
+        },
+    )
+    .map_err(|e| match e {
+        EditError::Edit(e) => e,
+        EditError::Lock(e) => format!("Could not lock config.toml: {e}"),
+        EditError::Write(e) => format!("Failed to write config.toml: {e}"),
+    })
+}
+
 /// Set `[hints].<key>` to `value` in `~/.fuigo/config.toml`, preserving every other key and table.
 /// Creates the file and parent dir when missing.
 /// No-ops when the existing file is non-blank but unparseable, so a malformed config is never clobbered.

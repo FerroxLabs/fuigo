@@ -132,10 +132,34 @@ fn check_file(file: &File) -> io::Result<()> {
 }
 
 pub(super) fn read_file(root: &Path, name: &str) -> io::Result<File> {
-    check_directory(root)?;
-    let file = open(&root.join(name), false, false)?;
-    check_file(&file)?;
-    Ok(file)
+    let mut tries = 0;
+    loop {
+        check_directory(root)?;
+        let file = open(&root.join(name), false, false)?;
+        match check_file(&file) {
+            Ok(()) => return Ok(file),
+            // Another Fuigo is replacing the file: open the new one, which has its name a moment later.
+            Err(_) if tries < 50 && was_replaced(&file) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The open file has no name left.
+fn was_replaced(file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        file.metadata().is_ok_and(|meta| meta.nlink() == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        false
+    }
 }
 
 #[allow(

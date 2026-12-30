@@ -235,6 +235,9 @@ pub(crate) fn handle_closed(
     let yolo = agent.session.is_yolo();
     let auto = super::dispatch::effective_auto(yolo, agent.session.is_auto());
     let mut meta = serde_json::json!({ "yoloMode": yolo, "autoMode": auto });
+    if app.dream_notice.is_some() {
+        crate::client_identity::stamp_pager_dream(meta.as_object_mut().expect("reload metadata"));
+    }
     if let Some(cursor) = agent.last_seen_event_id.as_ref() {
         // Only the tail past the cursor replays, so the transcript, and where the user scrolled to, stay as they are.
         meta["cursor"] = serde_json::Value::String(cursor.clone());

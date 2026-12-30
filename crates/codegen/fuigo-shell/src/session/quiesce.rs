@@ -76,8 +76,8 @@ pub(crate) enum ParkPhase {
 /// Work a park took over and owes the session at unpark.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OwedWork {
-    /// The prompt id whose turn summary was aborted or never started; re-run at unpark.
-    pub(crate) turn_summary: Option<String>,
+    /// A release may already be queued when the actor invalidates the summary.
+    pub(crate) turn_summary: Option<(String, u64)>,
     /// A title refresh was aborted or skipped; re-checked at unpark.
     pub(crate) title_refresh: bool,
     /// A family-switch compaction (`set_model`) was skipped while parked: set at the first switch away from the
@@ -982,11 +982,11 @@ mod tests {
             "nothing to owe when not parked"
         );
         begin_park(&root, ParkMode::Stop);
-        owe(&root, |o| o.turn_summary = Some("p-1".into()));
+        owe(&root, |o| o.turn_summary = Some(("p-1".into(), 1)));
         owe(&root, |o| o.title_refresh = true);
         let entry = unpark(&root).expect("parked");
         assert_eq!(entry.mode, ParkMode::Stop);
-        assert_eq!(entry.owed.turn_summary.as_deref(), Some("p-1"));
+        assert_eq!(entry.owed.turn_summary, Some(("p-1".into(), 1)));
         assert!(entry.owed.title_refresh);
     }
 
@@ -1152,7 +1152,7 @@ mod tests {
     fn a_stale_release_hands_its_owed_work_to_the_current_park() {
         let id = format!("p189a2-handover-{}", uuid::Uuid::new_v4());
         let owed = || OwedWork {
-            turn_summary: Some("p-1".into()),
+            turn_summary: Some(("p-1".into(), 1)),
             title_refresh: true,
             family_switch_compact: Some(FamilyDebt {
                 origin_family: "a".into(),

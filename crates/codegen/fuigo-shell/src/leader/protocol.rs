@@ -186,6 +186,8 @@ pub const LEADER_CONNECTION_ID_KEY: &str = "fuigo/leaderConnectionId";
 /// client in the `session/load` it sends after reconnecting to the leader. Never logged; the leader strips it from every
 /// request before the agent sees it.
 pub const LEADER_RECONNECT_TOKEN_KEY: &str = "fuigo/leaderReconnectToken";
+/// An established tab is reconnecting with its own approval mode, including explicit Ask.
+pub const RECONNECT_PERMISSION_MODE_KEY: &str = "fuigo/reconnectPermissionMode";
 /// Leader to client notification handing a queued claimant that was just promoted to owner its reconnect token, outside
 /// any load response: `params` = `{ "sessionId": .., "_meta": { LEADER_RECONNECT_TOKEN_KEY: .. } }`. The client keeps the
 /// token (like the one in a load response) and presents it on its reload after a disconnect; apps never see it.

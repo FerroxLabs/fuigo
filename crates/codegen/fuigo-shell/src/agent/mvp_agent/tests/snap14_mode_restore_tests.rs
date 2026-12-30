@@ -11,7 +11,7 @@ use fuigo_test_support::EnvGuard;
 use serde_json::json;
 
 use crate::leader::protocol::{
-    LEADER_CONNECTION_ID_KEY, LEADER_FOREIGN_DRIVER_KEY, LEADER_OWNED_SESSIONS_KEY,
+    LEADER_CONNECTION_ID_KEY, LEADER_FOREIGN_DRIVER_KEY, LEADER_OWNED_SESSIONS_KEY, RECONNECT_PERMISSION_MODE_KEY,
 };
 use crate::session::info::Info;
 use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
@@ -200,6 +200,195 @@ fn second_owner_load_keeps_the_restored_mode() {
             assert_eq!(live(&agent, "owner-ask").await, (false, false), "{attempt}");
         }
         assert_eq!(stored("owner-ask").as_deref(), Some("ask"));
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn the_new_owner_can_tighten_before_a_late_change_from_the_old_owner() {
+    run(
+        "the_new_owner_can_tighten_before_a_late_change_from_the_old_owner",
+        |agent, cwd| async move {
+            seed(&cwd, "shared", Some("always-approve")).await;
+            load(&agent, &cwd, "shared", false, true, false).await;
+            let change = |mode: &str, owned: &str| {
+                let params = json!({
+                    "sessionId": "shared", "permission_mode": mode, LEADER_OWNED_SESSIONS_KEY: [owned],
+                });
+                acp::ExtRequest::new(
+                    "fuigo/yolo_mode_changed",
+                    serde_json::value::to_raw_value(&params).unwrap().into(),
+                )
+            };
+            agent
+                .ext_method(change("ask", "shared"))
+                .await
+                .expect("owner can tighten");
+            assert!(
+                agent
+                    .ext_method(change("always-approve", "other"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(live(&agent, "shared").await, (false, false));
+            assert_eq!(stored("shared").as_deref(), Some("ask"));
+        },
+    );
+}
+
+fn reconnect(cwd: &std::path::Path, id: &str, foreign: bool, yolo: bool) -> acp::LoadSessionRequest {
+    let meta = json!({
+        LEADER_CONNECTION_ID_KEY: 8, LEADER_FOREIGN_DRIVER_KEY: foreign,
+        RECONNECT_PERMISSION_MODE_KEY: true, "fuigo/permissionModeFromCli": true,
+        "yoloMode": yolo, "autoMode": false,
+    });
+    acp::LoadSessionRequest::new(acp::SessionId::new(id), cwd.to_path_buf()).meta(meta.as_object().cloned())
+}
+
+#[test]
+#[serial_test::serial]
+fn only_the_owner_reconnect_repairs_an_unanswered_mode_change() {
+    run("only_the_owner_reconnect_repairs_an_unanswered_mode_change", |agent, cwd| async move {
+        let id = "shared";
+        seed(&cwd, id, Some("ask")).await;
+        load(&agent, &cwd, id, false, true, false).await;
+        load(&agent, &cwd, id, true, true, false).await;
+        let change = json!({
+            "sessionId": id, "permission_mode": "always-approve", LEADER_OWNED_SESSIONS_KEY: [id],
+        });
+        agent.ext_method(acp::ExtRequest::new(
+            "fuigo/yolo_mode_changed",
+            serde_json::value::to_raw_value(&change).unwrap().into(),
+        )).await.unwrap();
+        agent.load_session(reconnect(&cwd, id, true, false)).await.unwrap();
+        assert_eq!(live(&agent, id).await, (true, false), "a viewer cannot reset the owner");
+        agent.load_session(reconnect(&cwd, id, false, false)).await.unwrap();
+        let handle = agent.resident_handle(&acp::SessionId::new(id)).unwrap();
+        assert!(!handle.yolo_mode, "subagents inherit Ask");
+        assert!(!handle.permission_handle.is_yolo_mode() && !handle.permission_handle.is_auto_mode());
+        assert_eq!(stored(id).as_deref(), Some("ask"));
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn reconnect_cannot_release_work_without_a_mode_acknowledgement() {
+    run("reconnect_cannot_release_work_without_a_mode_acknowledgement", |agent, cwd| async move {
+        let id = "unanswered";
+        seed(&cwd, id, Some("always-approve")).await;
+        load(&agent, &cwd, id, false, true, false).await;
+        let (real, rx) = stall_actor(&agent, id, true);
+        let mut rx = rx.unwrap();
+        tokio::task::spawn_local(async move {
+            while let Some(cmd) = rx.recv().await {
+                if !matches!(cmd, crate::session::SessionCommand::GetPermissionMode { .. }) {
+                    let _ = real.send(cmd);
+                }
+            }
+        });
+        assert!(agent.load_session(reconnect(&cwd, id, false, false)).await.is_err());
+        assert_eq!(live(&agent, id).await, (false, false));
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn cold_reconnect_does_not_store_a_cli_override() {
+    run(
+        "cold_reconnect_does_not_store_a_cli_override",
+        |agent, cwd| async move {
+            let id = "unmarked";
+            seed(&cwd, id, None).await;
+            agent
+                .load_session(reconnect(&cwd, id, false, false))
+                .await
+                .unwrap();
+            assert_eq!(live(&agent, id).await, (false, false));
+            assert_eq!(stored(id), None);
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn slow_reconnect_keeps_the_confirmed_mode() {
+    run(
+        "slow_reconnect_keeps_the_confirmed_mode",
+        |agent, cwd| async move {
+            let id = "slow";
+            seed(&cwd, id, Some("always-approve")).await;
+            load(&agent, &cwd, id, false, true, false).await;
+            let (real, rx) = stall_actor(&agent, id, true);
+            let mut rx = rx.unwrap();
+            tokio::task::spawn_local(async move {
+                while let Some(cmd) = rx.recv().await {
+                    if matches!(
+                        cmd,
+                        crate::session::SessionCommand::EmitBackgroundTasksSnapshot { .. }
+                    ) {
+                        tokio::time::pause();
+                        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                        tokio::time::resume();
+                    }
+                    let _ = real.send(cmd);
+                }
+            });
+            let response = agent
+                .load_session(reconnect(&cwd, id, false, true))
+                .await
+                .unwrap();
+            assert!(response.meta.unwrap().get(RESTORE).is_none());
+            assert_eq!(live(&agent, id).await, (true, false));
+            assert_eq!(stored(id).as_deref(), Some("always-approve"));
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn reconnect_never_raises_a_different_live_mode() {
+    run(
+        "reconnect_never_raises_a_different_live_mode",
+        |agent, cwd| async move {
+            let id = "different";
+            seed(&cwd, id, Some("auto")).await;
+            load(&agent, &cwd, id, false, true, false).await;
+            assert_eq!(live(&agent, id).await, (false, true));
+            let response = agent
+                .load_session(reconnect(&cwd, id, false, true))
+                .await
+                .unwrap();
+            assert_eq!(response.meta.unwrap()[RESTORE], "ask");
+            let handle = agent.resident_handle(&acp::SessionId::new(id)).unwrap();
+            assert!(
+                !handle.yolo_mode
+                    && !handle.permission_handle.is_yolo_mode()
+                    && !handle.permission_handle.is_auto_mode()
+            );
+            assert_eq!(stored(id).as_deref(), Some("ask"));
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn reconnect_without_an_actor_snapshot_falls_back_to_ask() {
+    run("reconnect_without_an_actor_snapshot_falls_back_to_ask", |agent, cwd| async move {
+        let id = "uncertain";
+        seed(&cwd, id, Some("always-approve")).await;
+        load(&agent, &cwd, id, false, true, false).await;
+        let (real, rx) = stall_actor(&agent, id, true);
+        let mut rx = rx.unwrap();
+        tokio::task::spawn_local(async move {
+            while let Some(cmd) = rx.recv().await {
+                if !matches!(cmd, crate::session::SessionCommand::EmitBackgroundTasksSnapshot { .. }) {
+                    let _ = real.send(cmd);
+                }
+            }
+        });
+        let response = agent.load_session(reconnect(&cwd, id, false, true)).await.unwrap();
+        assert_eq!(response.meta.unwrap()[RESTORE], "ask");
+        assert_eq!(live(&agent, id).await, (false, false));
     });
 }
 

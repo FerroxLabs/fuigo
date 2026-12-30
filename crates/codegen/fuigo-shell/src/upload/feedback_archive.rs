@@ -245,6 +245,7 @@ fn add_dir_to_tar<W: std::io::Write>(
     for entry in walkdir::WalkDir::new(dir)
         .follow_links(false)
         .into_iter()
+        .filter_entry(|e| !crate::session::persistence::is_screen_photo_dir(e.path()))
         .filter_map(|e| e.ok())
     {
         if entry.path_is_symlink() || entry.file_type().is_dir() || !entry.file_type().is_file() {
@@ -729,6 +730,19 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn feedback_excludes_the_photo_record_including_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join(crate::session::persistence::SCREEN_PHOTOS);
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::write(photos.join("editor-first.jpg"), b"picture").unwrap();
+        std::fs::write(photos.join("editor-last.txt"), b"missing").unwrap();
+        std::fs::write(dir.path().join("chat.jsonl"), b"chat").unwrap();
+        let bytes = build_session_archive(dir.path(), "sid", FLUX).unwrap();
+        assert_eq!(tar_names(&bytes), ["sid/chat.jsonl"]);
+        assert!(photos.join("editor-first.jpg").is_file());
     }
 
     #[test]

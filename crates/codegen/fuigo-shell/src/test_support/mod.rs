@@ -16,6 +16,15 @@ pub(crate) fn set_unix_mode(path: &std::path::Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// tracing-core caches "never" for a log line that a parallel test without a capture hits first, while at most one
+/// dispatcher is alive. A second one for the whole run keeps every log capture in this binary complete.
+#[ctor::ctor]
+fn hold_second_dispatcher() {
+    std::mem::forget(tracing::Dispatch::new(
+        tracing::subscriber::NoSubscriber::default(),
+    ));
+}
+
 /// Keep this crate's unit-test binary from writing synthetic events into the real unified log.
 /// Runs pre-main so the redirect beats the lazily-opened writer.
 /// Integration binaries under `tests/` isolate via `TestSandbox` homes instead.

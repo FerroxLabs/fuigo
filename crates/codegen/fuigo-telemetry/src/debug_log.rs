@@ -72,6 +72,8 @@ pub fn acp_raw_wire_filter() -> tracing_subscriber::filter::Targets {
     tracing_subscriber::filter::Targets::new()
         .with_default(LevelFilter::TRACE)
         .with_target(ACP_RAW_WIRE_TARGET, LevelFilter::OFF)
+        // At trace level it writes whole requests and frames, sign-in headers included.
+        .with_target("tungstenite", LevelFilter::DEBUG)
 }
 
 // Broad firehose filter for the routing and FUIGO_DEBUG_LOG sources

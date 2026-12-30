@@ -1054,6 +1054,51 @@ fn current_reasoning_effort_seeded_from_config() {
 }
 
 #[test]
+fn bundled_flux_pick_reaches_the_sampler_before_refresh() {
+    let cfg = config::Config {
+        default_model_override: Some("claude-opus".into()),
+        reasoning_effort_override: Some(ReasoningEffort::High),
+        ..Default::default()
+    };
+    let catalog = resolve_model_catalog(&cfg, None);
+    let (_, entry, _) = resolve_default_model(&cfg, &catalog, false);
+    let sampler = sampling_config_for_model(
+        &entry,
+        resolve_credentials(&entry, None),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(sampler.model, "flux-pinned-claude-opus-5");
+    assert_eq!(sampler.context_window, 1_000_000);
+    assert_eq!(sampler.max_completion_tokens, Some(128_000));
+    assert_eq!(sampler.reasoning_effort, Some(ReasoningEffort::High));
+}
+
+#[test]
+fn bundled_opus_honors_saved_effort_and_output_limit() {
+    let mut cfg = config::Config::default();
+    cfg.models.default = Some("claude-opus".into());
+    cfg.models.default_reasoning_effort = Some(ReasoningEffort::Low);
+    let catalog = resolve_model_catalog(&cfg, None);
+    let opus = &catalog["claude-opus"].info;
+    assert_eq!(opus.reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(opus.max_completion_tokens, Some(128_000));
+}
+
+#[test]
+fn bundled_flux_resume_keeps_a_saved_pin() {
+    let catalog = resolve_model_catalog(&config::Config::default(), None);
+    let available = available_models(&catalog, false);
+    let saved = acp::ModelId::new("flux-pinned-claude-opus-5");
+    assert_eq!(
+        fallback_for_unavailable(&saved, &catalog, &available),
+        Fallback::Keep(acp::ModelId::new("claude-opus"))
+    );
+}
+
+#[test]
 fn default_reasoning_effort_only_stamps_supporting_model() {
     use indexmap::IndexMap;
 

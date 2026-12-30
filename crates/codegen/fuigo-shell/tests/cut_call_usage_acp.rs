@@ -16,6 +16,7 @@ use fuigo_test_support::{
     MockInferenceServer, MockModelEntry, RawStdioClient, ScriptedResponse, SseEvent, TestSandbox,
     run_headless,
 };
+use futures::StreamExt as _;
 use serde_json::{Map, Value, json};
 
 const MODEL: &str = "cut-usage-model";
@@ -34,6 +35,7 @@ enum Case {
     FinishedCallThenCancel,
     CancelBeforeHeaders,
     BreakThenSuccess,
+    InterruptedTool,
     BreakThenFailure,
     TwoBreaks,
     NoUsageSent,
@@ -449,6 +451,15 @@ async fn run(api: Api, case: Case, partial_cost: bool) -> (Value, u64) {
             ScriptedResponse::json(200, json!({})),
         ],
         Case::BreakThenSuccess => vec![api.broken(), api.answer()],
+        Case::InterruptedTool => {
+            let mut first = api.tool_call("tc_1", "list_dir", json!({"target_directory": cwd}));
+            let fuigo_test_support::scripted::ScriptedBody::Sse(events) = &mut first.body else {
+                unreachable!()
+            };
+            events.remove(1);
+            events.insert(0, api.opening().remove(0));
+            vec![first, api.answer()]
+        }
         Case::BreakThenFailure => vec![api.broken(); 12],
         Case::TwoBreaks => vec![api.broken(), api.broken(), api.answer()],
         Case::NoUsageSent => vec![ScriptedResponse::sse(unreported)],
@@ -555,12 +566,18 @@ fn before() -> Value {
 )]
 #[tokio::test]
 async fn usage_without_the_capability_is_unchanged() {
-    let mut seen = Map::new();
-    for api in [Api::Chat, Api::Responses] {
-        for case in CASES {
-            seen.insert(format!("{api:?} {case:?}"), run(api, case, false).await.0);
-        }
-    }
+    // Each run owns its mock, home and agent. Keep fixture order while overlapping retries.
+    let cases = [Api::Chat, Api::Responses]
+        .into_iter()
+        .flat_map(|api| CASES.map(|case| (api, case)));
+    let seen: Map<String, Value> =
+        futures::stream::iter(cases)
+            .map(|(api, case)| async move {
+                (format!("{api:?} {case:?}"), run(api, case, false).await.0)
+            })
+            .buffered(4)
+            .collect()
+            .await;
     if let Some(path) = std::env::var_os("FUIGO_RECORD_CUT_USAGE") {
         let recorded = serde_json::to_string_pretty(&seen).unwrap();
         std::fs::write(path, recorded + "\n").unwrap();
@@ -667,18 +684,31 @@ cut_cases! {
 }
 
 #[tokio::test]
+async fn an_interrupted_turn_keeps_its_partial_cost_after_recovery() {
+    let (seen, _) = run(Api::Chat, Case::InterruptedTool, true).await;
+    assert_eq!(seen["reply"]["ok"], true, "{seen}");
+    let known = (200, 27, Some(2700));
+    assert_partial(&seen["reply"]["usage"], known, "prompt");
+    assert_partial(&seen["session"], known, "session");
+    assert_eq!(seen["turnCompleted"], json!([seen["reply"]["usage"]]));
+}
+
+#[tokio::test]
 async fn a_turn_without_a_cut_call_is_the_same_for_every_client() {
     let before = before();
-    for api in [Api::Chat, Api::Responses] {
-        for case in [
-            Case::NoBreak,
-            Case::RejectedThenSuccess,
-            Case::BackgroundSubagent,
-        ] {
-            let (seen, _) = run(api, case, true).await;
+    for case in [
+        Case::NoBreak,
+        Case::RejectedThenSuccess,
+        Case::BackgroundSubagent,
+    ] {
+        let (chat, responses) =
+            tokio::join!(run(Api::Chat, case, true), run(Api::Responses, case, true));
+        for (api, (seen, _)) in [(Api::Chat, chat), (Api::Responses, responses)] {
             let name = format!("{api:?} {case:?}");
             assert_eq!(seen.to_string(), before[&name].to_string(), "{name}");
         }
+    }
+    for api in [Api::Chat, Api::Responses] {
         let subagent = &before[&format!("{api:?} BackgroundSubagent")]["reply"]["usage"];
         assert_eq!(subagent["usageIsIncomplete"], true, "{subagent}");
         assert_eq!(subagent.get("costUsdTicks"), None, "{subagent}");

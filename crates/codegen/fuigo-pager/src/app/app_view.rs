@@ -503,6 +503,62 @@ pub enum TrustState {
         painted_at: Option<Instant>,
     },
 }
+#[derive(Debug)]
+pub(crate) struct DreamNotice {
+    home: PathBuf,
+    sequence: Option<u64>,
+    visible: bool,
+    shown: Option<Instant>,
+}
+
+impl DreamNotice {
+    pub(crate) fn new(home: PathBuf) -> Self {
+        Self {
+            visible: !fuigo_shell::session::memory::notice_shown(&home),
+            home,
+            sequence: None,
+            shown: None,
+        }
+    }
+
+    fn render(&mut self, buf: &mut ratatui::buffer::Buffer, area: &mut ratatui::layout::Rect) {
+        if !self.visible || area.width < 40 {
+            return;
+        }
+        let lines = Self::lines(area.width);
+        if lines.len() + 6 > usize::from(area.height) {
+            return;
+        }
+        Self::paint(buf, area, lines);
+        if self.shown.is_none() && self.sequence.is_none() {
+            self.sequence = Some(0);
+        }
+    }
+
+    fn lines(width: u16) -> Vec<std::borrow::Cow<'static, str>> {
+        const TEXT: &str = "Dream automatically rewrites project memory. Review additional suggestions with /memory then r. \
+            Dream counts permission answers by rule, cancelled turns and failed tool calls. \
+            Nothing is sent to us. Filtered session summaries, counts and project memory go to your chosen model \
+            (through Flux if it runs there). Model usage may cost money. \
+            To turn off automatic Dream and counts, set enabled = false and insights = false under [memory.dream] in config.toml.";
+        textwrap::wrap(TEXT, usize::from(width - 2))
+    }
+
+    fn paint(
+        buf: &mut ratatui::buffer::Buffer,
+        area: &mut ratatui::layout::Rect,
+        lines: Vec<std::borrow::Cow<'static, str>>,
+    ) {
+        let style =
+            ratatui::style::Style::default().fg(crate::theme::Theme::current().text_primary);
+        for line in lines {
+            buf.set_string(area.x + 1, area.y, line.as_ref(), style);
+            area.y += 1;
+            area.height -= 1;
+        }
+    }
+}
+
 /// A rendered welcome screen awaiting the terminal writer's flush receipt.
 /// Cleared on transitions so an older frame cannot authorize the next question.
 #[derive(Debug)]
@@ -970,6 +1026,7 @@ pub struct AppView {
     /// First flushed frame since the latest welcome screen transition.
     pub welcome_painted_at: Option<Instant>,
     pub(crate) welcome_frame: Option<WelcomeFrame>,
+    pub(crate) dream_notice: Option<DreamNotice>,
     /// A real screen transition owes one frame even when no animation is running.
     pub(crate) welcome_needs_redraw: bool,
     /// Whether the welcome menu currently includes a "Changelog" row (above Quit).
@@ -1805,6 +1862,7 @@ impl AppView {
             welcome_menu_rects: Vec::new(),
             welcome_painted_at: None,
             welcome_frame: None,
+            dream_notice: None,
             welcome_needs_redraw: false,
             welcome_show_changelog_action: false,
             welcome_import_banner_rect: None,
@@ -2846,6 +2904,69 @@ impl AppView {
         self.leader_roster.retain(|e| e.session_id != sid);
     }
 
+    pub(crate) fn summary_picker(
+        &mut self,
+    ) -> Option<(
+        &mut [SessionPickerEntry],
+        &crate::views::picker::PickerState,
+    )> {
+        match self.active_view {
+            ActiveView::Welcome => Some((
+                self.session_picker_entries.as_deref_mut()?,
+                &self.session_picker_state,
+            )),
+            ActiveView::AgentDashboard => {
+                let picker = self.dashboard_session_picker.as_mut()?;
+                Some((picker.entries.as_deref_mut()?, &picker.state))
+            }
+            ActiveView::Agent(id) => {
+                let agent = self.agents.get_mut(&id)?;
+                let crate::views::modal::ActiveModal::SessionPicker { entries, state, .. } =
+                    agent.active_modal.as_mut()?
+                else {
+                    return None;
+                };
+                Some((entries.as_deref_mut()?, state))
+            }
+        }
+    }
+
+    pub(crate) fn summary_views(&mut self) -> Vec<acp::SessionId> {
+        use crate::views::dashboard::DashboardRowId;
+
+        if let Some((entries, state)) = self.summary_picker() {
+            let mut views: Vec<_> = state
+                .expanded
+                .iter()
+                .filter_map(|&idx| entries.get(idx))
+                .filter(|entry| matches!(entry.source.as_str(), "local" | "both" | "remote"))
+                .map(|entry| acp::SessionId::new(entry.id.clone()))
+                .collect();
+            views.retain(|sid| {
+                self.agents
+                    .values()
+                    .any(|agent| agent.session.session_id.as_ref() == Some(sid))
+            });
+            return views;
+        }
+        let mut views = Vec::new();
+        if self.active_view == ActiveView::AgentDashboard
+            && let Some(dashboard) = &self.dashboard
+        {
+            // The narrow layout and clipped single-line rows only show the title.
+            for (row, rect) in &dashboard.row_rects {
+                if rect.height >= 2
+                    && let DashboardRowId::TopLevel(id) = row
+                    && let Some(agent) = self.agents.get(id)
+                    && let Some(sid) = &agent.session.session_id
+                {
+                    views.push(sid.clone());
+                }
+            }
+        }
+        views
+    }
+
     pub(crate) fn dashboard_poll_enabled(&self) -> bool {
         matches!(self.active_view, ActiveView::AgentDashboard)
             && !(self.leader_mode && self.workspace_dashboard_enabled)
@@ -3379,6 +3500,16 @@ impl AppView {
             self.notification_service.note_key();
         }
         self.note_ctrl_c(ev, arrived_at);
+        if key_event.is_some_and(|key| key!('c', CONTROL).matches(key))
+            && let ActiveView::Agent(id) = self.active_view
+            && let Some(agent) = self.agents.get_mut(&id)
+            && agent.session.tracker.screen_turn
+            && agent.cancel_turn_applies()
+        {
+            self.pending_action = None;
+            agent.cancel_trigger_hint = Some(super::actions::CancelTrigger::CtrlC);
+            return InputOutcome::Action(Action::CancelTopLevelTurn(id));
+        }
         if Self::event_disturbs_screen(ev) {
             self.note_screen_disturbed();
         }
@@ -5699,8 +5830,64 @@ impl AppView {
         });
     }
 
+    pub fn commit_minimal_dream_notice(&mut self, terminal: &mut PagerTerminal) {
+        let area = terminal.viewport_area();
+        if matches!(self.active_view, ActiveView::Agent(_))
+            && let Some(notice) = &mut self.dream_notice
+            && notice.visible
+            && notice.sequence.is_none()
+            && notice.shown.is_none()
+            && area.width >= 40
+        {
+            let lines = DreamNotice::lines(area.width);
+            let height = lines.len() as u16;
+            if height
+                <= terminal
+                    .last_known_area()
+                    .height
+                    .saturating_sub(area.height)
+                && terminal
+                    .insert_before(height, |buf| {
+                        let mut area = buf.area;
+                        DreamNotice::paint(buf, &mut area, lines);
+                        notice.sequence = Some(0);
+                    })
+                    .is_err()
+            {
+                notice.sequence = None;
+            }
+        }
+    }
+
+    fn dream_review(&mut self) -> Option<&mut crate::views::memory_modal::review::Review> {
+        let ActiveView::Agent(id) = self.active_view else {
+            return None;
+        };
+        let crate::views::modal::ActiveModal::MemoryBrowser { state } =
+            self.agents.get_mut(&id)?.active_modal.as_mut()?
+        else {
+            return None;
+        };
+        state.review.as_mut()
+    }
+
     /// Apply the writer's completion time only to the screen in that exact frame.
     pub fn welcome_frame_written(&mut self, sequence: u64, flushed_at: Instant) {
+        if let Some(review) = self.dream_review()
+            && review.frame == Some(sequence)
+        {
+            review.shown = Some(flushed_at);
+            review.frame = None;
+        }
+        if let Some(notice) = &mut self.dream_notice
+            && notice.sequence == Some(sequence)
+        {
+            notice.sequence = None;
+            notice.shown = Some(flushed_at);
+            if let Err(error) = fuigo_shell::session::memory::record_notice(&notice.home) {
+                tracing::warn!(%error, "Dream notice could not be saved, leaving defaults off");
+            }
+        }
         if self
             .welcome_frame
             .as_ref()
@@ -5721,9 +5908,27 @@ impl AppView {
     /// Render the current view to the terminal.
     pub fn draw(&mut self, terminal: &mut PagerTerminal) {
         self.welcome_needs_redraw = false;
-        let queued_before = matches!(self.active_view, ActiveView::Welcome)
-            .then(|| terminal.backend_mut().writer_mut().writer_sync().queued());
+        let queued_before = (matches!(self.active_view, ActiveView::Welcome)
+            || self
+                .dream_notice
+                .as_ref()
+                .is_some_and(|n| n.visible && n.shown.is_none()))
+        .then(|| terminal.backend_mut().writer_mut().writer_sync().queued());
         self.draw_inner(terminal);
+        if let Some(review) = self.dream_review()
+            && review.frame == Some(0)
+        {
+            let writer = terminal.backend_mut().writer_mut();
+            if writer.queue_barrier().is_ok() {
+                review.frame = Some(writer.writer_sync().queued());
+            }
+        }
+        if let Some(notice) = &mut self.dream_notice
+            && notice.sequence == Some(0)
+        {
+            let queued = terminal.backend_mut().writer_mut().writer_sync().queued();
+            notice.sequence = (Some(queued) != queued_before).then_some(queued);
+        }
         if let Some(frame) = &mut self.welcome_frame
             && frame.sequence == 0
         {
@@ -6197,6 +6402,19 @@ impl AppView {
                         }
                         sync_fork_rows(agents, id);
                         if let Some(agent) = agents.get_mut(&id) {
+                            let mut agent_area = agent_area;
+                            if let Some(notice) = &mut self.dream_notice
+                                && !overlay_active
+                                && !privacy_banner_agent
+                                && self.tutorial.is_none()
+                                && self.import_claude_modal.is_none()
+                                && !self.phone.pairing_open()
+                                && agent.active_modal.is_none()
+                                && fps_overlay.is_none()
+                                && scroll_debug_panel.is_none()
+                            {
+                                notice.render(f.buffer_mut(), &mut agent_area);
+                            }
                             let announcement_banner_h =
                                 crate::views::announcements::session_banner_height(
                                     &self.active_announcements,
@@ -6750,6 +6968,15 @@ impl AppView {
     /// a stream before the buffered wheel events are processed.
     pub fn tick_with_input(&mut self, input_pending: bool) -> bool {
         let mut needs_redraw = std::mem::take(&mut self.welcome_needs_redraw);
+        if let Some(notice) = &mut self.dream_notice
+            && notice.visible
+            && notice
+                .shown
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(30))
+        {
+            notice.visible = false;
+            needs_redraw = true;
+        }
         needs_redraw |= self.drain_relay_notices();
         needs_redraw |= self.drain_leader_notices();
         needs_redraw |= crate::app::acp_handler::release_parked_plan_requests(self);

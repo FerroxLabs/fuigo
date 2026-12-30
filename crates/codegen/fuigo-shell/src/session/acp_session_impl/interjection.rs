@@ -41,6 +41,15 @@ pub(crate) fn is_interject_fallback(prompt_id: &str) -> bool {
 }
 
 impl SessionActor {
+    pub(super) fn buffer_interjection(&self, entry: PendingInterjection) {
+        if matches!(entry.authority, InterjectionAuthority::User)
+            && let Some(screen) = &self.screen
+        {
+            screen.correct();
+        }
+        self.pending_interjections.push(entry);
+    }
+
     /// Convert a stranded interjection into a queued prompt turn.
     ///
     /// An interjection is only merged into a *running* turn (`drain_pending_interjections`).
@@ -651,6 +660,11 @@ impl SessionActor {
             }
         }
         guard.defuse();
+        if self.pending_interjections.is_empty()
+            && let Some(screen) = &self.screen
+        {
+            screen.resume_after_correction();
+        }
         tracing::info!("Injected mid-turn interjections as standalone synthetic user messages");
         outcome.map_or(Ok(true), Err)
     }

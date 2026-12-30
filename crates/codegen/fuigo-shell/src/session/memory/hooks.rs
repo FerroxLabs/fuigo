@@ -387,6 +387,7 @@ mod tests {
             make_user("make sure everything compiles cleanly"),
             make_assistant("verified"),
             ConversationItem::ToolResult(ToolResultItem {
+                screen: None,
                 tool_call_id: "tc_1".to_string(),
                 content: "file written".into(),
                 images: Vec::new(),

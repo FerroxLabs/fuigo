@@ -1,6 +1,30 @@
 #![cfg_attr(rustfmt, rustfmt::skip)]
     use super::*;
 
+    #[tokio::test]
+    async fn slow_servers_leave_the_prompt_as_their_startups_settle() {
+        let mut app = make_app_with_agent("session");
+        let progress = |pending: &[&str]| {
+            let raw = serde_json::value::to_raw_value(&serde_json::json!({
+                "sessionId": "session", "total": 2, "connected": 0, "pending": pending,
+            })).unwrap();
+            acp::ExtNotification::new("fuigo/mcp/init_progress", raw.into())
+        };
+        let screen = |app: &mut AppView| super::peer_ui::draw_agent(app, 96, 32).join("\n");
+        handle_ext_notification(&progress(&["files", "search"]), &mut app);
+        assert!(!screen(&mut app).contains("Starting files"));
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.starting_mcps.as_mut().unwrap().0 -= std::time::Duration::from_secs(3);
+        agent.session.state = AgentState::TurnRunning;
+        let running = screen(&mut app);
+        assert!(running.contains("Starting files… tools") && running.contains("Starting search… tools"), "{running}");
+        handle_ext_notification(&progress(&["search"]), &mut app);
+        let remaining = screen(&mut app);
+        assert!(!remaining.contains("Starting files") && remaining.contains("Starting search… tools"), "{remaining}");
+        handle_ext_notification(&make_mcp_initialized_notif_for("session"), &mut app);
+        assert!(!screen(&mut app).contains("Starting search"));
+    }
+
     #[test]
     fn mcp_init_progress_updates_seeded_progress_in_place() {
         // When a session is seeded with mcp_init_progress{0,0}, a subsequent init_progress notification must update total and connected IN PLACE

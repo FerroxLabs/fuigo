@@ -55,7 +55,7 @@ fn bash_rules(rule: &str, _action: &str) -> Option<bool> {
 
 fn save(storage: &MemoryStorage, dream: &DreamMessage, suggestions: Value) -> usize {
     let part = json!({"report": "## Friction\n\nNone.", "suggestions": suggestions}).to_string();
-    save_insights(storage, &part, dream, &bash_rules).unwrap()
+    save_insights(storage, &part, dream, &bash_rules).unwrap().0
 }
 
 fn items(storage: &MemoryStorage) -> Vec<Value> {
@@ -124,7 +124,7 @@ fn unusable_insights_are_dropped_without_an_error() {
     for part in parts {
         assert_eq!(
             save_insights(&storage, part, &no_evidence(), &bash_rules).unwrap(),
-            0,
+            (0, false),
             "{part:.40}"
         );
     }
@@ -144,7 +144,7 @@ fn a_fenced_answer_is_read() {
     );
     assert_eq!(
         save_insights(&storage, &part, &no_evidence(), &bash_rules).unwrap(),
-        1
+        (1, false)
     );
 }
 
@@ -393,16 +393,108 @@ fn queue_keeps_the_newest_twenty_pending_and_every_answer() {
     assert_eq!(stored[20]["payload"]["text"], "Line 2-7");
 }
 
+#[cfg(unix)]
+#[test]
+fn dream_refuses_linked_insights_for_reports_and_suggestions() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = TempDir::new().unwrap();
+    let storage = store(&tmp);
+    fs::create_dir_all(storage.workspace_dir()).unwrap();
+    let other = tmp.path().join("documents");
+    fs::create_dir(&other).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(other.join("report.md"), "My report").unwrap();
+    symlink(&other, storage.workspace_dir().join(".insights")).unwrap();
+    for part in [
+        json!({"report":"New report"}),
+        json!({"suggestions":[agents_line("Use tabs")]}),
+    ] {
+        assert!(save_insights(&storage, &part.to_string(), &no_evidence(), &bash_rules).is_err());
+    }
+    assert_eq!(
+        fs::read_to_string(other.join("report.md")).unwrap(),
+        "My report"
+    );
+    assert!(!other.join("suggestions.json").exists());
+    assert!(!other.join(".memory-write.lock").exists());
+    assert_eq!(
+        fs::metadata(other).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+}
+
+#[test]
+fn dream_resumes_after_the_report_rename_before_queue_confirmation() {
+    let tmp = TempDir::new().unwrap();
+    let storage = store(&tmp);
+    save(&storage, &no_evidence(), json!([]));
+    let path = report_file(&storage);
+    let lock = path.with_file_name(".memory-write.lock");
+    let part = json!({
+        "report": "Interrupted report",
+        "suggestions": [permission("Bash", "ask", &["s1"])],
+    });
+    // Rule validation runs between the report rename and the final queue write.
+    let result = save_insights(&storage, &part.to_string(), &no_evidence(), &|_, _| {
+        fs::rename(&lock, tmp.path().join("saved-lock")).unwrap();
+        fs::create_dir(&lock).unwrap();
+        Some(true)
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Interrupted report");
+    fs::remove_dir(lock).unwrap();
+
+    save(&storage, &no_evidence(), json!([]));
+    assert_eq!(fs::read_to_string(path).unwrap(), "## Friction\n\nNone.");
+}
+
+#[test]
+fn dream_only_replaces_its_own_unchanged_report() {
+    let tmp = TempDir::new().unwrap();
+    let storage = store(&tmp);
+    let path = report_file(&storage);
+    let report = |text| {
+        save_insights(
+            &storage,
+            &json!({"report": text}).to_string(),
+            &no_evidence(),
+            &bash_rules,
+        )
+    };
+    report("First report").unwrap();
+    report("Second report").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Second report");
+    fs::write(&path, "My changes").unwrap();
+    save(&storage, &no_evidence(), json!([agents_line("Use tabs")]));
+    assert_eq!(fs::read_to_string(path).unwrap(), "My changes");
+    assert_eq!(items(&storage)[0]["payload"]["text"], "Use tabs");
+}
+
+#[test]
+fn dream_preserves_unrecognized_signal_files() {
+    let tmp = TempDir::new().unwrap();
+    let storage = store(&tmp);
+    fs::create_dir_all(storage.sessions_dir()).unwrap();
+    let path = storage
+        .sessions_dir()
+        .join(format!("{}.signals.json", names("s").0));
+    fs::write(&path, "Other data").unwrap();
+    assert!(write_signals(&storage, "s", &prompts(RULE, 1, 0)).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "Other data");
+}
+
 #[test]
 fn an_unreadable_queue_is_never_overwritten() {
     let tmp = TempDir::new().unwrap();
     let storage = store(&tmp);
     save(&storage, &no_evidence(), json!([agents_line("Use tabs")]));
     let file = storage.workspace_dir().join(".insights/suggestions.json");
-    fs::write(&file, "{\"items\": [").unwrap();
     let part = json!({"suggestions": [agents_line("Use spaces")]}).to_string();
-    assert!(save_insights(&storage, &part, &no_evidence(), &bash_rules).is_err());
-    assert_eq!(fs::read_to_string(&file).unwrap(), "{\"items\": [");
+    for original in ["{\"items\": [", "", r#"{"items":[]}"#] {
+        fs::write(&file, original).unwrap();
+        assert!(save_insights(&storage, &part, &no_evidence(), &bash_rules).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
 }
 
 #[test]

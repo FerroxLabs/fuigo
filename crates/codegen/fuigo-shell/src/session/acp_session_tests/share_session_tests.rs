@@ -2311,9 +2311,10 @@ fn a_tool_change_while_the_session_start_waits_for_another_server_is_kept() {
     });
 }
 
-/// Crash gate, a server that keeps dying: each of the first four children exits right after it lists its tools. The
-/// session follows each death into a fresh generation after the pool's backoff (1, 4 and 16 seconds); after the
-/// fourth the pool refuses the source and the session runs the server privately as today. Nothing restarts after.
+/// Crash gate, a server that keeps dying: each of the first four children exits once the session has listed its
+/// tools (an exit that overtakes the listing sends the session to its private server at once). The session follows
+/// each death into a fresh generation after the pool's backoff (1, 4 and 16 seconds); after the fourth the pool
+/// refuses the source and the session runs the server privately as today. Nothing restarts after.
 #[test]
 fn a_server_that_keeps_dying_stops_restarting_and_runs_privately() {
     if fuigo_test_support::env::rerun_in_own_process() {
@@ -2321,10 +2322,19 @@ fn a_server_that_keeps_dying_stops_restarting_and_runs_privately() {
     }
     let host = host("share = true");
     std::fs::write(host.root.join("die-through"), "4").unwrap();
+    let hold = |child: usize| host.root.join(format!("hold-exit-{child}"));
+    (1..=4).for_each(|child| std::fs::write(hold(child), "").unwrap());
     run(async {
         let share = crate::agent::share_host::HostShare::new();
         let pool = share.pool();
         let a = session_start(&host, Some(&pool), true, |_| ()).await;
+        for child in 1..=4 {
+            wait_long("the session lists the next shared child", || async {
+                count(&host, "event", "start") == child && shared(&a).await && lists(&a).await
+            })
+            .await;
+            std::fs::remove_file(hold(child)).unwrap();
+        }
         wait_long("the session runs the server privately", || async {
             private(&a).await && lists(&a).await
         })

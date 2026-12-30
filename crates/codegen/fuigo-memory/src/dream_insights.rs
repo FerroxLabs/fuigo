@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::dream::DreamMessage;
 use crate::safety::is_safe_memory;
-use crate::storage::{MemoryStorage, update_file, update_file_checked};
+use crate::storage::{MemoryStorage, read_regular, update_file_checked};
 
 const LOG: &str = "xai_memory";
 
@@ -163,8 +163,12 @@ pub fn write_signals(storage: &MemoryStorage, session_id: &str, new: &Signals) -
     let path = storage
         .sessions_dir()
         .join(format!("{suffix}{SIDECAR_SUFFIX}"));
-    update_file(&path, |old| {
-        let mut total = Signals::from_json(old).unwrap_or_default();
+    update_file_checked(&path, Some(storage), |old| {
+        let mut total = match old {
+            None => Signals::default(),
+            Some(text) => Signals::from_json(text)
+                .ok_or_else(|| io::Error::other("Unrecognized session signals file."))?,
+        };
         total.cancels = total.cancels.max(new.cancels);
         total.tool_errors = total.tool_errors.max(new.tool_errors);
         for (rule, n) in new.prompts.iter().filter(|(rule, _)| usable_rule(rule)) {
@@ -184,7 +188,7 @@ pub fn write_signals(storage: &MemoryStorage, session_id: &str, new: &Signals) -
                 None => break,
             };
         }
-        total.to_json()
+        Ok(total.to_json())
     })
 }
 
@@ -382,16 +386,16 @@ fn check_suggestion(
 }
 
 /// Stores the insights part of a dream's answer: the report, and the suggestions that pass every check. Returns how
-/// many suggestions are new. Unusable model output is dropped with a log line and is not an error. Call it only once
+/// many suggestions are new and whether an unrecognized report was left in place. Call it only once
 /// the dream itself has succeeded.
 pub fn save_insights(
     storage: &MemoryStorage,
     part: &str,
     dream: &DreamMessage,
     check_rule: RuleCheck<'_>,
-) -> io::Result<usize> {
+) -> io::Result<(usize, bool)> {
     if storage.is_ephemeral() {
-        return Ok(0);
+        return Ok((0, false));
     }
     let part = part.trim();
     let part = part
@@ -401,16 +405,19 @@ pub fn save_insights(
         .unwrap_or(part);
     if part.chars().count() > MAX_PART_CHARS {
         tracing::warn!(target: LOG, "DREAM_INSIGHTS: over the size cap, dropped");
-        return Ok(0);
+        return Ok((0, false));
     }
     let insights: Value = match serde_json::from_str(part) {
         Ok(value) => value,
         Err(error) => {
             tracing::warn!(target: LOG, %error, "DREAM_INSIGHTS: not valid JSON, dropped");
-            return Ok(0);
+            return Ok((0, false));
         }
     };
 
+    let memory = normalized(&storage.read_dream_memory()?.unwrap_or_default());
+    let mut report_hash = None;
+    let mut report_skipped = false;
     if let Some(report) = insights["report"].as_str() {
         let report = report.replace("\r\n", "\n");
         let report = report.trim();
@@ -419,18 +426,50 @@ pub fn save_insights(
             && is_plain(&report.replace(['\n', '\t'], " "))
             && is_safe_memory(report)
         {
-            update_file(&report_file(storage), |_| report.to_owned())?;
+            let path = report_file(storage);
+            let hash = blake3::hash(&fuigo_secrets::at_rest::transform_whole(report.as_bytes()))
+                .to_hex()
+                .to_string();
+            let mut expected = None;
+            // Until the rename is confirmed, a restart can find either version on disk.
+            let staged = update_file_checked(&queue_file(storage), Some(storage), |old| {
+                let mut queue = parse_queue(old)?;
+                expected = read_regular(&path)?;
+                if let Some(text) = &expected {
+                    let current = blake3::hash(text.as_bytes()).to_hex();
+                    if queue["report_hash"] != current.as_str()
+                        && queue["pending_report_hash"] != current.as_str()
+                    {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                    queue["report_hash"] = json!(current.as_str());
+                } else {
+                    queue["report_hash"] = Value::Null;
+                }
+                queue["pending_report_hash"] = json!(hash);
+                Ok(queue.to_string())
+            });
+            let result = staged.and_then(|()| {
+                update_file_checked(&path, Some(storage), |old| {
+                    if old != expected.as_deref() {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                    Ok(report.to_owned())
+                })
+            });
+            match result {
+                Ok(()) => report_hash = Some(hash),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    report_skipped = true;
+                    tracing::warn!(target: LOG, "Dream left an unrecognized or edited report in place");
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             tracing::warn!(target: LOG, "DREAM_INSIGHTS: report dropped");
         }
     }
 
-    // The dream has just rewritten this file, so a note it already holds is not suggested again.
-    let memory = match std::fs::read_to_string(storage.workspace_memory_file()) {
-        Ok(memory) => normalized(&memory),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
     let proposals = insights["suggestions"].as_array();
     let proposals = proposals.map_or(&[][..], Vec::as_slice);
     let checked: Vec<Value> = proposals
@@ -446,13 +485,17 @@ pub fn save_insights(
             "DREAM_INSIGHTS: suggestions dropped by the checks"
         );
     }
-    if checked.is_empty() {
-        return Ok(0);
+    if checked.is_empty() && report_hash.is_none() {
+        return Ok((0, report_skipped));
     }
 
     let mut added = 0;
-    update_file_checked(&queue_file(storage), |old| {
+    update_file_checked(&queue_file(storage), Some(storage), |old| {
         let mut queue = parse_queue(old)?;
+        if let Some(hash) = report_hash {
+            queue["report_hash"] = json!(hash);
+            queue["pending_report_hash"] = Value::Null;
+        }
         let items = queue_items(&mut queue)?;
         for item in checked {
             // An id in any state blocks it: an answered suggestion is never shown again.
@@ -472,15 +515,18 @@ pub fn save_insights(
         }
         Ok(queue.to_string())
     })?;
-    Ok(added)
+    Ok((added, report_skipped))
 }
 
 /// A queue that cannot be read is an error, never an empty queue: writing over it would lose the user's answers.
-fn parse_queue(text: &str) -> io::Result<Value> {
-    if text.trim().is_empty() {
+fn parse_queue(text: Option<&str>) -> io::Result<Value> {
+    let Some(text) = text else {
         return Ok(json!({"revision": 0, "items": []}));
-    }
+    };
     let mut queue: Value = serde_json::from_str(text).map_err(io::Error::other)?;
+    if !queue["revision"].is_u64() {
+        return Err(io::Error::other("Unrecognized suggestion queue."));
+    }
     queue_items(&mut queue)?;
     Ok(queue)
 }
@@ -494,11 +540,8 @@ fn queue_items(queue: &mut Value) -> io::Result<&mut Vec<Value>> {
 
 /// The stored queue: `{revision, items: [{id, kind, payload, why, sessions, status, created}]}`, oldest item first.
 pub fn load_queue(storage: &MemoryStorage) -> io::Result<Value> {
-    match std::fs::read_to_string(queue_file(storage)) {
-        Ok(text) => parse_queue(&text),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => parse_queue(""),
-        Err(e) => Err(e),
-    }
+    storage.check_dream_dir(&insights_dir(storage))?;
+    parse_queue(read_regular(&queue_file(storage))?.as_deref())
 }
 
 /// Records the user's answer (`applied` or `rejected`) to a pending suggestion. `false` when no pending one has this id.
@@ -510,7 +553,7 @@ pub fn mark_suggestion(storage: &MemoryStorage, id: &str, status: &str) -> io::R
         ));
     }
     let mut marked = false;
-    update_file_checked(&queue_file(storage), |old| {
+    update_file_checked(&queue_file(storage), Some(storage), |old| {
         let mut queue = parse_queue(old)?;
         for item in queue_items(&mut queue)? {
             if item["id"] == id && item["status"] == "pending" {
@@ -521,4 +564,55 @@ pub fn mark_suggestion(storage: &MemoryStorage, id: &str, status: &str) -> io::R
         Ok(queue.to_string())
     })?;
     Ok(marked)
+}
+
+/// Recheck the stored fields before displaying them or using them as instructions.
+pub fn review_text(item: &Value) -> Option<&str> {
+    let payload = &item["payload"];
+    let text = payload["text"].as_str()?;
+    let why = item["why"].as_str()?;
+    if one_line(&payload["text"]).as_deref()? != text || one_line(&item["why"]).as_deref()? != why {
+        return None;
+    }
+    let kind = item["kind"].as_str()?;
+    let identity = match kind {
+        "agents_md" | "memory_note" => normalized(text),
+        "permission" => {
+            let rule = payload["rule"].as_str()?;
+            let action = payload["action"].as_str()?;
+            if !usable_rule(rule)
+                || !matches!(action, "allow" | "deny" | "ask")
+                || !is_safe_memory(&format!("{text}\n{rule}\n{why}"))
+            {
+                return None;
+            }
+            format!("{action} {rule}")
+        }
+        _ => return None,
+    };
+    let id = blake3::hash(format!("{kind}\0{identity}").as_bytes()).to_hex();
+    (item["id"] == id.as_str() && is_safe_memory(&format!("{text}\n{why}"))).then_some(text)
+}
+
+/// A concurrent decision or an edit to the previewed suggestion invalidates the review.
+pub fn record_review(
+    storage: &MemoryStorage,
+    shown: &Value,
+    replacement: &Value,
+) -> io::Result<()> {
+    update_file_checked(&queue_file(storage), Some(storage), |old| {
+        let mut queue = parse_queue(old)?;
+        let item = queue_items(&mut queue)?
+            .iter_mut()
+            .find(|i| **i == *shown)
+            .ok_or_else(|| io::Error::other("Suggestion changed. Reopen /memory."))?;
+        *item = replacement.clone();
+        let content = queue.to_string();
+        if fuigo_secrets::at_rest::transform_whole(content.as_bytes()).as_ref()
+            != content.as_bytes()
+        {
+            return Err(io::Error::other("Cannot safely save this review."));
+        }
+        Ok(content)
+    })
 }

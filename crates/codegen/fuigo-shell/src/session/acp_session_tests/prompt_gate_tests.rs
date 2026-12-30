@@ -477,6 +477,7 @@ async fn hook_denied_completion_holds_queue_until_release() {
                     TurnEpoch::default(),
                     &completion_identity(&actor),
                     Ok(PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::Cancelled,
                         total_tokens: 0,
                         turn_snapshot: None,
@@ -577,6 +578,7 @@ async fn hook_denied_completion_does_not_rearm_cleared_hold() {
                     TurnEpoch::default(),
                     &completion_identity(&actor),
                     Ok(PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::Cancelled,
                         total_tokens: 0,
                         turn_snapshot: None,
@@ -636,6 +638,7 @@ async fn non_hook_cancel_does_not_hold_queue() {
                     TurnEpoch::default(),
                     &completion_identity(&actor),
                     Ok(PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::Cancelled,
                         total_tokens: 0,
                         turn_snapshot: None,

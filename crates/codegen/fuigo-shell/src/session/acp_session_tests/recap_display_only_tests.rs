@@ -1109,6 +1109,184 @@ async fn new_prompt_aborts_in_flight_turn_summary() {
         .await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn hidden_turn_waits_for_its_row_and_only_the_latest_answer_is_summarized() {
+    use crate::session::post_turn_display::{DisplayClients, PostTurnGate};
+    use std::time::Duration;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, _grx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+            let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            actor.turn_summary_enabled = PostTurnGate::WhenDisplayed;
+            let actor = std::sync::Arc::new(actor);
+            let sid = actor.session_info.id.to_string();
+            let mut clients = DisplayClients::default();
+            clients.initialized(None, true, true);
+            clients.attached(None, &sid);
+
+            let server = fuigo_test_support::MockInferenceServer::start()
+                .await
+                .unwrap();
+            server.set_response("Parser now accepts trailing commas");
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.base_url = server.url();
+            cfg.api_backend = fuigo_sampling_types::ApiBackend::Responses;
+            actor.chat_state_handle.update_sampling_config(cfg);
+            actor.chat_state_handle.replace_conversation(vec![
+                ConversationItem::user("inspect the parser"),
+                ConversationItem::assistant("found the bug"),
+            ]);
+            actor.restart_turn_summary("old".into());
+            clients.summary_views(None, ["other".to_owned()].into());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                server.requests().is_empty(),
+                "hidden answer reached the model"
+            );
+
+            actor.invalidate_side_calls_for_new_prompt();
+            actor.chat_state_handle.replace_conversation(vec![
+                ConversationItem::user("fix the parser"),
+                ConversationItem::assistant("trailing commas work now"),
+            ]);
+            actor.restart_turn_summary("latest".into());
+            tokio::task::yield_now().await;
+            clients.summary_views(None, [sid.clone()].into());
+            let task = actor.turn_summary_task.borrow_mut().take().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            clients.session_ended(&sid);
+            assert!(
+                std::iter::from_fn(|| prx.try_recv().ok()).any(|msg| matches!(
+                    msg,
+                    PersistenceMsg::LastTurnSummary(Some((text, id)))
+                        if id == "latest" && text.contains("trailing commas")
+                ))
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_login_cannot_receive_a_waiting_summary() {
+    use crate::auth::{AuthManager, FuigoAuth};
+    use crate::session::post_turn_display::{DisplayClients, PostTurnGate};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, _grx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, _prx) = tokio::sync::mpsc::unbounded_channel();
+            let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            let home = tempfile::tempdir().unwrap();
+            let auth = Arc::new(AuthManager::new_at_path(
+                home.path().join("auth.json"),
+                Default::default(),
+            ));
+            actor.auth_manager = Some(auth.clone());
+            actor.turn_summary_enabled = PostTurnGate::WhenDisplayed;
+            let actor = Arc::new(actor);
+            let sid = actor.session_id_string();
+            let mut clients = DisplayClients::default();
+            clients.initialized(None, true, true);
+            clients.attached(None, &sid);
+            let server = fuigo_test_support::MockInferenceServer::start()
+                .await
+                .unwrap();
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.base_url = server.url();
+            cfg.api_backend = fuigo_sampling_types::ApiBackend::Responses;
+            actor.chat_state_handle.update_sampling_config(cfg);
+            actor.prepare_sampler_for_turn().await;
+            actor.chat_state_handle.replace_conversation(vec![
+                ConversationItem::user("inspect the parser"),
+                ConversationItem::assistant("done"),
+            ]);
+            actor.restart_turn_summary("original".into());
+            auth.hot_swap(FuigoAuth::test_default());
+            clients.summary_views(None, [sid.clone()].into());
+            let task = actor.turn_summary_task.borrow_mut().take().unwrap();
+            task.await.unwrap();
+            clients.session_ended(&sid);
+            assert!(server.requests().is_empty());
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pager_retitles_a_short_opener_once_when_the_task_emerges() {
+    check_pager_title("hello", true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_descriptive_opener_keeps_its_title() {
+    check_pager_title("Fix the parser for trailing commas", false).await;
+}
+
+async fn check_pager_title(opener: &str, refresh: bool) {
+    use crate::session::post_turn_display::{DisplayClients, PostTurnGate};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, _grx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+            let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            actor.title_refresh_enabled = PostTurnGate::WhenDisplayed;
+            let actor = std::sync::Arc::new(actor);
+            let sid = actor.session_info.id.to_string();
+            let mut clients = DisplayClients::default();
+            clients.initialized(None, true, true);
+            clients.attached(None, &sid);
+            let server = fuigo_test_support::MockInferenceServer::start()
+                .await
+                .unwrap();
+            server.set_response("Fix the parser for trailing commas");
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.base_url = server.url();
+            cfg.api_backend = fuigo_sampling_types::ApiBackend::Responses;
+            actor.chat_state_handle.update_sampling_config(cfg);
+
+            let mut history = vec![
+                ConversationItem::user(opener),
+                ConversationItem::assistant("hello"),
+                ConversationItem::user("please fix trailing commas in the parser"),
+                ConversationItem::assistant("done"),
+                ConversationItem::user("thanks"),
+                ConversationItem::assistant("welcome"),
+            ];
+            actor
+                .chat_state_handle
+                .replace_conversation(history.clone());
+            actor.maybe_refresh_title();
+            let task = actor.title_refresh_task.borrow_mut().take().unwrap();
+            task.await.unwrap();
+            if !refresh {
+                clients.session_ended(&sid);
+                assert!(server.requests().is_empty(), "unexpected title request");
+                assert_eq!(actor.next_title_refresh_idx.get(), 1);
+                return;
+            }
+            assert!(
+                std::iter::from_fn(|| prx.try_recv().ok()).any(|msg| matches!(
+                    msg,
+                    PersistenceMsg::RegenerateTitle(title) if title.contains("parser")
+                ))
+            );
+            history.extend_from_within(..);
+            actor.chat_state_handle.replace_conversation(history);
+            actor.maybe_refresh_title();
+            assert!(
+                actor.title_refresh_task.borrow().is_none(),
+                "title must stay frozen"
+            );
+            clients.session_ended(&sid);
+        })
+        .await;
+}
+
 /// Happy path: a successful side-call persists the summary and broadcasts it transiently, then clears the task slot.
 #[tokio::test(flavor = "current_thread")]
 async fn turn_summary_generate_persists_and_broadcasts() {

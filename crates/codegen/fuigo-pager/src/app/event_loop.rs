@@ -325,14 +325,14 @@ struct AgentLoadOutcome {
 
 /// Fields of the reconnect `session/load`, derived from the agent being reloaded.
 /// `None` when the agent has no session yet.
-struct ReconnectLoadPlan {
-    session_id: acp::SessionId,
+pub(super) struct ReconnectLoadPlan {
+    pub(super) session_id: acp::SessionId,
     /// The session's own cwd (its on-disk storage key), falling back to the pager cwd only when unset.
     /// The pager cwd only matches sessions started in it; worktree/cross-cwd sessions would fail to reload.
-    cwd: std::path::PathBuf,
+    pub(super) cwd: std::path::PathBuf,
     /// `yoloMode` plus the optional reconnect `cursor`.
     /// The agent replays only the post-cursor tail (as live updates) when it finds the eventId, and full-replays when it doesn't.
-    meta: serde_json::Value,
+    pub(super) meta: serde_json::Value,
 }
 
 fn restore_dashboard_peek_before_reload(
@@ -344,7 +344,7 @@ fn restore_dashboard_peek_before_reload(
     }
 }
 
-fn plan_reconnect_load(
+pub(super) fn plan_reconnect_load(
     agent: &super::agent_view::AgentView,
     fallback_cwd: &std::path::Path,
 ) -> Option<ReconnectLoadPlan> {
@@ -369,12 +369,70 @@ fn plan_reconnect_load(
     // ask the shell again.
     if agent.mode_report_owed {
         meta[effects::RESTORE_PERMISSION_MODE_META] = serde_json::Value::Bool(true);
+    } else {
+        // The actor may have applied a loosening whose reply and rollback were both lost.
+        meta[fuigo_shell::leader::protocol::RECONNECT_PERMISSION_MODE_KEY] =
+            serde_json::Value::Bool(true);
+        // Older leaders only lower a running session's mode for an explicit flag.
+        meta["fuigo/permissionModeFromCli"] = serde_json::Value::Bool(true);
     }
     Some(ReconnectLoadPlan {
         session_id,
         cwd,
         meta,
     })
+}
+
+async fn reload_reconnected_tabs(
+    plans: Vec<(
+        super::agent::AgentId,
+        ReconnectLoadPlan,
+        Option<tokio::sync::oneshot::Receiver<()>>,
+    )>,
+    acp_tx: fuigo_acp_lib::AcpAgentTx,
+    deadline: Instant,
+) -> Vec<AgentLoadOutcome> {
+    let mut pending = JoinSet::new();
+    for (agent_id, plan, mode_change) in plans {
+        let tx = acp_tx.clone();
+        pending.spawn(async move {
+            // Only this tab must wait for its rollback before reclaiming ownership.
+            if let Some(ended) = mode_change {
+                let _ = ended.await;
+            }
+            let servers = effects::discover_mcp_servers(plan.cwd.clone()).await;
+            let load = acp::LoadSessionRequest::new(plan.session_id, plan.cwd)
+                .mcp_servers(servers)
+                .meta(plan.meta.as_object().cloned());
+            let response = acp_send(load, &tx).await;
+            if let Err(e) = &response {
+                tracing::error!(error = %acp_error_text(e), "reconnect: reload session failed");
+            }
+            let meta = response.as_ref().ok().and_then(|resp| resp.meta.as_ref());
+            AgentLoadOutcome {
+                agent_id,
+                success: response.is_ok(),
+                running_prompt_id: effects::parse_session_load_running_prompt_id(meta),
+                scheduler_background_loops: effects::parse_session_scheduler_background_loops(meta),
+                reported_permission_mode: effects::reported_permission_mode(meta),
+                plan_review_restoring: effects::plan_review_restoring(meta),
+                reload_owed: super::folder_trust_reload::owed_in_meta(meta),
+            }
+        });
+    }
+    let mut loads = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        match tokio::time::timeout_at(deadline, pending.join_next()).await {
+            Ok(Some(Ok(load))) => loads.push(load),
+            Ok(Some(Err(e))) => tracing::error!(error = %e, "reconnect: reload task failed"),
+            Ok(None) => break,
+            Err(_) => {
+                tracing::error!("reconnect: session reload timed out");
+                break;
+            }
+        }
+    }
+    loads
 }
 
 /// Resolve the two post-reconnect restore outcomes from the per-agent `session/load` results.
@@ -518,6 +576,31 @@ fn finish_reconnect(
     } else {
         vec![]
     }
+}
+
+#[cfg(test)]
+pub(super) fn finish_test_reconnect(
+    app: &mut AppView,
+    id: super::agent::AgentId,
+    reported_permission_mode: Option<super::actions::PermissionModeKind>,
+) -> Vec<Effect> {
+    finish_reconnect(
+        app,
+        1,
+        &[id],
+        ReinitOutcome {
+            init_ok: true,
+            loads: vec![AgentLoadOutcome {
+                agent_id: id,
+                success: true,
+                running_prompt_id: None,
+                scheduler_background_loops: None,
+                reported_permission_mode,
+                plan_review_restoring: false,
+                reload_owed: false,
+            }],
+        },
+    )
 }
 
 /// Compute the folder-trust decision for the session cwd and seed [`AppView::trust_state`] (u35 t1: the one decision,
@@ -1632,6 +1715,25 @@ pub(crate) async fn run(
     // One effective-config read for launch-mode ownership, the display resolve below, and the plugin-CTA marketplace key
     // The launch resolvers above keep their own internal read
     let launch_effective_config = fuigo_shell::config::load_effective_config().ok();
+    use std::io::IsTerminal as _;
+    if args
+        .client_identifier
+        .as_deref()
+        .is_none_or(|id| id == PAGER_CLIENT_TYPE)
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+        && let Some(raw) = launch_effective_config.as_ref()
+    {
+        let memory = fuigo_shell::config::MemoryConfig::resolve_with_override(
+            args.memory_enabled_override(),
+            raw,
+            remote_settings.as_ref(),
+        );
+        if memory.enabled && (memory.dream.insights || memory.dream.pager_insights_default) {
+            app.dream_notice = Some(super::app_view::DreamNotice::new(fuigo_config::fuigo_home()));
+        }
+    }
     let launch_effective_ui = launch_effective_config
         .as_ref()
         .and_then(|root| root.get("ui").cloned());
@@ -2481,6 +2583,7 @@ pub(crate) async fn run(
     // Armed to fire immediately at loop start so an already-open dashboard refreshes without waiting a full interval
     const ROSTER_POLL_INTERVAL: Duration = Duration::from_secs(2);
     let mut roster_poll_at: Option<Instant> = Some(Instant::now());
+    let mut summary_views = Vec::new();
 
     // Pre-generate the automatic "return-from-away" recap while the terminal is unfocused, so it's already in the scrollback when the user returns
     // The arm is a cheap no-op while focused / not-yet-eligible
@@ -2844,6 +2947,25 @@ pub(crate) async fn run(
             break;
         }
 
+        if reconnect_reinit.is_none() {
+            let views = app.summary_views();
+            if views != summary_views
+                && let Ok(params) =
+                    serde_json::value::to_raw_value(&serde_json::json!({ "sessions": views }))
+            {
+                let request = acp::ExtNotification::new(
+                    fuigo_shell::session::user_echo::SUMMARY_VIEWS,
+                    params.into(),
+                );
+                let (response_tx, _) = tokio::sync::oneshot::channel();
+                let args = fuigo_acp_lib::AcpArgs {
+                    request,
+                    response_tx,
+                };
+                let _ = app.acp_tx.send(args.into());
+                summary_views = views;
+            }
+        }
         let mut workspace_effects = app.dashboard_effects();
         workspace_effects.extend(super::workspace_sync::drain(&mut app));
         if process_effects(workspace_effects, &mut tasks, &mut app, &progress_tx) {
@@ -3345,6 +3467,11 @@ pub(crate) async fn run(
                 }
             }
 
+            _ = effects::flux_signin::SAVE_NOTICE.notified() => {
+                effects::flux_signin::show_unreported_saves(&mut app, false);
+                presenter.request(false);
+            }
+
             Some(msg) = progress_rx.recv() => {
                 let result = TaskResult::SessionRestoreProgress {
                     agent_id: msg.agent_id,
@@ -3684,18 +3811,24 @@ pub(crate) async fn run(
                             let Some(agent) = app.agents.get_mut(&id) else {
                                 continue;
                             };
-                            let Some(plan) = plan_reconnect_load(agent, &fallback_cwd) else {
+                            let Some(mut plan) = plan_reconnect_load(agent, &fallback_cwd) else {
                                 continue;
                             };
+                            if app.dream_notice.is_some() {
+                                crate::client_identity::stamp_pager_dream(plan.meta.as_object_mut().expect("reconnect metadata"));
+                            }
                             // Keep the per-session display flag in lockstep with the enforcement value (`autoMode`) we just re-seeded on this agent
                             // Yolo wins; it is computed inside `plan_reconnect_load`
                             agent.session.auto_mode =
                                 plan.meta["autoMode"].as_bool().unwrap_or(false);
+                            if let Some(latest) = app.mode_change_latest.get(&id) {
+                                latest.store(0, std::sync::atomic::Ordering::SeqCst);
+                            }
                             agent.begin_session_reload(generation);
                             // The reload adoption supersedes a pre-disconnect stash.
                             app.pending_running_adoptions.remove(&id);
                             reload_agent_ids.push(id);
-                            load_plans.push((id, plan));
+                            load_plans.push((id, plan, app.mode_change_chain.remove(&id)));
                         }
                         let any_reload = !reload_agent_ids.is_empty();
                         // Per-agent `auto_mode` was just re-seeded from the reload meta; keep `/auto` feature-gate slash visibility in sync
@@ -3712,13 +3845,10 @@ pub(crate) async fn run(
                         let join_handle = tokio::spawn(async move {
                             // 30 s for initialize/authenticate plus a budget per session/load
                             // Each load replays history and may respawn MCP servers on the new leader
-                            let timeout = Duration::from_secs(
+                            let deadline = Instant::now() + Duration::from_secs(
                                 (30 + 30 * load_plans.len() as u64).min(300),
                             );
-
-                            // Inner result: `None` means init/auth failure (no load was attempted)
-                            // `Some(loads)` means per-agent load outcomes with the optional mid-turn running prompt id from each reload response
-                            let ok = tokio::time::timeout(timeout, async {
+                            let ok = tokio::time::timeout_at(deadline, async {
                                 let mut echo_meta = serde_json::Map::new();
                                 echo_meta.insert(
                                     fuigo_shell::session::USER_MESSAGE_ECHO_CAPABILITY.to_owned(),
@@ -3737,6 +3867,7 @@ pub(crate) async fn run(
                                         "clientType": PAGER_CLIENT_TYPE,
                                         "clientVersion": PAGER_CLIENT_VERSION,
                                         (fuigo_shell::session::POST_TURN_DISPLAY_CAPABILITY): true,
+                                        (fuigo_shell::session::user_echo::SUMMARY_VIEWS): true,
                                     }).as_object().cloned());
                                 let init = match acp_send(init_req, &acp_tx).await {
                                     Ok(init) => init,
@@ -3754,54 +3885,14 @@ pub(crate) async fn run(
                                     }
                                 }
 
-                                let mut loads = Vec::with_capacity(load_plans.len());
-                                for (agent_id, plan) in load_plans {
-                                    let mcp_servers = effects::discover_mcp_servers(plan.cwd.clone()).await;
-                                    let load_req = acp::LoadSessionRequest::new(plan.session_id, plan.cwd).mcp_servers(mcp_servers).meta(plan.meta.as_object().cloned());
-                                    match acp_send(load_req, &acp_tx).await {
-                                        Ok(resp) => {
-                                            loads.push(AgentLoadOutcome {
-                                                agent_id,
-                                                success: true,
-                                                running_prompt_id:
-                                                    effects::parse_session_load_running_prompt_id(
-                                                        resp.meta.as_ref(),
-                                                    ),
-                                                scheduler_background_loops:
-                                                    effects::parse_session_scheduler_background_loops(
-                                                        resp.meta.as_ref(),
-                                                    ),
-                                                reported_permission_mode:
-                                                    effects::reported_permission_mode(resp.meta.as_ref()),
-                                                plan_review_restoring: effects::plan_review_restoring(
-                                                    resp.meta.as_ref(),
-                                                ),
-                                                reload_owed: super::folder_trust_reload::owed_in_meta(resp.meta.as_ref()),
-                                            });
-                                        }
-                                        Err(e) => {
-                                            tracing::error!(error = %acp_error_text(&e), "reconnect: reload session failed");
-                                            // Keep restoring the remaining sessions: one broken session must not doom the rest
-                                            loads.push(AgentLoadOutcome {
-                                                agent_id,
-                                                success: false,
-                                                running_prompt_id: None,
-                                                scheduler_background_loops: None,
-                                                reported_permission_mode: None,
-                                                plan_review_restoring: false,
-                                                reload_owed: false,
-                                            });
-                                        }
-                                    }
-                                }
-                                Some(loads)
+                                Some(())
                             })
                             .await;
 
                             let outcome = match ok {
-                                Ok(Some(loads)) => ReinitOutcome {
+                                Ok(Some(())) => ReinitOutcome {
                                     init_ok: true,
-                                    loads,
+                                    loads: reload_reconnected_tabs(load_plans, acp_tx, deadline).await,
                                 },
                                 Ok(None) => ReinitOutcome {
                                     init_ok: false,
@@ -3853,6 +3944,7 @@ pub(crate) async fn run(
                     }
                 };
 
+                summary_views.clear();
                 let effects = finish_reconnect(&mut app, pending.generation, &pending.agent_ids, outcome);
                 if process_effects(effects, &mut tasks, &mut app, &progress_tx) {
                     return Ok(finish_loop_run(&mut tasks, &mut app, &mut stall_rollup).await);
@@ -4184,6 +4276,7 @@ pub(super) async fn finish_loop_run(
         fuigo_shell::auth::flux_signin::EXCHANGE_QUIT_WAIT,
     )
     .await;
+    effects::flux_signin::show_unreported_saves(app, true);
     settle_started_mode_saves(tasks, app).await;
     finish_run(app)
 }
@@ -5093,6 +5186,7 @@ pub(crate) fn session_flags_for_effects(
         ),
     };
     effects::SessionFlags {
+        pager_dream: app.dream_notice.is_some(),
         plan_mode: app.plan_mode,
         subagents: app.subagents,
         ask_user: app.ask_user,
@@ -6799,6 +6893,59 @@ mod tests {
     }
 
     // ── reconnect_restore_outcome ────────────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_tab_cannot_erase_another_tabs_reload() {
+        use crate::app::agent::AgentId;
+        let mut app = crate::app::app_view::tests::test_app();
+        let dir = tempfile::tempdir().unwrap();
+        let (slow, ready) = (AgentId(0), AgentId(1));
+        let mut plans = Vec::new();
+        for (id, name) in [(slow, "slow"), (ready, "ready")] {
+            let mut agent =
+                crate::test_util::make_agent_view(Some(name), dir.path().to_str().unwrap());
+            agent.session.id = id;
+            agent.session.yolo_mode = true;
+            agent.session.enqueue_prompt(name.into());
+            plans.push((id, plan_reconnect_load(&agent, dir.path()).unwrap(), None));
+            agent.begin_session_reload(1);
+            app.agents.insert(id, agent);
+        }
+        app.active_view = ActiveView::Agent(ready);
+        app.reconnect_pending = true;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let reload = reload_reconnected_tabs(plans, tx, Instant::now() + Duration::from_secs(90));
+        let leader = async {
+            let mut stalled = None;
+            while let Some(fuigo_acp_lib::AcpAgentMessage::LoadSession(args)) = rx.recv().await {
+                if args.request.session_id.0.as_ref() == "slow" {
+                    stalled = Some(args.response_tx);
+                } else {
+                    let meta = serde_json::json!({ "fuigo/restorePermissionMode": "ask" });
+                    let reply = acp::LoadSessionResponse::new().meta(meta.as_object().cloned());
+                    args.response_tx.send(Ok(reply)).unwrap();
+                }
+            }
+            assert!(stalled.is_some());
+        };
+        let (loads, ()) = tokio::join!(reload, leader);
+        let effects = finish_reconnect(
+            &mut app,
+            1,
+            &[slow, ready],
+            ReinitOutcome {
+                init_ok: true,
+                loads,
+            },
+        );
+        assert!(app.agents[&slow].load_failed);
+        assert!(!app.agents[&ready].session.is_yolo());
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text.text == "ready"))
+        );
+    }
 
     /// The regression guard: one background tab fails, the active tab succeeds.
     /// The whole-reconnect flag goes false (toast says "failed"), but the active tab's OWN drain must still fire.
@@ -9466,6 +9613,95 @@ mod settings_commands {
         assert!(app.agents[0].prompt.slash_open());
         tokio::task::yield_now().await;
         assert_refresh(&mut rx, "revalidate");
+    }
+
+    async fn computer_command(app: &mut AppView, command: &str) -> String {
+        let mut tasks = JoinSet::new();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        process_effects(slash(app, command), &mut tasks, app, &progress);
+        if let Some(done) = tasks.join_next().await {
+            dispatch::dispatch(Action::TaskComplete(done.unwrap()), app);
+        }
+        match &app.agents[0].scrollback.last().unwrap().block {
+            crate::scrollback::RenderBlock::System(block) => block.text.clone(),
+            other => panic!("expected a local message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn computer_status_is_read_only_until_explicitly_enabled() {
+        let Some(home) = fuigo_test_support::env::fresh_process_home(
+            "app::event_loop::settings_commands::computer_status_is_read_only_until_explicitly_enabled",
+        ) else {
+            return;
+        };
+        let mut app = test_app_with_agent();
+        let path = home.join("config.toml");
+        let status = computer_command(&mut app, "/computer").await;
+        assert!(status.contains("is off") && status.contains("only after you say yes"));
+        assert!(status.contains("Desktop driver not installed"));
+        assert!(status.contains("Browser driver") && status.contains("Chrome"));
+        #[cfg(target_os = "macos")]
+        assert!(status.contains("Accessibility") && status.contains("Screen Recording"));
+        assert!(!path.exists());
+        let usage = computer_command(&mut app, "/computer on later").await;
+        assert!(usage.contains("/computer [status|on|off]"));
+        assert!(!path.exists());
+
+        let saved = computer_command(&mut app, "/computer on").await;
+        assert!(saved.contains("is on") && saved.contains("/new"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let raw = toml::from_str(&text).unwrap();
+        let config = fuigo_shell::agent::config::Config::new_from_toml_cfg(&raw).unwrap();
+        assert!(config.toolset.screen);
+        let status = computer_command(&mut app, "/computer status").await;
+        assert!(status.contains("is on"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn computer_on_updates_the_linked_config() {
+        let Some(home) = fuigo_test_support::env::fresh_process_home(
+            "app::event_loop::settings_commands::computer_on_updates_the_linked_config",
+        ) else {
+            return;
+        };
+        let mut app = test_app_with_agent();
+        let path = home.join("config.toml");
+        let target = home.join("managed.toml");
+        std::fs::write(&target, "[toolset]\nscreen = false\n").unwrap();
+        std::os::unix::fs::symlink("managed.toml", &path).unwrap();
+        let saved = computer_command(&mut app, "/computer on").await;
+        assert!(saved.contains("is on"));
+        assert!(path.is_symlink());
+        let managed = std::fs::read_to_string(target).unwrap();
+        assert_eq!(managed, "[toolset]\nscreen = true\n");
+    }
+
+    #[tokio::test]
+    async fn computer_off_keeps_comments_and_rejects_broken_settings() {
+        let Some(home) = fuigo_test_support::env::fresh_process_home(
+            "app::event_loop::settings_commands::computer_off_keeps_comments_and_rejects_broken_settings",
+        ) else {
+            return;
+        };
+        let mut app = test_app_with_agent();
+        let path = home.join("config.toml");
+        let original = "[toolset]\n# local choice\nscreen = true # desktop\ndisabled = ['apps']\n";
+        std::fs::write(&path, original).unwrap();
+        let saved = computer_command(&mut app, "/computer off").await;
+        assert!(saved.contains("is off") && saved.contains("keep their tools"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original.replace("true", "false")
+        );
+        for broken in ["[toolset", "toolset = false", "toolset.screen = 'no'"] {
+            std::fs::write(&path, broken).unwrap();
+            let error = computer_command(&mut app, "/computer on").await;
+            assert!(error.contains("config.toml") && !error.contains("/new"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        }
     }
 
     #[tokio::test]

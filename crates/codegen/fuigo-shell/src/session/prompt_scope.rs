@@ -300,7 +300,7 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
     ),
     (
         "fuigo-shell/src/session/acp_session_impl/mcp.rs",
-        10,
+        9,
         Coverage::Session("MCP server status and tool registration, plus two test-only tool calls"),
     ),
     (
@@ -312,6 +312,11 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
         "fuigo-shell/src/session/acp_session_impl/run_loop.rs",
         2,
         Coverage::Session("MCP tools_changed"),
+    ),
+    (
+        "fuigo-shell/src/session/acp_session_impl/screen.rs",
+        1,
+        Coverage::Scoped("desktop and browser permission questions sent on the calling turn task"),
     ),
     (
         "fuigo-shell/src/session/acp_session_impl/spawn.rs",

@@ -187,6 +187,8 @@ mod child_tool_projection;
 mod length_salvage;
 #[path = "acp_session_impl/sampler_turn.rs"]
 pub(crate) mod sampler_turn;
+#[path = "acp_session_impl/screen.rs"]
+pub(crate) mod screen;
 use sampler_turn::*;
 pub(crate) use sampler_turn::{CallRole, ParkGate, side_model_gate};
 #[path = "acp_session_impl/tool_dispatch.rs"]
@@ -1257,11 +1259,14 @@ pub(crate) struct SessionActor {
     /// Generation of the currently registered turn-summary task.
     /// Bumped on each spawn so a finishing older task cannot clear a newer slot.
     pub(crate) turn_summary_generation: std::cell::Cell<u64>,
+    /// The last main request's model, credential revision and login, retained across parking.
+    pub(crate) turn_summary_origin: std::cell::RefCell<Option<(String, u64, Option<String>)>>,
     /// Turn-summary gate, resolved once at spawn (env / config / remote settings, from the `turn_summary` feature).
     pub(crate) turn_summary_enabled: crate::session::post_turn_display::PostTurnGate,
     /// Early-session title-refresh gate, resolved once at spawn (defaults to `turn_summary_enabled`; see `Config::resolve_title_refresh`).
     pub(crate) title_refresh_enabled: crate::session::post_turn_display::PostTurnGate,
     pub(crate) code_mode: code_mode::CodeMode,
+    pub(crate) screen: Option<screen::Screen>,
     /// Function tool specs the last main-turn request actually sent, after fork mirroring, child projection, per-step restrictions and presentation.
     /// Cache-aligned side calls replay this list so their tool prefix is byte-identical; see `side_call_tool_specs`.
     /// `None` until this actor sends its first main-turn request, and again after a model or agent switch.

@@ -737,6 +737,62 @@ pub(crate) async fn run_shell_child(
     ) {
         return child_run_output(failure_result(&request, &error), completion_data, None);
     }
+    // The unavailable model of an agent file, when the child runs on the parent's instead.
+    let mut not_used = None;
+    if fork_pins_parent_model(&request)
+        || (request.runtime_overrides.child_guard.is_some()
+            && request.runtime_overrides.model.is_none())
+    {
+        effective_runtime.model = Some(ctx.model_id.0.to_string());
+    } else if resume_source.is_none()
+        && let Some(asked) = effective_runtime
+            .model
+            .as_ref()
+            .or_else(|| ctx.subagent_model_overrides.get(&request.subagent_type))
+            .or(match &definition.model {
+                ModelOverride::Override(model) => Some(model),
+                ModelOverride::Inherit => None,
+            })
+    {
+        // Check the winning choice before a lower-priority pin or the parent can take its place.
+        let mut listed = catalog_names_model(&ctx.available_models, asked);
+        if !listed {
+            if ctx.models_manager.model_lists_incomplete(asked) {
+                ctx.models_manager.adopt_cached_list(asked);
+            }
+            ctx.models_manager.wait_for_model(asked).await;
+            ctx.available_models = ctx.models_manager.models();
+            if let Some((_, effort)) = ctx.models_manager.effort_variant(asked) {
+                effective_runtime.reasoning_effort = Some(effort.to_string());
+                listed = true;
+            } else {
+                listed = catalog_names_model(&ctx.available_models, asked);
+            }
+        }
+        let reason = match crate::agent::config::find_model_by_id(&ctx.available_models, asked) {
+            Some(entry) if listed && entry.info.user_selectable => None,
+            Some(_) if listed => Some("not_allowed"),
+            _ if ctx.models_manager.model_lists_incomplete(asked) => Some("list_failed"),
+            _ => Some("not_listed"),
+        };
+        // Agent files written for other tools name models such as `sonnet`: those agents still run.
+        if reason.is_some()
+            && effective_runtime.model.is_none()
+            && !ctx
+                .subagent_model_overrides
+                .contains_key(&request.subagent_type)
+        {
+            not_used = Some(asked.clone());
+            definition.model = ModelOverride::Inherit;
+        } else if let Some(reason) = reason {
+            let error = crate::acp_error::model_unavailable(asked, reason);
+            let msg = format!(
+                "Cannot start subagent '{}'. {} The parent uses '{}'.",
+                request.subagent_type, error.message, ctx.model_id.0
+            );
+            return child_run_output(failure_result(&request, &msg), completion_data, None);
+        }
+    }
     // Charged before admission, so a refused spawn leaves nothing behind. A wake or in-place resume (`resume_from` is
     // its own id) is not a new spawn. The charge is refunded if admission or the worktree step fails below.
     let spawn_charge = match charge_spawn_budget(
@@ -1159,42 +1215,6 @@ pub(crate) async fn run_shell_child(
             )
         });
     }
-    if fork_pins_parent_model(&request)
-        || (request.runtime_overrides.child_guard.is_some()
-            && request.runtime_overrides.model.is_none())
-    {
-        effective_runtime.model = Some(ctx.model_id.0.to_string());
-    }
-    // The model the user set for this child. A copy of the parent and a resumed child keep the one they have.
-    let asked_model = (resume_source.is_none() && !fork_pins_parent_model(&request))
-        .then(|| {
-            let pinned = ctx.subagent_model_overrides.get(&request.subagent_type);
-            effective_runtime
-                .model
-                .as_ref()
-                .or(pinned)
-                .or(match &definition.model {
-                    ModelOverride::Override(model) => Some(model),
-                    ModelOverride::Inherit => None,
-                })
-                .cloned()
-        })
-        .flatten();
-    let mut asked_is_effort = false;
-    if let Some(asked) = &asked_model
-        && !catalog_names_model(&ctx.available_models, asked)
-    {
-        // An old cached list that names it will do, as for a session of its own: the wait then ends at once.
-        if ctx.models_manager.model_lists_incomplete(asked) {
-            ctx.models_manager.adopt_cached_list(asked);
-        }
-        ctx.models_manager.wait_for_model(asked).await;
-        ctx.available_models = ctx.models_manager.models();
-        if let Some((_, effort)) = ctx.models_manager.effort_variant(asked) {
-            effective_runtime.reasoning_effort = Some(effort.to_string());
-            asked_is_effort = true;
-        }
-    }
     let (mut effective_sampling_config, mut effective_model_id) = resolve_effective_model_config(
         effective_runtime.model.as_deref(),
         &request.subagent_type,
@@ -1225,13 +1245,6 @@ pub(crate) async fn run_shell_child(
             effective_model_id = parent_mid;
         }
     }
-    // Set when the child runs another model than it was given: said before its first request.
-    let not_used = asked_model.filter(|asked| {
-        let models = &ctx.available_models;
-        let runs = crate::agent::config::find_model_by_id(models, asked)
-            .is_some_and(|entry| entry.info.model == effective_sampling_config.model);
-        !(runs && (asked_is_effort || catalog_names_model(models, asked)))
-    });
     if let Some(ref source) = resume_source
         && let Some(source_model) = (if failover {
             request.runtime_overrides.model.as_ref()

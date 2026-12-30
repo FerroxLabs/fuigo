@@ -1250,3 +1250,21 @@ fn a_stored_machine_name_with_a_bidi_control_still_loads() {
         1
     );
 }
+
+/// The pairing screen reads the list while another Fuigo rewrites it: it must never look empty.
+#[cfg(unix)]
+#[test]
+fn a_list_replaced_while_it_is_read_is_still_read() {
+    let home = tempfile::tempdir().unwrap();
+    let root = paired(home.path(), &[device("a", 1, 1)]).root;
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for _ in 0..500 {
+                store::replace(&root, DEVICES, |file| io::Write::write_all(file, b"{}")).unwrap();
+            }
+        });
+        while !writer.is_finished() {
+            store::read_file(&root, DEVICES).unwrap();
+        }
+    });
+}

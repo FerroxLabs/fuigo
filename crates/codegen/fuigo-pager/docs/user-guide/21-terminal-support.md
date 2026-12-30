@@ -131,6 +131,9 @@ Fuigo writes through up to three routes, shown in `/doctor` under **Clipboard**:
 - **tmux** — the tmux paste buffer when Fuigo runs inside tmux.
 - **OSC 52** — an escape sequence that can cross tmux, containers, or SSH.
 
+On Windows, `fuigo wrap` briefly drains any final output and returns the wrapped
+program’s exit code even if the terminal pipe stays open.
+
 #### Wayland
 
 Modern Wayland compositors can update the clipboard without keeping the

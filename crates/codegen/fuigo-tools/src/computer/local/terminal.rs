@@ -7,6 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use tokio::fs::File;
@@ -450,6 +451,22 @@ impl ProcessState {
             .unwrap_or(s.len());
         self.output_buffer = s[tail_start_byte..].as_bytes().to_vec();
         self.truncated = true;
+    }
+
+    fn read_available(&mut self, cx: &mut Context<'_>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        read_available(&mut self.child.stdout, &mut bytes, cx);
+        read_available(&mut self.child.stderr, &mut bytes, cx);
+        bytes
+    }
+
+    async fn record_output(&mut self, bytes: &[u8]) {
+        self.output_buffer.extend_from_slice(bytes);
+        self.total_bytes += bytes.len();
+        if let Some(file) = &mut self.file_handle {
+            let _ = file.write_all(bytes).await;
+            let _ = file.flush().await;
+        }
     }
 
     /// One chunk read after exit or kill. Keeps memory and the log bounded while a descendant still writes: the
@@ -1198,6 +1215,34 @@ impl LocalTerminalActor {
                 // wake 10x/sec to poll an empty map; the next spawn re-enables the arm.
                 _ = ticker.tick(), if !self.processes.is_empty() => {
                     self.poll_all_processes().await;
+                }
+
+                // Windows pipe reads complete on a worker. Wake on completion without
+                // tying pipe throughput to the timer that paces UI notifications.
+                ready = std::future::poll_fn(|cx| {
+                    let mut ready = Vec::new();
+                    for (id, process) in &mut self.processes {
+                        if process.is_running() && process.total_bytes as u64 <= self.output_file_cap {
+                            let bytes = process.read_available(cx);
+                            if !bytes.is_empty() {
+                                ready.push((id.clone(), bytes));
+                            }
+                        }
+                    }
+                    if ready.is_empty() {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(ready)
+                    }
+                }), if cfg!(windows) && !self.processes.is_empty() => {
+                    for (id, bytes) in ready {
+                        if let Some(process) = self.processes.get_mut(&id) {
+                            process.record_output(&bytes).await;
+                            if process.output_buffer.len() > process.output_byte_limit.saturating_mul(4) {
+                                process.maybe_truncate();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2127,60 +2172,13 @@ impl LocalTerminalActor {
             return;
         }
 
-        let mut new_bytes: Vec<u8> = Vec::new();
-
-        let mut stdout_eof = false;
-        if let Some(stdout) = process.child.stdout.as_mut() {
-            loop {
-                let mut buf = [0u8; READ_BUFFER_SIZE];
-                match try_read_nonblocking(stdout, &mut buf) {
-                    Some(Ok(0)) => {
-                        stdout_eof = true;
-                        break;
-                    }
-                    Some(Ok(n)) => {
-                        new_bytes.extend_from_slice(&buf[..n]);
-                    }
-                    Some(Err(_)) => {
-                        stdout_eof = true;
-                        break;
-                    }
-                    None => break,
-                }
+        #[cfg(not(windows))]
+        {
+            let bytes = process.read_available(&mut Context::from_waker(Waker::noop()));
+            if !bytes.is_empty() {
+                process.record_output(&bytes).await;
             }
         }
-
-        let mut stderr_eof = false;
-        if let Some(stderr) = process.child.stderr.as_mut() {
-            loop {
-                let mut buf = [0u8; READ_BUFFER_SIZE];
-                match try_read_nonblocking(stderr, &mut buf) {
-                    Some(Ok(0)) => {
-                        stderr_eof = true;
-                        break;
-                    }
-                    Some(Ok(n)) => {
-                        new_bytes.extend_from_slice(&buf[..n]);
-                    }
-                    Some(Err(_)) => {
-                        stderr_eof = true;
-                        break;
-                    }
-                    None => break,
-                }
-            }
-        }
-
-        // Flush so readers (`read_file` on the output file) see output promptly.
-        if !new_bytes.is_empty() {
-            process.output_buffer.extend_from_slice(&new_bytes);
-            process.total_bytes += new_bytes.len();
-            if let Some(ref mut file) = process.file_handle {
-                let _ = file.write_all(&new_bytes).await;
-                let _ = file.flush().await;
-            }
-        }
-
         process.maybe_truncate();
 
         // Gate keyed off monotonic `total_bytes`; see `last_notified_total`.
@@ -2238,7 +2236,6 @@ impl LocalTerminalActor {
             return;
         }
 
-        let process_done = stdout_eof && stderr_eof;
         // Post-exit drains run off the actor: fast commands can exit before the
         // reads above see their output, but a due deadline elsewhere must not
         // wait out this task's DRAIN_TIMEOUT.
@@ -2252,9 +2249,6 @@ impl LocalTerminalActor {
                     process.child.stderr.take(),
                     extract_exit_status(status),
                 );
-            }
-            Ok(None) if process_done => {
-                // Streams closed but the process hasn't exited yet.
             }
             Ok(None) => {}
             // An erroring `try_wait` is no proof the child was collected; keep polling.
@@ -3132,25 +3126,6 @@ impl TerminalBackend for LocalTerminalBackend {
 // Helper functions
 // ============================================================================
 
-/// `Waker::noop()` is safe: the actor polls periodically and needs no pipe
-/// wake-ups. Avoids a timeout-per-read costing O(N × 20 ms) per tick.
-fn try_read_nonblocking(
-    reader: &mut (impl tokio::io::AsyncRead + Unpin),
-    buf: &mut [u8],
-) -> Option<std::io::Result<usize>> {
-    use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
-    use tokio::io::ReadBuf;
-
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    let mut read_buf = ReadBuf::new(buf);
-    match Pin::new(reader).poll_read(&mut cx, &mut read_buf) {
-        Poll::Ready(Ok(())) => Some(Ok(read_buf.filled().len())),
-        Poll::Ready(Err(e)) => Some(Err(e)),
-        Poll::Pending => None,
-    }
-}
 /// Fire-and-forget; the poll loop reaps on the next tick.
 fn send_sigterm_to_group(process: &ProcessState) {
     // Unix: skip if already reaped — the stored leader_pid may have been recycled.
@@ -3310,13 +3285,7 @@ async fn drain_remaining_output(process: &mut ProcessState) {
 /// Never waits: a live pipe would hold the single-threaded actor for the full
 /// drain timeout, so this is safe on a process that is still running.
 async fn take_available_output(process: &mut ProcessState) {
-    let mut collected = Vec::new();
-    if let Some(stdout) = process.child.stdout.as_mut() {
-        read_available(stdout, &mut collected);
-    }
-    if let Some(stderr) = process.child.stderr.as_mut() {
-        read_available(stderr, &mut collected);
-    }
+    let collected = process.read_available(&mut Context::from_waker(Waker::noop()));
     process.child.stdout.take();
     process.child.stderr.take();
 
@@ -3331,12 +3300,28 @@ async fn take_available_output(process: &mut ProcessState) {
     process.maybe_truncate();
 }
 
-fn read_available(reader: &mut (impl tokio::io::AsyncRead + Unpin), out: &mut Vec<u8>) {
+fn read_available(
+    pipe: &mut Option<impl tokio::io::AsyncRead + Unpin>,
+    out: &mut Vec<u8>,
+    cx: &mut Context<'_>,
+) {
+    use std::pin::Pin;
+    use tokio::io::ReadBuf;
+
     let mut buf = [0u8; READ_BUFFER_SIZE];
-    loop {
-        match try_read_nonblocking(reader, &mut buf) {
-            Some(Ok(0)) | Some(Err(_)) | None => return,
-            Some(Ok(n)) => out.extend_from_slice(&buf[..n]),
+    while let Some(reader) = pipe.as_mut() {
+        let mut read = ReadBuf::new(&mut buf);
+        match Pin::new(reader).poll_read(cx, &mut read) {
+            Poll::Pending => break,
+            Poll::Ready(Ok(())) if !read.filled().is_empty() => {
+                out.extend_from_slice(read.filled())
+            }
+            Poll::Ready(_) => {
+                // Re-arming a closed Windows pipe would wake the actor on EOF forever.
+                #[cfg(windows)]
+                pipe.take();
+                break;
+            }
         }
     }
 }
@@ -7221,6 +7206,60 @@ mod tests {
             started.elapsed()
         );
         let _ = backend.kill_task(&bg.task_id).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_preserves_the_final_program_exit_code() {
+        if rerun_in_own_process() {
+            return;
+        }
+        let _shell = EnvGuard::set("FUIGO_SHELL", "powershell");
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalTerminalBackend::new();
+        for (command, code) in [
+            ("cmd.exe /d /c exit 7 # native failure", 7),
+            (
+                "using namespace System\ncmd.exe /d /c exit 7; Write-Output 'recovered'",
+                0,
+            ),
+            ("cmd.exe /d /c exit 0; Write-Error 'failed'", 1),
+            ("cmd.exe /d /c exit 7; Write-Error 'failed'", 1),
+            ("Write-Error 'earlier'; cmd.exe /d /c exit 8", 8),
+        ] {
+            let mut request = make_request(command);
+            request.working_directory = dir.path().to_owned();
+            request.output_file = dir.path().join(format!("output-{code}"));
+            let result = backend.run(request).await.unwrap();
+            assert_eq!(result.exit_code, Some(code), "{command}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_drains_both_pipes_before_the_next_tick() {
+        if rerun_in_own_process() {
+            return;
+        }
+        let _shell = EnvGuard::set("FUIGO_SHELL", "powershell");
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalTerminalBackend::new_with_tick_interval(Duration::from_secs(60));
+        let mut request =
+            make_request("[Console]::Out.Write('x' * 5MB)\n[Console]::Error.Write('y' * 64KB)");
+        request.working_directory = dir.path().to_owned();
+        request.output_file = dir.path().join("output");
+        let result = tokio::time::timeout(Duration::from_secs(15), backend.run(request))
+            .await
+            .expect("pipe reads waited for the sweep tick")
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.truncated);
+        let mut expected = vec![b'x'; 5 * 1024 * 1024];
+        expected.extend(vec![b'y'; 64 * 1024]);
+        let mut output = std::fs::read(result.output_file).unwrap();
+        // Ordering between the two pipes is unspecified.
+        output.sort_unstable();
+        assert!(output == expected);
     }
 
     #[cfg(unix)]

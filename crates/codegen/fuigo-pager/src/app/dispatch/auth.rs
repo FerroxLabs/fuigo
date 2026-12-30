@@ -95,6 +95,9 @@ fn abort_prior_auth(app: &mut AppView) {
             "aborting prior in-flight auth task for single-flight"
         );
         h.abort();
+        if app.subscription_signin == SignInKind::Flux {
+            crate::app::effects::flux_signin::SAVE_NOTICE.notify_one();
+        }
     }
     if let Some((seq, h)) = app.auth_url_poll_handle.take() {
         tracing::debug!(
@@ -117,7 +120,10 @@ fn stop_cancelled_sign_in(app: &mut AppView) -> Vec<Effect> {
     match provider {
         SignInKind::Shell => return vec![Effect::CancelAuth { request_seq }],
         // Its port is its own (any free one): nothing to wait for, and nothing for the shell to cancel.
-        SignInKind::Flux => return vec![],
+        SignInKind::Flux => {
+            crate::app::effects::flux_signin::SAVE_NOTICE.notify_one();
+            return vec![];
+        }
         SignInKind::Subscription(_) => {}
     }
     // The callback port is fixed and comes free when a runtime worker drops the task: let that happen, briefly, or the
@@ -703,7 +709,7 @@ fn finish_cancelled_sign_in(
             app.refresh_sign_in_status();
             vec![]
         };
-        app.sign_in_notice = Some(format!("Signed in to {}.", flux_account(app)));
+        app.sign_in_notice = Some("Signed in to Flux Router. Key saved on this machine.".into());
         show_notice_off_welcome(app);
         return effects;
     }
@@ -773,7 +779,11 @@ fn show_notice_off_welcome(app: &mut AppView) {
     if !matches!(app.active_view, ActiveView::Welcome)
         && let Some(notice) = app.sign_in_notice.clone()
     {
-        app.show_toast(&notice);
+        if app.screen_mode.is_minimal() {
+            app.note_leader_notice(notice);
+        } else {
+            app.show_toast(&notice);
+        }
     }
 }
 
@@ -865,23 +875,26 @@ fn signing_out_asks_flux() -> bool {
 /// A key from the browser was saved but not applied: a credential was in use, or the agent could not
 /// take it. The running session keeps what it has.
 pub(super) fn handle_flux_stored(app: &mut AppView, request_seq: u64) -> Vec<Effect> {
-    if let Some(left) = app
+    let mut notice = if let Some(left) = app
         .cancelled_sign_in
         .take_if(|left| left.request_seq == request_seq)
     {
         drop(left);
+        app.refresh_sign_in_status();
+        "Signed in to Flux Router. Key saved. Restart Fuigo to use it.".to_string()
     } else if matches!(&app.auth_state, AuthState::Authenticating { request_seq: seq, .. } if *seq == request_seq)
     {
         app.subscription_signin = SignInKind::Shell;
         app.auth_code_input.reset();
         app.set_auth_state(AuthState::Pending { error: None });
+        format!(
+            "Signed in to {}. Restart Fuigo to use it.",
+            flux_account(app)
+        )
     } else {
         return vec![];
-    }
-    let mut notice = format!(
-        "Signed in to {}. Restart Fuigo to use it.",
-        flux_account(app)
-    );
+    };
+    crate::app::effects::flux_signin::reported(request_seq);
     if let Some(var) = flux_env_var() {
         notice.push_str(&format!(" {var} in your environment stays in use."));
     }
@@ -947,6 +960,7 @@ pub(super) fn handle_auth_complete(
         .cancelled_sign_in
         .take_if(|left| left.request_seq == request_seq)
     {
+        crate::app::effects::flux_signin::reported(request_seq);
         return finish_cancelled_sign_in(app, left, meta);
     }
     if let AuthState::Authenticating {
@@ -955,6 +969,7 @@ pub(super) fn handle_auth_complete(
     } = &app.auth_state
         && *current_seq == request_seq
     {
+        crate::app::effects::flux_signin::reported(request_seq);
         apply_auth_meta_value(app, meta.as_ref());
 
         app.set_auth_state(AuthState::Done);

@@ -731,8 +731,10 @@ fn remove_worktree_from_disk(
         "removing worktree via rm -rf + deregister"
     );
 
-    // Read the registration dir from the worktree's `.git` BEFORE deleting it.
-    let registration_dir = read_worktree_gitdir(worktree_path);
+    #[cfg(not(windows))]
+    let registration_dir = read_worktree_gitdir(worktree_path).map(|(dir, _)| dir);
+    #[cfg(windows)]
+    let mut registration_dir = None;
 
     // symlink_metadata, not `exists()` (which follows the link): a worktree
     // exposed as a symlink, including a now-dangling one, must be unlinked, not
@@ -745,30 +747,38 @@ fn remove_worktree_from_disk(
             ))?;
         }
         Ok(_) => {
+            #[cfg(windows)]
+            {
+                check_removal(worktree_path)?;
+                registration_dir =
+                    remove_plain_directory(worktree_path, |path| std::fs::remove_dir_all(path))?;
+            }
+            #[cfg(not(windows))]
             std::fs::remove_dir_all(worktree_path).context(format!(
                 "failed to remove worktree directory: {}",
                 worktree_path.display()
             ))?;
         }
-        Err(_) => {} // nothing at the path
+        Err(e) if cfg!(windows) && e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        Err(_) => {}
     }
 
     if let Some(reg_dir) = registration_dir
-        && reg_dir.exists()
+        && (if cfg!(windows) {
+            reg_dir.try_exists()?
+        } else {
+            reg_dir.exists()
+        })
     {
-        // The `.git` pointer is untrusted, so deregister only a `.git/worktrees/<name>`
-        // entry whose own `gitdir` backlink resolves back to this worktree. Neither
-        // condition alone is enough: shape rejects arbitrary dirs, backlink rejects siblings.
-        let is_registration_dir =
-            reg_dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("worktrees"));
-        let backlinks_here = crate::git::registration_worktree_path(&reg_dir)
-            == Some(crate::git::normalized_for_match(worktree_path));
-        if is_registration_dir && backlinks_here {
+        if registration_matches(&reg_dir, worktree_path) {
             tracing::debug!(
                 registration_dir = %reg_dir.display(),
                 "removing worktree registration from .git/worktrees/"
             );
-            let _ = std::fs::remove_dir_all(&reg_dir);
+            let removed = std::fs::remove_dir_all(&reg_dir);
+            if cfg!(windows) {
+                removed.context("failed to remove worktree registration")?;
+            }
         } else {
             tracing::warn!(
                 registration_dir = %reg_dir.display(),
@@ -782,6 +792,83 @@ fn remove_worktree_from_disk(
         unmounted_bind: false,
         unmounted_overlay: false,
     })
+}
+
+// The .git pointer is untrusted. Shape rejects arbitrary directories and the backlink rejects siblings.
+fn registration_matches(dir: &Path, worktree: &Path) -> bool {
+    dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("worktrees"))
+        && crate::git::registration_worktree_path(dir)
+            == Some(crate::git::normalized_for_match(worktree))
+}
+
+#[cfg(any(windows, all(test, feature = "metadata")))]
+fn remove_plain_directory(
+    path: &Path,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>> {
+    use anyhow::Context;
+    #[cfg(feature = "metadata")]
+    let identity = crate::WorktreeRecord::folder_identity(path);
+    let registration = read_worktree_gitdir(path);
+    #[cfg(windows)]
+    if let Some((dir, _)) = &registration
+        && dir.try_exists()?
+        && registration_matches(dir, path)
+    {
+        check_removal(dir)?;
+    }
+    if let Err(error) = remove(path) {
+        // A late failure can leave a linked checkout without its pointer. Never replace a new entry.
+        #[cfg(feature = "metadata")]
+        if let Some((_, pointer)) = &registration
+            && identity.is_some()
+            && identity == crate::WorktreeRecord::folder_identity(path)
+        {
+            match std::fs::File::create_new(path.join(".git")) {
+                Ok(mut file) => std::io::Write::write_all(&mut file, pointer.as_bytes()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) => Err(e),
+            }
+            .with_context(|| format!("removal failed ({error}) and could not restore .git"))?;
+        }
+        return Err(error)
+            .with_context(|| format!("failed to remove worktree directory: {}", path.display()));
+    }
+    Ok(registration.map(|(dir, _)| dir))
+}
+
+/// Check for sharing violations before deleting any files or forgetting a jj workspace.
+#[cfg(windows)]
+pub fn check_removal(root: &Path) -> Result<()> {
+    use anyhow::Context;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = std::fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .and_then(|file| file.metadata())
+            .with_context(|| {
+                format!(
+                    "cannot remove {}: close files in use and retry",
+                    path.display()
+                )
+            })?;
+        if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            for entry in std::fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Report from cleaning up multiple worktrees.
@@ -937,10 +1024,13 @@ fn try_overlay_remove(
 /// gitdir: /path/to/main-repo/.git/worktrees/<name>
 /// ```
 ///
-/// Returns the resolved path to the registration directory, or `None`
+/// Returns the resolved registration directory and original pointer text, or `None`
 /// if the worktree doesn't have a `.git` file (standalone repo or missing).
-fn read_worktree_gitdir(worktree_path: &std::path::Path) -> Option<std::path::PathBuf> {
+fn read_worktree_gitdir(worktree_path: &Path) -> Option<(PathBuf, String)> {
     let git_file = worktree_path.join(".git");
+    if cfg!(windows) && !git_file.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
     let content = std::fs::read_to_string(&git_file).ok()?;
     let gitdir = content.trim().strip_prefix("gitdir: ")?;
     let path = std::path::Path::new(gitdir);
@@ -949,7 +1039,7 @@ fn read_worktree_gitdir(worktree_path: &std::path::Path) -> Option<std::path::Pa
     } else {
         path.to_path_buf()
     };
-    dunce::canonicalize(&resolved).ok().or(Some(resolved))
+    Some((dunce::canonicalize(&resolved).unwrap_or(resolved), content))
 }
 
 /// Delete `snapshot_path`, falling back to the delegate's `delete_snapshot`
@@ -1900,6 +1990,29 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(feature = "metadata")]
+    #[test]
+    fn interrupted_removal_restores_the_linked_checkout_pointer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("checkout");
+        let pointer = wt.join(".git");
+        let contents = "gitdir: ../repo/.git/worktrees/checkout\n";
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(&pointer, contents).unwrap();
+        let busy = wt.join("src/open");
+        std::fs::write(&busy, "keep").unwrap();
+        let denied = std::io::ErrorKind::PermissionDenied;
+        let result = remove_plain_directory(&wt, |_| {
+            std::fs::remove_file(&pointer)?;
+            Err(denied.into())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap(), contents);
+        assert_eq!(std::fs::read_to_string(&busy).unwrap(), "keep");
+        remove_worktree_from_disk(&wt, None).unwrap();
+        assert!(!wt.exists());
+    }
+
     /// A plain (non-snapshot) linked worktree removed through the delegate-aware
     /// path must still deregister `.git/worktrees/<name>`, and the delegate must
     /// be used only as a fallback, never invoked when the direct removal succeeds.
@@ -1921,7 +2034,7 @@ mod tests {
         let wt = tmp.path().join("worktrees").join("wt1");
         WorktreeBuilder::new(&repo, &wt).create().unwrap();
 
-        let registration_dir =
+        let (registration_dir, _) =
             read_worktree_gitdir(&wt).expect("linked worktree must have a gitdir pointer");
         assert!(
             registration_dir.exists(),
@@ -1969,7 +2082,7 @@ mod tests {
         WorktreeBuilder::new(&repo, &victim_wt).create().unwrap();
         WorktreeBuilder::new(&repo, &attacker_wt).create().unwrap();
 
-        let victim_reg = read_worktree_gitdir(&victim_wt).expect("victim has a registration");
+        let (victim_reg, _) = read_worktree_gitdir(&victim_wt).expect("victim has a registration");
         assert!(
             victim_reg.exists(),
             "precondition: victim registration exists"

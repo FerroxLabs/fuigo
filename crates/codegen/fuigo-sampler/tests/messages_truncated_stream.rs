@@ -73,8 +73,6 @@ async fn messages_body_cut_before_message_stop_is_a_retryable_error() {
     assert_eq!(response.assistant().unwrap().content.as_ref(), "hello");
 }
 
-/// The SSE parser drops a last event with no blank line after it; a finished answer (stop reason seen, no block open)
-/// must still complete, once, with no retry.
 #[tokio::test]
 async fn messages_body_closing_without_blank_line_after_message_stop_completes() {
     let server = MockInferenceServer::start().await.unwrap();
@@ -90,6 +88,20 @@ async fn messages_body_closing_without_blank_line_after_message_stop_completes()
         .await
         .expect("a finished answer was failed because its last event lacked a blank line");
     assert_eq!(response.assistant().unwrap().content.as_ref(), "hello");
+}
+
+#[tokio::test]
+async fn messages_preserve_the_final_event() {
+    let server = MockInferenceServer::start().await.unwrap();
+    server.enqueue_response(
+        "/v1/messages",
+        raw_body(false, r#"data: {"type":"message_stop"}"#),
+    );
+    let response = client(&server)
+        .conversation_collect(request())
+        .await
+        .unwrap();
+    assert_eq!(response.assistant_text(), "hello");
 }
 
 /// A body cut in the middle of the event that carries the stop reason stays a retryable failure.

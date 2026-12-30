@@ -53,6 +53,28 @@ pub use prod_mc_cli_chat_proxy_types::feedback_types::{
     MAX_FEEDBACK_IMAGE_TOTAL_BYTES, MAX_FEEDBACK_IMAGES, RatingType, feedback_image_extension,
     validate_feedback_images,
 };
+
+pub fn screen_status() -> String {
+    use fuigo_screen::install::{self, Status};
+
+    let driver = |release: install::Release| match release.status() {
+        Ok(Status::Current) => "installed",
+        Ok(Status::Missing) => "not installed",
+        Ok(Status::Outdated) => "needs an update or repair",
+        Ok(Status::Unavailable) => "unavailable on this platform",
+        Err(_) => "could not check",
+    };
+    let browser = match acp_session::screen::chrome() {
+        Ok(path) => format!("found at {}", path.display()),
+        Err(_) => "not found in the standard locations".into(),
+    };
+    format!(
+        "Desktop driver {}. Browser driver {}.\nChrome, Chromium or Edge {browser}.",
+        driver(install::desktop()),
+        driver(install::browser()),
+    )
+}
+
 /// `false` twin: this template is not compiled into this build, so no template matches.
 /// Keeps ungated call sites compiling in both configurations.
 pub(crate) fn is_cursor_user_template(

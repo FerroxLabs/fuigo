@@ -63,11 +63,14 @@ impl ChatStateActor {
             self.state.sampling_config.max_request_bytes,
             &tool_definitions,
         );
-        let budgeted = apply_image_budget_with_limits(
-            self.state.conversation.clone(),
-            trigger_bytes,
-            reclaim_target_bytes,
-        );
+        let mut items = self.state.conversation.clone();
+        for item in &mut items {
+            if let ConversationItem::ToolResult(result) = item {
+                result.present_screen(&conv_id, &self.state.sampling_config.base_url);
+            }
+        }
+        let request_tokens = super::state::estimate_request_tokens(&items, &tool_definitions);
+        let budgeted = apply_image_budget_with_limits(items, trigger_bytes, reclaim_target_bytes);
         let ImageBudgetOutcome {
             body_bytes,
             body_bytes_after,
@@ -90,8 +93,6 @@ impl ChatStateActor {
         // Decided from the untrimmed request alone: the size a reply reports is that of the trimmed one, which fits again,
         // so going by it switched trimming off and on between requests. Nothing is stored, so a session resumed in a new
         // process decides the same, and compaction, a rewind or a larger window end it by themselves.
-        let request_tokens =
-            super::state::estimate_request_tokens(&self.state.conversation, &tool_definitions);
         if should_prune(request_tokens, self.state.sampling_config.context_window)
             || should_prune_for_bytes(request_tokens, self.state.sampling_config.max_request_bytes)
         {
@@ -239,6 +240,9 @@ pub(crate) fn prune_conversation(
         // Hard clear: very old tool results → replace entirely.
         if turn_from_end >= config.hard_clear_age_turns {
             if tool_result.content.as_ref() != HARD_CLEAR_PLACEHOLDER {
+                if tool_result.screen.take().is_some() {
+                    tool_result.images.clear();
+                }
                 tool_result.content = std::sync::Arc::<str>::from(HARD_CLEAR_PLACEHOLDER);
                 cleared += 1;
             }

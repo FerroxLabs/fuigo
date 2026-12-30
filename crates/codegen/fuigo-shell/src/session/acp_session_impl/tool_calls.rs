@@ -649,6 +649,9 @@ impl SessionActor {
         &self,
         tool_calls: Vec<crate::sampling::types::ToolCallResponse>,
     ) -> Result<ToolLoop, acp::Error> {
+        if let Some(screen) = self.local_screen() {
+            screen.begin_step().await;
+        }
         let broken_before = {
             let mut tally = self.doom_loop_turn_tally.lock();
             tally.parsed_tool_call = false;
@@ -1019,7 +1022,18 @@ impl SessionActor {
     ) -> Result<(), acp::Error> {
         // A Code Mode batch runs while its step is prepared, so the calls before it are dispatched first:
         // execution and history then follow call order.
-        if let Some(cut) = self.code_mode_cut(&tool_calls) {
+        let screen_cut = self.local_screen().and_then(|screen| {
+            tool_calls
+                .windows(2)
+                .position(|pair| pair.iter().any(|c| screen.has(&c.function.name)))
+                .map(|i| i + 1)
+        });
+        if let Some(cut) = self
+            .code_mode_cut(&tool_calls)
+            .into_iter()
+            .chain(screen_cut)
+            .min()
+        {
             let rest = tool_calls.split_off(cut);
             if let Err(error) = Box::pin(self.execute_tool_calls_batch(
                 tool_calls,
@@ -1195,7 +1209,32 @@ impl SessionActor {
             match prepare_result {
                 Ok(prepared) => {
                     self.doom_loop_turn_tally.lock().parsed_tool_call = true;
-                    approved.push(prepared)
+                    if let Some(screen) = self.local_screen().filter(|s| s.has(&prepared.tool_name))
+                    {
+                        let start = std::time::Instant::now();
+                        let result = screen.call(self, &prepared).await;
+                        if let Some(message) = screen.followup.take() {
+                            *final_result = Some(ToolLoop::FollowupMessage(message));
+                        }
+                        let (outcome, error) = self
+                            .run_prepared_call(
+                                prepared,
+                                0,
+                                Ok(result),
+                                start.elapsed().as_millis() as u64,
+                                None,
+                                deferred_followups,
+                            )
+                            .await;
+                        if let Some(error) = error {
+                            return Err(error);
+                        }
+                        if !matches!(outcome, ToolLoop::Continue) {
+                            *final_result = Some(outcome);
+                        }
+                    } else {
+                        approved.push(prepared);
+                    }
                 }
                 Err(tool_loop) => {
                     self.events.tool_finished();
@@ -2206,6 +2245,12 @@ impl SessionActor {
             }
             if inner {
                 code_mode::announce(&call.id);
+            } else if self
+                .local_screen()
+                .is_some_and(|s| s.has(&call.function.name))
+            {
+                meta.get_or_insert_with(Default::default)
+                    .insert("fuigo/screen".into(), true.into());
             }
             self.send_update(
                 acp::SessionUpdate::ToolCall(
@@ -2339,7 +2384,15 @@ impl SessionActor {
             }
         };
         // Inherited and later MCP tools are registered by name for every child, advertised or not.
-        let parsed = if self.is_read_only_subagent()
+        let screen = self
+            .local_screen()
+            .filter(|s| !inner && s.has(&call.function.name));
+        let parsed = if screen.is_some() {
+            Ok(ToolInput::MCPTool(fuigo_tools::types::MCPToolInput {
+                tool_name: call.function.name.clone(),
+                tool_input: raw_input.clone(),
+            }))
+        } else if self.is_read_only_subagent()
             && !self.agent.borrow().definition().read_only_keeps_mcp()
             && crate::session::mcp_servers::parse_mcp_tool_name(&call.function.name).is_some()
         {
@@ -2536,7 +2589,7 @@ impl SessionActor {
         // u35 g9: how the permission check approved the call, carried to the shell runner with it. A call the check
         // did not judge (a plan-file edit) carries `true`, the value the runner checks under.
         let mut approved_without_grant = true;
-        if !plan_file_auto_approve {
+        if !plan_file_auto_approve && (screen.is_none() || hook_ask.is_some()) {
             let (perm_title, perm_kind, perm_raw_input) = tool_call_display
                 .as_ref()
                 .map(|(t, k, r)| (Some(t.clone()), Some(*k), Some(r.clone())))
@@ -3943,6 +3996,7 @@ impl SessionActor {
             model_output_override,
         } = args;
         let (mut result, mut tool_layer_images) = drained.into_parts();
+        let screen = matches!(&result.output, ToolsToolOutput::MCP(mcp) if mcp.screen_content);
         if let ToolsToolOutput::Bash(bash) = &result.output
             && let Some(cwd) = &bash.cwd_after
             && !self.startup_hints.is_subagent
@@ -4064,7 +4118,7 @@ impl SessionActor {
         } else {
             result.prompt_text
         };
-        let (prompt_text, inline_images, extracted_images) = if output_replaced {
+        let (prompt_text, mut inline_images, mut extracted_images) = if output_replaced {
             (
                 maybe_rewrite(path_rewriter.as_ref(), prompt_text),
                 Vec::new(),
@@ -4084,7 +4138,23 @@ impl SessionActor {
         };
         let prompt_text =
             mcp_argument_coercion::append_coercion_reminder(prompt_text, coercion_note);
-        let tool_chat = if inline_images.is_empty() {
+        if screen && !extracted_images.is_empty() {
+            let images = extracted_images
+                .drain(..)
+                .map(|img| acp::ImageContent::new(img.data, img.mime_type))
+                .collect();
+            let normalized = self.normalize_screen_images(images).await;
+            inline_images.extend(normalized.images.into_iter().map(|img| ContentPart::Image {
+                url: format!("data:{};base64,{}", img.mime_type, img.data).into(),
+            }));
+            if !normalized.dropped.is_empty() {
+                self.send_fuigo_notification(FuigoSessionUpdate::ImageDropped {
+                    notes: normalized.dropped,
+                })
+                .await;
+            }
+        }
+        let mut tool_chat = if inline_images.is_empty() {
             ConversationItem::tool_result(call_id.to_string(), prompt_text)
         } else {
             ConversationItem::tool_result_with_images(
@@ -4093,6 +4163,15 @@ impl SessionActor {
                 inline_images,
             )
         };
+        if screen && let ConversationItem::ToolResult(result) = &mut tool_chat {
+            let provider = self
+                .chat_state_handle
+                .get_sampling_config()
+                .await
+                .filter(|_| self.local_screen().is_some())
+                .map(|config| config.base_url);
+            result.keep_screen_local(self.session_info.id.to_string(), provider);
+        }
         let inner = code_mode_inner(call_id);
         self.record_tool_result(call_id, tool_chat, !inner || !result.output.is_error());
         let mut deferred_followups = Vec::new();

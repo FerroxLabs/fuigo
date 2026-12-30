@@ -355,6 +355,7 @@ pub struct AcpUpdateTracker {
     /// P188: the text and thinking rows the current model stream (one `streamStartMs`) created, finished or not.
     /// A `retry_state` with `discardEmitted` removes them; a new stream, a tool call or the turn's end forgets them.
     stream_rows: Vec<EntryId>,
+    pub(crate) screen_turn: bool,
     /// Tool calls in flight, keyed by ACP tool call ID string.
     /// Stores the base ToolCall for field merging with ToolCallUpdate.
     pending_tools: HashMap<String, PendingTool>,
@@ -1171,6 +1172,10 @@ impl AcpUpdateTracker {
     }
     /// Called when PromptResponse is received (turn complete).
     pub fn finish_turn(&mut self, scrollback: &mut ScrollbackState) {
+        self.screen_turn = false;
+        self.finish_output(scrollback);
+    }
+    pub(crate) fn finish_output(&mut self, scrollback: &mut ScrollbackState) {
         self.epoch_at_last_finish = self.agent_output_epoch;
         self.finish_thinking(scrollback);
         scrollback.note_pin_reserve_turn_finished();
@@ -1372,6 +1377,8 @@ impl AcpUpdateTracker {
         scrollback: &mut ScrollbackState,
         is_replay: bool,
     ) -> bool {
+        let screen = tc.meta.as_ref().and_then(|m| m.get("fuigo/screen"));
+        self.screen_turn |= !is_replay && screen == Some(&serde_json::Value::Bool(true));
         self.finish_thinking(scrollback);
         if let Some(agent_id) = self.current_agent_msg.take() {
             self.attach_answer_previews(agent_id, scrollback);
@@ -3266,6 +3273,12 @@ fn mcp_preview_images(
     let (Some(dir), Some(text)) = (previews, mcp_output_text(tc)) else {
         return (Vec::new(), 0);
     };
+    let screen_dir = tc
+        .raw_output
+        .as_ref()
+        .filter(|v| v["screen_content"] == true)
+        .map(|_| dir.join("screen"));
+    let dir = screen_dir.as_deref().unwrap_or(dir);
     // Only images the extractor takes: a data URI under its size floor, over its size cap or past its image cap is
     // never saved or sent, so it is not counted either.
     let extracted = if text.contains("data:image/") {

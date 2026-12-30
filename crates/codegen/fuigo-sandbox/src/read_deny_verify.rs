@@ -439,6 +439,7 @@ fn verify_resolved_read_deny_masks(
                 })?;
         paths.extend(expanded);
     }
+    crate::deny::compact_read_denies(&mut paths);
     verify_deny_paths(&paths, &auto_sockets, &mut MountTable::new(&read_mountinfo))
 }
 
