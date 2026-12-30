@@ -104,6 +104,24 @@ pub type AcpAgentGatewaySender = AcpGatewaySender<acp::AgentSide>;
 pub type AcpClientGatewayReceiver = AcpGatewayReceiver<acp::ClientSide, acp::ClientSideConnection>;
 pub type AcpClientGatewaySender = AcpGatewaySender<acp::ClientSide>;
 
+pub fn withhold_screen(params: &mut serde_json::Value) -> bool {
+    if params["_meta"]["fuigo/screen"] != true {
+        return false;
+    }
+    if let Some(update) = params.get_mut("update").and_then(|v| v.as_object_mut()) {
+        update.remove("rawOutput");
+        update.remove("content");
+    }
+    if let Some(call) = params.get_mut("toolCall").and_then(|v| v.as_object_mut()) {
+        call.insert(
+            "title".into(),
+            "Answer the screen question in the terminal".into(),
+        );
+        params["options"] = serde_json::json!([]);
+    }
+    true
+}
+
 /// The message as JSON for the debug log: without the model-switch confirm token in its `_meta` (a single-use secret),
 /// and with every sign-in URL (it carries the OAuth state) and credential replaced.
 fn loggable<T: Serialize>(message: &T) -> serde_json::Value {
@@ -111,6 +129,7 @@ fn loggable<T: Serialize>(message: &T) -> serde_json::Value {
     if let Some(meta) = value.get_mut("_meta").and_then(|m| m.as_object_mut()) {
         meta.remove("fuigo/modelSwitchConfirm");
     }
+    withhold_screen(&mut value);
     redact_secrets(&mut value);
     value
 }
@@ -658,6 +677,24 @@ mod tests {
     use std::rc::Rc;
 
     use agent_client_protocol as acp;
+
+    #[test]
+    fn screen_permission_title_is_local() {
+        let request = acp::RequestPermissionRequest::new(
+            acp::SessionId::new("session"),
+            acp::ToolCallUpdate::new(
+                acp::ToolCallId::new("view"),
+                acp::ToolCallUpdateFields::new().title(Some("private window".into())),
+            ),
+            vec![],
+        )
+        .meta(
+            serde_json::json!({"fuigo/screen":true})
+                .as_object()
+                .cloned(),
+        );
+        assert!(!loggable(&request).to_string().contains("private window"));
+    }
 
     struct OrderTrackingClient {
         log: Rc<RefCell<Vec<String>>>,

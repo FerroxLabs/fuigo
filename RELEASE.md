@@ -54,6 +54,13 @@ Three guards now make that unpublishable:
 
 ---
 
+## Check bundled models
+
+Run `curl -fsS https://models.dev/api.json | python3 scripts/release/model_diff.py` from the repository root.
+Review changes to the input snapshot and the catalog's output, image and reasoning support.
+Use the provider's input limit when available and total context otherwise. Check gateway-only
+listings and routed Flux limits separately.
+
 ## Building the six binaries
 
 The assemble step reads one binary per target. Point it at them with env vars —

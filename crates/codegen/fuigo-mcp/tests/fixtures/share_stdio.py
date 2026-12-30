@@ -1,9 +1,9 @@
 """Synthetic stdio MCP. Transport controls are files in the fixture directory.
 
 Record a launch, request, effect or EOF as one line in trace.jsonl. A file named
-hold-<phase> pauses at start, initialize, tools-list, resources (a read), effect, reply
-or eof. Remove it to advance. page-2 enables a second page; progress enables a progress
-notice. exit-after-effect terminates before the reply. die-through holding N makes each
+hold-<phase> pauses at start, initialize, tools-list, resources (a read), effect, reply,
+exit-N (the Nth launch, before die-through ends it) or eof. Remove it to advance. page-2
+enables a second page; progress enables a progress notice. exit-after-effect terminates before the reply. die-through holding N makes each
 of the first N launches exit after its first tools/list reply. exit-in-list makes the
 next tools/list exit unanswered, once (the fixture removes the file). A call labelled
 change-tools renames the tool to echo2 and announces the change. change-in-list does the same while
@@ -50,9 +50,8 @@ record(
 if (root / "record-pid").exists():
     record("pid", pid=os.getpid())
 barrier("start")
-dies = (root / "die-through").exists() and sum(
-    1 for row in (root / "trace.jsonl").read_text().splitlines() if '"event": "start"' in row
-) <= int((root / "die-through").read_text())
+launch = sum(1 for row in (root / "trace.jsonl").read_text().splitlines() if '"event": "start"' in row)
+dies = (root / "die-through").exists() and launch <= int((root / "die-through").read_text())
 if (root / "descendant").exists():
     script = """import fcntl,sys,time
 lock = open(sys.argv[1], 'w')
@@ -146,6 +145,7 @@ for line in sys.stdin.buffer:
         result = {}
     send({"id": frame["id"], "result": result})
     if method == "tools/list" and dies:
+        barrier(f"exit-{launch}")
         record("died")
         sys.exit(0)
     if method == "tools/call" and pending is not None:

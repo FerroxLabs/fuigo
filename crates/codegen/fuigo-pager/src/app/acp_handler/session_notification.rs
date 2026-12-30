@@ -415,6 +415,7 @@ pub(super) fn handle_session_notification_with_origin(
     }
     let mut plugins_changed_needs_skills_refetch = false;
     let mut status_snapshot_applied = false;
+    let mut summary_redraw = false;
     let mut drain_after_plan_review = false;
     let mut terminal_outcome: Option<super::super::turn_completion::TerminalApply> = None;
     // A startup notice for the hidden home session, to show on the welcome screen too.
@@ -1207,7 +1208,17 @@ pub(super) fn handle_session_notification_with_origin(
             summary,
             prompt_id: _,
         } => {
-            agent.set_last_turn_summary(Some(summary));
+            agent.set_last_turn_summary(Some(summary.clone()));
+            summary_redraw = app.active_view == ActiveView::AgentDashboard;
+            if let Some((entries, _)) = app.summary_picker()
+                && let Some(entry) = entries.iter_mut().find(|entry| {
+                    entry.id == root_session_id
+                        && matches!(entry.source.as_str(), "local" | "both" | "remote")
+                })
+            {
+                entry.last_turn_summary = Some(summary);
+                summary_redraw = true;
+            }
             true
         }
         FuigoSessionUpdate::SessionRecap { summary, auto } => {
@@ -1574,7 +1585,7 @@ pub(super) fn handle_session_notification_with_origin(
             outcome, app, parent_id, is_active,
         );
     }
-    (changed && is_active) || welcome_changed
+    (changed && is_active) || welcome_changed || summary_redraw
 }
 /// How every hook health notice ends (`fuigo_hooks::health`). A hook's own `systemMessage` is not one, and a working hook
 /// must not show as a warning on the welcome screen.

@@ -203,6 +203,54 @@ fn stored_rules(actor: &SessionActor) -> Vec<(String, bool)> {
         .collect()
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn dream_skips_linked_memory_before_contacting_the_model() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = fuigo_test_support::MockInferenceServer::start()
+                .await
+                .unwrap();
+            server.set_response("## New memory");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let actor = session(&tmp, "dreamer", server.url()).await;
+            finished_session(&actor);
+            let path = actor.memory.storage().unwrap().workspace_memory_file();
+            let outside = tmp.path().join("notes.md");
+            std::fs::rename(&path, &outside).unwrap();
+            std::fs::write(&outside, "## Private notes").unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            let result = actor.run_dream_slash_command().await;
+            assert!(result.starts_with("skipped: existing memory"), "{result}");
+            assert!(server.request_bodies().is_empty());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "## Private notes");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dream_names_an_unrecognized_report_and_keeps_it() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = fuigo_test_support::MockInferenceServer::start()
+                .await
+                .unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let actor = session(&tmp, "dreamer", server.url()).await;
+            let stem = finished_session(&actor);
+            let path = crate::session::memory::dream_insights::report_file(
+                &actor.memory.storage().unwrap(),
+            );
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "My notes").unwrap();
+            server.set_response(format!("NO_REPLY\n{MARKER}\n{}", suggestions(&stem)));
+            let result = actor.run_dream_slash_command().await;
+            assert!(result.contains(".insights/report.md"), "{result}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "My notes");
+        })
+        .await;
+}
+
 /// A failed dream comes back with the same sessions, so its insights are not saved; the retry saves them once.
 #[tokio::test(flavor = "current_thread")]
 async fn failed_dream_saves_no_insights() {

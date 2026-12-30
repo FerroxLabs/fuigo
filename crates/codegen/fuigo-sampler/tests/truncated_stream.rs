@@ -12,6 +12,10 @@ const TEXT_DELTA: &str = r#"{"id":"c","object":"chat.completion.chunk","created"
 const FINISH: &str = r#"{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
 
 async fn serve(body: String) -> SamplingClient {
+    serve_as(body, false).await
+}
+
+async fn serve_as(body: String, flux: bool) -> SamplingClient {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move || {
@@ -25,6 +29,7 @@ async fn serve(body: String) -> SamplingClient {
     SamplingClient::new(SamplerConfig {
         api_key: Some("test-key".into()),
         base_url: format!("http://{addr}/v1"),
+        flux_base_url: flux.then(|| format!("http://{addr}/v1")),
         model: "m".into(),
         max_retries: Some(0),
         ..SamplerConfig::default()
@@ -62,6 +67,23 @@ async fn done_without_finish_reason_is_a_proper_end() {
         .conversation_collect(request())
         .await
         .expect("[DONE] alone ends the stream");
+}
+
+/// Flux always names a finish reason, so its text without one was cut: a side call fails, the main turn keeps the text.
+#[tokio::test]
+async fn flux_text_without_finish_reason_is_cut() {
+    use fuigo_sampling_types::{LengthPolicy, StopReason};
+    let body = format!("data: {TEXT_DELTA}\n\ndata: [DONE]\n\n");
+    let client = serve_as(body, true).await;
+    client
+        .conversation_collect(request())
+        .await
+        .expect_err("a cut answer was accepted");
+    let mut main = request();
+    main.length_policy = LengthPolicy::CompletePartial;
+    let response = client.conversation_collect(main).await.unwrap();
+    assert_eq!(response.assistant_text(), "hi");
+    assert_eq!(response.stop_reason, Some(StopReason::Length));
 }
 
 #[tokio::test]

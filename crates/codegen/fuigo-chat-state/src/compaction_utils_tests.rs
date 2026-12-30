@@ -2928,6 +2928,17 @@ fn fit_returns_unchanged_when_within_budget() {
     assert_eq!(out.len(), 3);
 }
 /// Over budget: oldest whole turns dropped; System and most-recent turns survive.
+/// A refused request is never sent again unchanged: it gets smaller, or there is no next one.
+#[test]
+fn fit_below_refused_cuts_or_gives_up() {
+    let system = || ConversationItem::system("rules ".repeat(2_000));
+    let long = vec![system(), ConversationItem::user("word ".repeat(2_000))];
+    let next = fit_below_refused(long.clone(), &long).expect("a long message can be cut");
+    assert!(next[1].text_content().len() < 6_000);
+    let short = vec![system(), ConversationItem::user("hi")];
+    assert!(fit_below_refused(short.clone(), &short).is_none());
+}
+
 #[test]
 fn fit_drops_oldest_turns_keeps_system_and_recent() {
     let big = "x".repeat(800);

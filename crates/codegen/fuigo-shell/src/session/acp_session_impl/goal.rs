@@ -1,6 +1,7 @@
 //! Goal handling for `SessionActor`.
 
 use super::*;
+use fuigo_sampler::retry::StepSends;
 
 /// Minimum toolset a role needs, checked by the parent-side gate.
 /// A configured harness `agent_type` whose role toolset lacks the capability fails open to the current model and session harness.
@@ -118,6 +119,9 @@ impl SessionActor {
         let session_id = self.session_info.id.to_string();
         let mut last_error = String::new();
         for _ in 0..2 {
+            if StepSends::exhausted() {
+                break;
+            }
             let client = match self
                 .prepare_chat_completion(false, crate::session::acp_session::CallRole::Side)
                 .await
@@ -1471,7 +1475,7 @@ impl SessionActor {
         ) {
             return GoalRoundDecision::EndTurn;
         }
-        let verdict = match self.evaluate_goal_round().await {
+        let verdict = match StepSends::run_turn(self.evaluate_goal_round()).await {
             Ok(verdict) => verdict,
             Err(error) => {
                 self.record_goal_round_progress(&error, true);

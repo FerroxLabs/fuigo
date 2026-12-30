@@ -1134,6 +1134,15 @@ pub fn lock_state_file(path: &Path) -> std::io::Result<ConfigWriteLock> {
     take_state_lock(path).map(|(lock, _)| lock)
 }
 
+/// The directory's device and inode (volume and file index on Windows).
+pub fn directory_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    let id = identity::file_id(&dunce::canonicalize(path)?)?;
+    if !id.is_dir {
+        return Err(std::io::Error::other("Expected a directory."));
+    }
+    Ok((id.dev, id.ino))
+}
+
 /// [`lock_state_file`], with the identity the locks were granted for.
 fn take_state_lock(path: &Path) -> std::io::Result<(ConfigWriteLock, identity::Identity)> {
     take_state_lock_in(path, CONFIG_LOCK_MAX_WAIT, &state_locks_dir)

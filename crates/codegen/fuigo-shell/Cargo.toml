@@ -14,7 +14,7 @@ loom = ["dep:loom"]
 # Session synthesis + in-process e2e harness (`session::testkit`) for soak,
 # load, and bench tests. Off by default; the tests/benches that use it declare
 # it via `required-features`.
-test-support = ["dep:rcgen"]
+test-support = ["dep:rcgen", "fuigo-tools/test-support"]
 test-util = []
 # CI default set (preferred over cargo `default` for hermetic CI builds):
 # `config-docs` is on this set (not cargo `default`) so hermetic lib tests
@@ -160,6 +160,7 @@ fuigo-sampler = { path = "../fuigo-sampler" }
 fuigo-session-search = { workspace = true }
 fuigo-token-estimation = { workspace = true }
 fuigo-sampling-types = { path = "../fuigo-sampling-types" }
+fuigo-screen.workspace = true
 fuigo-tools = { path = "../fuigo-tools" }
 fuigo-tty-utils = { workspace = true }
 fuigo-workflow = { path = "../fuigo-workflow" }

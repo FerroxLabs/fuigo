@@ -523,6 +523,7 @@ mod tests {
             stale_lock_secs: 3600,
             check_interval_secs: None,
             insights: true,
+            ..Default::default()
         }
     }
 

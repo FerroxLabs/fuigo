@@ -388,6 +388,10 @@ pub struct MemoryDreamConfig {
     pub check_interval_secs: Option<u64>,
     /// Whether a dream also writes a friction report and suggested fixes, from the same model call.
     pub insights: bool,
+    #[serde(skip)]
+    pub pager_auto_default: bool,
+    #[serde(skip)]
+    pub pager_insights_default: bool,
 }
 
 impl Default for MemoryDreamConfig {
@@ -399,6 +403,8 @@ impl Default for MemoryDreamConfig {
             stale_lock_secs: 3600,
             check_interval_secs: Some(3600),
             insights: false,
+            pager_auto_default: false,
+            pager_insights_default: false,
         }
     }
 }
@@ -773,6 +779,10 @@ impl MemoryConfig {
                 insights: dream
                     .and_then(|settings| settings.insights)
                     .unwrap_or(defaults.dream.insights),
+                pager_auto_default: dream
+                    .is_none_or(|d| d.enabled.is_none() && d.insights != Some(false)),
+                pager_insights_default: dream
+                    .is_none_or(|d| d.insights.is_none() && d.enabled != Some(false)),
             },
             flush: MemoryFlushConfig {
                 enabled: flush.enabled.unwrap_or(defaults.flush.enabled),

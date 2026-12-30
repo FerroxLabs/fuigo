@@ -234,7 +234,6 @@ fn reattach_completion_roundtrips_durable_log() {
 /// Reconnect one client to the respawned leader and reload its session by hand, the way the event loop's reconnect arm does.
 /// Waits for the bridge to adopt the new generation, re-initialises (and re-authenticates once per generation, as the agent is shared),
 /// then `begin_session_reload`, `session/load`, `finish_session_reload`.
-/// `plan_reconnect_load` is event_loop-private, so the session id, cwd and meta (including the reconnect cursor) are derived inline.
 async fn reconnect_and_reload(
     cluster: &mut PagerLeaderCluster,
     client: &mut ClusterClient,
@@ -284,7 +283,7 @@ async fn reconnect_and_reload(
         cluster.authenticated = true;
     }
 
-    let (agent_id, load_sid, load_cwd, load_meta) = {
+    let (agent_id, plan) = {
         let (id, agent) = client
             .app
             .agents
@@ -297,18 +296,12 @@ async fn reconnect_and_reload(
                     .is_some_and(|s| s.0.as_ref() == sid)
             })
             .expect("reconnecting tab exists");
-        let cwd = if agent.session.cwd.as_os_str().is_empty() {
-            client.app.cwd.clone()
-        } else {
-            agent.session.cwd.clone()
-        };
-        let mut meta = serde_json::json!({ "yoloMode": false, "autoMode": false });
-        let cursor = agent
-            .last_seen_event_id
-            .clone()
-            .expect("a client that saw a turn holds a reconnect cursor");
-        meta["cursor"] = serde_json::Value::String(cursor);
-        (*id, agent.session.session_id.clone().unwrap(), cwd, meta)
+        let plan = crate::app::event_loop::plan_reconnect_load(agent, &client.app.cwd).unwrap();
+        assert!(
+            plan.meta["cursor"].is_string(),
+            "a client that saw a turn holds a reconnect cursor"
+        );
+        (*id, plan)
     };
     client
         .app
@@ -319,9 +312,9 @@ async fn reconnect_and_reload(
     let load = bounded(
         "reconnect session/load",
         acp_send(
-            acp::LoadSessionRequest::new(load_sid, load_cwd)
+            acp::LoadSessionRequest::new(plan.session_id, plan.cwd)
                 .mcp_servers(vec![])
-                .meta(load_meta.as_object().cloned()),
+                .meta(plan.meta.as_object().cloned()),
             &client.app.acp_tx,
         ),
     )

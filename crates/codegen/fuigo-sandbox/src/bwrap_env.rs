@@ -8,6 +8,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
+pub(super) const ARG_LIMIT: usize = 9000;
+
 /// Replace this process with the bwrap `plan`; returns only when that failed. bwrap stays as the parent of the
 /// sandboxed Fuigo, so it gets the environment through a file descriptor (`--args`) that it closes after reading.
 pub fn exec_bwrap(plan: Command) -> std::io::Error {
@@ -37,8 +39,8 @@ fn env_through_fd(plan: &Command) -> Option<Command> {
             None => env.remove(name),
         };
     }
-    // bwrap counts every argument against 9000, the plan's own too, and refuses a variable name that contains `=`.
-    if 3 * env.len() + plan.get_args().len() + 2 >= 9000
+    // bwrap counts the plan's own arguments too and refuses a variable name that contains `=`.
+    if 3 * env.len() + plan.get_args().len() + 2 >= ARG_LIMIT
         || env.keys().any(|name| name.as_bytes().contains(&b'='))
     {
         return None;

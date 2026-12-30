@@ -300,7 +300,7 @@ pub(crate) fn current_policy() -> (RequestPurpose, Option<String>) {
         .unwrap_or((RequestPurpose::Unknown, None))
 }
 
-/// An admitted, not yet dispatched attempt. Dropping it without `disarm` (the request was cancelled between
+/// An admitted, not yet dispatched attempt. Dropping it without `dispatch` (the request was cancelled between
 /// admission and the send) gives the call slot back; the refund runs on a spawned task.
 pub(crate) struct Admitted {
     armed: Option<(
@@ -311,8 +311,11 @@ pub(crate) struct Admitted {
 }
 
 impl Admitted {
-    pub(crate) fn disarm(mut self) {
+    pub(crate) fn dispatch(mut self) -> fuigo_sampling_types::Result<()> {
+        crate::retry::StepSends::charge(current_policy().0)?;
         self.armed = None;
+        dispatched();
+        Ok(())
     }
 }
 

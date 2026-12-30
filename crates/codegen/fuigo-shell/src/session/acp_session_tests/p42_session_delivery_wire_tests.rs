@@ -199,6 +199,37 @@ fn p42_wire_session_token_reaches_the_configured_origin() {
     });
 }
 
+#[test]
+fn waiting_summary_uses_the_refreshed_token_of_the_same_login() {
+    use crate::session::post_turn_display::PostTurnGate;
+    use fuigo_sampling_types::ConversationItem;
+
+    if !child("waiting_summary_uses_the_refreshed_token_of_the_same_login") {
+        return;
+    }
+    run(async {
+        let mut wire = SessionWire::start().await;
+        preconditions();
+        let (_dir, am) = manager(EXPIRED, true);
+        let mut auth = am.auth().await.unwrap();
+        auth.login_generation = Some("original".into());
+        am.hot_swap(auth.clone());
+        let mut actor = session_actor(am.clone(), CONFIGURED, UNLISTED_MODEL, None).await;
+        Arc::get_mut(&mut actor).unwrap().turn_summary_enabled = PostTurnGate::Always;
+        actor.prepare_sampler_for_turn().await;
+        actor.chat_state_handle.replace_conversation(vec![
+            ConversationItem::user("Check the parser"),
+            ConversationItem::assistant("The parser checks passed"),
+        ]);
+        actor.restart_turn_summary("original".into());
+        auth.key = TOKEN.into();
+        am.hot_swap(auth);
+        let task = actor.turn_summary_task.borrow_mut().take().unwrap();
+        task.await.unwrap();
+        assert_delivered(&wire.observed().await, "waiting summary");
+    });
+}
+
 /// Unknown BYOK on `http://<configured host>`: the old gate asked the broad matcher and delivered.
 #[test]
 fn p42_wire_cleartext_url_never_receives_the_session_token() {

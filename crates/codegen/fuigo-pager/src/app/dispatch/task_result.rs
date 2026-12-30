@@ -240,15 +240,13 @@ pub(crate) fn deliver_doctor_message(app: &mut AppView, preferred: AgentId, mess
         action: None,
     });
 }
-/// Show a finished `/provider` write where the command was typed: the agent's
-/// scrollback, or the dashboard toast (errors with the `✗` marker), as the
-/// synchronous command used to.
-fn deliver_provider_write_result(
+fn deliver_config_result(
     app: &mut AppView,
     report_to: crate::app::actions::ConfigWriteReport,
-    result: Result<String, String>,
+    result: Result<String, crate::config_write_queue::WriteFailure>,
 ) {
     use crate::app::actions::ConfigWriteReport;
+    let result = result.map_err(crate::config_write_queue::WriteFailure::acknowledge);
     let text = match &result {
         Ok(m) | Err(m) => m.clone(),
     };
@@ -1290,6 +1288,11 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 app.set_auth_state(AuthState::Pending { error: Some(error) });
                 app.auth_code_input.reset();
             }
+            app.cancelled_sign_in.take_if(|left| {
+                left.provider == crate::app::app_view::SignInKind::Flux
+                    && left.request_seq == request_seq
+            });
+            crate::app::effects::flux_signin::show_unreported_saves(app, false);
             vec![]
         }
         TaskResult::AuthUrlReady {
@@ -2212,14 +2215,16 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             vec![]
         }
+        TaskResult::ComputerControl { report_to, result } => {
+            deliver_config_result(app, report_to, result);
+            vec![]
+        }
         TaskResult::ProviderConfigWritten {
             report_to,
             result,
             offer,
         } => {
-            // Shown by `deliver_provider_write_result`, right here.
-            let result = result.map_err(crate::config_write_queue::WriteFailure::acknowledge);
-            deliver_provider_write_result(app, report_to, result);
+            deliver_config_result(app, report_to, result);
             offer
                 .map(|id| Effect::OfferProviderModels { id, report_to })
                 .into_iter()

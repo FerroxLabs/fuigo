@@ -17,11 +17,20 @@ pub const CLIENT_INLINE_IMAGE_PREVIEWS_META: &str = "clientInlineImagePreviews";
 /// over SSH, known by its XTVERSION reply). A leader consumes it and tells the agent the sessions the client views.
 pub const INLINE_IMAGE_PREVIEWS_ON_METHOD: &str = "fuigo/inline_image_previews_on";
 
+#[derive(Default)]
+pub(crate) struct ScreenControl {
+    pub detached: bool,
+    pub active: Option<tokio_util::sync::CancellationToken>,
+}
+
 /// Session-scoped client gates shared by [`NotificationSender`] and [`crate::session::SessionHandle`].
 #[derive(Clone)]
 pub(crate) struct SessionClientCaps {
     pub status_line: Arc<AtomicBool>,
+    pub host_owns_screen: Arc<AtomicBool>,
+    pub screen: Arc<parking_lot::Mutex<ScreenControl>>,
     pub user_message_echo: Arc<AtomicBool>,
+    pub pager_dream: Arc<AtomicBool>,
     /// The attached client draws MCP image thumbnails; shared with the tool layer as
     /// [`fuigo_tools::types::resources::InlineImagePreviews`].
     pub inline_image_previews: Arc<AtomicBool>,
@@ -36,7 +45,10 @@ impl SessionClientCaps {
     pub(crate) fn new(status_line: bool, user_message_echo: bool) -> Self {
         Self {
             status_line: Arc::new(AtomicBool::new(status_line)),
+            host_owns_screen: Arc::default(),
+            screen: Arc::default(),
             user_message_echo: Arc::new(AtomicBool::new(user_message_echo)),
+            pager_dream: Arc::default(),
             inline_image_previews: Arc::default(),
             folder_trust_grants: None,
             mcp_children: Default::default(),

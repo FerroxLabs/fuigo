@@ -22,6 +22,8 @@ pub(super) fn handle_mcp_init_progress(notif: &acp::ExtNotification, app: &mut A
         total: u32,
         connected: u32,
         #[serde(default)]
+        pending: std::collections::BTreeSet<String>,
+        #[serde(default)]
         session_id: Option<String>,
     }
     let Ok(payload) = serde_json::from_str::<Payload>(notif.params.get()) else {
@@ -43,6 +45,14 @@ pub(super) fn handle_mcp_init_progress(notif: &acp::ExtNotification, app: &mut A
             connected: payload.connected,
             started_at: std::time::Instant::now(),
         });
+    }
+    if payload.pending.is_empty() {
+        agent.starting_mcps = None;
+    } else {
+        let (_, names) = agent
+            .starting_mcps
+            .get_or_insert_with(|| (std::time::Instant::now(), Default::default()));
+        *names = payload.pending;
     }
     is_active
 }
@@ -111,6 +121,7 @@ pub(super) fn handle_mcp_tools_changed(notif: &acp::ExtNotification, app: &mut A
         && let Some(agent) = app.agents.get_mut(&id)
         && agent.mcp_init_progress.take().is_some()
     {
+        agent.starting_mcps = None;
         redraw |= is_active;
     }
 

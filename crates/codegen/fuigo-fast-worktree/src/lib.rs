@@ -43,6 +43,8 @@ pub(crate) mod time;
 #[cfg(target_os = "linux")]
 pub(crate) mod util;
 mod worktree;
+#[cfg(windows)]
+pub use api::check_removal;
 #[cfg(target_os = "linux")]
 pub use api::cleanup_orphaned_btrfs_snapshots;
 #[cfg(target_os = "linux")]

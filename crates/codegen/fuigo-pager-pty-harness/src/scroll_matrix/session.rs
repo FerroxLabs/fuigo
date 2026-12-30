@@ -197,12 +197,13 @@ pub async fn spawn_settled_marker_session(
     harness
         .wait_for_text(&marker_line(marker_count - 1), Duration::from_secs(60))
         .expect("response finished streaming");
-    harness.update(Duration::from_millis(500));
+    harness
+        .wait_for_turn_idle(Duration::from_secs(5))
+        .expect("marker turn settled");
 
     let baseline = assert_scrollable_baseline(&harness, "settled");
 
     harness.inject_keys(b"\t").expect("focus scrollback (tab)");
-    harness.update(Duration::from_millis(500));
     // Footer wait is best-effort (skin-dependent), as in the original.
     let _ = harness.wait_for_text("Space:prompt", Duration::from_secs(5));
 

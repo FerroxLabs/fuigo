@@ -535,13 +535,37 @@ pub(crate) fn exact_deny_path_strings(workspace: &Path, exact: &[PathBuf]) -> Ve
     paths
 }
 
+/// Only a directory itself on the deny list covers future children. Today's contents cannot prove that.
+#[cfg(all(feature = "enforce", target_os = "linux"))]
+pub(crate) fn compact_read_denies(paths: &mut Vec<String>) {
+    paths.sort_unstable_by(|a, b| Path::new(a).cmp(Path::new(b)));
+    paths.dedup();
+    let mut directory: Option<PathBuf> = None;
+    paths.retain(|name| {
+        let path = Path::new(name);
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return true;
+        }
+        if directory.as_ref().is_some_and(|dir| path.starts_with(dir)) {
+            return false;
+        }
+        if path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            directory = Some(path.to_owned());
+        }
+        true
+    });
+}
+
 /// Whether a deny path should be treated as a directory (Seatbelt `subpath` / bwrap dir-bind) rather than a single file.
 /// True for existing directories, false otherwise.
 /// Shared by the macOS and Linux deny sites so the two cannot silently diverge.
 ///
 /// A non-existent deny path is not a directory here, but the macOS rules emit both `literal` and
 /// `subpath` for it (see `seatbelt_read_write_deny_filters`), so a directory created there later is covered.
-#[cfg(all(feature = "enforce", unix))]
+#[cfg(unix)]
 pub(crate) fn deny_path_is_dir(canonical: &Path) -> bool {
     canonical.is_dir()
 }

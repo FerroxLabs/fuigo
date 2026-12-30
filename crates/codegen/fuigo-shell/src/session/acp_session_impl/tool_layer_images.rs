@@ -22,13 +22,23 @@ pub(super) fn drain_tool_layer_extracted_images(
 pub(super) struct DrainedToolSuccess {
     result: ToolRunResult,
     tool_layer_images: Vec<ExtractedImage>,
+    screen_text: Option<String>,
 }
 
 impl DrainedToolSuccess {
     #[must_use]
     pub(super) fn new(mut result: ToolRunResult) -> Self {
         let tool_layer_images = drain_tool_layer_extracted_images(&mut result.output);
+        let screen_text = match &mut result.output {
+            ToolsToolOutput::MCP(mcp) if mcp.screen_content => {
+                use fuigo_tools::types::output::MCPOutputDetails::{Error, OkayOutput};
+                let (Error(text) | OkayOutput(text)) = mcp.output_mut();
+                Some(std::mem::replace(text, "[Screen content withheld]".into()))
+            }
+            _ => None,
+        };
         Self {
+            screen_text,
             result,
             tool_layer_images,
         }
@@ -39,7 +49,14 @@ impl DrainedToolSuccess {
         &self.result.output
     }
 
-    pub(super) fn into_parts(self) -> (ToolRunResult, Vec<ExtractedImage>) {
+    pub(super) fn into_parts(mut self) -> (ToolRunResult, Vec<ExtractedImage>) {
+        if let (Some(original), ToolsToolOutput::MCP(mcp)) =
+            (self.screen_text, &mut self.result.output)
+        {
+            use fuigo_tools::types::output::MCPOutputDetails::{Error, OkayOutput};
+            let (Error(text) | OkayOutput(text)) = mcp.output_mut();
+            *text = original;
+        }
         (self.result, self.tool_layer_images)
     }
 }
@@ -80,6 +97,26 @@ mod tests {
             prompt_text: "prompt".into(),
             effective_tool_name: None,
         }
+    }
+
+    #[test]
+    fn screen_text_is_withheld_from_hooks_even_on_failure() {
+        let mut output =
+            MCPOutput::errored("computer".into(), "screen".into(), "private window".into());
+        output.screen_content = true;
+        let drained = DrainedToolSuccess::new(run_result(ToolOutput::MCP(output)));
+        assert!(drained.output().is_error());
+        assert!(
+            !serde_json::to_string(drained.output())
+                .unwrap()
+                .contains("private window")
+        );
+        let (result, _) = drained.into_parts();
+        assert!(
+            serde_json::to_string(&result.output)
+                .unwrap()
+                .contains("private window")
+        );
     }
 
     #[test]

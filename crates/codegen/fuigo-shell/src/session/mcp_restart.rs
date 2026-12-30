@@ -195,8 +195,11 @@ pub(crate) trait RestartActions {
     }
 
     /// Drop `server`'s tools from the bridge after stdio restart exhaustion, so the model stops calling a `not found` server.
+    /// `false`, and nothing is dropped, when the server has a client again (a config change replaced it).
     /// Default no-op for mocks.
-    fn unregister_server_tools(&self, _server: &str) {}
+    async fn unregister_server_tools(&self, _server: &str) -> bool {
+        true
+    }
 
     /// F2 A2 (P-89): after exhaustion, keep `server`'s registered tools and install a client that starts it on the next
     /// tool call. `false` when it cannot (no cached tool list, or the server is gone): the caller unregisters instead.
@@ -435,6 +438,10 @@ pub(crate) async fn auto_restart_stdio(
         );
         return;
     }
+    // The evicted client's tools are still registered.
+    if !actions.unregister_server_tools(&server).await {
+        return;
+    }
     push(
         &*actions,
         &session_id,
@@ -443,8 +450,6 @@ pub(crate) async fn auto_restart_stdio(
         McpServerStatusReason::RestartFailed,
         Some(format!("exhausted after {} attempts", BACKOFF.len())),
     );
-    // The evicted client was never replaced; its tools are still registered.
-    actions.unregister_server_tools(&server);
 }
 
 /// HTTP counterpart to [`maybe_schedule_restart`]: retries `reset_http_client` on the [`HTTP_RECOVERY_BACKOFF`] ladder.
@@ -768,8 +773,9 @@ mod tests {
                 .and_then(|q| q.pop_front())
                 .unwrap_or_else(|| Err("not scripted".to_string()))
         }
-        fn unregister_server_tools(&self, server: &str) {
+        async fn unregister_server_tools(&self, server: &str) -> bool {
             self.unregister_calls.borrow_mut().push(server.to_string());
+            true
         }
         async fn park_deferred(&self, _server: &str, _cooling: bool) -> bool {
             self.parks.get()

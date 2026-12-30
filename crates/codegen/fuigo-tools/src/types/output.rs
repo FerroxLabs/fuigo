@@ -1242,6 +1242,8 @@ pub struct MCPOutput {
     server_name: String,
     output: MCPOutputDetails,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screen_content: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconnect_attempted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auth_retry_attempted: bool,
@@ -1261,6 +1263,7 @@ impl MCPOutput {
             tool_name,
             server_name,
             output: MCPOutputDetails::OkayOutput(output),
+            screen_content: false,
             reconnect_attempted: false,
             auth_retry_attempted: false,
             is_timeout: false,
@@ -1273,6 +1276,7 @@ impl MCPOutput {
             tool_name,
             server_name,
             output: MCPOutputDetails::Error(error),
+            screen_content: false,
             reconnect_attempted: false,
             auth_retry_attempted: false,
             is_timeout: false,

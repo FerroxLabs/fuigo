@@ -1721,7 +1721,8 @@ pub async fn remove_worktree(
             })
         }
         Ok(Err(e)) => {
-            if force {
+            // Git would retry a blocked Windows deletion without checking file sharing.
+            if force && !cfg!(windows) {
                 tracing::info!(
                     target: WORKTREE_LOG,
                     path = %resolved,
@@ -1748,7 +1749,7 @@ pub async fn remove_worktree(
                     path = %resolved,
                     elapsed_ms,
                     error = %e,
-                    "REMOVE_ERROR: fast remove failed (force=false)"
+                    "REMOVE_ERROR: fast remove failed"
                 );
                 Err(e)
             }
@@ -3227,6 +3228,12 @@ pub async fn remove_jj_workspace(workspace_path: &str) -> Result<()> {
         .and_then(|n| n.to_str())
         .unwrap_or("unknown")
         .replace(['/', '\\', '.'], "-");
+
+    #[cfg(windows)]
+    if path.try_exists()? {
+        let root = path.to_owned();
+        tokio::task::spawn_blocking(move || fuigo_fast_worktree::check_removal(&root)).await??;
+    }
 
     // Run inside the workspace: with no name `jj workspace forget` forgets the workspace it runs in, whatever it was
     // called when created (the session id, not this folder's name).

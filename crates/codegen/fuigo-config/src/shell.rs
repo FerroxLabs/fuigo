@@ -621,26 +621,46 @@ fn invocation_for(shell: &WindowsShell, command: &str) -> ShellInvocation {
                 utf8_env[1],
             ],
         },
-        WindowsShell::Pwsh(path) => ShellInvocation {
-            program: path.clone(),
-            args: vec![
-                "-NoProfile".to_string(),
-                "-NonInteractive".to_string(),
-                "-Command".to_string(),
-                command.to_string(),
-            ],
-            env: utf8_env.to_vec(),
-        },
-        WindowsShell::PowerShell(path) => ShellInvocation {
-            program: path.clone(),
-            args: vec![
-                "-NoProfile".to_string(),
-                "-NonInteractive".to_string(),
-                "-Command".to_string(),
-                command.to_string(),
-            ],
-            env: utf8_env.to_vec(),
-        },
+        WindowsShell::Pwsh(path) | WindowsShell::PowerShell(path) => {
+            // Cmdlets leave LASTEXITCODE untouched even on failure. Track what PowerShell resolved.
+            let mut script = format!(
+                "{command}\nif (!$?) {{ if ($global:__fuigoNative -and $LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}"
+            );
+            // Leading declarations must still be first in their script after the encoding setup.
+            let first = command
+                .lines()
+                .map(str::trim_start)
+                .find(|line| !line.is_empty() && !line.starts_with('#'))
+                .unwrap_or_default();
+            if ["using", "param", "[CmdletBinding", "<#"]
+                .iter()
+                .any(|prefix| {
+                    first
+                        .get(..prefix.len())
+                        .is_some_and(|word| word.eq_ignore_ascii_case(prefix))
+                })
+            {
+                use base64::Engine;
+                let data = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+                script = format!(
+                    ". ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{data}'))))"
+                );
+            }
+            ShellInvocation {
+                program: path.clone(),
+                args: vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    format!(
+                        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n\
+                         $ExecutionContext.InvokeCommand.PostCommandLookupAction = {{ param($name, $lookup) $global:__fuigoNative = $lookup.Command.CommandType -eq 'Application' }}\n\
+                         {script}"
+                    ),
+                ],
+                env: utf8_env.to_vec(),
+            }
+        }
         WindowsShell::Cmd(path) => ShellInvocation {
             program: path.clone(),
             args: vec!["/C".to_string(), command.to_string()],
@@ -1098,6 +1118,33 @@ mod tests {
             WindowsShell::Cmd(CMD.into()).ampersand_semantics(),
             AmpersandSemantics::CmdSeparator
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn powershell_writes_unicode_as_utf8() {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let mut shells = vec![detect_powershell()];
+        if let Some(path) = find_pwsh() {
+            shells.push(WindowsShell::Pwsh(path));
+        }
+        for shell in shells {
+            let inv = invocation_for(&shell, "Write-Output '雪 café'");
+            let output = std::process::Command::new(inv.program)
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .args(inv.args)
+                .envs(inv.env)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{shell:?}: {output:?}");
+            assert_eq!(
+                std::str::from_utf8(&output.stdout).unwrap().trim(),
+                "雪 café"
+            );
+        }
     }
 
     /// Every Windows shell variant injects the UTF-8 env defaults.

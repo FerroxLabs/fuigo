@@ -1084,7 +1084,7 @@ impl AgentBuilder {
                 if AGENT_TASK_CLASSIFIER_RE.is_match(t) {
                     continue;
                 }
-                if t.starts_with("mcp__") {
+                if t.starts_with("mcp__") || crate::config::is_screen_tool(t) {
                     continue;
                 }
                 if tool_config.tools.iter().any(|tc| tool_id_eq(t, &tc.id)) {
@@ -3026,7 +3026,9 @@ mod tests {
     /// P01 §5.3. The unresolved names reach the caller, not only `tracing`.
     #[tokio::test]
     async fn unresolved_allowlist_entries_are_reported_to_the_caller() {
-        let tools = vec!["read_file".into(), "Frobnicate".into(), "Wibble".into()];
+        let tools = ["read_file", "computer", "Frobnicate", "Wibble"]
+            .map(String::from)
+            .to_vec();
         let agent = build_with_tools(tools, vec![]).await;
         let reported = agent.unresolved_tool_allowlist_entries();
         assert!(
@@ -3035,7 +3037,7 @@ mod tests {
         );
         assert!(reported.iter().any(|e| e == "Wibble"), "got: {reported:?}");
         assert!(
-            !reported.iter().any(|e| e == "read_file"),
+            !reported.iter().any(|e| e == "read_file" || e == "computer"),
             "a resolved entry must not be reported as unresolved: {reported:?}"
         );
     }

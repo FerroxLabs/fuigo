@@ -409,6 +409,21 @@ impl AgentView {
 
         // MemoryBrowser: route through ModalWindow chrome, then delegate.
         if let ActiveModal::MemoryBrowser { state } = modal {
+            if let Some(review) = &mut state.review {
+                if key.code != KeyCode::Esc {
+                    review.key(key, self.input_arrived);
+                    return InputOutcome::Changed;
+                }
+            } else if key.kind == KeyEventKind::Press
+                && key.code == KeyCode::Char('r')
+                && key.modifiers.is_empty()
+                && state.mode == crate::views::memory_modal::MemoryModalMode::Browse
+            {
+                state.review = Some(crate::views::memory_modal::review::Review::open(
+                    &self.session.cwd,
+                ));
+                return InputOutcome::Changed;
+            }
             // When the filter input is focused, Esc exits filter mode instead of closing the modal
             // Handle before modal chrome
             if matches!(

@@ -392,6 +392,7 @@ impl AgentView {
             in_dashboard_overlay: false,
             overlay_can_cycle: false,
             mcp_init_progress: None,
+            starting_mcps: None,
             acp_synced_generation: 0,
             hovered_permission_item: None,
             last_permission_click: None,
@@ -671,6 +672,11 @@ impl AgentView {
     /// Open a reconnect reload window: stash the current transcript/tracker and point the live fields at fresh state for the `session/load` replay.
     /// The transcript is NOT cleared; it stays recoverable until [`finish_session_reload`](Self::finish_session_reload) decides the outcome.
     pub(crate) fn begin_session_reload(&mut self, generation: u64) {
+        // A late save from the old connection must not approve requests replayed on the new one.
+        if !self.pending_permission_modes.is_empty() {
+            self.pending_permission_modes.clear();
+            self.mode_switch_banner = None;
+        }
         self.begin_session_reload_labeled(generation, "Reloading session after reconnect...");
     }
     /// The cards the agent asked for that this view shows or holds (a local question is the pager's own).

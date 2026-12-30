@@ -265,6 +265,8 @@ fn compute_target(app: &mut AppView, term_h: u16, width: u16) -> u16 {
     // As output streams the tail grows and the viewport grows downward with it
     // The region is not bottom-pinned, so the rest of the screen below stays empty (the app "owns" the window from the top down)
     let tail_h = super::live::tail_height(agent, width, &commit_app);
+    let tail_h =
+        tail_h.saturating_add(agent.mcp_starting_lines().take(ceiling.into()).count() as u16);
     let todos_h = super::todo::todo_panel_height(agent, force_todos);
     // Below the prompt sits either the dropdown overlay or the 1-row info bar (model · context usage · turn time/tokens)
     // Reserve at least the info row when no dropdown is open so it isn't clipped and doesn't scroll content

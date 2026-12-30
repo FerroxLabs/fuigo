@@ -99,12 +99,22 @@ impl SessionActor {
         let turns = session_recap::main_turn_count(&conversation);
 
         let idx = self.next_title_refresh_idx.get();
-        let target_idx = session_summary::checkpoints_reached(turns);
+        let mut target_idx = session_summary::checkpoints_reached(turns);
         if target_idx <= idx {
             return;
         }
 
-        let title = self.generate_refreshed_title(conversation).await;
+        let on_demand = self.title_refresh_enabled
+            == crate::session::post_turn_display::PostTurnGate::WhenDisplayed
+            && crate::session::post_turn_display::on_demand_only(self.session_info.id.0.as_ref());
+        let title = if on_demand && !session_summary::title_needs_context(&conversation) {
+            None
+        } else {
+            if on_demand {
+                target_idx = session_summary::TITLE_REFRESH_TURNS.len();
+            }
+            self.generate_refreshed_title(conversation).await
+        };
 
         // No await past here, so an abort can only land before the commit.
         if self.title_refresh_generation.get() != generation {

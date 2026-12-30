@@ -303,6 +303,9 @@ pub fn draw_live(app: &mut AppView, terminal: &mut PagerTerminal, ctx: &Terminal
             let todos_h = (todo_lines.len() as u16).min(after_btw);
             let btw_h = btw_desired;
             let tail_h = rest.saturating_sub(todos_h + btw_h);
+            let mcp_lines: Vec<_> = agent.mcp_starting_lines().take(tail_h.into()).collect();
+            let mcp_h = mcp_lines.len() as u16;
+            let tail_h = tail_h - mcp_h;
             let tick = agent.scrollback.animation_tick();
             if tail_h > 0 {
                 let tail_area = Rect {
@@ -364,10 +367,19 @@ pub fn draw_live(app: &mut AppView, terminal: &mut PagerTerminal, ctx: &Terminal
                 );
                 agent.last_btw_area = btw_area;
             }
+            let status_y = area.y + tail_h + todos_h + btw_h;
+            for (row, text) in mcp_lines.into_iter().enumerate() {
+                frame.buffer_mut().set_line(
+                    area.x + row_inset,
+                    status_y + row as u16,
+                    &Line::styled(text, theme.dim().bg(Color::Reset)),
+                    area.width.saturating_sub(row_inset),
+                );
+            }
             let status_area = inset_left(
                 Rect {
                     x: area.x,
-                    y: area.y + tail_h + todos_h + btw_h,
+                    y: status_y + mcp_h,
                     width: area.width,
                     height: status_h,
                 },
@@ -383,7 +395,7 @@ pub fn draw_live(app: &mut AppView, terminal: &mut PagerTerminal, ctx: &Terminal
             );
             let prompt_area = Rect {
                 x: area.x,
-                y: area.y + tail_h + todos_h + btw_h + status_h,
+                y: status_y + mcp_h + status_h,
                 width: area.width,
                 height: prompt_h,
             };

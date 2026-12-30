@@ -185,6 +185,21 @@ async fn idle_compaction_runs_pass1_then_pass2_once_after_delay_at_200k() {
     .await;
 }
 
+/// Both passes draw on one allowance: with two sends, the first pass leaves too little to start the second.
+#[tokio::test(flavor = "current_thread")]
+async fn idle_passes_share_the_send_limit() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _limit = fuigo_test_support::EnvGuard::set("FUIGO_MAX_SENDS_PER_STEP", "2");
+    with_compaction_test(async {
+        let (actor, server, _observed) = idle_actor(OVER_MIN_CHARS).await;
+        actor.idle_compact().await;
+        assert_eq!(compaction_requests(&server).len(), 1);
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn idle_does_nothing_below_200k() {
     with_compaction_test(async {

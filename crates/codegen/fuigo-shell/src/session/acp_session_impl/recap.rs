@@ -9,6 +9,7 @@ use super::*;
 use agent_client_protocol as acp;
 
 use crate::session::SideQuestionError;
+use fuigo_sampler::retry::StepSends;
 use fuigo_sampling_types::SamplingError;
 
 /// Max characters of a recap persisted to `summary.json` for session-list display.
@@ -208,13 +209,13 @@ impl SessionActor {
         // /btw adds its own bounded transient-failure retry (the policy and predicate above)
         use backon::Retryable as _;
         let attempts = std::cell::Cell::new(1u32);
-        let result = (|| {
+        let retry = (|| {
             let mut attempt = build_side_question_attempt(&base_request);
             self.apply_effective_head(&mut attempt.items);
             sampling_client.conversation_collect(attempt)
         })
         .retry(side_question_retry_policy())
-        .when(should_retry_side_question)
+        .when(|error| !StepSends::exhausted() && should_retry_side_question(error))
         .notify(|e: &SamplingError, backoff: std::time::Duration| {
             attempts.set(attempts.get() + 1);
             tracing::warn!(
@@ -222,8 +223,8 @@ impl SessionActor {
                 error = %e,
                 "side question transient failure; retrying"
             );
-        })
-        .await;
+        });
+        let result = StepSends::run_turn(retry.into_future()).await;
 
         match result {
             Ok(response) => {
@@ -410,6 +411,11 @@ impl SessionActor {
                 x_fuigo_req_id.clone(),
             )
             .await;
+        // A prompt accepted while this was prepared: the answer would be thrown away, so don't pay for it.
+        if self.recap_was_cancelled(recap_epoch) {
+            self.drop_recap_after_cancel(auto).await;
+            return;
+        }
         // The artifact records the exact model-facing items after trust projection; the canonical conversation state remains raw
         let chat_history_for_artifact = request.items.clone();
 

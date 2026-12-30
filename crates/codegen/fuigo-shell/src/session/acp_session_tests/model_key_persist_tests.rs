@@ -80,6 +80,24 @@ async fn a_switch_saves_the_chosen_key_and_an_effort_change_leaves_it() {
                 actor.models_manager.insert_test_entry(key, row(None));
             }
 
+            let mut first = target(WIRE);
+            first.api_key = Some("first-account".into());
+            actor
+                .handle_set_session_model(
+                    first,
+                    false,
+                    false,
+                    false,
+                    true,
+                    85.into(),
+                    plain_switch(),
+                    Some("openai-key/gpt-6.2-astra".to_owned()),
+                )
+                .await
+                .unwrap();
+            let _ = saved_models(&mut persistence_rx);
+            *actor.turn_summary_task.borrow_mut() =
+                Some(tokio::task::spawn_local(std::future::pending::<()>()));
             actor
                 .handle_set_session_model(
                     target(WIRE),
@@ -93,6 +111,10 @@ async fn a_switch_saves_the_chosen_key_and_an_effort_change_leaves_it() {
                 )
                 .await
                 .expect("switch");
+            assert!(
+                actor.turn_summary_task.borrow().is_none(),
+                "a deferred summary cannot follow the switch"
+            );
             assert_eq!(
                 saved_models(&mut persistence_rx),
                 ["openai-key-b/gpt-6.2-astra"]
@@ -110,6 +132,73 @@ async fn a_switch_saves_the_chosen_key_and_an_effort_change_leaves_it() {
                 saved_models(&mut persistence_rx).is_empty(),
                 "an effort change that keeps the model must not replace the saved key"
             );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unpark_cannot_send_a_hidden_answer_to_a_new_endpoint() {
+    use crate::session::post_turn_display::{DisplayClients, PostTurnGate};
+    use crate::session::quiesce::{self, ParkMode, ParkOp};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = fuigo_test_support::MockInferenceServer::start()
+                .await
+                .unwrap();
+            for release_queued in [false, true] {
+                let (gateway_tx, _rx) = mpsc::unbounded_channel();
+                let (persistence_tx, _prx) = mpsc::unbounded_channel();
+                let mut actor = create_test_actor(0, 100_000, 85, gateway_tx, persistence_tx).await;
+                actor.turn_summary_enabled = PostTurnGate::WhenDisplayed;
+                let actor = Arc::new(actor);
+                let sid = actor.session_id_string();
+                let mut clients = DisplayClients::default();
+                clients.initialized(None, true, true);
+                clients.attached(None, &sid);
+                actor.chat_state_handle.replace_conversation(vec![
+                    ConversationItem::user("check the parser"),
+                    ConversationItem::assistant("done"),
+                ]);
+                actor.restart_turn_summary("original".into());
+                let op = quiesce::begin_park(&sid, ParkMode::Hold).unwrap();
+                let park = ParkOp {
+                    session: sid.as_str().into(),
+                    op,
+                };
+                let report = actor.quiesce_probe(&park, false).await;
+                assert!(report.turn_summary_deferred);
+                assert!(quiesce::complete_park(&sid, op));
+                let queued = release_queued.then(|| quiesce::unpark(&sid).unwrap());
+
+                let mut next = target("test");
+                next.base_url = server.url();
+                actor
+                    .handle_set_session_model(
+                        next,
+                        false,
+                        false,
+                        false,
+                        true,
+                        85.into(),
+                        plain_switch(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let entry = queued.unwrap_or_else(|| quiesce::unpark(&sid).unwrap());
+                actor.quiesce_release(entry.owed, false);
+                clients.summary_views(None, [sid.clone()].into());
+                let task = actor.turn_summary_task.borrow_mut().take();
+                if let Some(task) = task {
+                    task.await.unwrap();
+                }
+                clients.session_ended(&sid);
+                assert!(
+                    server.requests().is_empty(),
+                    "the old answer reached the new endpoint"
+                );
+            }
         })
         .await;
 }
@@ -150,6 +239,8 @@ async fn an_effort_change_back_from_a_variant_saves_the_row_in_use() {
                 .expect("switch");
             let _ = saved_models(&mut persistence_rx);
 
+            *actor.turn_summary_task.borrow_mut() =
+                Some(tokio::task::spawn_local(std::future::pending::<()>()));
             actor
                 .handle_set_reasoning_effort(
                     ReasoningEffort::High,
@@ -158,6 +249,7 @@ async fn an_effort_change_back_from_a_variant_saves_the_row_in_use() {
                 )
                 .await
                 .expect("high");
+            assert!(actor.turn_summary_task.borrow().is_none());
             assert_eq!(saved_models(&mut persistence_rx), ["gpt-6.2-astra-high-a"]);
 
             actor

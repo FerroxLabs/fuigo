@@ -333,7 +333,7 @@ pub(crate) fn apply_deny_globs_to_capability_set(
 pub(crate) struct DenyGlobCaps {
     /// Directory depth; a directory at the cap could hide deeper matches.
     pub depth: usize,
-    /// Each match becomes one `--ro-bind`; kept under bwrap's argv budget.
+    /// Bound the number of paths collected before merging with exact denies.
     pub matches: usize,
     /// Visited-entry budget bounding launch latency; the walk includes gitignored/hidden trees, so ordinary repos reach hundreds of thousands.
     pub entries: usize,

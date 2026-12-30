@@ -769,7 +769,8 @@ pub fn process_not_running(pid: u32) -> bool {
                 .rsplit(')')
                 .next()
                 .and_then(|rest| rest.trim_start().chars().next())
-                .is_some_and(|state| state == 'Z'),
+                // X follows Z for a moment while the process is reaped.
+                .is_some_and(|state| matches!(state, 'Z' | 'X')),
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1941,21 +1942,8 @@ mod tests {
             seen.push(line);
         };
 
-        // `kill(pid, 0)` succeeds on zombies, and under a non-reaping
-        // subreaper (e.g. a test process-wrapper) the orphaned grandchild can
-        // linger as a zombie after the SIGTERM. Treat zombie as dead: the
-        // signal did its job.
-        let alive = |pid: i32| match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Err(_) => false,
-            Ok(stat) => {
-                // Field 3 (state) is the first token after the last ')' —
-                // comm can itself contain ')'.
-                let state = stat
-                    .rsplit_once(')')
-                    .and_then(|(_, rest)| rest.trim_start().chars().next());
-                state != Some('Z')
-            }
-        };
+        // An orphan can linger as a zombie under a non-reaping subreaper; the signal did its job.
+        let alive = |pid: i32| !process_not_running(pid as u32);
         assert!(
             alive(grandchild_pid),
             "grandchild should be running while its parent is alive"

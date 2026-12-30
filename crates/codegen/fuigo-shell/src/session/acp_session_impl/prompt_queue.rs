@@ -786,7 +786,7 @@ impl SessionActor {
             // Exhaustive on purpose: a new origin must choose its interjection authority here. Only a typed prompt is human.
             PromptOrigin::User => fuigo_interjection_core::InterjectionAuthority::User,
         };
-        self.pending_interjections.push(PendingInterjection {
+        self.buffer_interjection(PendingInterjection {
             text: text.clone(),
             attachments,
             authority,
@@ -822,6 +822,7 @@ impl SessionActor {
     /// running turn, so this carries none of its own.
     fn respond_delivered_prompt(respond_to: oneshot::Sender<PromptTurnResult>) {
         let _ = respond_to.send(Ok(PromptTurnOk {
+            left_out: Default::default(),
             stop_reason: acp::StopReason::EndTurn,
             total_tokens: 0,
             turn_snapshot: None,
@@ -1028,6 +1029,7 @@ impl SessionActor {
     /// It never ran, so token count is `0` and there is no `tool_overrides` echo.
     pub(super) fn respond_removed_prompt(respond_to: oneshot::Sender<PromptTurnResult>) {
         let _ = respond_to.send(Ok(PromptTurnOk {
+            left_out: Default::default(),
             stop_reason: acp::StopReason::Cancelled,
             total_tokens: 0,
             turn_snapshot: None,

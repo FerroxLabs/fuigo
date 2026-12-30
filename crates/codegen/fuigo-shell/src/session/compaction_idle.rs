@@ -238,7 +238,8 @@ impl SessionActor {
         )
     )]
     pub(super) async fn idle_compact(self: &Arc<Self>) -> IdleCompactOutcome {
-        let outcome = self.idle_compact_inner().await;
+        let outcome =
+            fuigo_sampler::retry::StepSends::run_compaction(self.idle_compact_inner()).await;
         if outcome == IdleCompactOutcome::Failed {
             self.compaction.idle.disabled_for_session.set(true);
         }
@@ -304,12 +305,14 @@ impl SessionActor {
             let (done, pass1) = tokio::sync::oneshot::channel();
             let actor = Arc::clone(self);
             let pass1_settings = settings.clone();
-            let handle = tokio::task::spawn_local(async move {
+            // Both passes share one allowance.
+            let step = fuigo_sampler::retry::StepSends::current();
+            let handle = tokio::task::spawn_local(step.scope(async move {
                 let outcome = actor
                     .run_prefire_pass1(&pass1_settings, CompactionToolChoice::None, true)
                     .await;
                 let _ = done.send(outcome);
-            });
+            }));
             self.compaction.prefire.set_handle(handle);
             let pass1 = pass1.await;
             if cancel.is_cancelled() {

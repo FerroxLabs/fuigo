@@ -2,6 +2,7 @@
 use super::*;
 use crate::session::InputAuthority;
 use crate::util::dual_clock::DualClock;
+use fuigo_sampler::retry::StepSends;
 use fuigo_tools::implementations::fuigo_build::LoopFireMode;
 use fuigo_tools::implementations::fuigo_build::task::types::{
     SubagentEvent, SubagentMarkUsageNotAppliedRequest, SubagentWaitPromptDrainedRequest,
@@ -2389,6 +2390,7 @@ impl SessionActor {
                     self.apply_prompt_modes_to_snapshot(snapshot);
                 }
                 Ok(crate::session::commands::PromptTurnOk {
+                    left_out: Default::default(),
                     stop_reason,
                     total_tokens,
                     turn_snapshot: snapshot,
@@ -2667,6 +2669,24 @@ impl SessionActor {
         json_schema: Option<serde_json::Value>,
         salvage: &mut super::length_salvage::LengthSalvage,
     ) -> Result<TurnOutcome, acp::Error> {
+        StepSends::run_turn(self.run_with_recovery(
+            req_id,
+            trace_gcs_config,
+            artifact_tracker,
+            json_schema,
+            salvage,
+        ))
+        .await
+    }
+
+    async fn run_with_recovery(
+        self: &Arc<Self>,
+        req_id: &str,
+        trace_gcs_config: Option<crate::session::repo_changes::TraceExportConfig>,
+        artifact_tracker: Option<crate::upload::manifest::ArtifactTracker>,
+        json_schema: Option<serde_json::Value>,
+        salvage: &mut super::length_salvage::LengthSalvage,
+    ) -> Result<TurnOutcome, acp::Error> {
         // A new turn's first retry-status mirror has no reasoning in front of it.
         self.turn_thought_text_emitted
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2720,32 +2740,39 @@ impl SessionActor {
                 &mut *salvage,
             )
             .await;
-        if matches!(
-            result,
-            Ok(TurnOutcome::MaxTurnsReached { .. }) | Ok(TurnOutcome::StationarityEnded { .. })
-        ) {
-            return result;
-        }
-        if let Ok(TurnOutcome::Completed {
-            ref tools_called, ..
-        }) = result
-            && tools_called.iter().any(|name| name == &required_tool)
-        {
-            tracing::info!(
-                "Completion requirement satisfied (tool '{}' called) for session {}",
-                required_tool,
-                self.session_info.id.0,
-            );
-            return result;
-        }
         let mut attempt = 0u32;
         loop {
-            // P195 (K25): a budget that ended the run is final. A retry only asks the model again, and the budget
-            // refuses it again (or, past the reserved final answer, the next one found the record already terminal and
-            // ended as an untyped receipt, so a `maxRetries` of 2 or more turned the typed denial into exit 1).
-            if let Err(err) = &result
-                && crate::acp_error::ExecutionBudgetDenial::is_budget_denial(err)
-            {
+            match &result {
+                Ok(
+                    TurnOutcome::Cancelled { .. }
+                    | TurnOutcome::MaxTurnsReached { .. }
+                    | TurnOutcome::StationarityEnded { .. }
+                    | TurnOutcome::Completed {
+                        stop: CompletedStop::Refusal(_),
+                        ..
+                    },
+                ) => return result,
+                Err(err)
+                    if crate::acp_error::ExecutionBudgetDenial::is_budget_denial(err)
+                        || self.is_terminal_prompt_refusal(err) =>
+                {
+                    return result;
+                }
+                Ok(TurnOutcome::Completed { tools_called, .. })
+                    if tools_called.contains(&required_tool) =>
+                {
+                    tracing::info!(
+                        "Completion requirement satisfied after {} recovery attempt(s) \
+                         (tool '{}' called) for session {}",
+                        attempt,
+                        required_tool,
+                        self.session_info.id.0,
+                    );
+                    return result;
+                }
+                _ => {}
+            }
+            if StepSends::exhausted() {
                 return result;
             }
             attempt += 1;
@@ -2819,26 +2846,6 @@ impl SessionActor {
                     &mut *salvage,
                 )
                 .await;
-            if matches!(
-                result,
-                Ok(TurnOutcome::MaxTurnsReached { .. }) | Ok(TurnOutcome::StationarityEnded { .. })
-            ) {
-                return result;
-            }
-            if let Ok(TurnOutcome::Completed {
-                ref tools_called, ..
-            }) = result
-                && tools_called.iter().any(|name| name == &required_tool)
-            {
-                tracing::info!(
-                    "Completion requirement satisfied after {} recovery attempt(s) \
-                     (tool '{}' called) for session {}",
-                    attempt,
-                    required_tool,
-                    self.session_info.id.0,
-                );
-                return result;
-            }
         }
     }
     pub(super) fn is_first_turn_memory_score_visible(score: f64) -> bool {
@@ -3490,17 +3497,20 @@ impl SessionActor {
             };
             let trigger = if let Some((settings, estimated)) = pressure {
                 if self.two_pass_active()
+                    && StepSends::summary_room() > 1
                     && !self.compaction.prefire.has_cache()
                     && self.should_prefire(&settings, estimated)
                     && self.compaction.prefire.try_begin()
                 {
                     let actor = Arc::clone(self);
                     let settings = settings.clone();
-                    let handle = tokio::task::spawn_local(async move {
+                    // A late first pass must still leave the second pass and the answer.
+                    let step = StepSends::background(2);
+                    let handle = tokio::task::spawn_local(step.scope(async move {
                         actor
                             .run_prefire_pass1(&settings, actor.compaction.tool_choice, false)
                             .await;
-                    });
+                    }));
                     self.compaction.prefire.set_handle(handle);
                 }
                 if salvage.awaiting_continuation() {
@@ -3529,6 +3539,9 @@ impl SessionActor {
                 "backend_search: turn tool resolution"
             );
             let mut effective_tools: Vec<ToolSpec> = self.main_turn_tool_specs(&tool_definitions);
+            if let Some(screen) = self.local_screen() {
+                screen.offer(&mut effective_tools);
+            }
             let recall_only_tools = effective_tools.iter().all(|tool| {
                 matches!(tool.name.as_str(), "search_tool" | "use_tool")
                     || matches!(
@@ -3804,6 +3817,9 @@ impl SessionActor {
             );
             let mut request = request;
             self.apply_effective_head(&mut request.items);
+            if let Some(screen) = self.local_screen() {
+                screen.prepare_request(&mut request);
+            }
             let sent_model = request.model.clone();
             let sent_estimate =
                 fuigo_chat_state::estimate_request_tokens(&request.items, &request.tools);
@@ -4013,6 +4029,7 @@ impl SessionActor {
                             Err(stop) => return Ok(stop),
                             Ok(false) => {}
                             Ok(true) => {
+                                StepSends::next_step();
                                 salvage.round_boundary();
                                 tracing::info!(
                                     "Drained interjection(s) after an empty continuation; continuing"
@@ -4114,7 +4131,7 @@ impl SessionActor {
                 Ok(SamplerTurnOutcome::CompactAndResubmit) => {
                     auth_retry_schedule.reset_on_success();
                     transient_retry_attempts = 0;
-                    // A compacted request is a new model call.
+                    // Compaction restarts the legacy retry policy within the same step.
                     model_call_sends = 0;
                     call_first_send_at = None;
                     continue;
@@ -4463,11 +4480,13 @@ impl SessionActor {
                 ));
             }
             let over_cap = self.media_gen_over_cap(&tool_calls);
-            if fuigo_tools::media_gen_limits::should_resample_egregious(
-                &over_cap,
-                media_gen_resamples,
-                MAX_MEDIA_GEN_OVER_CAP_RESAMPLES,
-            ) {
+            if !StepSends::exhausted()
+                && fuigo_tools::media_gen_limits::should_resample_egregious(
+                    &over_cap,
+                    media_gen_resamples,
+                    MAX_MEDIA_GEN_OVER_CAP_RESAMPLES,
+                )
+            {
                 media_gen_resamples += 1;
                 let egregious: Vec<_> = over_cap.into_iter().filter(|o| o.is_egregious()).collect();
                 let reminder = fuigo_tools::media_gen_limits::resample_reminder(&egregious);
@@ -4662,11 +4681,31 @@ impl SessionActor {
                     super::length_salvage::SalvageStep::None => {}
                 }
             }
-            if tool_calls.is_empty() && cut_call.is_none() {
+            if let Some(call) = &cut_call {
+                self.answer_without_running(
+                    &call.id,
+                    &call.name,
+                    &call.arguments,
+                    if turn_refused {
+                        CUT_BY_FILTER_CALL_RESULT
+                    } else {
+                        CUT_CALL_RESULT
+                    }
+                    .to_string(),
+                    true,
+                )
+                .await?;
+                if tool_calls.is_empty() && !turn_refused && StepSends::exhausted() {
+                    self.tool_context.fail_task_output_usage_closed();
+                    return Err(self.fail_turn_length_salvage_exhausted().await);
+                }
+            }
+            if tool_calls.is_empty() && (cut_call.is_none() || StepSends::exhausted()) {
                 if !finalize_response
                     && !schema_ok
                     && !turn_refused
                     && !salvage.is_truncated()
+                    && !StepSends::exhausted()
                     && let Some(gate_cfg) = self.todo_gate_policy()
                 {
                     let collected = self.collect_todo_gate_input(req_id).await;
@@ -4724,6 +4763,7 @@ impl SessionActor {
                     Err(stop) => return Ok(stop),
                     Ok(false) => {}
                     Ok(true) => {
+                        StepSends::next_step();
                         salvage.round_boundary();
                         tracing::info!(
                             "Drained interjection(s) before turn completion; continuing"
@@ -4743,6 +4783,7 @@ impl SessionActor {
                     Err(stop) => return Ok(stop),
                     Ok(false) => {}
                     Ok(true) => {
+                        StepSends::next_step();
                         salvage.round_boundary();
                         tracing::info!(
                             "Drained late interjection(s) during turn-end bookkeeping; continuing"
@@ -4781,24 +4822,12 @@ impl SessionActor {
                     },
                 });
             }
+            if !tool_calls.is_empty() {
+                StepSends::next_step();
+            }
             salvage.step_boundary();
-            if let Some(call) = cut_call {
-                self.answer_without_running(
-                    &call.id,
-                    &call.name,
-                    &call.arguments,
-                    if turn_refused {
-                        CUT_BY_FILTER_CALL_RESULT
-                    } else {
-                        CUT_CALL_RESULT
-                    }
-                    .to_string(),
-                    true,
-                )
-                .await?;
-                if finalize_response && tool_calls.is_empty() {
-                    continue;
-                }
+            if finalize_response && tool_calls.is_empty() {
+                continue;
             }
             if structured_output_tool && let Some(validator) = structured_output_validator.as_ref()
             {

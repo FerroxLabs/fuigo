@@ -128,6 +128,58 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     (root, home, repo, wt)
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn forced_removal_leaves_a_locked_checkout_intact_for_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    fuigo_test_utils::require_git!();
+    let (_root, home, repo, wt) = fixture();
+    let _env = crate::LockedTestEnv::lock().set("FUIGO_HOME", &home);
+    let req = RemoveWorktreeRequest {
+        worktree_path: Some(wt.display().to_string()),
+        id_or_path: None,
+        force: true,
+        dry_run: false,
+    };
+    let ctx = BackgroundCopyContext::new();
+    let pointer = std::fs::read(wt.join(".git")).unwrap();
+    let busy = wt.join("src/open");
+    std::fs::create_dir(wt.join("src")).unwrap();
+    std::fs::write(&busy, "keep").unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&busy)
+        .unwrap();
+    let err = remove_worktree(&req, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("open"), "{err:#}");
+    assert_eq!(std::fs::read(wt.join(".git")).unwrap(), pointer);
+    assert_eq!(std::fs::read(wt.join("a.txt")).unwrap(), b"a");
+    assert_eq!(
+        canon(&find_main_repo_root_from_path(&wt).unwrap()),
+        canon(&repo)
+    );
+    drop(lock);
+    let index = repo.join(".git/worktrees/wt/index");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&index)
+        .unwrap();
+    let err = remove_worktree(&req, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("index"), "{err:#}");
+    assert_eq!(std::fs::read(wt.join(".git")).unwrap(), pointer);
+    assert_eq!(std::fs::read(&busy).unwrap(), b"keep");
+    drop(lock);
+    assert!(remove_worktree(&req, &ctx).await.unwrap().removed);
+    assert!(!wt.exists());
+    assert!(!index.exists());
+}
+
 /// `rm` of a worktree whose folder was deleted by hand drops its record AND git's registration of it, so the path and
 /// branch can be used again at once. Before, the registration stayed and `git worktree add` refused the same path.
 #[test]

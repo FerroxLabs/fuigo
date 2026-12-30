@@ -2356,6 +2356,19 @@ pub(crate) fn execute(
                 TaskResult::ModelsRefreshed { force, success }
             });
         }
+        Effect::ComputerControl { enabled, report_to } => {
+            let done = crate::config_write_queue::run(move || {
+                crate::slash::commands::computer::configure(enabled)
+            });
+            tasks.spawn(async move {
+                let result = done.await.unwrap_or_else(|_| {
+                    Err(crate::config_write_queue::WriteFailure::unqueued(
+                        "Could not finish /computer.",
+                    ))
+                });
+                TaskResult::ComputerControl { report_to, result }
+            });
+        }
         Effect::SavePreset { path, slot, preset } => {
             let name = slot.clone();
             let done = crate::config_write_queue::run(move || {

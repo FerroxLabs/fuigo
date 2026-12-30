@@ -2133,6 +2133,39 @@ pub(crate) async fn spawn_session_actor(
     } else {
         super::sampler_turn::client_caps_stated_waits(client_type)
     };
+    let mut screen = super::screen::Screen::configured(
+        &client_caps,
+        client_type,
+        origin_client.as_ref(),
+        &startup_hints,
+        &effective_config.toolset,
+    );
+    let configured = screen.is_some();
+    screen = screen.and_then(|s| s.limited_to(agent.definition()));
+    if let Some(screen) = &mut screen {
+        screen.commands = Some(cmd_tx.downgrade());
+    }
+    let screen_off = if startup_hints.host_owns_screen {
+        Some("the host controls the screen")
+    } else if initial_client_mcp_servers.servers().iter().any(|s| {
+        matches!(
+            crate::session::managed_mcp::mcp_server_name(s),
+            "browser" | "computer"
+        )
+    }) {
+        Some("the host gave a computer or browser server")
+    } else if !effective_config.toolset.screen {
+        Some("not switched on")
+    } else if configured && screen.is_none() {
+        Some("not in the allowed tools")
+    } else {
+        screen.is_none().then_some("not Fuigo's own terminal app")
+    };
+    fuigo_telemetry::unified_log::info(
+        "shell.screen.computer_control",
+        Some(session_info.id.0.as_ref()),
+        Some(serde_json::json!({ "on": screen_off.is_none(), "off_because": screen_off })),
+    );
     let ship_guard = tool_context.ship_guard.clone();
     let session = Arc::new_cyclic(|weak: &std::sync::Weak<SessionActor>| SessionActor {
         status_wake: Default::default(),
@@ -2219,6 +2252,7 @@ pub(crate) async fn spawn_session_actor(
             ineffective: Default::default(),
             size_floor: Default::default(),
             size_refused: Default::default(),
+            left_out: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode,
             verbatim_input: compaction_verbatim_input,
@@ -2276,7 +2310,7 @@ pub(crate) async fn spawn_session_actor(
             .map(std::time::Duration::from_secs),
         dream_check_timeout: memory_config
             .as_ref()
-            .filter(|mc| mc.dream.enabled)
+            .filter(|mc| mc.dream.enabled || mc.dream.pager_auto_default)
             .and_then(|mc| mc.dream.check_interval_secs)
             .filter(|&s| s > 0)
             .map(std::time::Duration::from_secs),
@@ -2430,9 +2464,11 @@ pub(crate) async fn spawn_session_actor(
         recap_epoch: std::cell::Cell::new(0),
         turn_summary_task: std::cell::RefCell::new(None),
         turn_summary_generation: std::cell::Cell::new(0),
+        turn_summary_origin: Default::default(),
         turn_summary_enabled: effective_config.turn_summary_gate(),
         title_refresh_enabled,
         last_sent_tool_specs: std::cell::RefCell::new(None),
+        screen,
         code_mode: super::code_mode::CodeMode::new(
             weak.clone(),
             code_mode_enabled,
@@ -3347,8 +3383,8 @@ impl crate::session::mcp_restart::RestartActions for SessionRestartActions {
     async fn reset_http_client(&self, server: &str) -> Result<(), String> {
         self.session.reset_http_client(server).await
     }
-    fn unregister_server_tools(&self, server: &str) {
-        self.session.unregister_server_tools(server);
+    async fn unregister_server_tools(&self, server: &str) -> bool {
+        self.session.unregister_server_tools(server).await
     }
     async fn park_deferred(&self, server: &str, cooling: bool) -> bool {
         self.session.park_deferred(server, cooling).await

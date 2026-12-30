@@ -257,6 +257,9 @@ pub async fn spawn_fuigo_shell(
 
             let mut agent =
                 MvpAgent::with_models(gateway, &agent_config, auth_manager, models_manager);
+            if interactive {
+                agent.set_embedded_pager();
+            }
             if let Some(mc) = memory_config {
                 agent.set_memory_config(mc);
             }

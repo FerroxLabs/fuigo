@@ -257,7 +257,7 @@ jobs:
           # also matches `0 passed`, so a filter or feature change that ran nothing
           # would keep this gate green.
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' process-receipts/fluxrouter-cache-bypass.log
-          grep -F 'ci_runs_this_integration_test_and_every_call_site_names_its_gate ... ok' process-receipts/fluxrouter-cache-bypass.log
+          grep -F 'fluxrouter_bound_requests_carry_the_cache_bypass ... ok' process-receipts/fluxrouter-cache-bypass.log
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

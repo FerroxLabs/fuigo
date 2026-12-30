@@ -5388,6 +5388,7 @@ pub struct ModelEntryConfig {
     /// Maximum number of retries for transient API errors (429, 500, 502, etc.)
     /// during a single inference request. Default: 5.
     /// Can also be set via the `FUIGO_MAX_RETRIES` environment variable.
+    /// `FUIGO_MAX_SENDS_PER_STEP` separately caps all sends for one answer, including compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
     /// Total-attempt ceiling for rate-limited requests.

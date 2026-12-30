@@ -1074,13 +1074,13 @@ pub(crate) fn upstream_headers(headers: &HeaderMap) -> fuigo_sampling_types::err
             .and_then(|v| v.to_str().ok())
             .filter(|s| fuigo_sampling_types::error::is_upstream_slug(s))
             .map(str::to_owned),
-        client_hold: fuigo_sampling_types::error::ClientHold {
+        client_hold: Box::new(fuigo_sampling_types::error::ClientHold {
             hold_reason: headers
                 .get("x-flux-hold-reason")
                 .and_then(|v| v.to_str().ok())
                 .and_then(fuigo_sampling_types::error::ClientHold::bounded),
             ..Default::default()
-        },
+        }),
         limit_retry_after_s: headers
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
@@ -1539,8 +1539,7 @@ impl SamplingClient {
             }
             // The guard stays armed through every await and fallible step above: a cancel or error anywhere before this
             // point never sent anything and refunds the slot once. From here the attempt counts as sent.
-            admitted.disarm();
-            crate::request_accounting::dispatched();
+            admitted.dispatch()?;
             // A provider that accepts the connection and never answers would otherwise hang the turn forever.
             // It surfaces as an idle timeout, which the retry ladder resends once on a rebuilt client.
             crate::subscription::within(
@@ -2233,7 +2232,6 @@ impl SamplingClient {
         // Drop it before we send
         request.trace.take();
 
-        tracing::debug!("create_response: {:?}", &request);
         tracing::debug!(
             "endpoint: {:?}",
             fuigo_auth::redact_url(&self.endpoint("responses"))
@@ -2652,7 +2650,6 @@ impl SamplingClient {
         // Drop process-local trace data.
         request.trace.take();
 
-        tracing::debug!("create_message: {:?}", &request.inner);
         tracing::debug!(
             "endpoint: {:?}",
             fuigo_auth::redact_url(&self.endpoint("messages"))
@@ -2883,6 +2880,13 @@ impl SamplingClient {
             MAX_STREAM_BYTES,
         ));
 
+        // Flush the last event without making parse errors in delimited events retryable.
+        let eof = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let eof_in = eof.clone();
+        let byte_stream = byte_stream.chain(futures_util::stream::once(async move {
+            eof_in.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(tokio_util::bytes::Bytes::from_static(b"\n\n"))
+        }));
         let event_stream = byte_stream.eventsource();
         let refusal_gate = self.dispatch_gate.clone();
 
@@ -2926,6 +2930,12 @@ impl SamplingClient {
                             {
                                 Ok(Some(event)) => Some(Some(Ok(event))),
                                 Ok(None) => Some(None),
+                                Err(e)
+                                    if e.is_eof()
+                                        && eof.load(std::sync::atomic::Ordering::Relaxed) =>
+                                {
+                                    None
+                                }
                                 Err(e) => {
                                     crate::request_accounting::observe_error_usage(data.as_bytes());
                                     Some(Some(Err(serde_failure(
@@ -3172,6 +3182,32 @@ impl SamplingClient {
         self.create_message(wrapper).await
     }
 
+    /// [`crate::stream::stream_chat_completions`], with Flux text that ended without a finish reason marked as cut.
+    /// Flux gives every complete answer a finish reason; another endpoint may never send one, so its text stays complete.
+    pub(crate) fn chat_events<'a>(
+        &self,
+        raw: BoxStream<'a, Result<ChatCompletionChunk>>,
+        metadata: Option<ResponseModelMetadata>,
+        request_id: crate::types::RequestId,
+        idle_timeout: std::time::Duration,
+    ) -> impl futures_util::Stream<Item = crate::SamplingEvent> + Send + 'a {
+        let flux = reqwest::Url::parse(&self.base_url).is_ok_and(|url| {
+            fuigo_sampling_types::refusal::is_flux_routed(&url, self.flux_base_url.as_deref())
+        });
+        crate::stream::stream_chat_completions(raw, metadata, request_id, idle_timeout).map(
+            move |mut event| {
+                if flux
+                    && let crate::SamplingEvent::Completed { response, .. } = &mut event
+                    && response.stop_reason.is_none()
+                    && !response.assistant_text().is_empty()
+                {
+                    response.stop_reason = Some(fuigo_sampling_types::StopReason::Length);
+                }
+                event
+            },
+        )
+    }
+
     /// Backend-aware streaming call that collects the full response.
     ///
     /// Honors the request's [`LengthPolicy`](fuigo_sampling_types::LengthPolicy) like the actor path.
@@ -3197,8 +3233,7 @@ impl SamplingClient {
             let result = match self.api_backend() {
                 ApiBackend::ChatCompletions => {
                     let (raw, meta) = self.conversation_stream(request).await?;
-                    let events =
-                        crate::stream::stream_chat_completions(raw, meta, request_id, idle_timeout);
+                    let events = self.chat_events(raw, meta, request_id, idle_timeout);
                     crate::stream::collect_response(events).await
                 }
                 ApiBackend::Responses => {

@@ -10,6 +10,8 @@
 //! `/` enters filter mode (type to search, Escape to exit).
 //! `x` deletes with double-press confirmation (session logs only).
 
+pub(crate) mod review;
+
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -63,6 +65,7 @@ pub enum MemoryModalMode {
 #[derive(Debug, Clone)]
 pub struct MemoryModalState {
     pub window: ModalWindowState,
+    pub(crate) review: Option<review::Review>,
     pub entries: Vec<MemoryFileEntry>,
     pub selected: usize,
     pub scroll_offset: usize,
@@ -91,6 +94,7 @@ impl MemoryModalState {
         let filtered_cache = compute_filtered(&entries, "");
         let mut state = Self {
             window: ModalWindowState::new(),
+            review: None,
             entries,
             selected: 0,
             scroll_offset: 0,
@@ -377,10 +381,26 @@ pub fn render_memory_modal(
     compact: bool,
 ) {
     let theme = Theme::current();
-    let shortcuts = build_shortcuts(&state.mode, state.memory_enabled, state.fullscreen);
+    let shortcuts = if let Some(review) = &state.review {
+        review
+            .choices()
+            .split("   ")
+            .map(|label| Shortcut {
+                label,
+                clickable: false,
+                id: 0,
+            })
+            .collect()
+    } else {
+        build_shortcuts(&state.mode, state.memory_enabled, state.fullscreen)
+    };
 
     let modal_config = ModalWindowConfig {
-        title: "Memory",
+        title: if state.review.is_some() {
+            "Dream review"
+        } else {
+            "Memory"
+        },
         tabs: None,
         shortcuts: &shortcuts,
         sizing: if state.fullscreen {
@@ -421,6 +441,10 @@ pub fn render_memory_modal(
         return;
     }
 
+    if let Some(review) = &mut state.review {
+        review.render(buf, content_area, &theme);
+        return;
+    }
     let show_preview = content_area.width >= SPLIT_MIN_WIDTH;
     let list_width = if show_preview {
         (content_area.width as f64 * LIST_WIDTH_RATIO) as u16
@@ -810,6 +834,9 @@ pub fn handle_memory_mouse(
     column: u16,
     row: u16,
 ) -> InputOutcome {
+    if state.review.is_some() {
+        return InputOutcome::Unchanged;
+    }
     let in_rect = |r: Rect| -> bool {
         r.width > 0
             && r.height > 0
@@ -1038,6 +1065,11 @@ fn build_shortcuts(
                 "t toggle (off)"
             };
             let mut shortcuts = vec![
+                Shortcut {
+                    label: "r review fixes",
+                    clickable: false,
+                    id: 0,
+                },
                 Shortcut {
                     label: "\u{2191}/\u{2193} nav",
                     clickable: false,

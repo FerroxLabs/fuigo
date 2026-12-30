@@ -327,8 +327,13 @@ impl SessionActor {
             return false;
         };
 
+        self.finish_screen(
+            matches!(&result, Ok(ok) if ok.stop_reason == acp::StopReason::Cancelled),
+        )
+        .await;
         let result = result.map(|mut ok| {
             ok.tool_overrides = self.effective_tool_overrides();
+            ok.left_out = self.compaction.left_out.take();
             ok
         });
         let should_flush_reminders = self

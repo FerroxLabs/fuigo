@@ -1,6 +1,6 @@
 //! Port of the Flux refusal classification reference.
 //! Reference action precedence plus request-host scoping at the engine boundary.
-use crate::error::{UpstreamError, is_upstream_slug};
+use crate::error::{ClientHold, UpstreamError, is_upstream_slug};
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,6 @@ pub const FINAL_ORDER: &[(&str, &str)] = &[
     ("cloud_home_stopped", "homeStopped"),
     ("cloud_home_ip_refused", "homeIpRefused"),
     ("cloud_home_unfunded", "homeUnfunded"),
-    ("cloud_home_call_too_large", "callTooLarge"),
     ("provider_silent", "replyEnded"),
     ("reply_time_limit", "replyEnded"),
     ("provider_broke_off", "replyEnded"),
@@ -213,7 +212,13 @@ pub struct Signals {
     pub hold_header: bool,
 }
 /// Known Flux codes that take the ordinary path of their status; known so that they beat a stale header.
-pub const KNOWN: &[&str] = &["media_busy", "recent_stops", "too_many_home_replies"];
+/// `cloud_home_call_too_large` is one: a photo stays in the history, so a final stop would block every later message.
+pub const KNOWN: &[&str] = &[
+    "cloud_home_call_too_large",
+    "media_busy",
+    "recent_stops",
+    "too_many_home_replies",
+];
 /// Names that decide only from Flux's code field. A Flux that sends no code may still put one in the old `error`
 /// field or the header; that refusal keeps the handling of its status.
 const CODE_ONLY: &[&str] = &[
@@ -670,9 +675,16 @@ pub fn fuigo_upstream(status: u16, headers: &Value, body: &Value) -> UpstreamErr
     UpstreamError {
         flux_routed: true,
         classification: None,
-        client_hold: crate::error::ClientHold {
-            code: named.clone(),
-            ..Default::default()
+        client_hold: {
+            let hold = ClientHold {
+                code: named.clone(),
+                ..Default::default()
+            };
+            Box::new(if ClientHold::has_limit_fields(status) {
+                hold.with_limit_fields(body)
+            } else {
+                hold
+            })
         },
         codes: all_codes,
         http_status: Some(status),

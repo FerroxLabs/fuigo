@@ -1,5 +1,4 @@
-//! A prompt that FluxRouter refuses with an over-cap 402 tells a client that asked for it why, in the `session/prompt`
-//! error: `data.response_headers` {"x-flux-hold-reason"} and `data.body` {"provider_specific_fields": {code, resets_at}}.
+//! Opted-in clients get the hold header and provider fields in the `session/prompt` error.
 //! A client that did not ask (`fuigo/overCapData` on `initialize`) gets the error data it got before.
 //!
 //! Against the REAL binary over stdio, with the mock as the configured router.
@@ -20,9 +19,7 @@ async fn call(client: &mut RawStdioClient, method: &str, params: Value) -> Value
         .await
 }
 
-/// The `session/prompt` reply of an agent whose one model request is answered with an over-cap 402, and the number of
-/// model requests it made.
-async fn prompt_error(client_capabilities: Value) -> (Value, usize) {
+async fn prompt_error(client_capabilities: Value, response: ScriptedResponse) -> (Value, usize) {
     let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new(MODEL)])
         .await
         .unwrap();
@@ -57,14 +54,7 @@ async fn prompt_error(client_capabilities: Value) -> (Value, usize) {
     let refusal = server.expect_response(
         "over-cap",
         InferenceRequestMatcher::foreground(InferenceEndpoint::ChatCompletions),
-        ScriptedResponse {
-            status: 402,
-            headers: vec![("X-Flux-Hold-Reason".into(), "monthly_cap".into())],
-            body: ScriptedBody::Json(json!({"error": {
-                "message": "router text",
-                "provider_specific_fields": {"code": "monthly_cap", "resets_at": "2027-01-01T00:00:00Z"}
-            }})),
-        },
+        response,
     );
     let reply = call(
         &mut client,
@@ -82,9 +72,80 @@ async fn prompt_error(client_capabilities: Value) -> (Value, usize) {
 }
 
 #[tokio::test]
+async fn rate_limited_prompt_keeps_the_providers_reason_and_timing() {
+    let response = ScriptedResponse {
+        status: 429,
+        headers: vec![("x-should-retry".into(), "false".into())],
+        body: ScriptedBody::Json(json!({"error": {
+            "message": "Earlier calls are still being settled.",
+            "type": "rate_limit_error",
+            "code": "cloud_home_busy",
+            "provider_specific_fields": {
+                "error": "cloud_home_busy",
+                "reason": "example_reason",
+                "retry_after_seconds": 120,
+                "available_at": "2026-12-29T18:38:00.000Z"
+            }
+        }})),
+    };
+    let (reply, requests) =
+        prompt_error(json!({"_meta": {"fuigo/overCapData": true}}), response).await;
+    assert_eq!(requests, 1);
+    assert_eq!(reply["error"]["code"], -32003);
+    let data = &reply["error"]["data"];
+    assert_eq!(data["upstream"]["http_status"], 429);
+    assert!(data["upstream"].get("retry_after_s").is_none());
+    assert!(data.get("response_headers").is_none());
+    assert_eq!(
+        data["body"],
+        json!({"provider_specific_fields": {
+            "code": "cloud_home_busy",
+            "reason": "example_reason",
+            "retry_after_seconds": 120,
+            "available_at": "2026-12-29T18:38:00.000Z"
+        }})
+    );
+}
+
+#[tokio::test]
+async fn a_daily_limit_403_is_sent_once_and_says_when_it_ends() {
+    let response = || ScriptedResponse {
+        status: 403,
+        headers: vec![],
+        body: ScriptedBody::Json(json!({"error": {
+            "message": "Daily limit reached.", "type": "limit", "code": "daily_limit",
+            "retry_after": 1, "available_at": "2027-01-06T00:00:00Z"
+        }})),
+    };
+    let (opted, opted_requests) =
+        prompt_error(json!({"_meta": {"fuigo/overCapData": true}}), response()).await;
+    let (plain, plain_requests) = prompt_error(json!({}), response()).await;
+    assert_eq!((opted_requests, plain_requests), (1, 1));
+    let data = &opted["error"]["data"];
+    assert_eq!(data["upstream"]["http_status"], 403, "{opted}");
+    assert_eq!(
+        data["body"],
+        json!({"provider_specific_fields": {
+            "code": "daily_limit", "retry_after_seconds": 1, "available_at": "2027-01-06T00:00:00Z"
+        }}),
+        "{opted}"
+    );
+    assert!(plain["error"]["data"].get("body").is_none(), "{plain}");
+}
+
+#[tokio::test]
 async fn an_over_cap_prompt_error_carries_the_hold_only_for_a_client_that_asked() {
-    let (opted, opted_requests) = prompt_error(json!({"_meta": {"fuigo/overCapData": true}})).await;
-    let (plain, plain_requests) = prompt_error(json!({})).await;
+    let response = || ScriptedResponse {
+        status: 402,
+        headers: vec![("X-Flux-Hold-Reason".into(), "monthly_cap".into())],
+        body: ScriptedBody::Json(json!({"error": {
+            "message": "router text",
+            "provider_specific_fields": {"code": "monthly_cap", "resets_at": "2027-01-01T00:00:00Z"}
+        }})),
+    };
+    let (opted, opted_requests) =
+        prompt_error(json!({"_meta": {"fuigo/overCapData": true}}), response()).await;
+    let (plain, plain_requests) = prompt_error(json!({}), response()).await;
 
     // A router stop: the 402 is not retried.
     assert_eq!((opted_requests, plain_requests), (1, 1));

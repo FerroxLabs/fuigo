@@ -45,6 +45,10 @@ ACP clients can set `"_meta": { "yoloMode": true }` on `session/new`. See [Agent
 
 **Interactive TUI:** `Shift+Tab` / `Ctrl+O`, `/always-approve` or `/auto`, or `/settings` ([shortcuts](03-keyboard-shortcuts.md), [commands](04-slash-commands.md)).
 
+On reconnect, Fuigo waits for the session to confirm its approval mode and requires Ask before sending queued prompts if the modes differ or remain unknown. A waiting permission question still needs your answer, even if another tab fails to reload.
+
+If a waiting window takes over a session without reloading it, approvals switch to Ask for that session. A mode change rejected during the handoff leaves your saved default alone.
+
 If Fuigo can’t write a less restrictive mode to `config.toml`, it warns you and keeps the mode for this session only, so `/new` still uses the previous default.
 
 **CLI:**

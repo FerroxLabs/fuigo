@@ -81,6 +81,8 @@ tikv-jemalloc-sys = { workspace = true, optional = true }
 tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["stats", "use_std"] }
 
 [dev-dependencies]
+# The process tests can start a recovery wait or scheduled task partway through its interval.
+fuigo-shell = { workspace = true, features = ["test-support"] }
 serial_test = { workspace = true }
 # `registered_parent_death_hook`, so a test can observe that the real agent
 # entrypoint registered this binary's parent-death hook. Dev-only: the

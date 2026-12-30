@@ -501,6 +501,7 @@ pub const PAGER_COMMAND_KEYS: &[&str] = &[
     "cloud",
     "compact",
     "compact-mode",
+    "computer",
     "config",
     "config-agents",
     "context",

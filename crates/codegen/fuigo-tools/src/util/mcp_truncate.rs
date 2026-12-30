@@ -137,6 +137,8 @@ impl McpDumpKind {
     }
 }
 
+pub const SCREEN_PHOTOS: &str = "images/screen";
+
 /// Resolved settings for truncating one MCP payload (inline limit, dump dir,
 /// shell tool name, call id). Build with [`McpTruncateContext::from_resources`].
 pub struct McpTruncateContext {
@@ -153,7 +155,7 @@ pub struct McpTruncateContext {
 }
 
 impl McpTruncateContext {
-    pub(crate) async fn from_resources(
+    pub async fn from_resources(
         resources: &crate::types::resources::SharedResources,
         call_id: &str,
         tool_key: &str,
@@ -228,7 +230,12 @@ async fn save_dump(
 /// Truncate `text` in place when over the limit, dumping the full payload to
 /// the session `mcp/` dir (when available) with a pointer appended. `images` is how many were extracted from
 /// `text`: placeholders the cut removed are put back, since the pager counts them to find the saved previews.
-async fn truncate_mcp_text(text: &mut String, images: usize, trunc_ctx: &McpTruncateContext) {
+async fn truncate_mcp_text(
+    text: &mut String,
+    images: usize,
+    trunc_ctx: &McpTruncateContext,
+    screen: bool,
+) {
     if text.len() <= trunc_ctx.max_output_bytes {
         return;
     }
@@ -237,7 +244,7 @@ async fn truncate_mcp_text(text: &mut String, images: usize, trunc_ctx: &McpTrun
     let kind = McpDumpKind::classify(text.as_str());
 
     let stem = sanitized_stem(&trunc_ctx.call_id);
-    let file_hint = if let Some(folder) = &trunc_ctx.session_folder {
+    let file_hint = if let Some(folder) = trunc_ctx.session_folder.as_ref().filter(|_| !screen) {
         // The full MCP output is session content: `<session>/mcp/` 0700 and the dump 0600 (P150, S14).
         let bytes = text.as_bytes().to_vec();
         let written = if let Some(writer) = &trunc_ctx.session_writer {
@@ -304,8 +311,10 @@ pub async fn truncate_tool_output(
                 MCPOutputDetails::OkayOutput(t) | MCPOutputDetails::Error(t) => std::mem::take(t),
             };
             let ExtractionResult { mut text, images } = extract_base64_images(raw);
-            save_preview_images(&images, trunc_ctx).await;
-            truncate_mcp_text(&mut text, images.len(), trunc_ctx).await;
+            let screen = mcp.screen_content;
+            let dir = if screen { SCREEN_PHOTOS } else { "images" };
+            save_preview_images(&images, trunc_ctx, dir).await;
+            truncate_mcp_text(&mut text, images.len(), trunc_ctx, screen).await;
             mcp.extracted_images = images;
             match mcp.output_mut() {
                 MCPOutputDetails::OkayOutput(t) | MCPOutputDetails::Error(t) => {
@@ -314,7 +323,7 @@ pub async fn truncate_tool_output(
             }
         }
         ToolOutput::Text(text_out) => {
-            truncate_mcp_text(&mut text_out.text, 0, trunc_ctx).await;
+            truncate_mcp_text(&mut text_out.text, 0, trunc_ctx, false).await;
         }
         _ => {}
     }
@@ -406,6 +415,7 @@ async fn bounded_blocking<T: Send + 'static>(
 /// on session close if a process ever serves very many sessions.
 fn preview_writer(
     folder: &std::path::Path,
+    dir: &'static str,
 ) -> crate::implementations::fuigo_build::storage::SessionFileWriter {
     use crate::implementations::fuigo_build::storage::SessionFileWriter;
     static WRITERS: std::sync::LazyLock<
@@ -413,8 +423,8 @@ fn preview_writer(
     > = std::sync::LazyLock::new(Default::default);
     WRITERS
         .lock()
-        .entry(folder.to_path_buf())
-        .or_insert_with(|| SessionFileWriter::new("images", "png"))
+        .entry(folder.join(dir))
+        .or_insert_with(|| SessionFileWriter::new(dir, "png"))
         .clone()
 }
 
@@ -423,6 +433,7 @@ fn preview_writer(
 async fn save_preview_images(
     images: &[crate::util::base64_images::ExtractedImage],
     ctx: &McpTruncateContext,
+    dir: &'static str,
 ) {
     if !ctx.inline_previews {
         return;
@@ -434,7 +445,7 @@ async fn save_preview_images(
         if left.is_zero() {
             break;
         }
-        save_preview_image(image, index, left, ctx).await;
+        save_preview_image(image, index, left, ctx, dir).await;
     }
 }
 
@@ -449,6 +460,7 @@ async fn save_preview_image(
     index: usize,
     decode_deadline: std::time::Duration,
     ctx: &McpTruncateContext,
+    dir: &'static str,
 ) -> Option<PathBuf> {
     use crate::implementations::fuigo_build::storage::SessionFiles;
     use base64::Engine as _;
@@ -467,7 +479,7 @@ async fn save_preview_image(
     if png.len() > PREVIEW_MAX_PNG_BYTES {
         return None;
     }
-    match preview_writer(&folder)
+    match preview_writer(&folder, dir)
         .save_named(&files, &mcp_preview_file_name_at(&ctx.call_id, index), &png)
         .await
     {
@@ -573,6 +585,23 @@ mod tests {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD.encode(noise_png());
         format!("data:image/png;base64,{b64}")
+    }
+
+    #[tokio::test]
+    async fn screen_previews_stay_with_photos_and_long_titles_are_not_dumped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_folder(dir.path().to_owned(), 100);
+        let mut output = crate::types::output::MCPOutput::okay_output(
+            "computer".into(),
+            "screen".into(),
+            format!("{}\n{}", "window".repeat(100), png_data_uri()),
+        );
+        output.screen_content = true;
+        truncate_tool_output(ToolOutput::MCP(output), &cfg).await;
+        assert!(!dir.path().join("mcp").exists());
+        assert!(!preview_path(&cfg).exists());
+        let photos = dir.path().join(SCREEN_PHOTOS);
+        assert!(photos.join(mcp_preview_file_name(&cfg.call_id)).is_file());
     }
 
     #[tokio::test]
@@ -809,11 +838,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
         let files = SessionFiles::new(dir.path().to_path_buf(), cfg.session_writer.clone());
-        let (a, b) = (preview_writer(dir.path()), preview_writer(dir.path()));
+        let (a, b) = (
+            preview_writer(dir.path(), "images"),
+            preview_writer(dir.path(), "images"),
+        );
         a.save_named(&files, "x.mcp.png", b"1234").await.unwrap();
         assert_eq!(b.bytes_counted(), 4, "one count per session folder");
         let other = tempfile::tempdir().unwrap();
-        assert_eq!(preview_writer(other.path()).bytes_counted(), 0);
+        assert_eq!(preview_writer(other.path(), "images").bytes_counted(), 0);
     }
 
     /// A second save under one call id replaces the file.
@@ -1303,14 +1335,14 @@ mod tests {
         let mut ctx = cfg_with_folder(folder.clone(), 16);
         ctx.session_writer = Some(writer.clone());
         let mut text = "x".repeat(64);
-        truncate_mcp_text(&mut text, 0, &ctx).await;
+        truncate_mcp_text(&mut text, 0, &ctx, false).await;
         assert!(text.contains("Full output written to"), "{text}");
         let dumps: Vec<_> = std::fs::read_dir(folder.join("mcp")).unwrap().collect();
         assert_eq!(dumps.len(), 1);
 
         writer.delete_tree().await.unwrap();
         let mut late = "y".repeat(64);
-        truncate_mcp_text(&mut late, 0, &ctx).await;
+        truncate_mcp_text(&mut late, 0, &ctx, false).await;
         assert!(!late.contains("Full output written to"), "{late}");
         assert!(
             !folder.exists(),
@@ -1328,7 +1360,7 @@ mod tests {
         for c in ["a", "b", "c"] {
             let full = c.repeat(64);
             let mut text = full.clone();
-            truncate_mcp_text(&mut text, 0, &ctx).await;
+            truncate_mcp_text(&mut text, 0, &ctx, false).await;
             results.push((full, text));
         }
         for (full, text) in results {
@@ -1350,7 +1382,7 @@ mod tests {
         let mut ctx = cfg_with_folder(folder.clone(), 16);
         ctx.session_writer = None;
         let mut text = "x".repeat(64);
-        truncate_mcp_text(&mut text, 0, &ctx).await;
+        truncate_mcp_text(&mut text, 0, &ctx, false).await;
         assert!(text.contains("[MCP output truncated:"), "{text}");
         assert!(!text.contains("Full output written to"), "{text}");
         assert!(

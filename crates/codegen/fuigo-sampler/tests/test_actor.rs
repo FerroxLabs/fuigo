@@ -2890,13 +2890,11 @@ async fn think_only_wall_cap_chain() {
         if terminal {
             break;
         }
-        if resend {
-            // Move the clock during the resend wait, while no request is in flight: 60 s, 60 s, then 70 s
-            let step = if retrying_events(&events).len() < 3 {
-                60
-            } else {
-                70
-            };
+        let resends = retrying_events(&events).len();
+        // The third jump passes the 180 s window. The nudged resend after it gets none: its request may already be in
+        // flight, and a jump would run into the 30 s idle limit.
+        if resend && resends <= 3 {
+            let step = if resends < 3 { 60 } else { 70 };
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(step)).await;
             tokio::time::resume();
@@ -3453,4 +3451,64 @@ async fn earlier_sends_of_the_same_model_call_count_against_the_budget() {
             "prior_sends={prior_sends}"
         );
     }
+}
+
+#[tokio::test]
+async fn step_limit_stops_think_only_even_when_the_extra_nudge_is_due() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _limit = fuigo_test_support::EnvGuard::set("FUIGO_MAX_SENDS_PER_STEP", "2");
+    // Repeating the very same reasoning twice triggers the stuck-model nudge.
+    let (server, seen) = scripted_chat_server(think_only_chain(1)).await;
+    let (events, seen) = think_only_run(server, seen).await;
+    assert_each_resend_carries_one_nudge(&seen, 2);
+    assert_eq!(retrying_events(&events).len(), 1);
+    let Some(SamplingEvent::Failed { error, .. }) = events.last() else {
+        panic!("think-only must be terminal");
+    };
+    assert!(error.message.contains("think-only"));
+    assert_eq!(
+        error.empty_response_context.as_ref().unwrap().attempts,
+        Some(2)
+    );
+}
+
+#[tokio::test]
+async fn step_limit_cancellation_during_a_wait_prevents_the_funded_resend() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _limit = fuigo_test_support::EnvGuard::set("FUIGO_MAX_SENDS_PER_STEP", "2");
+    let (server, seen) = scripted_chat_server(think_only_chain(1)).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = SamplerActor::spawn(
+        think_only_config(server.base_url()),
+        RetryPolicy::default(),
+        tx,
+    );
+    let mut pending =
+        Box::pin(handle.submit_and_collect(RequestId::from("step-cancel"), user_request("review")));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                _ = &mut pending => panic!("expected a retry wait"),
+                event = rx.recv() => match event.unwrap() {
+                    SamplingEvent::Retrying { .. } => break,
+                    _ => continue,
+                },
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(pending);
+    let events = drain_until_terminal(&mut rx, Duration::from_secs(5)).await;
+    assert!(
+        matches!(events.last(), Some(SamplingEvent::Failed { error, .. })
+        if error.kind == SamplingErrorKind::Cancelled)
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    server.shutdown();
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }

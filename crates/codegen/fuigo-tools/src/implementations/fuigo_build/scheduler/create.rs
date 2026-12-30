@@ -300,6 +300,12 @@ impl fuigo_tool_runtime::Tool for SchedulerCreateTool {
             input.fire_immediately,
         );
         task.foreground = input.foreground.unwrap_or(false);
+        #[cfg(feature = "test-support")]
+        if let Ok(age) = std::env::var("FUIGO_TEST_SCHEDULE_AGE_SECS")
+            && let Ok(seconds) = age.parse::<u8>()
+        {
+            task.created_at -= chrono::Duration::seconds(i64::from(seconds));
+        }
 
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let (created, warnings) = send_and_wait(

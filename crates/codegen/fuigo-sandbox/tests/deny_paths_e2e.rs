@@ -238,6 +238,8 @@ fn subprocess_entry() {
     }
     match scenario.as_str() {
         "block_deny" => subprocess_block_deny(workspace),
+        #[cfg(target_os = "linux")]
+        "large_deny" => subprocess_large_deny(workspace),
         "hook_write_deny" => subprocess_hook_write_deny(workspace, false),
         "hook_write_deny_first_run" => subprocess_hook_write_deny(workspace, true),
         #[cfg(target_os = "linux")]
@@ -1076,6 +1078,87 @@ fn deny_exact_paths_block_read_write_rename() {
         &["readable.txt"],
         &[],
     );
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn overlapping_denies_keep_the_directory_sealed_and_its_neighbor_readable() {
+    run_deny_case(
+        "overlap",
+        "overlap",
+        &["sealed", "sealed/note", "sealed/*"],
+        &["sealed/note", "sealed/other"],
+        &["sealed-extra/note"],
+        &[],
+    );
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn large_deny_keeps_later_glob_matches_writable_only_outside_denied_folders() {
+    if skip_if_enforcement_unavailable() {
+        return;
+    }
+    let (home, fuigo, ws, _ch, _cg, _cw) = fixture_homes("large-deny");
+    fs::write(
+        fuigo.join("sandbox.toml"),
+        "[profiles.private]\nextends = \"workspace\"\ndeny = [\"**/*.private\", \"many/0.private\"]\n",
+    )
+    .unwrap();
+    for folder in ["many", "sealed.private"] {
+        fs::create_dir(ws.join(folder)).unwrap();
+        for i in 0..1600 {
+            fs::write(ws.join(format!("{folder}/{i}.private")), MARKER).unwrap();
+        }
+    }
+    fs::create_dir(ws.join("mixed")).unwrap();
+    fs::write(ws.join("mixed/item.private"), MARKER).unwrap();
+    fs::write(ws.join("mixed/allowed"), "visible").unwrap();
+    fs::write(ws.join("target"), MARKER).unwrap();
+    std::os::unix::fs::symlink("../target", ws.join("mixed/link.private")).unwrap();
+    let (status, stderr) = run_hook_write_deny_scenario(&home, &fuigo, &ws, "large_deny");
+    assert!(status.success(), "{status}\n{stderr}");
+    assert_eq!(
+        fs::read_to_string(ws.join("mixed/allowed")).unwrap(),
+        "edited"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("many/0.private")).unwrap(),
+        MARKER
+    );
+}
+#[cfg(target_os = "linux")]
+fn subprocess_large_deny(ws: &Path) {
+    let profile = fuigo_sandbox::ProfileName::Custom("private".into());
+    subprocess_profile_and_bwrap_reexec(&profile, ws);
+    fuigo_sandbox::verify_read_deny_enforced(&profile, ws).unwrap();
+    let mut sandbox = fuigo_sandbox::SandboxManager::new(profile, ws);
+    sandbox.apply(ws).unwrap();
+    assert!(sandbox.is_applied());
+    for folder in ["many", "sealed.private"] {
+        for i in 0..1600 {
+            let path = ws.join(format!("{folder}/{i}.private"));
+            assert!(fs::read(&path).is_err(), "read {}", path.display());
+            assert!(
+                fs::write(&path, "changed").is_err(),
+                "wrote {}",
+                path.display()
+            );
+        }
+    }
+    assert!(fuigo_sandbox::file_tool_refusal(&ws.join("many/0.private"), false).is_some());
+    assert!(fs::rename(ws.join("many/0.private"), ws.join("moved")).is_err());
+    assert!(fs::read(ws.join("mixed/link.private")).is_err());
+    assert!(fs::write(ws.join("target"), "changed").is_err());
+    assert!(fs::read(ws.join("mixed/item.private")).is_err());
+    assert!(fs::write(ws.join("mixed/item.private"), "changed").is_err());
+    assert_eq!(
+        fs::read_to_string(ws.join("mixed/allowed")).unwrap(),
+        "visible"
+    );
+    fs::write(ws.join("mixed/allowed"), "edited").unwrap();
+    assert_write_denied("later child", &ws.join("sealed.private/later"));
+    let later = ws.join("many/later.private");
+    fs::write(&later, "later").unwrap();
+    assert_eq!(fs::read_to_string(later).unwrap(), "later");
 }
 #[test]
 fn deny_dot_prefixed_paths_block_read_write_rename() {

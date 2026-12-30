@@ -307,6 +307,9 @@ fn add_directory_to_tar<W: std::io::Write>(
         let name_str = name.to_string_lossy();
         let archive_path = format!("{prefix}/{name_str}");
 
+        if path.is_symlink() || fuigo_shell::session::persistence::is_screen_photo_dir(&path) {
+            continue;
+        }
         if path.is_dir() {
             count += add_directory_to_tar(archive, &path, &archive_path)?;
         } else if path.is_file() {
@@ -1010,6 +1013,21 @@ mod p149_export_scrub {
             out.push((name, data));
         }
         out
+    }
+
+    #[test]
+    fn trace_excludes_screen_photos_and_links_to_them() {
+        let session = tempfile::tempdir().unwrap();
+        let photos = session.path().join("images/screen");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::write(photos.join("page.png"), b"picture").unwrap();
+        std::fs::write(session.path().join("chat.jsonl"), b"chat").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&photos, session.path().join("alias")).unwrap();
+        let archive = build_session_tar(session.path(), "sid", &AgentConfig::default()).unwrap();
+        let files = unpacked(&archive);
+        assert!(files.iter().any(|(name, _)| name.ends_with("chat.jsonl")));
+        assert!(!files.iter().any(|(name, _)| name.ends_with("page.png")));
     }
 
     /// P149 (S14/K16, live lane C2 D2): `fuigo trace <sid>` packed the session's files as written, so the uploaded

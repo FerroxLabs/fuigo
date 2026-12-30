@@ -743,7 +743,8 @@ pub(super) async fn run_session(
         None => tokio::time::sleep(std::time::Duration::MAX),
     };
     tokio::pin!(idle_flush_sleep);
-    let mut startup_dream_pending = session.memory.dream_config.enabled;
+    let dream = session.memory.dream_config;
+    let mut startup_dream_pending = dream.enabled || dream.pager_auto_default;
     let dream_check_sleep = tokio::time::sleep(if startup_dream_pending {
         startup_dream_delay(
             std::env::var("FUIGO_MEMORY_DREAM_STARTUP_SECS")
@@ -768,6 +769,14 @@ pub(super) async fn run_session(
     // A session that spawns, resumes or loads in a mode other than its stored one stores it before
     // the first command, so the marker never lags the mode the session runs in.
     session.set_permission_mode(None).await;
+    if session.local_screen().is_some() {
+        if cfg!(all(windows, target_arch = "aarch64")) {
+            session.tell_config_notice("Only desktop control is available on Windows ARM.".into());
+        } else if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            session
+                .tell_config_notice("Wayland can restrict window access and desktop input.".into());
+        }
+    }
     // The as-you-type suggestion in flight: a newer one replaces it.
     let mut ai_suggest: Option<tokio::task::JoinHandle<()>> = None;
     // How many older images the last request left out; every request reports its own count, the user hears of a rise.
@@ -808,6 +817,7 @@ pub(super) async fn run_session(
                 }
                 // Dream check timer: periodically run dream consolidation
                 _ = &mut dream_check_sleep, if (startup_dream_pending || session.dream_check_timeout.is_some())
+                    && (dream.enabled || (dream.pager_auto_default && session.pager_dream()))
                     && session.memory.is_enabled() => {
                     tracing::debug!(target: fuigo_telemetry::memory_log::TARGET,
                         "MEMORY_DREAM_CHECK: timer fired");
@@ -897,6 +907,7 @@ pub(super) async fn run_session(
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
                         session.hook_watch.borrow_mut().stop();
+                        session.finish_screen(true).await;
                         // ── session_end (channel-closed path) ────────
                         // Queued reports first, so an earlier turn's report precedes the session-end `Stop`
                         // Hooks fire BEFORE memory auto-save
@@ -1052,6 +1063,11 @@ pub(super) async fn run_session(
                                     traceparent,
                                 })
                                 .await;
+                            if !cancel_for_send_now && session.screen.as_ref().is_some_and(|s| s.busy())
+                                && crate::util::config::follow_up_steer_enabled().await
+                            {
+                                session.promote_queued_as_interjections().await;
+                            }
                             // P189: an implicit unpark (this prompt arrived on a parked session) kept the session from
                             // starting its own turns until the prompt was queued; it is queued now, ahead of any deferred wake.
                             crate::session::quiesce::finish_unpark_on_prompt(session.session_info.id.0.as_ref(), &unpark_prompt_id);
@@ -1149,6 +1165,7 @@ pub(super) async fn run_session(
                                 // Update signals so primaryModelId and modelsUsed reflect the override, not the agent default (e.g. "grok-4.5").
                                 // set_primary_model also adds to models_used.
                                 session.signals_handle().set_primary_model(&model_name);
+                                session.invalidate_model_state();
                                 cfg.model = model_name.clone();
                                 session.compaction.density.take();
                                 // The lifetime belongs to the model entry, not to the session.
@@ -1173,8 +1190,6 @@ pub(super) async fn run_session(
                                         client_version: existing.client_version,
                                     });
                                 }
-                                // Credentials changed under a possibly-unchanged model id.
-                                session.invalidate_model_auth_memo();
                             }
                         }
                         SessionCommand::ReplaceApiKey { old, new } => {
@@ -1186,7 +1201,7 @@ pub(super) async fn run_session(
                             {
                                 credentials.api_key = Some(new);
                                 session.chat_state_handle.update_credentials(credentials);
-                                session.invalidate_model_auth_memo();
+                                session.invalidate_model_state();
                             }
                         }
                         SessionCommand::GetCurrentModel { responds_to } => {
@@ -1598,8 +1613,7 @@ pub(super) async fn run_session(
                                 session.apply_auto_mode(mode == "auto").await;
                             }
                         }
-                        SessionCommand::StorePermissionModeFromCli { yolo, auto } => {
-                            // The flag's mode runs (each apply reports the actual state), then is stored.
+                        SessionCommand::StorePermissionMode { yolo, auto } => {
                             session.apply_yolo_mode(yolo).await;
                             session.apply_auto_mode(auto).await;
                             session.set_permission_mode(Some(PermissionModeChange::FromCli)).await;
@@ -1860,6 +1874,9 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::SetClientMcpSeed { seed } => {
                             session.set_client_mcp_seed(seed);
+                            if session.screen.is_some() && session.host_controls_screen() {
+                                session.finish_screen(true).await;
+                            }
                         }
                         SessionCommand::FolderTrustChanged => {
                             session.follow_folder_trust().await;
@@ -2544,8 +2561,9 @@ pub(super) async fn run_session(
                                 let mut respond_to = respond_to;
                                 // The requester went away (`fuigo/btw/cancel`, or a dropped connection): stop the model call
                                 let result = tokio::select! {
-                                    result = s.handle_side_question(&question, images) => result,
+                                    biased;
                                     () = respond_to.closed() => return,
+                                    result = s.handle_side_question(&question, images) => result,
                                 };
                                 let _ = respond_to.send(result);
                             });
@@ -2620,7 +2638,7 @@ pub(super) async fn run_session(
                                 .and_then(|g| g.clone())
                                 .is_some();
                             if turn_running {
-                                session.pending_interjections.push(PendingInterjection {
+                                session.buffer_interjection(PendingInterjection {
                                     text,
                                     attachments: images,
                                     ..Default::default()
@@ -2796,6 +2814,7 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::Shutdown(kind) => {
                             session.hook_watch.borrow_mut().stop();
+                            session.finish_screen(true).await;
                             // A running idle compaction stops here and none starts later; nothing waits for it
                             session.close_idle_compaction();
                             let end_timer = session_end::SessionEndTimer::new_shared();
@@ -2869,6 +2888,7 @@ pub(super) async fn run_session(
                     }) = maybe_completion
                     else {
                         session.hook_watch.borrow_mut().stop();
+                        session.finish_screen(true).await;
                         // Completion channel closed: full feedback teardown so the final signal sync and upload drain still run
                         // Cancel alone does not force-sync; shutdown owns that
                         // No session-end hooks here, but the flush still precedes `shutdown_workflows`, which makes a queued report's entry durable

@@ -319,6 +319,8 @@ struct ClientState {
     /// This client set `fuigo/overCapData` on its own `initialize`: only then do its error responses keep the over-cap
     /// facts the agent adds for every client.
     over_cap_data: bool,
+    /// Successful viewer loads whose pager defaults take effect only on promotion.
+    pager_dream_sessions: HashSet<String>,
 }
 #[derive(Debug, Clone)]
 pub struct LeaderServerMetadata {
@@ -1233,13 +1235,19 @@ fn strip_over_cap_response(json: &mut serde_json::Value) -> bool {
 /// line without them is passed on as the same bytes. Nor is it sent partial costs.
 pub(crate) fn strip_over_cap_line_for_relay(line: String) -> String {
     let line = crate::extensions::notification::fit_partial_cost(&line, false).unwrap_or(line);
-    if !(line.contains("\"response_headers\"") || line.contains("\"provider_specific_fields\"")) {
+    if !(line.contains("fuigo/screen")
+        || line.contains("\"response_headers\"")
+        || line.contains("\"provider_specific_fields\""))
+    {
         return line;
     }
     let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&line) else {
         return line;
     };
-    if strip_over_cap_response(&mut json) {
+    let screen = json
+        .get_mut("params")
+        .is_some_and(fuigo_acp_lib::withhold_screen);
+    if strip_over_cap_response(&mut json) || screen {
         json.to_string()
     } else {
         line
@@ -1511,7 +1519,7 @@ pub(crate) fn stamp_inbound_client_identity(
     client_id: ClientId,
 ) -> bool {
     let mut mutated = strip_client_supplied_connection_id(json);
-    mutated |= stamp_connection_id_into_initialize(json, client_id);
+    mutated |= stamp_display_connection_id(json, client_id);
     mutated |= stamp_connection_id_into_session_request(json, client_id);
     mutated |= stamp_connection_id_into_session_change(json, client_id);
     mutated |= inject_client_identity_into_yolo_notification(json, client_type, client_id);
@@ -1565,7 +1573,7 @@ pub(crate) fn stamp_relay_connection_identity_with(
         if take_reconnect_token(json).is_some() {
             changed = true;
         }
-        changed |= stamp_connection_id_into_initialize(json, ClientId(RELAY_CONNECTION_ID));
+        changed |= stamp_display_connection_id(json, ClientId(RELAY_CONNECTION_ID));
         if stamp_connection_id_into_session_request(json, ClientId(RELAY_CONNECTION_ID)) {
             // The replay-unicast target is a leader client slot; a relay has none.
             if let Some(meta) = json
@@ -1748,6 +1756,7 @@ pub(crate) fn stamp_owner_authority(
         }
     }
     if owned_list {
+        params.remove(crate::session::memory::PAGER_DREAM_META);
         params.insert(
             LEADER_OWNED_SESSIONS_KEY.to_string(),
             serde_json::json!(board.owned_sessions(who)),
@@ -1799,10 +1808,12 @@ fn stamp_connection_id_into_session_request(
     );
     true
 }
-/// Stamp the leader-minted connection id into an `initialize` request's `_meta`, in place, so the agent knows which
-/// connection its `fuigo/postTurnDisplay` belongs to. Returns `true` when `json` was mutated.
-fn stamp_connection_id_into_initialize(json: &mut serde_json::Value, client_id: ClientId) -> bool {
-    if json.get("method").and_then(|m| m.as_str()) != Some(AGENT_METHOD_NAMES.initialize) {
+/// Bind display declarations and visibility changes to the sending connection.
+fn stamp_display_connection_id(json: &mut serde_json::Value, client_id: ClientId) -> bool {
+    let method = json.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    if method != AGENT_METHOD_NAMES.initialize
+        && method.strip_prefix('_').unwrap_or(method) != crate::session::user_echo::SUMMARY_VIEWS
+    {
         return false;
     }
     let Some(meta) = json
@@ -2012,6 +2023,7 @@ enum DriverReqKind {
     Attach {
         session_id: String,
         foreign: bool,
+        pager_dream: bool,
         claim: Option<super::drivers::Claim>,
     },
     /// The owner (or anyone, for an unowned session) closed or deleted the session: once that succeeds nobody owns it.
@@ -2230,6 +2242,7 @@ fn insert_reconnect_token(json: &mut serde_json::Value, token: &str) {
 }
 /// Act on what the ownership board decided on its own (a grace window or relay lease ended, the relay dropped).
 fn apply_board_events(
+    acp_tx: &AcpSink,
     board: &super::drivers::OwnerBoard,
     session_driver: &mut HashMap<String, ClientId>,
     held: &mut HashMap<String, std::collections::VecDeque<Arc<str>>>,
@@ -2243,11 +2256,31 @@ fn apply_board_events(
                 client,
                 token,
             } => {
-                // The first queued claimant owns now: it is handed its reconnect token (so a blip does not cost it the
-                // session), then gets what was held for the owner.
+                // A queued viewer gets no load response with the live mode. Tighten before it can answer or prompt.
+                let mut ask = serde_json::json!({
+                    "jsonrpc": "2.0", "method": "_fuigo/yolo_mode_changed",
+                    "params": { "sessionId": session_id, "yolo_mode": false, "auto_mode": false, "permission_mode": "ask" },
+                });
+                stamp_owner_authority(&mut ask, super::drivers::Claimer::Client(client), board);
+                ask["params"][super::protocol::LEADER_CONNECTION_ID_KEY] =
+                    serde_json::json!(client.0);
+                ask["params"][crate::session::memory::PAGER_DREAM_META] = serde_json::json!(
+                    clients
+                        .get(&client)
+                        .is_some_and(|c| c.pager_dream_sessions.contains(&session_id))
+                );
+                if acp_tx.send_always(ask.to_string()).is_err() {
+                    warn!("Could not send the approval mode to the session during handoff");
+                }
                 session_driver.insert(session_id.clone(), client);
                 debug!(client_id = client.0, session_id = %session_id, "Queued claimant took over the session");
                 if let Some(target) = clients.get(&client) {
+                    // A disconnect after the token must not let the viewer reclaim with its old mode.
+                    let mode = serde_json::json!({
+                        "jsonrpc": "2.0", "method": "_fuigo/leader/promoted",
+                        "params": { "sessionId": session_id },
+                    });
+                    let _ = target.tx.send(ClientOutbound::Acp(mode.to_string().into()));
                     let notice = serde_json::json!({
                         "jsonrpc": "2.0",
                         "method": crate::leader::protocol::LEADER_OWNER_TOKEN_METHOD,
@@ -3122,6 +3155,7 @@ pub async fn run_leader_server(
     let relaunching = Arc::new(AtomicBool::new(false));
     loop {
         apply_board_events(
+            &acp_tx,
             &driver_board,
             &mut session_driver,
             &mut held_driver_messages,
@@ -3201,6 +3235,7 @@ pub async fn run_leader_server(
                             folder_trust_reload: false,
                             folder_trust_v2: false,
                             over_cap_data: false,
+                            pager_dream_sessions: HashSet::new(),
                         },
                     );
                     spawn_client_handler(
@@ -3314,6 +3349,7 @@ pub async fn run_leader_server(
                     let mut detached_sessions: Vec<String> = Vec::new();
                     // Sessions this client drew thumbnails for where no client left on them does.
                     let mut previews_off: Vec<String> = Vec::new();
+                    let mut owner_left = Vec::new();
                     let viewed: Vec<String> = session_subscribers
                         .iter()
                         .filter(|(_, subs)| subs.contains(&id))
@@ -3331,6 +3367,9 @@ pub async fn run_leader_server(
                             session_driver.remove(&sid);
                             detached_sessions.push(sid);
                         } else {
+                            if driver_board.owner_client(&sid) == Some(id) {
+                                owner_left.push(sid.clone());
+                            }
                             if drew_previews
                                 && !others_draw_previews(session_subscribers.get(&sid), id, |c| {
                                     clients
@@ -3363,10 +3402,10 @@ pub async fn run_leader_server(
                             "Sent client-disconnect detach notification for disconnected client"
                         );
                     }
-                    if was_initialized {
+                    if was_initialized || !owner_left.is_empty() {
                         let _ = acp_tx.send_always(internal_notification(
                             InternalMethod::ClientGone,
-                            serde_json::json!({ "connectionId": id.0, "previewsOff": previews_off }),
+                            serde_json::json!({ "connectionId": id.0, "previewsOff": previews_off, "ownerLeft": owner_left }),
                         ));
                     }
                     debug!(client_id = id.0, "Client removed");
@@ -3452,6 +3491,7 @@ pub async fn run_leader_server(
                 }
                 ServerEvent::Message(id, ClientMessage::Acp { payload }) => {
                     apply_board_events(
+                        &acp_tx,
                         &driver_board,
                         &mut session_driver,
                         &mut held_driver_messages,
@@ -3799,6 +3839,10 @@ pub async fn run_leader_server(
                                     kind: DriverReqKind::Attach {
                                         session_id: sid.clone(),
                                         foreign: foreign_driver_live,
+                                        pager_dream: crate::session::memory::pager_session(
+                                            true,
+                                            json["params"]["_meta"].as_object(),
+                                        ),
                                         claim,
                                     },
                                 },
@@ -4043,6 +4087,7 @@ pub async fn run_leader_server(
             },
             LeaderServerPoll::Response(payload) => {
                 apply_board_events(
+                    &acp_tx,
                     &driver_board,
                     &mut session_driver,
                     &mut held_driver_messages,
@@ -4147,6 +4192,7 @@ pub async fn run_leader_server(
                                 session_id,
                                 foreign: false,
                                 claim: Some(claim),
+                                ..
                             } => {
                                 if succeeded {
                                     if let Some(token) = claim.token.as_deref() {
@@ -4160,8 +4206,14 @@ pub async fn run_leader_server(
                             DriverReqKind::Attach {
                                 session_id,
                                 foreign: true,
+                                pager_dream,
                                 ..
                             } if succeeded => {
+                                if pager_dream {
+                                    client.pager_dream_sessions.insert(session_id.clone());
+                                } else {
+                                    client.pager_dream_sessions.remove(&session_id);
+                                }
                                 driver_board.add_pending(&session_id, client_id);
                             }
                             DriverReqKind::Attach { .. } => {}
@@ -4257,11 +4309,24 @@ pub async fn run_leader_server(
                         {
                             let count = cached.len();
                             for req in cached.values() {
-                                if let Err(e) = target.tx.send(ClientOutbound::Acp(req.clone())) {
+                                // The load response can reach the pager before this pending question does.
+                                let mut replay =
+                                    serde_json::from_str::<serde_json::Value>(req).ok();
+                                let payload = if let Some(msg) = replay.as_mut()
+                                    && method_of(msg) == Some("session/request_permission")
+                                    && (msg["params"]["_meta"].is_null()
+                                        || msg["params"]["_meta"].is_object())
+                                {
+                                    msg["params"]["_meta"]["isReplay"] = true.into();
+                                    msg.to_string().into()
+                                } else {
+                                    req.clone()
+                                };
+                                if let Err(e) = target.tx.send(ClientOutbound::Acp(payload)) {
                                     warn!(client_id = buf_client.0, error = %e, "Failed to replay interaction request after load (channel closed)");
                                     break;
                                 }
-                                if let Some(key) = request_key_of(req) {
+                                if let Some(key) = replay.as_ref().and_then(request_key) {
                                     driver_board.deliver_request(
                                         &key,
                                         &buf_sid,

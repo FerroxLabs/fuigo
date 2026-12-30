@@ -152,16 +152,17 @@ pub(crate) fn failure_upstream(
     }
 }
 
-/// Adds `data.upstream` to a compaction error, next to what it already carries; nothing else in `data` changes.
+/// The summary engine rebuilds errors from text, so restore the provider facts it lost.
 pub(crate) fn with_upstream(
     mut err: acp::Error,
     upstream: &fuigo_sampling_types::error::UpstreamError,
 ) -> acp::Error {
     if !upstream.is_empty()
-        && let Some(data) = err.data.as_mut().and_then(|d| d.as_object_mut())
+        && let Some(data) = err.data.as_mut()
+        && data.is_object()
+        && data.get("upstream").is_none()
     {
-        data.entry("upstream")
-            .or_insert(serde_json::json!(upstream));
+        crate::sampling::error::add_upstream_data(data, upstream);
     }
     err
 }
@@ -276,8 +277,7 @@ async fn is_real_dir_chain(sessions_root: &Path, assets_dir: &Path) -> bool {
 fn classify_sampling_error(err: SamplingError) -> CompactFailure {
     let mut acp_err = crate::acp_error::compaction(format!("{COMPACT_FAILED_PREFIX}{err}"));
     if let Some(data) = acp_err.data.as_mut() {
-        data["upstream"] =
-            serde_json::json!(fuigo_sampler::SamplingErrorInfo::from(&err).upstream());
+        crate::sampling::error::add_upstream_data(data, &err.upstream());
     }
     // A boundary STOP/PAUSE also vetoes the size ladder, before any retry decision.
     if err.is_terminal_refusal() {

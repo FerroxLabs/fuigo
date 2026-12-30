@@ -513,3 +513,237 @@ fn resend_window_starts_again_after_a_reply_with_output() {
         })
     });
 }
+
+const STEP_PATH: &str = "/v1/responses";
+const STEP_IMAGE: &str = "data:image/png;base64,YQ==";
+
+async fn limited_turn(
+    server: &MockInferenceServer,
+    limit: &str,
+    photo: bool,
+) -> Result<TurnOutcome, agent_client_protocol::Error> {
+    limited(server, limit, photo, async |actor| {
+        actor
+            .process_conversation_turn_with_recovery(
+                "step-limit",
+                None,
+                None,
+                None,
+                &mut length_salvage::LengthSalvage::new(None),
+            )
+            .await
+    })
+    .await
+}
+
+async fn limited<T>(
+    server: &MockInferenceServer,
+    limit: &str,
+    photo: bool,
+    run: impl AsyncFnOnce(Arc<SessionActor>) -> T,
+) -> T {
+    use fuigo_sampling_types::ConversationItem;
+    let _limit = fuigo_test_support::EnvGuard::set("FUIGO_MAX_SENDS_PER_STEP", limit);
+    let _retries = fuigo_test_support::EnvGuard::set("FUIGO_MAX_RETRIES", "2");
+    let (gateway, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+    super::rate_limit_backoff_tests::drain_gateway(gateway_rx);
+    let (persistence, persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+    super::rate_limit_backoff_tests::drain_persistence(persistence_rx);
+    let actor = super::disk_full_tests::actor_with_mock_sampler_configured(
+        server,
+        &uuid::Uuid::new_v4().to_string(),
+        persistence,
+        gateway,
+        None,
+        None,
+        |actor| {
+            // Exercise a new shell submission for text and an internal sampler retry for photos.
+            actor.max_retries = if photo { 2 } else { 0 };
+            actor.transient_retry_enabled = true;
+        },
+    )
+    .await;
+    let mut query = ConversationItem::user("Continue the review");
+    if photo {
+        query.add_image(STEP_IMAGE);
+    }
+    actor.chat_state_handle.replace_conversation(vec![
+        ConversationItem::system("Review the work"),
+        ConversationItem::user("first question ".repeat(200)),
+        ConversationItem::assistant("first answer ".repeat(200)),
+        query,
+    ]);
+    // The paused clock jumps to the next timer while a reply is on the socket; a summary request has none of its own.
+    let ticks = tokio::task::spawn_local(async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let result = tokio::time::timeout(Duration::from_secs(300), run(actor)).await;
+    ticks.abort();
+    result.expect("step did not finish")
+}
+
+#[test]
+fn step_limit_counts_compaction_and_reserves_the_answer() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    on_session_stack(|| {
+        let _home = fuigo_test_support::FuigoHome::new();
+        run_paused(|| async {
+            use fuigo_test_support::sse::responses_api_script_exact;
+            for (limit, last_error) in [("4", None), ("4", Some(502)), ("3", Some(413))] {
+                let server = MockInferenceServer::start().await.unwrap();
+                server.enqueue_response(STEP_PATH, ScriptedResponse::text(502, "first fault"));
+                server.enqueue_response(STEP_PATH, ScriptedResponse::text(413, "too large"));
+                let summary = format!("<summary>{}</summary>", "Review progress. ".repeat(60));
+                server.enqueue_response(
+                    STEP_PATH,
+                    ScriptedResponse::sse(responses_api_script_exact(&summary, "test")),
+                );
+                if last_error == Some(502) {
+                    server.enqueue_response(
+                        STEP_PATH,
+                        ScriptedResponse::json(
+                            502,
+                            serde_json::json!({"error": {"message": "last fault"}}),
+                        ),
+                    );
+                }
+                server.set_response("review complete");
+                let result = limited_turn(&server, limit, false).await;
+                if let Some(status) = last_error {
+                    let err = result.err().expect("the last failure must stand");
+                    assert_eq!(
+                        crate::sampling::error::http_status_from_error(&err),
+                        Some(status)
+                    );
+                    if status == 502 {
+                        let detail = crate::sampling::error::acp_error_text(&err);
+                        assert!(detail.contains("last fault"), "{detail}");
+                    }
+                } else {
+                    assert!(matches!(result, Ok(TurnOutcome::Completed { .. })));
+                }
+                let bodies = server.request_bodies();
+                if limit == "3" {
+                    assert_eq!(bodies.len(), 2, "one slot left cannot fund a summary");
+                } else {
+                    assert_eq!(bodies.len(), 4);
+                    assert!(bodies[2].to_string().contains("summary"));
+                    assert!(bodies[3].to_string().contains("Review progress."));
+                }
+            }
+            // The summary retry and the smaller-input fallback must both leave the last send.
+            for status in [502, 413] {
+                let server = MockInferenceServer::start().await.unwrap();
+                server.enqueue_response(STEP_PATH, ScriptedResponse::text(413, "too large"));
+                server.enqueue_response(STEP_PATH, ScriptedResponse::text(status, "failed"));
+                let err = limited_turn(&server, "3", false)
+                    .await
+                    .err()
+                    .expect("failed summary");
+                assert_eq!(server.request_count_for(STEP_PATH), 2);
+                let upstream = crate::sampling::error::upstream_from_acp(&err);
+                assert_eq!(upstream.http_status, Some(status));
+            }
+        })
+    });
+}
+
+#[test]
+fn step_limit_covers_all_tries_of_a_typed_compact() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    on_session_stack(|| {
+        let _home = fuigo_test_support::FuigoHome::new();
+        run_paused(|| async {
+            for (limit, expected) in [("1", 1), ("2", 2)] {
+                let server = MockInferenceServer::start().await.unwrap();
+                for _ in 0..6 {
+                    server.enqueue_response(STEP_PATH, ScriptedResponse::text(502, "fault"));
+                }
+                limited(&server, limit, false, async |actor| {
+                    actor.run_compact(None).await
+                })
+                .await
+                .expect_err("every summary request failed");
+                assert_eq!(server.request_count_for(STEP_PATH), expected);
+            }
+        })
+    });
+}
+
+#[test]
+fn step_limit_allows_the_reduced_photo_request_only_inside_the_limit() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    on_session_stack(|| {
+        let _home = fuigo_test_support::FuigoHome::new();
+        run_paused(|| async {
+            for (limit, expected) in [("1", 1), ("2", 2), ("3", 3)] {
+                let server = MockInferenceServer::start().await.unwrap();
+                if limit != "1" {
+                    server.enqueue_response(STEP_PATH, ScriptedResponse::text(502, "fault"));
+                }
+                server.enqueue_response(STEP_PATH, ScriptedResponse::text(413, "too large"));
+                server.set_response("answer without pictures");
+                let result = limited_turn(&server, limit, true).await;
+                let bodies = server.request_bodies();
+                assert_eq!(bodies.len(), expected);
+                for (i, body) in bodies.iter().enumerate() {
+                    assert_eq!(body.to_string().contains(STEP_IMAGE), i < 2);
+                }
+                if limit == "3" {
+                    assert!(matches!(result, Ok(TurnOutcome::Completed { .. })));
+                } else {
+                    let err = result
+                        .err()
+                        .expect("the image retry cannot exceed the limit");
+                    assert_eq!(
+                        crate::sampling::error::http_status_from_error(&err),
+                        Some(413)
+                    );
+                }
+            }
+        })
+    });
+}
+
+#[test]
+fn step_limit_restarts_after_a_tool_result() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    on_session_stack(|| {
+        let _home = fuigo_test_support::FuigoHome::new();
+        run_paused(|| async {
+            let server = MockInferenceServer::start().await.unwrap();
+            let call = fuigo_test_support::sse::responses_api_reasoning_then_tool_call_events(
+                "record progress",
+                "call_progress",
+                "todo_write",
+                super::disk_full_tests::TODO_ARGS,
+                "test",
+            );
+            server.enqueue_response(STEP_PATH, ScriptedResponse::sse(call));
+            server.enqueue_response(STEP_PATH, ScriptedResponse::text(502, "second step failed"));
+            let err = limited_turn(&server, "1", false)
+                .await
+                .err()
+                .expect("second step failed");
+            assert_eq!(
+                crate::sampling::error::http_status_from_error(&err),
+                Some(502)
+            );
+            let bodies = server.request_bodies();
+            assert_eq!(bodies.len(), 2);
+            assert!(bodies[1]["input"].as_array().unwrap().iter().any(|item| {
+                item["type"] == "function_call_output" && item["call_id"] == "call_progress"
+            }));
+        })
+    });
+}

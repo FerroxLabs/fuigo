@@ -32,10 +32,10 @@ use crate::events::{
 use crate::handle::CollectedSamplingResult;
 use crate::metrics::InferenceLatencyStats;
 use crate::retry::{
-    self as retry_mod, RetryDecision, classify_error, clone_error, resolve_max_retries,
+    self as retry_mod, RetryDecision, StepSends, classify_error, clone_error, resolve_max_retries,
 };
 use crate::stream::responses::stream_responses_tracked;
-use crate::stream::{stream_chat_completions, stream_messages};
+use crate::stream::stream_messages;
 use crate::types::RequestId;
 
 /// Default per-chunk idle timeout when neither config nor caller supplies one.
@@ -251,6 +251,7 @@ pub(crate) async fn run_request_task(
     }
 
     let mut request = request;
+    request.restrict_screen(&config.base_url);
     // Earlier submissions of the same model call spent part of the one budget
     let mut retry_counts = RetryCounts {
         total: request.prior_sends,
@@ -419,7 +420,8 @@ pub(crate) async fn run_request_task(
                 let nudge_ready = !think_only_nudged
                     && think_only
                     && !streamed_output
-                    && effective_max_retries > 0;
+                    && effective_max_retries > 0
+                    && !StepSends::exhausted();
                 // The same think-only reply twice in a row: the model is stuck, so the plain resends left cannot help
                 let stuck = think_only
                     && reasoning_hash.is_some()
@@ -514,8 +516,9 @@ pub(crate) async fn run_request_task(
                 if let SamplingError::DoomLoopDetected { .. } = &error {
                     // Callers that opted into `retry_only_before_output` cannot retract text already handed to them
                     // A resample would leave the poisoned prefix in the accepted output, so fail the request instead
-                    if retry_policy.retry_only_before_output
-                        && output_observed.load(Ordering::Relaxed)
+                    if StepSends::exhausted()
+                        || retry_policy.retry_only_before_output
+                            && output_observed.load(Ordering::Relaxed)
                     {
                         let terminal_event_queued = emit_failed(&event_tx, &request_id, &error);
                         send_completion(
@@ -665,6 +668,10 @@ fn announce_resend(
     } else {
         max_retries
     };
+    let announced = match StepSends::remaining() {
+        Some(left) => announced.max(attempt + 1).min(attempt.saturating_add(left)),
+        None => announced,
+    };
     emit_retrying(event_tx, request_id, attempt, announced, err);
 }
 
@@ -755,7 +762,9 @@ async fn apply_retry_decision(
         .dispatch_gate
         .as_ref()
         .is_some_and(|gate| gate.on_refusal(err));
+    let remaining = StepSends::remaining();
     let mut decision = if prompt_ended
+        || remaining == Some(0)
         || (empty_response || stalled) && retry_counts.total + 1 >= configured_max_retries
     {
         RetryDecision::Fatal(clone_error(err))
@@ -782,7 +791,16 @@ async fn apply_retry_decision(
             rate_limit_threshold,
         )
     } else {
-        classify_error(err, retry_counts.total, max_retries, rate_limit_threshold)
+        // A smaller payload can succeed even when ordinary retries are disabled.
+        let cap = if remaining.is_some()
+            && err.is_payload_too_large()
+            && !(retry_policy.retry_only_before_output && retry_counts.output_streamed)
+        {
+            max_retries.max(1)
+        } else {
+            max_retries
+        };
+        classify_error(err, retry_counts.total, cap, rate_limit_threshold)
     };
 
     // A capped session ends a refusal whose next stated wait would pass the cap, now and with its own sentence: its client
@@ -1122,7 +1140,7 @@ async fn run_one_attempt(
                     Err(outcome) => return outcome,
                 };
             let (teed, captured) = tee_errors(raw);
-            let l2 = stream_chat_completions(teed, metadata, request_id.clone(), idle_timeout);
+            let l2 = client.chat_events(teed, metadata, request_id.clone(), idle_timeout);
             drive_l2(
                 l2,
                 request_id,

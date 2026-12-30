@@ -54,6 +54,120 @@ fn followup_has_data_image(followups: &[ConversationItem]) -> bool {
         _ => false,
     })
 }
+#[tokio::test]
+async fn screen_view_is_private_to_the_approved_session_and_provider() {
+    use fuigo_sampling_types::{RequestPurpose, ToolCall};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut actor = create_test_actor(
+                0,
+                256_000,
+                85,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+            )
+            .await;
+            let mut config = crate::agent::config::Config::default();
+            config.toolset.screen = true;
+            actor.screen = screen::Screen::configured(
+                &actor.notifications.client_caps,
+                ClientType::FuigoPager,
+                None,
+                &actor.startup_hints,
+                &config.toolset,
+            );
+            let actor = Arc::new(actor);
+            let chat = &actor.chat_state_handle;
+            let session = actor.session_info.id.to_string();
+            let provider = chat.get_sampling_config().await.unwrap().base_url;
+            chat.push_user_message(ConversationItem::user("check the window"));
+            chat.push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+                name: "computer".into(),
+                id: "view".into(),
+                arguments: "{}".into(),
+            }]));
+            let mut mcp =
+                MCPOutput::okay_output("computer".into(), "screen".into(), "private window".into());
+            mcp.screen_content = true;
+            mcp.extracted_images.push(ExtractedImage {
+                data: vision_ok_png_b64(),
+                mime_type: "image/png".into(),
+            });
+            let followups = actor
+                .handle_bridge_tool_success(BridgeToolSuccess {
+                    tool_call_id: &acp::ToolCallId::new("view"),
+                    call_id: "view",
+                    requested_tool_name: "computer",
+                    effective_tool_name: "computer",
+                    drained: DrainedToolSuccess::new(ToolRunResult {
+                        output: ToolOutput::MCP(mcp),
+                        prompt_text: "private window".into(),
+                        effective_tool_name: None,
+                    }),
+                    concatenated_json_count: 0,
+                    coercion_note: None,
+                    model_id: "test",
+                    tool_parsed_args: &serde_json::json!({}),
+                    model_output_override: None,
+                })
+                .await
+                .unwrap();
+            assert!(followups.is_empty());
+            chat.push_assistant_response(ConversationItem::assistant("I saw the draft"));
+            let check = |text: String, allowed: bool| {
+                assert!(text.contains("I saw the draft"));
+                assert_eq!(text.contains("private window"), allowed);
+                assert_eq!(text.contains("data:image/"), allowed);
+                assert_eq!(text.contains("Screen content withheld"), !allowed);
+            };
+            let history = chat.get_conversation_for_model().await;
+            check(serde_json::to_string(&history).unwrap(), false);
+            let wire = |request: fuigo_sampling_types::ConversationRequest| {
+                let body: fuigo_sampling_types::ChatCompletionRequest = request.into();
+                serde_json::to_string(&body).unwrap()
+            };
+            let build = async |id: String| {
+                chat.build_request(vec![], None, false, None, id, "request".into())
+                    .await
+                    .unwrap()
+            };
+            check(wire(build("child".into()).await), false);
+            let mut first = build(session.clone()).await;
+            first.x_fuigo_session_id = Some(session.clone());
+            first.purpose = RequestPurpose::Work;
+            let mut summary = first.clone();
+            summary.purpose = RequestPurpose::Title;
+            summary.restrict_screen(&provider);
+            check(wire(summary), false);
+            let mut raced = first.clone();
+            let other = "https://other.invalid";
+            raced.restrict_screen(other);
+            check(wire(raced), false);
+            first.restrict_screen(&provider);
+            check(wire(first), true);
+            actor
+                .handle_set_session_model(
+                    fuigo_sampler::SamplerConfig {
+                        model: "next".into(),
+                        base_url: other.into(),
+                        context_window: 256_000,
+                        ..Default::default()
+                    },
+                    false,
+                    false,
+                    false,
+                    false,
+                    85.into(),
+                    Default::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            check(wire(build(session).await), false);
+        })
+        .await;
+}
+
 /// Multimodal: the image drained from the MCP output becomes a deferred vision follow-up; the tool result text keeps the placeholder.
 #[tokio::test(flavor = "current_thread")]
 async fn handle_bridge_tool_success_multimodal_mcp_image_deferred_followup() {

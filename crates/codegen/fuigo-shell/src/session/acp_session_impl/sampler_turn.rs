@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::auth::backend::{ActiveAuthBackend, AuthBackend};
+use fuigo_sampler::retry::StepSends;
 use fuigo_telemetry::region;
 use fuigo_telemetry::region::Parent;
 
@@ -642,8 +643,10 @@ impl SessionActor {
         self.model_auth_state(model_id).1
     }
 
-    /// Drop the memoized per-model auth state; see [`Self::model_auth_memo`] for why each model/credential chokepoint must call this.
-    pub(crate) fn invalidate_model_auth_memo(&self) {
+    /// Two catalog rows can share both the endpoint and wire model but bill different accounts.
+    pub(super) fn invalidate_model_state(&self) {
+        self.abort_turn_summary();
+        crate::session::quiesce::owe(&self.session_info.id.0, |owed| owed.turn_summary = None);
         self.model_auth_memo.replace(None);
     }
 
@@ -1106,12 +1109,17 @@ impl SessionActor {
         let rebuild_cfg = auto_cfg.clone();
         // One shared worker serializes parent and subagent classifier requests.
         tokio::task::spawn_local(async move {
-            while let Some((messages, respond_to)) = rx.recv().await {
+            while let Some((messages, mut respond_to)) = rx.recv().await {
+                if respond_to.is_closed() {
+                    continue;
+                }
                 let request_span = region!("permission.classifier_request", Parent::Root);
-                let result = async {
+                let classify = async {
                     let epoch = session.models_manager.helper_epoch();
                     let helper = helper_cache
-                        .get_or_rebuild(epoch, || session.build_classifier_helper(&classifier_route, &rebuild_cfg))
+                        .get_or_rebuild(epoch, || {
+                            session.build_classifier_helper(&classifier_route, &rebuild_cfg)
+                        })
                         .await;
                     let aux_classifier_sampler = &helper.aux;
                     let explicit_classifier_unusable = &helper.unusable;
@@ -1230,8 +1238,15 @@ impl SessionActor {
                             )
                         })?;
                     Ok(response.assistant_text())
-                }
-                .await;
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = respond_to.closed() => {
+                        request_span.close();
+                        continue;
+                    }
+                    result = classify => result,
+                };
                 if let Err(error) = &result {
                     tracing::warn!(%error, "permission auto classifier side-query failed");
                 }
@@ -1395,6 +1410,8 @@ impl SessionActor {
         if self.refusal_prompt.lock().unwrap().refreshes == 0 {
             self.refresh_token_if_expired().await;
         }
+        let credentials = self.chat_state_handle.credentials_revision();
+        let login = self.summary_login();
         let mut sampler_config = self
             .reconstruct_full_config(crate::session::acp_session::CallRole::Main)
             .await;
@@ -1408,6 +1425,8 @@ impl SessionActor {
         }
         // Carry over the session's per-chunk idle timeout via `SamplerConfig.idle_timeout_secs`
         sampler_config.idle_timeout_secs = Some(self.inference_idle_timeout.as_secs());
+        self.turn_summary_origin
+            .replace(Some((sampler_config.model.clone(), credentials, login)));
         self.sampler_handle.update_config(sampler_config);
     }
 
@@ -1839,7 +1858,9 @@ impl SessionActor {
         // Never compact mid-salvage: the rewrite would drop the continue reminder and split the joined report
         // Genuine overflows already completed truncated in the quiet arm above
         // The remaining mid-salvage kinds (rate limit) take their terminal arms below
-        if !terminal
+        let can_resend = !terminal && !StepSends::exhausted();
+        if can_resend
+            && StepSends::summary_room() > 0
             && !mid_salvage_continuation
             && let Some(attempt) = self.overflow_compaction_attempt(&error).await
         {
@@ -1922,7 +1943,7 @@ impl SessionActor {
             };
 
         let auth_recovery_eligible =
-            !terminal && matches!(error.kind, SamplingErrorKind::Auth) && {
+            can_resend && matches!(error.kind, SamplingErrorKind::Auth) && {
                 let gate = self.auth_gate(&failed_model_id, &failed_base_url);
                 let eligible = gate.active();
                 // Log the Unknown-BYOK decision (eligible or not) so a session still 401ing shows whether refresh fired
@@ -2037,7 +2058,7 @@ impl SessionActor {
         }
 
         // 4c. Auth failure or bare 401 on a provider-backed model (gateway 401s can classify under other error kinds).
-        if !terminal
+        if can_resend
             && let Some(ref provider) = auth_provider
             && self.try_provider_401_recovery(provider).await
         {
@@ -2061,7 +2082,10 @@ impl SessionActor {
                 .first_send_at
                 .is_some_and(|at| at.elapsed() >= fuigo_sampler::retry::RESEND_WINDOW)
             && !self.unaccepted_output.request_had_output();
-        if !terminal && !silent_past_window && transient_retry_eligible(&error) && transient.enabled
+        if can_resend
+            && !silent_past_window
+            && transient_retry_eligible(&error)
+            && transient.enabled
         {
             if transient.budget_remaining() {
                 // Count intercepted attempts; section 5 sees only the final one.
@@ -2290,13 +2314,14 @@ impl SessionActor {
             // P42: a refused destination carries no `http_status` (a client keys its re-auth prompt, and the prompt
             // it stashes for a post-login resubmit, off a 401 status) and is not an `auth` kind: signing in again
             // cannot fix a destination.
+            let mut data = serde_json::json!({
+                "message": detailed_message,
+                crate::acp_error::ERROR_KIND_DATA_KEY: SESSION_WITHHELD_ERROR_TYPE,
+            });
+            crate::sampling::error::add_upstream_data(&mut data, &upstream);
             return Err(
                 acp::Error::internal_error().data(crate::acp_error::typed_error_data(
-                    Some(serde_json::json!({
-                        "message": detailed_message,
-                        "upstream": error.upstream(),
-                        crate::acp_error::ERROR_KIND_DATA_KEY: SESSION_WITHHELD_ERROR_TYPE,
-                    })),
+                    Some(data),
                     SESSION_WITHHELD_ERROR_TYPE,
                 )),
             );
@@ -2377,7 +2402,7 @@ impl SessionActor {
                 }
                 Err(FailedSubmission { info, attempts }) => {
                     // Past the one send budget no wait helps: the failure is final here
-                    let decision = if attempts >= transient.send_cap {
+                    let decision = if attempts >= transient.send_cap || StepSends::exhausted() {
                         RateLimitWaitDecision::Disabled
                     } else {
                         budget.decide(&info)
@@ -2732,16 +2757,26 @@ impl SessionActor {
             if self.auth_gate(model_id, base_url).active()
                 && ActiveAuthBackend::default().is_fuigo_authority()
             {
-                let refreshed = am.get_valid_token().await;
+                let refreshed = am.auth().await;
                 if self.chat_state_handle.sampling_config_revision() != revision {
                     return;
                 }
                 match refreshed {
-                    Ok(key) => {
-                        if creds.api_key.as_deref() != Some(&key) {
+                    Ok(auth) => {
+                        if creds.api_key.as_deref() != Some(&auth.key) {
                             let mut creds = creds;
-                            creds.api_key = Some(key);
+                            creds.api_key = Some(auth.key);
                             self.chat_state_handle.update_credentials(creds);
+                            // Carry the summary across this refresh only, never across an intervening key change.
+                            let updated = self.chat_state_handle.credentials_revision();
+                            if let Some((model, previous, Some(login))) =
+                                self.turn_summary_origin.borrow_mut().as_mut()
+                                && model.as_str() == model_id
+                                && auth.login_generation.as_deref() == Some(login.as_str())
+                                && previous.wrapping_add(1) == updated
+                            {
+                                *previous = updated;
+                            }
                         }
                         // Re-enable auth-suppressed compact; waiting for a 200 deadlocks over-window
                         self.clear_auth_compact_suppression();
@@ -2761,7 +2796,7 @@ impl SessionActor {
                             error = %e,
                             hard_expired,
                             model = %model_id,
-                            "auth: preflight get_valid_token failed"
+                            "auth: preflight token refresh failed"
                         );
                         fuigo_telemetry::unified_log::warn(
                             "auth.preflight.refresh_failed",

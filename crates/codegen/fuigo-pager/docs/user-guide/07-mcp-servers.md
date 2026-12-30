@@ -8,6 +8,8 @@ MCP (Model Context Protocol) servers extend Fuigo with external tool integration
 
 An MCP server is a process that exposes tools to Fuigo over a standardized protocol. When you configure an MCP server, its tools become available to the model alongside Fuigo's built-in tools. The model can discover and call these tools during a session.
 
+If a server takes more than two seconds to start and its tools are unavailable, Fuigo shows a quiet line above the prompt. The line disappears when the server connects or fails.
+
 For example, a GitHub MCP server might expose tools like `create_issue`, `list_pull_requests`, and `search_code`. A database server might expose `query`, `list_tables`, and `describe_schema`.
 
 See the [MCP specification](https://modelcontextprotocol.io) for protocol details.

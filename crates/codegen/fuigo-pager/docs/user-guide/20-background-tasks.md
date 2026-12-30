@@ -17,6 +17,8 @@ Set `block_until_ms: 0` on the `run_terminal_command` tool to run a command in t
 
 ### Getting Output
 
+On Windows, Fuigo reads large outputs as they arrive. Fuigo reads PowerShell output as UTF-8. If the last command fails, Fuigo reports the native program’s exit code or `1` for a cmdlet.
+
 Use the `get_command_or_subagent_output` tool to check on a background command or subagent:
 
 - `get_command_or_subagent_output(task_id)` — current output and status without waiting

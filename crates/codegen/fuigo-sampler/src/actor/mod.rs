@@ -7,7 +7,6 @@ pub(crate) mod state;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
 use crate::commands::SamplerCommand;
 use crate::config::{RetryPolicy, SamplerConfig};
@@ -87,10 +86,11 @@ impl SamplerActor {
             SamplerCommand::Submit {
                 request_id,
                 request,
+                step,
                 config,
                 completion_tx,
             } => {
-                let cancel_token = CancellationToken::new();
+                let cancel_token = step.cancel.clone();
                 let active = ActiveRequest {
                     cancel_token: cancel_token.clone(),
                 };
@@ -104,7 +104,7 @@ impl SamplerActor {
                 let event_tx = self.event_tx.clone();
                 let retry_policy = self.state.retry_policy.clone();
                 let request_inner = *request;
-                self.tasks.spawn(request_task::run_request_task(
+                let task = request_task::run_request_task(
                     request_id,
                     request_inner,
                     effective_config,
@@ -112,7 +112,8 @@ impl SamplerActor {
                     event_tx,
                     cancel_token,
                     completion_tx,
-                ));
+                );
+                self.tasks.spawn(step.scope(task));
             }
             SamplerCommand::Cancel { request_id } => {
                 self.state.cancel(&request_id);

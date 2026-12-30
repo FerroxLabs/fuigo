@@ -219,8 +219,8 @@ pub(crate) fn map_sampling_err_to_acp(err: SamplingError) -> acp::Error {
     result
 }
 
-/// `data.upstream`, plus the over-cap facts when the router sent any. Shared by session setup and the prompt turn.
-fn add_upstream_data(
+/// Session setup, prompt and summary errors share the same opt-in hold data.
+pub(crate) fn add_upstream_data(
     data: &mut serde_json::Value,
     upstream: &fuigo_sampling_types::error::UpstreamError,
 ) {
@@ -446,11 +446,15 @@ pub(crate) fn terminal_error_data(
 
 /// Preserve the typed facts when a terminal error is re-announced by a recovery path.
 pub(crate) fn upstream_from_acp(err: &acp::Error) -> fuigo_sampling_types::error::UpstreamError {
-    err.data
-        .as_ref()
-        .and_then(|data| data.get("upstream"))
+    let Some(data) = &err.data else {
+        return Default::default();
+    };
+    let mut upstream: UpstreamError = data
+        .get("upstream")
         .and_then(|upstream| serde_json::from_value(upstream.clone()).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    upstream.client_hold = Box::new(ClientHold::from_data(data));
+    upstream
 }
 
 /// Same legacy data fields, plus all upstream facts captured before message truncation and the over-cap facts.
@@ -1902,7 +1906,7 @@ pub(crate) mod over_cap_data_tests {
             upstream_state: None,
             upstream_type: None,
             upstream_details: fuigo_sampling_types::error::UpstreamError {
-                client_hold: hold,
+                client_hold: Box::new(hold),
                 ..Default::default()
             }
             .with_body(402, body),

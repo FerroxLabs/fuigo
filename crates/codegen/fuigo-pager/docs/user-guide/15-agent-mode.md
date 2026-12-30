@@ -195,6 +195,8 @@ Communication follows the JSON-RPC 2.0 format. A typical session lifecycle:
 4. **Receive updates** -- agent sends `session/update` notifications with streamed content
 5. **Handle permissions** -- agent may request tool execution approval (or allow or deny based on permission mode)
 
+Fuigo treats an interrupted text answer as incomplete.
+
 ### Errors
 
 A failed request gets a JSON-RPC error reply. `code` is the error class and `message` is usually only the class name (for example `Internal error`), so never show `message` on its own. The detail is in `data`.
@@ -222,6 +224,10 @@ Additional frozen `upstream` fields:
 - `limit`: the first slug in `error.limit`, `error.provider_specific_fields.limit`, then its nested `error.limit`.
 - `retry_after_s`: integer seconds in 0..=7200, from an integer `Retry-After` header, then `error.retry_after`, provider-specific `retry_after`, then its nested error's `retry_after`. JSON booleans, strings, fractions, negative and out-of-range values are omitted. This wire value is independent of the engine's capped internal retry timing.
 - `resets_at`: `error.resets_at` or provider-specific `resets_at`, when it is a UTC string shaped `YYYY-MM-DDTHH:MM:SSZ`.
+
+Set `clientCapabilities._meta["fuigo/overCapData"]` to `true` on `initialize` to receive hold details on sampling and summary errors. The response header appears in `data.response_headers["x-flux-hold-reason"]`. The object `data.body.provider_specific_fields` can contain `code` and `resets_at`. For HTTP 403 and 429 it can also contain `reason`, `retry_after_seconds` and `available_at`. Missing details are omitted.
+
+For these two, the provider's nested fields take precedence over flat fields. A recognized Flux `error.code` can supply a missing provider code. Unknown reasons keep their original wording. Numbers stay numbers. Fuigo removes control characters from strings and drops empty strings, strings over 128 characters and other JSON types. These details do not change Fuigo's retry timing.
 
 The refusal classifier applies terminal status (401/402/403), terminal codes, and terminal text before transient hints. STOP and PAUSE both end the prompt without further model dispatches. A bare 401 classified as `keyRefused` may refresh a session token once and resubmit once; every refusal of that resubmit ends the prompt. Static keys, 403s, and budget/key-access refusals do not enter this exception. A new user prompt starts a fresh attempt. Auth errors retain their actual status in `upstream`; the legacy top-level status and JSON-RPC code conventions are preserved.
 
@@ -281,7 +287,9 @@ If only a particular effort level of another model sends the requested name, the
 variant's own ID.
 
 Side questions, recaps, suggestions and compaction asked for meanwhile wait as a prompt does. A model set for a subagent
-waits for the lists too; if it cannot be used, a `model_auto_switched` update on the subagent's session says so.
+waits for the lists too. If the model is unavailable, the subagent stops before making a request and the parent
+receives an error naming the model. When only the agent's own file names it, the subagent runs on the parent's model and
+a `model_auto_switched` update on the subagent's session says so.
 
 The answer to a successful `session/set_model` has the model id the provider requests carry in `_meta.model`. The
 `fuigo/models/update` notification belongs to no session: its `availableModels` are for every session, and its
@@ -470,8 +478,8 @@ declares it is enough.
 
 ## A call that was not run: `fuigo/notRun`
 
-When a provider cuts an answer off, for example at its output limit, the last tool call in it may be incomplete. Fuigo
-does not run that call. The model is told and can try again in smaller parts. The client gets the usual `tool_call`,
+If an answer ends unexpectedly or reaches the provider's output limit, Fuigo skips the last tool call even if it looks complete.
+Earlier calls can still run, and the model can retry the skipped step in smaller parts. The client gets the usual `tool_call`,
 then a `tool_call_update` with status `failed` and a text that explains it, marked for programs:
 
 ```json
@@ -502,6 +510,7 @@ A client that can show such an amount says so on `initialize`:
 Usage objects that include a cut call (`_meta.usage` of a prompt result, `data.promptUsage` of a prompt error, `usage`
 of the live `turn_completed` update and of `fuigo/session/usage`) then have `usageIsIncomplete: true` and
 `costIsPartial: true`, with the tokens and the `costUsdTicks` that are known. `modelUsage` rows are marked the same way.
+An interim cost stays marked as partial even if a retry succeeds.
 A missing `costUsdTicks` means the cost is unknown, not zero. When the count is incomplete for another reason as well,
 such as a subagent still running, no cost is sent.
 

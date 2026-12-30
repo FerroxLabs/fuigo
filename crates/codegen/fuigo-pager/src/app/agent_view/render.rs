@@ -65,6 +65,17 @@ enum ShortcutsBarContent {
     Hidden,
 }
 impl AgentView {
+    pub fn mcp_starting_lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.starting_mcps
+            .iter()
+            .filter(|(start, _)| start.elapsed() >= std::time::Duration::from_secs(2))
+            .flat_map(|(_, names)| names)
+            .map(|name| {
+                let name = fuigo_tty_utils::escape_unsafe_display(name);
+                format!("Starting {name}… tools aren’t available yet.")
+            })
+    }
+
     pub(crate) fn update_scrollback_selection_state(
         &mut self,
         model: ResolvedSelectionModel,
@@ -1544,6 +1555,13 @@ impl AgentView {
             layout_params.prompt_height =
                 prompt_height.min(AgentViewLayout::rows_available_for_prompt(layout_params));
         }
+        let mut mcp_lines: Vec<_> = self.mcp_starting_lines().take(area.height.into()).collect();
+        if !mcp_lines.is_empty() {
+            let spare = AgentViewLayout::rows_available_for_prompt(layout_params)
+                .saturating_sub(layout_params.prompt_height);
+            mcp_lines.truncate(spare.into());
+            layout_params.turn_status_height += mcp_lines.len() as u16;
+        }
         let mut layout = AgentViewLayout::compute(layout_params);
         let search_active =
             self.scrollback_search.is_some() && self.active_pane == AgentPane::Scrollback;
@@ -2391,13 +2409,23 @@ impl AgentView {
         {
             self.hovered_link_idx = None;
         }
+        let pad_left = HorizontalLayout::ACCENT + layout_cfg.block_pad_left.saturating_sub(1);
+        let mcp_height = (mcp_lines.len() as u16)
+            .min(layout.turn_status.height.saturating_sub(turn_status_height));
+        for (row, text) in mcp_lines.into_iter().take(mcp_height.into()).enumerate() {
+            buf.set_line_safe(
+                layout.turn_status.x + pad_left,
+                layout.turn_status.y + row as u16,
+                &Line::styled(text, theme.dim()),
+                layout.turn_status.width.saturating_sub(pad_left),
+            );
+        }
         if turn_status_height > 0 {
-            let pad_left = HorizontalLayout::ACCENT + layout_cfg.block_pad_left.saturating_sub(1);
             let turn_area = Rect {
                 x: layout.turn_status.x + pad_left,
-                y: layout.turn_status.y,
+                y: layout.turn_status.y + mcp_height,
                 width: layout.turn_status.width.saturating_sub(pad_left),
-                height: layout.turn_status.height,
+                height: layout.turn_status.height - mcp_height,
             };
             let tick = self.scrollback.animation_tick();
             let live = self.resolve_turn_activity();

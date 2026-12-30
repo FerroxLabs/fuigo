@@ -421,6 +421,7 @@ fn sanitize_user_error_with_cap(raw: &str, cap: bool) -> String {
 /// `_meta["fuigo/session"].kind` is stamped `"chat"` so the shell takes the `require_gateway` / thin profile.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionFlags {
+    pub pager_dream: bool,
     pub plan_mode: bool,
     pub subagents: bool,
     pub ask_user: bool,
@@ -476,6 +477,9 @@ impl SessionFlags {
     /// Chat mode additionally stamps `fuigo/session.kind`.
     pub(crate) fn to_meta(&self) -> Option<acp::Meta> {
         let mut meta = serde_json::Map::new();
+        if self.pager_dream {
+            crate::client_identity::stamp_pager_dream(&mut meta);
+        }
         if self.chat_mode {
             if self.plan_mode || self.agent_override.is_some()
                 || std::env::var("FUIGO_AGENT").ok().is_some_and(|s| !s.trim().is_empty())
@@ -1614,9 +1618,8 @@ pub(crate) async fn persist_permission_mode_latest(
 ///
 /// 0. For an existing session, ask whether this window may change it (with the shared leader only its owner may); a refused
 ///    change is reported like a failed save and neither saved nor announced.
-/// 1. Persist `ui.permission_mode` to disk.
-/// 2. Fire ACP `fuigo/yolo_mode_changed` (gated on disk success for `WithRollback`; always for `BestEffort`).
-///    R-154: a loosening swaps 1 and 2: it is told to the session first and saved only on the session's ack.
+/// 1. A shared leader that acknowledges changes accepts the session change before the default is saved.
+/// 2. Older agents receive the notification first for a loosening and after the save otherwise.
 /// 3. Return the matching `TaskResult`.
 pub(crate) async fn persist_permission_mode_and_notify(
     canonical: &'static str,
@@ -1669,9 +1672,10 @@ async fn permission_mode_result(
     }
     // `ui.permission_mode` is the default every new window starts from: a change the leader refuses for this session (a
     // window that does not own it) must not become that default (1.0.30 Windows check).
+    let mut supports_ack = false;
     if let Some(sid) = session_id.as_ref() {
         match session_owner_check(sid, &tx).await {
-            OwnerCheck::Allowed => {}
+            OwnerCheck::Allowed { mode_ack } => supports_ack = mode_ack,
             OwnerCheck::Refused(refusal) => {
                 tracing::warn!(%refusal, "permission mode change refused for this session; not saved as the default");
                 return match persist {
@@ -1704,21 +1708,36 @@ async fn permission_mode_result(
         return PermissionModeResult::Superseded;
     }
     let (loosening, tab_waits) = change_waits(canonical, persist, &before);
-    // A loosening is sent first and saved only once the session has it, so the file is never looser than the
-    // last confirmed mode on any exit (a failed send, a newer change, quit) and never needs a restore.
+    if (supports_ack || loosening) && let Some(sid) = session_id.as_ref() {
+        let mut sent = send_yolo_mode_changed(config_str, sid, &tx, supports_ack).await;
+        let refused = |e: &acp::Error| supports_ack && e.code == acp::Error::invalid_request().code;
+        if !tab_waits && sent.as_ref().is_err_and(|e| !refused(e)) {
+            sent = send_yolo_mode_changed(config_str, sid, &tx, supports_ack).await;
+        }
+        if let Err(e) = sent {
+            let error = acp_error_text(&e);
+            return match persist {
+                PermissionModePersist::WithRollback(rollback) | PermissionModePersist::Cycle(rollback) => {
+                    if refused(&e) {
+                        PermissionModeResult::Refused { session_id: sid.clone(), rollback, before, error }
+                    } else {
+                        // A lost reply can hide a successful loosening. Put the stricter mode back.
+                        if supports_ack && tab_waits
+                            && let Err(e) = send_yolo_mode_changed(rollback, sid, &tx, true).await
+                        {
+                            tracing::warn!("could not put the session back to {rollback}: {}", acp_error_text(&e));
+                        }
+                        PermissionModeResult::NotNotified { rollback, before, error: WriteFailure::unqueued(error) }
+                    }
+                }
+                _ => permission_mode_outcome(Err(WriteFailure::unqueued(error)), persist, config_str, before),
+            };
+        }
+    }
     if loosening
         && let Some(sid) = session_id.as_ref()
         && let PermissionModePersist::WithRollback(rollback) | PermissionModePersist::Cycle(rollback) = persist
     {
-        let mut sent = send_yolo_mode_changed(config_str, sid, &tx).await;
-        if sent.is_err() && !tab_waits {
-            // The tab already shows the tighter mode, so try once more before the session is left looser.
-            sent = send_yolo_mode_changed(config_str, sid, &tx).await;
-        }
-        if let Err(e) = sent {
-            tracing::warn!("Failed to send yolo_mode_changed notification: {}", acp_error_text(&e));
-            return PermissionModeResult::NotNotified { rollback, before, error: WriteFailure::unqueued(acp_error_text(&e)) };
-        }
         // A newer change asked for while the session was being told, or while this save waited for the file,
         // wins; nothing of this one is saved.
         let confirmed = Some(PermissionModeResult::Saved { value: config_str });
@@ -1756,9 +1775,9 @@ async fn permission_mode_result(
         // A tab that waited is not loosened after all, so its session goes straight back (a tightening).
         let mut back = Ok(());
         if tab_waits {
-            back = send_yolo_mode_changed(rollback, sid, &tx).await;
+            back = send_yolo_mode_changed(rollback, sid, &tx, supports_ack).await;
             if back.is_err() {
-                back = send_yolo_mode_changed(rollback, sid, &tx).await;
+                back = send_yolo_mode_changed(rollback, sid, &tx, supports_ack).await;
             }
         }
         if let Err(e) = &back {
@@ -1793,13 +1812,13 @@ async fn permission_mode_result(
         .map_err(|e| e.to_string())
     }).await;
     // A tab that tightened stays tighter even when its save fails, so the session is told about it either way.
-    if let Some(sid) = session_id.as_ref()
+    if !supports_ack && let Some(sid) = session_id.as_ref()
         && (should_send_yolo_acp_notification(&disk_outcome, persist) || !tab_waits)
     {
-        let mut sent = send_yolo_mode_changed(config_str, sid, &tx).await;
+        let mut sent = send_yolo_mode_changed(config_str, sid, &tx, false).await;
         if sent.is_err() && !tab_waits {
             // The tab already shows the tighter mode, so try once more before the session is left looser.
-            sent = send_yolo_mode_changed(config_str, sid, &tx).await;
+            sent = send_yolo_mode_changed(config_str, sid, &tx, false).await;
         }
         if let Err(e) = sent {
             tracing::warn!("Failed to send yolo_mode_changed notification: {}", acp_error_text(&e));
@@ -1823,6 +1842,7 @@ async fn send_yolo_mode_changed(
     canonical: &'static str,
     session_id: &acp::SessionId,
     tx: &AcpAgentTx,
+    supports_ack: bool,
 ) -> Result<(), acp::Error> {
     let params = serde_json::json!({
         "yolo_mode": canonical == "always-approve",
@@ -1830,6 +1850,10 @@ async fn send_yolo_mode_changed(
         "permission_mode": canonical,
         "sessionId": session_id.0.as_ref(),
     });
+    if supports_ack {
+        let request = acp::ExtRequest::new("fuigo/yolo_mode_changed", raw_params(&params).into());
+        return acp_send(request, tx).await.map(|_| ());
+    }
     let notification = acp::ExtNotification::new(
         "fuigo/yolo_mode_changed",
         raw_params(&params).into(),
@@ -1847,7 +1871,10 @@ async fn session_owner_check(session_id: &acp::SessionId, tx: &AcpAgentTx) -> Ow
             .into(),
     );
     match acp_send(request, tx).await {
-        Ok(_) => OwnerCheck::Allowed,
+        Ok(response) => OwnerCheck::Allowed {
+            mode_ack: serde_json::from_str::<serde_json::Value>(response.0.get())
+                .is_ok_and(|v| v["permissionModeAck"] == true),
+        },
         // A leader older than the method (kept running after an upgrade) cannot say who owns the session.
         Err(e) if e.code == acp::Error::method_not_found().code => OwnerCheck::OutOfDateLeader,
         Err(e) => OwnerCheck::Refused(acp_error_text(&e)),
@@ -1855,7 +1882,7 @@ async fn session_owner_check(session_id: &acp::SessionId, tx: &AcpAgentTx) -> Ow
 }
 /// The answer to [`session_owner_check`].
 enum OwnerCheck {
-    Allowed,
+    Allowed { mode_ack: bool },
     Refused(String),
     OutOfDateLeader,
 }

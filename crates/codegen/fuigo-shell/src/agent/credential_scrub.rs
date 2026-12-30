@@ -16,12 +16,7 @@ use agent_client_protocol::{self as acp};
 use fuigo_acp_lib::LineBufferedRead;
 use fuigo_telemetry::sent_credentials;
 
-/// Replace every credential this process sent upstream in the HUMAN TEXT of `err`: its `message`, a bare-string
-/// `data`, and `data.message` (the detail clients show, see `crate::acp_error::typed_error_data`).
-///
-/// Nothing else in `data` is touched. The other members (`error_kind`, `code`, `rule`, `http_status`, ...) are
-/// discriminators this agent wrote and clients decide on; rewriting one because a credential happened to spell it
-/// would change behaviour, not just display.
+/// Scrub display text and provider-supplied hold details. Agent-written discriminators drive client decisions.
 pub fn scrub_acp_error(mut err: acp::Error) -> acp::Error {
     if let Some(upstream) = err.data.as_mut().and_then(|data| data.get_mut("upstream")) {
         fuigo_sampling_types::upstream_vocab::project_json(upstream);
@@ -40,12 +35,17 @@ pub fn scrub_acp_error(mut err: acp::Error) -> acp::Error {
         Some(serde_json::Value::String(text)) => {
             sent_credentials::scrub_in_place(text);
         }
-        Some(serde_json::Value::Object(map)) => {
-            if let Some(serde_json::Value::String(text)) = map.get_mut("message") {
-                sent_credentials::scrub_in_place(text);
+        Some(data) => {
+            for path in ["/message", "/response_headers/x-flux-hold-reason"] {
+                if let Some(serde_json::Value::String(text)) = data.pointer_mut(path) {
+                    sent_credentials::scrub_in_place(text);
+                }
+            }
+            if let Some(fields) = data.pointer_mut("/body/provider_specific_fields") {
+                sent_credentials::scrub_json_strings(fields);
             }
         }
-        _ => {}
+        None => {}
     }
     err
 }
@@ -469,6 +469,52 @@ mod tests {
         assert_eq!(data["error_kind"], "auth");
         assert_eq!(data["rule"], "p70b-unit-cred-0001");
         assert_eq!(data["http_status"], 401);
+    }
+
+    #[test]
+    fn hold_details_are_scrubbed_on_live_and_replayed_failures() {
+        use fuigo_sampler::SamplingErrorInfo;
+        use fuigo_sampling_types::{SamplingError, error::UpstreamError};
+        use serde_json::json;
+
+        let echoed = "sample-hold-value";
+        sent_credentials::record(echoed);
+        let body = json!({"error": {"provider_specific_fields": {
+            "code": echoed, "reason": echoed, "available_at": echoed,
+            "retry_after_seconds": echoed, "resets_at": echoed
+        }}});
+        let mut upstream = UpstreamError::default().with_body(429, body.to_string().as_bytes());
+        upstream.client_hold.hold_reason = Some(format!("hold {echoed}"));
+        let info = SamplingErrorInfo::from(&SamplingError::Api {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            message: "busy".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+            upstream_state: None,
+            upstream_type: None,
+            upstream_details: upstream,
+        });
+        let replay = serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
+        for failure in [info, replay] {
+            let data =
+                crate::sampling::error::sampling_error_data("busy".into(), Some(429), &failure);
+            let err = scrub_acp_error(acp::Error::internal_error().data(data));
+            let data = err.data.unwrap();
+            assert_eq!(
+                data["response_headers"]["x-flux-hold-reason"],
+                "hold <redacted>"
+            );
+            assert_eq!(
+                data["body"]["provider_specific_fields"],
+                json!({
+                    "code": "<redacted>", "reason": "<redacted>", "available_at": "<redacted>",
+                    "retry_after_seconds": "<redacted>", "resets_at": "<redacted>"
+                })
+            );
+            assert_eq!(data["http_status"], 429);
+        }
     }
 
     #[test]

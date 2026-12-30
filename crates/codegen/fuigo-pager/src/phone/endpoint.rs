@@ -262,6 +262,19 @@ pub(crate) fn permission_card(
     perm: &crate::views::permission_view::PermissionViewState,
 ) -> Card {
     let call = &perm.request.request.tool_call;
+    if perm
+        .request
+        .request
+        .meta
+        .as_ref()
+        .is_some_and(|m| m.get("fuigo/screen") == Some(&Value::Bool(true)))
+    {
+        return super::mirror::terminal_card(
+            session,
+            &call.tool_call_id.0,
+            "Answer the screen question in the terminal",
+        );
+    }
     let fields = &call.fields;
     // The subagent's label first and the auto-review reason last, as the terminal's card shows them (review note 3).
     let mut detail = perm.subagent_label.clone().unwrap_or_default();

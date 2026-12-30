@@ -15,7 +15,7 @@ pub use self::{
     },
     gateway::{
         AcpAgentGatewayReceiver, AcpAgentGatewaySender, AcpClientGatewayReceiver,
-        AcpClientGatewaySender, AcpGatewayReceiver, AcpGatewaySender, acp_gateway,
+        AcpClientGatewaySender, AcpGatewayReceiver, AcpGatewaySender, acp_gateway, withhold_screen,
     },
     message::{
         AcpAgentMessage, AcpAgentMessageBox, AcpAgentMessageGeneric, AcpArgs, AcpArgsBox,

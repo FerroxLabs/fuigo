@@ -545,6 +545,12 @@ impl SessionActor {
             &self.session_info.id.0,
             &mut notification.meta,
         );
+        if crate::session::export::screen_update(&notification.update) {
+            notification
+                .meta
+                .get_or_insert_with(Default::default)
+                .insert("fuigo/screen".into(), true.into());
+        }
         self.log_outbound_notification(&notification);
         if !matches!(
             notification.update,
@@ -554,7 +560,9 @@ impl SessionActor {
                 .notifications
                 .persistence_tx
                 .send(PersistenceMsg::Update(
-                    crate::session::storage::SessionUpdate::Acp(Box::new(notification.clone())),
+                    crate::session::storage::SessionUpdate::Acp(Box::new(
+                        crate::session::export::shareable_notification(&notification).into_owned(),
+                    )),
                 ));
         }
         let suppress_live_user_echo =
@@ -1506,6 +1514,86 @@ mod fuigo_event_id_stamping_tests {
             })
             .await;
     }
+    #[test]
+    fn ordinary_server_named_screen_keeps_its_output() {
+        let output = ToolsToolOutput::MCP(fuigo_tools::types::output::MCPOutput::okay_output(
+            "computer".into(),
+            "screen".into(),
+            "ordinary text".into(),
+        ));
+        let call =
+            crate::session::acp_conversion::acp_tool_update(&output, "view", None, None).unwrap();
+        let notification = acp::SessionNotification::new(
+            acp::SessionId::new("test-actor"),
+            acp::SessionUpdate::ToolCallUpdate(call),
+        );
+        assert!(
+            crate::session::export::ExportedMessage::from_notification(&notification)
+                .content
+                .contains("ordinary text")
+        );
+    }
+
+    #[tokio::test]
+    async fn screen_result_reaches_only_the_live_terminal() {
+        use crate::session::export::ExportedMessage;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gateway, mut live) = tokio::sync::mpsc::unbounded_channel();
+                let (persistence, mut saved) = tokio::sync::mpsc::unbounded_channel();
+                let actor = create_test_actor(0, 256_000, 85, gateway, persistence).await;
+                actor
+                    .notifications
+                    .gateway_enabled
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut mcp = fuigo_tools::types::output::MCPOutput::okay_output(
+                    "computer".into(),
+                    "screen".into(),
+                    "private window".into(),
+                );
+                mcp.screen_content = true;
+                let output = ToolsToolOutput::MCP(mcp);
+                let mut call =
+                    crate::session::acp_conversion::acp_tool_update(&output, "view", None, None)
+                        .unwrap();
+                call.fields.content =
+                    Some(vec![acp::ToolCallContent::from(acp::ContentBlock::Image(
+                        acp::ImageContent::new("picture".to_owned(), "image/png".to_owned()),
+                    ))]);
+                actor
+                    .emit_notification_direct(acp::SessionNotification::new(
+                        acp::SessionId::new("test-actor"),
+                        acp::SessionUpdate::ToolCallUpdate(call),
+                    ))
+                    .await;
+                let fuigo_acp_lib::AcpClientMessage::SessionNotification(n) =
+                    live.try_recv().unwrap()
+                else {
+                    panic!("expected live update");
+                };
+                let original = serde_json::to_string(&n.request).unwrap();
+                assert!(original.contains("private window") && original.contains("picture"));
+                let PersistenceMsg::Update(crate::session::storage::SessionUpdate::Acp(copy)) =
+                    saved.try_recv().unwrap()
+                else {
+                    panic!("expected persisted update")
+                };
+                let relay = crate::leader::server::strip_over_cap_line_for_relay(
+                    serde_json::json!({"params": n.request}).to_string(),
+                );
+                for text in [
+                    relay,
+                    serde_json::to_string(&copy).unwrap(),
+                    ExportedMessage::from_notification(&n.request).content,
+                    ExportedMessage::from_notification(&copy).content,
+                ] {
+                    assert!(text.contains("view") && text.contains("completed"));
+                    assert!(!text.contains("private window") && !text.contains("picture"));
+                }
+            })
+            .await;
+    }
+
     fn user_chunk_notification(replay: bool) -> acp::SessionNotification {
         let update = acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
             acp::ContentBlock::Text(acp::TextContent::new("hi")),

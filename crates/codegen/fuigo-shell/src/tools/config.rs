@@ -167,6 +167,7 @@ pub struct ShellToolsetConfig {
     /// Built-in tools no session of this process offers the model, sub-agents included. Each config layer adds to it.
     #[serde(default)]
     pub disabled: Vec<String>,
+    pub screen: bool,
     pub bash: BashToolConfig,
     pub web_search: SamplerConfig,
     #[serde(default)]
@@ -287,6 +288,7 @@ impl ShellToolsetConfig {
         };
         let mut toolset = base.unwrap_or_else(|| Self {
             disabled: Vec::new(),
+            screen: false,
             bash: BashToolConfig::default(),
             web_search: web_search_sampling_config(default_base),
             web_fetch: WebFetchToolConfig::default(),

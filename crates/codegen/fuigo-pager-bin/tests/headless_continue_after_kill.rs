@@ -300,7 +300,7 @@ async fn a_live_recoverer_elsewhere_bounds_the_load_then_releases_it() {
         .await
         .expect("start the mock inference server");
     server.preset_allow_access();
-    let sandbox = TestSandbox::builder().git().mock_url(server.url()).build();
+    let mut sandbox = TestSandbox::builder().git().mock_url(server.url()).build();
     let server = std::sync::Arc::new(server);
     let s = server.clone();
     tokio::task::spawn_blocking(move || {
@@ -320,7 +320,15 @@ async fn a_live_recoverer_elsewhere_bounds_the_load_then_releases_it() {
         assert_eq!(rc, 0, "the killed run must have released the session");
 
         let before = s.request_bodies().len();
+        // An external pager may not have the test clock. Exercise its entire wait.
+        let prior = if std::env::var_os("PAGER_BINARY").is_none() {
+            sandbox.set_env("FUIGO_TEST_OWNER_WAIT_SECS", "50");
+            Duration::from_secs(50)
+        } else {
+            Duration::ZERO
+        };
         let busy = run(&sandbox, &CONTINUE, Duration::from_secs(120));
+        sandbox.remove_env("FUIGO_TEST_OWNER_WAIT_SECS");
         assert_ne!(
             busy.code,
             Some(0),
@@ -334,10 +342,10 @@ async fn a_live_recoverer_elsewhere_bounds_the_load_then_releases_it() {
             busy.stdout,
             busy.stderr
         );
+        let elapsed = prior + busy.elapsed;
         assert!(
-            busy.elapsed >= Duration::from_secs(55) && busy.elapsed < Duration::from_secs(100),
-            "the refusal comes after the 60 s bound, not before and not much later: {:?}",
-            busy.elapsed
+            elapsed >= Duration::from_secs(60) && elapsed < Duration::from_secs(100),
+            "the refusal must come at the 60 s bound, including {prior:?} already waited: {elapsed:?}"
         );
         assert_eq!(
             s.request_bodies().len(),

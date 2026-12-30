@@ -164,6 +164,25 @@ impl SessionActor {
         let mut unique = stripped_urls;
         unique.sort();
         unique.dedup();
+        let in_question = self
+            .chat_state_handle
+            .get_conversation_for_model()
+            .await
+            .iter()
+            .rfind(|item| fuigo_chat_state::compaction_utils::is_real_user_turn(item))
+            .is_some_and(|item| {
+                matches!(item, fuigo_sampling_types::ConversationItem::User(user) if user.content.iter().any(|part| {
+                    matches!(part, fuigo_sampling_types::ContentPart::Image { url } if unique.contains(url))
+                }))
+            });
+        self.compaction
+            .left_out
+            .borrow_mut()
+            .insert(if in_question {
+                "questionImages"
+            } else {
+                "history"
+            });
         if persist_deferred {
             let mut pending = self.pending_image_strip.lock();
             let timed_out = pending
