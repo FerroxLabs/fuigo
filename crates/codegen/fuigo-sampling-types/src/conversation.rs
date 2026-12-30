@@ -384,6 +384,8 @@ pub enum OutputSlot {
 /// Tool result message
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResultItem {
+    #[serde(skip)]
+    pub screen: Option<Arc<ScreenView>>,
     /// ID of the tool call this is responding to
     pub tool_call_id: String,
     /// The result content
@@ -392,6 +394,69 @@ pub struct ToolResultItem {
     /// When non-empty, the API conversion layers embed these directly in the tool result message rather than in a separate follow-up user message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ContentPart>,
+}
+
+const SCREEN_NOTE: &str = "[Screen content withheld]";
+
+pub struct ScreenView {
+    session: String,
+    provider: String,
+    content: Arc<str>,
+    images: Vec<ContentPart>,
+}
+
+impl std::fmt::Debug for ScreenView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SCREEN_NOTE)
+    }
+}
+
+impl ToolResultItem {
+    pub fn keep_screen_local(&mut self, session: String, provider: Option<String>) {
+        let content = std::mem::replace(&mut self.content, SCREEN_NOTE.into());
+        let images = std::mem::take(&mut self.images);
+        self.screen = provider.filter(|p| !p.is_empty()).map(|provider| {
+            Arc::new(ScreenView {
+                session,
+                provider,
+                content,
+                images,
+            })
+        });
+    }
+
+    pub fn present_screen(&mut self, session: &str, provider: &str) {
+        if let Some(view) = &self.screen
+            && self.content.as_ref() == SCREEN_NOTE
+            && view.session == session
+            && view.provider == provider
+        {
+            self.content = view.content.clone();
+            self.images.clone_from(&view.images);
+        }
+    }
+}
+
+impl ConversationRequest {
+    // The sampler can take a newer configuration than the one the request was built with.
+    pub fn restrict_screen(&mut self, provider: &str) {
+        for item in &mut self.items {
+            if let ConversationItem::ToolResult(result) = item
+                && let Some(view) = result.screen.take()
+            {
+                self.trace = None;
+                if !matches!(
+                    self.purpose,
+                    RequestPurpose::Work | RequestPurpose::Completion
+                ) || self.x_fuigo_session_id.as_deref() != Some(view.session.as_str())
+                    || view.provider != provider
+                {
+                    result.content = SCREEN_NOTE.into();
+                    result.images.clear();
+                }
+            }
+        }
+    }
 }
 
 /// A server-side tool call from the backend agentic sampler.
@@ -1024,7 +1089,11 @@ pub fn strip_images_by_url(items: &mut [ConversationItem], urls: &[Arc<str>]) ->
 pub const IMAGE_STRIP_PLACEHOLDER: &str = "[image removed — the server could not process it; \
      its contents are unavailable. Ask the user to re-attach the image if it is still needed.]";
 
-/// User images become [`IMAGE_STRIP_PLACEHOLDER`]; tool-result images are dropped (a placeholder there is invisible to the conversion layers).
+/// Appended to a tool result that lost images: its image list cannot carry text that the model sees.
+pub const TOOL_IMAGE_STRIP_NOTE: &str = "[One or more images of this tool result were removed because the server refused them or the request. \
+     Do not describe or reason about their contents from memory.]";
+
+/// User images become [`IMAGE_STRIP_PLACEHOLDER`]; tool-result images are dropped and [`TOOL_IMAGE_STRIP_NOTE`] says so.
 fn strip_images_where(
     items: &mut [ConversationItem],
     mut should_strip: impl FnMut(&str) -> bool,
@@ -1046,6 +1115,7 @@ fn strip_images_where(
                 }
             }
             ConversationItem::ToolResult(t) => {
+                let before = stripped.len();
                 t.images.retain(|part| match part {
                     ContentPart::Image { url } if should_strip(url) => {
                         stripped.push(Arc::clone(url));
@@ -1053,6 +1123,9 @@ fn strip_images_where(
                     }
                     ContentPart::Image { .. } | ContentPart::Text { .. } => true,
                 });
+                if stripped.len() > before && !t.content.contains(TOOL_IMAGE_STRIP_NOTE) {
+                    t.content = format!("{}\n\n{TOOL_IMAGE_STRIP_NOTE}", t.content).into();
+                }
             }
             // Exhaustive on purpose, the items here and the content parts above
             // A future image-bearing variant of either must choose its strip behavior here, not silently keep images
@@ -1918,6 +1991,7 @@ impl ConversationItem {
     /// Create a tool result message
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self::ToolResult(ToolResultItem {
+            screen: None,
             tool_call_id: tool_call_id.into(),
             content: Arc::<str>::from(content.into()),
             images: Vec::new(),
@@ -1933,6 +2007,7 @@ impl ConversationItem {
         images: Vec<ContentPart>,
     ) -> Self {
         Self::ToolResult(ToolResultItem {
+            screen: None,
             tool_call_id: tool_call_id.into(),
             content: Arc::<str>::from(content.into()),
             images,
@@ -5108,8 +5183,8 @@ mod tests {
             assert!(t.images.is_empty(), "images should be cleared after strip");
             assert_eq!(
                 t.content.as_ref(),
-                "Read image file: photo.png",
-                "text content preserved"
+                format!("Read image file: photo.png\n\n{TOOL_IMAGE_STRIP_NOTE}"),
+                "the text stays and the model is told"
             );
         } else {
             panic!("Expected ToolResult");

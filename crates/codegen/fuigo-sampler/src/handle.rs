@@ -71,6 +71,7 @@ impl SamplerHandle {
     pub fn submit(&self, request_id: RequestId, request: ConversationRequest) {
         let _ = self.cmd_tx.send(SamplerCommand::Submit {
             request_id,
+            step: crate::retry::StepSends::submission(request.prior_sends),
             request: Box::new(request),
             config: None,
             completion_tx: None,
@@ -86,6 +87,7 @@ impl SamplerHandle {
     ) {
         let _ = self.cmd_tx.send(SamplerCommand::Submit {
             request_id,
+            step: crate::retry::StepSends::submission(request.prior_sends),
             request: Box::new(request),
             config: Some(Box::new(config)),
             completion_tx: None,
@@ -145,48 +147,28 @@ impl SamplerHandle {
         request_id: RequestId,
         request: ConversationRequest,
     ) -> CollectedSamplingResult {
-        // RAII guard: when this future is dropped (cancel, panic, or normal return), tell the sampler actor to cancel the in-flight request_id
-        // No-op if the actor already finished and removed it from its active set
-        struct CancelOnDrop {
-            cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
-            request_id: RequestId,
-        }
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                let _ = self.cmd_tx.send(SamplerCommand::Cancel {
-                    request_id: self.request_id.clone(),
-                });
-            }
-        }
-
         let (completion_tx, completion_rx) = oneshot::channel();
-        let cancel_id = request_id.clone();
-
-        // Only create the guard if Submit actually reached the actor
-        let _guard = self
-            .cmd_tx
-            .send(SamplerCommand::Submit {
-                request_id,
-                request: Box::new(request),
-                config: None,
-                completion_tx: Some(completion_tx),
-            })
-            .ok()
-            .map(|_| CancelOnDrop {
-                cmd_tx: self.cmd_tx.clone(),
-                request_id: cancel_id,
-            });
-        completion_rx
-            .await
-            .unwrap_or_else(|_| CollectedSamplingResult {
-                result: Err(SamplingError::auth_unknown(
-                    "sampler actor dropped before completion",
-                )),
-                terminal_event_queued: false,
-                doom_loop_signals: Vec::new(),
-                doom_loop_recovery_attempts: Vec::new(),
-                attempts: 0,
-                accounting: Default::default(),
-            })
+        let step = crate::retry::StepSends::submission(request.prior_sends);
+        // Cancel even a queued request without waiting for another actor command.
+        let guard = step.cancel.clone().drop_guard();
+        let _ = self.cmd_tx.send(SamplerCommand::Submit {
+            request_id,
+            step,
+            request: Box::new(request),
+            config: None,
+            completion_tx: Some(completion_tx),
+        });
+        let result = completion_rx.await;
+        let _ = guard.disarm();
+        result.unwrap_or_else(|_| CollectedSamplingResult {
+            result: Err(SamplingError::auth_unknown(
+                "sampler actor dropped before completion",
+            )),
+            terminal_event_queued: false,
+            doom_loop_signals: Vec::new(),
+            doom_loop_recovery_attempts: Vec::new(),
+            attempts: 0,
+            accounting: Default::default(),
+        })
     }
 }

@@ -240,8 +240,8 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `features.support_permission` | `boolean` | `yes` | `user` | Allow the agent to ask permission for tool executions. |
 | `features.telemetry` | `boolean / session_metrics / off` | `pin` | `user` | Product telemetry mode. Enterprise default is off. |
 | `features.terminal_theme` | `boolean` | `pin` | `user` | Reveal the transparent `terminal` theme in `/theme` and the settings chooser. Default false. Also `FUIGO_TERMINAL_THEME`. |
-| `features.title_refresh` | `boolean` | `pin` | `user` | Early-session auto-title refresh. Unset, it follows `turn_summary`, including the client condition there. Pin this in requirements to beat FUIGO_TITLE_REFRESH. |
-| `features.turn_summary` | `boolean` | `pin` | `user` | A one-line summary after each turn. Default: only while an attached client displays it (any client that does not set `fuigo/postTurnDisplay` to `false`). `true` makes it for every interactive client, `false` for none. Also `FUIGO_TURN_SUMMARY`. |
+| `features.title_refresh` | `boolean` | `pin` | `user` | Early-session auto-title refresh. It inherits the `turn_summary` setting unless set separately. Pin this in requirements to beat FUIGO_TITLE_REFRESH. |
+| `features.turn_summary` | `boolean` | `pin` | `user` | The terminal requests a summary when the dashboard or an expanded session card can show it. [ACP hosts](15-agent-mode.md) receive it after each turn unless they opt out. `true` makes it for every interactive client, `false` for none. Also `FUIGO_TURN_SUMMARY`. |
 | `features.two_pass_compaction` | `boolean` | `pin` | `user` | Enable or disable `two_pass_compaction`. Default true. Also `FUIGO_TWO_PASS_COMPACTION`. |
 | `features.code_mode` | `boolean` | — | `user` | Enable the experimental `batch_tools` tool. Default `false`. `FUIGO_CODE_MODE` overrides the file setting. |
 | `features.video_gen` | `boolean` | `pin` | `user` | Enable video tools / `/imagine-video`. |
@@ -408,7 +408,7 @@ A paused workflow survives a restart. Automatic resume requires a trusted folder
 | `model.<id>.hidden` | `boolean` | `yes` | `user` | Hide this model from the picker. Still usable via `-m`. |
 | `model.<id>.inference_idle_timeout_secs` | `number` | `yes` | `user` | Idle timeout for streaming inference on this model. |
 | `model.<id>.max_completion_tokens` | `number` | `yes` | `user` | Per-model max completion tokens. |
-| `model.<id>.max_retries` | `number` | `yes` | `user` | Inference retries for this model (attempts, counting the first). `FUIGO_MAX_RETRIES` overrides it. Empty responses are capped lower whatever this says: every empty reply of one request — reasoning-only (reasoning tokens, no text, no tool call) and fully empty alike — shares one budget of 3 attempts, so at most two resends, 2 s apart, however many retries of other errors came first; a lower value still wins, and the progress line's denominator drops with it. |
+| `model.<id>.max_retries` | `number` | `yes` | `user` | Attempts for an inference request, counting the first. `FUIGO_MAX_RETRIES` overrides it. Fully empty replies get at most three attempts. Chat Completions replies with only reasoning can get six attempts and a final nudge unless retries are disabled. Use `FUIGO_MAX_SENDS_PER_STEP` for one ceiling across all attempts. |
 | `model.<id>.model` | `string` | `yes` | `user` | Model id sent to the API. |
 | `model.<id>.model_family` | `string` | `yes` | `user` | Family id used for compaction and capability grouping. |
 | `model.<id>.model_provider` | `string` | `yes` | `user` | Named `[model_providers.<name>]` provider id for this model. |
@@ -428,6 +428,10 @@ A paused workflow survives a restart. Automatic resume requires a trusted folder
 | `model.<id>.top_p` | `number` | `yes` | `user` | Per-model top_p. |
 | `model.<id>.use_concise` | `boolean` | `yes` | `user` | Use the concise tool-description pack for this model. |
 
+`FUIGO_MAX_SENDS_PER_STEP=N` limits provider requests for one model answer, including the first request. The limit is at least 1, so `0` and `1` both allow a single send. Running a tool starts a fresh count. Dropping a cut-off tool call does not. Each `/btw` question and goal evaluation has its own count. Retries after errors, interrupted streams, sign-in or rate-limit waits, empty replies, thinking-only nudges, doom-loop resampling and automatic compaction all share the count. A summary must leave one send for the answer. A typed `/compact` or an idle summary has its own count, which covers the whole run. A 413 can still trigger a smaller request with pictures omitted inside this limit, even with a low `FUIGO_MAX_RETRIES`.
+
+For example, `4` allows a 502, a 413, a summary and the answer. With `3`, the same two errors leave too little room for a summary, so the step ends with the 413. The setting is environment-only. Unset or invalid values keep the existing retry rules.
+
 ### `model_providers`
 
 | Key | Type / Values | Requirements | Managed | Details |
@@ -439,7 +443,7 @@ A paused workflow survives a restart. Automatic resume requires a trusted folder
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
 | `models.agent_type` | `string` | `yes` | `user` | Fallback agent_type for models without a per-model override. |
-| `models.allowed_models` | `string[]` | `pin` | `user` | Glob allowlist for the model picker, default, and `-m`. Empty means no restriction. A `requirements.toml` pin replaces the user's list (it matches model ids, not your `[model.*]` names), and choosing a model outside it is refused everywhere (`-m`, `/model`, ACP `session/set_model`, the configured default, and subagent models from `[subagents.models]`, agent definitions, goal/persona overrides and resume, which inherit the parent model instead). A pinned value that is not a list of strings allows no model. |
+| `models.allowed_models` | `string[]` | `pin` | `user` | Glob allowlist for the model picker, default, and `-m`. Empty means no restriction. A `requirements.toml` pin replaces the user's list (it matches model ids, not your `[model.*]` names), and choosing a model outside it is refused everywhere (`-m`, `/model`, ACP `session/set_model`, the configured default, and subagent models from `[subagents.models]`, agent definitions, goal/persona overrides and resume). A pinned value that is not a list of strings allows no model. |
 | `models.default` | `string` | `yes` | `user` | Model used for new sessions. Also `FUIGO_DEFAULT_MODEL`, `--model`, `-m`, which win over a value in `requirements.toml`; to restrict the choice, pin `models.allowed_models`. |
 | `models.default_reasoning_effort` | `string` | `yes` | `user` | Default reasoning effort for the default model when the model supports it. |
 | `models.disabled_models` | `string[]` | `yes` | `user` | Remove these model IDs from the catalog. Wins over `hidden_models`. |
@@ -597,6 +601,7 @@ Custom profile definitions live separately in `sandbox.toml`, under `[profiles.<
 | `toolset.bash.max_timeout_secs` | `number` | `yes` | `user` | Cap on model-requested foreground timeouts. |
 | `toolset.bash.output_byte_limit` | `number` | `yes` | `user` | Max captured bash output in bytes. |
 | `toolset.bash.timeout_secs` | `number` | `yes` | `user` | Foreground bash command timeout in seconds. |
+| `toolset.screen` | `bool` | `no` | `user` | Offer [computer and browser control](31-computer-control.md) in new terminal sessions. Default `false`. |
 | `toolset.disabled` | `string[]` | `yes` | `user` | Built-in tools the model is never offered, sub-agents included. Every layer adds to the list. Overlay-allowlisted. See [Tool configuration](05-configuration.md#tool-configuration). |
 | `toolset.file_toolset` | `standard / hashline` | `yes` | `user` | File edit tool scheme. |
 | `toolset.web_fetch.allowed_domains` | `string[]` | `yes` | `user` | Domain allowlist override for web_fetch. |

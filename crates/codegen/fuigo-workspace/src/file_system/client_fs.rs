@@ -34,6 +34,9 @@ const MAX_READ_BYTES: u64 = super::walk::MAX_READ_BYTES;
 /// Bound on memoized hashes; the memo is cleared (not LRU-evicted) when full, and entries re-hash on next use.
 const HASH_MEMO_CAPACITY: usize = 4096;
 
+/// Far above the step of any file clock (4 ms seen on Linux, 2 s on FAT).
+const MEMO_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+
 // =========================================================================
 // (path, size, stamp) → hash memo
 // =========================================================================
@@ -107,7 +110,8 @@ async fn resolve(
 
 /// Memo validity stamp for a file: its mtime, plus its change time on Unix.
 /// mtime alone is set by the writer (`cp -p`, archive extraction), so a same-size replacement could keep the old stamp; ctime cannot be set from userland.
-fn memo_stamp(md: &std::fs::Metadata) -> Option<i64> {
+/// `None` (hash again) for a file changed less than [`MEMO_SETTLE`] before `now`, or after it: the next write could get the same times.
+fn memo_stamp(md: &std::fs::Metadata, now: std::time::SystemTime) -> Option<i64> {
     let mtime_ms = system_time_ms(md.modified().ok()?);
     #[cfg(unix)]
     {
@@ -116,12 +120,16 @@ fn memo_stamp(md: &std::fs::Metadata) -> Option<i64> {
             .ctime()
             .wrapping_mul(1_000_000_000)
             .wrapping_add(md.ctime_nsec());
-        Some(mtime_ms.wrapping_mul(1_000_003) ^ ctime_ns)
+        settled(ctime_ns / 1_000_000, now).then(|| mtime_ms.wrapping_mul(1_000_003) ^ ctime_ns)
     }
     #[cfg(not(unix))]
     {
-        Some(mtime_ms)
+        settled(mtime_ms, now).then_some(mtime_ms)
     }
+}
+
+fn settled(changed_ms: i64, now: std::time::SystemTime) -> bool {
+    system_time_ms(now).saturating_sub(changed_ms) >= MEMO_SETTLE.as_millis() as i64
 }
 
 fn system_time_ms(st: std::time::SystemTime) -> i64 {
@@ -253,7 +261,7 @@ pub(crate) async fn stat(
     }
     let size = md.len();
     let memo = &ws.shared.client_fs_hash_memo;
-    let stamp = memo_stamp(&md);
+    let stamp = memo_stamp(&md, std::time::SystemTime::now());
     let hash = match stamp.and_then(|m| memo.lookup(&abs, size, m)) {
         Some(hash) => hash,
         None => {
@@ -305,7 +313,7 @@ pub(crate) async fn read_file(
     let length = super::walk::clamp_read_length(req.length, req.max_bytes);
 
     let memo = &ws.shared.client_fs_hash_memo;
-    let stamp = memo_stamp(&md);
+    let stamp = memo_stamp(&md, std::time::SystemTime::now());
     let (hash, chunk, size) = match stamp.and_then(|m| memo.lookup(&abs, size, m)) {
         Some(hash) => {
             let chunk = super::walk::read_range(&abs, offset, length)
@@ -508,6 +516,19 @@ mod tests {
         assert_eq!(memo.lookup(path, 10, 1000), None);
     }
 
+    #[test]
+    fn a_file_changed_just_now_or_in_the_future_has_no_stamp() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let md = file.as_file().metadata().unwrap();
+        let changed = md.modified().unwrap();
+        let after = |ms| memo_stamp(&md, changed + std::time::Duration::from_millis(ms));
+        assert_eq!(after(0), None);
+        assert_eq!(after(2_900), None);
+        assert!(after(3_100).is_some());
+        let before = changed - std::time::Duration::from_secs(60);
+        assert_eq!(memo_stamp(&md, before), None);
+    }
+
     /// `stat` consults the memo (no re-hash for an unchanged file) and recomputes when `(size, mtime)` no longer match.
     #[tokio::test]
     async fn stat_uses_memo_until_file_changes() {
@@ -527,8 +548,9 @@ mod tests {
         // Plant a sentinel hash for the file's current (size, mtime)
         // A second stat must return the sentinel, proof it did not re-hash
         let abs = root.join("data.txt");
+        tokio::time::sleep(MEMO_SETTLE + std::time::Duration::from_millis(100)).await;
         let md = std::fs::metadata(&abs).unwrap();
-        let stamp = memo_stamp(&md).unwrap();
+        let stamp = memo_stamp(&md, std::time::SystemTime::now()).unwrap();
         ws.shared
             .client_fs_hash_memo
             .store(&abs, md.len(), stamp, "sentinel".into());

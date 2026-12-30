@@ -4,6 +4,7 @@
 //! kernel drops that mount in here, and the new file is open to whatever the rest of the sandbox allows. This module
 //! remembers what was protected at startup, notices what no longer is, and keeps commands out of the top level of the
 //! Fuigo home with a Landlock layer of their own, which does not depend on any mount.
+use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -20,7 +21,7 @@ struct State {
     /// Those that were mounted read-only at startup: one that no longer is has lost its mount.
     mounted: Vec<PathBuf>,
     /// The read-denied paths with the device and inode of the placeholder over each.
-    hidden: Vec<(PathBuf, u64, u64)>,
+    hidden: BTreeSet<(PathBuf, u64, u64)>,
     home: HomeGuard,
     #[cfg_attr(not(feature = "enforce"), allow(dead_code))]
     own: Option<OwnWrites>,
@@ -65,7 +66,7 @@ struct HomeLayer {
 static STATE: RwLock<State> = RwLock::new(State {
     read_only: Vec::new(),
     mounted: Vec::new(),
-    hidden: Vec::new(),
+    hidden: BTreeSet::new(),
     home: HomeGuard::None,
     own: None,
 });
@@ -125,10 +126,7 @@ pub(crate) fn record_mount(path: PathBuf) {
 pub(crate) fn record_hidden(path: &Path) {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         let entry = (path.to_path_buf(), meta.dev(), meta.ino());
-        let mut state = state_mut();
-        if !state.hidden.contains(&entry) {
-            state.hidden.push(entry);
-        }
+        state_mut().hidden.insert(entry);
     }
 }
 

@@ -1437,7 +1437,17 @@ pub(crate) fn fail_agent_after_failed_reconnect(agent: &mut AgentView) {
     agent.session.loading_replay = false;
     agent.unbind_session_id();
     agent.load_failed = true;
+    // A replayed permission owns the composer. Recover unsent rows into the draft behind it.
+    let followup = agent.permission_stashed_prompt.take().map(|draft| {
+        let followup = agent.prompt.stash();
+        agent.prompt.restore(draft);
+        followup
+    });
     restore_prompts_held_during_load(agent);
+    if let Some(followup) = followup {
+        agent.permission_stashed_prompt = Some(agent.prompt.stash());
+        agent.prompt.restore(followup);
+    }
     // Minimal mode shows no toasts, so the notice also goes to the scrollback
     agent.scrollback.push_block(RenderBlock::system(
         crate::app::dispatch::prompt::LOAD_FAILED_NOTICE.to_owned(),

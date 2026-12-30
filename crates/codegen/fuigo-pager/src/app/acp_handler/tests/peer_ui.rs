@@ -261,7 +261,7 @@ async fn open_dialog(app: &mut AppView, tx: &fuigo_acp_lib::AcpAgentTx) {
     assert!(peer(app).dialog_open());
 }
 
-fn draw_agent(app: &mut AppView, w: u16, h: u16) -> Vec<String> {
+pub(super) fn draw_agent(app: &mut AppView, w: u16, h: u16) -> Vec<String> {
     let reg = crate::actions::ActionRegistry::defaults();
     let area = ratatui::layout::Rect::new(0, 0, w, h);
     let mut buf = ratatui::buffer::Buffer::empty(area);

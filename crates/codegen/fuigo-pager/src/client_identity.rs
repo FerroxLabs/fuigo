@@ -1,6 +1,14 @@
 pub const PAGER_CLIENT_TYPE: &str = "fuigo-pager";
 pub const HEADLESS_CLIENT_TYPE: &str = "fuigo-shell";
 
+pub(crate) fn stamp_pager_dream(meta: &mut agent_client_protocol::Meta) {
+    meta.insert("clientIdentifier".into(), PAGER_CLIENT_TYPE.into());
+    meta.insert(
+        fuigo_shell::session::memory::PAGER_DREAM_META.into(),
+        true.into(),
+    );
+}
+
 pub const PAGER_CLIENT_VERSION: &str = fuigo_version::VERSION;
 
 /// `User-Agent` for the pager's own HTTP clients that call `api.x.ai` directly (voice STT).

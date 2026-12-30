@@ -36,11 +36,11 @@ Fuigo stores each session in its own directory, grouped by working directory. It
   subagents/              # per-subagent metadata (meta.json); the child sessions live in the normal sessions tree
 ```
 
-`summary.json` is the index entry. It records the session summary and generated title, the model ID, the creation and update timestamps, the message counts, and a parent session reference for forked or restored sessions. It also records the latest last-turn summary and session recap so listing surfaces can show them. `updates.jsonl` is the authoritative conversation log that drives `/resume` and session restore. Per-turn token and cost totals are available through `fuigo usage`.
+`summary.json` is the index entry. It records the session summary and generated title, the model ID, the creation and update timestamps, the message counts, and a parent session reference for forked or restored sessions. It also records the latest last-turn summary and session recap so listing surfaces can show them. A waiting turn summary survives a token refresh when Fuigo can verify that the login, endpoint and model are unchanged. `updates.jsonl` is the authoritative conversation log that drives `/resume` and session restore. Per-turn token and cost totals are available through `fuigo usage`.
 
 ### Session titles
 
-The session title shown in the dashboard and `/resume` is generated automatically from the conversation. The prompt border shows a title only after a manual `/rename`, alongside the `Stashed` caption when a draft is stashed. Title generation starts right after your first prompt so a session always has a title, and then the title is regenerated from the whole conversation at a couple of early turns and frozen. This lets the title move past a vague first prompt to reflect what the session is really about, while staying stable afterward so you don't lose track of your sessions. A manual `/rename` always wins: once you rename a session, automatic generation never overrides it. Use `/rename --auto` to hand the title back to automatic generation.
+The session title shown in the dashboard and `/resume` is generated automatically from the conversation. The prompt border shows a title only after a manual `/rename`, alongside the `Stashed` caption when a draft is stashed. By default Fuigo titles the session from your first prompt and may update it once if a short opening message is followed by a more detailed task. A manual `/rename` always wins: once you rename a session, automatic generation never overrides it. Use `/rename --auto` to hand the title back to automatic generation.
 
 ---
 
@@ -367,6 +367,8 @@ When the registry is unavailable, every row appears as `untracked` and the repor
 
 To reclaim space, run `fuigo worktree gc --max-age 7d`, which removes tracked worktrees older than the age you give. Without `--max-age`, gc expires nothing, and it visits only worktrees the registry tracks. Remove an untracked worktree with `fuigo worktree rm <path>`. Both commands take `--dry-run` and report what they would do: gc counts the worktrees it would remove, and `rm` names the path.
 
+On Windows, `fuigo worktree rm` checks for locked files in both the checkout and its Git registration before deleting either, even with `--force`. If a file blocks removal, the command reports the path and exits with an error after trying the other worktrees, so close the file and retry that worktree.
+
 Each run judges as many worktrees as it can in about a minute, because the same pass runs on a timer beside your session and reading a whole working tree is not free. Anything it did not reach is counted as `Not judged this pass` and waits for the next run, so on a machine with a lot to reclaim, run gc again until that number is zero.
 
 Before removing an expired worktree, gc checks whether the removal would destroy work: uncommitted, untracked or ignored files, a commit no surviving ref holds, or state kept only in that worktree's git directory. A worktree it cannot check is kept as well. The report counts kept worktrees and names the reason, separately from the ones a live process held back. `--force` does not skip the check, and `fuigo worktree rm` does not apply it: it removes the path you name.
@@ -403,7 +405,7 @@ The smaller state files -- `summary.json`, `plan.json`, and `signals.json` -- ar
 - `current_model_id` -- the model in use
 - `parent_session_id` -- the source session for a fork or restore
 - `agent_name` -- the agent definition active when the session was last saved
-- `last_turn_summary` -- an ultra-short summary of the most recent turn. The summary and the early title refresh are made only for a client that displays them (any client that does not set `fuigo/postTurnDisplay` to `false`; see [Agent mode](15-agent-mode.md)), unless `turn_summary` or `title_refresh` is set explicitly
+- `last_turn_summary` -- the latest saved one-line summary. By default the terminal requests it for an open session when a dashboard row has room for it or you expand the session card. Switching accounts, providers or models cancels a pending summary, even while the session is parked.
 - `last_recap` -- a bounded preview of the latest session recap
 
 ### Disk Usage

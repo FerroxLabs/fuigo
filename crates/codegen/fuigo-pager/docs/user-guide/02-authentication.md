@@ -20,6 +20,8 @@ Choose how Fuigo reaches a model.
 
 Press a number, or click a row. Esc steps back from a sign-in in progress to the picker. In `/login` the last row reads **Cancel** and leaves everything as it was; each row shows its state ("signed in", "key ••••1234"), so `/login` also switches accounts. An **Enterprise SSO** row appears only when an OIDC issuer or an external auth command is configured.
 
+If Flux Router finishes saving a key after you leave sign-in, Fuigo tells you without displaying the key.
+
 Signing in is the only step. Fuigo reads the account's model list itself and caches it under `~/.fuigo/subscriptions/`; the models appear in `/model` and on the welcome screen with the route each one uses, and nothing is written to `config.toml`. When you have never chosen a default model and Flux Router is not set up, Fuigo starts on the best model of the first signed-in subscription; a default you set yourself is never replaced.
 
 From a script or an SSH session, skip the picker:

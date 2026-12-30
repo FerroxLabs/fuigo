@@ -10,7 +10,7 @@
 //! The exit paths (drop guard, termination-signal thread) restore the outer terminal when the child dies with modes still latched.
 
 use anyhow::Result;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use crate::theme::system_appearance::SystemAppearance;
@@ -66,7 +66,6 @@ fn apply_session_nonce(cmd: &mut portable_pty::CommandBuilder) -> String {
 /// Returns the child exit code on success.
 pub(crate) fn run_wrapped_command(program: &str, args: &[String]) -> Result<i32> {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-    use std::io::Read;
 
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
 
@@ -90,7 +89,6 @@ pub(crate) fn run_wrapped_command(program: &str, args: &[String]) -> Result<i32>
     // Not session-scoped: this is the wrapped process itself.
     #[allow(clippy::disallowed_methods)]
     let mut child = pair.slave.spawn_command(cmd)?;
-    // Drop the slave so we get EOF when child exits.
     drop(pair.slave);
 
     // Obtain reader from the master PTY
@@ -98,7 +96,7 @@ pub(crate) fn run_wrapped_command(program: &str, args: &[String]) -> Result<i32>
     // Cross-thread use of portable-pty's `Write` impl observed EIO (errno 5) on macOS even for small inject payloads
     // Confining `write_all` to a single owner thread avoids that
     // Handles are intentionally detached: `fuigo wrap` is short-lived and exits with the child
-    let mut pty_reader = pair.master.try_clone_reader()?;
+    let pty_reader = pair.master.try_clone_reader()?;
 
     // We deliberately do NOT block SIGWINCH here
     // The resize handler (`sigwinch_loop`) installs a real signal handler via `signal-hook`, which must be free to run when the signal is delivered
@@ -172,10 +170,6 @@ pub(crate) fn run_wrapped_command(program: &str, args: &[String]) -> Result<i32>
 
     // SIGWINCH handling thread: resize the PTY when the outer terminal changes size.
     // We move `pair.master` here since we've already cloned the reader and taken the writer above
-    //
-    // Unix only: there is no SIGWINCH on Windows
-    // On Windows `pair.master` is kept alive inside `pair` until this function returns (after `child.wait`), so the ConPTY stays open for the read loop
-    // The OSC 52 clipboard bridge works identically there; only live resize is unavailable
     #[cfg(unix)]
     {
         let master = pair.master;
@@ -204,31 +198,95 @@ pub(crate) fn run_wrapped_command(program: &str, args: &[String]) -> Result<i32>
                 });
             })
             .with_mode_tracker(Arc::clone(&tracker));
-        let mut buf = [0u8; 8192];
-        loop {
-            match pty_reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let filtered = filter.feed(&buf[..n]);
-                    if !filtered.is_empty() {
-                        if stdout.write_all(&filtered).is_err() {
-                            break;
-                        }
-                        let _ = stdout.flush();
-                    }
-                }
+        let mut forward = |bytes: &[u8]| -> std::io::Result<()> {
+            let filtered = filter.feed(bytes);
+            if !filtered.is_empty() {
+                stdout.write_all(&filtered)?;
+                let _ = stdout.flush();
             }
+            Ok(())
+        };
+        #[cfg(not(unix))]
+        {
+            // A wait error after spawn must not send the command through the exec fallback again.
+            let result = forward_conpty(
+                pty_reader,
+                pair.master,
+                move || Ok(child.wait()?.exit_code() as i32),
+                &mut forward,
+            );
+            Ok(result.unwrap_or_else(|e| {
+                tracing::warn!("wrapped command failed: {e}");
+                1
+            }))
+        }
+        #[cfg(unix)]
+        {
+            let mut pty_reader = pty_reader;
+            read_output(&mut pty_reader, &mut forward);
+            drop(filter);
+            drop(stdout);
+            let status = child.wait()?;
+            // Once reaped, the pid might belong to another process.
+            child_reaped.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(status.exit_code() as i32)
         }
     }
+}
 
-    // Wait for child and extract exit code.
-    let status = child.wait()?;
-    // Reaped: the pid is recyclable from here on, so the signal thread must no longer forward to it
-    #[cfg(unix)]
-    child_reaped.store(true, std::sync::atomic::Ordering::SeqCst);
-    let code = status.exit_code() as i32;
+fn read_output(mut reader: impl Read, mut send: impl FnMut(&[u8]) -> std::io::Result<()>) {
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 || send(&buf[..n]).is_err() {
+            break;
+        }
+    }
+}
 
-    Ok(code)
+#[cfg(any(not(unix), test))]
+fn forward_conpty(
+    reader: impl Read + Send + 'static,
+    master: impl Send + 'static,
+    wait: impl FnOnce() -> Result<i32> + Send + 'static,
+    mut forward: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<i32> {
+    use std::time::{Duration, Instant};
+
+    enum Event {
+        Output(Vec<u8>),
+        Exit(Result<i32>),
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    let output = tx.clone();
+    std::thread::spawn(move || {
+        read_output(reader, |bytes| {
+            output
+                .send(Event::Output(bytes.to_vec()))
+                .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+        });
+    });
+    // ConPTY can hold the output pipe open until its master closes, and closing can itself block.
+    std::thread::spawn(move || {
+        let _ = tx.send(Event::Exit(wait()));
+        drop(tx);
+        drop(master);
+    });
+
+    let status = loop {
+        match rx.recv()? {
+            Event::Output(bytes) => forward(&bytes)?,
+            Event::Exit(status) => break status,
+        }
+    };
+    // Drain final frames, but a surviving writer cannot keep wrap alive after the child exits.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(Event::Output(bytes)) = rx.recv_timeout(left) else {
+            break;
+        };
+        forward(&bytes)?;
+    }
+    status
 }
 
 /// Wait for `SIGWINCH` and resize the PTY master to match the outer terminal.
@@ -397,6 +455,46 @@ fn terminate_signal_loop(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conpty_forwards_clipboard_and_returns_child_status_without_eof() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        let timeout = Duration::from_secs(3);
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (master, closed) = channel::<()>();
+        let (copied, clipboard) = channel();
+        let (done, result) = channel();
+        std::thread::spawn(move || {
+            let mut filter =
+                Osc52Filter::with_sink(move |data| copied.send(data.to_vec()).unwrap());
+            let mut output = Vec::new();
+            let status = forward_conpty(
+                reader,
+                master,
+                move || {
+                    assert_eq!(clipboard.recv_timeout(timeout).unwrap(), b"hello");
+                    Ok(7)
+                },
+                |bytes| {
+                    output.extend(filter.feed(bytes));
+                    Ok(())
+                },
+            );
+            done.send((status, output)).unwrap();
+        });
+        writer.write_all(b"start\x1b]52;c;aGVsbG8=\x07").unwrap();
+        assert_eq!(
+            closed.recv_timeout(timeout),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        writer.write_all(b"end").unwrap();
+        let (status, output) = result.recv_timeout(timeout).unwrap();
+        assert_eq!(status.unwrap(), 7);
+        assert_eq!(output, b"startend");
+        drop(writer);
+    }
+
     #[test]
     fn wrapped_child_gets_a_session_nonce_and_the_reply_has_no_trailing_newline() {
         let mut cmd = portable_pty::CommandBuilder::new("true");

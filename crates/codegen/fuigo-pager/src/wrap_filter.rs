@@ -177,7 +177,7 @@ impl Osc52Filter {
 
     /// Create a filter with a custom clipboard sink (for testing).
     #[cfg(test)]
-    fn with_sink(sink: impl FnMut(&[u8]) + 'static) -> Self {
+    pub(crate) fn with_sink(sink: impl FnMut(&[u8]) + 'static) -> Self {
         Self {
             state: FilterState::Normal,
             buf: Vec::new(),

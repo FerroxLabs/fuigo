@@ -234,7 +234,7 @@ async fn never_resent_refusals_are_final_on_every_surface() {
             (401, "cloud_home_key_malformed", "homeKey"),
             (403, "cloud_home_stopped", "homeStopped"),
             (403, "cloud_home_ip_refused", "homeIpRefused"),
-            (413, "cloud_home_call_too_large", "callTooLarge"),
+            (413, "cost_unbounded", "callTooLarge"),
             (402, "cloud_home_unfunded", "homeUnfunded"),
         ] {
             let o = run(b, refusal(b, status, code, &[]), true).await;
@@ -468,11 +468,19 @@ fn api(
     }
 }
 
-/// A 413 without the Flux code (or away from Flux) still strips images and retries; only the coded one is final.
+/// A request that is too large is tried without images; a cost Flux cannot bound stays final, as no size changes it.
 #[test]
-fn only_the_coded_413_skips_the_image_strip() {
-    let coded = |b: &ApiBackend| refusal_body(b, 413, "cloud_home_call_too_large", "error");
+fn only_an_unbounded_cost_413_skips_the_image_strip() {
+    let coded = |b: &ApiBackend| refusal_body(b, 413, "cost_unbounded", "error");
     for b in &BACKENDS {
+        let large = refusal_body(b, 413, "cloud_home_call_too_large", "error");
+        assert!(
+            matches!(
+                classify_error(&api(413, large, true, None), 0, 15, 2),
+                RetryDecision::RetryWithImageStrip
+            ),
+            "{b:?} too large"
+        );
         assert!(
             matches!(
                 classify_error(&api(413, coded(b), true, None), 0, 15, 2),
@@ -837,7 +845,6 @@ async fn every_cloud_home_code_behaves_as_listed_on_every_surface() {
         (503, "cloud_home_state_lost", Bounded),
         (503, "cloud_home_billing_gate_off", Bounded),
         (503, "cloud_home_gate_disabled", Bounded),
-        (413, "cloud_home_call_too_large", Final("callTooLarge")),
         (413, "cost_unbounded", Final("callTooLarge")),
         (
             400,

@@ -298,6 +298,15 @@ pub(in crate::app::dispatch) fn set_switch_source(label: Option<&'static str>) {
     SWITCH_SOURCE.with(|s| s.set(label));
 }
 
+fn config_write_report(app: &AppView) -> crate::app::actions::ConfigWriteReport {
+    use crate::app::actions::ConfigWriteReport;
+    match app.active_view {
+        ActiveView::Agent(id) => ConfigWriteReport::Agent(id),
+        ActiveView::AgentDashboard if app.dashboard.is_some() => ConfigWriteReport::Dashboard,
+        _ => ConfigWriteReport::Anywhere,
+    }
+}
+
 fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
     app.reconcile_foreign_resume_launch();
     let effects = match action {
@@ -1266,6 +1275,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             vec![]
         }
         Action::CancelTurn => dispatch_cancel_turn(app),
+        Action::CancelTopLevelTurn(id) => super::turn::cancel_top_level_turn(app, id, false),
         Action::CancelTurnChoice(choice) => dispatch_cancel_turn_choice(app, choice),
         Action::KillBgTask(task_id) => dispatch_kill_bg_task(app, task_id),
         Action::KillSubagent(subagent_id) => dispatch_kill_subagent(app, subagent_id),
@@ -1669,16 +1679,14 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             agent_id: app.active_view.agent_id(),
             write,
         }],
-        Action::WriteProviderConfig(request) => {
-            let report_to = match app.active_view {
-                ActiveView::Agent(id) => crate::app::actions::ConfigWriteReport::Agent(id),
-                ActiveView::AgentDashboard if app.dashboard.is_some() => {
-                    crate::app::actions::ConfigWriteReport::Dashboard
-                }
-                _ => crate::app::actions::ConfigWriteReport::Anywhere,
-            };
-            vec![Effect::WriteProviderConfig { request, report_to }]
-        }
+        Action::ComputerControl(enabled) => vec![Effect::ComputerControl {
+            enabled,
+            report_to: config_write_report(app),
+        }],
+        Action::WriteProviderConfig(request) => vec![Effect::WriteProviderConfig {
+            request,
+            report_to: config_write_report(app),
+        }],
         Action::OpenMemoryModal => {
             if let ActiveView::Agent(id) = app.active_view
                 && let Some(agent) = app.agents.get(&id)

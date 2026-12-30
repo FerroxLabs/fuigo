@@ -2769,6 +2769,7 @@ async fn stale_completion_does_not_clear_promoted_turns_running_task() {
                     TurnEpoch::default(),
                     &std::rc::Rc::new(()),
                     Ok(crate::session::commands::PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::EndTurn,
                         total_tokens: 0,
                         turn_snapshot: None,

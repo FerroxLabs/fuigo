@@ -135,7 +135,7 @@ impl LengthSalvage {
 
     /// Advance the state machine for a `Length`-stopped response.
     pub(super) fn on_length_stop(&mut self) -> SalvageStep {
-        if self.continues < self.budget() {
+        if self.continues < self.budget() && !fuigo_sampler::retry::StepSends::exhausted() {
             self.continues += 1;
             self.awaiting_continuation = true;
             let inject_reminder = self.reminder_armed;

@@ -11,6 +11,9 @@ pub const USER_MESSAGE_ECHO_CAPABILITY: &str = "fuigo/userMessageEcho";
 /// `initialize` `_meta` key of a client that displays the per-turn summary and the refreshed session title.
 pub const POST_TURN_DISPLAY_CAPABILITY: &str = "fuigo/postTurnDisplay";
 
+/// Clients setting this at initialize report the sessions showing a summary via the same notification.
+pub const SUMMARY_VIEWS: &str = "fuigo/summaryViews";
+
 /// Per-session spelling injected by a leader into `session/new`, `session/load`, and
 /// `session/resume` `_meta`. A leader multiplexes clients, so the answer travels with
 /// the session, not the process.

@@ -45,6 +45,11 @@ impl MvpAgentHandle {
         unsafe { self.state.as_mut().get_unchecked_mut() }
     }
 
+    /// Only the in-process terminal driver can set this. Stdio and server clients control their own metadata.
+    pub fn set_embedded_pager(&mut self) {
+        self.state_mut_while_unshared().embedded_pager = true;
+    }
+
     /// Set the memory configuration (called from TUI after config resolution).
     pub fn set_memory_config(&mut self, config: crate::config::MemoryConfig) {
         self.state_mut_while_unshared().memory_config = if config.enabled { Some(config) } else { None };

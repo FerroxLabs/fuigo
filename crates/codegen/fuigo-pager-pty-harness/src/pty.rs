@@ -227,11 +227,12 @@ impl PtyController {
         chunks
     }
 
-    /// Send 'q' to trigger the pager's quit handler and wait for exit.
+    /// Confirm the global quit shortcut and wait for exit.
     ///
     /// Key injection is best-effort: the child may have already exited (e.g. no ACP server), so write failures are silently ignored.
     pub fn quit(&mut self) -> Result<()> {
-        let _ = self.inject_keys(keys::Q);
+        // Plain q types into the composer. Ctrl+Q works in both prompt and scrollback.
+        let _ = self.inject_keys(b"\x11\x11");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if is_quit_complete(self.poll_exit_code())? {
@@ -714,6 +715,35 @@ mod tests {
             resolve_wait_poll::<u32, &'static str>(Err("poll failed"), true),
             Err("poll failed")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quit_confirms_the_shortcut_in_a_raw_terminal() {
+        let sandbox = TestSandbox::new();
+        let mut controller = PtyController::spawn_in_sandbox(
+            Path::new("/bin/sh"),
+            PtySize {
+                rows: 8,
+                cols: 40,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            &[
+                "-c",
+                r#"stty raw -echo && printf ready && test "$(dd bs=1 count=2)" = "$(printf '\021\021')""#,
+            ],
+            &sandbox,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            controller.recv_chunk(Duration::from_secs(5)),
+            PtyRead::Chunk(_)
+        ));
+        controller.quit().unwrap();
+        assert_eq!(controller.poll_exit_code().unwrap(), PtyExitPoll::Exited(0));
     }
 
     #[test]

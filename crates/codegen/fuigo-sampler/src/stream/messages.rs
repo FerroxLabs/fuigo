@@ -678,8 +678,6 @@ pub fn stream_messages<'a>(
         }
 
         // A zero-event body is not a cut stream: it keeps the empty-response path, which has its own low retry cap
-        // EOF counts as complete once a stop reason was seen and no block is open: the SSE parser drops a last event with no blank line
-        // after it (a lost `message_stop`), and flushing it instead would turn a mid-event cut into a terminal parse error
         if saw_event && (!blocks.is_empty() || (!saw_message_stop && final_stop_reason.is_none())) {
             let err = SamplingError::EventStreamError(
                 "messages stream ended without a stop reason or with an open content block (truncated)"
@@ -714,7 +712,11 @@ pub fn stream_messages<'a>(
             // The turn loop does not run that call
             final_stop_reason
         } else if !assistant_tool_calls.is_empty() {
-            Some(StopReason::ToolCalls)
+            Some(if saw_message_stop {
+                StopReason::ToolCalls
+            } else {
+                StopReason::Length
+            })
         } else {
             final_stop_reason
         };

@@ -879,36 +879,7 @@ jobs:
           echo "PROTOC=$RUNNER_TEMP/protoc/bin/protoc" >> "$GITHUB_ENV"
           df -h .
       - name: Run required regressions
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked -p fuigo-extra-ca -p fuigo-shell-base -p fuigo-update -p fuigo-workflow -p fuigo-secrets -p fuigo-telemetry --lib -- --test-threads=1
-          cargo test --locked -p fuigo-shell -p fuigo-tools -p fuigo-mcp -p fuigo-hooks --lib t05_ -- --test-threads=1
-          # Credential redirects: the wire tests that fail when a credential-bearing client follows a
-          # redirect to another origin live in integration-test targets, which `--lib` above skips.
-          cargo test --locked -p fuigo-extra-ca --test credential_redirects -- --test-threads=1
-          cargo test --locked -p fuigo-sampler --test credential_redirects -- --test-threads=1
-          cargo test --locked -p fuigo-mcp --lib http_policy:: -- --test-threads=1
-          # Ambient and configured credentials never reach a child process (P86): bash tool, hooks,
-          # stdio MCP, LSP, the persistent-shell scrub and the config loader's registration.
-          cargo test --locked -p fuigo-shell -p fuigo-tools -p fuigo-mcp -p fuigo-hooks --lib p86_ -- --test-threads=1
-          cargo test --locked -p fuigo-tools --lib default_shell_policy_ -- --test-threads=1
-          cargo test --locked -p fuigo-shell --test p86_configured_credentials_stay_out_of_children -- --test-threads=1
-          cargo test --locked -p fuigo-shell -p fuigo-tools --lib t04_ -- --test-threads=1
-          cargo test --locked -p fuigo-sampler --lib actor::request_task::tests -- --test-threads=1
-          cargo test --locked -p fuigo-memory -p fuigo-config-types --lib -- --test-threads=1
-          cargo test --locked -p fuigo-sampler --lib execution_budget -- --test-threads=1
-          # fluxrouter cache bypass gate: release only. This workflow runs on a v* tag push and on
-          # workflow_dispatch, so this is the release-time proof that Fuigo still sends Flux Router's
-          # cache opt-out. There is no pull-request run of it: the pull_request workflows
-          # (dispatch-policy.yml, binary-driven-tests.yml, macos-tests.yml) run no fuigo-sampler
-          # tests. A PR-level call site added later
-          # must carry its own `# fluxrouter cache bypass gate:` line -- the test in
-          # crates/codegen/fuigo-sampler/tests/fluxrouter_cache_bypass.rs requires one per call site.
-          cargo test --locked -p fuigo-sampler --test fluxrouter_cache_bypass -- --test-threads=1
-          cargo test --locked -p fuigo-shell --lib recall_finalization_tests -- --test-threads=1
-          cargo test --locked -p fuigo-shell --lib settled_recall_can_complete -- --test-threads=1
-          python3 -m unittest discover -s scripts/memory-bench -p test_stream_parser.py
+        run: scripts/release/required-regressions.sh
 
   publish:
     name: assemble and publish

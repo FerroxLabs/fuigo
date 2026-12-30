@@ -48,6 +48,22 @@ impl SessionActor {
     ) -> Result<acp::ModelId, acp::Error> {
         // The new model's instructions are read into the history and written back: no idle commit in between.
         let _idle_hold = self.hold_idle_work().await;
+        // F8: the family the session is leaving, read before the new config replaces it.
+        let previous = self.chat_state_handle.get_sampling_config().await;
+        if let Some(screen) = &self.screen
+            && previous
+                .as_ref()
+                .is_some_and(|cfg| cfg.base_url != sampling_config.base_url)
+        {
+            if screen.busy() {
+                return Err(crate::acp_error::internal_error(
+                    "Wait for the screen step to finish or stop it before changing providers.",
+                ));
+            }
+            self.finish_screen(false).await;
+        }
+        self.invalidate_model_state();
+        let old_model = previous.map(|config| config.model);
         let model_id = acp::ModelId::new(sampling_config.model.clone());
         let crate::session::ContextWindowSwitch {
             selection: context_window_selection,
@@ -74,12 +90,6 @@ impl SessionActor {
                 selection
             }
         };
-        // F8: the family the session is leaving, read before the new config replaces it.
-        let old_model = self
-            .chat_state_handle
-            .get_sampling_config()
-            .await
-            .map(|config| config.model);
         self.compaction.density.take();
         // The replayed side-call tool list aligned with the old model's cache; the next main turn records a fresh one
         self.last_sent_tool_specs.replace(None);
@@ -175,7 +185,6 @@ impl SessionActor {
                 alpha_test_key: existing.alpha_test_key,
                 client_version: sampling_config.client_version.clone(),
             });
-        self.invalidate_model_auth_memo();
         self.signals_handle()
             .record_model_usage(&sampling_config.model);
         if apply_prompt_override && !skip_prompt_rewrite {
@@ -323,6 +332,9 @@ impl SessionActor {
         let model_id = acp::ModelId::new(cfg.model.clone());
         // Only a changed id (an effort variant) is saved: an unchanged model keeps the key saved when it was chosen.
         let model_changed = cfg.model != model_before;
+        if model_changed {
+            self.invalidate_model_state();
+        }
         let persisted_model = self.persisted_model_id(
             Some(&catalog_key),
             &cfg.model,

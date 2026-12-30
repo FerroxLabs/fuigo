@@ -130,10 +130,13 @@ pub struct PromptTurnOk {
     pub structured_output: Option<Result<serde_json::Value, String>>,
     pub usage: Option<crate::extensions::notification::PromptUsage>,
     pub tool_overrides: Option<fuigo_sampling_types::ToolOverrides>,
+    /// Parts the answer was made without because the request was too large: `questionImages`, `unansweredMessage`, `history`.
+    pub left_out: std::collections::BTreeSet<&'static str>,
 }
 pub(crate) type PromptTurnResult = Result<PromptTurnOk, acp::Error>;
 pub(crate) fn ok_end_turn(tokens: u64, snapshot: Option<TurnDeltaSnapshot>) -> PromptTurnResult {
     Ok(PromptTurnOk {
+        left_out: Default::default(),
         stop_reason: acp::StopReason::EndTurn,
         total_tokens: tokens,
         turn_snapshot: snapshot,
@@ -526,9 +529,8 @@ pub enum SessionCommand {
     },
     /// The owner's load of a session a foreign load started: run the stored mode.
     ApplyStoredPermissionMode,
-    /// The owner's load of a running session with a command-line mode: run that mode
-    /// (lowering included) and store it.
-    StorePermissionModeFromCli {
+    /// Apply and store the owner's explicit mode, including a switch to Ask.
+    StorePermissionMode {
         yolo: bool,
         auto: bool,
     },

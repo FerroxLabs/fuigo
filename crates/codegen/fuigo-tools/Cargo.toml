@@ -142,6 +142,7 @@ zstd = { workspace = true }
 workspace = true
 
 [features]
+test-support = []
 default-bazel = ["serde"]
 default = ["serde"]
 serde = []

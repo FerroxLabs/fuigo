@@ -2,6 +2,92 @@
     use super::*;
 
     #[test]
+    fn replayed_permissions_wait_for_the_reconnected_mode() {
+        use crate::app::actions::PermissionModeKind;
+        use tokio::sync::oneshot::error::TryRecvError;
+        for (mode, withdrawn) in [(Some(PermissionModeKind::Ask), false), (None, false), (None, true)] {
+            let mut app = make_app_with_agent("shared");
+            let id = AgentId(0);
+            let agent = app.agents.get_mut(&id).unwrap();
+            agent.session.yolo_mode = true;
+            agent.begin_session_reload(1);
+            app.reconnect_pending = true;
+            let (request, mut answer) = make_permission_message("shared");
+            handle(request, &mut app);
+            assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)));
+            if withdrawn {
+                handle_ext_notification(&interaction_resolved_ext("shared", "call-perm-1"), &mut app);
+            }
+            crate::app::event_loop::finish_test_reconnect(&mut app, id, mode);
+            assert_eq!(app.agents[&id].session.is_yolo(), mode.is_none());
+            if withdrawn {
+                assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)));
+            } else {
+                assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)));
+                assert!(app.agents[&id].permission_queue.front().is_some());
+                crate::app::dispatch::dispatch(crate::app::actions::Action::PermissionSelect(
+                    acp::PermissionOptionId::new(std::sync::Arc::from("allow-once")),
+                ), &mut app);
+                let response = answer.try_recv().unwrap().unwrap();
+                assert!(matches!(response.outcome, acp::RequestPermissionOutcome::Selected(_)));
+                if mode.is_none() {
+                    let (fresh, mut reply) = make_permission_message("shared");
+                    handle(fresh, &mut app);
+                    assert!(matches!(reply.try_recv().unwrap().unwrap().outcome, acp::RequestPermissionOutcome::Selected(_)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_reload_keeps_the_permission_and_unsent_prompt() {
+        use crate::app::{actions::Action, dispatch::dispatch};
+        let mut app = make_app_with_agent("shared");
+        let id = AgentId(0);
+        app.reconnect_pending = true;
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.yolo_mode = true;
+        agent.session.enqueue_prompt("continue".into());
+        agent.begin_session_reload(1);
+        let (request, mut answer) = make_permission_message("shared");
+        handle(request, &mut app);
+        assert!(app.agents[&id].permission_queue.front().is_some(), "visible while other tabs load");
+        app.agents.get_mut(&id).unwrap().prompt.set_text("feedback");
+        assert!(app.agents.get_mut(&id).unwrap().finalize_reload_and_maybe_adopt(1, false, None));
+        app.reconnect_pending = false;
+        assert_eq!(app.agents[&id].prompt.text(), "feedback");
+        assert!(matches!(answer.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        dispatch(Action::PermissionCancel, &mut app);
+        assert!(matches!(answer.try_recv().unwrap().unwrap().outcome, acp::RequestPermissionOutcome::Cancelled));
+        assert_eq!(app.agents[&id].prompt.text(), "continue");
+    }
+
+    #[test]
+    fn a_permission_replayed_after_the_load_response_needs_an_answer() {
+        let mut app = make_app_with_agent("shared");
+        app.agents.get_mut(&AgentId(0)).unwrap().session.yolo_mode = true;
+        let (mut request, mut answer) = make_permission_message("shared");
+        let AcpClientMessage::RequestPermission(args) = &mut request else { unreachable!() };
+        args.request.meta = crate::acp::meta::ReplayMetaStamp::replayed().as_object().cloned();
+        handle(request, &mut app);
+        assert!(matches!(answer.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        assert!(app.agents[&AgentId(0)].permission_queue.front().is_some());
+    }
+
+    #[test]
+    fn promotion_without_a_reload_switches_the_tab_to_ask() {
+        let mut app = make_app_with_agent("shared");
+        app.default_yolo = true;
+        app.agents.get_mut(&AgentId(0)).unwrap().session.yolo_mode = true;
+        let params = serde_json::value::to_raw_value(&serde_json::json!({ "sessionId": "shared" })).unwrap();
+        let notice = acp::ExtNotification::new("fuigo/leader/promoted", params.into());
+        handle_ext_notification(&notice, &mut app);
+        let session = &app.agents[&AgentId(0)].session;
+        assert!(!session.is_yolo() && !session.is_auto());
+        assert!(app.default_yolo, "the window default stays unchanged");
+    }
+
+    #[test]
     fn handle_updates_total_tokens_used_for_active_agent() {
         let mut app = make_app_with_agent("sess-1");
         assert!(app.agents.get(&AgentId(0)).unwrap().context_state.is_none());

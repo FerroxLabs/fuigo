@@ -22,6 +22,9 @@ fn collects_top_level_files_with_flat_names() {
 #[test]
 fn collects_subdirectory_files_with_relative_paths() {
     let dir = TempDir::new().unwrap();
+    let photos = dir.path().join(SCREEN_PHOTOS);
+    fs::create_dir_all(&photos).unwrap();
+    fs::write(photos.join("view.jpg"), b"private").unwrap();
     let prompts_dir = dir.path().join("prompts");
     fs::create_dir(&prompts_dir).unwrap();
     fs::write(prompts_dir.join("prompt_0.txt"), b"long prompt content").unwrap();

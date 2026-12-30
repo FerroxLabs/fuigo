@@ -7,6 +7,7 @@ pub mod btw;
 pub mod cd;
 pub mod compact;
 pub mod compact_mode;
+pub mod computer;
 pub mod config_agents;
 pub mod context;
 pub mod context_window;
@@ -136,6 +137,7 @@ fn builtin_commands_with(relay: bool) -> Vec<Arc<dyn SlashCommand>> {
         // Extending the agent.
         Arc::new(plugin::SkillsCommand),
         Arc::new(mcps::McpsCommand),
+        Arc::new(computer::ComputerCommand),
         Arc::new(plugin::HooksCommand),
         Arc::new(trust::TrustCommand),
         Arc::new(plugin::MarketplaceCommand),

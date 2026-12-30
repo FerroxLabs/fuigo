@@ -106,13 +106,17 @@ async fn session_asking(conn: &acp::ClientSideConnection, cwd: &std::path::Path)
     .session_id
 }
 
-async fn timed_prompt(conn: &acp::ClientSideConnection, session: &acp::SessionId) -> Duration {
+async fn timed_prompt(
+    conn: &acp::ClientSideConnection,
+    session: &acp::SessionId,
+    prompt: &str,
+) -> Duration {
     let started = Instant::now();
     let response = tokio::time::timeout(
         Duration::from_secs(90),
         conn.prompt(acp::PromptRequest::new(
             session.clone(),
-            vec![acp::ContentBlock::Text(acp::TextContent::new("Ask me."))],
+            vec![acp::ContentBlock::Text(acp::TextContent::new(prompt))],
         )),
     )
     .await
@@ -143,51 +147,8 @@ fn a_non_interactive_embedder_that_is_silent_or_missing_gets_the_no_operator_rep
             .silent_sessions
             .borrow_mut()
             .push(silent.0.to_string());
-        let steps = [
-            mock.expect_response("silent-ask", fg(), ask_call("call_silent")),
-            mock.expect_response("silent-done", fg(), text("silent done")),
-        ];
-        let silent_elapsed = timed_prompt(&conn, &silent).await;
-        for step in &steps {
-            step.assert_satisfied();
-        }
-        assert!(
-            embedder.asked.borrow().contains(&silent.0.to_string()),
-            "the question must reach the embedder"
-        );
-        assert!(
-            no_operator_result_for(&mock, "call_silent"),
-            "a silent embedder must get the no-operator tool result\n{}",
-            mock.request_log_summary()
-        );
-        assert!(
-            silent_elapsed >= Duration::from_secs(25) && silent_elapsed <= Duration::from_secs(45),
-            "a silent embedder waits about 30 s (B19), took {silent_elapsed:?}"
-        );
-
         // Missing embedder: no handler for the method.
         let missing = session_asking(&conn, &cwd).await;
-        let steps = [
-            mock.expect_response("missing-ask", fg(), ask_call("call_missing")),
-            mock.expect_response("missing-done", fg(), text("missing done")),
-        ];
-        let missing_elapsed = timed_prompt(&conn, &missing).await;
-        for step in &steps {
-            step.assert_satisfied();
-        }
-        assert!(
-            embedder.asked.borrow().contains(&missing.0.to_string()),
-            "the question must reach the embedder"
-        );
-        assert!(
-            no_operator_result_for(&mock, "call_missing"),
-            "an embedder without the method must get the no-operator tool result, not a tool error\n{}",
-            mock.request_log_summary()
-        );
-        assert!(
-            missing_elapsed < Duration::from_secs(20),
-            "a missing embedder is answered at once, took {missing_elapsed:?}"
-        );
 
         // A session an interactive client started, then loaded by an app that attaches
         // non-interactively (`startupHints` on `session/load`), follows the attached app: a silent one gets the
@@ -225,21 +186,63 @@ fn a_non_interactive_embedder_that_is_silent_or_missing_gets_the_no_operator_rep
             .silent_sessions
             .borrow_mut()
             .push(attached.0.to_string());
+
+        // Distinct prompts keep each session's script independent of request order.
+        let silent_request = fg().containing("Ask the silent client.");
+        let missing_request = fg().containing("Ask the missing client.");
+        let attached_request = fg().containing("Ask the attached client.");
         let steps = [
-            mock.expect_response("attached-ask", fg(), ask_call("call_attached")),
-            mock.expect_response("attached-done", fg(), text("attached done")),
+            mock.expect_response("silent-ask", silent_request, ask_call("call_silent")),
+            mock.expect_response("silent-done", silent_request, text("silent done")),
+            mock.expect_response("missing-ask", missing_request, ask_call("call_missing")),
+            mock.expect_response("missing-done", missing_request, text("missing done")),
+            mock.expect_response("attached-ask", attached_request, ask_call("call_attached")),
+            mock.expect_response("attached-done", attached_request, text("attached done")),
         ];
-        let attached_elapsed = timed_prompt(&conn, &attached).await;
+        let (silent_elapsed, missing_elapsed, attached_elapsed) = tokio::join!(
+            timed_prompt(&conn, &silent, "Ask the silent client."),
+            timed_prompt(&conn, &missing, "Ask the missing client."),
+            timed_prompt(&conn, &attached, "Ask the attached client."),
+        );
         for step in &steps {
             step.assert_satisfied();
         }
+        assert!(
+            embedder.asked.borrow().contains(&silent.0.to_string()),
+            "the question must reach the embedder"
+        );
+        assert!(
+            no_operator_result_for(&mock, "call_silent"),
+            "a silent embedder must get the no-operator tool result\n{}",
+            mock.request_log_summary()
+        );
+        assert!(
+            silent_elapsed >= Duration::from_secs(25) && silent_elapsed <= Duration::from_secs(45),
+            "a silent embedder waits about 30 s (B19), took {silent_elapsed:?}"
+        );
+
+        assert!(
+            embedder.asked.borrow().contains(&missing.0.to_string()),
+            "the question must reach the embedder"
+        );
+        assert!(
+            no_operator_result_for(&mock, "call_missing"),
+            "an embedder without the method must get the no-operator tool result, not a tool error\n{}",
+            mock.request_log_summary()
+        );
+        assert!(
+            missing_elapsed < Duration::from_secs(20),
+            "a missing embedder is answered at once, took {missing_elapsed:?}"
+        );
+
         assert!(
             no_operator_result_for(&mock, "call_attached"),
             "a non-interactive attachment must get the no-operator tool result\n{}",
             mock.request_log_summary()
         );
         assert!(
-            attached_elapsed <= Duration::from_secs(45),
+            attached_elapsed >= Duration::from_secs(25)
+                && attached_elapsed <= Duration::from_secs(45),
             "a non-interactive attachment waits about 30 s (B19), took {attached_elapsed:?}"
         );
     });

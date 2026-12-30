@@ -340,11 +340,12 @@ fn finish_yolo_flip(
     new: bool,
 ) {
     if new {
-        // YOLO ON: auto-approve all queued permissions
-        // Drain runs even on idempotent re-dispatch
-        // Prefers `AllowOnce`; falls back to `Cancelled` (never `AllowAlways`)
-        agent.last_permission_click = None;
-        for perm in agent.permission_queue.drain(..) {
+        let front = agent.permission_queue.front().map(|p| p.id);
+        for perm in std::mem::take(&mut agent.permission_queue) {
+            if crate::app::acp_handler::screen_question(&perm.request.request) {
+                agent.permission_queue.push_back(perm);
+                continue;
+            }
             if let Some(allow) = perm
                 .options
                 .iter()
@@ -367,7 +368,9 @@ fn finish_yolo_flip(
                     .ok();
             }
         }
-        super::permissions::restore_permission_stashes(agent);
+        if front.is_none() || front != agent.permission_queue.front().map(|p| p.id) {
+            super::permissions::resolve_permission_queue_transition(agent);
+        }
     }
 
     // Telemetry and tracing fire only on a real state change

@@ -198,6 +198,11 @@ pub static USER_GUIDE: &[Doc] = &[
         "Remote Control from a Phone",
         "Not available in this release; arrives in a later release"
     ),
+    guide!(
+        "31-computer-control.md",
+        "Computer and Browser Control",
+        "Enable screen tools, review permissions and stop a task"
+    ),
 ];
 
 /// Non-user-guide reference docs.

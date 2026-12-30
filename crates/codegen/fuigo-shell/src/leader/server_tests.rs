@@ -4508,12 +4508,11 @@ async fn pending_interaction_replayed_to_the_owner_only() {
     // The owner reloads (same window): the pending modal is replayed to it and its answer counts.
     load_session_with_token(&mut writer_a, "sess-int", &a_token).await;
     complete_load(&mut acp_rx, &response_tx).await;
-    assert!(
-        next_acp_payload_matching(&mut reader_a, "request_permission")
-            .await
-            .is_some(),
-        "the owner's reload must replay the still-pending modal"
-    );
+    let replay = next_acp_payload_matching(&mut reader_a, "request_permission")
+        .await
+        .expect("the owner's reload must replay the still-pending modal");
+    let replay: serde_json::Value = serde_json::from_str(&replay).unwrap();
+    assert_eq!(replay["params"]["_meta"]["isReplay"], true);
     send_answer(&mut writer_a, 601, "A-ANSWER").await;
     assert!(forwarded_matching(&mut acp_rx, "A-ANSWER").await.is_some());
 
@@ -5370,6 +5369,13 @@ async fn pending_permission_request_goes_to_the_promoted_owner() {
             .is_some(),
         "the promoted owner must be handed the pending permission request"
     );
+    let reset = forwarded_matching(&mut acp_rx, "yolo_mode_changed")
+        .await
+        .expect("promotion tightens the session before the new owner answers");
+    let reset = pv(&reset);
+    assert_eq!(reset["params"]["sessionId"], "sess-p");
+    assert_eq!(reset["params"]["yolo_mode"], false);
+    assert_eq!(reset["params"]["auto_mode"], false);
     send_answer(&mut writer_b, 951, "B-ANSWER").await;
     assert!(
         forwarded_matching(&mut acp_rx, "B-ANSWER").await.is_some(),
@@ -5574,8 +5580,16 @@ async fn driver_disconnect_does_not_hand_off_and_does_not_evict() {
         .unwrap();
     drop(reader_a);
     drop(writer_a);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
+    let notice = tokio::time::timeout(Duration::from_secs(5), acp_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let gone: serde_json::Value = serde_json::from_str(&notice).unwrap();
+    assert_eq!(
+        gone["params"]["ownerLeft"],
+        serde_json::json!(["sess-xfer"])
+    );
+    assert!(gone["params"].get("sessionIds").is_none());
     assert!(
         acp_rx.try_recv().is_err(),
         "session must NOT be evicted while another subscriber remains"

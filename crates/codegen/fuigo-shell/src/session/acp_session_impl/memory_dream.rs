@@ -45,6 +45,22 @@ pub(super) fn build_initial_injection_backend_params(
 }
 
 impl SessionActor {
+    pub(super) fn pager_dream(&self) -> bool {
+        self.notifications
+            .client_caps
+            .pager_dream
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn effective_dream(&self) -> crate::config::MemoryDreamConfig {
+        let config = self.memory.dream_config;
+        if self.pager_dream() && (config.pager_auto_default || config.pager_insights_default) {
+            crate::session::memory::after_notice(config, &fuigo_config::fuigo_home())
+        } else {
+            config
+        }
+    }
+
     /// Re-register `memory_search` and `memory_get` tools on the tool bridge.
     ///
     /// Used when re-enabling memory mid-session (`/memory on`).
@@ -137,7 +153,7 @@ impl SessionActor {
         if let Some(storage) = self.memory.storage() {
             let _save = session_end::timed_child(timer, Phase::MemorySave, span.span());
             if self.memory.save_on_end
-                && self.memory.dream_config.insights
+                && self.effective_dream().insights
                 && let Ok(generation) = storage.generation()
             {
                 self.save_session_signals(&storage, generation).await;
@@ -196,10 +212,10 @@ impl SessionActor {
             _ => return,
         };
         if self.memory.is_enabled()
-            && self.memory.dream_config.insights
             && event.is_some_and(|e| {
                 e.user_prompted && e.prompt_outcome.as_deref().is_some_and(|o| o != "error")
             })
+            && self.effective_dream().insights
             && let Some(rule) = fuigo_workspace::permission::always_allow_rule(access)
         {
             self.signals_handle()
@@ -276,7 +292,7 @@ impl SessionActor {
 
         // Cheap pre-check to filter out the common closed-gate case before taking the lock; the
         // authoritative gate is re-checked under the lock inside run_dream_inner.
-        let gate = check_dream_gates(&self.memory.dream_config, &lock, &sessions_dir, Some(&sid8));
+        let gate = check_dream_gates(&self.effective_dream(), &lock, &sessions_dir, Some(&sid8));
         let sessions = match gate {
             DreamGate::Open { sessions } => sessions,
             other => {
@@ -433,7 +449,7 @@ impl SessionActor {
         let rechecked_sessions;
         let sessions: &[String] = match recheck_sid8 {
             Some(sid8) => {
-                match check_dream_gates(&self.memory.dream_config, lock, sessions_dir, Some(sid8)) {
+                match check_dream_gates(&self.effective_dream(), lock, sessions_dir, Some(sid8)) {
                     DreamGate::Open { sessions } => {
                         rechecked_sessions = sessions;
                         &rechecked_sessions
@@ -455,13 +471,12 @@ impl SessionActor {
             Ok(epoch) => epoch,
             Err(_) => return DreamAttempt::Skipped("memory generation could not be read"),
         };
-        let existing_memory = match std::fs::read_to_string(storage.workspace_memory_file()) {
-            Ok(content) => Some(content),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let existing_memory = match storage.read_dream_memory() {
+            Ok(content) => content,
             Err(_) => return DreamAttempt::Skipped("existing memory could not be read"),
         };
 
-        let insights = self.memory.dream_config.insights;
+        let insights = self.effective_dream().insights;
         let input = if insights {
             // Not the running session's signals: they are still growing.
             let running = MemoryStorage::session_suffix(&self.session_info.id.0);
@@ -488,7 +503,7 @@ impl SessionActor {
 
         let model_response = match tokio::time::timeout(
             DREAM_MODEL_TIMEOUT,
-            self.run_dream_model_call(&dream_msg.content),
+            self.run_dream_model_call(&dream_msg.content, insights),
         )
         .await
         {
@@ -611,6 +626,7 @@ impl SessionActor {
 
         // Only once the sources are recorded as processed: after a failure the same sessions come back, and would give
         // the same suggestions twice. Insights never change the dream's own result.
+        let mut report_skipped = false;
         if !marker_failed
             && !matches!(result.status, DreamStatus::Failed(_))
             && let Some(part) = insights_part
@@ -620,14 +636,17 @@ impl SessionActor {
                     storage,
                     part,
                     &dream_msg,
-                    &check_suggested_rule,
+                    &crate::session::memory::check_suggested_rule,
                 )
             }) {
-                Ok(added) => tracing::info!(
-                    target: fuigo_telemetry::memory_log::TARGET,
-                    added,
-                    "{log_prefix}: insights saved"
-                ),
+                Ok((added, skipped)) => {
+                    report_skipped = skipped;
+                    tracing::info!(
+                        target: fuigo_telemetry::memory_log::TARGET,
+                        added,
+                        "{log_prefix}: insights saved"
+                    );
+                }
                 Err(error) => tracing::warn!(
                     target: fuigo_telemetry::memory_log::TARGET,
                     %error,
@@ -636,7 +655,7 @@ impl SessionActor {
             }
         }
 
-        let dream_result_str = if marker_failed {
+        let mut dream_result_str = if marker_failed {
             "failed: success marker could not be saved; retry remains open".into()
         } else {
             match &result.status {
@@ -647,6 +666,11 @@ impl SessionActor {
                 DreamStatus::Failed(err) => format!("failed: {err}"),
             }
         };
+        if report_skipped {
+            dream_result_str.push_str(
+                ". Kept the edited or unrecognized .insights/report.md. Rename it to resume report updates.",
+            );
+        }
         let report = match &dream_path {
             Some(path) => format!("{dream_result_str} \u{2192} {path}"),
             None => dream_result_str.clone(),
@@ -669,7 +693,11 @@ impl SessionActor {
     }
 
     /// Make the dream model call using the session's sampling client.
-    async fn run_dream_model_call(&self, user_message: &str) -> Result<String, acp::Error> {
+    async fn run_dream_model_call(
+        &self,
+        user_message: &str,
+        insights: bool,
+    ) -> Result<String, acp::Error> {
         let sampling_client = self
             .prepare_chat_completion(false, crate::session::acp_session::CallRole::Side)
             .await?;
@@ -684,7 +712,7 @@ impl SessionActor {
             purpose: fuigo_sampling_types::RequestPurpose::Memory,
             items: vec![
                 ConversationItem::system(crate::session::memory::dream::dream_system_prompt(
-                    self.memory.dream_config.insights,
+                    insights,
                 )),
                 ConversationItem::user(user_message),
             ],
@@ -832,13 +860,14 @@ impl SessionActor {
             };
 
             // Run on the multi-threaded runtime so it doesn't block the session's LocalSet
-            let handle = tokio::spawn(async move {
+            let step = fuigo_sampler::retry::StepSends::current();
+            let handle = tokio::spawn(step.scope(async move {
                 let response = sampling_client
                     .conversation_collect(request)
                     .await
                     .map_err(|e| format!("flush model call failed: {e}"))?;
                 Ok::<_, String>(response.assistant_text())
-            });
+            }));
             // Abort the spawned task if this future is dropped (session cancellation), preventing orphan HTTP streams
             struct AbortOnDrop(tokio::task::AbortHandle);
             impl Drop for AbortOnDrop {
@@ -974,7 +1003,7 @@ impl SessionActor {
         };
 
         // Also when nothing was worth a log: a routine session is where the repeated prompts are.
-        if self.memory.dream_config.insights
+        if self.effective_dream().insights
             && let Some(storage) = self.memory.storage()
         {
             self.save_session_signals(&storage, flush_generation).await;
@@ -1163,28 +1192,6 @@ impl SessionActor {
     }
 }
 
-/// Whether a rule the dream suggests can be used, and if so whether it covers everything its tool does. Text that names
-/// no tool parses as a rule for any tool, which no suggestion may be.
-fn check_suggested_rule(rule: &str, action: &str) -> Option<bool> {
-    use fuigo_workspace::permission::types::{RuleAction, ToolFilter};
-    let action = match action {
-        "allow" => RuleAction::Allow,
-        "ask" => RuleAction::Ask,
-        "deny" => RuleAction::Deny,
-        _ => return None,
-    };
-    let parsed = fuigo_workspace::permission::rules::parse_permission_rule(rule, action).ok()?;
-    if parsed.tool == ToolFilter::Any {
-        return None;
-    }
-    Some(
-        parsed
-            .pattern
-            .as_deref()
-            .is_none_or(fuigo_workspace::permission::bash_glob_is_catchall),
-    )
-}
-
 /// Why a memory flush failed.
 ///
 /// Not only the `warn` record: the detail is formatted into `skipped: {detail}`, which becomes the
@@ -1232,7 +1239,7 @@ mod dream_usage_tests {
                 creds.api_key = Some("fixture".into());
                 chat.update_credentials(creds);
 
-                let result = actor.run_dream_model_call("summarize").await;
+                let result = actor.run_dream_model_call("summarize", false).await;
                 assert_eq!(result.is_ok(), succeeds, "{result:?}");
                 assert_eq!(server.request_count(), 1);
                 assert_eq!(chat.get_total_tokens().await, 91);

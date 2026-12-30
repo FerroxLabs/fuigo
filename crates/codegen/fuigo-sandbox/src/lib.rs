@@ -593,7 +593,7 @@ pub(crate) fn bwrap_reexec_command_ex(
     bwrap_reexec_command_with_workspace(
         deny_write_optional,
         hook_plan,
-        deny_read,
+        deny_read.iter().map(|path| path.to_string()).collect(),
         runtime_socket_denies,
         None,
     )
@@ -603,7 +603,7 @@ pub(crate) fn bwrap_reexec_command_ex(
 fn bwrap_reexec_command_with_workspace(
     deny_write_optional: &[&str],
     hook_plan: Option<&hook_write_deny::HookWriteDenyBwrapPlan>,
-    deny_read: &[&str],
+    mut deny_read: Vec<String>,
     runtime_socket_denies: &[PathBuf],
     readonly_workspace: Option<&Path>,
 ) -> Option<std::process::Command> {
@@ -642,9 +642,15 @@ fn bwrap_reexec_command_with_workspace(
         );
         return None;
     }
-    // Keep the existing preparation pass: bwrap creates missing mask targets
-    // while their parents are writable. The final pass below restores the masks.
-    append_bwrap_read_denies(&mut cmd, deny_read)?;
+    #[cfg(feature = "enforce")]
+    deny::compact_read_denies(&mut deny_read);
+    // Missing targets need creating before a read-only workspace covers their parents.
+    let mut placeholders = [None, None];
+    for path in &deny_read {
+        if readonly_workspace.is_none() || !Path::new(path).exists() {
+            append_bwrap_read_deny(&mut cmd, path, &mut placeholders)?;
+        }
+    }
     let sentinel = match read_deny_verify::ensure_bwrap_sentinel_dir() {
         Ok(path) => path,
         Err(e) => {
@@ -682,8 +688,21 @@ fn bwrap_reexec_command_with_workspace(
         workspace_write::append_readonly_bind(&mut cmd, workspace);
         // A parent bind replaces earlier child mounts. Reapply read masks and the
         // containment sentinel after the workspace boundary, never expose denied data.
-        append_bwrap_read_denies(&mut cmd, deny_read)?;
+        for path in &deny_read {
+            append_bwrap_read_deny(&mut cmd, path, &mut placeholders)?;
+        }
         cmd.arg("--ro-bind").arg(&sentinel).arg(&sentinel);
+    }
+    cmd.arg("--").arg(self_exe).args(args);
+    if !deny_read.is_empty() && cmd.get_args().len() >= bwrap_env::ARG_LIMIT {
+        startup_warnings::warn_once(
+            "bwrap-deny-limit".into(),
+            format!(
+                "warning: The Linux sandbox may not start with {} denied paths, so deny the folder \
+                 instead if you want to hide everything in it.",
+                deny_read.len()
+            ),
+        );
     }
     startup_warnings::handoff(&mut cmd);
     if let Some(launcher) = RESOLVED_BWRAP.get() {
@@ -697,7 +716,6 @@ fn bwrap_reexec_command_with_workspace(
             ),
         );
     }
-    cmd.arg("--").arg(self_exe).args(args);
     Some(cmd)
 }
 /// Fixed system directories searched for `bwrap`, in order. `PATH` is not consulted first: a
@@ -980,26 +998,31 @@ fn resolve_bwrap_program() -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn append_bwrap_read_denies(cmd: &mut std::process::Command, deny_read: &[&str]) -> Option<()> {
-    if !deny_read.is_empty() {
-        for path in deny_read {
-            let Some(blocked) = bwrap_blocked_source_for_path(Path::new(path)) else {
-                fuigo_tty_utils::cli_eprintln!(
-                    "error: could not create bwrap placeholder for read-deny path {}; \
-                     refusing to start with a partial sandbox",
-                    fuigo_tty_utils::untrusted(&path)
-                );
-                return None;
-            };
-            cmd.arg("--ro-bind").arg(&blocked).arg(path);
-        }
+fn append_bwrap_read_deny(
+    cmd: &mut std::process::Command,
+    path: &str,
+    placeholders: &mut [Option<PathBuf>; 2],
+) -> Option<()> {
+    let dir = deny::deny_path_is_dir(Path::new(path));
+    let source = &mut placeholders[usize::from(dir)];
+    if source.is_none() {
+        *source = bwrap_blocked_source(dir);
     }
+    let Some(blocked) = source.as_ref() else {
+        fuigo_tty_utils::cli_eprintln!(
+            "error: could not create bwrap placeholder for read-deny path {}; \
+             refusing to start with a partial sandbox",
+            fuigo_tty_utils::untrusted(&path)
+        );
+        return None;
+    };
+    cmd.arg("--ro-bind").arg(blocked).arg(path);
     Some(())
 }
 /// Choose file vs directory placeholder for a deny path (existing dirs need a dir bind).
 #[cfg(all(feature = "enforce", target_os = "linux"))]
-fn bwrap_blocked_source_for_path(path: &Path) -> Option<PathBuf> {
-    if deny::deny_path_is_dir(path) {
+fn bwrap_blocked_source(dir: bool) -> Option<PathBuf> {
+    if dir {
         bwrap_blocked_placeholder("sandbox-blocked-dir", true)
     } else {
         bwrap_blocked_placeholder("sandbox-blocked", false)
@@ -1007,7 +1030,7 @@ fn bwrap_blocked_source_for_path(path: &Path) -> Option<PathBuf> {
 }
 /// Without kernel enforcement there are no read-deny placeholders to bind over.
 #[cfg(all(not(feature = "enforce"), target_os = "linux"))]
-fn bwrap_blocked_source_for_path(_path: &Path) -> Option<PathBuf> {
+fn bwrap_blocked_source(_dir: bool) -> Option<PathBuf> {
     None
 }
 /// Whether `path` is a placeholder this user made: the wanted kind, not a link, mode 000, owned by this user.
@@ -1369,11 +1392,10 @@ pub fn bwrap_reexec_for_profile(
         return None;
     }
     let write_opt: Vec<&str> = deny_write_optional.iter().map(String::as_str).collect();
-    let read_refs: Vec<&str> = deny_read.iter().map(String::as_str).collect();
     bwrap_reexec_command_with_workspace(
         &write_opt,
         hook_plan.as_ref(),
-        &read_refs,
+        deny_read,
         &runtime_socket_denies,
         readonly_workspace.as_deref(),
     )
@@ -2155,6 +2177,43 @@ mod tests {
             "existing directories should bind over sandbox-blocked-dir, got args: {args:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    #[cfg(all(feature = "enforce", target_os = "linux"))]
+    fn large_deny_warning_uses_the_effective_read_only_plan() {
+        let Some(home) = fuigo_test_support::env::fresh_process_home(
+            "tests::large_deny_warning_uses_the_effective_read_only_plan",
+        ) else {
+            return;
+        };
+        let _g = EnvGuard::remove(BWRAP_ENV_VAR);
+        std::fs::write(
+            home.join("sandbox.toml"),
+            "[profiles.private]\nextends = \"devbox\"\nworkspace_write = false\n\
+             deny = [\"*.private\", \"0.private\"]\n",
+        )
+        .unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let profile = ProfileName::Custom("private".into());
+        let add_files = |range: std::ops::Range<usize>| {
+            for i in range {
+                std::fs::write(ws.path().join(format!("{i}.private")), "hidden").unwrap();
+            }
+        };
+        add_files(0..1600);
+        bwrap_reexec_for_profile(&profile, ws.path()).expect("read-only plan");
+        assert!(
+            !sandbox_config_warnings()
+                .iter()
+                .any(|w| w.contains("denied paths"))
+        );
+        add_files(1600..3200);
+        bwrap_reexec_for_profile(&profile, ws.path()).expect("keep the full plan");
+        assert!(
+            sandbox_config_warnings()
+                .iter()
+                .any(|w| w.contains("3200 denied paths") && w.contains("deny the folder"))
+        );
     }
     #[test]
     #[serial(bwrap_env)]

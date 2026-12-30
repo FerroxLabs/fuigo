@@ -104,7 +104,7 @@ Fuigo resolves the API key in this order:
 
 ### Context Window
 
-The `context_window` value tells Fuigo when to trigger auto-compaction. When you override a known model, Fuigo inherits that model's context window. When you define a new model and omit `context_window`, Fuigo defaults to 200,000 tokens, so set it explicitly to match your provider.
+To set a fixed context size, put `context_window = 128000` (in tokens) under `[model.<id>]` in `~/.fuigo/config.toml`. Fuigo uses your value as it is for the context display and to decide when to compact, so keep it within what the provider accepts. When you override a known model, Fuigo inherits that model's context window. When you define a new model and omit `context_window`, Fuigo defaults to 200,000 tokens, so set it explicitly to match your provider.
 
 #### Several context windows
 

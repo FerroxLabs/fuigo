@@ -245,6 +245,7 @@ pub(crate) fn test_app() -> AppView {
         welcome_menu_rects: Vec::new(),
         welcome_painted_at: Some(std::time::Instant::now()),
         welcome_frame: None,
+        dream_notice: None,
         welcome_needs_redraw: false,
         welcome_show_changelog_action: false,
         welcome_import_banner_rect: None,
@@ -2364,6 +2365,66 @@ fn welcome_session_entry(id: &str) -> SessionPickerEntry {
         card_detail: None,
     }
 }
+#[test]
+fn summary_demand_follows_the_dashboard_secondary_line() {
+    use crate::views::dashboard::{DashboardRowId, DashboardState};
+
+    let mut app = test_app_with_agent();
+    let id = app.active_view.agent_id().unwrap();
+    let sid = app.agents[&id].session.session_id.clone().unwrap();
+    let chat = app.active_view;
+    let mut dashboard = DashboardState::new();
+    dashboard.row_rects.push((
+        DashboardRowId::TopLevel(id),
+        ratatui::layout::Rect::new(0, 0, 80, 1),
+    ));
+    app.dashboard = Some(dashboard);
+    app.active_view = ActiveView::AgentDashboard;
+    assert!(!app.summary_views().contains(&sid));
+    app.dashboard.as_mut().unwrap().row_rects[0].1.height = 2;
+    assert!(app.summary_views().contains(&sid));
+    app.active_view = chat;
+    assert!(!app.summary_views().contains(&sid));
+}
+
+#[test]
+fn expanded_session_card_receives_its_live_summary() {
+    use fuigo_shell::extensions::notification::{SessionNotification, SessionUpdate};
+
+    let mut app = test_app_with_agent();
+    let sid = app.active_session_id().unwrap().to_owned();
+    app.active_view = ActiveView::Welcome;
+    app.session_picker_entries = Some(vec![welcome_session_entry(&sid)]);
+    let session_id = acp::SessionId::new(sid);
+    assert!(!app.summary_views().contains(&session_id));
+    app.session_picker_state.expanded.insert(0);
+    assert!(app.summary_views().contains(&session_id));
+    let payload = SessionNotification {
+        session_id,
+        update: SessionUpdate::LastTurnSummary {
+            summary: "Parser fixed".into(),
+            prompt_id: Some("latest".into()),
+        },
+        meta: None,
+    };
+    let notice = acp::ExtNotification::new(
+        "fuigo/session_notification",
+        serde_json::value::to_raw_value(&payload).unwrap().into(),
+    );
+    let (response_tx, _) = tokio::sync::oneshot::channel();
+    let msg = fuigo_acp_lib::AcpClientMessage::ExtNotification(fuigo_acp_lib::AcpArgs {
+        request: notice,
+        response_tx,
+    });
+    assert!(crate::app::acp_handler::handle(msg, &mut app));
+    assert_eq!(
+        app.session_picker_entries.unwrap()[0]
+            .last_turn_summary
+            .as_deref(),
+        Some("Parser fixed")
+    );
+}
+
 fn open_welcome_session_picker(app: &mut AppView) {
     crate::appearance::cache::set_vim_mode(false);
     app.session_picker_entries = Some(vec![welcome_session_entry("session-0")]);
@@ -8279,4 +8340,26 @@ fn a_ctrl_c_a_second_after_the_last_is_not_a_held_key() {
         send(&mut app, KeyEventKind::Press, 5000),
         InputOutcome::Action(Action::Quit)
     ));
+}
+
+#[test]
+#[serial_test::serial(MEMORY_RELEASE_DEFER)]
+fn dream_notice_waits_for_a_complete_flushed_frame_and_stays_seen() {
+    use fuigo_shell::session::memory::notice_shown;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut app = test_app_with_agent();
+    app.dream_notice = Some(DreamNotice::new(home.path().to_owned()));
+    queue_welcome_at_size_for_regression(&mut app, 38, 24).flush(&mut app);
+    assert!(!notice_shown(home.path()));
+    let mut frame = queue_welcome_for_regression(&mut app);
+    assert!(!notice_shown(home.path()));
+    let output = frame.flush(&mut app);
+    assert!(output.contains("Flux") && output.contains("config.toml"));
+    assert!(output.contains("automatically rewrites project memory"));
+    assert!(output.contains("additional suggestions"));
+    assert!(notice_shown(home.path()));
+    app.dream_notice = Some(DreamNotice::new(home.path().to_owned()));
+    let output = queue_welcome_for_regression(&mut app).flush(&mut app);
+    assert!(!output.contains("Dream counts"));
 }

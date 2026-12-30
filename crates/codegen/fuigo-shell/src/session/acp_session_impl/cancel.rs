@@ -273,6 +273,7 @@ impl SessionActor {
                 .await;
         }
         let _ = input.respond_to.send(Ok(PromptTurnOk {
+            left_out: Default::default(),
             stop_reason: acp::StopReason::Cancelled,
             total_tokens,
             turn_snapshot: None,
@@ -337,6 +338,7 @@ impl SessionActor {
                 self.sweep_monitor_buffer_into_pending(&mut state, "monitor-cancel-drain");
                 let turn_epoch = self.turn_report.epoch();
                 if let Some(task) = state.running_task.take_if(|t| t.prompt_id == requested) {
+                    self.finish_screen(true).await;
                     self.abort_turn_task(&task, turn_epoch, false);
                     // Before anything is awaited: the next turn may start and use the slot
                     self.record_cut_request();
@@ -440,6 +442,7 @@ impl SessionActor {
             );
         }
 
+        self.finish_screen(true).await;
         let send_now = matches!(trigger, Some(crate::session::CancelTrigger::SendNow));
         // Read before the abort: the batch driver clears it once the batch has settled.
         let ends_batch = self.code_mode.active();
@@ -955,6 +958,7 @@ impl SessionActor {
             let _ = input
                 .respond_to
                 .send(Ok(PromptTurnOk {
+                    left_out: Default::default(),
                     stop_reason: acp::StopReason::Cancelled,
                     total_tokens,
                     turn_snapshot: None,

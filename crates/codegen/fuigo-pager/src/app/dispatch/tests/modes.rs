@@ -770,6 +770,35 @@ fn set_yolo_mode_on_with_no_allow_once_option_sends_cancelled() {
     }
 }
 
+#[test]
+fn enabling_always_approve_leaves_screen_questions_for_the_user() {
+    let mut app = test_app_with_agent();
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    let mut ordinary = push_synthetic_permission(agent, 1, vec![("allow-once", "Yes")]);
+    let mut cards = Vec::new();
+    for id in [2, 3] {
+        cards.push(push_synthetic_permission(
+            agent,
+            id,
+            vec![("allow-once", "Yes")],
+        ));
+        let card = agent.permission_queue.back_mut().unwrap();
+        card.request.request.meta = serde_json::json!({"fuigo/screen":true})
+            .as_object()
+            .cloned();
+    }
+    let _ = dispatch_confirmed(Action::SetYoloMode(true), &mut app);
+    assert!(ordinary.try_recv().is_ok());
+    let queue = &app.agents[&AgentId(0)].permission_queue;
+    assert_eq!(queue.iter().map(|p| p.id).collect::<Vec<_>>(), [2, 3]);
+    for mut rx in cards {
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+}
+
 /// **Security-critical multi-item drain:** the drain loop must fully empty the queue, not stop at the first item.
 /// A regression that swapped `drain(..)` for `pop_front()` would silently leak queued permissions on YOLO toggle.
 /// With 3 items in the queue, this catches an off-by-N drain bug.
@@ -2655,6 +2684,167 @@ async fn tracked_save(effects: &[Effect], tx: fuigo_acp_lib::AcpAgentTx) -> Task
         .expect("the mode change is saved");
     crate::app::effects::persist_permission_mode_tracked(canonical, session_id, persist, before, tx)
         .await
+}
+
+/// The check succeeds, then the write is refused or applied with a lost reply.
+fn changing_owner(
+    reconnect_key: Option<&'static str>,
+) -> (
+    fuigo_acp_lib::AcpAgentTx,
+    impl Future<Output = serde_json::Value>,
+) {
+    use fuigo_acp_lib::AcpAgentMessage;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let leader = async move {
+        let mut applied = serde_json::Value::Null;
+        let mut rollback_lost = false;
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                AcpAgentMessage::ExtMethod(args) => {
+                    let reply = if args.request.method.as_ref() == "fuigo/session/owner_check" {
+                        let data = serde_json::value::to_raw_value(&serde_json::json!({
+                            "permissionModeAck": true
+                        }))
+                        .unwrap();
+                        Ok(acp::ExtResponse::new(data.into()))
+                    } else if reconnect_key.is_none() {
+                        Err(fuigo_shell::acp_error::invalid_request(
+                            "this session is driven by another client",
+                        ))
+                    } else {
+                        let params: serde_json::Value =
+                            serde_json::from_str(args.request.params.get()).unwrap();
+                        let loss = if applied.is_null() {
+                            applied = params["permission_mode"].clone();
+                            crate::acp::leader_bridge::LOST_REQUEST_ERROR_MESSAGE
+                        } else {
+                            assert_eq!(params["permission_mode"], "ask");
+                            rollback_lost = true;
+                            crate::acp::leader_bridge::STALE_REQUEST_ERROR_MESSAGE
+                        };
+                        Err(acp::Error::internal_error().data(loss))
+                    };
+                    let _ = args.response_tx.send(reply);
+                }
+                AcpAgentMessage::LoadSession(args) => {
+                    assert!(rollback_lost);
+                    assert_eq!(applied, "always-approve", "the first request took effect");
+                    let meta = args.request.meta.unwrap();
+                    if meta.get(reconnect_key.unwrap()) == Some(&serde_json::Value::Bool(true))
+                        && meta["yoloMode"] == false
+                        && meta["autoMode"] == false
+                    {
+                        applied = serde_json::json!("ask");
+                    }
+                    let _ = args.response_tx.send(Ok(acp::LoadSessionResponse::new()));
+                }
+                AcpAgentMessage::ExtNotification(args) => {
+                    let _ = args.response_tx.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+        applied
+    };
+    (tx, leader)
+}
+
+#[tokio::test]
+async fn a_handoff_after_the_owner_check_does_not_confirm_or_save_ask() {
+    use crate::app::actions::PermissionModeKind as K;
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = mode_save_home(true);
+    let path = home.path().join("config.toml");
+    let seed = "[ui]\npermission_mode = \"always-approve\"\n";
+    std::fs::write(&path, seed).unwrap();
+    let mut app = test_app();
+    app.default_yolo = true;
+    app.yolo_policy_block = None;
+    app.current_ui.permission_mode = Some("always-approve".into());
+    let tab = resume_reporting(&mut app, "shared", K::AlwaysApprove);
+    let effects = dispatch(Action::SetPermissionMode(K::Ask), &mut app);
+    let (tx, leader) = changing_owner(None);
+    let (result, _) = tokio::join!(tracked_save(&effects, tx), leader);
+    dispatch(Action::TaskComplete(result), &mut app);
+    assert!(
+        app.agents[&tab].session.is_yolo(),
+        "keep the last confirmed mode"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), seed);
+}
+
+#[tokio::test]
+async fn a_lost_mode_reply_restores_ask_in_the_session_and_tab() {
+    lost_mode_reply(fuigo_shell::leader::protocol::RECONNECT_PERMISSION_MODE_KEY).await;
+}
+
+#[tokio::test]
+async fn a_lost_mode_reply_restores_ask_on_an_older_leader() {
+    lost_mode_reply("fuigo/permissionModeFromCli").await;
+}
+
+async fn lost_mode_reply(reconnect_key: &'static str) {
+    use crate::app::actions::PermissionModeKind as K;
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = mode_save_home(true);
+    let mut app = test_app();
+    app.yolo_policy_block = None;
+    app.default_yolo = false;
+    app.current_ui.permission_mode = Some("ask".into());
+    let tab = resume_reporting(&mut app, "shared", K::Ask);
+    let effects = dispatch(Action::SetPermissionMode(K::AlwaysApprove), &mut app);
+    let (tx, leader) = changing_owner(Some(reconnect_key));
+    let reconnect = async {
+        let result = tracked_save(&effects, tx.clone()).await;
+        dispatch(Action::TaskComplete(result), &mut app);
+        let plan =
+            crate::app::event_loop::plan_reconnect_load(&app.agents[&tab], &app.cwd).unwrap();
+        app.reconnect_pending = true;
+        let agent = app.agents.get_mut(&tab).unwrap();
+        agent.session.enqueue_prompt("continue".into());
+        agent.begin_session_reload(1);
+        assert!(dispatch(Action::DrainQueue, &mut app).is_empty());
+        let load = acp::LoadSessionRequest::new(plan.session_id, plan.cwd)
+            .meta(plan.meta.as_object().cloned());
+        let response = fuigo_acp_lib::acp_send(load, &tx).await.unwrap();
+        drop(tx);
+        crate::app::event_loop::finish_test_reconnect(
+            &mut app,
+            tab,
+            crate::app::effects::reported_permission_mode(response.meta.as_ref()),
+        )
+    };
+    let (drained, mode) = tokio::join!(reconnect, leader);
+    assert_eq!(mode, "ask");
+    assert_eq!(tab_mode(&app), "ask");
+    assert!(
+        drained
+            .iter()
+            .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text.text == "continue"))
+    );
+}
+
+#[test]
+fn a_late_mode_save_cannot_approve_a_replayed_tool() {
+    use crate::app::actions::PermissionModeKind as K;
+    let mut app = app_in_mode(K::Ask);
+    let effects = dispatch(Action::SetPermissionMode(K::AlwaysApprove), &mut app);
+    let tab = AgentId(0);
+    app.agents.get_mut(&tab).unwrap().begin_session_reload(1);
+    let mut answer = queue_one_permission(&mut app, tab);
+    dispatch(
+        Action::TaskComplete(mode_change_result(&effects, true)),
+        &mut app,
+    );
+    assert_eq!(tab_mode(&app), "ask");
+    assert!(matches!(
+        answer.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
 }
 
 fn owner_allows() -> fuigo_acp_lib::AcpAgentTx {

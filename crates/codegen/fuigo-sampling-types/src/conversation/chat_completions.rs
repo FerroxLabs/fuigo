@@ -53,6 +53,7 @@ impl From<ChatRequestMessage> for ConversationItem {
             Role::Tool => {
                 let content = msg.text_content();
                 ConversationItem::ToolResult(ToolResultItem {
+                    screen: None,
                     tool_call_id: msg.tool_call_id.unwrap_or_default(),
                     content: Arc::<str>::from(content),
                     images: Vec::new(),

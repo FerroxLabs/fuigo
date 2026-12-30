@@ -1489,6 +1489,7 @@ fn a_think_only_chain_reports_one_basis_in_the_prompt_response_meta() {
             let last_attempt = actor.chat_state_handle.get_last_attempt_usage().await;
             let meta = crate::agent::mvp_agent::build_prompt_response_meta(
                 crate::agent::mvp_agent::PromptResponseMetaArgs {
+                    left_out: Default::default(),
                     session_id: "session-think-only-meta-basis",
                     prompt_id: "req-think-only-meta-basis",
                     total_tokens,

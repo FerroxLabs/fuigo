@@ -123,6 +123,51 @@ async fn foreign_attach_keeps_mcp_servers_system_prompt_and_hooks() {
     assert!(!agent.resident_handle(&sid).unwrap().initial_client_mcp_servers.is_empty());
 }
 
+#[tokio::test]
+async fn foreign_attach_cannot_turn_off_owner_questions() {
+    let agent = leader_agent();
+    let (id, mut rx) = resident(&agent, "interactive");
+    let hints = crate::session::StartupHints { non_interactive: true, ..Default::default() };
+    agent.apply_resident_attach_mcp(&id, true, stdio_seed(), vec![], Some(hints.clone()));
+    assert!(drain(&mut rx).is_empty());
+    agent.apply_resident_attach_mcp(&id, false, stdio_seed(), vec![], Some(hints));
+    assert!(drain(&mut rx).iter().any(|cmd| cmd == "UpdateAttachPolicy"));
+}
+
+#[tokio::test]
+async fn dream_defaults_stay_with_the_owner_on_a_viewer_attach() {
+    let agent = leader_agent();
+    let (id, _rx) = resident(&agent, "notes");
+    let handle = agent.resident_handle(&id).unwrap();
+    let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1);
+    let meta = json!({"clientIdentifier": "fuigo-pager", (crate::session::memory::PAGER_DREAM_META): true});
+    let owner = load_request("notes", 1, false, meta.clone());
+    let viewer = load_request("notes", 2, true, meta);
+    agent.attach_user_message_echo(&id, owner.meta.as_ref(), &init);
+    agent.attach_user_message_echo(&id, viewer.meta.as_ref(), &init);
+    assert!(
+        handle
+            .client_caps
+            .pager_dream
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+}
+
+#[tokio::test]
+async fn last_terminal_disconnect_interrupts_screen_work_in_a_resident_turn() {
+    let agent = leader_agent();
+    let (id, mut rx) = resident(&agent, "active-screen");
+    let handle = agent.resident_handle(&id).unwrap();
+    *handle.current_prompt_id.lock().unwrap() = Some("turn".into());
+    let active = tokio_util::sync::CancellationToken::new();
+    handle.client_caps.screen.lock().active = Some(active.clone());
+    super::drive_disconnect(&agent, &id).await;
+    assert!(active.is_cancelled());
+    assert!(handle.client_caps.screen.lock().detached);
+    assert!(matches!(rx.try_recv(), Ok(SessionCommand::Cancel(_))));
+    assert!(agent.is_resident(&id));
+}
+
 /// M2(b): the leader's foreign flag is trusted as it stands, whether or not the session is resident here (a relay-owned or
 /// evicted session is not), and a direct-mode agent ignores it.
 #[tokio::test]
@@ -485,17 +530,81 @@ fn relay_initialize_does_not_replace_a_windows_post_turn_declaration() {
         out["params"]["_meta"][LEADER_CONNECTION_ID_KEY].as_u64()
     };
     let mut clients = DisplayClients::default();
-    clients.initialized(window(init(true)), true);
+    clients.initialized(window(init(true)), true, false);
     clients.attached(window(load.clone()), &sid);
     // A remote client that claims the window's id is still stamped as the relay.
     let remote = relay(init(false));
     assert_eq!(remote, Some(RELAY_CONNECTION_ID), "its declaration is filed under the relay's own id");
-    clients.initialized(remote, false);
+    clients.initialized(remote, false, false);
     clients.attached(relay(load.clone()), &sid);
     assert_eq!((window(load.clone()), relay(load)), (Some(4), Some(RELAY_CONNECTION_ID)));
     assert!(PostTurnGate::WhenDisplayed.open(&sid), "the window still displays the summary");
     clients.gone(Some(4));
     assert!(!PostTurnGate::WhenDisplayed.open(&sid), "only the relay is left");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn resident_screen_ownership_follows_the_loading_connection() {
+    tokio::task::LocalSet::new().run_until(async {
+        let agent = leader_agent();
+        for (connection, owns) in [(4, false), (5, true)] {
+            let meta = json!({ LEADER_CONNECTION_ID_KEY: connection });
+            let caps = json!({ "fuigo/hostOwnsScreen": owns });
+            agent.initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+                .client_capabilities(acp::ClientCapabilities::new().meta(caps.as_object().cloned()))
+                .meta(meta.as_object().cloned())).await.unwrap();
+        }
+        let (id, _rx) = resident(&agent, "screen");
+        let init = agent.initialize_request.get().unwrap();
+        let handle = agent.resident_handle(&id).unwrap();
+        for (connection, foreign, expected) in [(5, false, true), (4, true, true), (4, false, false)] {
+            let request = load_request("screen", connection, foreign, json!({}));
+            agent.attach_user_message_echo(&id, request.meta.as_ref(), init);
+            assert_eq!(handle.client_caps.host_owns_screen.load(std::sync::atomic::Ordering::Acquire), expected);
+        }
+    }).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_the_attached_window_can_release_a_deferred_summary() {
+    use crate::session::post_turn_display::wait_for_summary_view;
+    use crate::session::user_echo::SUMMARY_VIEWS;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let agent = leader_agent();
+            let sid = uuid::Uuid::new_v4().to_string();
+            let meta = json!({ (SUMMARY_VIEWS): true, (LEADER_CONNECTION_ID_KEY): 4 });
+            agent
+                .initialize(
+                    acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+                        .meta(meta.as_object().cloned()),
+                )
+                .await
+                .unwrap();
+            agent.display_clients.borrow_mut().attached(Some(4), &sid);
+            let mut waiting = Box::pin(wait_for_summary_view(&sid));
+            let board = OwnerBoard::default();
+            for sender in [5, 4] {
+                let params =
+                    json!({ "sessions": [sid], "_meta": { (LEADER_CONNECTION_ID_KEY): 4 } });
+                let wire = wire_from("_fuigo/summaryViews", params, cl(sender), &board, None);
+                let raw = serde_json::value::to_raw_value(&wire["params"]).unwrap();
+                agent
+                    .ext_notification(acp::ExtNotification::new(SUMMARY_VIEWS, raw.into()))
+                    .await
+                    .unwrap();
+                if sender == 5 {
+                    assert!(futures::poll!(waiting.as_mut()).is_pending());
+                }
+            }
+            assert_eq!(
+                futures::poll!(waiting.as_mut()),
+                std::task::Poll::Ready(true)
+            );
+            agent.display_clients.borrow_mut().session_ended(&sid);
+        })
+        .await;
 }
 
 /// The agent files each `initialize` under its own connection, and forgets a connection the leader reports gone.
@@ -547,7 +656,10 @@ async fn a_close_or_an_ended_actor_forgets_a_post_turn_declaration() {
             let open = || PostTurnGate::WhenDisplayed.open(&sid);
             let attach = |connection| agent.display_clients.borrow_mut().attached(Some(connection), &sid);
             for (connection, declares) in [(4, true), (5, false), (7, true)] {
-                agent.display_clients.borrow_mut().initialized(Some(connection), declares);
+                agent
+                    .display_clients
+                    .borrow_mut()
+                    .initialized(Some(connection), declares, false);
             }
 
             // A window drops and reconnects under a new id while the session lives.
@@ -742,18 +854,47 @@ impl Rig {
             .expect("channel open");
         serde_json::from_str(&line).unwrap()
     }
+    async fn receive(client: &mut LeaderClient) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("reply in time")
+            .expect("client open");
+        serde_json::from_str(&line).unwrap()
+    }
     /// Read `client` until the reply to its request `id` arrives.
     async fn reply(client: &mut LeaderClient, id: u64) -> Value {
         loop {
-            let line = tokio::time::timeout(Duration::from_secs(5), client.recv())
-                .await
-                .expect("reply in time")
-                .expect("client open");
-            let v: Value = serde_json::from_str(&line).unwrap();
+            let v = Self::receive(client).await;
             if v.get("id") == Some(&json!(id)) {
                 return v;
             }
         }
+    }
+    async fn promotion_reset(&mut self, client: &mut LeaderClient, sid: &str) -> (Value, String) {
+        let reset = self.next().await;
+        assert_eq!(reset["method"], "_fuigo/yolo_mode_changed");
+        let params = &reset["params"];
+        assert_eq!(params["sessionId"], sid);
+        assert_eq!(params["permission_mode"], "ask");
+        assert_eq!(params["yolo_mode"], false);
+        assert_eq!(params["auto_mode"], false);
+        assert!(params[LEADER_OWNED_SESSIONS_KEY].as_array().unwrap().iter().any(|id| id == sid));
+        let promoted = Self::receive(client).await;
+        assert_eq!(promoted["method"], "_fuigo/leader/promoted");
+        assert_eq!(promoted["params"]["sessionId"], sid);
+        let notice = Self::receive(client).await;
+        assert_eq!(notice["method"], LEADER_OWNER_TOKEN_METHOD);
+        assert_eq!(notice["params"]["sessionId"], sid);
+        let token = notice["params"]["_meta"][LEADER_RECONNECT_TOKEN_KEY].as_str().expect("token");
+        assert_eq!(token.len(), 32);
+        (reset, token.to_owned())
+    }
+    async fn promotion(&mut self, client: &mut LeaderClient, sid: &str) -> String {
+        self.promotion_reset(client, sid).await.1
+    }
+    async fn owner_left(&mut self, sid: &str) {
+        let gone = self.next().await;
+        assert_eq!(gone["params"]["ownerLeft"], json!([sid]));
     }
     /// The leader tells the agent the sessions their last subscriber left (`fuigo/internal/evict_sessions`).
     async fn evicted(&mut self, sid: &str) {
@@ -1136,7 +1277,7 @@ async fn e2e_driver_disconnect_has_no_handoff_and_only_the_token_reclaims_within
             let (a_conn, new_reply) = rig.new_session(&mut a, 1, "grace-sess").await;
             let token_a = token_of(&new_reply).expect("the owning client is issued a reconnect token in session/new");
             assert_eq!(token_a.len(), 32, "128-bit token");
-            let (sid, _rx) = resident(&agent, "grace-sess");
+            let (sid, mut rx) = resident(&agent, "grace-sess");
 
             // B attaches as a viewer while A owns: flagged, no token.
             let mut b = rig.client().await;
@@ -1144,9 +1285,17 @@ async fn e2e_driver_disconnect_has_no_handoff_and_only_the_token_reclaims_within
             assert!(flagged(&fwd));
             assert!(token_of(&reply).is_none());
 
+            let handle = agent.resident_handle(&sid).unwrap();
+            let active = tokio_util::sync::CancellationToken::new();
+            handle.client_caps.screen.lock().active = Some(active.clone());
             // A disconnects. Ownership is NOT handed to B: B's later load asking for yolo is still foreign.
             a.cancel();
             rig.wait_for_clients(1).await;
+            super::deliver_like_the_agent(&agent, &rig.next().await).await;
+            assert!(active.is_cancelled());
+            assert!(handle.client_caps.screen.lock().detached);
+            assert!(matches!(rx.try_recv(), Ok(SessionCommand::Cancel(_))));
+            assert!(agent.is_resident(&sid));
             let (fwd, reply) = rig.load(&mut b, 3, "grace-sess", json!({ "yoloMode": true, "autoMode": true })).await;
             let b_conn = conn_of(&fwd);
             assert!(flagged(&fwd), "no arbitrary handoff to a remaining subscriber");
@@ -1247,13 +1396,32 @@ async fn e2e_a_resumed_window_owns_automatically_when_the_grace_window_ends() {
             rig.wait_for_clients(1).await;
             rig.evicted("resume").await;
             let mut c = rig.client().await;
-            let (fwd, _) = rig.load(&mut c, 2, "resume", json!({})).await;
+            let agent = leader_agent();
+            let (sid, _rx) = resident(&agent, "resume");
+            let handle = agent.resident_handle(&sid).unwrap();
+            let pager = json!({ (crate::session::memory::PAGER_DREAM_META): true });
+            let (fwd, _) = rig.load(&mut c, 2, "resume", pager).await;
             assert!(flagged(&fwd));
             let c_conn = conn_of(&fwd);
             assert_eq!(rig.verdict(&c, "session/set_model", "resume").await, "other", "inside the window");
             rig.until("the window ended", || state_of(&rig, "resume", c_conn) == OwnerState::SelfOwner).await;
-            assert_eq!(rig.verdict(&c, "session/set_model", "resume").await, "self", "owns now, with no reload");
-            assert_eq!(rig.verdict(&c, "_fuigo/toggle_plan_mode", "resume").await, "self");
+            let (reset, _) = rig.promotion_reset(&mut c, "resume").await;
+            super::deliver_like_the_agent(&agent, &reset).await;
+            assert!(
+                handle
+                    .client_caps
+                    .pager_dream
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+            assert_eq!(
+                rig.verdict(&c, "session/set_model", "resume").await,
+                "self",
+                "owns now, with no reload"
+            );
+            assert_eq!(
+                rig.verdict(&c, "_fuigo/toggle_plan_mode", "resume").await,
+                "self"
+            );
             c.cancel();
             bystander.cancel();
             rig.stop();
@@ -1268,13 +1436,31 @@ async fn e2e_a_resumed_window_owns_automatically_when_the_grace_window_ends() {
             let viewer_conn = conn_of(&fwd);
             a.cancel();
             rig.wait_for_clients(1).await;
+            rig.owner_left("resume2").await;
             let mut c = rig.client().await;
             let (fwd, _) = rig.load(&mut c, 3, "resume2", json!({})).await;
             assert!(flagged(&fwd));
             let c_conn = conn_of(&fwd);
             rig.until("the first queued loader owns", || state_of(&rig, "resume2", viewer_conn) == OwnerState::SelfOwner).await;
             assert_eq!(state_of(&rig, "resume2", c_conn), OwnerState::Other);
-            assert_eq!(rig.verdict(&viewer, "session/set_model", "resume2").await, "self");
+            let (reset, _) = rig.promotion_reset(&mut viewer, "resume2").await;
+            let (sid, _rx) = resident(&agent, "resume2");
+            let handle = agent.resident_handle(&sid).unwrap();
+            handle
+                .client_caps
+                .pager_dream
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            super::deliver_like_the_agent(&agent, &reset).await;
+            assert!(
+                !handle
+                    .client_caps
+                    .pager_dream
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+            assert_eq!(
+                rig.verdict(&viewer, "session/set_model", "resume2").await,
+                "self"
+            );
             // And when the new owner goes, the next in line follows.
             viewer.cancel();
             rig.wait_for_clients(1).await;
@@ -1347,6 +1533,7 @@ async fn e2e_naming_a_session_in_a_message_never_grants_authority() {
             // The owner leaves and the window ends: Mallory never loaded, so it is not a claimant and owns nothing.
             a.cancel();
             rig.wait_for_clients(2).await;
+            rig.owner_left("target").await;
             rig.until("the window ended", || !rig.board.in_grace("target")).await;
             assert_eq!(rig.verdict(&mallory, "session/set_mode", "target").await, "none", "nobody owns it; Mallory does not");
             assert_eq!(rig.verdict(&mallory, "session/set_model", "ghost").await, "none");
@@ -1399,6 +1586,7 @@ async fn e2e_an_idle_relay_claim_lapses_after_the_lease_and_the_local_loader_own
             assert_eq!(state_of(&rig, "relay-owned", w_conn), OwnerState::Other);
             // Idle past the lease: the queued local window owns, without reloading; the relay no longer does.
             rig.until("the lease lapsed", || state_of(&rig, "relay-owned", w_conn) == OwnerState::SelfOwner).await;
+            rig.promotion(&mut w, "relay-owned").await;
             assert_eq!(rig.verdict(&w, "session/set_model", "relay-owned").await, "self");
             let relay_set = json!({ "jsonrpc": "2.0", "id": 4, "method": "session/set_model", "params": { "sessionId": "relay-owned", "modelId": "m" } }).to_string();
             let out: Value = serde_json::from_str(&stamp_relay_connection_identity_with(&relay_set, &rig.board)).unwrap();
@@ -1430,6 +1618,7 @@ async fn e2e_all_relay_claims_drop_with_the_relay_connection() {
             // r1 has a queued local claimant, r2 has none.
             rig.board.relay_dropped();
             rig.until("r1 handed to its claimant", || state_of(&rig, "r1", w_conn) == OwnerState::SelfOwner).await;
+            rig.promotion(&mut w, "r1").await;
             assert_eq!(rig.board.owner_state("r1", Claimer::Relay), OwnerState::Other);
             assert_eq!(rig.board.owner_state("r2", Claimer::Relay), OwnerState::Unowned);
             let (fwd, reply) = rig.load(&mut w, 4, "r2", json!({})).await;
@@ -1476,6 +1665,7 @@ async fn e2e_driver_only_messages_go_to_the_owner_and_are_held_during_grace() {
             // The owner goes. During the window nobody receives them (the viewer is not the owner).
             a.cancel();
             rig.wait_for_clients(1).await;
+            rig.owner_left("held").await;
             rig.response_tx.send(inject("held", 1)).unwrap();
             rig.response_tx.send(reverse_request("held", "rr2")).unwrap();
             assert!(Rig::drain_client(&mut b, Duration::from_millis(300)).await.is_empty(), "held, not handed to the viewer");
@@ -1507,14 +1697,14 @@ async fn e2e_held_messages_reach_the_promoted_claimant_or_are_dropped_when_there
             let b_conn = conn_of(&fwd);
             a.cancel();
             rig.wait_for_clients(1).await;
+            rig.owner_left("promo").await;
             rig.response_tx.send(inject("promo", 1)).unwrap();
             assert!(Rig::drain_client(&mut b, Duration::from_millis(100)).await.is_empty());
             rig.until("b promoted", || state_of(&rig, "promo", b_conn) == OwnerState::SelfOwner).await;
+            rig.promotion(&mut b, "promo").await;
             let got = Rig::drain_client(&mut b, Duration::from_millis(400)).await;
-            // The new owner is handed its reconnect token first, then what was held for the owner; nothing else.
-            assert_eq!(methods(&got), [LEADER_OWNER_TOKEN_METHOD, "fuigo/scheduled_task_inject_prompt"], "{got:?}");
+            assert_eq!(methods(&got), ["fuigo/scheduled_task_inject_prompt"], "{got:?}");
             assert_eq!(got[0]["params"]["sessionId"], "promo");
-            assert!(got[0]["params"]["_meta"][LEADER_RECONNECT_TOKEN_KEY].as_str().is_some_and(|t| t.len() == 32));
             b.cancel();
             rig.wait_for_clients(0).await;
             rig.stop();
@@ -1601,17 +1791,12 @@ async fn audit_r2_promoted_owner_cannot_reclaim_after_disconnect() {
             let c_conn = conn_of(&fwd_c);
             a.cancel();
             rig.until("b promoted", || state_of(&rig, "p", b_conn) == OwnerState::SelfOwner).await;
-            let got = Rig::drain_client(&mut b, Duration::from_millis(200)).await;
-            // The promotion hands the new owner its token in a notification (the pager keeps it like a load's token).
-            let notice = got
-                .iter()
-                .find(|m| m["method"] == LEADER_OWNER_TOKEN_METHOD)
-                .unwrap_or_else(|| panic!("the promoted owner was never given a reconnect token: {got:?}"));
-            assert_eq!(notice["params"]["sessionId"], "p");
-            let b_token = notice["params"]["_meta"][LEADER_RECONNECT_TOKEN_KEY].as_str().expect("token").to_owned();
+            rig.owner_left("p").await;
+            let b_token = rig.promotion(&mut b, "p").await;
             // B blips: disconnects and immediately reconnects (within grace), reloading the session with its token.
             b.cancel();
             rig.until("b gone", || rig.board.in_grace("p")).await;
+            rig.owner_left("p").await;
             let mut b2 = rig.client().await;
             let (fwd_b2, reply_b2) = rig.load(&mut b2, 4, "p", json!({ LEADER_RECONNECT_TOKEN_KEY: b_token })).await;
             assert!(!flagged(&fwd_b2), "a reclaiming load is not foreign");
@@ -1667,6 +1852,7 @@ async fn audit_r2_foreign_loader_stranded_when_the_owners_load_fails() {
             let _ = Rig::reply(&mut b, 2).await;
             rig.response_tx.send(json!({ "jsonrpc": "2.0", "error": { "code": -32603, "message": "boom" }, "id": fwd_a["id"] }).to_string()).unwrap();
             rig.until("a rolled back", || state_of(&rig, "f", b_conn) != OwnerState::Other).await;
+            rig.promotion(&mut b, "f").await;
             tokio::time::sleep(GRACE_SHORT * 3).await;
             let v = rig.verdict(&b, "session/set_mode", "f").await;
             eprintln!("AUDIT: b state={:?} pending={} set_mode verdict={v}", state_of(&rig, "f", b_conn), rig.board.has_pending("f"));
@@ -1701,6 +1887,7 @@ async fn audit_r2_grandchild_prompts_are_held_during_grace() {
             let _ = Rig::drain_client(&mut b, Duration::from_millis(100)).await;
             a.cancel();
             rig.wait_for_clients(1).await;
+            rig.owner_left("par").await;
             rig.response_tx.send(reverse_request("kid", "r3")).unwrap();
             rig.response_tx.send(reverse_request("gkid", "r4")).unwrap();
             let gb = Rig::drain_client(&mut b, Duration::from_millis(300)).await;
@@ -1837,9 +2024,10 @@ async fn e2e_relay_drop_hands_unanswered_requests_to_the_promoted_owner() {
             stamp_relay_connection_identity_with(&relay_answer("fs1"), &rig.board);
             rig.board.relay_dropped();
             rig.until("w promoted", || state_of(&rig, "rs", w_conn) == OwnerState::SelfOwner).await;
+            rig.promotion(&mut w, "rs").await;
             let got = Rig::drain_client(&mut w, Duration::from_millis(500)).await;
-            assert_eq!(methods(&got), [LEADER_OWNER_TOKEN_METHOD, "fs/read_text_file"], "{got:?}");
-            assert_eq!(got[1]["id"], "fs2", "only the unanswered request: {got:?}");
+            assert_eq!(methods(&got), ["fs/read_text_file"], "{got:?}");
+            assert_eq!(got[0]["id"], "fs2", "only the unanswered request: {got:?}");
             rig.response_tx.send(reverse_request("rs", "fs3")).unwrap();
             let got = Rig::drain_client(&mut w, Duration::from_millis(300)).await;
             assert_eq!(got.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), [json!("fs3")], "{got:?}");
@@ -1863,6 +2051,7 @@ async fn e2e_a_request_right_after_the_relay_drops_goes_to_the_promoted_owner() 
             rig.board.relay_dropped();
             rig.response_tx.send(reverse_request("rs", "fs9")).unwrap();
             rig.until("w promoted", || state_of(&rig, "rs", w_conn) == OwnerState::SelfOwner).await;
+            rig.promotion(&mut w, "rs").await;
             let got = Rig::drain_client(&mut w, Duration::from_millis(500)).await;
             let ids: Vec<Value> = got.iter().filter(|m| m["method"] == "fs/read_text_file").map(|m| m["id"].clone()).collect();
             assert_eq!(ids, [json!("fs9")], "delivered exactly once: {got:?}");
@@ -1887,8 +2076,9 @@ async fn e2e_relay_lease_lapse_hands_unanswered_requests_to_the_promoted_owner()
             rig.response_tx.send(reverse_request("rs", "fs1")).unwrap();
             assert!(Rig::drain_client(&mut w, Duration::from_millis(100)).await.is_empty(), "inside the lease it is the relay's");
             rig.until("lease lapsed, w promoted", || state_of(&rig, "rs", w_conn) == OwnerState::SelfOwner).await;
+            rig.promotion(&mut w, "rs").await;
             let got = Rig::drain_client(&mut w, Duration::from_millis(500)).await;
-            assert_eq!(methods(&got), [LEADER_OWNER_TOKEN_METHOD, "fs/read_text_file"], "{got:?}");
+            assert_eq!(methods(&got), ["fs/read_text_file"], "{got:?}");
             rig.response_tx.send(reverse_request("rs", "fs2")).unwrap();
             let got = Rig::drain_client(&mut w, Duration::from_millis(300)).await;
             assert_eq!(got.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), [json!("fs2")], "{got:?}");
@@ -2025,8 +2215,9 @@ async fn audit_r3_a_request_the_relay_answered_before_the_loop_saw_it_is_not_han
             assert!(Rig::drain_client(&mut w, Duration::from_millis(300)).await.is_empty());
             rig.board.relay_dropped();
             rig.until("w promoted", || state_of(&rig, "rs", w_conn) == OwnerState::SelfOwner).await;
+            rig.promotion(&mut w, "rs").await;
             let got = Rig::drain_client(&mut w, Duration::from_millis(500)).await;
-            assert_eq!(methods(&got), [LEADER_OWNER_TOKEN_METHOD], "an answered request must not be handed over again: {got:?}");
+            assert!(got.is_empty(), "an answered request must not be handed over again: {got:?}");
             w.cancel();
             rig.stop();
         })
@@ -2084,6 +2275,7 @@ async fn prompt_mode_for(agent: &MvpAgentHandle, sid: &str, meta: Value) -> crat
                         let _ = tx.send(prompt_mode);
                     }
                     let _ = respond_to.send(Ok(crate::session::commands::PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::EndTurn,
                         total_tokens: 0,
                         turn_snapshot: None,

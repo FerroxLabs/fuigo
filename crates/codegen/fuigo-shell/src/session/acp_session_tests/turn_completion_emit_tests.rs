@@ -306,6 +306,7 @@ async fn normal_completion_persists_turn_completed_after_buffered_delta_flush() 
                     TurnEpoch::default(),
                     &completion_identity(&actor),
                     Ok(PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::EndTurn,
                         total_tokens: 0,
                         turn_snapshot: None,
@@ -392,6 +393,7 @@ async fn same_prompt_and_epoch_wrong_allocation_does_not_settle_successor() {
                     live_epoch,
                     &wrong_allocation,
                     Ok(PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::EndTurn,
                         total_tokens: 0,
                         turn_snapshot: None,
@@ -616,6 +618,7 @@ async fn completion_without_elapsed_persists_none() {
                     TurnEpoch::default(),
                     &completion_identity(&actor),
                     Ok(PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::EndTurn,
                         total_tokens: 0,
                         turn_snapshot: None,
@@ -914,6 +917,7 @@ async fn hook_denied_cancel_stamps_cancellation_category_on_turn_end() {
                     TurnEpoch::default(),
                     &completion_identity(&actor),
                     Ok(PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::Cancelled,
                         total_tokens: 0,
                         turn_snapshot: None,
@@ -1072,6 +1076,7 @@ async fn removed_from_queue_completion_emits_no_turn_completed() {
                     TurnEpoch::default(),
                     &completion_identity(&actor),
                     Ok(PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::Cancelled,
                         total_tokens: 0,
                         turn_snapshot: None,
@@ -1117,6 +1122,7 @@ async fn unknown_prompt_completion_emits_no_turn_completed() {
                     TurnEpoch::default(),
                     &completion_identity(&actor),
                     Ok(PromptTurnOk {
+                        left_out: Default::default(),
                         stop_reason: acp::StopReason::EndTurn,
                         total_tokens: 0,
                         turn_snapshot: None,

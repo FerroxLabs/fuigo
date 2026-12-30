@@ -172,14 +172,8 @@ impl MemoryIndex {
             return Err(rusqlite::Error::InvalidPath(db_path.to_owned()));
         }
         if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)
+            super::storage::create_memory_dir(parent)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            }
         }
 
         // The mode decision statfs's the parent dir created above.

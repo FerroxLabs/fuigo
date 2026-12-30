@@ -1150,10 +1150,21 @@ async fn plan_denials_are_safe_before_and_during_streaming() {
         ("subscription_sharing_user_unavailable", 503),
     ] {
         let status = StatusCode::from_u16(status).unwrap();
-        let body =
-            serde_json::json!({"error":{"code":code,"message":"private response","param":"tools"}});
-        let http = error_server(status, vec![], body.to_string()).await;
+        let body = serde_json::json!({
+            "error": {"code":code,"message":"private response","param":"tools","reason":"busy"},
+            "retry_after_seconds": 30, "available_at": 60
+        });
+        let http = error_server(
+            status,
+            vec![("x-flux-hold-reason", "usage")],
+            body.to_string(),
+        )
+        .await;
         let failure = subscription_error(SubscriptionKind::Plan, &http).await;
+        assert_eq!(
+            failure.upstream().client_hold.hold_reason.as_deref(),
+            (status == StatusCode::TOO_MANY_REQUESTS).then_some("usage")
+        );
         let event = serde_json::json!({"type":"response.failed","response":body});
         let stream = error_server(
             StatusCode::OK,
@@ -1180,6 +1191,13 @@ async fn plan_denials_are_safe_before_and_during_streaming() {
             );
             assert!(!format!("{error} {error:?}").contains("private response"));
             if status == StatusCode::TOO_MANY_REQUESTS {
+                assert_eq!(
+                    error.upstream().client_hold.body(),
+                    Some(serde_json::json!({"provider_specific_fields": {
+                        "code": code, "reason": "busy",
+                        "retry_after_seconds": 30, "available_at": 60
+                    }}))
+                );
                 assert!(
                     error
                         .to_string()

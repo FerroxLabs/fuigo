@@ -194,6 +194,19 @@ fn a_repeated_client_msg_id_is_queued_once() {
 }
 
 #[test]
+fn screen_questions_are_terminal_only() {
+    let mut app = test_app_with_agent();
+    let _response = queue_permission(&mut app, "view", ONCE, 10, None);
+    let front = agent0(&mut app).permission_queue.front_mut().unwrap();
+    front.title = "private window".into();
+    front.request.request.meta = json!({"fuigo/screen":true}).as_object().cloned();
+    let pending = shown(&app);
+    assert_eq!(pending["kind"], "terminal");
+    assert_eq!(pending["options"], json!([]));
+    assert!(!pending.to_string().contains("private window"));
+}
+
+#[test]
 fn an_answer_selects_allow_once_on_the_front_request() {
     let mut app = test_app_with_agent();
     let mut endpoint = Endpoint::default();

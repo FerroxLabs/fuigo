@@ -401,8 +401,7 @@ pub(crate) async fn dispatch(
             gate.wait_open().await;
             gate.check_open()?;
         }
-        admitted.disarm();
-        crate::request_accounting::dispatched();
+        admitted.dispatch()?;
         let response = within(
             header_timeout,
             fuigo_extra_ca::dispatch::execute(&client, request),
@@ -416,8 +415,7 @@ pub(crate) async fn dispatch(
         gate.wait_open().await;
         gate.check_open()?;
     }
-    admitted.disarm();
-    crate::request_accounting::dispatched();
+    admitted.dispatch()?;
     // A transport failure is a retryable network error, as on the API-key path; a refused recipient stays fatal
     let sent = within(header_timeout, client.execute(request))
         .await
@@ -517,6 +515,7 @@ async fn classify(
         return Err(plan_error(
             Some(status),
             &value["error"],
+            &value,
             response.headers(),
         ));
     }
@@ -607,6 +606,7 @@ pub fn plan_error_message(status: u16, error: &serde_json::Value) -> &'static st
 fn plan_error(
     status: Option<reqwest::StatusCode>,
     error: &serde_json::Value,
+    body: &serde_json::Value,
     headers: &reqwest::header::HeaderMap,
 ) -> SamplingError {
     let (expected, advice, known) = plan_failure(error, status.map_or(400, |s| s.as_u16()));
@@ -622,6 +622,13 @@ fn plan_error(
     let code = error["code"].as_str().filter(|_| known);
     let mut details =
         fuigo_sampling_types::error::UpstreamError::default().with_body(status.as_u16(), b"{}");
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        details.client_hold = Box::new(
+            crate::client::upstream_headers(headers)
+                .client_hold
+                .with_limit_fields(body),
+        );
+    }
     details.code = code.map(str::to_owned);
     SamplingError::Api {
         status,
@@ -641,18 +648,18 @@ pub(crate) fn plan_stream_error(
     headers: &reqwest::header::HeaderMap,
 ) -> Option<SamplingError> {
     let event: serde_json::Value = serde_json::from_str(data).ok()?;
-    let error = match event["type"].as_str() {
-        Some("response.failed") => &event["response"]["error"],
+    let (error, body) = match event["type"].as_str() {
+        Some("response.failed") => (&event["response"]["error"], &event["response"]),
         Some("response.incomplete") => {
             return Some(SamplingError::InvalidConfiguration(
                 "ChatGPT returned an incomplete response.",
             ));
         }
-        Some("error") if event["error"].is_null() => &event,
-        _ if event["error"].is_object() => &event["error"],
+        Some("error") if event["error"].is_null() => (&event, &event),
+        _ if event["error"].is_object() => (&event["error"], &event),
         _ => return None,
     };
-    Some(plan_error(None, error, headers))
+    Some(plan_error(None, error, body, headers))
 }
 
 /// Bounded, best-effort read of an error body. A read that fails or times out partway yields

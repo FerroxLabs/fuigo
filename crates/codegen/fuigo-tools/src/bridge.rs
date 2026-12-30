@@ -224,6 +224,10 @@ impl ToolBridge {
         Ok(())
     }
 
+    pub fn has_tools_with_prefix(&self, prefix: &str) -> bool {
+        self.registry.has_tools_with_prefix(prefix)
+    }
+
     pub fn unregister_tools_by_prefix(&self, prefix: &str) -> usize {
         self.registry.unregister_tools_by_prefix(prefix)
     }

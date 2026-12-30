@@ -179,6 +179,11 @@ impl TurnOwnerLock {
             }
         };
         let started = tokio::time::Instant::now();
+        #[cfg(feature = "test-support")]
+        let prior_wait = std::env::var("FUIGO_TEST_OWNER_WAIT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or_default();
         let mut warned = false;
         loop {
             // UFCS: std's inherent `File::try_lock_shared` (Rust 1.89+) returns a different error type.
@@ -186,6 +191,8 @@ impl TurnOwnerLock {
                 Ok(()) => return Ok(Some(Self { file: Some(file) })),
                 Err(error) if fuigo_workspace::util::is_lock_contended(&error) => {
                     let waited = started.elapsed();
+                    #[cfg(feature = "test-support")]
+                    let waited = waited + Duration::from_secs(u64::from(prior_wait));
                     if waited >= OWNER_WAIT_LIMIT {
                         tracing::warn!(
                             dir = %session_dir.display(),

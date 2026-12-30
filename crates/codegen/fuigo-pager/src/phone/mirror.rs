@@ -179,7 +179,7 @@ pub(crate) fn open_card(session: &str, agent: &AgentView) -> Option<Card> {
     })
 }
 
-fn terminal_card(session: &str, tool_call_id: &str, title: &str) -> Card {
+pub(super) fn terminal_card(session: &str, tool_call_id: &str, title: &str) -> Card {
     Card {
         session: session.to_owned(),
         tool_call_id: tool_call_id.to_owned(),

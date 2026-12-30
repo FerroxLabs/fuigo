@@ -89,6 +89,7 @@ pub fn draw(app: &mut AppView, terminal: &mut PagerTerminal) {
     overlay::sync_viewport(app, terminal);
     commit::commit_active(app, terminal);
     commit::expand_pending(app, terminal);
+    app.commit_minimal_dream_notice(terminal);
     live::draw_live(app, terminal, ctx);
 }
 

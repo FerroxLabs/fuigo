@@ -303,12 +303,19 @@ const RESTORE_PERMISSION_MODE_META: &str = "fuigo/restorePermissionMode";
 const PLAN_REVIEW_RESTORING_META: &str = "fuigo/planReviewRestoring";
 /// Request `_meta` `true`: the request's mode is a command-line flag, so the session stores it.
 pub(super) const PERMISSION_MODE_FROM_CLI_META: &str = "fuigo/permissionModeFromCli";
+const MODE_ACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 /// A resident session's effective approval mode, asked through its actor behind every mode change
-/// queued before it. `None`: the actor did not answer (closed, or not within 5 s).
-async fn permission_mode_barrier(handle: &crate::session::SessionHandle) -> Option<&'static str> {
+/// queued before it. `None`: the actor did not answer within the budget.
+async fn permission_mode_barrier(
+    handle: &crate::session::SessionHandle,
+    budget: std::time::Duration,
+) -> Option<&'static str> {
     let (respond_to, rx) = tokio::sync::oneshot::channel();
-    handle.cmd_tx.send(SessionCommand::GetPermissionMode { respond_to }).ok()?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), rx).await.ok()?.ok()
+    handle
+        .cmd_tx
+        .send(SessionCommand::GetPermissionMode { respond_to })
+        .ok()?;
+    tokio::time::timeout(budget, rx).await.ok()?.ok()
 }
 impl MvpAgent {
     /// A fork's copy runs the mode its source runs at fork time. `source` is the session actually
@@ -323,7 +330,9 @@ impl MvpAgent {
         let Some(handle) = self.resident_handle(&acp::SessionId::new(source)) else {
             return Ok(());
         };
-        let mode = permission_mode_barrier(&handle).await.unwrap_or("ask");
+        let mode = permission_mode_barrier(&handle, MODE_ACK_BUDGET)
+            .await
+            .unwrap_or("ask");
         crate::session::persistence::write_permission_mode_marker(child, mode).await
     }
     /// A fork child whose mode [`Self::stamp_fork_permission_mode`] could not store is removed,
@@ -1147,7 +1156,7 @@ impl MvpAgent {
     }
     /// Resident reconnect: replace the session's MCP servers (and the attaching client's startup hints) from the loader's request.
     /// A foreign attach (another live connection drives the session) keeps the session's existing MCP servers: the loader must
-    /// not steer a session it does not drive. Hints are the attaching client's own strategy and still apply.
+    /// not steer a session it does not drive or change whether its owner can answer questions.
     pub(super) fn apply_resident_attach_mcp(
         &self,
         session_id: &acp::SessionId,
@@ -1156,14 +1165,14 @@ impl MvpAgent {
         mcp_servers: Vec<acp::McpServer>,
         attach_hints: Option<crate::session::StartupHints>,
     ) {
+        if foreign_attach {
+            return;
+        }
         self.with_resident_mut(session_id, |handle| {
-            if !foreign_attach {
-                // The actor's plugin reload re-merges its own copy of the seed: it gets the new one too.
-                let _ = handle.cmd_tx.send(crate::session::SessionCommand::SetClientMcpSeed {
-                    seed: initial_client_mcp_servers.clone(),
-                });
-                handle.initial_client_mcp_servers = initial_client_mcp_servers;
-            }
+            let _ = handle.cmd_tx.send(SessionCommand::SetClientMcpSeed {
+                seed: initial_client_mcp_servers.clone(),
+            });
+            handle.initial_client_mcp_servers = initial_client_mcp_servers;
             if let Some(hints) = attach_hints {
                 let _ = handle
                     .cmd_tx
@@ -1171,15 +1180,11 @@ impl MvpAgent {
                         startup_hints: Box::new(hints),
                     });
             }
-            if !foreign_attach {
-                let (tx, _rx) = tokio::sync::oneshot::channel();
-                let _ = handle
-                    .cmd_tx
-                    .send(crate::session::SessionCommand::UpdateMcpServers {
-                        mcp_servers,
-                        respond_to: tx,
-                    });
-            }
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let _ = handle.cmd_tx.send(SessionCommand::UpdateMcpServers {
+                mcp_servers,
+                respond_to: tx,
+            });
         });
     }
     /// Resident reconnect: replace the session's system prompt override and client hooks from the loader's `_meta`.
@@ -1290,7 +1295,7 @@ impl MvpAgent {
             session_id,
             cwd,
             mcp_servers: client_mcp_servers,
-            meta: request_meta,
+            meta: mut request_meta,
             ..
         } = arguments;
         let policy = AttachPolicy::resolve(op, request_meta.as_ref(), self.restore_code);
@@ -1490,6 +1495,17 @@ impl MvpAgent {
                 .and_then(|m| m.get(RESTORE_PERMISSION_MODE_META))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+        let reconnect_mode = !foreign_attach
+            && !wants_mode_restore
+            && request_meta
+                .as_ref()
+                .and_then(|m| m.get(crate::leader::protocol::RECONNECT_PERMISSION_MODE_KEY))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        // A reconnect also carries the CLI flag for older leaders. It is not a new command-line choice.
+        if reconnect_mode && let Some(meta) = request_meta.as_mut() {
+            meta.remove(PERMISSION_MODE_FROM_CLI_META);
+        }
         let stored_mode =
             crate::session::persistence::restorable_permission_mode(summary.permission_mode.as_deref());
         let restored_mode = if wants_mode_restore && load_writer.is_some() { stored_mode } else { None };
@@ -1756,7 +1772,11 @@ impl MvpAgent {
                 .send(SessionCommand::NotifyHistoryRepaired { notice });
         }
         self.announce_config_notices(&session_id, notice_scope).await;
-        self.emit_background_tasks_snapshot_and_wait(&session_id)
+        let snapshot_mode = self
+            .emit_background_tasks_snapshot_and_wait(
+                &session_id,
+                reconnect_mode && !restored_from_disk,
+            )
             .await;
         #[allow(unused_variables)]
         let local_transcript_rendered = !no_replay
@@ -1764,15 +1784,49 @@ impl MvpAgent {
                 .as_ref()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .is_some_and(|m| m.len() > 0);
-        // A load that asked for the session's own stored mode keeps the live one (a cold load
-        // already applied it at spawn); the window's `_meta` mode raises nothing.
         self.refresh_reconnect_session_state(
             &session_id,
             client_code_nav_enabled,
             session_yolo_mode,
             session_auto_mode,
-            foreign_attach || keeps_stored_mode,
+            foreign_attach || keeps_stored_mode || reconnect_mode,
         );
+        let mut reconnect_ask = false;
+        if reconnect_mode {
+            let unconfirmed = || {
+                crate::acp_error::session_unavailable(
+                    "Could not confirm the session's approval mode",
+                )
+            };
+            let handle = self.resident_handle(&session_id).ok_or_else(unconfirmed)?;
+            let wanted = if session_yolo_mode {
+                "always-approve"
+            } else if session_auto_mode {
+                "auto"
+            } else {
+                "ask"
+            };
+            // A new actor already applied the requested mode with its policy limits at spawn.
+            let mode = if restored_from_disk {
+                crate::session::persistence::effective_permission_mode(&handle.permission_handle)
+            } else if snapshot_mode == Some(wanted) {
+                wanted
+            } else {
+                handle
+                    .cmd_tx
+                    .send(SessionCommand::StorePermissionMode {
+                        yolo: false,
+                        auto: false,
+                    })
+                    .map_err(|_| unconfirmed())?;
+                if permission_mode_barrier(&handle, MODE_ACK_BUDGET).await != Some("ask") {
+                    return Err(unconfirmed());
+                }
+                "ask"
+            };
+            reconnect_ask = mode == "ask" && mode != wanted;
+            self.with_resident_mut(&session_id, |h| h.yolo_mode = mode == "always-approve");
+        }
         // A resident actor a foreign load started runs its default, not the stored mode; the owner's
         // load applies the stored one (the actor ignores this when the owner started it).
         if keeps_stored_mode && let Some(handle) = self.resident_handle(&session_id) {
@@ -1781,6 +1835,7 @@ impl MvpAgent {
         // The owner's flagged load applies the flag's mode to a running session too (lowering
         // included), through the one setter, which stores it; the live mode, the stored mode and the tab then agree.
         if !foreign_attach
+            && !reconnect_mode
             && request_meta
                 .as_ref()
                 .and_then(|m| m.get(PERMISSION_MODE_FROM_CLI_META))
@@ -1788,7 +1843,7 @@ impl MvpAgent {
                 .unwrap_or(false)
             && let Some(handle) = self.resident_handle(&session_id)
         {
-            let _ = handle.cmd_tx.send(SessionCommand::StorePermissionModeFromCli {
+            let _ = handle.cmd_tx.send(SessionCommand::StorePermissionMode {
                 yolo: session_yolo_mode,
                 auto: session_auto_mode && !session_yolo_mode,
             });
@@ -1858,6 +1913,9 @@ impl MvpAgent {
         {
             obj.insert(super::FOLDER_TRUST_RELOAD_OWED_META.to_owned(), owed);
         }
+        if reconnect_ask {
+            response_meta[RESTORE_PERMISSION_MODE_META] = "ask".into();
+        }
         // The mode the session runs in, for the owner to show; a foreign attach is told nothing.
         // An actor slower than the barrier still gets its mode reported, so the notice is shown late, never hidden: the
         // stored mode when the apply of it is queued (the live state has not taken it yet), else the live state.
@@ -1865,7 +1923,10 @@ impl MvpAgent {
             && let Some(handle) = self.resident_handle(&session_id)
             && let Some(obj) = response_meta.as_object_mut()
         {
-            let mode = match (permission_mode_barrier(&handle).await, stored_mode) {
+            let mode = match (
+                permission_mode_barrier(&handle, MODE_ACK_BUDGET).await,
+                stored_mode,
+            ) {
                 (Some(mode), _) => mode,
                 (None, Some(stored)) if keeps_stored_mode => stored,
                 (None, _) => crate::session::persistence::effective_permission_mode(&handle.permission_handle),
@@ -2284,13 +2345,17 @@ impl MvpAgent {
     /// Enqueue a persist+broadcast of the live task list before `session/load`
     /// returns. Cold spawn has an empty registry, so this writes `tasks: []` and
     /// supersedes a stale persisted Running snapshot.
-    async fn emit_background_tasks_snapshot_and_wait(&self, session_id: &acp::SessionId) {
+    async fn emit_background_tasks_snapshot_and_wait(
+        &self,
+        session_id: &acp::SessionId,
+        check_mode: bool,
+    ) -> Option<&'static str> {
         let Some(handle) = self.resident_handle(session_id) else {
             tracing::warn!(
                 session_id = %session_id.0,
                 "skipping background_tasks snapshot: session is not resident"
             );
-            return;
+            return None;
         };
         let (respond_to, rx) = tokio::sync::oneshot::channel();
         if handle
@@ -2305,16 +2370,24 @@ impl MvpAgent {
                 session_id = %session_id.0,
                 "skipping background_tasks snapshot: session command channel closed"
             );
-            return;
+            return None;
         }
-        if tokio::time::timeout(BACKGROUND_TASKS_SNAPSHOT_ACK_BUDGET, rx)
-            .await
-            .is_err()
-        {
+        let ack = tokio::time::timeout(BACKGROUND_TASKS_SNAPSHOT_ACK_BUDGET, rx).await;
+        if !matches!(ack, Ok(Ok(()))) {
             tracing::warn!(
                 session_id = %session_id.0,
-                "background_tasks snapshot timed out before session/load returned"
+                "background_tasks snapshot was not acknowledged within its budget"
             );
+        }
+        // Both replies follow queued mode changes. A slow MCP update can delay the snapshot.
+        match ack {
+            Ok(Ok(())) if check_mode => Some(
+                crate::session::persistence::effective_permission_mode(&handle.permission_handle),
+            ),
+            Err(_) if check_mode => {
+                permission_mode_barrier(&handle, std::time::Duration::from_secs(20)).await
+            }
+            _ => None,
         }
     }
     /// Reconnect phase: re-apply per-client capability and permission state to the resident handle, which still reflects the client that spawned it.

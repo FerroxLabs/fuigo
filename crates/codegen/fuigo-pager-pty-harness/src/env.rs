@@ -1,115 +1,13 @@
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-
-fn workspace_root() -> Result<PathBuf> {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(3)
-        .map(|p| p.to_path_buf())
-        .context("failed to resolve workspace root from CARGO_MANIFEST_DIR")
-}
-
-/// The arguments of the build that produces the local `fuigo-pager`. `--locked`: a test must never
-/// rewrite `Cargo.lock`. The JSON messages name the executable cargo actually produced, so its
-/// location is never guessed: `CARGO_BUILD_TARGET`, `build.target-dir` and similar configuration
-/// all move it away from `<CARGO_TARGET_DIR>/debug/`, where an older binary could otherwise be
-/// picked up although the build itself succeeded. (Same resolution as
-/// `fuigo_test_support::env::fuigo_binary`, P69.)
-const PAGER_BUILD_ARGS: &[&str] = &[
-    "build",
-    "--locked",
-    "--message-format=json-render-diagnostics",
-    "-p",
-    "fuigo-pager-bin",
-    "--bin",
-    "fuigo-pager",
-];
-
-/// The `executable` of the `fuigo-pager` bin artifact in cargo's JSON message stream.
-fn pager_executable_from_messages(stdout: &str) -> Result<PathBuf> {
-    let mut found = Vec::new();
-    for line in stdout.lines() {
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if message["reason"] != "compiler-artifact" || message["target"]["name"] != "fuigo-pager" {
-            continue;
-        }
-        let is_bin = message["target"]["kind"]
-            .as_array()
-            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"));
-        if let (true, Some(executable)) = (is_bin, message["executable"].as_str()) {
-            found.push(PathBuf::from(executable));
-        }
-    }
-    match found.as_slice() {
-        [executable] => Ok(executable.clone()),
-        [] => bail!("cargo reported no `fuigo-pager` executable artifact; stdout:\n{stdout}"),
-        _ => bail!("cargo reported several `fuigo-pager` executables {found:?}; refusing to guess"),
-    }
-}
-
-/// Run `launcher` + [`PAGER_BUILD_ARGS`] in `workspace` and return the executable cargo built.
-///
-/// ALWAYS builds: a `fuigo-pager` already in the target dir may come from another commit, and its
-/// path alone cannot tell. Cargo's fingerprinting makes the build a no-op when it is fresh.
-fn build_local_pager_binary(mut launcher: Command, workspace: &Path) -> Result<PathBuf> {
-    launcher
-        .current_dir(workspace)
-        .args(PAGER_BUILD_ARGS)
-        .stdin(Stdio::null())
-        .envs(fuigo_tty_utils::pager_env());
-    fuigo_tty_utils::detach_std_command(&mut launcher);
-    let program = launcher.get_program().to_string_lossy().into_owned();
-    let output = launcher
-        .output()
-        .with_context(|| format!("failed to spawn {program} to build fuigo-pager"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() {
-        bail!(
-            "failed to build fuigo-pager (exit {:?})\nstdout:\n{}\nstderr:\n{}",
-            output.status.code(),
-            stdout,
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    let binary = pager_executable_from_messages(&stdout)?;
-    if !binary.exists() {
-        bail!(
-            "fuigo-pager build completed but binary missing at {}",
-            binary.display()
-        );
-    }
-    Ok(binary)
-}
-
-/// The locally built `fuigo-pager`, built at most once per process. The outcome -- the binary or
-/// the build error -- is latched: every caller in the process gets the same binary, and a failed
-/// build is reported to each caller without being retried by each.
-fn local_pager_binary() -> Result<PathBuf> {
-    static LOCAL: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
-    LOCAL
-        .get_or_init(|| {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-            workspace_root()
-                .and_then(|root| build_local_pager_binary(Command::new(cargo), &root))
-                .map_err(|error| format!("{error:#}"))
-        })
-        .clone()
-        .map_err(anyhow::Error::msg)
-}
 
 /// Resolve the pager binary path.
 ///
 /// Resolution order:
 /// 1. `PAGER_BINARY` env var (for CI / explicit override)
-/// 2. `CARGO_BIN_EXE_fuigo-pager` (set by `cargo test`)
-/// 3. Build locally via `cargo build -p fuigo-pager-bin` (the composition-root package that owns the `fuigo-pager` binary),
-///    once per process, at the path cargo reports for the artifact (never a guessed `target/debug` path)
+/// 2. `CARGO_BIN_EXE_fuigo-pager` when explicitly exported at runtime
+/// 3. Ask Cargo for the same workspace test binary as the ACP harness.
 pub fn pager_binary() -> Result<PathBuf> {
     if let Ok(path) = std::env::var("PAGER_BINARY") {
         let p = PathBuf::from(path);
@@ -128,13 +26,16 @@ pub fn pager_binary() -> Result<PathBuf> {
         }
     }
 
-    local_pager_binary()
+    fuigo_test_support::env::local_fuigo_binary().map_err(anyhow::Error::msg)
 }
 
 #[cfg(all(test, unix))]
 mod local_binary_tests {
     use super::*;
+    use fuigo_test_support::env::rebuild_local_fuigo_binary as build_local_pager_binary;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
 
     /// The JSON line cargo prints for the built `fuigo-pager`.
     fn artifact_line(executable: &Path) -> String {
@@ -209,7 +110,7 @@ mod local_binary_tests {
         assert_eq!(std::fs::read_to_string(&stale).unwrap(), "stale");
         assert_eq!(
             std::fs::read_to_string(&args).unwrap(),
-            "build --locked --message-format=json-render-diagnostics -p fuigo-pager-bin --bin fuigo-pager "
+            "test --locked --message-format=json-render-diagnostics --workspace --no-run --test help_creates_no_home "
         );
     }
 

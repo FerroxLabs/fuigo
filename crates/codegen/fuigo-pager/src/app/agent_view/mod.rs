@@ -748,7 +748,7 @@ pub(crate) struct DeferredSubagentFinish {
 pub(crate) struct SessionReload {
     /// Reconnect generation (from `ConnectionStatus::Connected`) this reload
     /// was opened for; finalization is rejected for any other generation.
-    generation: u64,
+    pub(super) generation: u64,
     /// Pre-outage transcript, tracker, todo, and workflow state: the same
     /// [`ReplayRebuiltState`] every replay detaches, stashed for
     /// restore-on-failure.
@@ -1606,6 +1606,7 @@ pub struct AgentView {
     /// MCP servers, cleared when `fuigo/mcp_initialized` arrives.
     /// Shown in the turn status line while the agent is idle.
     pub(crate) mcp_init_progress: Option<McpInitProgress>,
+    pub(crate) starting_mcps: Option<(Instant, std::collections::BTreeSet<String>)>,
     /// Last synced ACP command generation. When this differs from
     /// `session.available_commands_generation`, `sync_acp_commands()`
     /// is called on the prompt. Starts at 0 so bootstrap (generation 1)

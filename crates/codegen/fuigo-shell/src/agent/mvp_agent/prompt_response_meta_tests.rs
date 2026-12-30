@@ -9,6 +9,7 @@ fn args<'a>(
     model_id: &'a str,
 ) -> PromptResponseMetaArgs<'a> {
     PromptResponseMetaArgs {
+        left_out: Default::default(),
         session_id,
         tool_overrides: None,
         project_trusted: None,
@@ -35,6 +36,16 @@ fn project_trusted_is_emitted_when_set_and_absent_when_not() {
         assert_eq!(meta["projectTrusted"], trusted);
     }
     assert!(build_prompt_response_meta(args("s", "p", 0, "m")).get("projectTrusted").is_none());
+}
+
+#[test]
+fn left_out_parts_are_named_and_absent_otherwise() {
+    let meta = build_prompt_response_meta(PromptResponseMetaArgs {
+        left_out: ["unansweredMessage", "history"].into(),
+        ..args("s", "p", 0, "m")
+    });
+    assert_eq!(meta["leftOut"], serde_json::json!(["history", "unansweredMessage"]));
+    assert!(build_prompt_response_meta(args("s", "p", 0, "m")).get("leftOut").is_none());
 }
 
 #[test]

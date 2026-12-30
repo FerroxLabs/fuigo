@@ -51,11 +51,31 @@ pub struct ExportedMessage {
     pub timestamp: Option<String>,
 }
 
+pub(crate) fn screen_update(update: &acp::SessionUpdate) -> bool {
+    matches!(update, acp::SessionUpdate::ToolCallUpdate(call)
+        if call.fields.raw_output.as_ref().is_some_and(|v| v["screen_content"] == true))
+}
+
+pub(crate) fn shareable_notification(
+    notification: &acp::SessionNotification,
+) -> std::borrow::Cow<'_, acp::SessionNotification> {
+    if !screen_update(&notification.update) {
+        return std::borrow::Cow::Borrowed(notification);
+    }
+    let mut copy = notification.clone();
+    if let acp::SessionUpdate::ToolCallUpdate(call) = &mut copy.update {
+        call.fields.raw_output = None;
+        call.fields.content = None;
+    }
+    std::borrow::Cow::Owned(copy)
+}
+
 impl ExportedMessage {
     pub fn from_notification(notification: &acp::SessionNotification) -> Self {
+        let public = shareable_notification(notification);
         let wrapper = AcpJsonRpcNotification {
             method: ACP_SESSION_UPDATE_METHOD,
-            params: notification,
+            params: &public,
         };
         let content = serde_json::to_string(&wrapper).unwrap_or_else(|_| "{}".to_string());
 

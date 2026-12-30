@@ -381,14 +381,8 @@ impl MemoryStorage {
         }
 
         let path = match scope {
-            MemoryScope::Global => {
-                std::fs::create_dir_all(&self.global_dir)?;
-                self.global_memory_file()
-            }
-            MemoryScope::Workspace => {
-                std::fs::create_dir_all(&self.workspace_dir)?;
-                self.workspace_memory_file()
-            }
+            MemoryScope::Global => self.global_memory_file(),
+            MemoryScope::Workspace => self.workspace_memory_file(),
         };
 
         validate_entry(content)?;
@@ -396,6 +390,33 @@ impl MemoryStorage {
         tracing::debug!(path = %path.display(), scope = ?scope, "wrote long-term memory");
 
         Ok(())
+    }
+
+    pub(crate) fn check_dream_dir(&self, dir: &Path) -> std::io::Result<()> {
+        for path in [self.workspace_dir(), dir] {
+            let meta = match path.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            #[cfg(windows)]
+            let linked = {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+            };
+            #[cfg(not(windows))]
+            let linked = meta.is_symlink();
+            if linked || !meta.is_dir() {
+                return Err(std::io::Error::other("Dream needs an unlinked directory."));
+            }
+        }
+        Ok(())
+    }
+
+    /// Dream must not send the contents of a linked note to the model.
+    pub fn read_dream_memory(&self) -> std::io::Result<Option<String>> {
+        self.check_dream_dir(&self.sessions_dir())?;
+        read_regular(&self.workspace_memory_file())
     }
 
     /// Replace the exact dream input while holding the same OS lock as other memory writers.
@@ -406,7 +427,8 @@ impl MemoryStorage {
         }
         validate_entry(content)?;
         let path = self.workspace_memory_file();
-        update_file_checked(&path, |old| {
+        update_file_checked(&path, Some(self), |old| {
+            let old = old.unwrap_or_default();
             if old != expected {
                 return Err(std::io::Error::other(
                     "MEMORY.md changed during consolidation; retry with current input",
@@ -415,19 +437,21 @@ impl MemoryStorage {
             if !old.is_empty() {
                 use std::io::Write;
                 let recovery = self.workspace_dir.join(".memory-recovery");
-                std::fs::create_dir_all(&recovery)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o700))?;
-                }
+                self.check_dream_dir(&recovery)?;
+                create_memory_dir(&recovery)?;
+                let bytes = fuigo_secrets::at_rest::transform_whole(old.as_bytes());
+                let prefix = format!("fuigo-{}-", blake3::hash(&bytes).to_hex());
                 // at-rest: at-rest memory recovery backup, written through at_rest::transform_whole
-                let mut backup = tempfile::NamedTempFile::new_in(&recovery)?;
-                backup.write_all(&fuigo_secrets::at_rest::transform_whole(old.as_bytes()))?;
+                let mut backup = tempfile::Builder::new()
+                    .prefix(&prefix)
+                    .rand_bytes(BACKUP_SUFFIX_LEN)
+                    .tempfile_in(&recovery)?;
+                backup.write_all(&bytes)?;
                 backup.as_file().sync_all()?;
                 let (_, kept) = backup.keep().map_err(|e| e.error)?;
                 #[cfg(unix)]
                 std::fs::File::open(&recovery)?.sync_all()?;
+                self.check_dream_dir(&recovery)?;
                 prune_recovery_backups(&recovery, &kept, MAX_RECOVERY_BACKUPS);
             }
             Ok(content.to_owned())
@@ -480,14 +504,8 @@ impl MemoryStorage {
         }
 
         let path = match scope {
-            MemoryScope::Global => {
-                std::fs::create_dir_all(&self.global_dir)?;
-                self.global_memory_file()
-            }
-            MemoryScope::Workspace => {
-                std::fs::create_dir_all(&self.workspace_dir)?;
-                self.workspace_memory_file()
-            }
+            MemoryScope::Global => self.global_memory_file(),
+            MemoryScope::Workspace => self.workspace_memory_file(),
         };
 
         update_file(&path, |old| {
@@ -596,7 +614,7 @@ impl MemoryStorage {
     ///
     /// Called on first run with memory enabled to bootstrap the layout.
     pub fn ensure_initialized(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.global_dir)?;
+        create_memory_dir(&self.global_dir)?;
 
         let global_file = self.global_memory_file();
         if self.global_enabled && !global_file.exists() {
@@ -619,7 +637,7 @@ impl MemoryStorage {
             return Ok(());
         }
 
-        std::fs::create_dir_all(&self.workspace_dir)?;
+        create_memory_dir(&self.workspace_dir)?;
 
         let workspace_file = self.workspace_memory_file();
         if !workspace_file.exists() {
@@ -654,12 +672,7 @@ impl MemoryStorage {
     fn lock_generation(&self) -> std::io::Result<std::fs::File> {
         let path = self.generation_path();
         let parent = path.parent().unwrap();
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
+        create_memory_dir(parent)?;
         let mut options = std::fs::OpenOptions::new();
         options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
@@ -849,26 +862,44 @@ fn validate_entry(content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+// A pre-existing directory may belong to the user, including a linked dotfiles folder.
+pub(crate) fn create_memory_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)
+}
+
+pub(crate) fn read_regular(path: &Path) -> std::io::Result<Option<String>> {
+    match crate::archive::open_regular_nofollow(path) {
+        Ok(file) => std::io::read_to_string(file).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Serialize read-modify-replace across threads/processes. A crash before rename
 /// leaves the original intact; the OS releases the stable sidecar lock on exit.
 pub(crate) fn update_file(path: &Path, update: impl FnOnce(&str) -> String) -> std::io::Result<()> {
-    update_file_checked(path, |old| Ok(update(old)))
+    update_file_checked(path, None, |old| Ok(update(old.unwrap_or_default())))
 }
 
 pub(crate) fn update_file_checked(
     path: &Path,
-    update: impl FnOnce(&str) -> std::io::Result<String>,
+    dream: Option<&MemoryStorage>,
+    update: impl FnOnce(Option<&str>) -> std::io::Result<String>,
 ) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("missing parent"))?;
-    std::fs::create_dir_all(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    if let Some(storage) = dream {
+        storage.check_dream_dir(parent)?;
     }
+    create_memory_dir(parent)?;
     let mut options = std::fs::OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]
@@ -878,37 +909,31 @@ pub(crate) fn update_file_checked(
     }
     let lock = options.open(parent.join(".memory-write.lock"))?;
     lock.lock()?;
-    if path
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "memory write symlink",
-        ));
-    }
-    let old = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
+    let read = || {
+        if let Some(storage) = dream {
+            storage.check_dream_dir(parent)?;
+        }
+        read_regular(path)
     };
-    let content = update(&old)?;
+    let old = read()?;
+    let content = update(old.as_deref())?;
     // at-rest: at-rest memory file update, written through at_rest::transform_whole
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(&fuigo_secrets::at_rest::transform_whole(content.as_bytes()))?;
     temp.as_file().sync_all()?;
     // Detect edits by non-cooperating editors made while preparing the replacement.
-    let current = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
+    let current = read()?;
     if current != old {
         return Err(std::io::Error::other(
             "memory changed before atomic replacement",
         ));
     }
-    temp.persist(path).map_err(|e| e.error)?;
+    if old.is_some() {
+        temp.persist(path)
+    } else {
+        temp.persist_noclobber(path)
+    }
+    .map_err(|e| e.error)?;
     #[cfg(unix)]
     std::fs::File::open(parent)?.sync_all()?;
     Ok(())
@@ -1582,6 +1607,7 @@ fn holds_notes(dir: &Path) -> bool {
 
 /// Recovery copies kept per workspace after a successful dream.
 const MAX_RECOVERY_BACKUPS: usize = 10;
+const BACKUP_SUFFIX_LEN: usize = 12;
 
 /// Keep `written` and the newest `keep - 1` other files in `dir`, whatever the clock says about them; best effort,
 /// since a leftover backup is harmless.
@@ -1595,7 +1621,22 @@ fn prune_recovery_backups(dir: &Path, written: &Path, keep: usize) {
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     files.sort_by(|a, b| b.cmp(a));
-    for (_, path) in files.into_iter().skip(keep.saturating_sub(1)) {
+    let backups = files.into_iter().filter_map(|(_, path)| {
+        let (hash, suffix) = path
+            .file_name()?
+            .to_str()?
+            .strip_prefix("fuigo-")?
+            .split_once('-')?;
+        if hash.len() != 64 || suffix.len() != BACKUP_SUFFIX_LEN || !is_plain_file(&path) {
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher
+            .update_reader(crate::archive::open_regular_nofollow(&path).ok()?)
+            .ok()?;
+        (hasher.finalize().to_hex().as_str() == hash).then_some(path)
+    });
+    for path in backups.skip(keep.saturating_sub(1)) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -3119,9 +3160,19 @@ mod repair_tests {
         let recovery = storage.workspace_dir().join(".memory-recovery");
         std::fs::create_dir_all(&recovery).unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        for i in 0..MAX_RECOVERY_BACKUPS {
-            let file = std::fs::File::create(recovery.join(format!("planted-{i}"))).unwrap();
-            file.set_modified(later).unwrap();
+        std::fs::write(storage.workspace_memory_file(), "## Older").unwrap();
+        for _ in 0..MAX_RECOVERY_BACKUPS {
+            storage
+                .replace_dream_memory("## Older", "## Older")
+                .unwrap();
+        }
+        for entry in std::fs::read_dir(&recovery).unwrap() {
+            std::fs::File::options()
+                .write(true)
+                .open(entry.unwrap().path())
+                .unwrap()
+                .set_modified(later)
+                .unwrap();
         }
         std::fs::write(storage.workspace_memory_file(), "## Start").unwrap();
         storage.replace_dream_memory("## Start", "## Next").unwrap();
@@ -3131,9 +3182,101 @@ mod repair_tests {
             .collect();
         assert_eq!(names.len(), MAX_RECOVERY_BACKUPS);
         assert!(
-            names.iter().any(|n| !n.starts_with("planted-")),
+            names
+                .iter()
+                .any(|n| std::fs::read_to_string(recovery.join(n)).unwrap() == "## Start"),
             "the new backup was pruned: {names:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dream_refuses_linked_recovery_before_replacing_notes() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = MemoryStorage::new_flat(tmp.path(), &tmp.path().join("memory"));
+        storage
+            .write_long_term(MemoryScope::Workspace, "## Prior")
+            .unwrap();
+        let other = tmp.path().join("documents");
+        fs::create_dir(&other).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o750)).unwrap();
+        symlink(&other, storage.workspace_dir().join(".memory-recovery")).unwrap();
+        assert!(storage.replace_dream_memory("## Prior", "## Next").is_err());
+        assert_eq!(
+            fs::read_to_string(storage.workspace_memory_file()).unwrap(),
+            "## Prior"
+        );
+        assert_eq!(
+            fs::metadata(&other).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert!(fs::read_dir(other).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_memory_keeps_its_directory_mode_through_save_and_index() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("notes");
+        fs::create_dir(&notes).unwrap();
+        fs::set_permissions(&notes, fs::Permissions::from_mode(0o750)).unwrap();
+        let root = tmp.path().join("memory");
+        symlink(&notes, &root).unwrap();
+        let storage = MemoryStorage::new_flat(tmp.path(), &root);
+        storage
+            .write_long_term(MemoryScope::Workspace, "## User note")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(notes.join("MEMORY.md")).unwrap(),
+            "## User note"
+        );
+        assert_eq!(
+            fs::metadata(&notes).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        let _index = crate::MemoryIndex::open_or_create(
+            &root.join("index.sqlite"),
+            storage,
+            Default::default(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(notes).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+    }
+
+    #[test]
+    fn dream_pruning_preserves_unrelated_and_edited_files() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = MemoryStorage::new_flat(tmp.path(), tmp.path());
+        let recovery = tmp.path().join(".memory-recovery");
+        fs::write(storage.workspace_memory_file(), "## Original").unwrap();
+        storage
+            .replace_dream_memory("## Original", "## Current")
+            .unwrap();
+        let edited = fs::read_dir(&recovery)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::write(&edited, "Personal edits").unwrap();
+        let unrelated = recovery.join("notes.md");
+        fs::write(&unrelated, "Keep me").unwrap();
+        for _ in 0..=MAX_RECOVERY_BACKUPS {
+            storage
+                .replace_dream_memory("## Current", "## Current")
+                .unwrap();
+        }
+        assert_eq!(fs::read_to_string(edited).unwrap(), "Personal edits");
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "Keep me");
     }
 
     #[test]

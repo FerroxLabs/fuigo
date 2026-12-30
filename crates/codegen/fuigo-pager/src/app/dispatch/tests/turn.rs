@@ -943,6 +943,93 @@ fn cancel_turn_with_running_subagents_shows_panel() {
 }
 
 #[test]
+fn ctrl_c_stops_a_screen_turn_until_it_ends_whatever_has_focus() {
+    use crate::app::actions::CancelTrigger;
+    use crate::app::app_view::InputOutcome;
+    use agent_client_protocol::ToolCallStatus as Status;
+
+    let key = crossterm::event::Event::Key(crate::key!('c', CONTROL).to_key_event());
+    for (name, marked, status, focus) in [
+        ("computer", true, None, "draft"),
+        ("computer", true, None, "child"),
+        ("agent_browser_fill", true, None, "permission"),
+        ("computer", false, None, "prompt"),
+        ("computer", true, Some(Status::Completed), "picker"),
+        ("agent_browser_open", true, Some(Status::Failed), "prompt"),
+    ] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent
+            .subagent_sessions
+            .insert("child".into(), make_test_subagent("child", "worker"));
+        let tool = acp::ToolCallId::new("step");
+        let mut call = acp::ToolCall::new(tool.clone(), name).status(Status::Pending);
+        if marked {
+            call.meta = serde_json::json!({"fuigo/screen":true})
+                .as_object()
+                .cloned();
+        }
+        agent.session.handle_update(
+            acp::SessionUpdate::ToolCall(call),
+            &Default::default(),
+            &mut agent.scrollback,
+        );
+        if let Some(status) = status {
+            let fields = acp::ToolCallUpdateFields::new().status(Some(status));
+            agent.session.handle_update(
+                acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(tool, fields)),
+                &Default::default(),
+                &mut agent.scrollback,
+            );
+        }
+        agent.active_pane = ActivePane::Prompt;
+        let _card = (focus == "permission")
+            .then(|| push_synthetic_permission(agent, 1, vec![("reject", "No")]));
+        if focus == "draft" {
+            agent.prompt.set_text("draft");
+        }
+        if focus == "child" {
+            agent.active_subagent = Some("child".into());
+        }
+        if focus == "picker" {
+            assert!(dispatch(Action::CancelTurn, &mut app).is_empty());
+            assert!(app.agents[&id].cancel_turn_view.is_some());
+        }
+        let InputOutcome::Action(action) = app.handle_input(&key) else {
+            panic!("expected a cancel action");
+        };
+        let effects = dispatch(action, &mut app);
+        let agent = app.agents.get_mut(&id).unwrap();
+        if !marked {
+            assert!(effects.is_empty());
+            assert!(agent.cancel_turn_view.is_some());
+            continue;
+        }
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::CancelTurn {
+                session_id,
+                trigger: Some(CancelTrigger::CtrlC),
+                ..
+            }] if session_id.0.as_ref() == "test-session"
+        ));
+        assert!(agent.cancel_turn_view.is_none() && agent.permission_queue.is_empty());
+        if focus == "draft" {
+            assert_eq!(agent.prompt.text(), "draft");
+        }
+        assert!(matches!(
+            app.handle_input(&key),
+            InputOutcome::Action(Action::CancelTopLevelTurn(_))
+        ));
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.finish_turn(&mut agent.scrollback);
+        assert!(!agent.session.tracker.screen_turn);
+    }
+}
+
+#[test]
 fn cancel_turn_choice_stop_running_sends_cancel_true() {
     use crate::views::modal::CancelTurnChoice;
 
@@ -2115,7 +2202,6 @@ fn cancel_rewind_removes_all_combined_segment_blocks() {
 }
 
 /// A cancel landing before first server activity must NOT rewind the stashed in-flight prompt over a NEWER composer draft.
-/// Esc, the mouse stop, and the palette cancel fire with the draft intact (keyboard Ctrl+C only cancels on an empty prompt).
 /// So the no-output rewind falls back to the standard cancel and the draft survives.
 #[test]
 fn cancel_with_newer_draft_skips_no_output_rewind_and_keeps_draft() {

@@ -644,15 +644,20 @@ impl std::io::Write for Logs {
 async fn real_sign_in_sends_each_secret_only_where_it_belongs() {
     use crate::phone::auth::tests::{ADDRESS, CODE, PUBLIC_KEY, REFRESH, ROTATED, signed_in};
     let logs = Logs::default();
+    use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
+    // A global subscriber also routes the libraries' `log` lines, as in the app.
+    let _ = tracing_subscriber::registry().try_init();
     let _logging = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer({
-                let logs = logs.clone();
-                move || logs.clone()
-            })
-            .finish(),
+        tracing_subscriber::registry()
+            .with(fuigo_telemetry::debug_log::acp_raw_wire_filter())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer({
+                        let logs = logs.clone();
+                        move || logs.clone()
+                    }),
+            ),
     );
     let relay = fixture::start().await;
     let (home, _key) = paired_home();

@@ -597,6 +597,15 @@ fn fluxfit_overflow_bodies_of_flux_and_litellm_step_the_ladder() {
             413,
             r#"{"error":{"message":"context_window_exceeded","type":"None","param":"None","code":"413","provider_specific_fields":{"error":"context_window_exceeded","reason":"Request needs ~524111 tokens (input + output headroom) but exceeds the context window of every model eligible for this tier.","required_tokens":524111}}}"#,
         ),
+        // A Cloud home's request limit: a shorter summary request may fit.
+        (
+            413,
+            r#"{"error":{"message":"refused","type":"None","param":"None","code":"413","provider_specific_fields":{"code":"cloud_home_call_too_large"}}}"#,
+        ),
+        (
+            413,
+            r#"{"error":{"message":"refused","type":"invalid_request_error","code":"cloud_home_call_too_large"}}"#,
+        ),
         // Flux, Responses: no message, type or code.
         (
             400,
@@ -671,6 +680,11 @@ fn fluxfit_other_refusals_do_not_step_the_ladder() {
             413,
             r#"{"error":{"message":"refused","type":"None","param":"None","code":"413","provider_specific_fields":{"error":"context_window_unknown"}}}"#,
         ),
+        // No size changes a cost that Flux cannot bound.
+        (
+            413,
+            r#"{"error":{"message":"refused","type":"None","param":"None","code":"413","provider_specific_fields":{"code":"cost_unbounded"}}}"#,
+        ),
         // Too little credit is checked before the size. It stays a money error (same envelope, not measured).
         (
             402,
@@ -718,11 +732,19 @@ fn fluxfit_other_refusals_do_not_step_the_ladder() {
 #[test]
 fn a_failed_summary_error_carries_the_providers_upstream_facts() {
     let mut err = api_error(StatusCode::TOO_MANY_REQUESTS, "usage limit reached");
+    let fields = serde_json::json!({
+        "reason": "pending_reconciliation", "code": "cloud_home_busy",
+        "retry_after_seconds": 600, "available_at": "2026-12-29T18:38:00.000Z"
+    });
     if let SamplingError::Api {
         upstream_details, ..
     } = &mut err
     {
         upstream_details.retry_after_s = Some(1800);
+        upstream_details.client_hold.hold_reason = Some("concurrency".into());
+        let body = serde_json::json!({"error": {"provider_specific_fields": fields}});
+        *upstream_details =
+            std::mem::take(upstream_details).with_body(429, body.to_string().as_bytes());
     }
     let failure = classify_sampling_error(err);
     let upstream = failure_upstream(&failure);
@@ -736,6 +758,11 @@ fn a_failed_summary_error_carries_the_providers_upstream_facts() {
     let data = out.data.unwrap();
     assert_eq!(data["upstream"]["retry_after_s"], 1800);
     assert_eq!(data["upstream"]["http_status"], 429);
+    assert_eq!(
+        data["response_headers"]["x-flux-hold-reason"],
+        "concurrency"
+    );
+    assert_eq!(data["body"]["provider_specific_fields"], fields);
     for key in before.as_object().unwrap().keys() {
         assert_eq!(data[key], before[key], "field {key} changed");
     }

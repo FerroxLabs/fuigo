@@ -5254,6 +5254,7 @@ fn prompt_routes_only_non_send_now_through_human_delivery_handle() {
                             let _ = respond_to
                                 .send(
                                     Ok(crate::session::commands::PromptTurnOk {
+                                        left_out: Default::default(),
                                         stop_reason: acp::StopReason::Cancelled,
                                         total_tokens: 0,
                                         turn_snapshot: None,

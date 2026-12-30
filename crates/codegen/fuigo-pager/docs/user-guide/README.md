@@ -58,3 +58,4 @@ Automate, script, and integrate Fuigo with other systems.
 | 28 | [Named Sessions and Peer Messaging](28-named-sessions.md) | Sessions on one machine list each other and send messages; on by default, with `/peers`, holds, and limits |
 | 29 | [VS Code Extension](29-vscode-extension.md) | The native extension for VS Code, Cursor and other forks: chat panel, edit diffs, permission prompts, settings |
 | 30 | [Remote Control from a Phone](30-remote-control.md) | Not available in this release; arrives in a later release |
+| 31 | [Computer and Browser Control](31-computer-control.md) | Enable screen tools, review permissions and stop a task |

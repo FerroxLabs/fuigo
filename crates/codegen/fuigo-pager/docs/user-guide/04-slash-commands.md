@@ -515,6 +515,10 @@ This setting doesn't touch `[features] telemetry`, `trace_upload`, or your exter
 
 Open the settings modal to view and change configuration interactively. Aliases: `/config`, `/preferences`, `/prefs`.
 
+### `/computer [status|on|off]`
+
+Check [computer and browser control](31-computer-control.md) with `/computer` or `/computer status`. Run `/computer on` or `/computer off`, then `/new` to use the setting.
+
 ### `/timestamps`
 
 Toggle message timestamps on or off.

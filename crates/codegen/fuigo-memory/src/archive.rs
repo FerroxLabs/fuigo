@@ -17,13 +17,18 @@ const MAX_MEMORY_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// to sandboxed agents, so a planted symlink must not smuggle sandbox-denied
 /// files (`~/.ssh/id_rsa`, …) into the uploaded archive, and a special file
 /// must not hang or grow the non-abortable build.
-fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {

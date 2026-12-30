@@ -410,3 +410,42 @@ fn messages_stop_sse(text: &str) -> ScriptedResponse {
             .collect(),
     )
 }
+
+#[test]
+fn a_cut_tool_call_keeps_the_current_send_count() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    block_on_session(|| {
+        let _home = fuigo_test_support::FuigoHome::new();
+        current_thread_local(async {
+            let _limit = fuigo_test_support::EnvGuard::set("FUIGO_MAX_SENDS_PER_STEP", "2");
+            let server = MockInferenceServer::start().await.unwrap();
+            for id in ["first_cut", "second_cut"] {
+                server.enqueue_response(
+                    "/v1/messages",
+                    messages_length_with_tool_call_sse(
+                        id,
+                        "todo_write",
+                        super::disk_full_tests::TODO_ARGS,
+                    ),
+                );
+            }
+            server.enqueue_response("/v1/messages", messages_stop_sse("unexpected resend"));
+            let actor = salvage_test_actor_on_backend(
+                &server,
+                0,
+                256_000,
+                fuigo_sampling_types::ApiBackend::Messages,
+            )
+            .await;
+            *actor.agent.borrow_mut() = test_fuigo_build_agent_with_todo().await;
+            let err = run_prompt(&actor, "cut-call")
+                .await
+                .expect_err("the second cut is final");
+            assert!(crate::sampling::error::is_max_tokens_turn_error(&err));
+            assert_eq!(err.data.unwrap()["fuigo/notRun"], "answer_cut");
+            assert_eq!(server.request_count_for("/v1/messages"), 2);
+        });
+    });
+}

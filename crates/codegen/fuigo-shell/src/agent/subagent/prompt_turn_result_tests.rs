@@ -13,6 +13,7 @@ fn prompt_turn_ok(
     structured_output: Option<Result<serde_json::Value, String>>,
 ) -> crate::session::commands::PromptTurnOk {
     crate::session::commands::PromptTurnOk {
+        left_out: Default::default(),
         stop_reason: agent_client_protocol::StopReason::EndTurn,
         total_tokens: 0,
         turn_snapshot: None,

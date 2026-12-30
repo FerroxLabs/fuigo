@@ -70,6 +70,7 @@ members = [
     "crates/codegen/fuigo-sampler",
     "crates/codegen/fuigo-sampling-types",
     "crates/codegen/fuigo-sandbox",
+    "crates/codegen/fuigo-screen",
     "crates/codegen/fuigo-file-lock",
     "crates/codegen/fuigo-external-agent-migration",
     "crates/codegen/fuigo-secrets",
@@ -373,6 +374,7 @@ fuigo-memory = { path = "crates/codegen/fuigo-memory" }
 fuigo-mermaid = { path = "crates/codegen/fuigo-mermaid" }
 fuigo-models = { path = "crates/codegen/fuigo-models" }
 fuigo-sampler = { path = "crates/codegen/fuigo-sampler" }
+fuigo-screen = { path = "crates/codegen/fuigo-screen" }
 fuigo-secrets = { path = "crates/codegen/fuigo-secrets" }
 fuigo-session-events = { path = "crates/codegen/fuigo-session-events" }
 fuigo-session-writer = { path = "crates/codegen/fuigo-session-writer" }
@@ -483,6 +485,10 @@ incremental = true
 # Skip debug info for non-workspace dependencies; workspace crates keep line-tables-only.
 [profile.dev.package."*"]
 debug = false
+
+# The sanitizer oracles scan large generated corpora under a shared registry lock.
+[profile.test.package.fuigo-secrets]
+opt-level = 2
 
 [profile.bench]
 debug = true

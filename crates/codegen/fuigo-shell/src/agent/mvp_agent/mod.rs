@@ -483,6 +483,9 @@ pub(crate) struct PromptResponseMeta {
     /// Folder trust in force when the turn started (the live gate that hooks, MCP and permission rules follow).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_trusted: Option<bool>,
+    /// Parts the answer was made without because the request was too large (`PromptTurnOk::left_out`); absent when none.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub left_out: std::collections::BTreeSet<&'static str>,
 }
 /// `projectTrusted` for a turn's reply: trusted when the prompt arrived and still trusted when the turn ended.
 /// A prompt can queue behind a running turn, and an untrust can land before it starts.
@@ -505,6 +508,7 @@ pub(crate) struct PromptResponseMetaArgs<'a> {
     pub structured_output: Option<Result<serde_json::Value, String>>,
     pub tool_overrides: Option<fuigo_sampling_types::ToolOverrides>,
     pub project_trusted: Option<bool>,
+    pub left_out: std::collections::BTreeSet<&'static str>,
 }
 /// Includes baseline session/prompt/model identifiers plus optional per-turn token counts from the most recent `TokenUsage`.
 pub(crate) fn build_prompt_response_meta(
@@ -524,6 +528,7 @@ pub(crate) fn build_prompt_response_meta(
         structured_output,
         tool_overrides,
         project_trusted,
+        left_out,
     } = args;
     let (structured_output, structured_output_error) = match structured_output {
         Some(Ok(value)) => (Some(value), None),
@@ -553,6 +558,7 @@ pub(crate) fn build_prompt_response_meta(
         structured_output_error,
         tool_overrides,
         project_trusted,
+        left_out,
     };
     serde_json::to_value(meta).expect("PromptResponseMeta is always serializable")
 }
@@ -709,6 +715,7 @@ pub struct MvpAgent {
     /// Lets the synchronous roster deltas reuse both instead of emitting empty ones; `resident_roster_entry` can't read disk.
     resident_roster_titles: RefCell<RosterDisplayCache>,
     pub(crate) initialize_request: OnceLock<acp::InitializeRequest>,
+    pub(crate) screen_hosts: RefCell<HashMap<Option<u64>, bool>>,
     /// Set when a client without a leader says, after `initialize`, that it draws MCP image thumbnails; sessions created
     /// later start with previews on. Under a leader each request carries its own answer instead.
     pub(crate) late_inline_previews: std::sync::atomic::AtomicBool,
@@ -822,6 +829,7 @@ pub struct MvpAgent {
     >,
     /// True only under the leader. LEADER-SAFE(init-once): set by `set_leader_mode` before the agent is shared.
     pub(crate) leader_mode: bool,
+    embedded_pager: bool,
     /// Connections with a `session/load`/`resume` in flight, per session (a cold load is not resident yet); see `mark_session_loading`.
     /// There is deliberately no owner map here: the leader alone decides who owns a session and stamps it on owner-gated requests.
     session_loaders: RefCell<HashMap<String, Vec<Option<u64>>>>,

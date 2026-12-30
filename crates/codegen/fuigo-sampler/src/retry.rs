@@ -1,6 +1,13 @@
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use fuigo_sampling_types::{ApiBackend, EmptyReason, SamplingError, is_retryable_api_status};
+use tokio_util::sync::CancellationToken;
+
+use fuigo_sampling_types::{
+    ApiBackend, EmptyReason, RequestPurpose, SamplingError, is_retryable_api_status,
+};
 
 pub const RATE_LIMIT_RETRY_THRESHOLD: u32 = 2;
 
@@ -108,6 +115,137 @@ pub(crate) fn resolve_max_retries_with_env(
 pub fn resolve_max_retries(model_max_retries: Option<u32>) -> u32 {
     let env_override = std::env::var("FUIGO_MAX_RETRIES").ok();
     resolve_max_retries_with_env(env_override.as_deref(), model_max_retries)
+}
+
+/// A submission and a background compaction both inherit the step that started them.
+#[derive(Clone, Default)]
+pub struct StepSends {
+    remaining: Option<Arc<AtomicU32>>,
+    reserve: u32,
+    pub(crate) cancel: CancellationToken,
+}
+
+tokio::task_local! {
+    static STEP: RefCell<StepSends>;
+}
+
+impl StepSends {
+    fn allowance(prior: u32) -> Option<Arc<AtomicU32>> {
+        let limit = std::env::var("FUIGO_MAX_SENDS_PER_STEP")
+            .ok()?
+            .parse::<u32>()
+            .ok()?;
+        Some(Arc::new(AtomicU32::new(limit.max(1).saturating_sub(prior))))
+    }
+
+    pub fn run_turn<F: Future>(turn: F) -> impl Future<Output = F::Output> {
+        Self::run(0, turn)
+    }
+
+    /// A compaction outside a turn. No answer follows, so the send a summary leaves free comes on top.
+    pub fn run_compaction<F: Future>(compaction: F) -> impl Future<Output = F::Output> {
+        Self::run(1, compaction)
+    }
+
+    fn run<F: Future>(extra: u32, turn: F) -> impl Future<Output = F::Output> {
+        // A turn is large: held by value here, each wrapper adds its size again to the session thread's stack.
+        let turn = Box::pin(turn);
+        async move {
+            let step = Self {
+                remaining: Self::allowance(0),
+                ..Self::default()
+            };
+            if let Some(remaining) = &step.remaining {
+                remaining.fetch_add(extra, Ordering::Relaxed);
+            }
+            let _cancel = step
+                .remaining
+                .as_ref()
+                .map(|_| step.cancel.clone().drop_guard());
+            step.scope(turn).await
+        }
+    }
+
+    pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        STEP.scope(RefCell::new(self), Box::pin(future))
+    }
+
+    pub fn current() -> Self {
+        STEP.try_with(|step| step.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    /// Optional work can reach dispatch after the foreground retry loop has planned its attempts.
+    pub fn background(reserve: u32) -> Self {
+        Self {
+            reserve,
+            ..Self::current()
+        }
+    }
+
+    pub(crate) fn submission(prior: u32) -> Self {
+        STEP.try_with(|step| {
+            let step = step.borrow();
+            Self {
+                remaining: step.remaining.clone(),
+                reserve: step.reserve,
+                cancel: step.cancel.child_token(),
+            }
+        })
+        .unwrap_or_else(|_| Self {
+            remaining: Self::allowance(prior),
+            ..Self::default()
+        })
+    }
+
+    pub fn next_step() {
+        // Replace the counter so a late prefire cannot debit the following step.
+        STEP.with(|step| step.borrow_mut().remaining = Self::allowance(0));
+    }
+
+    pub(crate) fn remaining() -> Option<u32> {
+        STEP.try_with(|step| {
+            step.borrow()
+                .remaining
+                .as_ref()
+                .map(|n| n.load(Ordering::Relaxed))
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub fn exhausted() -> bool {
+        Self::remaining() == Some(0)
+    }
+
+    pub fn summary_room() -> u32 {
+        Self::remaining().unwrap_or(u32::MAX).saturating_sub(1)
+    }
+
+    pub(crate) fn charge(purpose: RequestPurpose) -> Result<(), SamplingError> {
+        let reserve = match purpose {
+            RequestPurpose::Compaction => 1,
+            RequestPurpose::Memory
+            | RequestPurpose::Verification
+            | RequestPurpose::Work
+            | RequestPurpose::Completion
+            | RequestPurpose::Unknown => 0,
+            _ => return Ok(()),
+        };
+        let step = Self::current();
+        if step.cancel.is_cancelled() {
+            return Err(SamplingError::Cancelled);
+        }
+        if let Some(remaining) = step.remaining {
+            let reserve = reserve.max(step.reserve);
+            remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n > reserve).then(|| n - 1)
+                })
+                .map_err(|_| SamplingError::Cancelled)?;
+        }
+        Ok(())
+    }
 }
 
 pub fn doom_loop_backoff(retry_count: u32) -> Duration {

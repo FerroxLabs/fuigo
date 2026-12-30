@@ -913,6 +913,7 @@ async fn a_completion_arriving_after_its_cancel_reports_nothing() {
                 TurnEpoch::default(),
                 &identity,
                 Ok(PromptTurnOk {
+                    left_out: Default::default(),
                     stop_reason: acp::StopReason::Cancelled,
                     total_tokens: 0,
                     turn_snapshot: None,
@@ -942,6 +943,7 @@ async fn a_completion_reports_its_own_cancel_reason() {
         h.listen(&[HookEventName::StopCancelled]);
         let ok = |kind| {
             Ok(PromptTurnOk {
+                left_out: Default::default(),
                 stop_reason: acp::StopReason::EndTurn,
                 total_tokens: 0,
                 turn_snapshot: None,

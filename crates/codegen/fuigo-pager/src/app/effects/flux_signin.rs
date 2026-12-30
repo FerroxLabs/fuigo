@@ -137,6 +137,44 @@ fn failed(seq: u64, error: flux_signin::FluxSignInError) -> TaskResult {
     }
 }
 
+// The exchange can outlive the UI task that normally reports its result.
+static SAVED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+pub(in crate::app) static SAVE_NOTICE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+const SAVED_LINE: &str = "Background sign-in saved a Flux Router key on this machine.";
+
+fn saved() -> std::sync::MutexGuard<'static, Vec<u64>> {
+    SAVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(in crate::app) fn reported(seq: u64) {
+    saved().retain(|id| *id != seq);
+}
+
+pub(in crate::app) fn show_unreported_saves(
+    app: &mut crate::app::app_view::AppView,
+    exiting: bool,
+) {
+    use crate::app::app_view::AuthState;
+    saved().retain(|seq| {
+        if !exiting
+            && (matches!(&app.auth_state, AuthState::Authenticating { request_seq, .. } if request_seq == seq)
+                || app.cancelled_sign_in.as_ref().is_some_and(|left| left.request_seq == *seq))
+        {
+            return true;
+        }
+        if exiting {
+            app.leader_notices.push(SAVED_LINE.into());
+        } else if !app.screen_mode.is_minimal() {
+            app.show_toast(SAVED_LINE);
+        } else {
+            app.note_leader_notice(SAVED_LINE.into());
+        }
+        false
+    });
+}
+
 /// Runs in the exchange task, so it also runs when the TUI task was dropped after the callback.
 async fn persist(
     seq: u64,
@@ -151,7 +189,10 @@ async fn persist(
         }
         let home = home.ok_or(flux_signin::FluxSignInError::Storage)?;
         fuigo_shell::auth::store_browser_api_key(&home, &key)
-            .map_err(|_| flux_signin::FluxSignInError::Storage)
+            .map_err(|_| flux_signin::FluxSignInError::Storage)?;
+        saved().push(seq);
+        SAVE_NOTICE.notify_one();
+        Ok(())
     })
     .await
     .map_err(|_| flux_signin::FluxSignInError::Storage)?
@@ -307,6 +348,28 @@ mod tests {
         let (result, seen) = finish(None, true).await;
         assert_eq!(seen, ["fuigo/setApiKey"]);
         assert!(matches!(result, TaskResult::FluxStored { .. }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(flux_signin_shared)]
+    async fn a_save_after_the_sign_in_task_is_gone_shows_only_a_notice() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        let id = crate::app::agent::AgentId(0);
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        saved().clear();
+        persist(u64::MAX, Some(home.path().into()), "sample".into())
+            .await
+            .unwrap();
+        show_unreported_saves(&mut app, false);
+        let agent = app.agents.get_mut(&id).unwrap();
+        let (notice, _) = agent.toast.take().expect("the background save is visible");
+        assert_eq!(
+            notice,
+            "Background sign-in saved a Flux Router key on this machine."
+        );
+        show_unreported_saves(&mut app, false);
+        assert!(app.agents[&id].toast.is_none());
     }
 
     #[tokio::test]

@@ -6,6 +6,16 @@
 use super::*;
 
 impl SessionActor {
+    pub(super) fn summary_login(&self) -> Option<String> {
+        self.auth_manager.as_ref()?.with_inner_read(|auth| {
+            auth.map(|auth| {
+                auth.login_generation
+                    .clone()
+                    .unwrap_or_else(|| fuigo_telemetry::config::deployment_id_from_key(&auth.key))
+            })
+        })
+    }
+
     /// (Re)start the per-turn dashboard summary side-call for the turn `prompt_id` that just completed successfully.
     /// Any generation still running is aborted: its result would describe an older turn.
     ///
@@ -36,16 +46,23 @@ impl SessionActor {
         }
         // P189: a turn that ended while the session parks owes its summary to unpark instead of calling the model now
         let session_id = self.session_info.id.0.as_ref();
-        if crate::session::quiesce::owe(session_id, |o| o.turn_summary = Some(prompt_id.clone())) {
+        self.abort_turn_summary();
+        let generation = self.turn_summary_generation.get();
+        if crate::session::quiesce::owe(session_id, |o| {
+            o.turn_summary = Some((prompt_id.clone(), generation));
+        }) {
             return;
         }
         crate::session::quiesce::note_turn_summary(session_id, &prompt_id);
-        self.abort_turn_summary();
-        let generation = self.turn_summary_generation.get().wrapping_add(1);
-        self.turn_summary_generation.set(generation);
         let actor = self.clone();
         let task = tokio::task::spawn_local(async move {
-            actor.generate_turn_summary(&prompt_id, generation).await;
+            use crate::session::post_turn_display::{PostTurnGate, wait_for_summary_view};
+
+            let ready = actor.turn_summary_enabled == PostTurnGate::Always
+                || wait_for_summary_view(actor.session_info.id.0.as_ref()).await;
+            if ready && !actor.attach_non_interactive.get() {
+                actor.generate_turn_summary(&prompt_id, generation).await;
+            }
             // Drop the slot only if we are still the registered task
             // An abort-and-respawn can replace the handle before we finish
             if actor.turn_summary_generation.get() == generation {
@@ -108,6 +125,14 @@ impl SessionActor {
             .await
             .with_purpose(fuigo_sampling_types::RequestPurpose::TurnSummary);
 
+        // Preparing the client can itself adopt credentials from a later sign-in.
+        if let Some((model, credentials, login)) = self.turn_summary_origin.borrow().as_ref()
+            && (model != &setup.model
+                || *credentials != self.chat_state_handle.credentials_revision()
+                || *login != self.summary_login())
+        {
+            return;
+        }
         let response = match setup.client.conversation_collect(request).await {
             Ok(r) => r,
             Err(e) => {

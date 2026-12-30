@@ -27,6 +27,13 @@ HTTP 401 and SSE failures carry the same upstream facts through cloning, actor
 mirrors, terminal errors and retry notices. Workflow child failures keep those
 facts with no legacy top-level HTTP status.
 
+Clients that set `clientCapabilities._meta["fuigo/overCapData"]` to `true` also receive
+`data.response_headers["x-flux-hold-reason"]` and `data.body.provider_specific_fields`
+when present. For HTTP 403 and 429 the body preserves `reason`, `code`, `retry_after_seconds`,
+`available_at` and `resets_at` as numbers or bounded strings, including unknown reasons.
+Other statuses retain the previous string `code` and numeric or string `resets_at`.
+These fields stay separate from `data.upstream` and retry timing.
+
 The permitted flux-fast side call originates at `SummaryGenerator::update` in
 `fuigo-shell/src/session/summary.rs`, which calls `generate_session_summary`.
 Its own failure does not terminate the main prompt. The existing dispatch gate

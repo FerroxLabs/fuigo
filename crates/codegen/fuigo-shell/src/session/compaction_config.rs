@@ -214,6 +214,8 @@ pub(crate) struct CompactionConfig {
     pub(super) ineffective: RefCell<Option<(CompactionKey, u64)>>,
     /// The size refusal's settings and the unread message text it could not fit: it holds until either changes.
     pub(super) size_refused: RefCell<Option<(CompactionKey, u64)>>,
+    /// What the running prompt's answer was made without, as `leftOut` in its result names it.
+    pub(super) left_out: RefCell<std::collections::BTreeSet<&'static str>>,
     /// The request bytes the last compaction left, when still over the size threshold, and the settings it ran under.
     pub(super) size_floor: RefCell<Option<(CompactionKey, u64)>>,
     /// Locks the context window when `FUIGO_DEBUG_CONTEXT_WINDOW` is set.

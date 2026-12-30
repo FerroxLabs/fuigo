@@ -1,4 +1,5 @@
 //! Fixed vocabulary at the error wire and persistence boundaries.
+use crate::error::ClientHold;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
@@ -131,11 +132,20 @@ pub fn serialize_internal<S: Serializer>(
         flux_routed: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         classification: Option<crate::refusal::Classification>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_hold: Option<Value>,
     }
     Stored {
         upstream,
         flux_routed: upstream.flux_routed,
         classification: upstream.classification.clone(),
+        client_hold: (*upstream.client_hold != ClientHold::default()).then(|| {
+            serde_json::json!({
+                "response_headers": upstream.client_hold.response_headers(),
+                "body": upstream.client_hold.body(),
+                "code": upstream.client_hold.code,
+            })
+        }),
     }
     .serialize(s)
 }
@@ -150,9 +160,23 @@ pub fn deserialize_internal<'de, D: serde::Deserializer<'de>>(
         flux_routed: bool,
         #[serde(default)]
         classification: Option<crate::refusal::Classification>,
+        #[serde(default)]
+        client_hold: Value,
     }
     let mut stored = <Stored as serde::Deserialize>::deserialize(d)?;
     stored.upstream.flux_routed = stored.flux_routed;
     stored.upstream.classification = stored.classification;
+    let mut hold = ClientHold::from_data(&stored.client_hold);
+    if stored
+        .upstream
+        .http_status
+        .is_some_and(ClientHold::has_limit_fields)
+    {
+        hold = hold.with_limit_fields(&stored.client_hold["body"]);
+    }
+    hold.code = stored.client_hold["code"]
+        .as_str()
+        .and_then(ClientHold::bounded);
+    stored.upstream.client_hold = Box::new(hold);
     Ok(stored.upstream)
 }

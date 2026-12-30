@@ -45,6 +45,7 @@ mod subagent_activity;
 mod subagent_lifecycle;
 mod workflow_ingest;
 
+pub(super) use permissions::screen_question;
 #[cfg(test)]
 use permissions::{
     MCP_ARGS_MAX_LINE_CHARS, MCP_ARGS_MAX_LINES, build_permission_display, enqueue_permission,
@@ -667,6 +668,39 @@ fn handle_ext_notification(notif: &acp::ExtNotification, app: &mut AppView) -> b
         // P142: a one-off notice the shared-session leader's process printed to its log. The prefixed arm is defence in
         // depth, as for the version mismatch.
         "fuigo/leader/notice" | "_fuigo/leader/notice" => handle_leader_notice(notif, app),
+        "fuigo/leader/promoted" => {
+            let Ok(params) = serde_json::from_str::<serde_json::Value>(notif.params.get()) else {
+                return false;
+            };
+            let Some(sid) = params["sessionId"].as_str() else {
+                return false;
+            };
+            let Some((&id, _)) = app.agents.iter().find(|(_, agent)| {
+                agent
+                    .session
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|id| id.0.as_ref() == sid)
+            }) else {
+                return false;
+            };
+            if let Some((_, void)) = app.mode_change_bound.remove(&id) {
+                void.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+            }
+            if let Some(latest) = app.mode_change_latest.get(&id) {
+                latest.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+            if let Some(agent) = app.agents.get_mut(&id) {
+                agent.pending_permission_modes.clear();
+                agent.mode_switch_banner = None;
+            }
+            crate::app::dispatch::apply_reported_permission_mode(
+                app,
+                id,
+                Some(crate::app::actions::PermissionModeKind::Ask),
+            );
+            is_matched_agent_active(app, id)
+        }
         "fuigo/relay/refusal_cleared" => {
             app.clear_relay_refusal();
             true

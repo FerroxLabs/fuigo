@@ -18,6 +18,7 @@ pub(crate) enum SamplerCommand {
     Submit {
         request_id: RequestId,
         request: Box<ConversationRequest>,
+        step: crate::retry::StepSends,
         config: Option<Box<SamplerConfig>>,
         completion_tx: Option<oneshot::Sender<CollectedSamplingResult>>,
     },

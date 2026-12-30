@@ -539,14 +539,16 @@ fn workspace_root() -> PathBuf {
 /// name the executable cargo actually produced, so its location is never guessed: `CARGO_BUILD_TARGET`,
 /// `build.target-dir` and similar configuration all move it away from `target/debug/`, where an
 /// older binary could otherwise be picked up although the build itself succeeded.
+/// Selecting one pager integration test pulls in its real binary with the workspace test
+/// profile and unified dev features. A package-only build fingerprints a different graph.
 const PAGER_BUILD_ARGS: &[&str] = &[
-    "build",
+    "test",
     "--locked",
     "--message-format=json-render-diagnostics",
-    "-p",
-    "fuigo-pager-bin",
-    "--bin",
-    "fuigo-pager",
+    "--workspace",
+    "--no-run",
+    "--test",
+    "help_creates_no_home",
 ];
 
 /// The `executable` of the `fuigo-pager` bin artifact in cargo's JSON message stream.
@@ -556,7 +558,10 @@ fn pager_executable_from_messages(stdout: &str) -> Result<PathBuf, String> {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if message["reason"] != "compiler-artifact" || message["target"]["name"] != "fuigo-pager" {
+        if message["reason"] != "compiler-artifact"
+            || message["target"]["name"] != "fuigo-pager"
+            || message["profile"]["test"] == true
+        {
             continue;
         }
         let is_bin = message["target"]["kind"]
@@ -586,7 +591,10 @@ fn pager_executable_from_messages(stdout: &str) -> Result<PathBuf, String> {
 /// concurrent test processes on the target dir's build lock (the outer `cargo test` does not hold
 /// that lock while tests execute). Offline runs: the nested cargo has no `--offline` flag of its
 /// own; it inherits `CARGO_NET_OFFLINE`, and needs no network when the dependency cache is complete.
-fn rebuild_local_fuigo_binary(mut launcher: Command, workspace: &Path) -> Result<PathBuf, String> {
+pub fn rebuild_local_fuigo_binary(
+    mut launcher: Command,
+    workspace: &Path,
+) -> Result<PathBuf, String> {
     launcher
         .current_dir(workspace)
         .args(PAGER_BUILD_ARGS)
@@ -619,7 +627,7 @@ fn rebuild_local_fuigo_binary(mut launcher: Command, workspace: &Path) -> Result
 /// The locally built `fuigo-pager`, (re)built at most once per test process. The outcome --
 /// success or the build error -- is latched, so every test in the process sees the same binary
 /// and a failed build is reported to each caller without being retried by each.
-fn local_fuigo_binary() -> PathBuf {
+pub fn local_fuigo_binary() -> Result<PathBuf, String> {
     static LOCAL: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     LOCAL
         .get_or_init(|| {
@@ -627,13 +635,12 @@ fn local_fuigo_binary() -> PathBuf {
             rebuild_local_fuigo_binary(Command::new(cargo), &workspace_root())
         })
         .clone()
-        .unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// Resolve the fuigo binary for binary-driven tests.
 ///
 /// 1. `FUIGO_BINARY` (CI / Bazel / explicit override) -- used as given.
-/// 2. `CARGO_BIN_EXE_fuigo-pager` -- cargo's own freshly built binary, when set.
+/// 2. `CARGO_BIN_EXE_fuigo-pager` when explicitly exported at runtime.
 /// 3. Otherwise a local build of `fuigo-pager`, always (re)built from the checked-out source and
 ///    located by cargo's own artifact report (see [`rebuild_local_fuigo_binary`]); a pre-existing
 ///    file is never trusted.
@@ -653,7 +660,7 @@ pub fn fuigo_binary() -> PathBuf {
         }
     }
 
-    local_fuigo_binary()
+    local_fuigo_binary().unwrap_or_else(|error| panic!("{error}"))
 }
 
 pub fn git_workdir() -> TestSandbox {
@@ -742,6 +749,26 @@ mod local_binary_tests {
     }
 
     #[test]
+    fn reuses_the_fresh_program_and_ignores_the_binary_test_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("fuigo-pager");
+        std::fs::write(&binary, "workspace program").unwrap();
+        let mut program: serde_json::Value = serde_json::from_str(&artifact_line(&binary)).unwrap();
+        program["fresh"] = serde_json::json!(true);
+        let mut harness = program.clone();
+        harness["profile"] = serde_json::json!({"test": true});
+        harness["executable"] = serde_json::json!(dir.path().join("deps/pager-tests"));
+        let messages = format!("{harness}\n{program}\n");
+        let (launcher, _) = fake_cargo(dir.path(), None, &messages, 0);
+
+        let resolved = rebuild_local_fuigo_binary(launcher, dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(resolved).unwrap(),
+            "workspace program"
+        );
+    }
+
+    #[test]
     fn an_existing_binary_is_rebuilt_not_trusted() {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("debug/fuigo-pager");
@@ -753,7 +780,7 @@ mod local_binary_tests {
 
         assert_eq!(
             std::fs::read_to_string(&args).expect("the build must run although the binary exists"),
-            "build --locked --message-format=json-render-diagnostics -p fuigo-pager-bin --bin fuigo-pager "
+            "test --locked --message-format=json-render-diagnostics --workspace --no-run --test help_creates_no_home "
         );
         assert_eq!(built, binary);
         assert_eq!(std::fs::read_to_string(&binary).unwrap(), "fresh");

@@ -3240,19 +3240,22 @@ mod tests {
     /// byte limit mid-stream, deltas KEEP arriving after truncation, the
     /// reported `total_bytes` stays monotonic and consistent with the delta
     /// lengths, and `truncated` is surfaced.
+    #[allow(clippy::disallowed_methods)] // raw write: a marker file in the test's own temp folder
     #[tokio::test]
     async fn bash_streaming_progress_survives_truncation() {
         use futures::StreamExt;
 
-        // Small limit so truncation fires early; ~1.8 KB of ASCII output over
-        // ~1.8s easily exceeds it and keeps emitting across the shrinking tail.
-        let (resources, _tmp) = make_real_resources(Some(200));
+        // Small limit so truncation fires early. The command then waits for a
+        // file written on the first truncated delta, so output after it does
+        // not depend on how steadily this test is scheduled.
+        let (resources, tmp) = make_real_resources(Some(200));
         let tool = BashTool;
         let mut stream = fuigo_tool_runtime::Tool::execute(
             &tool,
             test_ctx(resources.into_shared()),
             make_input(
-                "for i in $(seq 1 60); do printf 'LINE%03d-XXXXXXXXXXXXXXXXXXXX\\n' \"$i\"; sleep 0.03; done",
+                "p() { for i in $(seq $1 $2); do printf 'LINE%03d-XXXXXXXXXXXXXXXXXXXX\\n' \"$i\"; sleep 0.03; done; }; \
+                 p 1 20; n=0; while [ ! -e seen ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; p 21 40",
             ),
         )
         .await;
@@ -3265,6 +3268,9 @@ mod tests {
                 fuigo_tool_runtime::ToolStreamItem::Progress(p) => {
                     assert!(terminal.is_none(), "Progress arrived after Terminal");
                     let (delta, total, truncated, gap) = read_chunk_progress(&p);
+                    if truncated {
+                        std::fs::write(tmp.path().join("seen"), "").unwrap();
+                    }
                     deltas.push((total, truncated, gap, delta.len()));
                 }
                 fuigo_tool_runtime::ToolStreamItem::Terminal(r) => {

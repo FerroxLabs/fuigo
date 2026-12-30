@@ -210,7 +210,7 @@ const EXPECTED: &[(&str, usize)] = &[
         2,
     ),
     ("crates/codegen/fuigo-pager/src/app/app_view.rs", 4), // P77: +1 `hostname` field of the session-picker row; local UI
-    ("crates/codegen/fuigo-pager/src/app/app_view_tests.rs", 8), // P77: +3 `hostname: None` fixtures
+    ("crates/codegen/fuigo-pager/src/app/app_view_tests.rs", 9), // P77: +3 `hostname: None` fixtures
     ("crates/codegen/fuigo-pager/src/app/dispatch/auth.rs", 3), // pager-local tab id / in-process `agent_id` field of a TaskResult or action literal (re-pinned by GATE-HYG after U32 pager work); never a request body. Keep.
     ("crates/codegen/fuigo-pager/src/app/dispatch/billing.rs", 2),
     ("crates/codegen/fuigo-pager/src/app/dispatch/cta.rs", 6),
@@ -368,7 +368,7 @@ const EXPECTED: &[(&str, usize)] = &[
     // REM/R3 s10: +2 in-process tab keys in the restored-plan-review reconnect test's `AgentLoadOutcome` literals.
     // REM/R3 s13: +2 in-process tab keys in the plan-turn reload test's `SessionLoaded` and `AgentLoadOutcome` literals.
     // +1 in-process tab key in the `AgentLoadOutcome` literal of the reconnect test for an owed folder-trust reload.
-    ("crates/codegen/fuigo-pager/src/app/event_loop.rs", 21), // R-415: +4 `agent_id` fields in the lost-history reconnect test literals (pager-local tab id, in-process, never a request body). P66 (97efd30a) deleted the dead local-workspace feature; pager-local, no body site (re-pinned by P54-K, R080 §11)
+    ("crates/codegen/fuigo-pager/src/app/event_loop.rs", 22), // R-415: +4 `agent_id` fields in the lost-history reconnect test literals (pager-local tab id, in-process, never a request body). P66 (97efd30a) deleted the dead local-workspace feature; pager-local, no body site (re-pinned by P54-K, R080 §11)
     ("crates/codegen/fuigo-pager/src/app/external_editor.rs", 10),
     (
         "crates/codegen/fuigo-pager/src/app/folder_trust_reload.rs",
