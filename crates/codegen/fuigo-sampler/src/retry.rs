@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use fuigo_sampling_types::{
-    ApiBackend, EmptyReason, RequestPurpose, SamplingError, is_retryable_api_status,
+    ApiBackend, EmptyReason, OutputRetries, RequestPurpose, SamplingError, is_retryable_api_status,
 };
 
 pub const RATE_LIMIT_RETRY_THRESHOLD: u32 = 2;
@@ -39,9 +39,9 @@ pub const THINK_ONLY_MAX_ATTEMPTS: u32 = 6;
 /// Once it is spent the turn ends with the think-only error instead of using the remaining attempts.
 pub const THINK_ONLY_EXTRA_RESEND_WINDOW: Duration = Duration::from_secs(180);
 
-/// Wall-clock window from the first send of a model call, inside which a resend may still start. Its length is the think-only window's.
-/// A wait that would end past it stops the prompt with a clear error instead of being cut short.
+/// A resend must fit in the window from the first send, including the provider's full wait.
 pub const RESEND_WINDOW: Duration = THINK_ONLY_EXTRA_RESEND_WINDOW;
+pub(crate) const OVERLOAD_WINDOW: Duration = Duration::from_secs(360);
 
 /// Whether the resend wait of `err` is held to [`RESEND_WINDOW`]: every wait but an empty reply's, which has its own caps and window.
 /// The caller applies it only while no attempt of the call has streamed anything.
@@ -218,6 +218,10 @@ impl StepSends {
         Self::remaining() == Some(0)
     }
 
+    pub fn can_resend(output: &OutputRetries) -> bool {
+        output.remaining() != Some(0) && !Self::exhausted()
+    }
+
     pub fn summary_room() -> u32 {
         Self::remaining().unwrap_or(u32::MAX).saturating_sub(1)
     }
@@ -289,6 +293,17 @@ pub fn retry_after_or_backoff(attempt: u32, retry_after_secs: Option<u64>) -> Du
         Some(secs) => jitter_backoff(Duration::from_secs(secs).min(MAX_RETRY_BACKOFF)),
         None => retry_backoff_with_jitter(attempt),
     }
+}
+
+pub fn overload_retry_after(
+    upstream: &fuigo_sampling_types::error::UpstreamError,
+    retry_after_secs: Option<u64>,
+) -> Option<Duration> {
+    retry_after_secs
+        .or(upstream.limit_retry_after_s)
+        .or(upstream.retry_after_s)
+        .filter(|secs| *secs > 0)
+        .map(|secs| Duration::from_secs(secs.min(crate::client::MAX_RETRY_AFTER_SECS)))
 }
 
 /// Called after the last retry, including the session's wait budget.
@@ -414,6 +429,9 @@ pub fn classify_error(
     max_retries: u32,
     rate_limit_threshold: u32,
 ) -> RetryDecision {
+    if err.forbids_resubmit() && !err.is_fixed_by_image_strip() {
+        return RetryDecision::Fatal(clone_error(err));
+    }
     if err.is_auth_error() {
         return RetryDecision::EmitToSession(clone_error(err));
     }
@@ -428,15 +446,11 @@ pub fn classify_error(
     }
 
     // Token overflows fail fast via the retry veto below; byte-coded rejections (413 or a byte-size code) strip images and retry
-    if err.is_payload_too_large() || err.is_byte_size_overflow_coded() {
+    if err.is_fixed_by_image_strip() {
         return RetryDecision::RetryWithImageStrip;
     }
 
-    if err.is_image_processing_error() {
-        return RetryDecision::RetryWithImageStrip;
-    }
-
-    if err.is_retry_vetoed() {
+    if err.is_context_length_error() {
         return RetryDecision::Fatal(clone_error(err));
     }
 
@@ -499,7 +513,12 @@ pub fn classify_error(
             return RetryDecision::Fatal(clone_error(err));
         }
         let wait = || {
-            fuigo_sampling_types::refusal::stated_wait(&err.upstream())
+            let upstream = err.upstream();
+            if err.is_overloaded() {
+                return overload_retry_after(&upstream, err.retry_after())
+                    .unwrap_or_else(|| retry_backoff_with_jitter(next_attempt));
+            }
+            fuigo_sampling_types::refusal::stated_wait(&upstream)
                 .unwrap_or_else(|| retry_after_or_backoff(next_attempt, err.retry_after()))
         };
         if next_attempt == 1 {

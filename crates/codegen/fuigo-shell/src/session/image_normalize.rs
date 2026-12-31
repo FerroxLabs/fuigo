@@ -110,6 +110,7 @@ impl ImageCompressionInfo {
 #[derive(Default)]
 pub(crate) struct NormalizeResult {
     pub images: Vec<ImageContent>,
+    pub image_indices: Vec<usize>,
     pub compressed: Vec<ImageCompressionInfo>,
     pub re_encode_fallbacks: Vec<String>,
     /// Images dropped entirely (integrity failure, too small, etc.).
@@ -129,6 +130,7 @@ pub(crate) async fn normalize_images_in(
     cache: &NormalizeCache,
 ) -> NormalizeResult {
     let mut out = Vec::with_capacity(images.len());
+    let mut image_indices = Vec::with_capacity(images.len());
     let mut compressed = Vec::new();
     let mut re_encode_fallbacks = Vec::new();
     let mut dropped = Vec::new();
@@ -153,11 +155,14 @@ pub(crate) async fn normalize_images_in(
             Outcome::Failed { index, error } => {
                 tracing::warn!("image {index}: normalization failed: {error}");
                 dropped.push(format!("Image {index} was dropped before send: {error}."));
+                continue;
             }
         }
+        image_indices.push(i);
     }
     NormalizeResult {
         images: out,
+        image_indices,
         compressed,
         re_encode_fallbacks,
         dropped,
@@ -373,6 +378,36 @@ async fn normalize_one_in(
         Err(arc_err) => fail(index, arc_err.0.clone()),
     }
 }
+
+pub(super) fn transcode_replayed_image(img: &ImageContent) -> Option<String> {
+    use base64::engine::general_purpose::STANDARD;
+    use fuigo_tools::util::image_validate as iv;
+
+    let header = STANDARD.decode(img.data.as_bytes().get(..16)?).ok()?;
+    if !iv::needs_endpoint_transcode(&header) {
+        return None;
+    }
+    // The raw echo does not record whether a file-backed image passed the original read gate.
+    if img
+        .uri
+        .as_deref()
+        .is_some_and(|uri| uri.starts_with("file://"))
+        || img.meta.as_ref().is_some_and(|meta| {
+            meta.contains_key(fuigo_shared::placeholder_images::IMAGE_SOURCE_PATH_META_KEY)
+        })
+    {
+        return None;
+    }
+    let bytes = STANDARD.decode(&img.data).ok()?;
+    let png = iv::transcode_to_endpoint_png(&bytes)?.ok()?;
+    let (bytes, mime) = match compute_normalized_blocking(png, &NORMALIZE_PARAMS, 1, true).ok()? {
+        NormalizedEntry::Unchanged { bytes, mime }
+        | NormalizedEntry::Compressed { bytes, mime, .. }
+        | NormalizedEntry::ReEncodingOversized { bytes, mime } => (bytes, mime),
+    };
+    Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
 fn entry_to_outcome(orig: ImageContent, entry: NormalizedEntry, index: usize) -> Outcome {
     match entry {
         NormalizedEntry::Compressed {

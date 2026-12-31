@@ -143,9 +143,6 @@ pub(super) fn confirm_context_used(view: &mut AgentView, used: u64) {
 /// Applying a misrouted replay would append duplicated history below the live transcript.
 /// An expected replay is recorded on the open reload window instead (see [`AgentView::mark_reload_replay_seen`]).
 /// One `warn!` per incident; the rest of the burst (one line per replayed event) logs at `debug!`.
-///
-/// After `SessionLoaded` the barrier may release on an Unrelated ACP timeout while remaining `isReplay` still sits behind a foreign head.
-/// `late_replay_until` keeps accepting that tail until the first this-session live update or the grace expires.
 pub(crate) fn drop_unexpected_replay(
     agent: &mut AgentView,
     meta: &NotificationMeta,
@@ -153,7 +150,6 @@ pub(crate) fn drop_unexpected_replay(
     source: &'static str,
 ) -> bool {
     if !meta.is_replay {
-        agent.late_replay_until = None;
         return false;
     }
     if agent.accepts_replayed_update() {
@@ -819,7 +815,6 @@ pub(super) fn handle_session_notification_with_origin(
                 available_tools: None,
                 model_switch_pending: false,
                 hook_block_hold: false,
-                blocked_prompt: None,
                 user_model_preference: None,
                 deferred_model_switch: None,
                 in_flight_prompt: None,

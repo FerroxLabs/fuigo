@@ -183,8 +183,7 @@ pub(crate) const MAX_COMPACTION_IMAGE_PATH_PROBES: usize = 4 * MAX_COMPACTION_IM
 /// The note tells the model to `read_file` these paths, so a harvested block is never trusted. A path stays only if:
 /// - it is absolute with no `.`/`..` components;
 /// - it is exactly `<sessions_root>/<cwd-dir>/<session-id>/assets/<file>`, the only place `persist_user_images` writes.
-///   Any session, not just this one: a fork inherits its parent's transcript, whose `<image_files>` still name the
-///   parent's `assets/` (the fork copy neither copies assets nor rewrites paths), and those files are still there;
+///   Accept assets from other sessions so image references in older forks still work while the files exist;
 /// - every directory from `sessions_root` down to that `assets/` is a real directory per `symlink_metadata` (a symlinked
 ///   session or `assets/` dir would otherwise launder an outside file);
 /// - `symlink_metadata` says the file itself is a regular file (a symlink to one is dropped).

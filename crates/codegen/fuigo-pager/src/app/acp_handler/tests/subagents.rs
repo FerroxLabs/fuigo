@@ -689,7 +689,7 @@
             .unwrap();
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
         agent.scrollback.remove_entry(entry_id);
-        agent.arm_late_replay_grace();
+        agent.session.loading_replay = true;
 
         let replay_spawn = subagent_ext_replay(
             "sess-parent",
@@ -698,7 +698,7 @@
         );
         assert!(handle_ext_notification(&replay_spawn, &mut app));
         assert!(
-            app.agents[&AgentId(0)].late_replay_until.is_some(),
+            app.agents[&AgentId(0)].accepts_replayed_update(),
             "the retained finish must keep replay delivery semantics"
         );
 
@@ -709,7 +709,7 @@
         );
         assert!(
             handle_ext_notification(&replay_progress, &mut app),
-            "the next replay update must still apply during late grace"
+            "the next replay update must still apply before the load finishes"
         );
         let agent = &app.agents[&AgentId(0)];
         assert_eq!(agent.subagent_sessions[child_sid].turn_count, Some(1));
@@ -1068,27 +1068,20 @@
     }
 
     #[test]
-    fn a_stray_replay_is_accepted_briefly_after_a_load_then_a_live_update_stops_it() {
-        let replay = || crate::acp::meta::NotificationMeta {
+    fn replay_acceptance_ends_with_the_reload() {
+        let replay = crate::acp::meta::NotificationMeta {
             is_replay: true,
-            ..crate::acp::meta::NotificationMeta::default()
+            ..Default::default()
         };
-        let mut app = make_app_with_agent("sess-late");
+        let mut app = make_app_with_agent("sess-reload");
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-        assert!(!agent.session.loading_replay);
-        agent.arm_late_replay_grace();
-
-        assert!(
-            !drop_unexpected_replay(agent, &replay(), "sess-late", "test"),
-            "a stray replay must still apply during the post-load grace"
-        );
-
+        agent.begin_session_reload(1);
+        assert!(!drop_unexpected_replay(agent, &replay, "sess-reload", "test"));
         let live = crate::acp::meta::NotificationMeta::default();
-        assert!(!drop_unexpected_replay(agent, &live, "sess-late", "test"));
-        assert!(
-            drop_unexpected_replay(agent, &replay(), "sess-late", "test"),
-            "a live update ends the grace so later replays are dropped"
-        );
+        assert!(!drop_unexpected_replay(agent, &live, "sess-reload", "test"));
+        assert!(!drop_unexpected_replay(agent, &replay, "sess-reload", "test"));
+        assert!(agent.finish_session_reload(1, true));
+        assert!(drop_unexpected_replay(agent, &replay, "sess-reload", "test"));
     }
 
     #[test]

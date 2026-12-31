@@ -675,6 +675,7 @@ pub fn fuigo_upstream(status: u16, headers: &Value, body: &Value) -> UpstreamErr
     UpstreamError {
         flux_routed: true,
         classification: None,
+        stream_should_retry: None,
         client_hold: {
             let hold = ClientHold {
                 code: named.clone(),
@@ -756,6 +757,8 @@ pub struct PromptSM {
     /// The session was opened by a client other than our own terminal screen, so stated waits are capped
     /// ([`STATED_WAIT_CAP`]); such a client gives up on a turn that stays silent for 120 s.
     pub wait_capped: bool,
+    /// An explicit retry limit can equal the default after resolution.
+    pub retry_limit_set: bool,
     pub violations: Vec<String>,
 }
 impl PromptSM {
@@ -771,6 +774,7 @@ impl PromptSM {
             resubmits: 0,
             wake_exempt: false,
             wait_capped: false,
+            retry_limit_set: false,
             violations: vec![],
         }
     }

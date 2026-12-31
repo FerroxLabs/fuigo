@@ -9,7 +9,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 
 use crate::agent::config::{self, Config as AgentConfig, ModelEntry};
-use crate::agent::models::{ModelsManager, startup_prefetch};
+use crate::agent::models::{ModelsCacheWrite, ModelsManager, startup_prefetch};
 use crate::auth::AuthManager;
 use crate::config::StorageMode;
 
@@ -55,7 +55,7 @@ pub fn bootstrap(
             cfg.fuigo_com_config.api_key_auth_disabled(),
         );
     }
-    let pre_gate_prefetch = {
+    let (pre_gate_prefetch, startup_models) = {
         let _timer = crate::instrumentation_timer!("startup.bootstrap.remote_settings");
         ensure_remote_settings_side_effects(&mut cfg)
     };
@@ -64,11 +64,11 @@ pub fn bootstrap(
         // The per-boot orphan cleanup must precede the config read.
         crate::managed_config::start_refresh_supervisor(auth_manager);
     }
-    let cfg = {
+    let (cfg, startup_models) = {
         let _timer = crate::instrumentation_timer!("startup.bootstrap.resolve_config");
-        let cfg = resolve_config(&cfg, auth_manager, pre_gate_prefetch);
+        let (cfg, post_gate_models) = resolve_config(&cfg, auth_manager, pre_gate_prefetch);
         cfg.validate_model_filters()?;
-        cfg
+        (cfg, post_gate_models.or(startup_models))
     };
     {
         let _timer = crate::instrumentation_timer!("startup.bootstrap.init_process");
@@ -77,7 +77,7 @@ pub fn bootstrap(
     fuigo_telemetry::startup::enter(fuigo_telemetry::startup::StartupPhase::ModelCatalog);
     let models_manager = {
         let _timer = crate::instrumentation_timer!("startup.bootstrap.models_manager");
-        ModelsManager::from_config(&cfg, prefetched, auth_manager.clone())?
+        ModelsManager::from_config(&cfg, prefetched, auth_manager.clone(), startup_models)?
     };
 
     // Refresh on every auth refresh — the FSEvents watcher can silently die after
@@ -110,54 +110,58 @@ thread_local! {
 
 /// Fill `remote_settings` if absent and apply process-global remote side effects.
 /// The boot spends at most one settings retry budget (#278686).
-fn ensure_remote_settings_side_effects(cfg: &mut AgentConfig) -> StartupPrefetch {
+fn ensure_remote_settings_side_effects(
+    cfg: &mut AgentConfig,
+) -> (StartupPrefetch, Option<Arc<ModelsCacheWrite>>) {
+    use startup_prefetch::Accept;
     let ran_prefetch = cfg.remote_settings.is_none();
+    #[cfg(test)]
     if ran_prefetch {
-        #[cfg(test)]
         PREFETCH_RUNS.with(|c| c.set(c.get() + 1));
-        let deadline = crate::http::STARTUP_SETTINGS_WAIT_DEADLINE;
-        let started = std::time::Instant::now();
-        let (settings, source, degraded) = match startup_prefetch::accept_within(deadline) {
-            (startup_prefetch::Accept::Consumed(settings), degraded) => {
-                (settings.map(|s| *s), "prefetch", degraded)
-            }
-            (startup_prefetch::Accept::Miss, _) => {
-                let (settings, degraded) =
-                    startup_prefetch::fetch_now_before_policy_gate(cfg, deadline);
-                (settings, "fallback", degraded)
-            }
-        };
+    }
+    let deadline = crate::http::STARTUP_SETTINGS_WAIT_DEADLINE;
+    let started = std::time::Instant::now();
+    let mut source = "prefetch";
+    let (accepted, degraded) = match startup_prefetch::accept_within(deadline) {
+        (Accept::Miss, _) if ran_prefetch => {
+            source = "fallback";
+            startup_prefetch::fetch_now_before_policy_gate(cfg, deadline)
+        }
+        result => result,
+    };
+    let (settings, models) = match accepted {
+        Accept::Consumed(settings, models) => (settings, models),
+        Accept::Miss => (None, None),
+    };
+    if ran_prefetch {
         if let Some(cause) = degraded {
             crate::agent::models::record_degraded_start(cause, deadline, started.elapsed());
         }
-        if settings.is_some() {
-            cfg.remote_settings = settings;
+        if let Some(settings) = settings {
+            cfg.remote_settings = Some(*settings);
             crate::util::config::set_remote_campaigns_from_settings(cfg.remote_settings.as_ref());
             tracing::info!(source, "remote_settings resolved at startup");
         }
-    } else {
-        // Settings were supplied; consuming anyway lands the models cache
-        // (policy-checked) and leaves nothing stale for a later pass.
-        let _ = startup_prefetch::accept_within(crate::http::STARTUP_SETTINGS_WAIT_DEADLINE);
     }
     crate::agent::config::apply_remote_settings_side_effects(cfg.remote_settings.as_ref());
-    if ran_prefetch {
+    let prefetch = if ran_prefetch {
         StartupPrefetch::Ran
     } else {
         StartupPrefetch::ClientSupplied
-    }
+    };
+    (prefetch, models)
 }
 
 /// Reuse the pre-gate result: one boot never spends a second settings fetch, and any
 /// managed sync is the supervisor's.
-fn apply_post_gate_settings(cfg: &mut AgentConfig, pre_gate: StartupPrefetch) {
-    match (cfg.remote_settings.is_some(), pre_gate) {
-        (true, _) => {}
-        (false, StartupPrefetch::ClientSupplied) => {
-            let _ = ensure_remote_settings_side_effects(cfg);
-        }
-        (false, StartupPrefetch::Ran) => {}
+fn apply_post_gate_settings(
+    cfg: &mut AgentConfig,
+    pre_gate: StartupPrefetch,
+) -> Option<Arc<ModelsCacheWrite>> {
+    if cfg.remote_settings.is_none() && matches!(pre_gate, StartupPrefetch::ClientSupplied) {
+        return ensure_remote_settings_side_effects(cfg).1;
     }
+    None
 }
 
 /// Config transform: apply managed settings, fetch remote settings, resolve storage mode.
@@ -165,7 +169,7 @@ fn resolve_config(
     cfg: &AgentConfig,
     auth_manager: &AuthManager,
     pre_gate_prefetch: StartupPrefetch,
-) -> AgentConfig {
+) -> (AgentConfig, Option<Arc<ModelsCacheWrite>>) {
     let mut cfg = cfg.clone();
 
     if let Ok(layers) = crate::config::ConfigLayers::load()
@@ -184,7 +188,7 @@ fn resolve_config(
 
     crate::config::apply_policy(&mut cfg);
 
-    apply_post_gate_settings(&mut cfg, pre_gate_prefetch);
+    let models = apply_post_gate_settings(&mut cfg, pre_gate_prefetch);
     crate::util::config::sync_campaign_fields(&mut cfg);
 
     // env var > remote settings > Local. Skip remote settings for Generic (fuigo -p, subagents).
@@ -207,7 +211,7 @@ fn resolve_config(
         cfg.path_not_found_hints = v;
     }
 
-    cfg
+    (cfg, models)
 }
 
 /// Initialize process-level singletons (deployment sync, built-in metadata,

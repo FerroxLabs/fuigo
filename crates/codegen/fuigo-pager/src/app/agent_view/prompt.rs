@@ -168,7 +168,7 @@ impl AgentView {
         let mut slash_accepted_send = false;
         if key.code == KeyCode::Enter
             && key.modifiers.is_empty()
-            && !self.prompt.dictated()
+            && !self.prompt.has_submission_mark()
             && !self.prompt.slash_open()
             && crate::slash::is_command_complete(
                 self.prompt.text(),
@@ -652,7 +652,7 @@ impl AgentView {
                     let can_send_now = self.can_send_now();
                     // A pager slash command is a command, not an interjection: run it (or queue it behind the running turn) as Enter would
                     if self.prompt_input_mode == PromptInputMode::Normal
-                        && !self.prompt.dictated()
+                        && !self.prompt.has_submission_mark()
                         && crate::slash::is_complete_builtin_invocation(
                             &text,
                             self.prompt.slash_controller.registry(),

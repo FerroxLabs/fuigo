@@ -890,6 +890,7 @@ pub enum SessionCommand {
     ReorderQueue {
         ordered_ids: Vec<String>,
     },
+    ResumeStoppedQueue,
     /// Clear queued (not-yet-running) prompts.
     /// When `owner` is `Some`, only that client's items are cleared.
     /// The running turn is never touched.

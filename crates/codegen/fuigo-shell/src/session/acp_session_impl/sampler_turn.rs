@@ -4,6 +4,7 @@
 use super::*;
 use crate::auth::backend::{ActiveAuthBackend, AuthBackend};
 use fuigo_sampler::retry::StepSends;
+use fuigo_sampling_types::OutputRetries;
 use fuigo_telemetry::region;
 use fuigo_telemetry::region::Parent;
 
@@ -32,7 +33,7 @@ pub(super) const MAX_TRANSIENT_RETRY_WINDOW: std::time::Duration =
 
 /// Turn-loop retry state for the transient arm.
 /// The window is evaluated at failure time (`tokio::time::Instant` so paused-clock tests can drive it).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct TransientRetryState {
     /// Resubmits used this sampling step (resets on success/compaction).
     pub(crate) step_attempts: u32,
@@ -44,6 +45,7 @@ pub(crate) struct TransientRetryState {
     pub(crate) enabled: bool,
     /// Sends this model call has made so far (the sampler's own resends included); the sampler counts them against its budget.
     pub(crate) sends_used: u32,
+    pub(crate) output_retries: Arc<OutputRetries>,
     /// `FUIGO_MAX_RETRIES` as the sampler resolves it: the most sends one model call may make, whichever layer resends.
     pub(crate) send_cap: u32,
     /// When this model call made its first send, kept across its resubmits: the sampler's resend window starts here.
@@ -59,10 +61,10 @@ pub(super) fn transient_display_ceiling(step_attempts: u32, prompt_attempts: u32
 }
 
 impl TransientRetryState {
-    fn budget_remaining(&self) -> bool {
+    fn budget_remaining(&self, attempts_made: u32) -> bool {
         self.step_attempts < MAX_TRANSIENT_TURN_RETRIES
             && self.prompt_attempts < MAX_TRANSIENT_RETRIES_PER_PROMPT
-            && self.sends_used < self.send_cap
+            && attempts_made < self.send_cap
             && self
                 .episode_start
                 .is_none_or(|s| s.elapsed() < MAX_TRANSIENT_RETRY_WINDOW)
@@ -87,20 +89,30 @@ pub(super) fn transient_backoff_delay(attempts_used: u32) -> std::time::Duration
     )]
 }
 
-/// Stream stalls (never retried internally), transport errors, retryable 5xx.
-/// Vetoes mirror `is_retry_vetoed`. Status-less `Api` fails closed; other kinds keep their dedicated recovery or terminal path.
-pub(super) fn transient_retry_eligible(error: &fuigo_sampler::SamplingErrorInfo) -> bool {
-    use fuigo_sampler::SamplingErrorKind;
-    if error.upstream().classification().is_terminal() || error.should_retry == Some(false)
-        // The sampler already spent this Flux refusal's few attempts
+fn resubmit_vetoed(error: &fuigo_sampler::SamplingErrorInfo) -> bool {
+    error.upstream().classification().is_terminal()
+        || fuigo_sampling_types::error::provider_forbids_resubmit(
+            error.should_retry,
+            error.error_code.as_ref(),
+        )
+        || error.kind == fuigo_sampler::SamplingErrorKind::Cancelled
+        // Bounded refusals already spent their attempts before recovery can restart the turn.
         || fuigo_sampling_types::refusal::bounded_attempts(&error.upstream()).is_some()
         || fuigo_sampling_types::is_context_length_error(&error.message)
-        // Deterministic rejection however the proxy wrapped it (400 or 500); the sampler's own classifier already stripped images and gave up
+        || error
+            .error_code
+            .as_ref()
+            .is_some_and(fuigo_sampling_types::ApiErrorCode::is_size_overflow)
         || matches!(
             error.error_code,
             Some(fuigo_sampling_types::ApiErrorCode::InvalidImage)
         )
-    {
+}
+
+/// Stream stalls, transport errors, retryable 5xx.
+pub(super) fn transient_retry_eligible(error: &fuigo_sampler::SamplingErrorInfo) -> bool {
+    use fuigo_sampler::SamplingErrorKind;
+    if resubmit_vetoed(error) {
         return false;
     }
     match error.kind {
@@ -1664,7 +1676,7 @@ impl SessionActor {
     }
 
     /// Classify a terminal sampler failure and decide recovery.
-    /// `attempts_made`: model calls this turn request took, reported when a rate limit ends it.
+    /// `attempts_made` includes the sampler's resends and all earlier submissions of this call.
     /// `transient`: turn-loop retry state (the loop owns the counters).
     /// `park`: already parked — a still-credential-less 401 re-parks without a recovery dispatch.
     pub(crate) async fn handle_sampling_failure(
@@ -1778,8 +1790,11 @@ impl SessionActor {
             )
         };
 
-        if terminal && !wake_exempt {
-            self.persist_terminal_prompt();
+        if terminal {
+            transient.output_retries.stop();
+            if !wake_exempt {
+                self.persist_terminal_prompt();
+            }
         }
 
         // On an in-flight salvage continuation, a max-tokens failure or a probable context overflow is not terminal
@@ -1858,7 +1873,8 @@ impl SessionActor {
         // Never compact mid-salvage: the rewrite would drop the continue reminder and split the joined report
         // Genuine overflows already completed truncated in the quiet arm above
         // The remaining mid-salvage kinds (rate limit) take their terminal arms below
-        let can_resend = !terminal && !StepSends::exhausted();
+        let output_retries_left = transient.output_retries.remaining();
+        let can_resend = StepSends::can_resend(&transient.output_retries);
         if can_resend
             && StepSends::summary_room() > 0
             && !mid_salvage_continuation
@@ -1883,6 +1899,7 @@ impl SessionActor {
         // 2. Encrypted-content mismatch: friendly error, no retry.
         //    Detect via the BadRequest and "encrypted_content" message pattern that `SamplingError::is_encrypted_content_error` used in the legacy path
         if !terminal && encrypted_content_mismatch {
+            transient.output_retries.stop();
             self.signals_handle()
                 .record_error_typed("encrypted_content_mismatch");
             let friendly = "This session's conversation history is incompatible \
@@ -2073,7 +2090,8 @@ impl SessionActor {
         //     Budgeted workflow children stay terminal (guards above)
         // A provider that sent nothing for the whole resend window is asked once more, not again: each resubmit could
         // wait out another idle timeout, which by default is itself longer than the window.
-        let silent_past_window = transient.step_attempts > 0
+        let silent_past_window = output_retries_left.is_none()
+            && transient.step_attempts > 0
             && matches!(
                 error.kind,
                 SamplingErrorKind::IdleTimeout | SamplingErrorKind::Http
@@ -2087,7 +2105,23 @@ impl SessionActor {
             && transient_retry_eligible(&error)
             && transient.enabled
         {
-            if transient.budget_remaining() {
+            let overloaded = upstream.is_http_overload(&error.message);
+            let delay = if overloaded {
+                fuigo_sampler::retry::overload_retry_after(&upstream, error.retry_after_secs)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                fuigo_sampler::jitter_backoff(transient_backoff_delay(transient.step_attempts))
+            });
+            // With sampler retries disabled, the shell alone must respect the provider's wait.
+            let past_window = overloaded
+                && output_retries_left.is_none()
+                && !self.unaccepted_output.request_had_output()
+                && transient
+                    .first_send_at
+                    .is_some_and(|at| at.elapsed() + delay > fuigo_sampler::retry::RESEND_WINDOW);
+            if transient.budget_remaining(attempts_made) && !past_window {
                 // Count intercepted attempts; section 5 sees only the final one.
                 if matches!(error.kind, SamplingErrorKind::IdleTimeout) {
                     self.signals_handle().record_idle_timeout();
@@ -2097,6 +2131,7 @@ impl SessionActor {
                     kind: error.kind,
                     status_code: error.status_code,
                     sends: attempts_made,
+                    delay,
                 });
             }
             fuigo_telemetry::unified_log::error(
@@ -2352,7 +2387,7 @@ impl SessionActor {
     /// the wire bearer comes from the live resolver at send time.
     pub(crate) async fn run_turn_via_sampler(
         self: &Arc<Self>,
-        request: ConversationRequest,
+        mut request: ConversationRequest,
         budget: &mut RateLimitWaitBudget,
         transient: TransientRetryState,
         mid_salvage_continuation: bool,
@@ -2364,9 +2399,9 @@ impl SessionActor {
             self.prepare_sampler_for_turn().await;
         }
 
+        request.output_retries = Some(Arc::clone(&transient.output_retries));
         if !budget.can_wait() {
             // Nothing will send this request a second time, so move it into the sampler instead of deep-cloning the whole message history on every main-session turn
-            let mut request = request;
             request.prior_sends = transient.sends_used;
             request.first_send_at = transient.first_send_at.map(tokio::time::Instant::into_std);
             return match self.submit_turn_request(request).await {
@@ -2402,7 +2437,9 @@ impl SessionActor {
                 }
                 Err(FailedSubmission { info, attempts }) => {
                     // Past the one send budget no wait helps: the failure is final here
-                    let decision = if attempts >= transient.send_cap || StepSends::exhausted() {
+                    let decision = if attempts >= transient.send_cap
+                        || !StepSends::can_resend(&transient.output_retries)
+                    {
                         RateLimitWaitDecision::Disabled
                     } else {
                         budget.decide(&info)
@@ -2613,7 +2650,9 @@ impl SessionActor {
     ) -> Result<SamplerTurnOutcome, acp::Error> {
         // Single funnel for every sampler-call failure.
         super::turn::record_failed_sample_on_turn_span(&tracing::Span::current(), info.kind);
-        match self
+        let vetoed = resubmit_vetoed(&info);
+        let output_retries = Arc::clone(&transient.output_retries);
+        let recovery = self
             .handle_sampling_failure(
                 info,
                 attempts_made,
@@ -2621,8 +2660,11 @@ impl SessionActor {
                 mid_salvage_continuation,
                 park,
             )
-            .await?
-        {
+            .await;
+        if recovery.is_err() && vetoed {
+            output_retries.stop();
+        }
+        match recovery? {
             SamplerFailureRecovery::CompactAndResubmit => {
                 Ok(SamplerTurnOutcome::CompactAndResubmit)
             }
@@ -2634,11 +2676,13 @@ impl SessionActor {
                 status_code,
                 upstream,
                 sends,
+                delay,
             } => Ok(SamplerTurnOutcome::RetryTransient {
                 kind,
                 status_code,
                 upstream,
                 sends,
+                delay,
             }),
         }
     }
@@ -3275,6 +3319,7 @@ impl SessionActor {
             episode_start: None,
             enabled: false,
             sends_used: 0,
+            output_retries: Default::default(),
             send_cap: u32::MAX,
             first_send_at: None,
         };

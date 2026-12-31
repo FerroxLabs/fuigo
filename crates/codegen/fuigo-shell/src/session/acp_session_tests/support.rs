@@ -1150,6 +1150,7 @@ pub(crate) fn transient_state(step_attempts: u32, enabled: bool) -> TransientRet
         episode_start: None,
         enabled,
         sends_used: 0,
+        output_retries: Default::default(),
         send_cap: u32::MAX,
         first_send_at: None,
     }

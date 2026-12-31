@@ -42,6 +42,9 @@ pub(super) fn parse_queue_edit_command(
             })
         }
         "fuigo/queue/reorder" => {
+            if params.get("resumeStopped").and_then(|v| v.as_bool()) == Some(true) {
+                return Some(SessionCommand::ResumeStoppedQueue);
+            }
             let ordered_ids = params
                 .get("orderedIds")
                 .and_then(|v| v.as_array())

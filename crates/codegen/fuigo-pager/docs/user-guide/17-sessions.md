@@ -88,9 +88,13 @@ Use the `/resume` command to browse and resume previous sessions:
 
 This opens a session picker that lists recent sessions for the current workspace. Select a session to resume it. The command takes no arguments.
 
+The terminal replays saved history in order as the session opens. If Fuigo cannot read the full history, the session shows a notice.
+
 Typing in the picker filters the list by title and also searches your conversation content as you type; content matches appear under an "Extended search results" heading. Press `Ctrl+/` to search immediately without the brief pause.
 
 For the live top-level sessions in this pager (parent and forks) — switch, rename, peek, dispatch, or close — use the [Agent Dashboard](23-dashboard.md): `/dashboard` (aliases `/sessions`, `/agents-dashboard`) or `Ctrl+\`.
+
+If opening a session fails while you have unsent input, the failed tab keeps the draft and the held messages with their attachments. A single held message can return to an empty composer. If `--chat` refuses a restored Build session, queued messages and any open queue edit stay in that tab. A picture still being read from the clipboard also keeps a failed tab open. Other held messages stay as separate rows in the prompt queue. You can inspect them there, or press `Esc` with an empty composer to take back the last message.
 
 ### From the Command Line
 
@@ -122,6 +126,10 @@ Branch the current session into a peer agent that starts from a copy of the conv
 
 Pass an optional `directive` to set the new session's first prompt. Use `--worktree` or `--no-worktree` to choose whether the fork runs in a new git worktree; omit both to be asked each time. The `--at <turn>` flag is not supported in this version.
 
+Files for attached images in the original session's `assets/` folder are copied into the fork when its history references them. Those copies are available after you delete the original session, including when you fork into a worktree.
+
+A fork carries the session title, current plan, and Plan mode. A whole-session fork also carries the recap. When an ACP host forks at an earlier prompt, the child starts with no recap and gets the transcript and checkpoints through that prompt. It also gets the Markdown archive through that point. Older archive segments without a clear position are kept as text, with pictures copied only when the retained history names them.
+
 ### Rename
 
 Rename the current session's title:
@@ -146,9 +154,11 @@ Alias: `/title`. `/rename --auto` clears a manual title and re-enables auto-titl
 
 When you run `/rewind` or `/undo` (or press **Esc Esc** within 800ms while idle with an empty prompt and conversation messages), Fuigo:
 
-1. Shows a list of rewind points (one per user prompt)
+1. Shows a list of rewind points (one per user prompt, including image-only prompts)
 2. Lets you select which point to rewind to
 3. Truncates the conversation history to that point
+
+When Fuigo rebuilds conversation history across a compaction, it keeps image-only prompts and preserves the order of text and images within each prompt. Inline GIFs that were converted for the model are converted again when rebuilding the conversation.
 
 When **Confirm before rewind** is on (default in `/settings`), every pick asks for confirmation (Yes, conversation and files / conversation only / files only / Yes, and don't ask again / No). **Yes, and don't ask again** turns that setting off. With the setting off, picks run immediately. **Conversation only** truncates the history and leaves every file as it is.
 
@@ -203,6 +213,8 @@ Shell snapshots are off by default, because a rewind also undoes what other prog
 ```
 
 The optional `context` argument lets you provide additional instructions about what to preserve during compaction.
+
+While a manual compaction is queued or running, a second `/compact` typed in the prompt box stays there with its instructions. You can submit it again after the first compaction finishes.
 
 ### Auto-Compact
 

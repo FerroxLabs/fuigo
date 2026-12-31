@@ -645,7 +645,8 @@ fn manager_helper_admission_follows_the_fleet_pin() {
     let tmp = tempfile::TempDir::new().unwrap();
     let auth = std::sync::Arc::new(AuthManager::new(tmp.path(), FuigoComConfig::default()));
     let cfg = helper_cfg(Some(AllowlistPin::List(vec!["beta-*".into()])));
-    let mgr = crate::agent::models::ModelsManager::from_config(&cfg, None, auth.clone()).unwrap();
+    let mgr =
+        crate::agent::models::ModelsManager::from_config(&cfg, None, auth.clone(), None).unwrap();
     assert!(mgr.helper_model_admitted("beta-1"));
     assert!(
         !mgr.helper_model_admitted("alpha-1"),
@@ -656,7 +657,7 @@ fn manager_helper_admission_follows_the_fleet_pin() {
         "not in the catalog"
     );
     let open = helper_cfg(None);
-    let mgr = crate::agent::models::ModelsManager::from_config(&open, None, auth).unwrap();
+    let mgr = crate::agent::models::ModelsManager::from_config(&open, None, auth, None).unwrap();
     assert!(mgr.helper_model_admitted("alpha-1") && mgr.helper_model_admitted("claude-opus-4-7"));
 }
 
@@ -848,7 +849,7 @@ context_window = 256000
     if pinned {
         pin(&mut cfg, AllowlistPin::List(vec!["beta-*".to_string()]));
     }
-    let mgr = crate::agent::models::ModelsManager::from_config(&cfg, None, auth).unwrap();
+    let mgr = crate::agent::models::ModelsManager::from_config(&cfg, None, auth, None).unwrap();
     // The detector config reaches an entry through the catalog; enable it on the aliasing entry.
     let mut entry = mgr
         .models()

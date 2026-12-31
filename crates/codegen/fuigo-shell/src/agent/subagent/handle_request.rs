@@ -760,7 +760,11 @@ pub(crate) async fn run_shell_child(
             if ctx.models_manager.model_lists_incomplete(asked) {
                 ctx.models_manager.adopt_cached_list(asked);
             }
-            ctx.models_manager.wait_for_model(asked).await;
+            let mut wait = std::pin::pin!(ctx.models_manager.wait_for_model(asked));
+            if futures::poll!(wait.as_mut()).is_pending() {
+                tracing::debug!("subagent waiting for the model list");
+                wait.await;
+            }
             ctx.available_models = ctx.models_manager.models();
             if let Some((_, effort)) = ctx.models_manager.effort_variant(asked) {
                 effective_runtime.reasoning_effort = Some(effort.to_string());

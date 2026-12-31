@@ -36,6 +36,18 @@ use fuigo_extra_ca::fluxrouter::IdentityDisclosure;
 
 pub use fuigo_sampling_types::ApiBackend;
 
+pub type ResponsesStream = (
+    BoxStream<'static, Result<rs::ResponseStreamEvent>>,
+    Option<ResponseModelMetadata>,
+    Option<crate::doom_loop::DoomLoopSignalCollector>,
+);
+
+#[derive(Default)]
+pub(crate) struct ResponsesRetryHeaders {
+    pub(crate) retry_after_secs: Option<u64>,
+    pub(crate) should_retry: Option<bool>,
+}
+
 /// Process-level fallback for the `x-fuigo-client-identifier` header.
 const DEFAULT_CLIENT_IDENTIFIER: &str = "fuigo-shell";
 
@@ -614,8 +626,10 @@ pub(crate) fn extract_retry_after(
                 })
                 .flatten()
         })?;
-    Some(seconds.min(120))
+    Some(seconds.min(MAX_RETRY_AFTER_SECS))
 }
+
+pub(crate) const MAX_RETRY_AFTER_SECS: u64 = 120;
 
 /// Round a backoff up to whole seconds, so a sub-second wait still waits.
 /// Truncating 500ms to 0 would turn a promised backoff into a hot retry.
@@ -1069,6 +1083,7 @@ pub fn user_agent_string_for(origin: &OriginClientInfo) -> String {
 
 pub(crate) fn upstream_headers(headers: &HeaderMap) -> fuigo_sampling_types::error::UpstreamError {
     fuigo_sampling_types::error::UpstreamError {
+        stream_should_retry: extract_should_retry(headers),
         hold_reason: headers
             .get("x-flux-hold-reason")
             .and_then(|v| v.to_str().ok())
@@ -2081,7 +2096,7 @@ impl SamplingClient {
                         seen_in.store(true, std::sync::atomic::Ordering::Relaxed);
                         if let Some(stream_error) = parse_boundary_stream_error(
                             data,
-                            upstream_headers.flux_routed,
+                            &upstream_headers,
                             false,
                             refusal_gate.as_deref(),
                         ) {
@@ -2345,6 +2360,15 @@ impl SamplingClient {
     /// That same gate adds the opt-in `x-fuigo-doom-loop-check` request header, so header and parse protection cannot drift apart.
     /// The SSE decoder fills it as the server reports triggers.
     /// Hand it to `stream_responses` so the signals land on the final `ConversationResponse`.
+    pub async fn create_response_stream(
+        &self,
+        request: CreateResponseWrapper,
+    ) -> Result<ResponsesStream> {
+        self.create_response_stream_inner(request)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
     #[tracing::instrument(
         name = "http.create_response_stream",
         skip_all,
@@ -2356,15 +2380,10 @@ impl SamplingClient {
             error = tracing::field::Empty,
         )
     )]
-    #[allow(clippy::type_complexity)]
-    pub async fn create_response_stream(
+    async fn create_response_stream_inner(
         &self,
         mut request: CreateResponseWrapper,
-    ) -> Result<(
-        BoxStream<'static, Result<rs::ResponseStreamEvent>>,
-        Option<ResponseModelMetadata>,
-        Option<crate::doom_loop::DoomLoopSignalCollector>,
-    )> {
+    ) -> Result<(ResponsesStream, ResponsesRetryHeaders)> {
         self.apply_response_defaults(&mut request)?;
 
         request.inner.stream = Some(true);
@@ -2532,6 +2551,10 @@ impl SamplingClient {
 
         let event_stream = byte_stream.eventsource();
         let refusal_gate = self.dispatch_gate.clone();
+        let retry_headers = ResponsesRetryHeaders {
+            retry_after_secs: stream_retry_after_secs(&upstream_headers),
+            should_retry: upstream_headers.stream_should_retry,
+        };
 
         let doom_loop_for_stream = doom_loop.clone();
 
@@ -2576,7 +2599,7 @@ impl SamplingClient {
                             Some(None)
                         } else if let Some(stream_error) = parse_boundary_stream_error(
                             data,
-                            upstream_headers.flux_routed,
+                            &upstream_headers,
                             chatgpt_route,
                             refusal_gate.as_deref(),
                         ) {
@@ -2606,7 +2629,7 @@ impl SamplingClient {
             .filter_map(std::future::ready)
             .boxed();
 
-        Ok((events, model_metadata, doom_loop))
+        Ok(((events, model_metadata, doom_loop), retry_headers))
     }
 
     // =========================================================================
@@ -2916,7 +2939,7 @@ impl SamplingClient {
 
                         if let Some(stream_error) = parse_boundary_stream_error(
                             data,
-                            upstream_headers.flux_routed,
+                            &upstream_headers,
                             false,
                             refusal_gate.as_deref(),
                         ) {
@@ -3035,15 +3058,19 @@ impl SamplingClient {
     ///
     /// The third tuple element is the per-request doom-loop signal collector (see [`Self::create_response_stream`]).
     /// Callers that don't consume the signals can ignore it.
-    #[allow(clippy::type_complexity)]
     pub async fn conversation_stream_responses(
         &self,
+        request: ConversationRequest,
+    ) -> Result<ResponsesStream> {
+        self.conversation_stream_responses_with_retry_headers(request)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    pub(crate) async fn conversation_stream_responses_with_retry_headers(
+        &self,
         mut request: ConversationRequest,
-    ) -> Result<(
-        BoxStream<'static, Result<rs::ResponseStreamEvent>>,
-        Option<ResponseModelMetadata>,
-        Option<crate::doom_loop::DoomLoopSignalCollector>,
-    )> {
+    ) -> Result<(ResponsesStream, ResponsesRetryHeaders)> {
         self.apply_conversation_defaults(&mut request)?;
 
         let trace = request.trace.take();
@@ -3074,7 +3101,7 @@ impl SamplingClient {
             wrapper.trace = Some(trace);
         }
 
-        self.create_response_stream(wrapper).await
+        self.create_response_stream_inner(wrapper).await
     }
 
     /// Send a conversation request using the Responses API (non-streaming).
@@ -3238,15 +3265,17 @@ impl SamplingClient {
                 }
                 ApiBackend::Responses => {
                     let client_tools = crate::stream::ClientTools::of_request(&request.tools);
-                    let (raw, meta, doom_loop) =
-                        self.conversation_stream_responses(request).await?;
-                    let events = crate::stream::stream_responses(
+                    let ((raw, meta, doom_loop), retry_headers) = self
+                        .conversation_stream_responses_with_retry_headers(request)
+                        .await?;
+                    let events = crate::stream::responses::stream_responses_with_retry_headers(
                         raw,
                         meta,
                         request_id,
                         idle_timeout,
                         doom_loop,
                         client_tools,
+                        retry_headers,
                     );
                     crate::stream::collect_response(events).await
                 }
@@ -6239,12 +6268,35 @@ mod p70b_body_preview_tests {
 /// The raw SSE boundary shared by all three streaming backends.
 fn parse_boundary_stream_error(
     data: &str,
-    flux_routed: bool,
+    headers: &fuigo_sampling_types::error::UpstreamError,
     chatgpt: bool,
     gate: Option<&dyn fuigo_sampling_types::DispatchGate>,
 ) -> Option<SamplingError> {
-    let mut error =
-        fuigo_sampling_types::error::try_parse_stream_error_for_route(data, flux_routed, chatgpt)?;
+    let mut error = fuigo_sampling_types::error::try_parse_stream_error_for_route(
+        data,
+        headers.flux_routed,
+        chatgpt,
+    )?;
+    if error.is_overloaded() {
+        match &mut error {
+            SamplingError::StreamError { upstream, .. } => {
+                upstream.stream_should_retry = headers.stream_should_retry;
+                upstream.limit_retry_after_s = headers
+                    .limit_retry_after_s
+                    .or(headers.retry_after_s)
+                    .or(upstream.limit_retry_after_s);
+            }
+            SamplingError::Api {
+                retry_after_secs,
+                should_retry,
+                ..
+            } => {
+                *retry_after_secs = stream_retry_after_secs(headers);
+                *should_retry = headers.stream_should_retry;
+            }
+            _ => {}
+        }
+    }
     crate::request_accounting::observe_error_usage(data.as_bytes());
     error.assert_boundary_classified();
     if gate.is_some_and(|g| g.on_refusal(&error))
@@ -6254,6 +6306,13 @@ fn parse_boundary_stream_error(
         *should_retry = Some(false);
     }
     Some(error)
+}
+
+fn stream_retry_after_secs(headers: &fuigo_sampling_types::error::UpstreamError) -> Option<u64> {
+    headers
+        .retry_after_s
+        .or(headers.limit_retry_after_s)
+        .map(|secs| secs.min(MAX_RETRY_AFTER_SECS))
 }
 
 // Request provenance is captured before transport dispatch, independently of response URLs.

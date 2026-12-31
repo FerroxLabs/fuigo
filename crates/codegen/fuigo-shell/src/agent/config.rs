@@ -4577,6 +4577,17 @@ pub(crate) fn resolve_model_list(
     let (config_models, listed_windows) = with_signed_in_subscription_models(cfg);
     let mut explicit_agent_type: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut backend_before_bundle = std::collections::HashMap::new();
+    let has_own_endpoint = |key: &str| {
+        cfg.config_models.get(key).is_some_and(|entry| {
+            entry.base_url.is_some()
+                || entry
+                    .model_provider
+                    .as_ref()
+                    .and_then(|id| cfg.model_providers.get(id))
+                    .is_some_and(|provider| provider.base_url.is_some())
+        })
+    };
     if cfg.endpoints.has_custom_endpoint() {
         tracing::info!(
             models_base_url = ?cfg.endpoints.models_base_url.as_deref().map(fuigo_auth::redact_url),
@@ -4584,10 +4595,16 @@ pub(crate) fn resolve_model_list(
             "custom models endpoint active, skipping built-in defaults",
         );
     } else {
-        let defaults = default_model_entries(&cfg.endpoints);
+        let defaults = default_models(&cfg.endpoints, has_own_endpoint);
         explicit_agent_type = default_model_keys_with_agent_type();
+        explicit_agent_type.retain(|key| defaults.contains_key(key));
         tracing::debug!(count = defaults.len(), "loaded default models");
-        resolved.extend(defaults);
+        resolved.extend(defaults.into_iter().map(|(key, (entry, inherits))| {
+            if !inherits {
+                backend_before_bundle.insert(key.clone(), None);
+            }
+            (key, ModelEntry::from_config_entry(&entry))
+        }));
     }
     let mut catalog_reports = None;
     if let Some(mut prefetched) = prefetched {
@@ -4624,6 +4641,7 @@ pub(crate) fn resolve_model_list(
             reports.entry(pair).or_insert(w);
         }
         catalog_reports = Some(reports);
+        let mut prefetched_backend_before_bundle = std::collections::HashMap::new();
         // A same-key bundled row donates metadata only; its window is a report for its own pair.
         for (key, entry) in prefetched.iter_mut() {
             let donor = resolved.get(key);
@@ -4632,6 +4650,10 @@ pub(crate) fn resolve_model_list(
                     entry.info.agent_type.clone_from(&donor.info.agent_type);
                 }
                 if entry.info.api_backend == ApiBackend::default() {
+                    if backend_before_bundle.contains_key(key) {
+                        prefetched_backend_before_bundle
+                            .insert(key.clone(), Some(entry.info.api_backend.clone()));
+                    }
                     entry.info.api_backend.clone_from(&donor.info.api_backend);
                 }
                 // A routed lane compacts where its pool cuts; a live row that omits the threshold keeps the bundled one.
@@ -4664,6 +4686,7 @@ pub(crate) fn resolve_model_list(
             })
             .map(|(key, _)| key.clone())
             .collect();
+        backend_before_bundle = prefetched_backend_before_bundle;
         resolved = prefetched;
     }
     // What each destination reports for its own (wire model, endpoint) pair, before any user table moves a row.
@@ -4712,6 +4735,7 @@ pub(crate) fn resolve_model_list(
         }
         if effective.api_backend.is_some() {
             explicit_api_backend_keys.insert(key.clone());
+            backend_before_bundle.remove(key);
         }
         let plan = crate::auth::subscription::SubscriptionProvider::Plan;
         let plan_row = !cfg.config_models.contains_key(key)
@@ -4813,11 +4837,22 @@ pub(crate) fn resolve_model_list(
     {
         // Same-slug siblings share the backend. A window is never copied across endpoints; only a
         // user's own window for the exact pair sizes a same-pair sibling that reports nothing (user > provider).
-        let donors: std::collections::HashMap<String, ApiBackend> = resolved
+        let mut donors = std::collections::HashMap::new();
+        let mut endpoint_donors = std::collections::HashMap::new();
+        for (key, entry) in resolved
             .iter()
             .filter(|(key, e)| !e.info.window_unknown && !window_unset.contains(*key))
-            .map(|(_, e)| (e.info.model.clone(), e.info.api_backend.clone()))
-            .collect();
+        {
+            let info = &entry.info;
+            donors.insert(info.model.clone(), info.api_backend.clone());
+            // Same-wire aliases at custom endpoints keep the defaults they had before a bundled route was added.
+            let backend = backend_before_bundle
+                .get(key)
+                .map_or(Some(&info.api_backend), Option::as_ref);
+            if let Some(backend) = backend {
+                endpoint_donors.insert(info.model.clone(), backend.clone());
+            }
+        }
         let mut user_pairs: std::collections::HashMap<WindowPair, std::num::NonZeroU64> =
             std::collections::HashMap::new();
         for (_, e) in resolved.iter().filter(|(k, _)| user_window.contains(*k)) {
@@ -4839,6 +4874,11 @@ pub(crate) fn resolve_model_list(
                 entry.info.window_unknown = false;
                 sized_by_user.push(key.clone());
             }
+            let donors = if has_own_endpoint(key) {
+                &endpoint_donors
+            } else {
+                &donors
+            };
             if let Some(donor_backend) = donors.get(&entry.info.model)
                 && !explicit_api_backend_keys.contains(key)
                 && entry.info.api_backend == ApiBackend::default()
@@ -5014,8 +5054,9 @@ fn is_vendor_api_host(base_url: &str) -> bool {
 pub(crate) static ROUTER_FLOORS: std::sync::LazyLock<
     std::collections::HashMap<String, std::num::NonZeroU64>,
 > = std::sync::LazyLock::new(|| {
-    let flux: Vec<_> = default_models(&EndpointsConfig::default())
+    let flux: Vec<_> = default_models(&EndpointsConfig::default(), |_| false)
         .into_values()
+        .map(|(entry, _)| entry)
         .filter(|e| e.model_family.as_deref() == Some("flux"))
         .collect();
     let mut floors: std::collections::HashMap<String, std::num::NonZeroU64> = flux
@@ -5131,10 +5172,11 @@ fn default_model_keys_with_agent_type() -> std::collections::HashSet<String> {
         .collect()
 }
 /// Built-in default models. Prefer `resolve_model_list()`.
+#[cfg(test)]
 pub(crate) fn default_model_entries(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntry> {
-    default_models(endpoints)
+    default_models(endpoints, |_| false)
         .into_iter()
-        .map(|(key, entry)| (key, ModelEntry::from_config_entry(&entry)))
+        .map(|(key, (entry, _))| (key, ModelEntry::from_config_entry(&entry)))
         .collect()
 }
 /// Resolve a model against the available model map.
@@ -5177,6 +5219,7 @@ pub struct ModelVariant {
 struct DefaultModelJson {
     id: Option<String>,
     model: String,
+    inherit_on_explicit_endpoint: bool,
     model_family: Option<String>,
     name: Option<String>,
     description: Option<String>,
@@ -5214,7 +5257,10 @@ struct DefaultModelJson {
     #[serde(default)]
     system_prompt_label: Option<String>,
 }
-fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryConfig> {
+fn default_models(
+    endpoints: &EndpointsConfig,
+    has_own_endpoint: impl Fn(&str) -> bool,
+) -> IndexMap<String, (ModelEntryConfig, bool)> {
     let root: serde_json::Value = serde_json::from_str(crate::models::DEFAULT_MODELS_JSON)
         .expect("default_models.json: invalid JSON");
     let entries: Vec<DefaultModelJson> = serde_json::from_value(
@@ -5229,13 +5275,17 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
     );
     entries
         .into_iter()
-        .map(|m| {
+        .filter_map(|m| {
             assert!(
                 !m.model.is_empty(),
                 "default_models.json: entry id={:?} has empty `model` field",
                 m.id
             );
             let key = m.id.clone().unwrap_or_else(|| m.model.clone());
+            // A new bundled route must leave an existing custom endpoint's wire defaults alone.
+            if !m.inherit_on_explicit_endpoint && has_own_endpoint(&key) {
+                return None;
+            }
             let context_window = m
                 .context_window
                 .unwrap_or_else(|| NonZeroU64::new(200_000).expect("200000 is non-zero"));
@@ -5286,7 +5336,7 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
                 rate_limit_retry_threshold: None,
                 reasoning_summary: None,
             };
-            (key, config)
+            Some((key, (config, m.inherit_on_explicit_endpoint)))
         })
         .collect()
 }

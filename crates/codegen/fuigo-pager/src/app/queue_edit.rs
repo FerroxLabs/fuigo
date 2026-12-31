@@ -16,7 +16,7 @@ use crate::views::modal::{ActiveModal, EditConfirmResult, ModalConfirmation};
 use crate::views::queue_pane::QueueRowRef;
 
 use super::actions::Action;
-use super::agent_view::{AgentPane, AgentView, PromptInputMode};
+use super::agent_view::{AgentPane, AgentView, PendingSendNow, PromptInputMode};
 use super::app_view::InputOutcome;
 
 /// Toast for an edit attempted on an optimistic queue row whose enqueue RPC has not confirmed.
@@ -300,19 +300,27 @@ impl AgentView {
             return;
         }
         if let Some((text, kind, server_id, images, chip_elements)) = entry_data {
-            self.stashed_prompt = if self.prompt.text().is_empty() {
+            // Opening a row takes back its waiting Send Now, so every way out of the edit is an ordinary one.
+            self.send_now_awaiting_confirm
+                .retain(|intent| match intent {
+                    PendingSendNow::Local(row) => server_id.is_some() || *row != id,
+                    PendingSendNow::Shared { id: row, .. } => server_id.as_ref() != Some(row),
+                    PendingSendNow::DirectInFlight(_) => true,
+                });
+            self.stashed_prompt = if !self.prompt.has_draft() {
                 None
             } else {
                 Some(self.prompt.stash())
             };
             // Load queued text and enter editing mode.
             // Set prompt_input_mode based on entry kind so the prompt renders with the correct visual (yellow `!` prefix for bash entries)
-            self.prompt
-                .restore(crate::views::prompt_widget::StashedPrompt::from_submission(
-                    text.text.clone(),
+            self.prompt.restore(
+                crate::views::prompt_widget::StashedPrompt::from_prompt_text(
+                    text.clone(),
                     images,
                     chip_elements,
-                ));
+                ),
+            );
             // `server_id: Some(_)` routes the save through `Action::QueueEditShared` (server LWW); `None` is the local-mirror mutation path
             self.prompt_mode = PromptMode::EditingQueued {
                 id,
@@ -360,13 +368,15 @@ impl AgentView {
         let Some(submission) = self.edited_queued_prompt() else {
             return InputOutcome::Changed;
         };
-        if matches!(
-            self.prompt_mode,
-            PromptMode::EditingQueued {
-                kind: crate::app::agent::QueueEntryKind::Prompt,
-                ..
-            }
-        ) && self.prompt_input_mode == PromptInputMode::Normal
+        if !self.load_failed
+            && matches!(
+                self.prompt_mode,
+                PromptMode::EditingQueued {
+                    kind: crate::app::agent::QueueEntryKind::Prompt,
+                    ..
+                }
+            )
+            && self.prompt_input_mode == PromptInputMode::Normal
             && !submission.is_literal()
             && crate::slash::is_complete_builtin_invocation(
                 self.prompt.text(),
@@ -374,6 +384,12 @@ impl AgentView {
             )
         {
             let text = self.prompt.text().to_string();
+            let minimal = self.is_minimal_mode();
+            if crate::slash::parse_invocation(text.trim()).is_some_and(|inv| inv.token == "compact")
+                && super::dispatch::prompt::refuse_duplicate_compact(self, &text, false, minimal)
+            {
+                return InputOutcome::Changed;
+            }
             // A vanished server row has no version to check, so it carries no removal and dispatch just runs the command
             let server = server_id.as_ref().and_then(|sid| {
                 self.queue
@@ -404,16 +420,8 @@ impl AgentView {
             }
             None => {
                 self.save_local_queued_edit(id, Some(submission));
-                // Saving the blocked row is the card's Edit resolution: release and resend it in place
-                // Saving any other row must not unpark the blocked front; the card comes back
-                if self
-                    .session
-                    .blocked_prompt
-                    .as_ref()
-                    .is_none_or(|b| b.row_id == id)
-                {
-                    self.release_hook_block_hold();
-                } else if crate::app::turn_completion::reopen_blocked_card_if_held(self) {
+                self.resolve_queued_hook_block(id);
+                if crate::app::turn_completion::reopen_blocked_card_if_held(self) {
                     return InputOutcome::Changed;
                 }
                 if drain {
@@ -427,7 +435,10 @@ impl AgentView {
 
     fn edited_queued_prompt(&mut self) -> Option<PromptText> {
         let text = self.prompt.text().to_owned();
-        if self.prompt.dictated() {
+        if self.load_failed {
+            return Some(self.prompt.submission(text));
+        }
+        if self.prompt.has_submission_mark() {
             return super::dispatch::prompt::confirm_unknown_slash(self, text, false);
         }
         if let PromptMode::EditingQueued { original, kind, .. } = &self.prompt_mode {
@@ -457,6 +468,12 @@ impl AgentView {
             .slash_controller
             .recognized_token_ranges(&new_text, &self.session.models);
         if let Some(entry) = self.session.pending_prompts.iter_mut().find(|p| p.id == id) {
+            let preserve_payload = self.load_failed && new_text == entry.text.text;
+            // Recover an edited prompt as text even if it now looks like a command.
+            let keep_literal = self.load_failed
+                && entry.kind == crate::app::agent::QueueEntryKind::Prompt
+                && (entry.text.is_literal()
+                    || (!preserve_payload && new_text.trim_start().starts_with(['/', '!'])));
             let retained: std::collections::HashSet<u64> = images
                 .iter()
                 .map(|image| image.preview.identity())
@@ -469,8 +486,10 @@ impl AgentView {
             if dictated {
                 entry.kind = crate::app::agent::QueueEntryKind::Prompt;
             }
-            entry.text = if dictated {
+            entry.text = if dictated || (keep_literal && entry.text.is_dictated()) {
                 PromptText::dictated(new_text)
+            } else if keep_literal {
+                PromptText::literal(new_text)
             } else if let Some(mut submission) = submission {
                 submission.text = new_text;
                 submission
@@ -480,14 +499,10 @@ impl AgentView {
             entry.images = std::mem::take(&mut images);
             entry.chip_elements = chip_elements;
             entry.skill_token_ranges = skill_token_ranges;
-            // Clear stale wire_blocks: edited text may no longer match the original skill invocation
-            // The prompt will be sent as plain text via the normal path
-            // Pager builtins never get here (`is_complete_builtin_invocation` routed them to dispatch)
-            // ACP, skill, and unknown `/…` text is left for the agent's resolve(), which does not know pager builtins
-            entry.wire_blocks = None;
-            // display_as_skill rides wire_blocks (see its field doc)
-            // Clear both together, or the drain keeps stale skill styling over the ranges
-            entry.display_as_skill = false;
+            if !preserve_payload {
+                entry.wire_blocks = None;
+                entry.display_as_skill = false;
+            }
         }
         crate::prompt_images::drain_and_cleanup(&mut images);
         self.exit_editing_mode();
@@ -522,7 +537,7 @@ impl AgentView {
         if text.is_empty() {
             return InputOutcome::Changed;
         }
-        if !self.session.state.is_turn_running() {
+        if self.session.loading_replay || !self.session.state.is_turn_running() {
             return self.save_edited_queued_row(id, server_id, true);
         }
         // Non-prompt rows stay queued (see `queue_row_prompt_like`): save the edit.
@@ -572,7 +587,7 @@ impl AgentView {
                 submission.text = text;
                 // Exit before row removal so auto-hide cannot re-enter or strand edit mode.
                 let edited = self.prompt.stash();
-                let (_, images, _) = edited.into_submission();
+                let (_, images, chip_elements) = edited.into_submission();
                 self.exit_editing_mode();
                 if let Some(mut row) = self.remove_local_queue_row(id) {
                     let retained: std::collections::HashSet<u64> = images
@@ -585,9 +600,11 @@ impl AgentView {
                         }
                     }
                 }
-                InputOutcome::Action(Action::Interject {
+                InputOutcome::Action(Action::SendPromptNow {
                     text: submission,
                     images,
+                    chip_elements,
+                    image_notice: None,
                 })
             }
         }
@@ -1486,6 +1503,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn duplicate_compact_keeps_the_edit_and_its_stashed_draft() {
+        let mut agent = running_agent_local_only();
+        let original_id = agent.session.pending_prompts[0].id;
+        let command_id = agent
+            .session
+            .enqueue_command("/compact first instructions".into());
+        agent.session.pending_prompts.rotate_right(1);
+        agent.prompt.set_text("unsent draft");
+        agent.enter_queue_edit(original_id, false, None);
+        agent.prompt.set_text("/compact second instructions");
+
+        assert!(matches!(
+            agent.handle_prompt_key_for_test(&enter_key()),
+            InputOutcome::Changed
+        ));
+        assert!(matches!(
+            agent.prompt_mode,
+            PromptMode::EditingQueued { id, .. } if id == original_id
+        ));
+        assert_eq!(agent.prompt.text(), "/compact second instructions");
+        assert_eq!(agent.session.pending_prompts[0].id, command_id);
+        assert_eq!(agent.session.pending_prompts[1].id, original_id);
+        assert_eq!(
+            agent.toast.as_ref().map(|(message, _)| message.as_str()),
+            Some("/compact is already queued or running.")
+        );
+        let _ = agent.handle_prompt_key_for_test(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(agent.prompt.text(), "unsent draft");
+    }
+
     /// Interject key while editing a LOCAL queued row mid-turn.
     /// The row leaves the queue, the EDITED text interjects, edit mode exits, and the stashed composer draft is restored.
     #[test]
@@ -1501,10 +1549,10 @@ mod tests {
 
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
-            InputOutcome::Action(Action::Interject { text, .. }) => {
+            InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
                 assert_eq!(text.text, "local one EDITED");
             }
-            other => panic!("expected Interject, got {other:?}"),
+            other => panic!("expected SendPromptNow, got {other:?}"),
         }
         assert!(agent.session.pending_prompts.is_empty());
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
@@ -1666,10 +1714,10 @@ mod tests {
 
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
-            InputOutcome::Action(Action::Interject { text, .. }) => {
+            InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
                 assert_eq!(text.text, "local one EDITED");
             }
-            other => panic!("expected Interject, got {other:?}"),
+            other => panic!("expected SendPromptNow, got {other:?}"),
         }
         assert!(agent.session.pending_prompts.is_empty());
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
@@ -1688,10 +1736,10 @@ mod tests {
 
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
-            InputOutcome::Action(Action::Interject { text, .. }) => {
+            InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
                 assert_eq!(text.text, "local one");
             }
-            other => panic!("expected Interject, got {other:?}"),
+            other => panic!("expected SendPromptNow, got {other:?}"),
         }
         assert!(agent.session.pending_prompts.is_empty());
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
@@ -2069,7 +2117,7 @@ mod tests {
 
     /// Composer images pasted while edit-interjecting a LOCAL row ride along on the interjection instead of being dropped with a toast.
     #[test]
-    fn edit_interject_local_row_carries_composer_images() {
+    fn edited_local_row_sends_now_with_image_and_chip() {
         let mut agent = make_running_agent();
         let registry = non_vscode_registry();
 
@@ -2092,10 +2140,17 @@ mod tests {
 
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
-            InputOutcome::Action(Action::Interject { images, .. }) => {
+            InputOutcome::Action(Action::SendPromptNow {
+                text,
+                images,
+                chip_elements,
+                ..
+            }) => {
+                assert!(text.text.starts_with("local one EDITED"));
                 assert_eq!(images.len(), 1);
+                assert_eq!(chip_elements.len(), 1);
             }
-            other => panic!("expected Interject with images, got {other:?}"),
+            other => panic!("expected SendPromptNow with images, got {other:?}"),
         }
         assert!(agent.prompt.images.is_empty());
         assert!(agent.toast.is_none(), "no drop toast expected");
@@ -2150,7 +2205,7 @@ mod tests {
 
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
-            InputOutcome::Action(Action::Interject { images, .. }) => {
+            InputOutcome::Action(Action::SendPromptNow { images, .. }) => {
                 assert_eq!(
                     images.len(),
                     2,
@@ -2162,7 +2217,7 @@ mod tests {
                 numbers.dedup();
                 assert_eq!(numbers.len(), 2, "display_numbers must be distinct");
             }
-            other => panic!("expected Interject with images, got {other:?}"),
+            other => panic!("expected SendPromptNow with images, got {other:?}"),
         }
     }
 

@@ -208,7 +208,13 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
         .shared_prompt_queue(&session_id)
         .map(|q| q.iter().map(|e| (e.id.clone(), e.version)).collect())
         .unwrap_or_default();
+    let stopped = changed.stopped
+        || changed
+            .entries
+            .iter()
+            .any(|row| row.kind == fuigo_shell::session::prompt_queue::STOPPED_PROMPT_KIND);
     let withdrawn_ids = changed.withdrawn_ids.clone();
+    let buffered_prompt_id = changed.buffered_prompt_id.clone();
     let rekeyed_echo_ids = app.apply_queue_changed(changed);
 
     // Mirror the reconciled shared queue into the owning agent
@@ -225,16 +231,18 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
             .map(|p| p.prompt_id.clone());
         if let Some(agent) = app.agents.get_mut(&aid) {
             agent.shared_queue = snapshot;
+            if stopped {
+                agent.server_queue_stopped.get_or_insert(false);
+            } else {
+                agent.server_queue_stopped = None;
+            }
             super::super::dispatch::settle_queue_take_backs(
                 agent,
                 &raw_entries,
                 running_prompt_id.as_deref(),
                 withdrawn_ids.as_deref(),
             );
-            // A re-keyed echo's old id is dead everywhere; only its content matched the broadcast
-            // Drop it from the optimistic set and any send-now parked on it
-            // The row is visible under its new id, so a fresh Enter sends it normally
-            // A painted send-now block moves to the new id (the message still runs there)
+            // Reuse the painted block when an echo reconciles under a different id.
             for (old_id, new_id) in &rekeyed_echo_ids {
                 agent.note_queue_echo_rekeyed(old_id, new_id);
             }
@@ -246,19 +254,21 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
                 .send_now_painted_blocks
                 .keys()
                 .filter(|pid| {
-                    running_prompt_id.as_deref() != Some(pid.as_str())
-                        && stashed_pid.as_deref() != Some(pid.as_str())
-                        && !raw_entries.iter().any(|(eid, _)| eid == *pid)
-                        && !agent.optimistic_queue_ids.contains(*pid)
-                        // A Send Now on the active goal awaits its interjection claim
-                        // Its row legitimately vanishes the instant the shell converts the Send Now into an interjection
-                        // Keep it in place for `handle_interjection` to convert; retiring it would drop and re-push it at the end
-                        && !agent.is_send_now_awaiting_interjection_claim(pid)
+                    let stopped = agent.shared_queue.iter().any(|row| {
+                        &row.id == *pid
+                            && row.kind == fuigo_shell::session::prompt_queue::STOPPED_PROMPT_KIND
+                    });
+                    stopped
+                        || (running_prompt_id.as_deref() != Some(pid.as_str())
+                            && stashed_pid.as_deref() != Some(pid.as_str())
+                            && !raw_entries.iter().any(|(eid, _)| eid == *pid)
+                            && !agent.optimistic_queue_ids.contains(*pid)
+                            && !agent.is_send_now_awaiting_interjection_claim(pid))
                 })
                 .cloned()
                 .collect();
             for pid in &removed_painted {
-                agent.retire_send_now_painted_block(pid);
+                agent.clear_send_now_paint(pid);
             }
 
             // A send-now sent at a stale `expected_version` no-ops shell-side; the row returns still queued at a higher version
@@ -288,7 +298,7 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
                 .map(|(pid, _)| pid.clone())
                 .collect();
             for pid in &stale_send_now {
-                agent.retire_send_now_painted_block(pid);
+                agent.clear_send_now_paint(pid);
                 agent.send_now_sent_versions.remove(pid);
                 if agent.expect_send_now_cancel.as_deref() == Some(pid.as_str()) {
                     agent.clear_send_now_expectation();
@@ -315,31 +325,17 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
                 );
                 agent.cancel_editing_queued_for_lost_row();
             }
-        }
-        // Resolve a queue-row send-now that was parked while its row was still an optimistic echo
-        // The broadcast just confirmed the row, so fire the interject with the authoritative version
-        // Racing it earlier would have no-opped shell-side and dropped the send-now
-        let fire = app.agents.get_mut(&aid).and_then(|agent| {
-            agent.resolve_send_now_awaiting_confirm(&raw_entries, running_prompt_id.as_deref())
-        });
-        if let Some((id, expected_version)) = fire {
-            if let Some(agent) = app.agents.get_mut(&aid) {
-                // Same arming contract as `dispatch_queue_interject_shared`.
-                super::super::dispatch::arm_send_now_and_paint(agent, &id, None);
+            if super::super::dispatch::stopped_server_queue(agent) {
+                agent.send_now_awaiting_confirm.clear();
             }
-            crate::unified_log::info(
-                "prompt.queue_send_now_confirmed",
-                Some(&session_id),
-                Some(serde_json::json!({ "prompt_id": id, "version": expected_version })),
+            agent.resolve_send_now_awaiting_confirm(
+                &raw_entries,
+                running_prompt_id.as_deref(),
+                buffered_prompt_id.as_deref(),
             );
-            app.pending_effects
-                .push(crate::app::actions::Effect::QueueInterject {
-                    session_id: sid.clone(),
-                    id,
-                    expected_version,
-                    new_text: None,
-                });
         }
+        let effects = super::super::dispatch::dispatch_confirmed_send_now(app, aid, &sid);
+        app.pending_effects.extend(effects);
     }
 
     // Wake-turn marker reconcile: `running_prompt_id` is authoritative
@@ -527,6 +523,16 @@ pub(super) fn handle_prompt_complete(notif: &acp::ExtNotification, app: &mut App
     let Some(agent) = app.agents.get_mut(&id) else {
         return false;
     };
+
+    // Restored rows finish on their durable terminal, which follows their last update.
+    if payload
+        .prompt_id
+        .as_deref()
+        .or(agent.session.current_prompt_id.as_deref())
+        .is_some_and(|id| agent.has_stopped_prompt_response(id))
+    {
+        return false;
+    }
 
     // Finalize on the agent, then map the outcome to the return bool in the one shared place both terminal rails use
     // The outcome is returned directly; arming reports a change unconditionally so a background tab still wakes the reconcile tick

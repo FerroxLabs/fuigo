@@ -283,16 +283,16 @@ fn unresolvable_symlink(path: &Path) -> bool {
             .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
 }
 
-/// Drop every image read from a file a Read rule denies or asks for (pasted, dropped or recovered from a placeholder),
-/// returning one notice per dropped image.
+/// File-backed attachments follow the same Read rules as file mentions.
 pub(crate) async fn drop_read_restricted_images(
     images: &mut Vec<ImageContent>,
     gate: ReadGate<'_>,
     cwd: &Path,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<usize>) {
     let mut notices = Vec::new();
     let mut kept = Vec::with_capacity(images.len());
-    for image in images.drain(..) {
+    let mut indices = Vec::with_capacity(images.len());
+    for (index, image) in images.drain(..).enumerate() {
         // The path the image was named by, its canonical target now, and the target recorded in its `file://` uri when it
         // was loaded (a link retargeted since must not hide what was read): a rule on any one keeps it out.
         let written = fuigo_shared::placeholder_images::image_read_path(&image);
@@ -314,11 +314,14 @@ pub(crate) async fn drop_read_restricted_images(
         }
         match notice {
             Some(notice) => notices.push(notice),
-            None => kept.push(image),
+            None => {
+                kept.push(image);
+                indices.push(index);
+            }
         }
     }
     *images = kept;
-    notices
+    (notices, indices)
 }
 /// Returns `(context, query)`, the two halves of the prompt kept separate.
 /// The caller can truncate context without searching for the query boundary.
@@ -1149,12 +1152,12 @@ mod tests {
                         ),
                     ));
                 let mut images = vec![image];
-                let notices =
+                let (notices, _) =
                     drop_read_restricted_images(&mut images, (&gate).into(), dir.path()).await;
                 assert_eq!(images.len(), 1, "{notices:?}");
                 // Without always-approve the same ask keeps both out (the base behaviour).
                 let asking = read_gate_for(dir.path());
-                let notices =
+                let (notices, _) =
                     drop_read_restricted_images(&mut images, (&asking).into(), dir.path()).await;
                 assert!(images.is_empty(), "{notices:?}");
             })
@@ -1293,7 +1296,7 @@ mod tests {
                         .uri(Some("file:///session/images/1.png".to_owned()))
                         .meta(Some(meta));
                     let mut images = vec![image];
-                    let notices =
+                    let (notices, _) =
                         drop_read_restricted_images(&mut images, (&gate).into(), &root).await;
                     assert!(
                         images.is_empty() && notices.len() == 1,
@@ -1592,7 +1595,7 @@ mod tests {
                         ))
                 };
                 let mut images = vec![image(&denied), image(&allowed)];
-                let notices =
+                let (notices, _) =
                     drop_read_restricted_images(&mut images, (&gate).into(), dir.path()).await;
                 assert_eq!(
                     images.len(),
@@ -1663,7 +1666,8 @@ mod tests {
                 assert_eq!(recovered, 1, "the placeholder loads");
                 std::fs::remove_file(root.join("snap.png")).unwrap();
                 std::os::unix::fs::symlink(root.join("fine.png"), root.join("snap.png")).unwrap();
-                let notices = drop_read_restricted_images(&mut images, (&gate).into(), &root).await;
+                let (notices, _) =
+                    drop_read_restricted_images(&mut images, (&gate).into(), &root).await;
                 assert!(
                     images.is_empty(),
                     "the secret bytes passed after a retarget"
@@ -1692,7 +1696,8 @@ mod tests {
                         std::slice::from_ref(&root),
                     );
                 assert_eq!(recovered, 1, "the placeholder loads");
-                let notices = drop_read_restricted_images(&mut images, (&gate).into(), &root).await;
+                let (notices, _) =
+                    drop_read_restricted_images(&mut images, (&gate).into(), &root).await;
                 assert!(
                     images.is_empty(),
                     "Read(shot.png) deny bypassed through the symlink target"

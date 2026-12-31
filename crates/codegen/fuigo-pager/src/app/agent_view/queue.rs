@@ -4,14 +4,36 @@
 use super::test_fixtures;
 use super::{AgentPane, AgentView, PromptMode, overlay_action_to_outcome};
 use crate::actions::{ActionId, ActionRegistry};
-use crate::app::actions::Action;
+use crate::app::actions::{Action, Effect};
 use crate::app::app_view::InputOutcome;
+use agent_client_protocol as acp;
 use crossterm::event::KeyEvent;
 
 /// Whether a prompt the shell holds was sent with images. The shell's queue carries only its text, so taking it back would
 /// lose them.
 pub(crate) fn has_image(row: &crate::app::prompt_queue::QueueEntryWire) -> bool {
     row.text.contains("[Image #")
+}
+
+#[derive(Debug)]
+pub(crate) enum PendingSendNow {
+    Shared {
+        id: String,
+        expected_version: Option<u64>,
+        new_text: Option<fuigo_shell::extensions::prompt_meta::PromptText>,
+    },
+    Local(u64),
+    DirectInFlight(String),
+}
+
+impl PendingSendNow {
+    pub(crate) fn matches_wire_id(&self, prompt_id: &str) -> bool {
+        matches!(self, Self::Shared { id, .. } | Self::DirectInFlight(id) if id == prompt_id)
+    }
+
+    pub(crate) fn matches_local_id(&self, id: u64) -> bool {
+        matches!(self, Self::Local(row) if *row == id)
+    }
 }
 
 impl AgentView {
@@ -26,16 +48,6 @@ impl AgentView {
             .pending_prompts
             .iter()
             .position(|p| p.id == id)?;
-        // Removing the blocked row (or any row when no block is pending) is re-engagement
-        // Removing an unrelated row must not unpark the blocked front
-        if self
-            .session
-            .blocked_prompt
-            .as_ref()
-            .is_none_or(|b| b.row_id == id)
-        {
-            self.release_hook_block_hold();
-        }
         // Deleting the row being edited discards the edit
         // Exit before the removal so a potential auto-hide pane switch can't hit the editing lock (see queue_edit.rs ordering invariant)
         if matches!(
@@ -46,6 +58,9 @@ impl AgentView {
         }
         self.queue.select_after_delete(id);
         let prompt = self.session.pending_prompts.remove(pos);
+        self.send_now_awaiting_confirm
+            .retain(|intent| !intent.matches_local_id(id));
+        self.release_hook_block_hold();
         // A file fire whose prompt never runs must not keep its task ignoring changes: the shell ends its run now.
         if let Some(fired) = &prompt
             && fired.file_fire
@@ -68,6 +83,23 @@ impl AgentView {
         prompt
     }
 
+    pub(in crate::app) fn restore_queued_prompt(&mut self, row: crate::app::agent::QueuedPrompt) {
+        use super::PromptInputMode;
+        use crate::app::agent::QueueEntryKind;
+        self.prompt.restore(
+            crate::views::prompt_widget::StashedPrompt::from_prompt_text(
+                row.text,
+                row.images,
+                row.chip_elements,
+            ),
+        );
+        self.prompt_input_mode = if row.kind == QueueEntryKind::BashCommand {
+            PromptInputMode::Bash
+        } else {
+            PromptInputMode::Normal
+        };
+    }
+
     /// Take the user's last queued prompt back into the empty composer (W-TUI-121). `None` when nothing of theirs is queued.
     /// A row the shell holds is asked back, and its text arrives with the shell's own queue update, unless it ran first.
     pub(in crate::app) fn take_back_last_queued(&mut self) -> Option<InputOutcome> {
@@ -88,7 +120,11 @@ impl AgentView {
             .rfind(|row| row.kind != QueueEntryKind::Cron)
             .map(|row| row.id);
         if let Some(row) = local.and_then(|id| self.remove_local_queue_row(id)) {
-            crate::app::dispatch::put_back_in_prompt_box(self, vec![row]);
+            if self.load_failed || row.hook_block.is_some() {
+                self.restore_queued_prompt(row);
+            } else {
+                crate::app::dispatch::put_back_in_prompt_box(self, vec![row]);
+            }
             return Some(InputOutcome::Changed);
         }
         let running = self.session.current_prompt_id.as_deref();
@@ -101,7 +137,11 @@ impl AgentView {
                     && !self.optimistic_queue_ids.contains(&row.id)
                     && !self.send_now_painted_blocks.contains_key(&row.id)
                     && ServerRowCapabilities::from_wire_kind(&row.kind).can_delete()
-                    && !has_image(row)
+                    && (!has_image(row)
+                        || self
+                            .pending_prompt_payloads
+                            .get(&row.id)
+                            .is_some_and(|sent| !sent.images.is_empty()))
             })
             .cloned()?;
         if self.queue_take_backs.iter().any(|r| r.id == row.id) {
@@ -491,11 +531,19 @@ impl AgentView {
 
     /// Send one merged-queue row now (cancel-and-send), by selection id. The shell cancels the running turn and runs this row as the next turn.
     pub(in crate::app) fn force_interject_queue_row(&mut self, id: u64) -> InputOutcome {
-        if !self.can_send_now() {
+        let (is_server, row) = self.resolve_queue_row(id);
+        let server_id = row.as_ref().and_then(|row| row.server_id.as_deref());
+        let stopped = self.session.state.is_idle()
+            && is_server
+            && self.shared_queue.iter().any(|entry| {
+                Some(entry.id.as_str()) == server_id
+                    && (self.server_queue_stopped.is_some()
+                        || entry.kind == fuigo_shell::session::prompt_queue::STOPPED_PROMPT_KIND)
+            });
+        if !self.can_send_now() && !stopped {
             self.show_toast("No turn running: prompt will send when ready");
             return InputOutcome::Changed;
         }
-        let (is_server, row) = self.resolve_queue_row(id);
         if is_server {
             // Resolve capabilities before any optimistic park, paint, or action.
             if let Some(row) = row.as_ref()
@@ -510,8 +558,10 @@ impl AgentView {
             {
                 // Still an optimistic echo: its `session/prompt` RPC is in flight, so an interject now would overtake the row shell-side and no-op.
                 // Park the intent; the confirming `fuigo/queue/changed` broadcast fires it with the row's authoritative version.
-                if self.optimistic_queue_ids.contains(&server_id) {
-                    self.send_now_awaiting_confirm = Some(server_id);
+                if self.optimistic_queue_ids.contains(&server_id)
+                    || !self.send_now_awaiting_confirm.is_empty()
+                {
+                    self.park_shared_send_now(server_id, None, None);
                     return InputOutcome::Changed;
                 }
                 return InputOutcome::Action(Action::QueueInterjectShared {
@@ -527,6 +577,17 @@ impl AgentView {
             self.show_toast("Can't send this now: it runs when the current turn ends");
             return InputOutcome::Changed;
         }
+        if !self.send_now_awaiting_confirm.is_empty() {
+            if !self
+                .send_now_awaiting_confirm
+                .iter()
+                .any(|intent| intent.matches_local_id(id))
+            {
+                self.send_now_awaiting_confirm
+                    .push_back(PendingSendNow::Local(id));
+            }
+            return InputOutcome::Changed;
+        }
         if let Some(prompt) = self.remove_local_queue_row(id) {
             return InputOutcome::Action(Action::SendPromptNow {
                 text: prompt.text,
@@ -538,43 +599,54 @@ impl AgentView {
         InputOutcome::Changed
     }
 
-    /// Reconcile this client's optimistic queue echoes against a raw `fuigo/queue/changed` broadcast.
-    /// Also resolves a parked queue-row send-now ([`Self::send_now_awaiting_confirm`]).
-    /// The raw pre-merge entries are used because the mirrored snapshot re-pins unconfirmed echoes, so it can't tell confirmation apart.
-    ///
-    /// Returns `Some((id, version))` when the parked row is now confirmed as queued.
-    /// The caller fires `fuigo/queue/interject` with that authoritative version.
-    /// A parked row confirmed as running clears the park with nothing to do (the natural drain won the race).
-    /// A row in neither set stays parked (its RPC is still in flight).
     pub(crate) fn resolve_send_now_awaiting_confirm(
         &mut self,
         broadcast_entries: &[(String, u64)],
         running_prompt_id: Option<&str>,
-    ) -> Option<(String, u64)> {
-        // Confirmed ids (queued or running) leave the optimistic set.
+        buffered_prompt_id: Option<&str>,
+    ) {
+        // Only the raw broadcast can confirm a row because the mirror re-pins optimistic echoes.
         self.optimistic_queue_ids.retain(|id| {
             running_prompt_id != Some(id.as_str())
                 && !broadcast_entries.iter().any(|(eid, _)| eid == id)
         });
-        let awaiting = self.send_now_awaiting_confirm.as_deref()?;
-        if running_prompt_id == Some(awaiting) {
-            self.send_now_awaiting_confirm = None;
-            return None;
+        self.send_now_awaiting_confirm
+            .retain(|intent| match intent {
+                PendingSendNow::Shared { id, .. } => running_prompt_id != Some(id.as_str()),
+                PendingSendNow::DirectInFlight(id) => {
+                    buffered_prompt_id != Some(id.as_str())
+                        && self.optimistic_queue_ids.contains(id)
+                }
+                PendingSendNow::Local(_) => true,
+            });
+    }
+
+    pub(crate) fn park_shared_send_now(
+        &mut self,
+        id: String,
+        expected_version: Option<u64>,
+        new_text: Option<fuigo_shell::extensions::prompt_meta::PromptText>,
+    ) {
+        if !self
+            .send_now_awaiting_confirm
+            .iter()
+            .any(|intent| intent.matches_wire_id(&id))
+        {
+            self.send_now_awaiting_confirm
+                .push_back(PendingSendNow::Shared {
+                    id,
+                    expected_version,
+                    new_text,
+                });
         }
-        if let Some((id, version)) = broadcast_entries.iter().find(|(eid, _)| eid == awaiting) {
-            self.send_now_awaiting_confirm = None;
-            return Some((id.clone(), *version));
-        }
-        None
     }
 
     /// A server-queue echo resolved without landing (RPC failed, removed, or cancelled).
     /// Forget it, and drop any send-now parked on it; there is no row left to promote.
     pub(crate) fn note_queue_echo_retired(&mut self, prompt_id: &str) {
         self.optimistic_queue_ids.remove(prompt_id);
-        if self.send_now_awaiting_confirm.as_deref() == Some(prompt_id) {
-            self.send_now_awaiting_confirm = None;
-        }
+        self.send_now_awaiting_confirm
+            .retain(|intent| !intent.matches_wire_id(prompt_id));
         // An active-goal Send Now painted block awaiting its interjection claim stays put
         // The echo did land (converted into an interjection), so the row's disappearance from the queue is expected
         // `handle_interjection` will convert the block in place; retiring here would drop and re-push it at the scrollback end
@@ -584,15 +656,17 @@ impl AgentView {
         }
         // Retired ids never adopt, so drop the painted block with the id
         // (Re-keys route through `note_queue_echo_rekeyed` instead.)
-        self.retire_send_now_painted_block(prompt_id);
+        if self.queue_take_backs.iter().any(|row| row.id == prompt_id) {
+            self.clear_send_now_paint(prompt_id);
+        } else {
+            self.retire_send_now_painted_block(prompt_id);
+        }
     }
 
     /// Re-key: `old_id` is dead but the message lives on under `new_id`; move (never retire) its painted block so the new adoption reuses it.
     pub(crate) fn note_queue_echo_rekeyed(&mut self, old_id: &str, new_id: &str) {
+        // A text match can be a different message, so a parked Send Now still waits for its own id.
         self.optimistic_queue_ids.remove(old_id);
-        if self.send_now_awaiting_confirm.as_deref() == Some(old_id) {
-            self.send_now_awaiting_confirm = None;
-        }
         if let Some(text) = self.send_now_echo_pending.remove(old_id) {
             self.send_now_echo_pending.insert(new_id.to_string(), text);
         }
@@ -616,8 +690,12 @@ impl AgentView {
 
     /// Remove the optimistic block for a send-now'd prompt that will never run (send failure, removal); a leftover would duplicate on requeue.
     pub(crate) fn retire_send_now_painted_block(&mut self, prompt_id: &str) {
-        self.send_now_echo_pending.remove(prompt_id);
         self.pending_prompt_payloads.remove(prompt_id);
+        self.clear_send_now_paint(prompt_id);
+    }
+
+    pub(crate) fn clear_send_now_paint(&mut self, prompt_id: &str) {
+        self.send_now_echo_pending.remove(prompt_id);
         if let Some((id, _)) = self.send_now_painted_blocks.remove(prompt_id) {
             self.scrollback.remove_entry(id);
         }
@@ -753,7 +831,9 @@ impl AgentView {
                         return InputOutcome::Changed;
                     }
                     // No drain kick (unlike mouse [cancel]): queue focus is unreachable mid-edit
-                    self.remove_local_queue_row(id);
+                    if let Some(mut row) = self.remove_local_queue_row(id) {
+                        crate::prompt_images::drain_and_cleanup(&mut row.images);
+                    }
                 }
                 QueueEvent::EditSelected { id } => {
                     if row.as_ref().is_some_and(|row| {
@@ -1397,7 +1477,7 @@ mod queue_edit_routing_tests {
                 "protected row emitted QueueInterjectShared for {key:?}: {outcome:?}"
             );
             assert!(agent.expect_send_now_cancel.is_none());
-            assert!(agent.send_now_awaiting_confirm.is_none());
+            assert!(agent.send_now_awaiting_confirm.is_empty());
             assert!(agent.send_now_painted_blocks.is_empty());
             assert_eq!(agent.scrollback.len(), scrollback_len);
             assert!(!agent.is_self_originated_prompt("parent-message-msg-1"));
@@ -1745,7 +1825,25 @@ mod queue_edit_routing_tests {
         }
     }
 
-    /// Force-interject with no turn running is a guarded no-op (toast only); it must never emit a server interject for an idle session.
+    #[test]
+    fn send_now_resumes_a_stopped_compaction_row_from_idle() {
+        let mut agent = make_running_agent();
+        agent.session.state = AgentState::Idle;
+        agent.shared_queue[0].kind = "stopped_prompt".into();
+        agent.sync_queue_pane();
+        let id = agent.queue.entry_ids()[0];
+        agent.queue.list_state.select_by_id(id);
+        let outcome = agent.handle_queue_key(&force_interject_key(), &non_vscode_registry());
+        assert!(matches!(
+            outcome,
+            InputOutcome::Action(Action::QueueInterjectShared {
+                ref id,
+                expected_version: 2,
+                new_text: None,
+            }) if id == "p1"
+        ));
+    }
+
     #[test]
     fn force_interject_noop_when_idle() {
         let mut agent = make_running_agent();

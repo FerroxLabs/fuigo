@@ -24,7 +24,7 @@ pub(crate) use helpers::fetch_working_diff;
 use std::path::{Path, PathBuf};
 use agent_client_protocol as acp;
 use tokio::task::JoinSet;
-use fuigo_acp_lib::{AcpAgentTx, acp_send};
+use fuigo_acp_lib::{AcpAgentTx, acp_enqueue, acp_send};
 use fuigo_telemetry::startup::{self, StartupPhase};
 use actions::{
     ClipboardPasteTarget, Effect, ProbedAttachment, SubagentKillOutcome,
@@ -452,6 +452,8 @@ pub(crate) fn execute(
         Effect::LoadSession { agent_id, session_id, session_cwd, chat_kind, attempt } => {
             let tx = acp_tx.clone();
             let mut meta = session_flags.to_meta();
+            meta.get_or_insert_with(acp::Meta::new)
+                .insert(fuigo_shell::leader::protocol::PAGER_REPLAY_META.into(), true.into());
             let is_chat_path = chat_kind || session_flags.chat_mode;
             finalize_chat_session_meta(&mut meta, is_chat_path);
             if let Some(rc) = session_flags.restore_code {
@@ -564,10 +566,12 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             tasks.spawn(async move {
                 let mcp_servers = discover_mcp_servers(cwd.clone()).await;
+                let mut meta = meta.as_object().cloned().unwrap_or_default();
+                meta.insert(fuigo_shell::leader::protocol::PAGER_REPLAY_META.into(), true.into());
                 let result = helpers::acp_send_bounded(
                     acp::LoadSessionRequest::new(session_id.clone(), cwd)
                         .mcp_servers(mcp_servers)
-                        .meta(meta.as_object().cloned()),
+                        .meta(Some(meta)),
                     &tx,
                     "Session reload",
                 )
@@ -1268,9 +1272,19 @@ pub(crate) fn execute(
         Effect::SendPromptBlocks { agent_id, session_id, blocks, prompt_id }
         | Effect::SendPromptNow { agent_id, session_id, blocks, prompt_id } => {
             let send_now = effect_is_send_now;
-            let tx = acp_tx.clone();
             let screen_mode = session_flags.screen_mode_label;
             let is_api_key_auth = session_flags.is_api_key_auth;
+            let block_count = blocks.len();
+            let send_start = std::time::Instant::now();
+            let mut meta = prompt_request_meta(&prompt_id, screen_mode);
+            if send_now && let Some(map) = meta.as_object_mut() {
+                map.insert("sendNow".into(), serde_json::Value::Bool(true));
+            }
+            let requeue_blocks = send_now.then(|| blocks.clone());
+            let req = acp::PromptRequest::new(session_id.clone(), blocks)
+                .meta(meta.as_object().cloned());
+            // The local send and queued interjects enter the channel in click order.
+            let reply = acp_enqueue(req, acp_tx);
             tasks
                 .spawn(async move {
                     ulog::info(
@@ -1279,20 +1293,12 @@ pub(crate) fn execute(
                         Some(
                             serde_json::json!({
                         "kind": if send_now { "send_now" } else { "blocks" },
-                        "block_count": blocks.len(),
+                        "block_count": block_count,
                         "prompt_id": crate::app::agent::loggable_prompt_id(&prompt_id),
                     }),
                         ),
                     );
-                    let send_start = std::time::Instant::now();
-                    let mut meta = prompt_request_meta(&prompt_id, screen_mode);
-                    if send_now && let Some(map) = meta.as_object_mut() {
-                        map.insert("sendNow".into(), serde_json::Value::Bool(true));
-                    }
-                    let requeue_blocks = send_now.then(|| blocks.clone());
-                    let req = acp::PromptRequest::new(session_id.clone(), blocks)
-                        .meta(meta.as_object().cloned());
-                    let result = acp_send(req, &tx).await;
+                    let result = reply.await;
                     let send_elapsed_ms = send_start.elapsed().as_millis() as u64;
                     ulog::info(
                         "prompt.acp_send.done",
@@ -1307,23 +1313,28 @@ pub(crate) fn execute(
                         ),
                     );
                     log_prompt_result(&session_id, &result);
-                    if let (Some(blocks), Err(e)) = (requeue_blocks, &result) {
-                        return TaskResult::SendPromptNowFailed {
-                            agent_id,
-                            session_id,
-                            prompt_id,
-                            error: format_acp_error(e, is_api_key_auth),
-                            blocks,
-                        };
-                    }
-                    let http_status = result
-                        .as_ref()
-                        .err()
-                        .and_then(http_status_from_error);
+                    let http_status = result.as_ref().err().and_then(http_status_from_error);
                     let verdicts = result
                         .as_ref()
                         .err()
                         .and_then(fuigo_shell::sampling::error_verdicts::error_verdicts_from_error);
+                    if let (Some(blocks), Err(error)) = (requeue_blocks, &result) {
+                        let committed = error.data.as_ref().and_then(|data| data.get("promptCommitted"))
+                            == Some(&serde_json::Value::Bool(true));
+                        let delivery_unknown = error.message.contains(
+                            crate::acp::leader_bridge::LOST_REQUEST_ERROR_MESSAGE,
+                        ) || fuigo_acp_lib::acp_channel_failure(error)
+                            == Some(fuigo_acp_lib::AcpChannelFailure::RecvFailed);
+                        return TaskResult::SendPromptNowFailed {
+                            agent_id,
+                            session_id,
+                            prompt_id,
+                            error: format_acp_error(error, is_api_key_auth),
+                            http_status,
+                            verdicts,
+                            blocks: (!committed && !delivery_unknown).then_some(blocks),
+                        };
+                    }
                     TaskResult::PromptResponse {
                         agent_id,
                         result: result
@@ -1492,25 +1503,31 @@ pub(crate) fn execute(
                     TaskResult::CancelComplete
                 });
         }
-        Effect::QueueReorder { session_id, ordered_ids } => {
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    let params = serde_json::json!({
+        effect @ (Effect::QueueReorder { .. } | Effect::ResumeStoppedQueue { .. }) => {
+            let params = match effect {
+                Effect::QueueReorder { session_id, ordered_ids } => serde_json::json!({
                     "sessionId": session_id.0.to_string(),
                     "orderedIds": ordered_ids,
-                });
-                    let notification = acp::ExtNotification::new(
-                        "fuigo/queue/reorder",
-                        serde_json::value::to_raw_value(&params)
-                            .expect("serialize queue/reorder params")
-                            .into(),
-                    );
-                    if let Err(e) = acp_send(notification, &tx).await {
-                        tracing::warn!("Failed to send queue/reorder notification: {}", acp_error_text(&e));
-                    }
-                    TaskResult::CancelComplete
-                });
+                }),
+                Effect::ResumeStoppedQueue { session_id } => serde_json::json!({
+                    "sessionId": session_id.0.to_string(),
+                    "resumeStopped": true,
+                }),
+                _ => unreachable!(),
+            };
+            let notification = acp::ExtNotification::new(
+                "fuigo/queue/reorder",
+                serde_json::value::to_raw_value(&params)
+                    .expect("serialize queue/reorder params")
+                    .into(),
+            );
+            let reply = acp_enqueue(notification, acp_tx);
+            tasks.spawn(async move {
+                if let Err(e) = reply.await {
+                    tracing::warn!("Failed to send queue/reorder notification: {}", acp_error_text(&e));
+                }
+                TaskResult::CancelComplete
+            });
         }
         Effect::QueueClear { session_id } => {
             let tx = acp_tx.clone();
@@ -1593,28 +1610,36 @@ pub(crate) fn execute(
                 });
         }
         Effect::QueueInterject { session_id, id, expected_version, new_text } => {
-            let tx = acp_tx.clone();
-            tasks
-                .spawn(async move {
-                    let mut params = serde_json::json!({
-                    "sessionId": session_id.0.to_string(),
-                    "id": id,
-                    "expectedVersion": expected_version,
-                });
-                    if let Some(new_text) = new_text {
-                        stamp_queue_edit(&mut params, new_text);
-                    }
-                    let notification = acp::ExtNotification::new(
-                        "fuigo/queue/interject",
-                        serde_json::value::to_raw_value(&params)
-                            .expect("serialize queue/interject params")
-                            .into(),
-                    );
-                    if let Err(e) = acp_send(notification, &tx).await {
-                        tracing::warn!("Failed to send queue/interject notification: {}", acp_error_text(&e));
+            let mut params = serde_json::json!({
+                "sessionId": session_id.0.to_string(),
+                "id": id,
+                "expectedVersion": expected_version,
+            });
+            if let Some(new_text) = new_text {
+                stamp_queue_edit(&mut params, new_text);
+            }
+            let request = acp::ExtNotification::new(
+                "fuigo/queue/interject",
+                serde_json::value::to_raw_value(&params)
+                    .expect("serialize queue/interject params")
+                    .into(),
+            );
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            // Enqueue in click order before spawning the independent completion tasks.
+            if acp_tx.send(fuigo_acp_lib::AcpArgs { request, response_tx }.into()).is_err() {
+                tracing::warn!("Failed to send queue/interject notification: channel closed");
+            } else {
+                tasks.spawn(async move {
+                    match response_rx.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!("Failed to send queue/interject notification: {}", acp_error_text(&e));
+                        }
+                        Err(_) => tracing::warn!("Failed to receive queue/interject response"),
                     }
                     TaskResult::CancelComplete
                 });
+            }
         }
         Effect::SetSessionMode { session_id, mode_id } => {
             let tx = acp_tx.clone();

@@ -10,6 +10,7 @@ pub use fuigo_prompt_queue::{
 
 // Outbound method for broadcast_queue_changed. This is an ACP routing concern, not a queue concern.
 pub const QUEUE_CHANGED_METHOD: &str = "fuigo/queue/changed";
+pub const STOPPED_PROMPT_KIND: &str = "stopped_prompt";
 
 #[cfg(test)]
 mod tests {
@@ -36,6 +37,8 @@ mod tests {
             running_send_as_text: None,
             running_kind: None,
             running_combined_texts: None,
+            stopped: false,
+            buffered_prompt_id: None,
             withdrawn_ids: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
@@ -59,6 +62,8 @@ mod tests {
             running_send_as_text: None,
             running_kind: None,
             running_combined_texts: None,
+            stopped: false,
+            buffered_prompt_id: None,
             withdrawn_ids: None,
         };
         let json = serde_json::to_value(&payload).unwrap();

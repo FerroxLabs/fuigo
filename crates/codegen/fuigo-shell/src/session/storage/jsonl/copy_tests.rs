@@ -1,3 +1,4 @@
+use crate::extensions::notification::CompactionSegmentFile;
 use crate::sampling::ConversationItem;
 use crate::session::info::Info;
 use crate::session::persistence::{CHAT_FORMAT_VERSION, default_model_id};
@@ -140,6 +141,55 @@ async fn copy_session_data_fork_truncates_live_branch_inclusive() {
         .unwrap();
     assert_eq!(result.updates_copied, 2, "P0 + A0");
     assert_eq!(result.chat_messages_copied, 2, "P0 + A0 in model context");
+}
+
+#[tokio::test]
+async fn a_fork_at_an_earlier_prompt_clears_the_parent_recap() {
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let source = Info {
+        id: acp::SessionId::new("source"),
+        cwd: "/workspace".into(),
+    };
+    adapter
+        .init_session(&source, default_model_id())
+        .await
+        .unwrap();
+    for (index, text) in ["Start", "Finish the later work"].into_iter().enumerate() {
+        adapter
+            .append_update(&source, &fork_user_chunk(&source.id.0, text, index))
+            .await
+            .unwrap();
+        adapter
+            .append_chat_message(&source, &chat_user(text, index))
+            .await
+            .unwrap();
+    }
+    let mut summary = adapter.read_summary_sync(&source).unwrap();
+    let recap = "Finished the later work";
+    summary.last_recap = Some(recap.into());
+    adapter.write_summary_sync(&source, &summary).unwrap();
+
+    for (id, target_prompt_index, expected) in [("cut", Some(0), None), ("full", None, Some(recap))]
+    {
+        let target = Info {
+            id: acp::SessionId::new(id),
+            cwd: source.cwd.clone(),
+        };
+        adapter
+            .copy_session_data(
+                &source,
+                &target,
+                CopySessionOptions {
+                    target_prompt_index,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let fork = adapter.read_summary_sync(&target).unwrap();
+        assert_eq!(fork.last_recap.as_deref(), expected, "{id}");
+    }
 }
 
 /// Without a `target_prompt_index`, every line streams through: rewind markers and dead branches survive a plain fork.
@@ -327,7 +377,6 @@ fn create_test_plan_state() -> TodoState {
 
 #[tokio::test]
 async fn copy_session_data_copies_compaction_segments_when_enabled() {
-    use crate::extensions::notification::CompactionSegmentFile;
     use fuigo_sampling_types::ConversationItem;
 
     let temp_dir = TempDir::new().unwrap();
@@ -353,6 +402,7 @@ async fn copy_session_data_copies_compaction_segments_when_enabled() {
         items: vec![ConversationItem::user("a"), ConversationItem::user("b")],
         summary: s.to_string(),
         detail: fuigo_chat_state::CompactionDetail::Verbose,
+        checkpoint: None,
         timestamp: "2026-01-01T00:00:00Z".to_string(),
     };
     adapter
@@ -566,7 +616,7 @@ async fn fork_filter_copy_skips_compaction_checkpoints() {
 }
 
 #[tokio::test]
-async fn target_prompt_index_truncation_gates_checkpoint_copy() {
+async fn partial_fork_keeps_earlier_checkpoint_without_later_text_or_images() {
     let temp_dir = TempDir::new().unwrap();
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
 
@@ -578,10 +628,28 @@ async fn target_prompt_index_truncation_gates_checkpoint_copy() {
         .init_session(&source_info, default_model_id())
         .await
         .unwrap();
+    let later_text = "private later prompt";
+    let source_assets = adapter.session_dir(&source_info).join("assets");
+    std::fs::create_dir(&source_assets).unwrap();
+    let earlier_image = source_assets.join("earlier.png");
+    std::fs::write(&earlier_image, b"earlier image").unwrap();
+    let earlier_note =
+        fuigo_chat_state::compaction_image_context::render_image_files_block(&[earlier_image
+            .to_string_lossy()
+            .into_owned()])
+        .unwrap();
+    let later_image = source_assets.join("later.png");
+    std::fs::write(&later_image, b"private later image").unwrap();
+    let image_note =
+        fuigo_chat_state::compaction_image_context::render_image_files_block(&[later_image
+            .to_string_lossy()
+            .into_owned()])
+        .unwrap();
+    let later_prompt = format!("{later_text}\n{image_note}");
     for update in [
         prompt_user_chunk("P0", 0),
         checkpoint_record("ckpt-early"),
-        prompt_user_chunk("P1", 1),
+        prompt_user_chunk(&later_prompt, 1),
         prompt_user_chunk("P2", 2),
         checkpoint_record("ckpt-late"),
     ] {
@@ -589,6 +657,37 @@ async fn target_prompt_index_truncation_gates_checkpoint_copy() {
     }
     write_checkpoint_file(&adapter, &source_info, "ckpt-early").await;
     write_checkpoint_file(&adapter, &source_info, "ckpt-late").await;
+    adapter
+        .write_compaction_segment(
+            &source_info,
+            &CompactionSegmentFile {
+                items: vec![chat_user(&earlier_note, 0)],
+                summary: "earlier summary".into(),
+                detail: fuigo_chat_state::CompactionDetail::Verbose,
+                checkpoint: Some(("ckpt-early".into(), 1)),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+            },
+        )
+        .await
+        .unwrap();
+    adapter
+        .write_compaction_segment(
+            &source_info,
+            &crate::extensions::notification::CompactionSegmentFile {
+                items: vec![chat_user(&later_prompt, 1)],
+                summary: later_text.into(),
+                detail: fuigo_chat_state::CompactionDetail::Verbose,
+                checkpoint: Some(("ckpt-late".into(), 3)),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::write(
+        adapter.session_dir(&source_info).join("tool_state.json"),
+        later_text,
+    )
+    .unwrap();
 
     let target_info = Info {
         id: acp::SessionId::new("ckpt-dst-3"),
@@ -601,6 +700,7 @@ async fn target_prompt_index_truncation_gates_checkpoint_copy() {
             &target_info,
             CopySessionOptions {
                 target_prompt_index: Some(0),
+                copy_compaction_segments: true,
                 ..Default::default()
             },
         )
@@ -619,6 +719,216 @@ async fn target_prompt_index_truncation_gates_checkpoint_copy() {
         !dst.join("ckpt-late.json").exists(),
         "record after the cut must not pull its checkpoint file"
     );
+    let target_dir = adapter.session_dir(&target_info);
+    let archive = target_dir.join(fuigo_compaction_transcript::COMPACTION_DIR);
+    let earlier = archive.join("segment_000.md");
+    let later = archive.join("segment_001.md");
+    assert!(
+        std::fs::read_to_string(earlier)
+            .unwrap()
+            .contains("earlier summary")
+    );
+    assert_eq!(
+        std::fs::read(target_dir.join("assets").join("earlier.png")).unwrap(),
+        b"earlier image"
+    );
+    let index = std::fs::read_to_string(archive.join("INDEX.md")).unwrap();
+    assert!(index.contains("segment_000.md"));
+    assert!(!index.contains("segment_001.md"));
+    for path in [
+        later,
+        target_dir
+            .join("assets")
+            .join(later_image.file_name().unwrap()),
+        target_dir.join("tool_state.json"),
+    ] {
+        assert!(!path.exists(), "later history reached {}", path.display());
+    }
+    for path in [
+        adapter.summary_file(&target_info),
+        adapter.updates_file(&target_info),
+        adapter.chat_file(&target_info),
+    ] {
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert!(!contents.contains(later_text));
+    }
+}
+
+#[tokio::test]
+async fn partial_fork_keeps_active_plan_mode_and_plan_state() {
+    use crate::session::plan_mode::{PlanModeState, PlanModeTracker};
+
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let source = Info {
+        id: acp::SessionId::new("source"),
+        cwd: "/workspace".into(),
+    };
+    adapter
+        .init_session(&source, default_model_id())
+        .await
+        .unwrap();
+    for (index, text) in ["plan the change", "continue"].into_iter().enumerate() {
+        adapter
+            .append_update(&source, &prompt_user_chunk(text, index))
+            .await
+            .unwrap();
+        adapter
+            .append_chat_message(&source, &chat_user(text, index))
+            .await
+            .unwrap();
+    }
+    let mut tracker = PlanModeTracker::new(adapter.session_dir(&source));
+    tracker.enter_pending();
+    tracker.activate();
+    adapter
+        .write_plan_mode_state(&source, &tracker.snapshot())
+        .await
+        .unwrap();
+    adapter
+        .write_plan_state(&source, &create_test_plan_state())
+        .await
+        .unwrap();
+
+    let target = Info {
+        id: acp::SessionId::new("plan-fork"),
+        cwd: source.cwd.clone(),
+    };
+    let copied = adapter
+        .copy_session_data(
+            &source,
+            &target,
+            CopySessionOptions {
+                target_prompt_index: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(copied.plan_state_copied);
+    let loaded = adapter
+        .load_session(&target, crate::session::storage::Access::Reader)
+        .await
+        .unwrap();
+    let mode = PlanModeTracker::from_snapshot(
+        adapter.session_dir(&target),
+        loaded.plan_mode_state.expect("fork keeps the mode tracker"),
+    );
+    assert_eq!(mode.state(), PlanModeState::Active);
+    assert_eq!(
+        mode.session_prompt_mode(),
+        crate::session::plan_mode::PromptMode::Plan
+    );
+}
+
+#[tokio::test]
+async fn partial_fork_keeps_legacy_archive_text_and_title_with_only_retained_pictures() {
+    use fuigo_chat_state::CompactionMode;
+    use fuigo_compaction_transcript::COMPACTION_DIR;
+
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let source = Info {
+        id: acp::SessionId::new("source"),
+        cwd: "/workspace".into(),
+    };
+    adapter
+        .init_session(&source, default_model_id())
+        .await
+        .unwrap();
+    let source_dir = adapter.session_dir(&source);
+    let assets = source_dir.join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    for name in ["kept.png", "unknown.png"] {
+        std::fs::write(assets.join(name), name).unwrap();
+    }
+    let note = |names: &[&str]| {
+        fuigo_chat_state::compaction_image_context::render_image_files_block(
+            &names
+                .iter()
+                .map(|name| assets.join(name).to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let kept = format!("first prompt\n{}", note(&["kept.png"]));
+    let hint = CompactionMode::default()
+        .transcript_hint(Some(source_dir.join(COMPACTION_DIR).to_str().unwrap()))
+        .unwrap();
+    adapter
+        .append_chat_message(&source, &chat_user(&kept, 0))
+        .await
+        .unwrap();
+    adapter
+        .append_chat_message(
+            &source,
+            &ConversationItem::user_meta(format!("earlier work{hint}")),
+        )
+        .await
+        .unwrap();
+    adapter
+        .append_chat_message(&source, &chat_user("later prompt", 1))
+        .await
+        .unwrap();
+    for update in [
+        prompt_user_chunk(&kept, 0),
+        prompt_user_chunk("later prompt", 1),
+    ] {
+        adapter.append_update(&source, &update).await.unwrap();
+    }
+    adapter
+        .update_session_title(&source, "inherited title".into())
+        .await
+        .unwrap();
+    adapter
+        .write_compaction_segment(
+            &source,
+            &CompactionSegmentFile {
+                items: vec![ConversationItem::user(note(&["kept.png", "unknown.png"]))],
+                summary: "legacy archive details".into(),
+                detail: fuigo_chat_state::CompactionDetail::Verbose,
+                checkpoint: None,
+                timestamp: "unknown".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let target = Info {
+        id: acp::SessionId::new("fork-2"),
+        cwd: source.cwd.clone(),
+    };
+    adapter
+        .copy_session_data(
+            &source,
+            &target,
+            CopySessionOptions {
+                target_prompt_index: Some(0),
+                copy_compaction_segments: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let loaded = adapter
+        .load_session(&target, crate::session::storage::Access::Reader)
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded.summary.generated_title.as_deref(),
+        Some("inherited title")
+    );
+    let target_dir = adapter.session_dir(&target);
+    let archive =
+        std::fs::read_to_string(target_dir.join(COMPACTION_DIR).join("segment_000.md")).unwrap();
+    assert!(archive.contains("legacy archive details"));
+    assert!(archive.contains(target_dir.join("assets").join("kept.png").to_str().unwrap()));
+    assert!(!archive.contains("unknown.png"));
+    assert!(!target_dir.join("assets").join("unknown.png").exists());
+    assert!(assets.join("unknown.png").is_file());
+    let answer = loaded.chat_history[1].text_content();
+    assert!(answer.contains(adapter.updates_file(&target).to_str().unwrap()));
+    assert!(!answer.contains(source_dir.to_str().unwrap()));
 }
 
 #[tokio::test]
@@ -884,6 +1194,203 @@ async fn copy_session_data_basic() {
         _ => panic!("Expected ACP update"),
     }
     assert!(loaded.plan_state.is_some());
+}
+
+#[tokio::test]
+async fn forked_sessions_own_only_their_referenced_source_assets() {
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let source = Info {
+        id: acp::SessionId::new("source"),
+        cwd: temp_dir.path().to_string_lossy().into_owned(),
+    };
+    adapter
+        .init_session(&source, default_model_id())
+        .await
+        .unwrap();
+
+    let source_assets = adapter.session_dir(&source).join("assets");
+    std::fs::create_dir(&source_assets).unwrap();
+    std::fs::write(source_assets.join("chat image.png"), b"chat image").unwrap();
+    std::fs::write(source_assets.join("echo.png"), b"echo image").unwrap();
+    std::fs::write(source_assets.join("checkpoint.png"), b"checkpoint image").unwrap();
+    std::fs::write(source_assets.join("archived.png"), b"archived image").unwrap();
+    std::fs::write(source_assets.join("unreferenced.png"), b"unreferenced").unwrap();
+    let outside = temp_dir.path().join("outside.png");
+    std::fs::write(&outside, b"outside").unwrap();
+
+    let unsafe_paths = [
+        outside,
+        source_assets.join("missing.png"),
+        source_assets.join("link.png"),
+        source_assets.join("linked-dir").join("outside.png"),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&unsafe_paths[0], &unsafe_paths[2]).unwrap();
+        std::os::unix::fs::symlink(temp_dir.path(), source_assets.join("linked-dir")).unwrap();
+    }
+    let image_files = |assets: &std::path::Path| {
+        fuigo_chat_state::compaction_image_context::render_image_files_block(
+            &std::iter::once(assets.join("chat image.png"))
+                .chain(unsafe_paths.iter().cloned())
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let image_note = |assets: &std::path::Path, name| {
+        fuigo_chat_state::compaction_image_context::render_image_files_block(&[assets
+            .join(name)
+            .to_string_lossy()
+            .into_owned()])
+        .unwrap()
+    };
+    let image_update = SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+        source.id.clone(),
+        acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Image(
+            acp::ImageContent::new("AAAA", "image/png").uri(format!(
+                "file://{}",
+                source_assets.join("echo.png").display()
+            )),
+        ))),
+    )));
+    let checkpoint_file = "compaction_checkpoints/checkpoint.json";
+    write_checkpoint_file(&adapter, &source, "checkpoint").await;
+    let mut checkpoint = adapter
+        .read_compaction_checkpoint(&source, checkpoint_file)
+        .await
+        .unwrap();
+    checkpoint.compacted_history = vec![ConversationItem::user(image_note(
+        &source_assets,
+        "checkpoint.png",
+    ))];
+    adapter
+        .write_compaction_checkpoint(&source, &checkpoint)
+        .await
+        .unwrap();
+    for update in [
+        fork_user_chunk(source.id.0.as_ref(), &image_files(&source_assets), 0),
+        image_update,
+        checkpoint_record("checkpoint"),
+    ] {
+        adapter.append_update(&source, &update).await.unwrap();
+    }
+    adapter
+        .append_chat_message(
+            &source,
+            &ConversationItem::user(image_files(&source_assets)),
+        )
+        .await
+        .unwrap();
+    adapter
+        .write_compaction_segment(
+            &source,
+            &crate::extensions::notification::CompactionSegmentFile {
+                items: vec![ConversationItem::user(image_note(
+                    &source_assets,
+                    "archived.png",
+                ))],
+                summary: "image notes".into(),
+                detail: fuigo_chat_state::CompactionDetail::Verbose,
+                checkpoint: None,
+                timestamp: "2026-01-01T00:00:00Z".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let targets = [
+        Info {
+            id: acp::SessionId::new("fork-3"),
+            cwd: source.cwd.clone(),
+        },
+        Info {
+            id: acp::SessionId::new("worktree"),
+            cwd: temp_dir
+                .path()
+                .join("worktree")
+                .to_string_lossy()
+                .into_owned(),
+        },
+    ];
+    for target in &targets {
+        adapter
+            .copy_session_data(
+                &source,
+                target,
+                CopySessionOptions {
+                    copy_compaction_segments: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    adapter.delete_session(&source).await.unwrap();
+
+    for target in &targets {
+        let assets = adapter.session_dir(target).join("assets");
+        assert_eq!(
+            std::fs::read(assets.join("chat image.png")).unwrap(),
+            b"chat image"
+        );
+        assert_eq!(
+            std::fs::read(assets.join("echo.png")).unwrap(),
+            b"echo image"
+        );
+        assert_eq!(
+            std::fs::read(assets.join("checkpoint.png")).unwrap(),
+            b"checkpoint image"
+        );
+        assert_eq!(
+            std::fs::read(assets.join("archived.png")).unwrap(),
+            b"archived image"
+        );
+        for name in ["unreferenced.png", "missing.png", "link.png", "linked-dir"] {
+            assert!(
+                std::fs::symlink_metadata(assets.join(name)).is_err(),
+                "{name}"
+            );
+        }
+        let loaded = adapter
+            .load_session(target, crate::session::storage::Access::Reader)
+            .await
+            .unwrap();
+        assert_eq!(loaded.chat_history[0].text_content(), image_files(&assets));
+        assert!(matches!(
+            &loaded.updates[0],
+            SessionUpdate::Acp(notification)
+                if matches!(&notification.update, acp::SessionUpdate::UserMessageChunk(chunk)
+                    if matches!(&chunk.content, acp::ContentBlock::Text(text)
+                        if text.text == image_files(&assets)))
+        ));
+        let expected_uri = format!("file://{}", assets.join("echo.png").display());
+        assert!(matches!(
+            &loaded.updates[1],
+            SessionUpdate::Acp(notification)
+                if matches!(&notification.update, acp::SessionUpdate::UserMessageChunk(chunk)
+                    if matches!(&chunk.content, acp::ContentBlock::Image(image)
+                        if image.uri.as_deref() == Some(expected_uri.as_str())))
+        ));
+        let checkpoint = adapter
+            .read_compaction_checkpoint(target, checkpoint_file)
+            .await
+            .unwrap();
+        assert_eq!(
+            checkpoint.compacted_history[0].text_content(),
+            image_note(&assets, "checkpoint.png")
+        );
+        let archive = adapter
+            .session_dir(target)
+            .join(fuigo_compaction_transcript::COMPACTION_DIR)
+            .join(fuigo_compaction_transcript::segment_filename(0));
+        assert!(
+            std::fs::read_to_string(archive)
+                .unwrap()
+                .contains(&image_note(&assets, "archived.png"))
+        );
+    }
 }
 
 #[tokio::test]
@@ -2388,9 +2895,15 @@ fn a_killed_forks_staged_transcript_holds_no_recorded_value() {
     assert!(String::from_utf8_lossy(&line).contains(&value));
     let staging = super::private_staging_dir(parent.path()).unwrap();
     let staged = staging.dir.path().join("updates.jsonl");
-    let copied =
-        super::copy_updates_streaming(&source, &staged, &acp::SessionId::new("dst"), None, None)
-            .unwrap();
+    let copied = super::copy_updates_streaming(
+        &source,
+        &staged,
+        &acp::SessionId::new("dst"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(copied.count, 1);
     // The process dies here: nothing moves the staged file in or removes it.
     let text = std::fs::read_to_string(&staged).unwrap();

@@ -170,10 +170,14 @@ struct Member {
 }
 
 impl Member {
+    fn is_revoked(&self) -> bool {
+        self.revoked.is_cancelled()
+            || self.endpoint.is_closed()
+            || self.pool.0.closing.is_cancelled()
+    }
+
     fn live(&self) -> bool {
-        !self.revoked.is_cancelled()
-            && !self.endpoint.is_closed()
-            && !self.pool.0.closing.is_cancelled()
+        !self.is_revoked()
             && !self.generation.ended.is_cancelled()
             && !self.generation.broken.is_cancelled()
     }
@@ -216,6 +220,52 @@ impl ShareCall {
         }
     }
 
+    pub(crate) async fn await_reply<T, E>(
+        &self,
+        request: impl Future<Output = Result<T, E>>,
+        ended: impl FnOnce() -> E,
+    ) -> Result<T, E> {
+        use futures::FutureExt as _;
+
+        tokio::pin!(request);
+        let mut polled = false;
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => {
+                // A reply already buffered for a pending request can outlive the transport.
+                if polled
+                    && !self.0.is_revoked()
+                    && let Some(Ok(reply)) = request.now_or_never()
+                    && !self.0.is_revoked()
+                {
+                    return Ok(reply);
+                }
+                Err(ended())
+            }
+            result = std::future::poll_fn(|cx| {
+                polled = true;
+                request.as_mut().poll(cx)
+            }) => result,
+        }
+    }
+
+    async fn before_deadline<T, E>(
+        &self,
+        deadline: Instant,
+        request: impl Future<Output = Result<T, E>>,
+        error: impl Fn(ShareError) -> E,
+    ) -> Result<T, E> {
+        let result = timeout_at(deadline, request).await;
+        let closed = match &result {
+            Ok(Ok(_)) => self.0.is_revoked(),
+            _ => !self.is_live(),
+        };
+        if closed {
+            return Err(error(ShareError::Closed));
+        }
+        result.map_err(|_| error(ShareError::Timeout))?
+    }
+
     pub fn is_live(&self) -> bool {
         self.0.live()
     }
@@ -241,17 +291,12 @@ impl ShareCall {
         let client = self
             .client()
             .ok_or_else(|| McpError::ClientError(ShareError::Closed.to_string()))?;
-        tokio::select! {
-            biased;
-            _ = self.cancelled() => Err(McpError::ClientError("Shared call ended before a result was known".into())),
-            result = timeout_at(deadline, client.call_legacy_tool(tool, arguments, Some((self, deadline)))) => {
-                if self.is_live() {
-                    result.map_err(|_| McpError::ClientError(ShareError::Timeout.to_string()))?
-                } else {
-                    Err(McpError::ClientError(ShareError::Closed.to_string()))
-                }
-            }
-        }
+        let request = client.call_legacy_tool(tool, arguments, Some((self, deadline)));
+        self.await_reply(
+            self.before_deadline(deadline, request, |e| McpError::ClientError(e.to_string())),
+            || McpError::ClientError("Shared call ended before a result was known".into()),
+        )
+        .await
     }
 
     /// One request other than a tool call or a listing (a resource list or read) within this counted call: refused
@@ -266,17 +311,11 @@ impl ShareCall {
             if !self.can_send(deadline) {
                 return Err(ShareError::Closed.to_string());
             }
-            tokio::select! {
-                biased;
-                _ = self.cancelled() => Err(ShareError::Closed.to_string()),
-                result = timeout_at(deadline, request) => {
-                    if self.is_live() {
-                        result.map_err(|_| ShareError::Timeout.to_string())?
-                    } else {
-                        Err(ShareError::Closed.to_string())
-                    }
-                }
-            }
+            self.await_reply(
+                self.before_deadline(deadline, request, |e| e.to_string()),
+                || ShareError::Closed.to_string(),
+            )
+            .await
         })
     }
 
@@ -291,17 +330,12 @@ impl ShareCall {
             return Err(closed());
         }
         let client = self.client().ok_or_else(closed)?;
-        tokio::select! {
-            biased;
-            _ = self.cancelled() => Err(closed()),
-            result = timeout_at(deadline, client.fetch_tools_with(Some((self, deadline)))) => {
-                if self.is_live() {
-                    result.map_err(|_| McpError::ClientError(ShareError::Timeout.to_string()))?
-                } else {
-                    Err(closed())
-                }
-            }
-        }
+        let request = client.fetch_tools_with(Some((self, deadline)));
+        self.await_reply(
+            self.before_deadline(deadline, request, |e| McpError::ClientError(e.to_string())),
+            closed,
+        )
+        .await
     }
 }
 
@@ -1163,6 +1197,160 @@ mod tests {
             .lines()
             .filter(|line| line.contains(&format!("\"method\": \"{method}\"")))
             .count()
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "test-owned fixture directory")]
+    async fn reply_after_exit<T>(
+        request: impl Future<Output = T>,
+        sent: impl Future<Output = ()>,
+        ended: &CancellationToken,
+        gate: &std::path::Path,
+        deadline: Instant,
+    ) -> T {
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("request settled before the reply"),
+            sent = timeout_at(deadline, sent) => sent.expect("request reached the server"),
+        }
+        std::fs::remove_file(gate).unwrap();
+        timeout_at(deadline, ended.cancelled())
+            .await
+            .expect("transport ended with the caller parked");
+        request.await
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "test-owned fixture directory")]
+    async fn final_shared_reply_survives_transport_exit() {
+        use std::path::PathBuf;
+
+        use crate::progress::{CURRENT_PROGRESS, McpProgressSink, ProgressBinding};
+        use crate::servers::{McpState, McpTool};
+        use agent_client_protocol as acp;
+        use fuigo_tool_runtime::{Tool as _, ToolCallContext};
+        use fuigo_tools::types::output::{MCPOutputDetails, ToolOutput};
+        use serde_json::json;
+
+        for path in ["list", "direct", "model"] {
+            let host = ShareHost::new(Handle::current());
+            let dir = tempfile::tempdir().unwrap();
+            let config = acp::McpServerStdio::new("synthetic", PathBuf::from("/usr/bin/python3"));
+            let mut state = McpState::new(vec![acp::McpServer::Stdio(config)]);
+            let r = host
+                .pool()
+                .attach(
+                    fixture(dir.path()),
+                    SessionIncarnation(1),
+                    state.share_endpoint(),
+                    Duration::from_secs(10),
+                    true,
+                )
+                .await
+                .unwrap();
+            let view = r.ready().await.unwrap();
+            state
+                .publish_shared(
+                    state.generation(),
+                    "synthetic".into(),
+                    r,
+                    &view,
+                    Arc::new(|_| None),
+                )
+                .unwrap();
+            let lease = state.shared_lease("synthetic").unwrap();
+            let mut changes = lease.changes();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let call = lease.start_call(deadline).unwrap();
+            let ended = &call.0.generation.ended;
+            let gate = dir.path().join("hold-reply");
+            std::fs::write(&gate, []).unwrap();
+            std::fs::write(dir.path().join("exit-after-reply"), []).unwrap();
+            std::fs::write(dir.path().join("progress"), []).unwrap();
+
+            let sent = Arc::new(Notify::new());
+            let sink: McpProgressSink = {
+                let sent = Arc::clone(&sent);
+                Arc::new(move |_| sent.notify_one())
+            };
+            let method = match path {
+                "list" => {
+                    let listed = reply_after_exit(
+                        call.list_tools(deadline),
+                        async {
+                            changes.wait_for(|c| c.tools_revision == 1).await.unwrap();
+                        },
+                        ended,
+                        &gate,
+                        deadline,
+                    )
+                    .await
+                    .expect("final list reply");
+                    assert!(matches!(listed.as_slice(), [tool] if tool.name.as_ref() == "echo"));
+                    "tools/list"
+                }
+                "direct" => {
+                    let binding = ProgressBinding {
+                        registry: Arc::clone(call.client().unwrap().progress_registry()),
+                        sink,
+                        server: "synthetic".into(),
+                        tool_call_id: "direct".into(),
+                    };
+                    let reply = reply_after_exit(
+                        CURRENT_PROGRESS.scope(
+                            binding,
+                            call.call_tool("echo", json!({"label": "final reply"}), deadline),
+                        ),
+                        sent.notified(),
+                        ended,
+                        &gate,
+                        deadline,
+                    )
+                    .await
+                    .expect("final direct reply");
+                    assert!(matches!(
+                        reply.content.as_slice(),
+                        [rmcp::model::ContentBlock::Text(text)] if text.text == "final reply"
+                    ));
+                    "tools/call"
+                }
+                "model" => {
+                    state.set_progress_sink(Some(sink));
+                    let tool = McpTool::new(
+                        "echo".into(),
+                        String::new(),
+                        "synthetic".into(),
+                        Arc::new(tokio::sync::Mutex::new(state)),
+                        json!({"type": "object"}),
+                        None,
+                    )
+                    .into_registration()
+                    .unwrap()
+                    .tool;
+                    let reply = reply_after_exit(
+                        tool.run(ToolCallContext::default(), json!({"label": "final reply"})),
+                        sent.notified(),
+                        ended,
+                        &gate,
+                        deadline,
+                    )
+                    .await
+                    .expect("final model reply");
+                    let ToolOutput::MCP(reply) = reply else {
+                        panic!("expected MCP output");
+                    };
+                    assert!(matches!(
+                        reply.output(),
+                        MCPOutputDetails::OkayOutput(text) if text == "final reply"
+                    ));
+                    "tools/call"
+                }
+                _ => unreachable!(),
+            };
+            drop(call);
+            host.close().await.unwrap();
+            assert_eq!(requests(dir.path(), method), 1, "{path}");
+        }
     }
 
     // Share-b NOTE 1 and NOTE 3: a call runs without the session's lease or lock, a tool-list change elsewhere does

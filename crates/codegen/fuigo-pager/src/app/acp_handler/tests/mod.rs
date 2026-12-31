@@ -40,7 +40,6 @@ pub(super) fn make_session(session_id: Option<&str>) -> AgentSession {
         available_tools: None,
         model_switch_pending: false,
         hook_block_hold: false,
-        blocked_prompt: None,
         user_model_preference: None,
         deferred_model_switch: None,
         bg_tasks: std::collections::BTreeMap::new(),

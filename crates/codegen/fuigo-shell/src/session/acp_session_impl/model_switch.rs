@@ -146,6 +146,7 @@ impl SessionActor {
                 "supports_backend_search": sampling_config.supports_backend_search,
             })),
         );
+        self.refusal_prompt.lock().unwrap().retry_limit_set = sampling_config.max_retries.is_some();
         self.chat_state_handle
             .update_sampling_config(fuigo_sampling_types::SamplingConfig {
                 base_url: sampling_config.base_url.clone(),

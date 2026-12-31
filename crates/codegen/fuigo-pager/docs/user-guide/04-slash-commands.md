@@ -33,6 +33,8 @@ Compress conversation history to reclaim context-window space. Pass a note to te
 /compact keep the auth implementation details
 ```
 
+While a manual compaction is queued or running, another `/compact` typed in the prompt box stays there with its instructions. Submit it again after the first compaction finishes. When you enter a second `/compact` while editing a queue row, the edit stays open and your earlier draft stays stashed.
+
 Fuigo also auto-compacts once the context window hits 85% (tune it with `[session] auto_compact_threshold_percent`). Models with a window of 800K tokens or more start at 40%. Models on Flux Router start at 75% at the latest, except Flux's own tiers (`flux-auto`, `flux-fast`, `flux-standard`, `flux-reasoning`) at their standard window of 128K: above 85% of the window Flux Router drops older messages without saying so, and the summary would miss them. If you set a higher number there, Fuigo starts at your number and leaves the oldest part of the conversation out of the summary request, which stays at 80% or less. Only the last, smallest request can be larger, when the system prompt and the tools alone are over that.
 
 ### `/context`

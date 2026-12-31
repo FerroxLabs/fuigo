@@ -191,8 +191,7 @@ pub(super) fn cancelled_turn_event(
     }
 }
 
-/// Every finalize rail (driver, viewer, reconcile, wake) must route through here so none can miss arming the hold.
-/// The blocked prompt requeues at the queue FRONT: a fixed resubmission must run ahead of held followers.
+/// Requeue a blocked prompt ahead of its followers so an explicit retry can keep its place.
 pub(super) fn note_hook_blocked_turn(
     agent: &mut AgentView,
     prompt_id: Option<&str>,
@@ -241,7 +240,9 @@ pub(super) fn note_hook_blocked_turn(
                 reason: ctx.and_then(|c| c.reason),
                 was_combined,
             };
-            agent.session.blocked_prompt = Some(blocked.clone());
+            if let Some(row) = agent.session.pending_prompts.front_mut() {
+                row.hook_block = Some(blocked.clone());
+            }
             open_prompt_blocked_card(agent, &blocked, text);
         }
         // A hold with no requeued row (foreign turn, or no stash) has no card; the toast keeps the parked queue from being silent
@@ -256,15 +257,11 @@ pub(in crate::app) fn reopen_blocked_card_if_held(agent: &mut AgentView) -> bool
     if !agent.session.hook_block_hold {
         return false;
     }
-    let Some(blocked) = agent.session.blocked_prompt.clone() else {
-        return false;
-    };
-    let Some(text) = agent
+    let Some((blocked, text)) = agent
         .session
         .pending_prompts
         .iter()
-        .find(|p| p.id == blocked.row_id)
-        .map(|p| p.text.text.clone())
+        .find_map(|row| Some((row.hook_block.clone()?, row.text.text.clone())))
     else {
         return false;
     };
@@ -446,6 +443,7 @@ fn arm_driver_turn_end_reconcile(
 
     let (arm_pid, arm_via) = match prompt_id {
         Some(pid) if pid == current.as_str() => (current, "exact"),
+        Some("") | None if agent.has_stopped_prompt_response(&current) => return false,
         Some("") => {
             if driver_mid_active_work(agent) {
                 return false;
@@ -544,7 +542,6 @@ fn driver_mid_active_work(agent: &AgentView) -> bool {
 /// The RPC carries context this signal lacks: error classes, rewind bookkeeping, adoption transfer.
 /// Finishing here would race/double-finish on every normal turn end (the signal is emitted BEFORE the RPC response is written).
 /// But the RPC response can be LOST in transit (leader response routing / reconnect races).
-/// It is also the ONLY exit from `TurnRunning`/`TurnCancelling`.
 /// So when the signal refers to the turn this client is driving (exact pid, or missing/empty pid while not mid-tool), arm a deferred reconcile.
 /// If the RPC lands within the grace window it disarms this (see `TaskResult::PromptResponse`).
 /// Otherwise the event loop finishes the turn from it (`reconcile_overdue_turn_ends`).
@@ -646,7 +643,19 @@ pub(super) fn apply_terminal_outcome(
 ) -> bool {
     match outcome {
         TerminalApply::Ignored => false,
-        TerminalApply::ReconcileArmed => true,
+        TerminalApply::ReconcileArmed => {
+            if app.agents.get(&agent_id).is_some_and(|agent| {
+                agent
+                    .session
+                    .current_prompt_id
+                    .as_deref()
+                    .is_some_and(|id| agent.has_stopped_prompt_response(id))
+            }) && let Some(effects) = super::dispatch::reconcile_turn_ends(app, vec![agent_id])
+            {
+                app.pending_effects.extend(effects);
+            }
+            true
+        }
         TerminalApply::ViewerFinalized => {
             if let Some(p) = app.pending_running_adoptions.remove(&agent_id)
                 && let Some(agent) = app.agents.get_mut(&agent_id)

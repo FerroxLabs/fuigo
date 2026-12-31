@@ -368,6 +368,10 @@ impl ApiErrorCode {
         matches!(self, Self::ContextOverflow(_))
     }
 
+    pub fn is_model_unavailable(&self) -> bool {
+        matches!(self.as_str(), "model_unavailable" | "model_not_found")
+    }
+
     /// `true` for the byte-size subset of size-overflow codes; see `is_byte_size_overflow_error_code`.
     pub fn is_byte_size_overflow(&self) -> bool {
         matches!(self, Self::ContextOverflow(code) if is_byte_size_overflow_error_code(code))
@@ -628,6 +632,9 @@ impl SamplingError {
     pub fn should_retry_header(&self) -> Option<bool> {
         match self {
             SamplingError::Api { should_retry, .. } => *should_retry,
+            SamplingError::Auth { upstream, .. } | SamplingError::StreamError { upstream, .. } => {
+                upstream.stream_should_retry
+            }
             _ => None,
         }
     }
@@ -724,25 +731,27 @@ impl SamplingError {
         }
     }
 
-    /// Capacity / overload: HTTP 529, a 5xx whose message clearly says overloaded, or a stream error whose parsed `error_type` is a capacity type.
-    /// Proxies wrap stream overloads in a 500; the capacity types are `overloaded_error` and `service_unavailable_error`.
-    /// Never reachable from a 4xx or a request-shaped stream error, whatever the message text.
-    /// Transient: worth a short, bounded retry at the call site.
     pub fn is_overloaded(&self) -> bool {
-        // A coded Flux refusal says its own cause; it is not a generic overload.
+        match self {
+            Self::Api { message, .. } => self.upstream().is_http_overload(message),
+            Self::StreamError { .. } => self.is_overloaded_for_display(),
+            _ => false,
+        }
+    }
+
+    pub fn is_overloaded_for_display(&self) -> bool {
         if crate::refusal::named_code(&self.upstream()).is_some() {
             return false;
         }
         match self {
-            SamplingError::Api {
+            Self::Api {
                 status, message, ..
             } => {
                 status.as_u16() == 529
-                    || (status.is_server_error() && message_looks_overloaded(message))
+                    || status.is_server_error()
+                        && has_overload_wording(&message.to_ascii_lowercase())
             }
-            // `error_type` is already parsed from the stream payload, so trust it alone
-            // Matching message text here would let a request-shaped error that merely mentions "overloaded" retry
-            SamplingError::StreamError { error_type, .. } => {
+            Self::StreamError { error_type, .. } => {
                 error_type.eq_ignore_ascii_case("overloaded_error")
                     || error_type.eq_ignore_ascii_case("service_unavailable_error")
             }
@@ -755,10 +764,29 @@ impl SamplingError {
     /// - `x-should-retry: false`: the server says the request content caused the failure, not something transient.
     /// - Context-length overflow: deterministic; re-sending the same payload always fails.
     pub fn is_retry_vetoed(&self) -> bool {
-        self.is_terminal_refusal()
-            || self.should_retry_header() == Some(false)
-            || self.is_context_length_error()
+        self.is_terminal_refusal() || self.is_context_length_error() || self.forbids_resubmit()
     }
+
+    /// The smaller request without pictures is not the one the provider refused, so its veto does not cover it.
+    pub fn is_fixed_by_image_strip(&self) -> bool {
+        self.is_payload_too_large()
+            || self.is_byte_size_overflow_coded()
+            || self.is_image_processing_error()
+    }
+
+    pub fn forbids_resubmit(&self) -> bool {
+        let code = match self {
+            Self::Api { error_code, .. } => error_code.as_ref(),
+            Self::StreamError { code, .. } => code.as_ref(),
+            _ => None,
+        };
+        provider_forbids_resubmit(self.should_retry_header(), code)
+    }
+}
+
+/// A provider veto that applies even to a revised request for this answer.
+pub fn provider_forbids_resubmit(should_retry: Option<bool>, code: Option<&ApiErrorCode>) -> bool {
+    should_retry == Some(false) || code.is_some_and(ApiErrorCode::is_model_unavailable)
 }
 
 impl From<reqwest::Error> for SamplingError {
@@ -888,7 +916,7 @@ fn try_parse_error(data: &str) -> Option<ParsedError> {
             .code
             .as_deref()
             .map(ApiErrorCode::parse)
-            .filter(|c| !matches!(c, ApiErrorCode::Other(_)));
+            .filter(|c| !matches!(c, ApiErrorCode::Other(_)) || c.is_model_unavailable());
         return Some(ParsedError {
             state: None,
             code,
@@ -988,6 +1016,8 @@ pub struct UpstreamError {
     /// Retain long Retry-After deadlines locally without changing the bounded refusal or ACP fields.
     #[serde(skip)]
     pub limit_retry_after_s: Option<u64>,
+    #[serde(skip)]
+    pub stream_should_retry: Option<bool>,
     #[serde(
         default,
         deserialize_with = "deserialize_reset",
@@ -1145,6 +1175,18 @@ fn deserialize_upstream_codes<'de, D: serde::Deserializer<'de>>(
     Ok(codes)
 }
 impl UpstreamError {
+    pub fn is_http_overload(&self, message: &str) -> bool {
+        crate::refusal::named_code(self).is_none()
+            && match self.http_status {
+                Some(503 | 529) => true,
+                Some(500..=599) => {
+                    let message = message.to_ascii_lowercase();
+                    has_overload_wording(&message) || message.contains("at capacity")
+                }
+                _ => false,
+            }
+    }
+
     pub fn project(&mut self) {
         for value in [
             &mut self.state,
@@ -1566,10 +1608,9 @@ pub fn is_retryable_reqwest(err: &reqwest::Error) -> bool {
     false
 }
 
-/// Capacity-style provider text: "Overloaded" / `overloaded_error` (possibly proxy-wrapped) or `service_unavailable_error` (503-shaped capacity).
-fn message_looks_overloaded(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    m.contains("overloaded") || m.contains("service_unavailable_error")
+fn has_overload_wording(lowercase_message: &str) -> bool {
+    lowercase_message.contains("overloaded")
+        || lowercase_message.contains("service_unavailable_error")
 }
 
 #[cfg(test)]

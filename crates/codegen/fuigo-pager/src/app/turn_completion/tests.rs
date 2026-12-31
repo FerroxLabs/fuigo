@@ -279,12 +279,15 @@ fn hook_denied_finalize_requeues_blocked_prompt_and_opens_card() {
     );
     assert!(qv.no_freeform, "the card has no freeform 'Other' row");
     assert!(
-        agent.session.blocked_prompt.as_ref().is_some_and(|b| {
-            b.row_id == front_id
-                && b.hook_name.as_deref()
-                    == Some("global/block-hihi:user_prompt_submit[0].hooks[0]")
-                && b.reason.as_deref() == Some("it contains 'hihi'")
-        }),
+        agent.session.pending_prompts[0]
+            .hook_block
+            .as_ref()
+            .is_some_and(|b| {
+                b.row_id == front_id
+                    && b.hook_name.as_deref()
+                        == Some("global/block-hihi:user_prompt_submit[0].hooks[0]")
+                    && b.reason.as_deref() == Some("it contains 'hihi'")
+            }),
         "the block context is stored for card reopens"
     );
     let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
@@ -547,7 +550,7 @@ fn saving_blocked_row_releases_hold() {
         "saving the blocked row resends it in place, got {outcome:?}"
     );
     assert!(!agent.session.hook_block_hold);
-    assert!(agent.session.blocked_prompt.is_none());
+    assert!(agent.session.pending_prompts[0].hook_block.is_none());
     assert!(
         agent.question_view.is_none(),
         "no card after the resolution"

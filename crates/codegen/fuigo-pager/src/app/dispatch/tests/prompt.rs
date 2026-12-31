@@ -2,6 +2,168 @@
 
 use super::*;
 
+fn app_with_picture_follow_up_to_stopped_queue() -> AppView {
+    let mut app = test_app_with_agent();
+    app.leader_mode = true;
+    let id = AgentId(0);
+    let agent = app.agents.get_mut(&id).unwrap();
+    let stopped = crate::app::prompt_queue::QueueEntryWire {
+        id: "stopped".into(),
+        version: 0,
+        owner: Some("window".into()),
+        last_editor: None,
+        kind: fuigo_shell::session::prompt_queue::STOPPED_PROMPT_KIND.into(),
+        send_as_text: false,
+        text: "earlier message".into(),
+        combined_texts: None,
+        position: 0,
+    };
+    agent.shared_queue.push(stopped.clone());
+    app.shared_prompt_queues
+        .insert("test-session".into(), vec![stopped]);
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.session.enqueue_command("/compact".into());
+    agent.prompt.set_text("next message ");
+    agent.prompt.set_cursor("next message ".len());
+    agent
+        .prompt
+        .insert_image(crate::app::agent_view::test_fixtures::test_pasted_image())
+        .unwrap();
+    app
+}
+
+#[test]
+fn picture_follow_up_releases_the_stopped_queue_without_jumping_it() {
+    let mut app = app_with_picture_follow_up_to_stopped_queue();
+    let id = AgentId(0);
+    let text = app.agents[&id].prompt.text().to_owned();
+    let effects = dispatch(Action::SendPrompt(text.clone()), &mut app);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::ResumeStoppedQueue { session_id }] if session_id.0.as_ref() == "test-session"
+    ));
+    let agent = &app.agents[&id];
+    assert!(agent.session.state.is_idle());
+    assert_eq!(agent.shared_queue[0].id, "stopped");
+    assert_eq!(agent.session.pending_prompts[0].text.as_str(), "/compact");
+    assert_eq!(agent.session.pending_prompts[1].text.as_str(), text);
+    assert_eq!(agent.session.pending_prompts[1].images.len(), 1);
+}
+
+#[test]
+fn picture_follow_up_resumes_stopped_queue_once_after_model_switch_settles() {
+    use fuigo_shell::agent::config::ModelSwitchIncompatibleAgentError;
+
+    for result in [
+        Ok(()),
+        Err(SwitchModelError::Other("switch refused".into())),
+        Err(SwitchModelError::IncompatibleAgent {
+            error: ModelSwitchIncompatibleAgentError {
+                code: "MODEL_SWITCH_INCOMPATIBLE_AGENT".into(),
+                active_agent_type: "current".into(),
+                required_agent_type: "different".into(),
+                model_id: "new-model".into(),
+                suggestion: "start_new_session".into(),
+            },
+            prev_model_id: None,
+        }),
+    ] {
+        let mut app = app_with_picture_follow_up_to_stopped_queue();
+        let id = AgentId(0);
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.model_switch_pending = true;
+        let text = agent.prompt.text().to_owned();
+        assert!(dispatch(Action::SendPrompt(text), &mut app).is_empty());
+        assert!(dispatch(Action::SendPrompt("later".into()), &mut app).is_empty());
+
+        let complete = |result| {
+            Action::TaskComplete(TaskResult::SwitchModelComplete {
+                agent_id: id,
+                model_id: acp::ModelId::new("new-model"),
+                effort: None,
+                result,
+                prev_model_id: None,
+            })
+        };
+        let effects = dispatch(complete(result), &mut app);
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|effect| matches!(
+                    effect,
+                    Effect::ResumeStoppedQueue { session_id } if session_id.0.as_ref() == "test-session"
+                ))
+                .count(),
+            1,
+        );
+        assert!(
+            !dispatch(complete(Ok(())), &mut app)
+                .iter()
+                .any(|effect| matches!(effect, Effect::ResumeStoppedQueue { .. }))
+        );
+        let agent = &app.agents[&id];
+        assert_eq!(agent.session.pending_prompts[0].text.as_str(), "/compact");
+        assert_eq!(agent.session.pending_prompts[1].images.len(), 1);
+        assert_eq!(agent.session.pending_prompts[2].text.as_str(), "later");
+    }
+}
+
+#[tokio::test]
+async fn send_now_turn_error_after_adoption_does_not_requeue_the_prompt() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    dispatch(Action::SendPrompt("first".into()), &mut app);
+    let mut effects = dispatch(
+        Action::SendPromptNow {
+            text: "send once".into(),
+            images: vec![crate::app::agent_view::test_fixtures::test_pasted_image()],
+            chip_elements: Vec::new(),
+            image_notice: None,
+        },
+        &mut app,
+    );
+    let [Effect::SendPromptNow { prompt_id, .. }] = effects.as_slice() else {
+        panic!("expected one Send Now");
+    };
+    let prompt_id = prompt_id.clone();
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .adopt_running_prompt(prompt_id);
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut tasks = tokio::task::JoinSet::new();
+    crate::app::effects::execute(
+        effects.remove(0),
+        &mut tasks,
+        &tx,
+        std::path::Path::new("."),
+        &crate::app::effects::SessionFlags::default(),
+        &progress_tx,
+    );
+    let fuigo_acp_lib::AcpAgentMessage::Prompt(args) = rx.recv().await.unwrap() else {
+        panic!("expected a prompt request");
+    };
+    args.response_tx
+        .send(Err(fuigo_acp_lib::acp_internal_error(
+            "No space left on device",
+        )
+        .data(serde_json::json!({ "promptCommitted": true }))))
+        .unwrap();
+    let result = tasks.join_next().await.unwrap().unwrap();
+    assert!(matches!(
+        &result,
+        TaskResult::SendPromptNowFailed { blocks: None, .. }
+    ));
+    let effects = dispatch(Action::TaskComplete(result), &mut app);
+    assert!(app.agents[&id].session.pending_prompts.is_empty());
+    assert!(!effects.iter().any(|effect| matches!(
+        effect,
+        Effect::SendPrompt { .. } | Effect::SendPromptBlocks { .. } | Effect::SendPromptNow { .. }
+    )));
+}
+
 /// Sending a prompt is a submit: it retires the active ephemeral tip.
 #[test]
 fn send_prompt_clears_active_ephemeral_tip() {
@@ -2373,6 +2535,8 @@ fn cancel_hands_queue_to_agent_without_reordering() {
         running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        stopped: false,
+        buffered_prompt_id: None,
         withdrawn_ids: None,
     });
 
@@ -2424,6 +2588,8 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
         running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        stopped: false,
+        buffered_prompt_id: None,
         withdrawn_ids: None,
     });
 
@@ -2459,6 +2625,8 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
         running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        stopped: false,
+        buffered_prompt_id: None,
         withdrawn_ids: None,
     });
     app.apply_queue_changed(QueueChanged {
@@ -2470,6 +2638,8 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
         running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        stopped: false,
+        buffered_prompt_id: None,
         withdrawn_ids: None,
     });
     assert!(
@@ -2498,6 +2668,8 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
         running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        stopped: false,
+        buffered_prompt_id: None,
         withdrawn_ids: None,
     });
     app.push_optimistic_prompt_echo(&sid, "pager-id-3", "third message", "prompt");
@@ -2510,6 +2682,8 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
         running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        stopped: false,
+        buffered_prompt_id: None,
         withdrawn_ids: None,
     });
     assert!(
@@ -3509,6 +3683,99 @@ fn slash_compact_with_context_enqueues_command() {
     ));
 }
 
+#[test]
+fn duplicate_compact_stays_in_composer_until_the_first_finishes() {
+    let mut app = test_app_with_agent();
+    app.screen_mode = crate::app::ScreenMode::Minimal;
+    let id = AgentId(0);
+    let second = "/compact keep  the plan\nand the caveats";
+
+    dispatch(Action::SendPrompt("start a turn".into()), &mut app);
+    assert!(
+        dispatch(
+            Action::SendPrompt("/compact keep the decisions".into()),
+            &mut app,
+        )
+        .is_empty()
+    );
+    app.agents.get_mut(&id).unwrap().prompt.set_text(second);
+    assert!(dispatch(Action::SendPrompt(second.into()), &mut app).is_empty());
+    assert_eq!(app.agents[&id].session.queue_len(), 1);
+    assert_eq!(app.agents[&id].prompt.text(), second);
+
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::PromptResponse {
+            agent_id: id,
+            result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
+            http_status: None,
+            verdicts: None,
+            prompt_id: None,
+        }),
+        &mut app,
+    );
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Compact { user_context: Some(context), .. } if context == "keep the decisions"
+    )));
+
+    assert!(dispatch(Action::SendPrompt(second.into()), &mut app).is_empty());
+    assert_eq!(app.agents[&id].session.queue_len(), 0);
+    assert_eq!(app.agents[&id].prompt.text(), second);
+    assert_eq!(
+        system_lines(&app, id)
+            .iter()
+            .filter(|line| line.as_str() == "/compact is already queued or running.")
+            .count(),
+        2,
+    );
+
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::CompactComplete {
+            agent_id: id,
+            result: Ok(()),
+        }),
+        &mut app,
+    );
+    assert!(effects.is_empty());
+    let effects = dispatch(Action::SendPrompt(second.into()), &mut app);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Compact { user_context: Some(context), .. }] if context == "keep  the plan\nand the caveats"
+    ));
+}
+
+#[test]
+fn duplicate_compact_from_a_queue_edit_keeps_the_original_row() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let command = "/compact keep the plan";
+    dispatch(Action::SendPrompt("/compact".into()), &mut app);
+    enqueue_local(&mut app, id, "original message");
+    let local_id = app.agents[&id].session.pending_prompts[0].id;
+
+    let effects = dispatch(
+        Action::RunEditedQueuedCommand {
+            local_id,
+            server: None,
+            text: command.into(),
+        },
+        &mut app,
+    );
+
+    let agent = &app.agents[&id];
+    assert!(effects.is_empty());
+    assert_eq!(agent.session.queue_len(), 1);
+    assert_eq!(
+        agent.session.pending_prompts[0].text.as_str(),
+        "original message"
+    );
+    assert_eq!(agent.prompt.text(), command);
+    assert_eq!(
+        agent.toast.as_ref().map(|(message, _)| message.as_str()),
+        Some("/compact is already queued or running."),
+    );
+}
+
 mod unknown_slash {
     use super::*;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -3687,7 +3954,7 @@ mod unknown_slash {
     }
 
     #[tokio::test]
-    async fn r360_unchanged_queued_edit_interjects_as_text() {
+    async fn r360_unchanged_queued_edit_is_sent_now_as_text() {
         use crate::app::app_view::InputOutcome;
 
         let mut app = synced();
@@ -3728,14 +3995,13 @@ mod unknown_slash {
             panic!("Ctrl+Enter must interject the edited row");
         };
         let [effect] = dispatch(action, &mut app).try_into().ok().unwrap();
-        let fuigo_acp_lib::AcpAgentMessage::ExtMethod(args) = request_from_effect(effect).await
-        else {
-            panic!("expected an ACP interjection");
+        let fuigo_acp_lib::AcpAgentMessage::Prompt(args) = request_from_effect(effect).await else {
+            panic!("expected an ACP prompt");
         };
-        assert_eq!(args.request.method.as_ref(), "fuigo/interject");
-        let params: serde_json::Value = serde_json::from_str(args.request.params.get()).unwrap();
-        assert_eq!(params["text"], "/hooks-trust");
-        assert_eq!(params["content"][0]["_meta"]["sendAsText"], true);
+        let params = serde_json::to_value(&args.request).unwrap();
+        assert_eq!(params["_meta"]["sendNow"], true);
+        assert_eq!(params["prompt"][0]["text"], "/hooks-trust");
+        assert_eq!(params["prompt"][0]["_meta"]["sendAsText"], true);
     }
 
     #[test]
@@ -4953,6 +5219,61 @@ fn cancelled_prompt_response(id: AgentId, cancel_trigger: Option<&str>) -> Actio
     })
 }
 
+#[test]
+fn hook_blocked_prompt_waits_for_an_explicit_resend() {
+    use crate::app::actions::PromptBlockChoice;
+    use crate::app::turn_completion::{CANCELLATION_CATEGORY_KEY, HOOK_DENIED_CATEGORY};
+
+    for reload in [false, true] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        dispatch(Action::SendPrompt("first message".into()), &mut app);
+        let mut meta = acp::Meta::new();
+        meta.insert(
+            CANCELLATION_CATEGORY_KEY.into(),
+            HOOK_DENIED_CATEGORY.into(),
+        );
+        dispatch(
+            Action::TaskComplete(TaskResult::PromptResponse {
+                agent_id: id,
+                result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled).meta(Some(meta))),
+                http_status: None,
+                verdicts: None,
+                prompt_id: None,
+            }),
+            &mut app,
+        );
+        let agent = app.agents.get_mut(&id).unwrap();
+        let row_id = agent.session.pending_prompts.front().unwrap().id;
+        assert!(agent.question_view.is_some());
+
+        let effects = if reload {
+            agent.begin_session_reload(1);
+            assert!(agent.finalize_reload_and_maybe_adopt(1, true, None));
+            dispatch(Action::DrainQueue, &mut app)
+        } else {
+            dispatch(Action::SendPrompt("another message".into()), &mut app)
+        };
+        assert!(effects.is_empty(), "reload={reload}: {effects:?}");
+        let agent = app.agents.get_mut(&id).unwrap();
+        assert_eq!(agent.session.pending_prompts[0].id, row_id);
+        assert!(agent.question_view.take().is_some());
+        let effects = dispatch(
+            Action::PromptBlockAnswered {
+                row_id,
+                choice: PromptBlockChoice::Resend,
+            },
+            &mut app,
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SendPrompt { .. } | Effect::SendPromptBlocks { .. }
+        )));
+        let sent = app.agents[&id].session.in_flight_prompt.as_ref().unwrap();
+        assert!(sent.text.as_str().starts_with("first message"), "{sent:?}");
+    }
+}
+
 /// A `_meta.cancelTrigger: "send_now"` turn end renders no cancel/completed marker.
 #[test]
 fn send_now_cancel_via_wire_meta_pushes_no_cancelled_marker() {
@@ -5341,6 +5662,12 @@ fn send_now_during_active_goal_does_not_arm_expectation() {
     );
     assert_eq!(app.agents[&id].send_now_painted_blocks.len(), 1);
 
+    // The first message has reached the shell; until then the next one waits behind it.
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .send_now_awaiting_confirm
+        .clear();
     let effects = dispatch(
         Action::QueueInterjectShared {
             id: "srv-row-goal".into(),
@@ -5567,9 +5894,11 @@ fn failed_send_now_requeues_payload_and_retires_echo() {
             session_id: acp::SessionId::new("test-session"),
             prompt_id: prompt_id.clone(),
             error: "transport closed".into(),
-            blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
+            http_status: None,
+            verdicts: None,
+            blocks: Some(vec![acp::ContentBlock::Text(acp::TextContent::new(
                 "gets lost on the wire".to_string(),
-            ))],
+            ))]),
         }),
         &mut app,
     );
@@ -7079,7 +7408,9 @@ fn failed_send_now_requeues_image_with_its_chip() {
             session_id: acp::SessionId::new("test-session"),
             prompt_id,
             error: "transport closed".into(),
-            blocks,
+            http_status: None,
+            verdicts: None,
+            blocks: Some(blocks),
         }),
         &mut app,
     );

@@ -3,6 +3,7 @@ use super::*;
 use crate::session::InputAuthority;
 use crate::util::dual_clock::DualClock;
 use fuigo_sampler::retry::StepSends;
+use fuigo_sampling_types::OutputRetries;
 use fuigo_tools::implementations::fuigo_build::LoopFireMode;
 use fuigo_tools::implementations::fuigo_build::task::types::{
     SubagentEvent, SubagentMarkUsageNotAppliedRequest, SubagentWaitPromptDrainedRequest,
@@ -495,20 +496,19 @@ impl SessionActor {
         text_out: &mut String,
         mut images: Vec<acp::ImageContent>,
         is_cursor: bool,
-    ) -> Vec<acp::ImageContent> {
-        for message in crate::session::prompt_parser::drop_read_restricted_images(
+    ) -> (Vec<acp::ImageContent>, Vec<usize>) {
+        let (notices, indices) = crate::session::prompt_parser::drop_read_restricted_images(
             &mut images,
             self.read_gate().await,
             self.tool_context.cwd.as_path(),
         )
-        .await
-        {
+        .await;
+        for message in notices {
             self.send_fuigo_notification(FuigoSessionUpdate::ConfigNotice { message })
                 .await;
         }
         let mut norm_result =
             crate::session::image_normalize::normalize_images(images, is_cursor).await;
-        let user_images = std::mem::take(&mut norm_result.images);
         use crate::extensions::notification::ImageCompressedEntry;
         if !norm_result.compressed.is_empty() {
             text_out.push_str(&crate::session::image_normalize::render_compression_notice(
@@ -550,8 +550,50 @@ impl SessionActor {
             self.send_fuigo_notification(FuigoSessionUpdate::ImageDropped { notes })
                 .await;
         }
-        user_images
+        let indices = norm_result
+            .image_indices
+            .into_iter()
+            .map(|index| indices[index])
+            .collect();
+        (norm_result.images, indices)
     }
+    fn emit_prompt_echo(
+        &self,
+        live: Option<&acp::ContentBlock>,
+        saved: Option<acp::ContentBlock>,
+        meta: &Option<serde_json::Map<String, serde_json::Value>>,
+        echo_mode: UserEchoMode,
+    ) {
+        let notification = |block, notification_meta| {
+            let update = acp::SessionUpdate::UserMessageChunk(
+                acp::ContentChunk::new(block).meta(meta.clone()),
+            );
+            acp::SessionNotification::new(self.session_info.id.clone(), update)
+                .meta(notification_meta)
+        };
+        let mut notification_meta = self.build_notification_meta().as_object().cloned();
+        if let Some(saved) = saved {
+            let _ = self
+                .notifications
+                .persistence_tx
+                .send(PersistenceMsg::Update(
+                    crate::session::storage::SessionUpdate::Acp(Box::new(notification(
+                        saved,
+                        notification_meta.clone(),
+                    ))),
+                ));
+        } else if let Some(meta) = &mut notification_meta {
+            // A reconnect cursor must point to a saved update.
+            meta.remove("eventId");
+        }
+        if echo_mode == UserEchoMode::Broadcast
+            && self.notifications.live_user_message_echo()
+            && let Some(live) = live
+        {
+            self.emit_transient_notification(notification(live.clone(), notification_meta));
+        }
+    }
+
     pub(super) fn persist_host_turn_user_echo(&self, text: &str, origin: &InputOrigin) {
         let text = text.trim();
         if text.is_empty() {
@@ -719,9 +761,11 @@ impl SessionActor {
         {
             // A new prompt starts a fresh monitor, but the opener's wait cap lives as long as the session
             let mut prompt = self.refusal_prompt.lock().unwrap();
-            let wait_capped = prompt.wait_capped;
-            *prompt = fuigo_sampling_types::refusal::PromptSM::new(false);
-            prompt.wait_capped = wait_capped;
+            *prompt = fuigo_sampling_types::refusal::PromptSM {
+                wait_capped: prompt.wait_capped,
+                retry_limit_set: prompt.retry_limit_set,
+                ..fuigo_sampling_types::refusal::PromptSM::new(false)
+            };
         }
         super::sampler_turn::bind_refusal_prompt(
             &self.session_info.id.to_string(),
@@ -1448,7 +1492,11 @@ impl SessionActor {
             // F3 §3.3: the start snapshot runs alongside prompt assembly and the first model call.
             self.shell_snapshot_begin().await;
             let trimmed = text.trim().to_string();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty()
+                || prompt_blocks
+                    .iter()
+                    .any(|block| matches!(block, acp::ContentBlock::Image(_)))
+            {
                 self.chat_state_handle.cache_prompt_text(trimmed);
             }
             // The session's snapshot lock is held for the turn start, from before the first echo until the chat item is
@@ -1457,26 +1505,6 @@ impl SessionActor {
             let snapshot_turn = crate::session::persistence::SnapshotTurn::begin(
                 &self.notifications.persistence_tx,
             );
-            let echo_mode = user_echo_mode(prompt_id, &input_origin);
-            for block in prompt_blocks.iter() {
-                let update = acp::SessionUpdate::UserMessageChunk(
-                    acp::ContentChunk::new(block.clone()).meta(user_chunk_meta.clone()),
-                );
-                let notification_meta = self.build_notification_meta();
-                let notification =
-                    acp::SessionNotification::new(self.session_info.id.clone(), update)
-                        .meta(notification_meta.as_object().cloned());
-                if echo_mode == UserEchoMode::PersistOnly {
-                    let _ = self
-                        .notifications
-                        .persistence_tx
-                        .send(PersistenceMsg::Update(
-                            crate::session::storage::SessionUpdate::Acp(Box::new(notification)),
-                        ));
-                } else {
-                    self.emit_notification_direct(notification).await;
-                }
-            }
             let crate::session::prompt_parser::ParsedPrompt {
                 mut context,
                 query,
@@ -1503,14 +1531,6 @@ impl SessionActor {
                     return Err(err);
                 }
             };
-            let skill_info = self
-                .dispatch_skill_forks(
-                    pending_skills,
-                    &mut input_origin.dispatches,
-                    &mut skill_outcome,
-                )
-                .await
-                .unwrap_or_default();
             // Only text a human typed may name image files for disk recovery: a scheduled, task, subagent or notification
             // text can be model- or tool-influenced.
             let recovered = if crate::extensions::prompt_meta::dictated(&prompt_blocks)
@@ -1545,7 +1565,7 @@ impl SessionActor {
                 self.send_fuigo_notification(FuigoSessionUpdate::ConfigNotice { message })
                     .await;
             }
-            let user_images = self
+            let (user_images, image_indices) = self
                 .normalize_images_with_notices(&mut context, raw_images, is_cursor)
                 .await;
             // A peer body is text only: no inline base64 image extraction.
@@ -1583,6 +1603,51 @@ impl SessionActor {
                 } else {
                     (query, Vec::new())
                 };
+            let echo_mode = user_echo_mode(prompt_id, &input_origin);
+            let mut saved_images = image_indices
+                .into_iter()
+                .zip(&user_images)
+                .filter(|_| !self.is_cursor_harness())
+                .peekable();
+            let mut image_index = 0;
+            let mut saved_echo = false;
+            for block in &prompt_blocks {
+                let saved = if matches!(block, acp::ContentBlock::Image(_)) {
+                    image_index += 1;
+                    saved_images
+                        .next_if(|(index, _)| *index + 1 == image_index)
+                        .map(|(_, image)| acp::ContentBlock::Image(image.clone()))
+                } else {
+                    Some(block.clone())
+                };
+                saved_echo |= saved.is_some();
+                self.emit_prompt_echo(Some(block), saved, &user_chunk_meta, echo_mode);
+            }
+            for image in saved_images.map(|(_, image)| image).chain(&extra_images) {
+                saved_echo = true;
+                self.emit_prompt_echo(
+                    None,
+                    Some(acp::ContentBlock::Image(image.clone())),
+                    &user_chunk_meta,
+                    echo_mode,
+                );
+            }
+            if !saved_echo && image_index > 0 {
+                self.emit_prompt_echo(
+                    None,
+                    Some(acp::ContentBlock::Text(acp::TextContent::new(""))),
+                    &user_chunk_meta,
+                    echo_mode,
+                );
+            }
+            let skill_info = self
+                .dispatch_skill_forks(
+                    pending_skills,
+                    &mut input_origin.dispatches,
+                    &mut skill_outcome,
+                )
+                .await
+                .unwrap_or_default();
             let assembled = crate::session::prompt_parser::ParsedPrompt::assemble_parts_with_skills(
                 &context,
                 &query,
@@ -2698,39 +2763,29 @@ impl SessionActor {
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
         );
-        // Clone the requirement out of the `RefCell` borrow: this function awaits whole turns,
-        // and a `Ref<Agent>` parked across them would make a harness rebuild's `borrow_mut` panic.
-        let completion_req = self.agent.borrow().completion_requirement().cloned();
-        let completion_req = match completion_req {
-            Some(req) => req,
-            None => {
-                return self
-                    .process_conversation_turn(
-                        req_id,
-                        trace_gcs_config,
-                        artifact_tracker.as_ref(),
-                        json_schema,
-                        &mut *salvage,
-                    )
-                    .await;
-            }
+        let mut output_retries = Arc::default();
+        // Release the agent borrow before inference can rebuild it.
+        let recovery = self
+            .agent
+            .borrow()
+            .completion_requirement()
+            .and_then(|req| {
+                req.recovery
+                    .as_ref()
+                    .map(|policy| (req.tool.clone(), req.reminder.clone(), policy.clone()))
+            });
+        let Some((required_tool, recovery_prompt, recovery)) = recovery else {
+            return self
+                .process_conversation_turn(
+                    req_id,
+                    trace_gcs_config,
+                    artifact_tracker.as_ref(),
+                    json_schema,
+                    &mut *salvage,
+                    &mut output_retries,
+                )
+                .await;
         };
-        let recovery = match &completion_req.recovery {
-            Some(r) => r.clone(),
-            None => {
-                return self
-                    .process_conversation_turn(
-                        req_id,
-                        trace_gcs_config,
-                        artifact_tracker.as_ref(),
-                        json_schema,
-                        &mut *salvage,
-                    )
-                    .await;
-            }
-        };
-        let required_tool = completion_req.tool.clone();
-        let recovery_prompt = completion_req.reminder.clone();
         let mut result = self
             .process_conversation_turn(
                 req_id,
@@ -2738,6 +2793,7 @@ impl SessionActor {
                 artifact_tracker.as_ref(),
                 json_schema.clone(),
                 &mut *salvage,
+                &mut output_retries,
             )
             .await;
         let mut attempt = 0u32;
@@ -2772,7 +2828,7 @@ impl SessionActor {
                 }
                 _ => {}
             }
-            if StepSends::exhausted() {
+            if !StepSends::can_resend(&output_retries) {
                 return result;
             }
             attempt += 1;
@@ -2844,6 +2900,7 @@ impl SessionActor {
                     artifact_tracker.as_ref(),
                     None,
                     &mut *salvage,
+                    &mut output_retries,
                 )
                 .await;
         }
@@ -3220,6 +3277,7 @@ impl SessionActor {
         artifact_tracker: Option<&crate::upload::manifest::ArtifactTracker>,
         json_schema: Option<serde_json::Value>,
         salvage: &mut super::length_salvage::LengthSalvage,
+        output_retries: &mut Arc<OutputRetries>,
     ) -> Result<TurnOutcome, acp::Error> {
         let execution = crate::session::execution_state::Execution::for_prompt(
             &self.session_info.id.to_string(),
@@ -3521,15 +3579,22 @@ impl SessionActor {
             } else {
                 None
             };
-            if let Some(attempt) = trigger
-                && let Err(e) = self.run_auto_compaction(attempt, false).await
-            {
-                tracing::error!(error = %crate::sampling::error::acp_error_text(&e), "Pre-sampling auto-compaction failed");
-                if self.is_terminal_prompt_refusal(&e) {
-                    return Err(e);
+            if let Some(attempt) = trigger {
+                if let Err(e) = self.run_auto_compaction(attempt, false).await {
+                    tracing::error!(
+                        error = %crate::sampling::error::acp_error_text(&e),
+                        "Pre-sampling auto-compaction failed"
+                    );
+                    if self.is_terminal_prompt_refusal(&e) {
+                        return Err(e);
+                    }
+                    if Self::is_auth_compact_error(&e) {
+                        return Err(self.surface_compact_auth_failure(e).await);
+                    }
                 }
-                if Self::is_auth_compact_error(&e) {
-                    return Err(self.surface_compact_auth_failure(e).await);
+                // This path samples without looping back through the normal interjection drain.
+                if let Err(stop) = self.drain_turn_interjections(false).await {
+                    return Ok(stop);
                 }
             }
             self.hook_agent_context_fits().await?;
@@ -3868,6 +3933,9 @@ impl SessionActor {
                 openai_responses.then_some(fuigo_sampling_types::TextVerbosity::Low);
             // A reasoning summary is display-only: a non-interactive attachment (`fuigo -p`, SDK) never shows it
             request.suppress_reasoning_summary = self.attach_non_interactive.get();
+            request.extended_overload_window = !self.attach_non_interactive.get()
+                && !self.startup_hints.is_subagent
+                && !self.refusal_prompt.lock().unwrap().retry_limit_set;
             if request.x_fuigo_deployment_id.is_none() {
                 request.x_fuigo_deployment_id = crate::managed_config::resolve_deployment_id(
                     crate::managed_config::resolve_deployment_key().as_deref(),
@@ -3914,6 +3982,11 @@ impl SessionActor {
                 let state = execution.snapshot().await.map_err(|_| {
                     crate::acp_error::session_storage("Execution token state unavailable")
                 })?;
+                request.extended_overload_window &= state.max_calls == u64::MAX
+                    && state.deadline_ms.is_none()
+                    && state.max_tool_rounds.is_none()
+                    && state.limits.total.is_none()
+                    && state.limits.output.is_none();
                 if let Some(limit) = state.limits.output {
                     let remaining = u32::try_from(limit.saturating_sub(state.output_tokens))
                         .unwrap_or(u32::MAX);
@@ -3976,6 +4049,7 @@ impl SessionActor {
                         episode_start: self.transient_episode_start.get(),
                         enabled: transient_retry_enabled,
                         sends_used: model_call_sends,
+                        output_retries: Arc::clone(output_retries),
                         send_cap,
                         first_send_at: Some(
                             *call_first_send_at.get_or_insert_with(tokio::time::Instant::now),
@@ -4071,6 +4145,7 @@ impl SessionActor {
                     status_code,
                     upstream,
                     sends,
+                    delay,
                 }) => {
                     model_call_sends = sends;
                     // A reply that showed output was no wait: the next request has its own window.
@@ -4082,9 +4157,6 @@ impl SessionActor {
                     if matches!(kind, fuigo_sampler::SamplingErrorKind::Api) {
                         auth_retry_schedule.reset_incident_keeping_park();
                     }
-                    let delay = fuigo_sampler::jitter_backoff(transient_backoff_delay(
-                        transient_retry_attempts,
-                    ));
                     transient_retry_attempts += 1;
                     let prompt_total = self.transient_retries_prompt_total.get() + 1;
                     self.transient_retries_prompt_total.set(prompt_total);
@@ -4092,8 +4164,11 @@ impl SessionActor {
                         self.transient_episode_start
                             .set(Some(tokio::time::Instant::now()));
                     }
-                    let display_max =
+                    let mut display_max =
                         transient_display_ceiling(transient_retry_attempts, prompt_total);
+                    if let Some(left) = output_retries.remaining() {
+                        display_max = display_max.min(transient_retry_attempts + left - 1);
+                    }
                     fuigo_telemetry::unified_log::warn(
                         "shell.turn.transient_retry_backoff",
                         Some(self.session_info.id.0.as_ref()),
@@ -4292,8 +4367,6 @@ impl SessionActor {
             };
             auth_retry_schedule.reset_on_success();
             transient_retry_attempts = 0;
-            model_call_sends = 0;
-            call_first_send_at = None;
             self.transient_episode_start.set(None);
             let model_elapsed_ms = model_timer.elapsed().as_millis() as u64;
             let usage = response.usage.as_ref();
@@ -4480,7 +4553,8 @@ impl SessionActor {
                 ));
             }
             let over_cap = self.media_gen_over_cap(&tool_calls);
-            if !StepSends::exhausted()
+            if StepSends::can_resend(output_retries)
+                && response.stop_reason != Some(fuigo_sampling_types::StopReason::ContentFilter)
                 && fuigo_tools::media_gen_limits::should_resample_egregious(
                     &over_cap,
                     media_gen_resamples,
@@ -4523,6 +4597,7 @@ impl SessionActor {
                 ))
                 .await;
                 self.push_system_reminder(&reminder);
+                model_call_sends = latency.attempts;
                 continue;
             }
             metrics_drop_guard.record_model_response(tool_calls.len());
@@ -4572,7 +4647,9 @@ impl SessionActor {
             let usage_reported = response.usage.is_some();
             self.record_response_items(response.items, usage_reported)
                 .await;
-            // P188: the response is history now; its streamed output is accepted, never discarded
+            *output_retries = Arc::default();
+            model_call_sends = 0;
+            call_first_send_at = None;
             self.unaccepted_output.accept();
             if let Some(text) = fallback_text {
                 tracing::warn!(

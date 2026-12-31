@@ -82,6 +82,7 @@ fn is_vendor_default_skill(path: &str, name: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct SkillWalk {
     root: Option<fuigo_dirs::contained::PinnedRoot>,
+    ignored: Vec<PathBuf>,
     visited: HashSet<PathBuf>,
     /// Canonical SKILL.md files already returned by the current walk: a self-link (`skills/a/self -> skills/a`)
     /// reaches the same file under a second path, which must not become a second skill.
@@ -112,6 +113,12 @@ impl SkillWalk {
         }
     }
 
+    /// An ignored link must not claim its target in the visited or file sets.
+    pub fn with_ignored_paths(mut self, paths: &[PathBuf]) -> Self {
+        self.ignored = paths.to_vec();
+        self
+    }
+
     /// Entries skipped because they resolve outside the root.
     pub fn skipped(&self) -> usize {
         self.skipped
@@ -135,27 +142,34 @@ impl SkillWalk {
         self.files.insert(canonical)
     }
 
-    /// Whether the walk may read `path`. Always true when following links. Contained: true only when the path
-    /// canonicalizes under the root; an outside path is logged and counted, a path that cannot be resolved (vanished,
-    /// dangling link) is skipped quietly as there is nothing to load.
+    /// Only escapes from a contained root count as skipped links.
     pub fn admit(&mut self, path: &Path) -> bool {
-        let Some(root) = &self.root else {
-            return true;
-        };
-        match dunce::canonicalize(path) {
-            Ok(canonical) if canonical.starts_with(root.path()) => true,
-            Ok(canonical) => {
-                tracing::debug!(
-                    path = %path.display(),
-                    target = %canonical.display(),
-                    root = %root.path().display(),
-                    "skill/command path links outside its plugin or project folder; skipping"
-                );
-                self.skipped += 1;
-                false
+        if self.ignored.is_empty() {
+            if self.root.is_none() {
+                return true;
             }
-            Err(_) => false,
+        } else {
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            if self.ignored.iter().any(|p| absolute.starts_with(p)) {
+                return false;
+            }
         }
+        let Ok(canonical) = dunce::canonicalize(path) else {
+            return self.root.is_none();
+        };
+        if let Some(root) = &self.root
+            && !canonical.starts_with(root.path())
+        {
+            tracing::debug!(
+                path = %path.display(),
+                target = %canonical.display(),
+                root = %root.path().display(),
+                "skill/command path links outside its plugin or project folder; skipping"
+            );
+            self.skipped += 1;
+            return false;
+        }
+        !self.ignored.iter().any(|p| canonical.starts_with(p))
     }
 
     /// First visit of this directory (by canonical path) in the current walk.

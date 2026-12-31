@@ -172,7 +172,7 @@ use super::compaction_config;
 use super::memory_state;
 use super::telemetry;
 #[path = "acp_session_impl/prompt_build.rs"]
-mod prompt_build;
+pub(super) mod prompt_build;
 use prompt_build::*;
 #[path = "acp_session_impl/withheld_instructions.rs"]
 mod withheld_instructions;
@@ -411,10 +411,7 @@ pub(crate) struct State {
     /// When true, notifications are buffered but not drained until genuine user re-engagement.
     /// Set by an interactive stop, cleared by a user prompt.
     pub(crate) notifications_suppressed: bool,
-    /// A `UserPromptSubmit` hook blocked the previous prompt.
-    /// The promoter must not auto-start the next queued row, so follow-ups never run as if the blocked prompt had succeeded.
-    /// Released on user re-engagement (new prompt intake, send-now, or a queue mutation that actually changed the queue).
-    /// All transitions go through [`State::arm_hook_block_hold`] / [`State::take_hook_block_hold`]; read via [`State::hook_block_held`].
+    /// Hold queued work until the user re-engages after a blocked prompt or a stopped compaction.
     pub(crate) hook_block_hold: HookBlockHold,
     /// Active prompt is still rewindable until the first outbound prompt-scoped event is emitted.
     /// Set at promote, cleared at first output or by the rewind pop itself.
@@ -428,18 +425,19 @@ pub(crate) struct State {
     /// The cap is therefore per-(session, model): switching models is a deliberate user action that resets expectations.
     pub(crate) nudges_used_this_session: u32,
 }
-/// Queue hold after a prompt-gate block; see [`State::hook_block_hold`].
+/// Why the next queued prompt cannot start automatically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum HookBlockHold {
     #[default]
     Ready,
     Held,
+    Stopped,
 }
 impl State {
     pub(crate) fn arm_hook_block_hold(&mut self) {
         self.hook_block_hold = HookBlockHold::Held;
     }
-    /// Clear the hold; returns whether it was held (callers log the release).
+    /// Clear either hold, reporting only hook releases to hook telemetry.
     pub(crate) fn take_hook_block_hold(&mut self) -> bool {
         std::mem::take(&mut self.hook_block_hold) == HookBlockHold::Held
     }

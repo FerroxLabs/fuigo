@@ -2136,121 +2136,103 @@ fn make_orphan_with_typed_input(app: &mut AppView, id: AgentId, queued: &str, co
     a.session.enqueue_prompt(queued.to_string());
     a.prompt.set_text(composer);
 }
-/// A failed `session/new` from the welcome screen hands the typed text back to the welcome prompt.
 #[test]
-fn session_failed_orphan_returns_typed_text_to_welcome_prompt() {
-    let mut app = test_app_with_agent();
-    make_orphan_with_typed_input(&mut app, AgentId(0), "ship the fix", "and add tests");
-    dispatch(
-        Action::TaskComplete(TaskResult::SessionFailed {
-            agent_id: AgentId(0),
-            error: "auth error".to_string(),
-        }),
-        &mut app,
-    );
-    assert!(matches!(app.active_view, ActiveView::Welcome));
-    let text = app.welcome_prompt.text().to_string();
-    assert!(
-        text.contains("ship the fix"),
-        "queued prompt lost: {text:?}"
-    );
-    assert!(
-        text.contains("and add tests"),
-        "composer text lost: {text:?}"
-    );
+fn failed_creation_keeps_queued_input_separate_from_the_draft() {
+    for worktree in [false, true] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        make_orphan_with_typed_input(&mut app, id, "ship the fix", "and add tests");
+        let failure = if worktree {
+            TaskResult::WorktreeSessionFailed {
+                agent_id: id,
+                error: "auth error".into(),
+            }
+        } else {
+            TaskResult::SessionFailed {
+                agent_id: id,
+                error: "auth error".into(),
+            }
+        };
+        let effects = dispatch(Action::TaskComplete(failure), &mut app);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(matches!(app.active_view, ActiveView::Agent(active) if active == id));
+        let agent = &app.agents[&id];
+        assert!(agent.load_failed);
+        assert_eq!(agent.session.pending_prompts.len(), 1);
+        assert_eq!(
+            agent.session.pending_prompts[0].text.as_str(),
+            "ship the fix"
+        );
+        assert_eq!(agent.prompt.text(), "and add tests");
+    }
 }
-/// A failed worktree create returns the typed text too.
+
 #[test]
-fn worktree_session_failed_orphan_returns_typed_text_to_welcome_prompt() {
-    let mut app = test_app_with_agent();
-    make_orphan_with_typed_input(&mut app, AgentId(0), "ship the fix", "and add tests");
-    dispatch(
-        Action::TaskComplete(TaskResult::WorktreeSessionFailed {
-            agent_id: AgentId(0),
-            error: "auth error".to_string(),
-        }),
-        &mut app,
-    );
-    assert!(matches!(app.active_view, ActiveView::Welcome));
-    let text = app.welcome_prompt.text().to_string();
-    assert!(
-        text.contains("ship the fix"),
-        "queued prompt lost: {text:?}"
-    );
-    assert!(
-        text.contains("and add tests"),
-        "composer text lost: {text:?}"
-    );
-}
-/// A dashboard dispatch that fails while other sessions exist hands the text back to the dashboard input.
-#[test]
-fn session_failed_orphan_returns_typed_text_to_dashboard_dispatch() {
+fn failed_dashboard_creation_keeps_its_input_in_the_failed_tab() {
     let mut app = test_app_with_two_agents();
     ensure_dashboard_state(&mut app);
     app.active_view = ActiveView::AgentDashboard;
-    make_orphan_with_typed_input(&mut app, AgentId(1), "ship the fix", "");
+    let id = AgentId(1);
+    make_orphan_with_typed_input(&mut app, id, "ship the fix", "");
     dispatch(
         Action::TaskComplete(TaskResult::SessionFailed {
-            agent_id: AgentId(1),
-            error: "auth error".to_string(),
+            agent_id: id,
+            error: "auth error".into(),
         }),
         &mut app,
     );
-    assert!(!app.agents.contains_key(&AgentId(1)));
     assert!(matches!(app.active_view, ActiveView::AgentDashboard));
-    let text = app.dashboard.as_ref().unwrap().dispatch.text().to_string();
-    assert!(
-        text.contains("ship the fix"),
-        "queued prompt lost: {text:?}"
-    );
+    let agent = &app.agents[&id];
+    assert!(agent.load_failed);
+    assert_eq!(agent.prompt.text(), "ship the fix");
+    assert!(agent.session.pending_prompts.is_empty());
+    assert_eq!(app.dashboard.as_ref().unwrap().dispatch.text(), "");
 }
-/// A failed worktree create lands the user on the surviving session (the handler always switches there), so the text goes to its composer.
+
 #[test]
-fn worktree_session_failed_orphan_returns_typed_text_to_the_session_the_user_lands_on() {
+fn failed_worktree_creation_keeps_its_input_in_the_failed_tab() {
     let mut app = test_app_with_two_agents();
     ensure_dashboard_state(&mut app);
     app.active_view = ActiveView::AgentDashboard;
-    make_orphan_with_typed_input(&mut app, AgentId(1), "ship the fix", "");
+    let id = AgentId(1);
+    make_orphan_with_typed_input(&mut app, id, "ship the fix", "");
     dispatch(
         Action::TaskComplete(TaskResult::WorktreeSessionFailed {
-            agent_id: AgentId(1),
-            error: "auth error".to_string(),
+            agent_id: id,
+            error: "auth error".into(),
         }),
         &mut app,
     );
-    assert!(!app.agents.contains_key(&AgentId(1)));
-    let ActiveView::Agent(landed) = app.active_view else {
-        panic!("expected the user to land on the surviving session");
-    };
-    let text = app.agents[&landed].prompt.text().to_string();
-    assert!(
-        text.contains("ship the fix"),
-        "queued prompt lost: {text:?}"
-    );
+    assert!(matches!(app.active_view, ActiveView::AgentDashboard));
+    let agent = &app.agents[&id];
+    assert!(agent.load_failed);
+    assert_eq!(agent.prompt.text(), "ship the fix");
+    assert!(agent.session.pending_prompts.is_empty());
+    assert_eq!(app.agents[&AgentId(0)].prompt.text(), "");
 }
-/// When the user falls back onto a surviving session, the text lands in that session's composer.
+
 #[test]
-fn session_failed_orphan_returns_typed_text_to_surviving_agent() {
+fn failed_creation_keeps_its_draft_separate_from_a_surviving_tab() {
     let mut app = test_app_with_two_agents();
-    switch_to_agent(&mut app, AgentId(1), SwitchCause::New);
-    make_orphan_with_typed_input(&mut app, AgentId(1), "ship the fix", "and add tests");
+    let id = AgentId(1);
+    switch_to_agent(&mut app, id, SwitchCause::New);
+    make_orphan_with_typed_input(&mut app, id, "ship the fix", "and add tests");
     dispatch(
         Action::TaskComplete(TaskResult::SessionFailed {
-            agent_id: AgentId(1),
-            error: "auth error".to_string(),
+            agent_id: id,
+            error: "auth error".into(),
         }),
         &mut app,
     );
-    assert!(matches!(app.active_view, ActiveView::Agent(AgentId(0))));
-    let text = app.agents[&AgentId(0)].prompt.text().to_string();
-    assert!(
-        text.contains("ship the fix"),
-        "queued prompt lost: {text:?}"
+    assert!(matches!(app.active_view, ActiveView::Agent(active) if active == id));
+    let agent = &app.agents[&id];
+    assert!(agent.load_failed);
+    assert_eq!(
+        agent.session.pending_prompts[0].text.as_str(),
+        "ship the fix"
     );
-    assert!(
-        text.contains("and add tests"),
-        "composer text lost: {text:?}"
-    );
+    assert_eq!(agent.prompt.text(), "and add tests");
+    assert_eq!(app.agents[&AgentId(0)].prompt.text(), "");
 }
 /// Last-session orphan failure clears overlay attach when returning to Welcome.
 #[test]

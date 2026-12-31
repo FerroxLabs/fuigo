@@ -19,7 +19,7 @@ fn post_gate_pass_spends_at_most_one_settings_budget() {
         cfg.remote_settings.is_none(),
         "an absent prefetch result is the state under test"
     );
-    apply_post_gate_settings(&mut cfg, StartupPrefetch::ClientSupplied);
+    let _ = apply_post_gate_settings(&mut cfg, StartupPrefetch::ClientSupplied);
     assert_eq!(
         PREFETCH_RUNS.with(std::cell::Cell::get),
         runs_before + 1,
@@ -27,7 +27,7 @@ fn post_gate_pass_spends_at_most_one_settings_budget() {
     );
 
     let mut cfg = AgentConfig::default();
-    apply_post_gate_settings(&mut cfg, StartupPrefetch::Ran);
+    let _ = apply_post_gate_settings(&mut cfg, StartupPrefetch::Ran);
     assert_eq!(
         PREFETCH_RUNS.with(std::cell::Cell::get),
         runs_before + 1,

@@ -218,11 +218,25 @@ impl AgentView {
         self.sticky_toast = msg.map(|m| crate::glyphs::sanitize_toast_message(m).into_owned());
     }
 
-    /// Release the hook-block queue hold (see `hook_block_hold`).
-    /// Also drops the blocked-prompt context: with the hold gone there is no card left to reopen.
     pub(in crate::app) fn release_hook_block_hold(&mut self) {
-        self.session.hook_block_hold = false;
-        self.session.blocked_prompt = None;
+        // Only an explicit action on a blocked row clears its hold.
+        self.session.hook_block_hold = self
+            .session
+            .pending_prompts
+            .iter()
+            .any(|row| row.hook_block.is_some());
+    }
+
+    pub(in crate::app) fn resolve_queued_hook_block(&mut self, id: u64) {
+        if let Some(row) = self
+            .session
+            .pending_prompts
+            .iter_mut()
+            .find(|row| row.id == id)
+        {
+            row.hook_block = None;
+        }
+        self.release_hook_block_hold();
     }
 
     /// Propagate sticky status to this view and every nested subagent view.

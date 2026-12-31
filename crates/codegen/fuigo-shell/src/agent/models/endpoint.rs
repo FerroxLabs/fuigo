@@ -7,10 +7,12 @@ pub(crate) type ModelsFetchFuture =
 /// What one `/v1/models` fetch came to. The refresh code treats a 401 differently from every other failure.
 pub(crate) enum ModelsFetchOutcome {
     Fetched(IndexMap<String, ModelEntry>),
-    /// A fresh on-disk catalog answered; no request was sent, so this neither clears nor extends a 401 wait.
-    Cached(IndexMap<String, ModelEntry>),
+    Deferred(Arc<ModelsCacheWrite>),
+    TimedOut,
+    /// A fresh cached catalog answered; no request was sent, so this neither clears nor extends a 401 wait.
+    Cached(ModelsCache),
     /// A conditional GET answered 304: the cached catalog (these rows) still holds.
-    NotModified(IndexMap<String, ModelEntry>),
+    NotModified(ModelsCache),
     /// The server answered 401: the key or sign-in in use was rejected. (A 403 is `Unavailable`, as before.)
     AuthRejected,
     Unavailable,
@@ -38,9 +40,10 @@ pub(crate) trait ModelsEndpoint: Send + Sync {
     ) -> ModelsOutcomeFuture {
         let fut = self.fetch_models(endpoints, auth, fetch_auth);
         Box::pin(async move {
-            match fut.await {
-                Some(models) => ModelsFetchOutcome::Fetched(models),
-                None => ModelsFetchOutcome::Unavailable,
+            match tokio::time::timeout(crate::http::STARTUP_FETCH_TIMEOUT, fut).await {
+                Ok(Some(models)) => ModelsFetchOutcome::Fetched(models),
+                Ok(None) => ModelsFetchOutcome::Unavailable,
+                Err(_) => ModelsFetchOutcome::TimedOut,
             }
         })
     }
@@ -76,13 +79,7 @@ impl ModelsEndpoint for HttpModelsEndpoint {
         auth: Option<FuigoAuth>,
         fetch_auth: ModelFetchAuth,
     ) -> ModelsOutcomeFuture {
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                prefetch_models_outcome_blocking(&endpoints, auth.as_ref(), fetch_auth)
-            })
-            .await
-            .unwrap_or(ModelsFetchOutcome::Unavailable)
-        })
+        http_models_outcome(endpoints, auth, fetch_auth, false)
     }
 
     fn revalidate_models_outcome(
@@ -91,14 +88,30 @@ impl ModelsEndpoint for HttpModelsEndpoint {
         auth: Option<FuigoAuth>,
         fetch_auth: ModelFetchAuth,
     ) -> ModelsOutcomeFuture {
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                revalidate_models_outcome_blocking(&endpoints, auth.as_ref(), fetch_auth)
-            })
-            .await
-            .unwrap_or(ModelsFetchOutcome::Unavailable)
-        })
+        http_models_outcome(endpoints, auth, fetch_auth, true)
     }
+}
+
+fn http_models_outcome(
+    endpoints: config::EndpointsConfig,
+    auth: Option<FuigoAuth>,
+    fetch_auth: ModelFetchAuth,
+    revalidate: bool,
+) -> ModelsOutcomeFuture {
+    // The blocking client bounds the HTTP request independently of pool and lock contention.
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || {
+            fetch_models_uncommitted(
+                &endpoints,
+                auth.as_ref(),
+                fetch_auth,
+                crate::util::config::resolve_remote_fetch_enabled(),
+                revalidate,
+            )
+        })
+        .await
+        .unwrap_or(ModelsFetchOutcome::Unavailable)
+    })
 }
 
 pub(crate) async fn fetch_models_async(

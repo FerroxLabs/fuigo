@@ -73,6 +73,7 @@ pub(crate) struct AsyncCompactionCache {
 pub(crate) struct CompactCancelGate {
     token: RefCell<tokio_util::sync::CancellationToken>,
     holders: AtomicUsize,
+    foreground_auto: Cell<usize>,
     /// Bumped by [`Self::abandon`]: scopes of an older generation no longer count as holders.
     generation: Cell<u64>,
 }
@@ -81,11 +82,16 @@ pub(crate) struct CompactCancelGate {
 pub(crate) struct CompactCancelScope<'a> {
     gate: &'a CompactCancelGate,
     generation: u64,
+    foreground_auto: bool,
 }
 
 impl Drop for CompactCancelScope<'_> {
     fn drop(&mut self) {
         if self.generation == self.gate.generation.get() {
+            if self.foreground_auto {
+                let count = &self.gate.foreground_auto;
+                count.set(count.get() - 1);
+            }
             self.gate.end();
         }
     }
@@ -107,8 +113,22 @@ impl CompactCancelGate {
         let scope = CompactCancelScope {
             gate: self,
             generation: self.generation.get(),
+            foreground_auto: false,
         };
         (token, scope)
+    }
+
+    pub(crate) fn enter_auto(&self, idle: bool) -> CompactCancelScope<'_> {
+        let (_, mut scope) = self.enter();
+        if !idle {
+            self.foreground_auto.set(self.foreground_auto.get() + 1);
+            scope.foreground_auto = true;
+        }
+        scope
+    }
+
+    pub(crate) fn foreground_auto_active(&self) -> bool {
+        self.foreground_auto.get() > 0
     }
 
     fn end(&self) {
@@ -135,6 +155,7 @@ impl CompactCancelGate {
     pub(crate) fn abandon(&self) {
         self.token.borrow().cancel();
         self.generation.set(self.generation.get().wrapping_add(1));
+        self.foreground_auto.set(0);
         self.holders.store(0, Ordering::Release);
     }
 }

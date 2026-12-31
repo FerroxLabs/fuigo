@@ -214,6 +214,9 @@ impl SessionActor {
             return;
         }
 
+        if state.hook_block_hold == HookBlockHold::Stopped {
+            return;
+        }
         if state.hook_block_held() {
             fuigo_telemetry::unified_log::debug(
                 "shell.prompt.start_blocked",

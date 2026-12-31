@@ -397,22 +397,18 @@ impl acp::Agent for MvpAgent {
             .unwrap_or(None);
         tracing::info!(?buffering_settings, "Buffering settings from init");
         *self.buffering_settings.borrow_mut() = buffering_settings;
-        let declared = |value: bool| {
-            [
-                arguments.meta.as_ref(),
-                arguments.client_capabilities.meta.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|m| {
-                m.get(crate::session::POST_TURN_DISPLAY_CAPABILITY)
-                    .and_then(|v| v.as_bool())
-                    == Some(value)
-            })
-        };
-        // A client that says nothing is taken as clients were before the capability existed: it displays them.
-        // Only an explicit `false` opts out.
-        let displays_post_turn = declared(true) || !declared(false);
+        // Each of these calls sends the whole conversation, so a client that does not ask for the result does not pay for it.
+        let displays_post_turn = [
+            arguments.meta.as_ref(),
+            arguments.client_capabilities.meta.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|m| {
+            m.get(crate::session::POST_TURN_DISPLAY_CAPABILITY)
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        });
         let connection = super::session_setup::leader_connection_id(arguments.meta.as_ref());
         let on_demand = arguments.meta.as_ref()
             .and_then(|m| m.get(crate::session::user_echo::SUMMARY_VIEWS))
@@ -1806,6 +1802,40 @@ impl acp::Agent for MvpAgent {
                 crate::sampling::error::session_unavailable_error("session failed to respond")
             })?;
         await_turn_span.close();
+        if let Ok(turn) = &stop_result
+            && (matches!(
+                turn.completion_kind,
+                crate::session::commands::PromptCompletionKind::RemovedFromQueue
+            ) || matches!(
+                &turn.completion_kind,
+                crate::session::commands::PromptCompletionKind::Cancelled { context: Some(ctx), .. }
+                    if ctx.reason.as_deref() == Some(crate::session::prompt_queue::STOPPED_PROMPT_KIND)
+            ))
+        {
+            return Ok(
+                acp::PromptResponse::new(acp::StopReason::Cancelled).meta(
+                    build_prompt_response_meta(PromptResponseMetaArgs {
+                        left_out: turn.left_out.clone(),
+                        session_id: arguments.session_id.0.as_ref(),
+                        prompt_id: &prompt_id,
+                        total_tokens: 0,
+                        model_id: &model,
+                        last_turn_usage: None,
+                        last_attempt_usage: None,
+                        prompt_usage: None,
+                        cancellation_category: None,
+                        cancellation_context: turn.completion_kind.cancellation_context_meta(),
+                        cancel_trigger: None,
+                        structured_output: None,
+                        tool_overrides: turn.tool_overrides.clone(),
+                        project_trusted: None,
+                    })
+                    .as_object()
+                    .cloned(),
+                ),
+            );
+        }
+
         let finalize_span = region!("prompt.finalize", Parent::Inherit);
         let turn_usage_span = region!("finalize.turn_usage", Parent::Explicit(finalize_span.span()));
         let last_turn_usage_for_meta = handle
@@ -1825,37 +1855,6 @@ impl acp::Agent for MvpAgent {
             .as_ref()
             .ok()
             .and_then(|ok| ok.tool_overrides.clone());
-        if matches!(
-            stop_result,
-            Ok(crate::session::commands::PromptTurnOk {
-                completion_kind: crate::session::commands::PromptCompletionKind::RemovedFromQueue,
-                ..
-            })
-        ) {
-            return Ok(
-                acp::PromptResponse::new(acp::StopReason::Cancelled)
-                    .meta(
-                        build_prompt_response_meta(PromptResponseMetaArgs {
-                            left_out: left_out.clone(),
-                                session_id: &arguments.session_id.to_string(),
-                                prompt_id: &prompt_id,
-                                total_tokens: 0,
-                                model_id: &model,
-                                last_turn_usage: None,
-                                last_attempt_usage: None,
-                                prompt_usage: None,
-                                cancellation_category: None,
-                                cancellation_context: None,
-                                cancel_trigger: None,
-                                structured_output: None,
-                                tool_overrides: applied_tool_overrides.clone(),
-                                project_trusted: None,
-                            })
-                            .as_object()
-                            .cloned(),
-                    ),
-            );
-        }
         let cancel_trigger: Option<String> = stop_result
             .as_ref()
             .ok()

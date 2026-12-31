@@ -2370,6 +2370,9 @@ pub enum Effect {
         id: String,
         expected_version: u64,
     },
+    ResumeStoppedQueue {
+        session_id: acp::SessionId,
+    },
     /// Reorder server-owned queued prompts: fire-and-forget `fuigo/queue/reorder`.
     QueueReorder {
         session_id: acp::SessionId,
@@ -3384,16 +3387,15 @@ pub enum TaskResult {
         /// `None` for synthetic/test constructions that don't need gating.
         prompt_id: Option<String>,
     },
-    /// A send-now `session/prompt` RPC failed at the transport/RPC layer; the prompt never reached the shell's queue.
-    /// Carries the payload so dispatch can requeue it locally.
-    /// The producer already consumed the composer/queue row, so dropping it would silently lose the message.
-    /// That is the same contract the removed `InterjectFailed` requeue had.
+    /// The payload is returned only when the prompt can be safely requeued.
     SendPromptNowFailed {
         agent_id: AgentId,
         session_id: acp::SessionId,
         prompt_id: String,
         error: String,
-        blocks: Vec<acp::ContentBlock>,
+        http_status: Option<u16>,
+        verdicts: Option<fuigo_shell::sampling::error_verdicts::ErrorVerdicts>,
+        blocks: Option<Vec<acp::ContentBlock>>,
     },
     SchedulerControlComplete {
         agent_id: AgentId,

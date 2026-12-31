@@ -450,7 +450,17 @@ impl ModelsEndpoint for RejectThenCached {
             if n == 0 {
                 ModelsFetchOutcome::AuthRejected
             } else {
-                ModelsFetchOutcome::Cached(IndexMap::new())
+                ModelsFetchOutcome::Cached(ModelsCache {
+                    fetched_at: Utc::now(),
+                    list_fetched_at: None,
+                    fuigo_version: None,
+                    auth_method: None,
+                    identity: None,
+                    origin: None,
+                    etag: None,
+                    last_modified: None,
+                    models: IndexMap::new(),
+                })
             }
         })
     }

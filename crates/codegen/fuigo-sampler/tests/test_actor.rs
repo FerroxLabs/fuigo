@@ -1635,6 +1635,95 @@ async fn responses_confident_doom_loop_signal_resamples_once() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn empty_completion_after_streamed_text_limits_later_resends() {
+    use fuigo_test_support::{MockInferenceServer, ScriptedResponse};
+
+    let server = MockInferenceServer::start().await.unwrap();
+    let path = "/v1/responses";
+    let mut events = sse::responses_api_script_exact("partial answer", "test-model");
+    let [.., completed, _] = events.as_mut_slice() else {
+        panic!("expected completion and stream terminator");
+    };
+    let mut payload: serde_json::Value = serde_json::from_str(&completed.data).unwrap();
+    payload["response"]["output"] = json!([]);
+    completed.data = payload.to_string();
+    server.enqueue_response(path, ScriptedResponse::sse(events));
+    for _ in 0..2 {
+        server.enqueue_response(
+            path,
+            ScriptedResponse::json(
+                503,
+                json!({"error": {"message": "temporarily unavailable"}}),
+            ),
+        );
+    }
+    server.enqueue_response(
+        path,
+        ScriptedResponse::sse(sse::responses_api_script_exact("extra", "test-model")),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut config = responses_config(server.url(), None);
+    config.max_retries = Some(8);
+    let handle = SamplerActor::spawn(config, RetryPolicy::default(), tx);
+    handle.submit(RequestId::from("partial-answer"), user_request("hi"));
+
+    let events = drain_until_terminal(&mut rx, Duration::from_secs(30)).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SamplingEvent::ChannelToken {
+            channel: SamplingChannel::Text,
+            text,
+            ..
+        } if text == "partial "
+    )));
+    assert_eq!(server.request_count_for(path), 3);
+    assert_eq!(retrying_events(&events).len(), 2);
+    assert!(matches!(events.last(), Some(SamplingEvent::Failed { .. })));
+}
+
+#[tokio::test(start_paused = true)]
+async fn doom_loop_recovery_ends_at_the_broken_answer_limit() {
+    use fuigo_test_support::{MockInferenceServer, ScriptedResponse};
+
+    let server = MockInferenceServer::start().await.unwrap();
+    for text in ["first partial", "second partial"] {
+        let mut events = sse::responses_api_script_exact(text, "test-model");
+        events.truncate(events.len() - 2);
+        server.enqueue_response("/v1/responses", ScriptedResponse::sse(events));
+    }
+    server.enqueue_response(
+        "/v1/responses",
+        ScriptedResponse::sse(sse::responses_api_doom_loop_terminal_only_events(
+            &["tail_repetition:8@thinking"],
+            "repeated thought",
+            "looping answer",
+            "test-model",
+        )),
+    );
+    server.enqueue_response(
+        "/v1/responses",
+        ScriptedResponse::sse(sse::responses_api_script_exact("extra", "test-model")),
+    );
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut config = responses_config(server.url(), Some(DoomLoopRecoveryPolicy::default()));
+    config.max_retries = Some(8);
+    let handle = SamplerActor::spawn(config, RetryPolicy::default(), event_tx);
+
+    let collected = handle
+        .submit_and_collect_with_metadata(RequestId::from("loop"), user_request("hi"))
+        .await;
+
+    assert_eq!(server.request_count_for("/v1/responses"), 3);
+    assert!(matches!(
+        collected.result,
+        Err(fuigo_sampling_types::SamplingError::DoomLoopDetected { .. })
+    ));
+    assert!(collected.doom_loop_recovery_attempts.is_empty());
+    let events = drain_until_terminal(&mut event_rx, Duration::from_secs(1)).await;
+    assert_eq!(retrying_events(&events).len(), 2);
+}
+
 /// A caller that opted into `retry_only_before_output` cannot retract text it already received.
 /// So a doomed turn that streamed output fails instead of resampling over the delivered prefix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

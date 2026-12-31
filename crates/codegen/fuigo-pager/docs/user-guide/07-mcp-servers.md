@@ -96,14 +96,14 @@ the version that is already running. A shared process never changes once it
 has started. When its definition changes, Fuigo stops sending it new calls;
 calls already running can finish. A changed credential takes effect the next
 time a session prepares the server: the running process then stops taking new
-calls the same way. If the process exits or stops reading its input, calls
-that were still running fail once with an unknown outcome and are never sent
-again. After either, each session starts or joins a new process only after its
-own approval and checks pass; with `mcp_auto_restart = false` a server that
-exited stays down, as a private one does. If a shared process cannot be
-started or listed, the session starts its own private process as before. A
-definition that changes back to an earlier version stays private ("Launch
-changed") until the agent restarts.
+calls the same way. If the process exits or stops reading its input, Fuigo
+keeps any complete reply it already received. Calls still awaiting a reply
+fail once with an unknown outcome and are never sent again. Each session
+starts or joins a new process only after its own approval and checks pass.
+With `mcp_auto_restart = false` an exited server stays down, as a private one
+does. If a shared process cannot be started or listed, the session starts its
+own private process as before. A definition that changes back to an earlier
+version stays private ("Launch changed") until the agent restarts.
 
 Each session keeps its own settings for its calls (model calls, hooks, direct
 calls and resource reads alike): its tool timeouts, image setting, permission

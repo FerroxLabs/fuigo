@@ -364,6 +364,7 @@ impl SessionActor {
             && goal_active
             && !send_as_text(&item.prompt_blocks)
             && Self::extract_bash_command(&item.prompt_blocks).is_none();
+        item.send_now = send_now;
         if merge_into_goal {
             self.enqueue_prompt_as_planner_steering(&item);
             self.enqueue_prompt_as_interjection(
@@ -371,7 +372,6 @@ impl SessionActor {
                 crate::session::events::InterjectionSource::Direct,
             );
         } else if send_now {
-            item.send_now = true;
             let insert_at = Self::send_now_insert_index(&state, running_front_id.as_deref());
             state.pending_inputs.insert(insert_at, item);
         } else {
@@ -408,7 +408,10 @@ impl SessionActor {
             );
         }
         if merge_into_goal || send_now {
-            self.broadcast_queue_changed(&state);
+            self.broadcast_queue_changed_with_buffered(
+                &state,
+                merge_into_goal.then_some(log_prompt_id),
+            );
         }
         cancel_running_turn
     }
@@ -475,7 +478,11 @@ impl SessionActor {
                 version: meta.version,
                 owner: meta.owner.clone(),
                 last_editor: meta.last_editor.clone(),
-                kind: meta.kind.clone(),
+                kind: if state.hook_block_hold == HookBlockHold::Stopped && meta.kind == "prompt" {
+                    crate::session::prompt_queue::STOPPED_PROMPT_KIND.into()
+                } else {
+                    meta.kind.clone()
+                },
                 send_as_text: send_as_text(&item.prompt_blocks),
                 text: meta.text.clone(),
                 combined_texts: meta.combined_texts.clone(),
@@ -489,6 +496,10 @@ impl SessionActor {
     /// The notification goes fire-and-forget through the gateway and carries `sessionId` so session routing fans it to every attached client.
     /// It is never persisted.
     pub(super) fn broadcast_queue_changed(&self, state: &State) {
+        self.broadcast_queue_changed_with_buffered(state, None);
+    }
+
+    fn broadcast_queue_changed_with_buffered(&self, state: &State, buffered: Option<String>) {
         let running = state.running_prompt_id().and_then(|pid| {
             state
                 .pending_inputs
@@ -496,7 +507,7 @@ impl SessionActor {
                 .find(|i| i.prompt_id == pid)
                 .map(Self::running_display_from_item)
         });
-        self.broadcast_queue_changed_inner(state, running);
+        self.broadcast_queue_changed_inner(state, running, buffered);
     }
 
     /// Broadcast with an explicit running-turn display.
@@ -506,7 +517,7 @@ impl SessionActor {
         state: &State,
         running: RunningPromptDisplay,
     ) {
-        self.broadcast_queue_changed_inner(state, Some(running));
+        self.broadcast_queue_changed_inner(state, Some(running), None);
     }
 
     pub(super) fn running_display_from_item(item: &InputItem) -> RunningPromptDisplay {
@@ -527,7 +538,12 @@ impl SessionActor {
         }
     }
 
-    fn broadcast_queue_changed_inner(&self, state: &State, running: Option<RunningPromptDisplay>) {
+    fn broadcast_queue_changed_inner(
+        &self,
+        state: &State,
+        running: Option<RunningPromptDisplay>,
+        buffered_prompt_id: Option<String>,
+    ) {
         let running_id = running.as_ref().map(|r| r.id.clone());
         // Exclude the running/promoting row from `entries` (same as when `running_task` is set)
         let mut entries = self.build_queue_wire(state);
@@ -558,6 +574,8 @@ impl SessionActor {
             running_send_as_text,
             running_kind,
             running_combined_texts,
+            stopped: state.hook_block_hold == HookBlockHold::Stopped,
+            buffered_prompt_id,
             withdrawn_ids: Some(state.withdrawn_ids.clone()),
         };
         tracing::debug!(
@@ -704,17 +722,21 @@ impl SessionActor {
     /// still-pending result is resolved (see [`PromotedResolution`]).
     fn enqueue_prompt_as_interjection_with(
         &self,
-        item: InputItem,
+        mut item: InputItem,
         source: crate::session::events::InterjectionSource,
         resolution: PromotedResolution,
     ) {
-        let InputItem {
-            prompt_id,
-            prompt_blocks,
-            respond_to,
-            input_origin,
-            ..
-        } = item;
+        let prompt_id = item.prompt_id.clone();
+        let input_origin = &item.input_origin;
+        let keep_row = item.send_now
+            && self.compaction.cancel.foreground_auto_active()
+            && matches!(input_origin.as_prompt_origin(), PromptOrigin::User)
+            && item.queue_meta.is_some();
+        let prompt_blocks = if keep_row {
+            item.prompt_blocks.clone()
+        } else {
+            std::mem::take(&mut item.prompt_blocks)
+        };
         // S1 (1.0.47): a human interjection's typed paths count like a prompt's.
         if input_origin.as_prompt_origin().adds_typed_paths() {
             self.permissions.note_user_text(
@@ -786,25 +808,33 @@ impl SessionActor {
             // Exhaustive on purpose: a new origin must choose its interjection authority here. Only a typed prompt is human.
             PromptOrigin::User => fuigo_interjection_core::InterjectionAuthority::User,
         };
+        let dispatches = std::mem::take(&mut item.input_origin.dispatches);
+        // Keep the original request live until buffering becomes delivery.
+        let stopped_row = if keep_row {
+            Some(Box::new(item))
+        } else {
+            self.broadcast_interjection(&text.text, Some(&prompt_id));
+            match resolution {
+                PromotedResolution::Removed => Self::respond_removed_prompt(item.respond_to),
+                PromotedResolution::DeliveredIntoRunningTurn => {
+                    Self::respond_delivered_prompt(item.respond_to)
+                }
+            }
+            None
+        };
         self.buffer_interjection(PendingInterjection {
-            text: text.clone(),
+            text,
             attachments,
             authority,
-            dispatches: input_origin.dispatches,
+            dispatches,
+            stopped_row,
         });
-        self.broadcast_interjection(&text.text, Some(&prompt_id));
         self.events
             .emit(crate::session::events::Event::Interjected {
                 source,
                 image_count,
                 redirect_kind: crate::session::events::RedirectKind::Interjection,
             });
-        match resolution {
-            PromotedResolution::Removed => Self::respond_removed_prompt(respond_to),
-            PromotedResolution::DeliveredIntoRunningTurn => {
-                Self::respond_delivered_prompt(respond_to)
-            }
-        }
         tracing::info!(
             ?source,
             prompt_id = %crate::session::cron_fire_tickets::loggable_prompt_id(&prompt_id),
@@ -1145,6 +1175,8 @@ impl SessionActor {
                     .as_prompt_origin()
                     .may_ride_as_interjection()
                 && Self::extract_bash_command(&item.prompt_blocks).is_none();
+            let resuming_stopped = !turn_running && state.hook_block_hold == HookBlockHold::Stopped;
+            item.send_now = true;
             if merge_into_goal {
                 self.enqueue_prompt_as_planner_steering(&item);
                 self.enqueue_prompt_as_interjection(
@@ -1156,8 +1188,12 @@ impl SessionActor {
                     "send-now: queued row will steer the active goal turn"
                 );
             } else {
-                item.send_now = true;
-                let insert_at = Self::send_now_insert_index(&state, running_front_id.as_deref());
+                let insert_at = if resuming_stopped {
+                    state.hook_block_hold = HookBlockHold::Ready;
+                    0
+                } else {
+                    Self::send_now_insert_index(&state, running_front_id.as_deref())
+                };
                 state.pending_inputs.insert(insert_at, item);
                 cancel_running_turn = cancel_decision;
                 tracing::info!(queued_id = %id, cancel_running_turn, "send-now: promoted queued prompt to run next");
@@ -1372,9 +1408,15 @@ impl SessionActor {
 
     /// Release the hook-block queue hold (see `State::hook_block_hold`).
     pub(super) async fn release_hook_block_hold(&self, reason: &str) {
-        if !self.state.lock().await.take_hook_block_hold() {
+        let mut state = self.state.lock().await;
+        // Editing or deleting a row after Stop must not send the remaining messages.
+        if state.hook_block_hold == HookBlockHold::Stopped && !state.pending_inputs.is_empty() {
             return;
         }
+        if !state.take_hook_block_hold() {
+            return;
+        }
+        drop(state);
         fuigo_telemetry::unified_log::info(
             "shell.prompt.hook_block_hold_released",
             Some(self.session_info.id.0.as_ref()),

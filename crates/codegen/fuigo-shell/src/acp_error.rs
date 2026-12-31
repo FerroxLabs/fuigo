@@ -129,6 +129,16 @@ pub fn typed_error_data(
     serde_json::Value::Object(map)
 }
 
+/// Marks a failed prompt whose message is already part of the chat, so a client does not give the text back.
+pub(crate) fn prompt_committed(err: acp::Error) -> acp::Error {
+    let (data, message) = (err.data.clone(), err.message.clone());
+    let mut err = err.data(typed_error_data(data, &message));
+    if let Some(data) = &mut err.data {
+        data["promptCommitted"] = true.into();
+    }
+    err
+}
+
 /// A `PreModelSwitch` hook asked for confirmation. The token travels only in `data.confirmToken`, never in the message.
 pub fn model_switch_ask(reason: &str, confirm_token: &str) -> acp::Error {
     acp::Error::invalid_request().data(error_data_with_fields(

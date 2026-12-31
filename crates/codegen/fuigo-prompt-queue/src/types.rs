@@ -78,6 +78,12 @@ pub struct QueueChanged {
     /// Per-prompt display texts when the running turn was combined (len ≥ 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_combined_texts: Option<Vec<String>>,
+    /// Whether Stop is holding this queue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// Confirms a Send Now that went straight into the running turn's interjection buffer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffered_prompt_id: Option<String>,
     /// Ids of queued prompts that a client removed before they ran, newest last. A row that is merely absent from
     /// [`Self::entries`] may have run. Repeated in every broadcast, so a client that missed one still learns it; `None`
     /// from a shell that predates the field.
@@ -123,6 +129,8 @@ mod tests {
             running_send_as_text: Some(true),
             running_kind: None,
             running_combined_texts: None,
+            stopped: false,
+            buffered_prompt_id: None,
             withdrawn_ids: None,
         };
         let json = serde_json::to_value(&original).unwrap();
@@ -157,6 +165,8 @@ mod tests {
             running_send_as_text: None,
             running_kind: None,
             running_combined_texts: None,
+            stopped: false,
+            buffered_prompt_id: None,
             withdrawn_ids: None,
         };
         let expected = serde_json::json!({
@@ -219,6 +229,8 @@ mod tests {
             running_send_as_text: None,
             running_kind: Some("prompt".into()),
             running_combined_texts: Some(vec!["a".into(), "b".into()]),
+            stopped: false,
+            buffered_prompt_id: None,
             withdrawn_ids: None,
         };
         let json = serde_json::to_value(&original).unwrap();

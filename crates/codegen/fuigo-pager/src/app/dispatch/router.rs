@@ -561,7 +561,14 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                     agent.enter_queue_edit(row_id, false, None);
                 }
                 PromptBlockChoice::Resend => {
-                    agent.release_hook_block_hold();
+                    if let Some(pos) = agent.session.queue_position(row_id)
+                        && agent.session.pending_prompts[pos].hook_block.is_some()
+                        && let Some(row) = agent.session.pending_prompts.remove(pos)
+                    {
+                        agent.session.pending_prompts.push_front(row);
+                        agent.resolve_queued_hook_block(row_id);
+                    }
+                    crate::app::turn_completion::reopen_blocked_card_if_held(agent);
                 }
                 PromptBlockChoice::Discard => {
                     if let Some(removed) = agent.remove_local_queue_row(row_id) {
@@ -569,6 +576,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                             crate::prompt_images::cleanup_temp_file(image);
                         }
                     }
+                    crate::app::turn_completion::reopen_blocked_card_if_held(agent);
                 }
             });
             match choice {

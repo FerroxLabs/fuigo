@@ -18,6 +18,7 @@ async fn replay_shrinks_an_oversized_completion() {
         &line,
         /*persist_data*/ None,
         /*target_client_id*/ None,
+        None,
         /*mark_replay*/ false,
         &mut crate::session::storage::ReplayToolCollapser::new(),
     );
@@ -91,6 +92,7 @@ async fn a_marked_replay_is_fitted_after_its_metadata_is_added() {
         &line,
         Some(&persist),
         /*target_client_id*/ None,
+        None,
         /*mark_replay*/ true,
         &mut crate::session::storage::ReplayToolCollapser::new(),
     );
@@ -116,6 +118,7 @@ async fn replay_drops_a_completion_nothing_can_shrink() {
         &line,
         /*persist_data*/ None,
         /*target_client_id*/ None,
+        None,
         /*mark_replay*/ false,
         &mut crate::session::storage::ReplayToolCollapser::new(),
     );
@@ -133,6 +136,7 @@ async fn replay_forwards_records_within_the_limit_untouched() {
         &line,
         /*persist_data*/ None,
         /*target_client_id*/ None,
+        None,
         /*mark_replay*/ false,
         &mut crate::session::storage::ReplayToolCollapser::new(),
     );
@@ -154,6 +158,7 @@ async fn replay_leaves_other_oversized_records_alone() {
         &line,
         /*persist_data*/ None,
         /*target_client_id*/ None,
+        None,
         /*mark_replay*/ false,
         &mut crate::session::storage::ReplayToolCollapser::new(),
     );
@@ -168,8 +173,8 @@ async fn parent_replay_does_not_emit_meta_less_unfinished_tool_call() {
     let mut collapser = crate::session::storage::ReplayToolCollapser::new();
     let tool = r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"bash","status":"pending"},"_meta":{"eventId":"s-1"}}}"#;
     let start = r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","title":"ls"},"_meta":{"eventId":"s-2"}}}"#;
-    agent.forward_raw_replay_line(tool, None, None, false, &mut collapser);
-    agent.forward_raw_replay_line(start, None, None, false, &mut collapser);
+    agent.forward_raw_replay_line(tool, None, None, None, false, &mut collapser);
+    agent.forward_raw_replay_line(start, None, None, None, false, &mut collapser);
     assert_eq!(collapser.pending_len(), 1);
     assert!(
         rx.try_recv().is_err(),
@@ -271,6 +276,7 @@ async fn a_replayed_discard_is_marked_as_replay() {
         &replay_line(&record),
         /*persist_data*/ None,
         /*target_client_id*/ None,
+        None,
         /*mark_replay*/ true,
         &mut crate::session::storage::ReplayToolCollapser::new(),
     );

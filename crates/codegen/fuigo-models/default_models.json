@@ -31,6 +31,7 @@
     {
       "id": "flux-auto",
       "model": "flux-auto",
+      "inherit_on_explicit_endpoint": true,
       "model_family": "flux",
       "name": "Flux Auto",
       "description": "FluxRouter picks the model per request; effort selects the tier",
@@ -70,6 +71,7 @@
     {
       "id": "flux-fast",
       "model": "flux-fast",
+      "inherit_on_explicit_endpoint": true,
       "model_family": "flux",
       "name": "Flux Fast",
       "description": "Cheapest tier; also backs web search, image description and session titles",
@@ -83,6 +85,7 @@
     {
       "id": "claude-opus",
       "model": "flux-pinned-claude-opus-5",
+      "inherit_on_explicit_endpoint": true,
       "model_family": "anthropic",
       "name": "Claude Opus 5",
       "description": "Pinned through FluxRouter",
@@ -97,6 +100,7 @@
     {
       "id": "gpt-5",
       "model": "flux-pinned-gpt-5",
+      "inherit_on_explicit_endpoint": true,
       "model_family": "openai",
       "name": "GPT-5",
       "description": "Pinned through FluxRouter",
@@ -111,6 +115,7 @@
     {
       "id": "gpt-5.6-sol",
       "model": "gpt-5.6-sol",
+      "inherit_on_explicit_endpoint": true,
       "model_family": "openai",
       "name": "GPT-5.6 Sol",
       "description": "OpenAI GPT-5.6 Sol (1.05M context, 128K output)",
@@ -126,6 +131,7 @@
     {
       "id": "gpt-5.6-terra",
       "model": "gpt-5.6-terra",
+      "inherit_on_explicit_endpoint": true,
       "model_family": "openai",
       "name": "GPT-5.6 Terra",
       "description": "OpenAI GPT-5.6 Terra (1.05M context, 128K output)",
@@ -141,6 +147,7 @@
     {
       "id": "gpt-5.6-luna",
       "model": "gpt-5.6-luna",
+      "inherit_on_explicit_endpoint": true,
       "model_family": "openai",
       "name": "GPT-5.6 Luna",
       "description": "OpenAI GPT-5.6 Luna (1.05M context, 128K output)",
@@ -154,15 +161,84 @@
       "hidden": true
     },
     {
+      "id": "claude-opus-5-5",
+      "model": "flux-pinned-claude-opus-5-5",
+      "model_family": "anthropic",
+      "name": "Claude Opus 5.5",
+      "description": "Pinned through FluxRouter",
+      "context_window": 1000000,
+      "max_completion_tokens": 128000,
+      "supports_reasoning_effort": true,
+      "api_backend": "responses",
+      "system_prompt_label": "Claude Opus 5.5",
+      "compaction_at_tokens": true,
+      "compactions_remaining": 1
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "model": "flux-pinned-claude-sonnet-5-5",
+      "model_family": "anthropic",
+      "name": "Claude Sonnet 5.5",
+      "description": "Pinned through FluxRouter",
+      "context_window": 1000000,
+      "max_completion_tokens": 64000,
+      "supports_reasoning_effort": true,
+      "api_backend": "responses",
+      "system_prompt_label": "Claude Sonnet 5.5",
+      "compaction_at_tokens": true,
+      "compactions_remaining": 1
+    },
+    {
+      "id": "gpt-5-6-terra",
+      "model": "flux-pinned-gpt-5-6-terra",
+      "model_family": "openai",
+      "name": "GPT-5.6 Terra",
+      "description": "Pinned through FluxRouter",
+      "context_window": 922000,
+      "supports_reasoning_effort": true,
+      "api_backend": "responses",
+      "system_prompt_label": "GPT-5.6 Terra",
+      "compaction_at_tokens": true,
+      "compactions_remaining": 1
+    },
+    {
       "id": "gemini-pro",
       "model": "flux-pinned-gemini-3-1-pro",
+      "inherit_on_explicit_endpoint": true,
       "model_family": "google",
       "name": "Gemini 3.1 Pro",
       "description": "Pinned through FluxRouter",
       "context_window": 1048576,
+      "max_completion_tokens": 65536,
       "supports_reasoning_effort": true,
       "api_backend": "responses",
       "system_prompt_label": "Gemini 3.1 Pro",
+      "compaction_at_tokens": true,
+      "compactions_remaining": 1
+    },
+    {
+      "id": "grok-4-5",
+      "model": "flux-pinned-grok-4-5",
+      "model_family": "xai",
+      "name": "Grok 4.5",
+      "description": "Pinned through FluxRouter",
+      "context_window": 500000,
+      "max_completion_tokens": 32768,
+      "api_backend": "responses",
+      "system_prompt_label": "Grok 4.5",
+      "compaction_at_tokens": true,
+      "compactions_remaining": 1
+    },
+    {
+      "id": "kimi-k3",
+      "model": "flux-pinned-kimi-k3",
+      "model_family": "moonshot",
+      "name": "Kimi K3",
+      "description": "Pinned through FluxRouter",
+      "context_window": 1048576,
+      "max_completion_tokens": 131072,
+      "api_backend": "responses",
+      "system_prompt_label": "Kimi K3",
       "compaction_at_tokens": true,
       "compactions_remaining": 1
     }

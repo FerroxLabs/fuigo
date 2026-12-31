@@ -16,8 +16,8 @@ use super::queue::{
 use super::router::dispatch;
 use super::voice::voice_stop_on_submit;
 use crate::app::actions::{Action, DoctorFixTarget, Effect};
-use crate::app::agent::{AgentCommand, AgentId, AgentState};
-use crate::app::agent_view::AgentView;
+use crate::app::agent::{AgentCommand, AgentId, AgentState, QueueEntryKind};
+use crate::app::agent_view::{AgentView, PromptMode};
 use crate::app::app_view::{ActiveView, AppView};
 use crate::app::cancel_latency::TurnEnd;
 use crate::notifications::{NotificationEvent, NotificationEventKind};
@@ -193,6 +193,37 @@ pub(super) fn refuse_on_failed_tab(agent: &mut AgentView, minimal: bool) -> bool
     true
 }
 
+pub(in crate::app) fn refuse_duplicate_compact(
+    agent: &mut AgentView,
+    text: &str,
+    consume_input: bool,
+    minimal: bool,
+) -> bool {
+    if agent.session.state.command_in_flight() != Some(&AgentCommand::Compact)
+        && !agent
+            .session
+            .pending_prompts
+            .iter()
+            .any(|entry| entry.kind == QueueEntryKind::Command)
+    {
+        return false;
+    }
+
+    let draft = agent.prompt.text();
+    if (consume_input || draft.is_empty()) && draft != text {
+        agent.prompt.set_text(text);
+    }
+    let notice = "/compact is already queued or running.";
+    if minimal {
+        agent
+            .scrollback
+            .push_block(RenderBlock::system_single_line(notice));
+    } else {
+        agent.show_toast(notice);
+    }
+    true
+}
+
 pub(crate) fn runs_locally(text: &str) -> bool {
     let text = text.trim();
     text.starts_with('/') || crate::slash::commands::exit::is_exit_alias(text)
@@ -231,12 +262,12 @@ pub(in crate::app) fn confirm_unknown_slash(
     text: String,
     minimal: bool,
 ) -> Option<PromptText> {
-    let dictated = agent.prompt.dictated() && agent.prompt.text().trim() == text.trim();
-    if dictated && !agent.prompt.dictated_after_typed_slash() {
-        return Some(PromptText::dictated(text));
+    let marked = agent.prompt.has_submission_mark() && agent.prompt.text().trim() == text.trim();
+    if marked && !agent.prompt.dictated_after_typed_slash() {
+        return Some(agent.prompt.submission(text));
     }
     if agent.prompt.take_unknown_slash_confirmation(&text) {
-        return Some(if dictated {
+        return Some(if marked {
             PromptText::dictated(text)
         } else {
             PromptText::literal(text)
@@ -251,7 +282,7 @@ pub(in crate::app) fn confirm_unknown_slash(
         agent.prompt.arm_unknown_slash(text);
         return None;
     }
-    Some(if dictated {
+    Some(if marked {
         PromptText::dictated(text)
     } else {
         text.into()
@@ -905,6 +936,21 @@ pub(super) fn dispatch_send_prompt_inner(
                 return dispatch(action, app);
             }
             CommandResult::QueueCommand(cmd_text) => {
+                if refuse_duplicate_compact(
+                    agent,
+                    text,
+                    consume_input,
+                    app.screen_mode.is_minimal(),
+                ) {
+                    return effects;
+                }
+                let cmd_text = if consume_input
+                    && (agent.session.loading_replay || agent.session.session_id.is_none())
+                {
+                    text.clone()
+                } else {
+                    cmd_text
+                };
                 agent.session.enqueue_command(cmd_text);
             }
             CommandResult::InjectSkill {
@@ -1004,7 +1050,6 @@ pub(super) fn dispatch_send_prompt_inner(
         // Gate on a BOUND session: with no `session_id`, the enqueue subpath below queues the text but `maybe_drain_queue` emits no `SendPrompt`
         // Nothing can drain to an unbound session, so clearing the chips here would lose the click with nothing submitted
         // Leaving them shown preserves the suggestion for a retry once the session binds
-        // A plain prompt is a real submission on every subpath below, the re-engagement that releases the hook-block hold
         agent.release_hook_block_hold();
         if is_follow_up && agent.session.session_id.is_some() {
             agent.clear_follow_ups();
@@ -1182,6 +1227,7 @@ pub(super) fn dispatch_send_prompt_inner(
         if consume_input && !recorded_as_command {
             agent.record_prompt_in_history(text);
         }
+        effects.extend(resume_stopped_queue(agent));
         maybe_drain_queue(agent, &mut app.pending_image_notices)
     };
     effects.extend(drain.effects);
@@ -1283,13 +1329,38 @@ pub(super) fn dispatch_send_bash_command(app: &mut AppView, command: String) -> 
         }];
     }
 
-    agent.session.enqueue_bash_command(command.clone());
+    agent.session.enqueue_bash_command(command);
+    if agent.session.loading_replay || agent.session.session_id.is_none() {
+        drain_prompt_state_to_last_queued(agent, &mut app.pending_image_notices);
+    }
     agent.prompt.set_text("");
     agent.note_draft_consumed();
 
+    let mut effects = resume_stopped_queue(agent).into_iter().collect::<Vec<_>>();
     let drain = maybe_drain_queue(agent, &mut app.pending_image_notices);
     note_peek_page_flip(app, id, drain.page_flip_entry);
-    drain.effects
+    effects.extend(drain.effects);
+    effects
+}
+
+pub(super) fn take_deferred_queue_resume(agent: &mut AgentView) -> Option<Effect> {
+    if agent.server_queue_stopped == Some(true) {
+        agent.server_queue_stopped = Some(false);
+        return resume_stopped_queue(agent);
+    }
+    None
+}
+
+fn resume_stopped_queue(agent: &mut AgentView) -> Option<Effect> {
+    if !super::queue::stopped_server_queue(agent) || agent.session.loading_replay {
+        return None;
+    }
+    let session_id = agent.session.session_id.clone()?;
+    if agent.session.model_switch_pending {
+        agent.server_queue_stopped = Some(true);
+        return None;
+    }
+    Some(Effect::ResumeStoppedQueue { session_id })
 }
 
 /// Whether a load-result handler must stand down because a reconnect reload window is open on the agent.
@@ -1344,7 +1415,25 @@ pub(super) fn handle_prompt_response(
     http_status: Option<u16>,
     verdicts: Option<fuigo_shell::sampling::error_verdicts::ErrorVerdicts>,
     prompt_id: Option<String>,
+    can_requeue: bool,
 ) -> Vec<Effect> {
+    if result.as_ref().is_ok_and(|response| {
+        response.stop_reason == acp::StopReason::Cancelled
+            && response
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("cancellationContext"))
+                .and_then(|ctx| ctx.get("reason"))
+                .and_then(|reason| reason.as_str())
+                == Some(fuigo_shell::session::prompt_queue::STOPPED_PROMPT_KIND)
+    }) {
+        if let Some(agent) = app.agents.get_mut(&agent_id)
+            && let Some(prompt_id) = prompt_id.as_deref()
+        {
+            agent.note_stopped_prompt_response(prompt_id);
+        }
+        return vec![];
+    }
     // A server-authoritative queued prompt may have drained into the running slot while this turn was still finishing
     // The leader's `running_prompt_id` broadcast can arrive before this `PromptResponse`
     // Take any stashed adoption now; it is applied after `finish_turn` clears `current_prompt_id` below
@@ -1356,25 +1445,15 @@ pub(super) fn handle_prompt_response(
                     if new_model_id.is_empty() && reason.contains(message.as_str()))
             })
         });
-        // Discard PromptResponses that don't belong to the currently active prompt
-        // They belong to a turn the user rewound, or to a queued prompt that never became the running turn
-        //
-        // The prompt id comes from two places depending on the arm:
-        //   - `Ok`:  the agent echoes `promptId` in PR meta.
-        //   - `Err`: an `acp::Error` carries NO meta; fall back to the `prompt_id` the pager minted for this RPC (via `TaskResult::PromptResponse`)
-        //
-        // Without the `Err` fallback, a queued prompt's RPC error has no id to gate on and is misattributed to the running turn
-        // E.g. a queued prompt removed in leader mode drops its `respond_to` on the leader, yielding a "session failed to respond" error.
-        // That error would mark an unrelated running turn "Turn failed" on the submitter's screen, even when another client did the edit
-        let response_pid = match &result {
-            Ok(pr) => pr
-                .meta
-                .as_ref()
-                .and_then(|m| m.get("promptId"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            Err(_) => prompt_id.clone(),
-        };
+        // A queued response without an echoed id still belongs to the prompt that sent the RPC.
+        let response_pid = result
+            .as_ref()
+            .ok()
+            .and_then(|response| response.meta.as_ref())
+            .and_then(|meta| meta.get("promptId"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .or_else(|| prompt_id.clone());
         // The turn-end RPC for this prompt arrived: clear the lost-response reconcile that `handle_prompt_complete` set for it
         // The broadcast is emitted before the RPC response, so in the healthy path the marker lives only a few ms
         if let Some(pending) = agent.pending_turn_end_reconcile.as_ref()
@@ -1429,7 +1508,7 @@ pub(super) fn handle_prompt_response(
                         None => format!("A queued message may not have been sent: {message}"),
                     };
                     agent.scrollback.push_block(RenderBlock::system(line));
-                } else if let Err(message) = &result {
+                } else if can_requeue && let Err(message) = &result {
                     // W3B item 3: any other error also meant the prompt never ran, and it vanished without a word
                     // (for example an unknown session id after a failed re-init). Say so, and keep the text in the
                     // line like the branch above: the queued text is not in the composer, so it cannot go back there.
@@ -1460,26 +1539,43 @@ pub(super) fn handle_prompt_response(
                         agent.scrollback.push_block(RenderBlock::system(line));
                     }
                 }
+                if can_requeue
+                    && result.is_err()
+                    && agent
+                        .pending_prompt_payloads
+                        .get(response_pid)
+                        .is_some_and(|sent| !sent.images.is_empty())
+                    && let Some(sent) = agent.pending_prompt_payloads.remove(response_pid)
+                {
+                    let id = agent.session.next_queue_id;
+                    agent.session.next_queue_id += 1;
+                    agent
+                        .session
+                        .pending_prompts
+                        .push_front(crate::app::agent::QueuedPrompt {
+                            images: sent.images,
+                            chip_elements: sent.chip_elements,
+                            ..crate::app::agent::QueuedPrompt::plain(
+                                id,
+                                sent.text,
+                                QueueEntryKind::Prompt,
+                            )
+                        });
+                }
                 // This prompt's RPC resolved without becoming the running turn (removed, cancelled, rewound)
                 // Retire its optimistic echo so a later `fuigo/queue/changed` broadcast can't re-pin a stale placeholder and reorder the queue
-                if let Some(sid) = agent.session.session_id.as_ref().map(|s| s.0.to_string()) {
+                if let Some(sid) = agent.session.session_id.clone() {
                     retire_optimistic_echo(
                         &mut app.optimistic_prompt_echoes,
                         &mut app.shared_prompt_queues,
-                        &sid,
+                        &sid.0,
                         response_pid,
                     );
                     agent.shared_queue.retain(|e| e.id != response_pid);
                     agent.note_queue_echo_retired(response_pid);
+                    return super::queue::dispatch_confirmed_send_now(app, agent_id, &sid);
                 }
-                // Resolved-without-running never adopts; explicit for the session-less arm (no note_queue_echo_retired above)
-                // Exception: an active-goal Send Now painted block still awaiting its interjection claim stays put
-                // The `RemovedFromQueue` response is the expected outcome of routing the Send Now as an interjection
-                // `handle_interjection` converts the block in place
-                // Retiring it here (before that claim wins the race) would drop and re-push the message at the scrollback end
-                if !agent.is_send_now_awaiting_interjection_claim(response_pid) {
-                    agent.retire_send_now_painted_block(response_pid);
-                }
+                agent.note_queue_echo_retired(response_pid);
                 return vec![];
             }
         }

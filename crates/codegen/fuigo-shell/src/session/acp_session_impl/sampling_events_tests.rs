@@ -1377,6 +1377,7 @@ async fn reasoning_only_doomloop_turn_captures_every_generation_as_segments() {
                         episode_start: None,
                         enabled: true,
                         sends_used: 0,
+                        output_retries: Default::default(),
                         send_cap: u32::MAX,
                         first_send_at: None,
                     },

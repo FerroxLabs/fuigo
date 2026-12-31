@@ -362,6 +362,7 @@ async fn spawn_agent_thread_direct<A: agent_client_protocol::Agent + AgentThread
     })?;
     Ok(thread::Builder::new()
         .name("acp-agent-worker".into())
+        .stack_size(8 * 1024 * 1024) // as the session threads
         .spawn(move || -> Result<()> {
             let local = tokio::task::LocalSet::new();
             let result = local.block_on(&rt, async move {

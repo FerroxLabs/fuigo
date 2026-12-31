@@ -1431,6 +1431,19 @@ pub(super) async fn run_session(
                             }
                             SessionActor::maybe_start_running_task(session.clone(), completion_tx.clone()).await;
                         }
+                        SessionCommand::ResumeStoppedQueue => {
+                            let mut state = session.state.lock().await;
+                            if state.hook_block_hold == HookBlockHold::Stopped {
+                                state.hook_block_hold = HookBlockHold::Ready;
+                                state.notifications_suppressed = false;
+                                if let Some(gate) = &session.tool_context.task_wake_suppressed {
+                                    gate.set(false);
+                                }
+                                session.broadcast_queue_changed(&state);
+                                drop(state);
+                                SessionActor::maybe_start_running_task(session.clone(), completion_tx.clone()).await;
+                            }
+                        }
                         SessionCommand::ClearQueue { owner } => {
                             if session.handle_clear_queue(owner.as_deref()).await {
                                 session.release_hook_block_hold("queue_clear").await;
@@ -1483,8 +1496,8 @@ pub(super) async fn run_session(
                             if let Some(notification) = replay_buffer.flush() {
                                 session.emit_buffered(notification).await;
                             }
-                            // Clear, don't flush: converting interjections to prompt turns would restart the model after a stop
-                            session.pending_interjections.clear();
+                            let mut stopped = session.pending_interjections.drain_all();
+                            stopped.retain(|entry| entry.stopped_row.is_some());
                             // Do not abort turn summary here
                             // Summaries spawn only after a successful turn, so a summary call still running describes that prior success
                             // Cancel targets the current turn; the prior summary line shows until replaced, so it should still finish
@@ -1493,7 +1506,24 @@ pub(super) async fn run_session(
                                 &options.history,
                                 crate::session::CancelHistoryDisposition::RewindIfNoOutput { .. }
                             );
+                            let discard_buffered_rows = options.kill_background_tasks;
                             let cancel = session.cancel_running_task(options).await;
+                            if cancel.turn_stopped {
+                                // An aborted drain restores its older batch first.
+                                let mut restored = session
+                                    .pending_interjections
+                                    .drain_matching(|entry| entry.stopped_row.is_some());
+                                restored.append(&mut stopped);
+                                session.hold_stopped_interjections(restored).await;
+                            } else if cancel.settled && discard_buffered_rows {
+                                for entry in stopped {
+                                    if let Some(item) = entry.stopped_row {
+                                        SessionActor::respond_removed_prompt(item.respond_to);
+                                    }
+                                }
+                            } else {
+                                session.pending_interjections.restore_front(stopped);
+                            }
                             // A rewind settles on its own rail (`settled` stays false), so it still gets the post-cancel kick.
                             // An unsettled non-rewind cancel lost the finalization claim; the owner's release re-kicks the queue.
                             if cancel.settled || is_rewind {

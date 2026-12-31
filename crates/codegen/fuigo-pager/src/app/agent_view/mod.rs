@@ -179,7 +179,7 @@ mod prompt_stash;
 pub(in crate::app) use prompt_stash::prompt_history_text;
 pub use prompt_stash::{PromptStashEntry, StashCause};
 mod queue;
-pub(crate) use queue::has_image;
+pub(crate) use queue::{PendingSendNow, has_image};
 mod render;
 pub use render::AppRenderParams;
 #[cfg(test)]
@@ -915,6 +915,8 @@ pub struct AgentView {
     /// edit handlers read it to route remove/reorder by origin. Empty unless a
     /// plain prompt was queued server-side while a turn was running.
     pub shared_queue: Vec<crate::app::prompt_queue::QueueEntryWire>,
+    /// A stopped queue carries whether a resume is waiting for a model switch.
+    pub(crate) server_queue_stopped: Option<bool>,
     /// True when this session was opened via `session/load` (session picker
     /// resume, `/resume`, or a leader dashboard roster attach) rather than
     /// created locally, i.e. this client is *viewing* a session it did not
@@ -938,8 +940,8 @@ pub struct AgentView {
     /// and render it as a viewer). Without this, the flag latched false after
     /// the first local prompt and the gate dropped every later turn a different
     /// pane drove. Bounded FIFO: only recent ids matter (a stale chunk arrives
-    /// right after its turn ends).
-    pub self_originated_prompt_ids: VecDeque<String>,
+    /// right after its turn ends). The flag records that Stop settled the original request.
+    pub self_originated_prompt_ids: VecDeque<(String, bool)>,
     pub rewound_prompt_ids: VecDeque<String>,
     /// Highwater of the largest `eventId` counter applied to this session's
     /// scrollback (see `acp::meta::NotificationMeta::event_seq`). Incoming
@@ -994,11 +996,7 @@ pub struct AgentView {
     /// drop log to one `warn!` per incident (a late replay is one line per
     /// event, thousands for a large transcript).
     pub(crate) unexpected_replay_drops: u32,
-    /// After `SessionLoaded` clears `loading_replay`, keep accepting this-session
-    /// `isReplay` until this instant (or the first this-session live update).
-    /// The load barrier may release on an Unrelated firehose timeout while
-    /// remaining replay still sits behind the ACP peek.
-    pub(crate) late_replay_until: Option<std::time::Instant>,
+    pub(crate) buffered_load_updates: Vec<fuigo_acp_lib::AcpClientMessage>,
     /// Prompt ids whose durable `TurnCompleted` terminal arrived during THIS
     /// load's replay window (`loading_replay`). The running turn is not adopted
     /// until replay finishes, so a terminal seen mid-replay can't be finalized
@@ -1904,15 +1902,8 @@ pub struct AgentView {
     /// the echo push, drained when a broadcast lists the id (queued or
     /// running) or the RPC resolves without the row landing.
     pub(crate) optimistic_queue_ids: std::collections::HashSet<String>,
-    /// A queue-row send-now the user fired while the row was still an
-    /// optimistic echo. Firing `fuigo/queue/interject` then would race the
-    /// row's own in-flight `session/prompt` and silently no-op shell-side
-    /// (a rapid double-Enter on a queued bash command could "disappear": the
-    /// interject overtook the row, the no-op dropped the send-now, and the
-    /// armed cancel expectation hid the still-queued row).
-    /// Parked here and fired from the confirming `fuigo/queue/changed`
-    /// broadcast with the row's authoritative version.
-    pub(crate) send_now_awaiting_confirm: Option<String>,
+    /// An unconfirmed Send Now holds later requests behind it.
+    pub(crate) send_now_awaiting_confirm: std::collections::VecDeque<PendingSendNow>,
     /// User blocks painted at send-now dispatch, keyed by prompt id; the
     /// turn-start adoption consumes an entry to reuse its block. The flag
     /// marks an edit-interject override (fresher than the mirror text the
@@ -3032,7 +3023,6 @@ pub(crate) mod test_fixtures {
             available_tools: None,
             model_switch_pending: false,
             hook_block_hold: false,
-            blocked_prompt: None,
             user_model_preference: None,
             deferred_model_switch: None,
             bg_tasks: std::collections::BTreeMap::new(),
@@ -3098,7 +3088,6 @@ pub(crate) mod test_fixtures {
                 available_tools: None,
                 model_switch_pending: false,
                 hook_block_hold: false,
-                blocked_prompt: None,
                 user_model_preference: None,
                 deferred_model_switch: None,
                 bg_tasks: std::collections::BTreeMap::new(),
@@ -3922,7 +3911,6 @@ pub(crate) fn test_agent_view(session_id: Option<&str>, cwd: std::path::PathBuf)
             available_tools: None,
             model_switch_pending: false,
             hook_block_hold: false,
-            blocked_prompt: None,
             user_model_preference: None,
             deferred_model_switch: None,
             bg_tasks: std::collections::BTreeMap::new(),

@@ -766,10 +766,8 @@ pub(crate) async fn spawn_session_actor(
             "FUIGO_DEBUG_CONTEXT_WINDOW override active"
         );
     }
-    let resolved_max_retries = fuigo_sampler::resolve_max_retries(session_max_retries_source(
-        sampling_config.max_retries,
-        max_retries,
-    ));
+    let retry_limit = session_max_retries_source(sampling_config.max_retries, max_retries);
+    let resolved_max_retries = fuigo_sampler::resolve_max_retries(retry_limit);
     let chat_state_sampling_config = chat_state_sampling_config(
         &sampling_config,
         resolved_max_retries,
@@ -1648,8 +1646,7 @@ pub(crate) async fn spawn_session_actor(
     }
     let sampler_retry_policy = fuigo_sampler::RetryPolicy {
         // The actor policy keeps Fuigo's 5-attempt default; only the source of an explicit budget changed
-        max_retries: session_max_retries_source(sampling_config.max_retries, max_retries)
-            .unwrap_or(5),
+        max_retries: retry_limit.unwrap_or(5),
         rate_limit_retry_threshold: subagent_sampler_rate_limit_threshold(
             is_subagent_spawn,
             subagent_rate_limit_max_attempts,
@@ -2123,6 +2120,7 @@ pub(crate) async fn spawn_session_actor(
         fuigo_agent::AgentBuildError::InvalidConfig(format!("Could not load held wakes: {e}"))
     })?;
     let mut refusal_prompt = held_wakes.refusal_prompt();
+    refusal_prompt.retry_limit_set = retry_limit.is_some();
     // Whoever opens the session decides: any client but our own terminal screen (headless `-p` included) caps stated
     // waits; a subagent follows its parent.
     refusal_prompt.wait_capped = if startup_hints.is_subagent {

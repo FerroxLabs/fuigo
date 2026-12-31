@@ -3,6 +3,7 @@
 //! Adapts the leader's raw JSON string channels into the typed ACP channel interface.
 //! Reuses `ClientSideConnection` from `agent_client_protocol` for JSON-RPC ser/deser.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread;
 
@@ -14,10 +15,11 @@ use tokio_util::sync::CancellationToken;
 
 use agent_client_protocol as acp;
 use fuigo_acp_lib::{
-    AcpClientChannel, AcpGatewayReceiver, AcpGatewaySender, LineBufferedRead, acp_channels,
+    AcpClientChannel, AcpGatewayReceiver, AcpGatewaySender, AcpResult, LineBufferedRead,
+    acp_channels,
 };
 pub use fuigo_shell::leader::ConnectionStatus;
-use fuigo_shell::leader::protocol::LeaderService;
+use fuigo_shell::leader::protocol::{LeaderService, PAGER_REPLAY_META};
 use fuigo_shell::leader::{
     ClientXpeer, LeaderConnection, LeaderMachinePeer, LeaderReconnector, ReconnectPolicy,
     ServerXpeer, serve_machine_request,
@@ -263,13 +265,13 @@ impl InflightRequests {
             .insert(id);
     }
     /// Forget the request a leader RESPONSE line answers. Requests and notifications from the leader are ignored.
-    fn note_leader_line(&self, line: &str) {
+    fn note_leader_line(&self, line: &str) -> Option<String> {
         let mut set = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if set.is_empty() {
-            return;
+            return None;
         }
         #[derive(serde::Deserialize)]
         struct Head {
@@ -281,8 +283,11 @@ impl InflightRequests {
             method: None,
         }) = serde_json::from_str::<Head>(line)
         {
-            set.remove(&id.to_string());
+            let id = id.to_string();
+            set.remove(&id);
+            return Some(id);
         }
+        None
     }
     /// The error answers for every unanswered request, which are forgotten.
     fn fail_all(&self) -> Vec<String> {
@@ -294,6 +299,120 @@ impl InflightRequests {
             .filter_map(|id| lost_request_failure_line(&id))
             .collect()
     }
+}
+
+type ReplayAck = tokio::sync::oneshot::Receiver<AcpResult<()>>;
+pub(crate) const BUFFERED_LOAD_UPDATE: &str = "fuigo/pager/buffered_load_update";
+const ABANDON_LOAD: &str = "fuigo/pager/abandon_load";
+
+pub(crate) fn abandon_load(tx: &fuigo_acp_lib::AcpAgentTx, session_id: &acp::SessionId) {
+    if let Ok(params) = serde_json::value::to_raw_value(session_id) {
+        AcpGatewaySender::<acp::ClientSide>::new(tx.clone())
+            .forward_fire_and_forget(acp::ExtNotification::new(ABANDON_LOAD, params.into()));
+    }
+}
+
+struct PendingReplay {
+    session_id: String,
+    last_update: Option<ReplayAck>,
+    replayed: HashSet<String>,
+    finished_tools: HashSet<acp::ToolCallId>,
+    live: Vec<(Option<String>, String)>,
+}
+
+impl PendingReplay {
+    fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            last_update: None,
+            replayed: HashSet::new(),
+            finished_tools: HashSet::new(),
+            live: Vec::new(),
+        }
+    }
+
+    fn forward_live(self, gateway: &AcpGatewaySender<acp::AgentSide>) {
+        let mut seen = self.replayed;
+        for (event_id, line) in self.live {
+            if event_id.is_none_or(|id| seen.insert(id))
+                && (self.finished_tools.is_empty()
+                    || !serde_json::from_str::<LoadUpdate<'_>>(&line)
+                        .ok()
+                        .and_then(decode_load_update)
+                        .and_then(|update| update.tool_call().map(|(id, _)| id.clone()))
+                        .is_some_and(|id| self.finished_tools.contains(&id)))
+                && let Ok(params) = serde_json::value::RawValue::from_string(line)
+            {
+                gateway.forward_fire_and_forget(acp::ExtNotification::new(
+                    BUFFERED_LOAD_UPDATE,
+                    params.into(),
+                ));
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct LoadUpdate<'a> {
+    method: &'a str,
+    id: Option<serde::de::IgnoredAny>,
+    #[serde(borrow)]
+    params: &'a serde_json::value::RawValue,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum TranscriptUpdate {
+    Standard(acp::SessionNotification),
+    Extension(acp::ExtNotification),
+}
+
+impl TranscriptUpdate {
+    fn tool_call(&self) -> Option<(&acp::ToolCallId, bool)> {
+        let Self::Standard(request) = self else {
+            return None;
+        };
+        use acp::ToolCallStatus::{Completed, Failed};
+        match &request.update {
+            acp::SessionUpdate::ToolCall(call) => Some((
+                &call.tool_call_id,
+                matches!(call.status, Completed | Failed),
+            )),
+            acp::SessionUpdate::ToolCallUpdate(update) => Some((&update.tool_call_id, false)),
+            _ => None,
+        }
+    }
+}
+
+fn decode_load_update(update: LoadUpdate<'_>) -> Option<TranscriptUpdate> {
+    let method = update.method.strip_prefix('_').unwrap_or(update.method);
+    if method == acp::CLIENT_METHOD_NAMES.session_update {
+        serde_json::from_str(update.params.get())
+            .ok()
+            .map(TranscriptUpdate::Standard)
+    } else if super::is_session_update_ext_method(method) {
+        Some(TranscriptUpdate::Extension(acp::ExtNotification::new(
+            method.to_owned(),
+            Arc::from(update.params.to_owned()),
+        )))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn decode_buffered_load_update(line: &str) -> Option<fuigo_acp_lib::AcpClientMessage> {
+    let update = serde_json::from_str::<LoadUpdate<'_>>(line).ok()?;
+    Some(match decode_load_update(update)? {
+        TranscriptUpdate::Standard(request) => fuigo_acp_lib::AcpArgs {
+            request,
+            response_tx: tokio::sync::oneshot::channel().0,
+        }
+        .into(),
+        TranscriptUpdate::Extension(request) => fuigo_acp_lib::AcpArgs {
+            request,
+            response_tx: tokio::sync::oneshot::channel().0,
+        }
+        .into(),
+    })
 }
 
 /// The leader's reconnect tokens, kept in memory only (never written to disk or logged; stripped from every line before the
@@ -309,6 +428,7 @@ struct ReconnectTokens {
     new_reqs: std::collections::HashSet<String>,
     /// In-flight `session/load` / `session/resume` requests: canonical id to session id.
     load_reqs: std::collections::HashMap<String, String>,
+    replays: HashMap<String, PendingReplay>,
 }
 
 impl ReconnectTokens {
@@ -329,20 +449,119 @@ impl ReconnectTokens {
             }
             "session/load" | "session/resume" => {
                 let session_id = json.get("params")?.get("sessionId")?.as_str()?.to_owned();
-                self.load_reqs.insert(id, session_id.clone());
-                let token = self.by_session.get(&session_id)?.clone();
+                let pager_replay = json["method"] == "session/load"
+                    && json["params"]["_meta"][PAGER_REPLAY_META] == true;
+                let token = self.by_session.get(&session_id).cloned();
+                self.load_reqs.insert(id.clone(), session_id.clone());
+                if !pager_replay && token.is_none() {
+                    return None;
+                }
                 let params = json.get_mut("params")?.as_object_mut()?;
                 let meta = params
                     .entry("_meta")
-                    .or_insert_with(|| serde_json::json!({}));
-                meta.as_object_mut()?.insert(
-                    fuigo_shell::leader::protocol::LEADER_RECONNECT_TOKEN_KEY.to_string(),
-                    serde_json::json!(token),
-                );
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()?;
+                if pager_replay {
+                    self.replays
+                        .retain(|_, replay| replay.session_id != session_id);
+                    self.replays
+                        .insert(id.clone(), PendingReplay::new(session_id));
+                    meta.insert(PAGER_REPLAY_META.into(), id.into());
+                }
+                if let Some(token) = token {
+                    meta.insert(
+                        fuigo_shell::leader::protocol::LEADER_RECONNECT_TOKEN_KEY.into(),
+                        token.into(),
+                    );
+                }
                 Some(json.to_string())
             }
             _ => None,
         }
+    }
+
+    fn abandon_load(&mut self, line: &str) -> bool {
+        if line.contains(ABANDON_LOAD)
+            && let Ok(update) = serde_json::from_str::<LoadUpdate<'_>>(line)
+            && update.method.strip_prefix('_') == Some(ABANDON_LOAD)
+            && let Ok(session_id) = serde_json::from_str::<String>(update.params.get())
+        {
+            self.replays
+                .retain(|_, replay| replay.session_id != session_id);
+            return true;
+        }
+        false
+    }
+
+    fn route_load_update(
+        &mut self,
+        gateway: &AcpGatewaySender<acp::AgentSide>,
+        line: &str,
+    ) -> bool {
+        if self.replays.is_empty() && !line.contains(PAGER_REPLAY_META) {
+            return false;
+        }
+        let Ok(update) = serde_json::from_str::<LoadUpdate<'_>>(line) else {
+            return false;
+        };
+        let method = update.method.strip_prefix('_').unwrap_or(update.method);
+        if update.id.is_some()
+            || !(method == acp::CLIENT_METHOD_NAMES.session_update
+                || super::is_session_update_ext_method(method))
+        {
+            return false;
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Params {
+            session_id: String,
+            #[serde(rename = "_meta")]
+            meta: Option<Meta>,
+        }
+        #[derive(Default, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Meta {
+            #[serde(default)]
+            is_replay: bool,
+            #[serde(rename = "fuigo/leaderClientId")]
+            target: Option<u64>,
+            #[serde(rename = "fuigo/pagerReplay")]
+            replay_id: Option<String>,
+            event_id: Option<String>,
+        }
+        let Ok(params) = serde_json::from_str::<Params>(update.params.get()) else {
+            return false;
+        };
+        let meta = params.meta.unwrap_or_default();
+        let replay = if let Some(id) = meta.replay_id.as_deref() {
+            self.replays
+                .get_mut(id)
+                .filter(|r| r.session_id == params.session_id)
+        } else {
+            self.replays
+                .values_mut()
+                .find(|r| r.session_id == params.session_id)
+        };
+        let Some(replay) = replay else {
+            return meta.replay_id.is_some();
+        };
+        if meta.replay_id.is_some() || meta.is_replay || meta.target.is_some() {
+            let Some(update) = decode_load_update(update) else {
+                return false;
+            };
+            if let Some((id, true)) = update.tool_call() {
+                replay.finished_tools.insert(id.clone());
+            }
+            // The pager must see this update before the matching load reply can leave the bridge.
+            replay.last_update = Some(match update {
+                TranscriptUpdate::Standard(request) => gateway.forward_with_completion(request),
+                TranscriptUpdate::Extension(request) => gateway.forward_with_completion(request),
+            });
+            replay.replayed.extend(meta.event_id);
+        } else {
+            replay.live.push((meta.event_id, line.to_owned()));
+        }
+        true
     }
 
     /// Leader to pager. Takes a token out of a response (remembering it for its session) and returns the line without it.
@@ -416,6 +635,7 @@ impl ReconnectTokens {
     fn connection_replaced(&mut self) {
         self.new_reqs.clear();
         self.load_reqs.clear();
+        self.replays.clear();
         self.attached.clear();
     }
 }
@@ -539,6 +759,7 @@ fn bridge_channels_with_owners(
                 let cancel_r = bridge_cancel.clone();
                 let leader_tx_for_reader = leader_tx_shared.clone();
                 let inject_tx_r = inject_tx.clone();
+                let replay_gateway = AcpGatewaySender::new(agent_channel.tx.clone());
                 let reader_task = tokio::task::spawn_local(async move {
                     let mut incoming_write = incoming_write;
                     let mut leader_rx = leader_rx;
@@ -618,11 +839,30 @@ fn bridge_channels_with_owners(
                             msg = leader_rx.recv() => {
                                 match msg {
                                     Some(json_line) => {
-                                        inflight_r.note_leader_line(&json_line);
+                                        let response_id = inflight_r.note_leader_line(&json_line);
+                                        if tokens_r.borrow_mut().route_load_update(&replay_gateway, &json_line) {
+                                            continue;
+                                        }
                                         let is_owner_token = tokens_r.borrow_mut().on_owner_token(&json_line);
                                         if !is_owner_token {
                                             let json_line = tokens_r.borrow_mut().on_inbound(&json_line).unwrap_or(json_line);
                                             let json_line = normalize_legacy_leader_line(json_line);
+                                            let replay = response_id
+                                                .and_then(|id| tokens_r.borrow_mut().replays.remove(&id));
+                                            if let Some(mut replay) = replay {
+                                                let last_update = replay.last_update.take();
+                                                replay.forward_live(&replay_gateway);
+                                                if let Some(mut ack) = last_update
+                                                    && matches!(ack.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
+                                                {
+                                                    let inject = inject_tx_r.clone();
+                                                    tokio::task::spawn_local(async move {
+                                                        let _ = ack.await;
+                                                        let _ = inject.send(json_line);
+                                                    });
+                                                    continue;
+                                                }
+                                            }
                                             if incoming_write.write_all(json_line.as_bytes()).await.is_err()
                                                 || incoming_write.write_all(b"\n").await.is_err()
                                             {
@@ -715,6 +955,9 @@ fn bridge_channels_with_owners(
                                     Ok(_) => {
                                         let pending = line.trim_end();
                                         if pending.is_empty() {
+                                            continue;
+                                        }
+                                        if tokens.borrow_mut().abandon_load(pending) {
                                             continue;
                                         }
                                         if let Some(reconnector) = &reconnector_w {
@@ -1148,10 +1391,11 @@ mod tests {
             assert_eq!(rx.recv().await.as_deref(), Some(line));
         }
         // The leader answers request "b"; a leader notification and a leader request change nothing.
-        inflight
+        let _ = inflight
             .note_leader_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"id":1}}"#);
-        inflight.note_leader_line(r#"{"jsonrpc":"2.0","id":1,"method":"fs/read","params":{}}"#);
-        inflight.note_leader_line(r#"{"jsonrpc":"2.0","id":"b","result":{}}"#);
+        let _ =
+            inflight.note_leader_line(r#"{"jsonrpc":"2.0","id":1,"method":"fs/read","params":{}}"#);
+        let _ = inflight.note_leader_line(r#"{"jsonrpc":"2.0","id":"b","result":{}}"#);
         let owed = inflight.fail_all();
         assert_eq!(
             owed.len(),
@@ -1310,6 +1554,138 @@ mod tests {
         .expect("initialize should succeed through bridge");
 
         fake_leader.await.unwrap();
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_load_replays_a_finished_tool_without_reapplying_its_buffered_start() {
+        let cancel = CancellationToken::new();
+        let (from_leader, leader_rx) = mpsc::unbounded_channel();
+        let (leader_tx, mut to_leader) = mpsc::unbounded_channel();
+        let bridge = bridge_channels(
+            leader_tx,
+            leader_rx,
+            cancel.clone(),
+            None,
+            ReconnectPolicy::bounded(),
+        )
+        .unwrap();
+        let mut updates = bridge.channel.rx;
+        let load = |session: &str| {
+            let tx = bridge.channel.tx.clone();
+            let request = acp::LoadSessionRequest::new(
+                acp::SessionId::new(session),
+                std::env::current_dir().unwrap(),
+            )
+            .meta(
+                serde_json::json!({ (PAGER_REPLAY_META): true })
+                    .as_object()
+                    .cloned(),
+            );
+            tokio::spawn(async move { acp_send(request, &tx).await })
+        };
+        let request_id =
+            |line: String| serde_json::from_str::<serde_json::Value>(&line).unwrap()["id"].clone();
+        let send = |frame: serde_json::Value| from_leader.send(frame.to_string()).unwrap();
+        let row = |event_id: &str, load_id: Option<&serde_json::Value>| {
+            let mut frame = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "history",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": event_id },
+                    },
+                    "_meta": { "eventId": event_id, "isReplay": load_id.is_some() },
+                },
+            });
+            if let Some(id) = load_id {
+                frame["params"]["_meta"][PAGER_REPLAY_META] = id.to_string().into();
+            }
+            frame
+        };
+        let event_id = |args: &fuigo_acp_lib::AcpArgs<acp::SessionNotification>| {
+            args.request.meta.as_ref().unwrap()["eventId"].clone()
+        };
+
+        let tool = |event_id, load_id, status, kind, id| {
+            let mut frame = row(event_id, load_id);
+            frame["params"]["update"] = serde_json::json!({
+                "sessionUpdate": kind,
+                "toolCallId": id,
+                "status": status,
+                "title": "Search",
+            });
+            frame
+        };
+
+        let history = load("history");
+        let history_id = request_id(to_leader.recv().await.unwrap());
+        let other = load("other");
+        let other_id = request_id(to_leader.recv().await.unwrap());
+        send(row("history-1", Some(&history_id)));
+        send(tool("tool-start", None, "pending", "tool_call", "search"));
+        send(tool(
+            "tool-progress",
+            None,
+            "in_progress",
+            "tool_call_update",
+            "search",
+        ));
+        send(tool(
+            "tool-finish",
+            None,
+            "completed",
+            "tool_call_update",
+            "search",
+        ));
+        send(tool(
+            "tool-finish",
+            Some(&history_id),
+            "completed",
+            "tool_call",
+            "search",
+        ));
+        send(row("history-3", None));
+        send(row("history-2", None));
+        send(row("history-2", Some(&history_id)));
+        send(serde_json::json!({ "jsonrpc": "2.0", "id": history_id, "result": {} }));
+        send(serde_json::json!({ "jsonrpc": "2.0", "id": other_id, "result": {} }));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), other)
+            .await
+            .expect("unrelated load must answer while replay is held")
+            .unwrap()
+            .unwrap();
+        assert!(!history.is_finished());
+        for expected in ["history-1", "tool-finish", "history-2"] {
+            let fuigo_acp_lib::AcpClientMessage::SessionNotification(args) =
+                updates.try_recv().expect("queued update")
+            else {
+                panic!("replay must precede live output");
+            };
+            assert_eq!(event_id(&args), expected);
+            assert!(!history.is_finished());
+            let _ = args.response_tx.send(Ok(()));
+        }
+        let fuigo_acp_lib::AcpClientMessage::ExtNotification(args) =
+            updates.try_recv().expect("queued update")
+        else {
+            panic!("expected buffered live output");
+        };
+        let Some(fuigo_acp_lib::AcpClientMessage::SessionNotification(args)) =
+            decode_buffered_load_update(args.request.params.get())
+        else {
+            panic!("expected the unique live row");
+        };
+        assert_eq!(event_id(&args), "history-3");
+        tokio::time::timeout(std::time::Duration::from_secs(5), history)
+            .await
+            .expect("load must answer after the replay is applied")
+            .unwrap()
+            .unwrap();
+        assert!(updates.try_recv().is_err());
         cancel.cancel();
     }
 

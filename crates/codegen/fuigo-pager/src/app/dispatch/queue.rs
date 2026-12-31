@@ -5,7 +5,7 @@ use super::ctx::{NO_SESSION_NOTICE, active_agent_session_id, with_active_agent};
 use crate::acp::meta::user_prompt_meta;
 use crate::app::actions::Effect;
 use crate::app::agent::{AgentCommand, AgentId};
-use crate::app::agent_view::{AgentView, PromptMode};
+use crate::app::agent_view::{AgentView, PendingSendNow, PromptMode};
 use crate::app::app_view::{ActiveView, AppView};
 use crate::scrollback::EntryId;
 use crate::scrollback::block::RenderBlock;
@@ -62,13 +62,23 @@ fn combine_queued_prompts_enabled() -> bool {
 /// The shell can then promote the row to a mid-turn interjection at the next tool batch or model step.
 pub(super) fn immediate_server_send_eligible(agent: &AgentView, leader_mode: bool) -> bool {
     let server_busy = agent.session.state.is_turn_running() || !agent.shared_queue.is_empty();
-    (leader_mode || crate::appearance::cache::load_follow_up_steer())
+    let stopped = stopped_server_queue(agent);
+    (leader_mode || stopped || crate::appearance::cache::load_follow_up_steer())
+        && (!stopped || agent.optimistic_queue_ids.is_empty())
         && server_busy
         && agent.session.session_id.is_some()
         && agent.session.pending_prompts.is_empty()
         && !matches!(agent.prompt_mode, PromptMode::EditingQueued { .. })
         && !agent.session.model_switch_pending
         && !agent.session.loading_replay
+}
+
+pub(crate) fn stopped_server_queue(agent: &AgentView) -> bool {
+    agent.server_queue_stopped.is_some()
+        || agent
+            .shared_queue
+            .iter()
+            .any(|row| row.kind == fuigo_shell::session::prompt_queue::STOPPED_PROMPT_KIND)
 }
 
 /// Push the optimistic shared-queue echo for an immediate server-authoritative send and mirror it into the owning agent.
@@ -127,41 +137,34 @@ pub(super) fn retire_optimistic_echo(
     }
 }
 
-/// Drain prompt-side images and snapshot all chip elements (paste blocks, @-file refs, image chips) into the most recently enqueued `QueuedPrompt`.
-///
-/// Must be called after `enqueue_prompt` / `push_back` and before `prompt.set_text("")` (which clears element and image state).
-/// If the last queued entry already has `wire_blocks` (skill injection), or is a command (`/compact`) or a bash
-/// command, which carry no images, the images are dropped instead of merged and the returned notice says so.
-/// The caller queues it on `AppView::pending_image_notices`: a toast, or a transcript line in minimal mode.
 pub(super) fn drain_prompt_state_to_last_queued(agent: &mut AgentView, notices: &mut Vec<String>) {
-    let prompt_state = agent.prompt.stash();
-    let (_, mut images, chip_elements) = prompt_state.into_submission();
-
+    let opening = agent.session.loading_replay || agent.session.session_id.is_none();
     let Some(entry) = agent.session.pending_prompts.back_mut() else {
         return;
     };
-
+    let (_, images, chip_elements) = agent.prompt.stash().into_submission();
     entry.chip_elements = chip_elements;
+    entry.images = images;
+    if !opening {
+        discard_unsupported_queue_images(entry, notices);
+    }
+}
 
-    if images.is_empty() {
+fn discard_unsupported_queue_images(
+    entry: &mut crate::app::agent::QueuedPrompt,
+    notices: &mut Vec<String>,
+) {
+    use crate::app::agent::QueueEntryKind;
+    if entry.images.is_empty() {
         return;
     }
-
-    // wire_blocks policy: skill-injected prompts do not carry prompt images.
-    let reason = if entry.wire_blocks.is_some() {
-        "skill prompt"
-    } else {
-        match entry.kind {
-            // Commands and bash commands never reach the model with attachments.
-            crate::app::agent::QueueEntryKind::Command => "commands take text only",
-            crate::app::agent::QueueEntryKind::BashCommand => "bash commands take text only",
-            _ => {
-                entry.images = images;
-                return;
-            }
-        }
+    let reason = match entry.kind {
+        _ if entry.wire_blocks.is_some() => "skill prompt",
+        QueueEntryKind::Command => "commands take text only",
+        QueueEntryKind::BashCommand => "bash commands take text only",
+        _ => return,
     };
-    crate::prompt_images::drain_and_cleanup(&mut images);
+    crate::prompt_images::drain_and_cleanup(&mut entry.images);
     notices.push(format!("Images removed ({reason})"));
 }
 
@@ -230,7 +233,12 @@ pub(crate) fn maybe_release_queued_prompt_into_turn(
     let Some(agent) = app.agents.get(&id) else {
         return Vec::new();
     };
-    if !agent.session.state.is_turn_running() || agent.session.session_id.is_none() {
+    if !agent.session.state.is_turn_running()
+        || agent.session.session_id.is_none()
+        || agent.session.loading_replay
+        || agent.session.hook_block_hold
+        || !agent.send_now_awaiting_confirm.is_empty()
+    {
         return Vec::new();
     }
     // Mid-outage: the interject effect has no requeue path, so a row released into a dead channel is simply lost
@@ -273,6 +281,13 @@ pub(crate) fn maybe_release_queued_prompt_into_turn(
 ///
 /// `notices` is `AppView::pending_image_notices`: a queued image that cannot be read is reported there.
 pub(super) fn maybe_drain_queue(agent: &mut AgentView, notices: &mut Vec<String>) -> QueueDrain {
+    if agent
+        .send_now_awaiting_confirm
+        .iter()
+        .any(|intent| matches!(intent, PendingSendNow::Local(_)))
+    {
+        return QueueDrain::blocked();
+    }
     // Keep side questions in queue order until the history snapshot has finished.
     if (agent.btw_history_pending || agent.btw_history_retry)
         && agent
@@ -295,7 +310,7 @@ pub(super) fn maybe_drain_queue(agent: &mut AgentView, notices: &mut Vec<String>
 fn drain_front_side_questions(agent: &mut AgentView) -> Vec<Effect> {
     use crate::app::agent::QueueEntryKind;
     let mut effects = Vec::new();
-    if agent.session.loading_replay || agent.load_failed {
+    if agent.session.loading_replay || agent.load_failed || agent.session.hook_block_hold {
         return effects;
     }
     if agent.session.session_id.is_none() {
@@ -385,7 +400,6 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
         log_blocked("loading_replay", sid);
         return QueueDrain::blocked();
     }
-    // A hook blocked the previous prompt: park the local drip-feed queue until the user re-engages (see `hook_block_hold`)
     if agent.session.hook_block_hold {
         log_blocked("hook_block_hold", sid);
         return QueueDrain::blocked();
@@ -436,6 +450,7 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
         Some(q) => q,
         None => return QueueDrain::blocked(),
     };
+    discard_unsupported_queue_images(&mut queued, notices);
     // A paste sent before this session existed (or saved under another session) gets its copy in this session's images/
     // folder now, as a later paste has: the sent prompt names that copy, which its thumbnail is drawn from
     // shortcut: this one write runs on the event loop (a normal paste's copy is already here, so it is skipped); move it
@@ -1283,6 +1298,64 @@ pub(super) fn dispatch_drain_queue(app: &mut AppView) -> Vec<Effect> {
     maybe_drain_queue_and_note_peek(app, id)
 }
 
+pub(crate) fn dispatch_confirmed_send_now(
+    app: &mut AppView,
+    agent_id: AgentId,
+    session_id: &acp::SessionId,
+) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    while let Some(agent) = app.agents.get_mut(&agent_id) {
+        if app.reconnect_pending || agent.session.loading_replay {
+            break;
+        }
+        let blocked = match agent.send_now_awaiting_confirm.front() {
+            Some(PendingSendNow::Shared { id, .. }) => agent.optimistic_queue_ids.contains(id),
+            Some(PendingSendNow::DirectInFlight(_)) => true,
+            _ => false,
+        };
+        if blocked {
+            break;
+        }
+        match agent.send_now_awaiting_confirm.pop_front() {
+            Some(PendingSendNow::Shared {
+                id,
+                expected_version,
+                new_text,
+            }) => {
+                if let Some(row) = agent.shared_queue.iter().find(|row| row.id == id) {
+                    let expected_version = expected_version.unwrap_or(row.version);
+                    arm_send_now_and_paint(
+                        agent,
+                        &id,
+                        new_text.as_ref().map(|text| text.text.as_str()),
+                    );
+                    effects.push(Effect::QueueInterject {
+                        session_id: session_id.clone(),
+                        id,
+                        expected_version,
+                        new_text,
+                    });
+                }
+            }
+            Some(PendingSendNow::Local(id)) => {
+                if let Some(row) = agent.remove_local_queue_row(id) {
+                    agent.record_prompt_in_history(&row.text.text);
+                    effects.extend(super::interject::send_queued_prompt_blocks(
+                        app,
+                        agent_id,
+                        session_id.clone(),
+                        row.text,
+                        row.images,
+                        row.chip_elements,
+                    ));
+                }
+            }
+            Some(PendingSendNow::DirectInFlight(_)) | None => break,
+        }
+    }
+    effects
+}
+
 /// `Action::QueueInterjectShared` arm: map the (possibly edited) queue interject to a fire-and-forget effect scoped to the active agent's session.
 pub(super) fn dispatch_queue_interject_shared(
     app: &mut AppView,
@@ -1292,6 +1365,7 @@ pub(super) fn dispatch_queue_interject_shared(
 ) -> Vec<Effect> {
     match active_agent_session_id(app) {
         Some(session_id) => {
+            let mut parked = false;
             with_active_agent(app, |agent| {
                 // Edited override is user-typed text; keep it Ctrl+R recallable.
                 if let Some(text) = &new_text {
@@ -1299,12 +1373,25 @@ pub(super) fn dispatch_queue_interject_shared(
                 }
                 agent.release_hook_block_hold();
                 agent.note_self_originated_prompt(&id);
+                let optimistic = agent.optimistic_queue_ids.contains(&id);
+                if optimistic || !agent.send_now_awaiting_confirm.is_empty() {
+                    agent.park_shared_send_now(
+                        id.clone(),
+                        (!optimistic).then_some(expected_version),
+                        new_text.clone(),
+                    );
+                    parked = true;
+                    return;
+                }
                 arm_send_now_and_paint(
                     agent,
                     &id,
                     new_text.as_ref().map(|prompt| prompt.text.as_str()),
                 );
             });
+            if parked {
+                return vec![];
+            }
             vec![Effect::QueueInterject {
                 session_id,
                 id,
@@ -1355,11 +1442,24 @@ pub(super) fn dispatch_run_edited_queued_command(
     // That path's restricted-command upsell can't fire here because the classifier already required the same lookup
     let screen_mode = app.screen_mode;
     let gate = {
-        let Some(agent) = app.agents.get(&agent_id) else {
+        let Some(agent) = app.agents.get_mut(&agent_id) else {
             return vec![];
         };
+        let invocation = crate::slash::parse_invocation(text.trim());
+        if invocation
+            .as_ref()
+            .is_some_and(|inv| inv.token == "compact")
+            && super::prompt::refuse_duplicate_compact(
+                agent,
+                &text,
+                false,
+                screen_mode.is_minimal(),
+            )
+        {
+            return maybe_drain_queue_and_note_peek(app, agent_id);
+        }
         let registry = agent.prompt.slash_controller.registry();
-        let mode_refused = crate::slash::parse_invocation(text.trim()).is_some_and(|invocation| {
+        let mode_refused = invocation.is_some_and(|invocation| {
             registry
                 .get_for_dispatch(invocation.token)
                 .is_some_and(|command| {

@@ -2172,7 +2172,13 @@ mod tests {
             }
         })
         .await;
-        let scope = DomainMatcher::new(&["127.0.0.1/v1/docs".to_owned()]);
+        let scope = DomainMatcher::new(&[format!(
+            "{}/docs",
+            base.trim_start_matches("http://").replace(
+                &format!(":{}", Url::parse(&base).unwrap().port().unwrap()),
+                ""
+            )
+        )]);
         // As in production: the client never follows a redirect itself.
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())

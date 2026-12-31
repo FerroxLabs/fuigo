@@ -22,6 +22,7 @@ pub use responses::{
 pub use responses_ptc::{ProgramItem, ProgramOutputItem, patch_request_body};
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const STRUCTURED_OUTPUT_SCHEMA_NAME: &str = "structured_output";
 
@@ -953,6 +954,29 @@ mod request_purpose_tests {
     }
 }
 
+// Zero leaves the allowance inactive until a reply breaks after showing output.
+#[derive(Debug, Default)]
+pub struct OutputRetries(AtomicU32);
+
+impl OutputRetries {
+    pub fn remaining(&self) -> Option<u32> {
+        self.0.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    pub fn stop(&self) {
+        self.0.store(1, Ordering::Relaxed);
+    }
+
+    pub fn record_attempt(&self, broken_output: bool, send_room: u32) {
+        let remaining = match self.remaining() {
+            Some(left) => left.saturating_sub(1).min(send_room),
+            None if broken_output => 2.min(send_room),
+            None => return,
+        };
+        self.0.store(remaining + 1, Ordering::Relaxed);
+    }
+}
+
 /// A complete conversation request that can be sent to either API.
 #[derive(Debug, Clone, Default)]
 pub struct ConversationRequest {
@@ -989,9 +1013,13 @@ pub struct ConversationRequest {
     /// Sends the same model call already made in earlier submissions (the turn loop's resubmits); local, never serialized.
     /// The sampler counts them against `FUIGO_MAX_RETRIES`, so the layers above it cannot multiply the budget.
     pub prior_sends: u32,
+    /// Resends after a broken answer, shared by submissions of the same model call.
+    pub output_retries: Option<Arc<OutputRetries>>,
     /// When the model call made its first send (kept across the turn loop's resubmits); local, never serialized.
     /// The sampler's resend window starts here, not anew at each repeat.
     pub first_send_at: Option<std::time::Instant>,
+    /// Only the interactive terminal can opt a turn into longer overload recovery.
+    pub extended_overload_window: bool,
     pub x_fuigo_agent_id: Option<String>,
     pub x_fuigo_deployment_id: Option<String>,
     pub x_fuigo_user_id: Option<String>,

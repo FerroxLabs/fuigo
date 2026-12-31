@@ -180,7 +180,7 @@ pub fn consumer_upsell_replacement_copy(is_api_key_auth: bool) -> &'static str {
 }
 
 /// User-facing copy for capacity/overload failures (stream `overloaded_error`, HTTP 529, proxy-wrapped 5xx).
-/// See [`SamplingError::is_overloaded`].
+/// See [`SamplingError::is_overloaded_for_display`].
 pub const OVERLOADED_USER_MESSAGE: &str = "Model is temporarily overloaded. Try again in a moment.";
 
 /// The `clientCapabilities._meta` key with which a client asks, on `initialize`, for the over-cap facts in error
@@ -237,7 +237,7 @@ fn map_sampling_err_to_acp_inner(err: SamplingError) -> acp::Error {
     use reqwest::StatusCode;
     let info = fuigo_sampler::SamplingErrorInfo::from(&err);
     // Capacity/overload gets the same short copy everywhere, as the message and as the typed `data.message`
-    if err.is_overloaded() && !err.is_terminal_refusal() {
+    if err.is_overloaded_for_display() && !err.is_terminal_refusal() {
         return acp::Error::new(
             acp::ErrorCode::InternalError.into(),
             OVERLOADED_USER_MESSAGE,
@@ -1254,10 +1254,10 @@ mod tests {
 
         let err_529 = SamplingError::Api {
             status: StatusCode::from_u16(529).expect("valid status"),
-            message: "capacity".into(),
+            message: "refused".into(),
             model_metadata: None,
             retry_after_secs: None,
-            should_retry: None,
+            should_retry: Some(false),
             error_code: None,
             upstream_state: None,
             upstream_type: None,

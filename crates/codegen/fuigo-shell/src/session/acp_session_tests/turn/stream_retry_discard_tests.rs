@@ -13,7 +13,10 @@ use super::transient_retry_loop_tests::{on_session_stack, run_paused};
 use super::*;
 use crate::extensions::notification::RetryState;
 use agent_client_protocol as acp;
-use fuigo_test_support::{MockInferenceServer, MockModelEntry, ScriptedResponse, SseEvent, sse};
+use fuigo_test_support::{
+    InferenceEndpoint, InferenceRequestMatcher, MockInferenceServer, MockModelEntry,
+    ScriptedResponse, SseEvent, sse,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,9 +30,13 @@ enum Wire {
     /// `agent_message_chunk` text.
     Text(String),
     /// `agent_thought_chunk` text; `mirror` when it is the tagged standard-rail copy of a `retry_state`.
-    Thought { text: String, mirror: bool },
+    Thought {
+        text: String,
+        mirror: bool,
+    },
     /// `_fuigo/session_notification` `retry_state`.
     Retry(RetryState),
+    AutoRecoveryStarted,
     /// `tool_call` (P201): a row the client now shows, with its status.
     ToolCall {
         id: String,
@@ -92,6 +99,10 @@ fn capture(
                             update: SessionUpdate::RetryState(rs),
                             ..
                         }) => Some(Wire::Retry(rs)),
+                        Ok(SessionNotification {
+                            update: SessionUpdate::AutoRecoveryStarted { .. },
+                            ..
+                        }) => Some(Wire::AutoRecoveryStarted),
                         _ => None,
                     }
                 }
@@ -141,13 +152,34 @@ async fn run(
     Vec<Wire>,
     Arc<SessionActor>,
 ) {
+    run_with_timeout(server, retry_policy, Duration::from_secs(900)).await
+}
+
+async fn run_with_timeout(
+    server: &MockInferenceServer,
+    retry_policy: fuigo_sampler::RetryPolicy,
+    timeout: Duration,
+) -> (
+    Result<TurnOutcome, agent_client_protocol::Error>,
+    Vec<Wire>,
+    Arc<SessionActor>,
+) {
     let (actor, captured) =
         actor_under_test_with_event_pump(server, SessionKind::Main, retry_policy, true, capture)
             .await;
+    let (outcome, wire) = drive_turn(&actor, captured, timeout).await;
+    (outcome, wire, actor)
+}
+
+async fn drive_turn(
+    actor: &Arc<SessionActor>,
+    captured: Captured,
+    timeout: Duration,
+) -> (Result<TurnOutcome, acp::Error>, Vec<Wire>) {
     let outcome = tokio::time::timeout(
-        Duration::from_secs(900),
+        timeout,
         actor.process_conversation_turn_with_recovery(
-            "req-p188-stream-retry",
+            "stream-retry",
             None,
             None,
             None,
@@ -156,13 +188,20 @@ async fn run(
     )
     .await
     .expect("turn must finish within timeout");
-    // Let the event pump deliver what the turn queued last
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    crate::session::replay_events::flush_replay_actor(&actor.event_tx)
+        .await
+        .expect("flush pending updates");
+    actor
+        .notifications
+        .gateway
+        .send_request(acp::SessionNotification::new(
+            actor.session_info.id.clone(),
+            acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(vec![])),
+        ))
+        .await
+        .expect("gateway reached the end of the turn updates");
     let wire = captured.lock().unwrap().clone();
-    (outcome, wire, actor)
+    (outcome, wire)
 }
 
 fn texts(wire: &[Wire]) -> String {
@@ -232,6 +271,12 @@ fn p188_sampler_resend_after_output_tells_the_client_to_discard_it() {
             );
             let d = discards(&wire);
             assert_eq!(d.len(), 2, "one discard per dead attempt: {wire:?}");
+            for &index in &d {
+                assert!(matches!(
+                    &wire[index],
+                    Wire::Retry(RetryState::Retrying { max_retries: 3, .. })
+                ));
+            }
             let (a1, a2, a3) = (
                 index_of_text(&wire, "A1"),
                 index_of_text(&wire, "A2"),
@@ -257,6 +302,367 @@ fn p188_sampler_resend_after_output_tells_the_client_to_discard_it() {
                     .as_deref(),
                 Some("A3")
             );
+        })
+    });
+}
+
+#[test]
+fn streamed_stalls_share_three_attempts_across_sampler_and_session() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            let foreground = InferenceRequestMatcher::foreground(InferenceEndpoint::Responses);
+            let mut events = sse::responses_api_script_exact("A", "test");
+            // The gate must stop the completion event to stall the reply.
+            events.truncate(events.len() - 1);
+            let gates: Vec<_> = (0..3)
+                .map(|n| {
+                    server.expect_response_blocked(
+                        format!("stall-{n}"),
+                        foreground,
+                        ScriptedResponse::sse(events.clone()),
+                    )
+                })
+                .collect();
+            let (outcome, wire, actor) = run_with_timeout(
+                &server,
+                fuigo_sampler::RetryPolicy::default(),
+                Duration::from_secs(1_800),
+            )
+            .await;
+            drop(gates);
+
+            let Err(error) = outcome else {
+                panic!("three streamed stalls must end the turn");
+            };
+            assert_eq!(
+                crate::sampling::error::error_kind_from_error(&error),
+                Some(fuigo_sampler::SamplingErrorKind::IdleTimeout)
+            );
+            assert_eq!(server.request_count_for("/v1/responses"), 3);
+            assert_eq!(actor.transient_retries_prompt_total.get(), 1);
+            assert_eq!(texts(&wire), "AAA");
+            assert_eq!(discards(&wire).len(), 2);
+            assert_eq!(visible_reply(&wire), "A");
+            assert!(wire.iter().any(|frame| matches!(
+                frame,
+                Wire::Retry(RetryState::Failed { error_type, .. }) if error_type == "idle_timeout"
+            )));
+        })
+    });
+}
+
+#[test]
+fn silent_failures_spend_the_broken_answer_allowance() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            for last_failure in [ScriptedResponse::text(503, "Overloaded"), complete("")] {
+                let server =
+                    MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                        .await
+                        .expect("mock inference server");
+                server.enqueue_response("/v1/responses", truncated("partial"));
+                server.enqueue_response("/v1/responses", ScriptedResponse::text(503, "Overloaded"));
+                server.enqueue_response("/v1/responses", last_failure);
+                server.enqueue_response("/v1/responses", complete("extra"));
+
+                let (outcome, _, _) = run(&server, fuigo_sampler::RetryPolicy::default()).await;
+
+                assert!(outcome.is_err());
+                assert_eq!(server.request_count_for("/v1/responses"), 3);
+            }
+        })
+    });
+}
+
+#[test]
+fn completion_recovery_cannot_resend_an_exhausted_answer() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            for text in ["A1", "A2", "A3"] {
+                server.enqueue_response("/v1/responses", truncated(text));
+            }
+            server.enqueue_response("/v1/responses", complete("extra"));
+            let (actor, captured) = actor_under_test_with_event_pump(
+                &server,
+                SessionKind::Main,
+                fuigo_sampler::RetryPolicy::default(),
+                true,
+                capture,
+            )
+            .await;
+            *actor.agent.borrow_mut() = test_agent_with_completion_requirement("finish", 1).await;
+
+            let (outcome, wire) = drive_turn(&actor, captured, Duration::from_secs(900)).await;
+
+            assert!(outcome.is_err());
+            assert_eq!(server.request_count_for("/v1/responses"), 3);
+            assert!(!wire.contains(&Wire::AutoRecoveryStarted));
+            assert_eq!(discards(&wire).len(), 2);
+            assert_eq!(visible_reply(&wire), "A3");
+        })
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn an_unaccepted_tool_reply_keeps_the_broken_answer_limit() {
+    use fuigo_tools::implementations::{
+        fuigo_build::image_gen::ImageGenTool, search_tool::SearchTool,
+    };
+    use fuigo_tools::registry::types::{ToolConfig, ToolServerConfig};
+
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    on_session_stack(|| {
+        run_paused(|| async {
+            for adaptive in [true, false] {
+                let mode = if adaptive { "adaptive" } else { "full" };
+                let _mode = fuigo_test_support::EnvGuard::set("FUIGO_TOOL_PRESENTATION", mode);
+                let server =
+                    MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                        .await
+                        .expect("mock inference server");
+                for text in ["first partial", "second partial"] {
+                    server.enqueue_response("/v1/responses", truncated(text));
+                }
+                let cap = fuigo_tools::media_gen_limits::DEFAULT_MAX_PARALLEL_IMAGE_GEN;
+                let calls = if adaptive { 1 } else { cap * 2 };
+                let output = (0..calls)
+                    .map(|i| {
+                        serde_json::json!({
+                            "type": "function_call",
+                            "call_id": format!("image_{i}"),
+                            "name": "image_gen",
+                            "arguments": "{}"
+                        })
+                    })
+                    .collect();
+                server.enqueue_response(
+                    "/v1/responses",
+                    ScriptedResponse::sse(sse::with_terminal_output_items(
+                        sse::responses_api_script_exact("", "test"),
+                        output,
+                    )),
+                );
+                server.enqueue_response("/v1/responses", complete("next answer"));
+                let (actor, captured) = actor_under_test_with_event_pump(
+                    &server,
+                    SessionKind::Main,
+                    fuigo_sampler::RetryPolicy::default(),
+                    true,
+                    capture,
+                )
+                .await;
+                let mut definition = fuigo_agent::AgentDefinition::default_fuigo_build();
+                if adaptive {
+                    definition = test_agent_with_completion_requirement("finish", 1)
+                        .await
+                        .definition()
+                        .clone();
+                    actor
+                        .rebuild_spec
+                        .mcp_configured
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut metadata = actor.tool_metadata_snapshot.lock().unwrap();
+                    let presentation = &mut metadata.native_presentation;
+                    let hints = presentation.pending_checkpoint().unwrap();
+                    presentation.checkpoint_saved(hints);
+                }
+                *actor.agent.borrow_mut() = test_agent_from_config(
+                    ToolServerConfig {
+                        tools: vec![
+                            ToolConfig::for_tool::<ImageGenTool>(),
+                            ToolConfig::for_tool::<SearchTool>(),
+                        ],
+                        behavior_preset: None,
+                    },
+                    definition,
+                    Arc::new(fuigo_tools::computer::local::LocalTerminalBackend::new()),
+                )
+                .await;
+
+                let (outcome, wire) = drive_turn(&actor, captured, Duration::from_secs(900)).await;
+
+                assert_eq!(discards(&wire).len(), 2);
+                if adaptive {
+                    let Err(error) = outcome else {
+                        panic!("the undiscovered tool must be rejected");
+                    };
+                    assert!(format!("{error:?}").contains("Native tool was not advertised"));
+                    assert_eq!(server.request_count_for("/v1/responses"), 3);
+                    assert!(!wire.contains(&Wire::AutoRecoveryStarted));
+                } else {
+                    assert!(!wire.iter().any(|frame| matches!(
+                        frame,
+                        Wire::Retry(RetryState::Retrying { reason, .. })
+                            if reason.contains("parallel media-gen")
+                    )));
+                    let excess_id = format!("image_{cap}");
+                    assert!(wire.contains(&Wire::ToolUpdate {
+                        id: excess_id,
+                        status: acp::ToolCallStatus::Failed,
+                    }));
+                }
+            }
+        })
+    });
+}
+
+fn assert_required_tool_recovery_respects_refusal(reply: ScriptedResponse, message: &'static str) {
+    on_session_stack(move || {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            server.enqueue_response("/v1/responses", reply);
+            server.enqueue_response("/v1/responses", complete("extra"));
+            let (actor, captured) = actor_under_test_with_event_pump(
+                &server,
+                SessionKind::Main,
+                fuigo_sampler::RetryPolicy::default(),
+                true,
+                capture,
+            )
+            .await;
+            *actor.agent.borrow_mut() = test_agent_with_completion_requirement("finish", 1).await;
+
+            let (outcome, wire) = drive_turn(&actor, captured, Duration::from_secs(900)).await;
+
+            let Err(error) = outcome else {
+                panic!("the provider refusal must end the turn");
+            };
+            assert!(format!("{error:?}").contains(message), "{error:?}");
+            assert_eq!(server.request_count_for("/v1/responses"), 1);
+            assert!(!wire.contains(&Wire::AutoRecoveryStarted));
+            assert!(
+                !wire
+                    .iter()
+                    .any(|frame| matches!(frame, Wire::Retry(RetryState::Retrying { .. })))
+            );
+        })
+    });
+}
+
+#[test]
+fn required_tool_recovery_honors_the_stream_retry_veto() {
+    let mut reply = ScriptedResponse::sse(vec![SseEvent::data(
+        serde_json::json!({
+            "type": "response.failed",
+            "sequence_number": 0,
+            "response": {
+                "id": "reply",
+                "object": "response",
+                "created_at": 1,
+                "model": "test",
+                "status": "failed",
+                "output": [],
+                "error": {"code": "server_error", "message": "Model is at capacity"}
+            }
+        })
+        .to_string(),
+    )]);
+    reply
+        .headers
+        .push(("x-should-retry".into(), "false".into()));
+    assert_required_tool_recovery_respects_refusal(reply, "at capacity");
+}
+
+#[test]
+fn required_tool_recovery_keeps_an_unavailable_model_terminal() {
+    let reply = ScriptedResponse::json(
+        503,
+        serde_json::json!({"code": "model_unavailable", "error": "Model not available"}),
+    );
+    assert_required_tool_recovery_respects_refusal(reply, "Model not available");
+}
+
+#[test]
+fn fully_empty_reply_does_not_extend_overload_window() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            server.enqueue_response("/v1/responses", complete(""));
+            let mut overload = ScriptedResponse::text(503, "Overloaded");
+            overload.headers.push(("retry-after".into(), "100".into()));
+            server.enqueue_response("/v1/responses", overload.clone());
+            server.enqueue_response("/v1/responses", overload);
+            server.enqueue_response("/v1/responses", complete("extra"));
+
+            let policy = fuigo_sampler::RetryPolicy {
+                max_retries: 4,
+                ..Default::default()
+            };
+            let started = tokio::time::Instant::now();
+            let (outcome, _, _) = run(&server, policy).await;
+
+            assert!(outcome.is_err());
+            assert!(started.elapsed() < fuigo_sampler::retry::RESEND_WINDOW);
+            assert_eq!(server.request_count_for("/v1/responses"), 3);
+        })
+    });
+}
+
+#[test]
+fn four_refusals_before_output_leave_both_stream_resends_available() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            for _ in 0..4 {
+                server.enqueue_response("/v1/responses", ScriptedResponse::text(503, "Overloaded"));
+            }
+            for text in ["A1", "A2", "A3"] {
+                server.enqueue_response("/v1/responses", truncated(text));
+            }
+            server.enqueue_response("/v1/responses", complete("A4"));
+
+            let (outcome, wire, _) = run(&server, fuigo_sampler::RetryPolicy::default()).await;
+
+            assert!(outcome.is_err(), "the third broken stream ends the turn");
+            assert_eq!(server.request_count_for("/v1/responses"), 7);
+            assert_eq!(texts(&wire), "A1A2A3");
+            assert_eq!(discards(&wire).len(), 2);
+            assert_eq!(visible_reply(&wire), "A3");
+        })
+    });
+}
+
+#[test]
+fn broken_streams_get_both_resends_after_think_only_replies() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            for reasoning in ["Let me think", "Another approach"] {
+                server.enqueue_response(
+                    "/v1/responses",
+                    ScriptedResponse::sse(sse::responses_api_reasoning_only_events(
+                        reasoning, "test",
+                    )),
+                );
+            }
+            for text in ["A1", "A2", "A3"] {
+                server.enqueue_response("/v1/responses", truncated(text));
+            }
+            server.enqueue_response("/v1/responses", complete("A4"));
+
+            let (outcome, wire, _) = run(&server, fuigo_sampler::RetryPolicy::default()).await;
+
+            assert!(outcome.is_err(), "the third broken stream ends the turn");
+            assert_eq!(server.request_count_for("/v1/responses"), 5);
+            assert_eq!(texts(&wire), "A1A2A3");
+            assert_eq!(visible_reply(&wire), "A3");
         })
     });
 }

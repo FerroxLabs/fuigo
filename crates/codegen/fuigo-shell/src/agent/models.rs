@@ -169,6 +169,8 @@ struct CatalogState {
     prefetched: Option<IndexMap<String, ModelEntry>>,
     models: IndexMap<String, ModelEntry>,
     etag: Option<String>,
+    // A disk snapshot can outlive the newer rows already visible in this process.
+    fetched_at: Option<DateTime<Utc>>,
     /// Gates whether the apply path reselects the default (first real catalog)
     has_fetched_real_catalog: bool,
     /// `allowed_models` matched nothing; the prompt path blocks instead.
@@ -475,26 +477,32 @@ impl ModelsManager {
         cfg: &config::Config,
         prefetched_models: Option<IndexMap<String, ModelEntry>>,
         auth_manager: Arc<AuthManager>,
+        startup: Option<Arc<ModelsCacheWrite>>,
     ) -> Result<Self, String> {
         let is_session_auth = auth_manager
             .current_or_expired()
             .is_some_and(|a| a.is_session_auth());
         let fetch_auth = ModelFetchAuth::resolve(&cfg.endpoints, auth_manager.current().is_some());
         let mut cached_etag = None;
+        let mut fetched_at = None;
+        let mut deferred = None;
         let prefetched_models = prefetched_models.or_else(|| {
-            let cache = ModelsCacheManager::new();
-            // Same accessor the write paths use; see `cache_identity`.
-            let auth_snapshot = auth_manager.current();
-            cache
-                .load_fresh(
-                    &models_cache_identity(auth_snapshot.as_ref(), &cfg.endpoints),
-                    &fetch_auth.cache_auth_method(),
-                    &active_model_source(&cfg.endpoints, fetch_auth).cache_origin(),
-                )
-                .map(|c| {
-                    cached_etag = c.etag;
-                    c.models
-                })
+            let identity = models_cache_identity(auth_manager.current().as_ref(), &cfg.endpoints);
+            let method = fetch_auth.cache_auth_method();
+            let origin = active_model_source(&cfg.endpoints, fetch_auth).cache_origin();
+            let cached = if let Some(write) = startup
+                && write.matches(&identity, &method, &origin)
+                && crate::util::config::resolve_remote_fetch_enabled()
+            {
+                let rows = write.rows();
+                deferred = Some(write);
+                rows
+            } else {
+                ModelsCacheManager::new().load_fresh(&identity, &method, &origin)?
+            };
+            fetched_at = Some(cached.list_fetched_at());
+            cached_etag = cached.etag;
+            Some(cached.models)
         });
         let has_prefetched = prefetched_models.is_some();
         let catalog = resolve_model_catalog(cfg, prefetched_models.clone());
@@ -533,11 +541,15 @@ impl ModelsManager {
             cat.has_fetched_real_catalog = true;
             // With the etag, the first check renews instead of refetching.
             cat.etag = cached_etag;
+            cat.fetched_at = fetched_at;
             mgr.inner
                 .catalog_progress
                 .send_replace(CatalogProgress::Ready);
         }
         fuigo_sampler::client::set_chat_prompt_cache_key(cfg.models.prompt_cache_key == Some(true));
+        if let Some(write) = deferred {
+            write.publish();
+        }
         Ok(mgr)
     }
 
@@ -1207,6 +1219,10 @@ impl ModelsManager {
         }
         {
             let mut cat = self.inner.catalog.write();
+            if cat.has_fetched_real_catalog || cat.fetched_at > Some(cached.list_fetched_at()) {
+                return false;
+            }
+            cat.fetched_at = Some(cached.list_fetched_at());
             cat.prefetched = Some(cached.models);
             cat.models = models;
         }
@@ -1249,24 +1265,17 @@ impl ModelsManager {
         let remote = crate::util::config::resolve_remote_fetch_enabled();
         match refresh {
             CatalogRefresh::Force => {
-                let (providers, auth_providers) = {
-                    let cfg = self.inner.cfg.read();
-                    (cfg.model_providers.clone(), cfg.auth_providers.clone())
-                };
-                let providers_refreshed = crate::auth::key_models::refresh_config_providers_forced(
-                    &providers,
-                    &auth_providers,
-                )
-                .await;
-                if providers_refreshed {
-                    let cfg = self.inner.cfg.read().clone();
-                    self.apply_config(cfg);
-                }
                 if remote {
                     self.inner.cache.invalidate();
                 }
-                let fetched = remote && self.fetch_and_apply().await;
-                self.notify_models_updated();
+                let (fetched, providers_refreshed) = tokio::join!(
+                    async {
+                        let fetched = remote && self.fetch_and_apply().await;
+                        self.notify_models_updated();
+                        fetched
+                    },
+                    self.load_provider_lists(true),
+                );
                 fetched || providers_refreshed
             }
             CatalogRefresh::Revalidate => {
@@ -1285,24 +1294,11 @@ impl ModelsManager {
             cat.etag.as_deref() == Some(etag.as_str())
         };
         if same_etag {
-            self.renew_cache_ttl().await;
+            self.spawn_cache_renewal();
             return;
         }
         tracing::info!(etag = %etag, "models etag changed, refreshing");
         self.spawn_fetch(Some(etag));
-    }
-
-    /// Stamp the disk catalog fresh: the server says it still holds.
-    async fn renew_cache_ttl(&self) {
-        let fetch_auth = *self.inner.fetch_auth.read();
-        self.inner
-            .cache
-            .renew_ttl(
-                &self.cache_identity(),
-                &fetch_auth.cache_auth_method(),
-                &self.cache_origin(),
-            )
-            .await;
     }
 
     /// An interactive sign-in (or an installed runtime key) just succeeded: forget every remembered model-list
@@ -1384,6 +1380,7 @@ impl ModelsManager {
             let mut cat = self.inner.catalog.write();
             cat.generation += 1;
             cat.etag = None;
+            cat.fetched_at = None;
         }
         let has_session = self.inner.auth_manager.current_or_expired().is_some();
         let fetch_auth = self.choose_fetch_auth(&config.endpoints);
@@ -1489,63 +1486,90 @@ impl ModelsManager {
         self.inner.auth_notice.subscribe()
     }
 
-    /// One background fetch through the 401 throttle. `None`: skipped, the credential was recently rejected.
-    /// The flag distinguishes a disk hit from a server response even if cache invalidation failed.
+    /// A successful apply reports whether the server answered, even if invalidation failed.
     async fn fetch_throttled(
         &self,
-        endpoints: config::EndpointsConfig,
+        cfg: &config::Config,
         auth: Option<FuigoAuth>,
         fetch_auth: ModelFetchAuth,
         revalidate: Option<u64>,
         generation: u64,
-    ) -> Option<(Option<IndexMap<String, ModelEntry>>, bool)> {
+        mut new_etag: Option<String>,
+    ) -> Option<bool> {
         let credential = credential_fingerprint(auth.as_ref());
         if self.auth_gate_blocks(credential) {
             tracing::debug!("model catalog: fetch skipped, the credential was rejected recently");
             return None;
         }
         let endpoint = &self.inner.endpoint;
+        let endpoints = cfg.endpoints.clone();
         let request = if revalidate.is_some() {
             endpoint.revalidate_models_outcome(endpoints, auth, fetch_auth)
         } else {
             endpoint.fetch_models_outcome(endpoints, auth, fetch_auth)
         };
-        let outcome = tokio::time::timeout(crate::http::STARTUP_FETCH_TIMEOUT, request).await;
-        let cached = matches!(outcome, Ok(ModelsFetchOutcome::Cached(_)));
+        let outcome = request.await;
+        let cached = matches!(outcome, ModelsFetchOutcome::Cached(_));
+        let renew = matches!(outcome, ModelsFetchOutcome::NotModified(_));
+        let mut deferred = None;
+        let mut fetched_at = None;
         let models = match outcome {
-            Ok(ModelsFetchOutcome::Fetched(models)) => {
+            ModelsFetchOutcome::Deferred(write) => {
+                if !write.matches(
+                    &self.cache_identity(),
+                    &fetch_auth.cache_auth_method(),
+                    &self.cache_origin(),
+                ) || !crate::util::config::resolve_remote_fetch_enabled()
+                {
+                    return None;
+                }
+                self.note_fetch_succeeded();
+                let models = write.data.models.clone();
+                new_etag = write.data.etag.clone().or(new_etag);
+                fetched_at = Some(write.data.list_fetched_at());
+                deferred = Some(write);
+                Some(models)
+            }
+            ModelsFetchOutcome::Fetched(models) => {
                 self.note_fetch_succeeded();
                 Some(models)
             }
             // A 304: the disk catalog holds for another TTL. Its rows are applied unless they are the ones already
             // applied (another window may have rewritten it); a re-apply of the same rows would wake every
             // catalog-reload watcher for nothing.
-            Ok(ModelsFetchOutcome::NotModified(models)) => {
-                self.note_fetch_succeeded();
-                // It vouches for the revision it validated; a catalog applied since (a `force`) is newer.
-                if revalidate
-                    .is_some_and(|validated| validated != self.inner.catalog.read().revision)
+            ModelsFetchOutcome::NotModified(disk) => {
+                let cat = self.inner.catalog.read();
+                if cat.generation != generation
+                    || revalidate.is_some_and(|r| r != cat.revision)
+                    || cat.fetched_at > Some(disk.list_fetched_at())
                 {
-                    tracing::info!(
-                        "model catalog 304 discarded: a newer catalog applied during the request"
-                    );
                     return None;
                 }
-                self.renew_cache_ttl().await;
-                let applied = self.inner.catalog.read().prefetched.clone();
-                if applied.is_some_and(|applied| same_rows(&applied, &models)) {
+                self.note_fetch_succeeded();
+                if cat
+                    .prefetched
+                    .as_ref()
+                    .is_some_and(|m| same_rows(m, &disk.models))
+                {
+                    drop(cat);
+                    self.spawn_cache_renewal();
                     return None;
                 }
-                Some(models)
+                fetched_at = Some(disk.list_fetched_at());
+                new_etag = disk.etag;
+                Some(disk.models)
             }
-            // A fresh disk catalog sent nothing: it neither lifts nor extends a 401 wait.
-            Ok(ModelsFetchOutcome::Cached(models)) => Some(models),
-            Ok(ModelsFetchOutcome::AuthRejected) => {
+            ModelsFetchOutcome::Cached(rows) => {
+                fetched_at = Some(rows.list_fetched_at());
+                new_etag = rows.etag;
+                Some(rows.models)
+            }
+            ModelsFetchOutcome::AuthRejected => {
                 self.note_auth_rejected(credential);
                 None
             }
-            Ok(ModelsFetchOutcome::Unavailable) => None,
-            Err(_elapsed) => {
+            ModelsFetchOutcome::Unavailable => None,
+            ModelsFetchOutcome::TimedOut => {
                 let cat = self.inner.catalog.read();
                 if cat.generation == generation && !cat.has_fetched_real_catalog {
                     self.inner
@@ -1559,7 +1583,27 @@ impl ModelsManager {
                 None
             }
         };
-        Some((models, cached))
+        if !self
+            .apply_refresh_result_fenced(cfg, models, new_etag, generation, revalidate, fetched_at)
+        {
+            return None;
+        }
+        if let Some(write) = deferred {
+            write.publish();
+        } else if renew {
+            self.spawn_cache_renewal();
+        }
+        Some(!cached)
+    }
+
+    fn spawn_cache_renewal(&self) {
+        let mgr = self.clone();
+        let identity = self.cache_identity();
+        let method = self.inner.fetch_auth.read().cache_auth_method();
+        let origin = self.cache_origin();
+        tokio::spawn(async move {
+            mgr.inner.cache.renew_ttl(&identity, &method, &origin).await;
+        });
     }
 
     fn notify_models_updated(&self) {
@@ -1592,6 +1636,7 @@ impl ModelsManager {
     }
 
     fn reload_from_cache_manager(&self, cache: &ModelsCacheManager) {
+        let generation = self.inner.catalog.read().generation;
         let fetch_auth = *self.inner.fetch_auth.read();
         let Some(cached) = cache.load_fresh(
             &self.cache_identity(),
@@ -1602,23 +1647,36 @@ impl ModelsManager {
             return;
         };
 
-        let same_content = {
-            let cat = self.inner.catalog.read();
-            cat.prefetched.as_ref().is_some_and(|current| {
-                serde_json::to_string(current).ok() == serde_json::to_string(&cached.models).ok()
-            })
-        };
-        if same_content {
-            if cached.etag.is_some() {
-                self.inner.catalog.write().etag = cached.etag;
+        let fetched_at = Some(cached.list_fetched_at());
+        {
+            let mut cat = self.inner.catalog.write();
+            if cat.generation != generation || cat.fetched_at > fetched_at {
+                return;
             }
-            tracing::debug!("models cache changed on disk but catalog is identical; skipping");
-            return;
+            if cat.prefetched.as_ref().is_some_and(|current| {
+                serde_json::to_string(current).ok() == serde_json::to_string(&cached.models).ok()
+            }) {
+                if cached.etag.is_some() {
+                    cat.etag = cached.etag;
+                }
+                cat.fetched_at = fetched_at;
+                tracing::debug!("models cache changed on disk but catalog is identical; skipping");
+                return;
+            }
         }
 
         let cfg = self.inner.cfg.read().clone();
         let count = cached.models.len();
-        self.apply_catalog(&cfg, cached.models, cached.etag);
+        if !self.apply_catalog_fenced(
+            &cfg,
+            cached.models,
+            cached.etag,
+            generation,
+            None,
+            fetched_at,
+        ) {
+            return;
+        }
         tracing::info!(count, "model catalog hot-reloaded from disk cache");
         fuigo_telemetry::unified_log::info(
             "model catalog: reloaded from external disk-cache write",
@@ -1748,11 +1806,6 @@ impl ModelsManager {
         self.spawn_background_refresh_inner(crate::util::config::resolve_remote_fetch_enabled());
     }
 
-    /// Ask each provider whose API key is in the environment for its model list (at most once a day
-    /// per provider; failures keep the cached list), then rebuild the catalogue so the models join
-    /// the ranked list. No key, no request.
-    /// The same for the user's own `[model_providers.<id>]` entries with a base URL and an `env_key` or command
-    /// `auth` (W-CLI-44): they need no Fuigo login.
     pub fn spawn_provider_model_refresh(&self) {
         self.refresh_provider_lists(false);
     }
@@ -1765,28 +1818,49 @@ impl ModelsManager {
             retry || !lists.loaded
         });
         tokio::spawn(async move {
-            let (providers, auth_providers) = {
-                let cfg = mgr.inner.cfg.read();
-                (cfg.model_providers.clone(), cfg.auth_providers.clone())
-            };
-            let asked = crate::auth::key_models::refresh_stale(&providers, &auth_providers).await;
-            if asked.iter().any(|(_, listed)| *listed) {
-                let cfg = mgr.inner.cfg.read().clone();
-                mgr.apply_config(cfg);
-                mgr.notify_models_updated();
-            }
+            mgr.load_provider_lists(false).await;
             mgr.inner.provider_lists.send_modify(|lists| {
-                for (provider, listed) in asked {
-                    if listed {
-                        lists.failed.remove(&provider);
-                    } else {
-                        lists.failed.insert(provider);
-                    }
-                }
                 lists.loading -= usize::from(first_load);
                 lists.loaded |= lists.loading == 0;
             });
         });
+    }
+
+    async fn load_provider_lists(&self, force: bool) -> bool {
+        let (providers, auth_providers) = {
+            let cfg = self.inner.cfg.read();
+            (cfg.model_providers.clone(), cfg.auth_providers.clone())
+        };
+        crate::auth::key_models::refresh_lists(&providers, &auth_providers, force, |id, listed| {
+            self.inner.provider_lists.send_modify(|lists| {
+                if listed {
+                    lists.failed.remove(id);
+                } else {
+                    lists.failed.insert(id.to_owned());
+                }
+            });
+            if listed {
+                let cfg = self.inner.cfg.read().clone();
+                {
+                    // A concurrent Flux fetch may have replaced the base list.
+                    let mut cat = self.inner.catalog.write();
+                    let models = resolve_model_catalog(&cfg, cat.prefetched.clone());
+                    if cat.has_fetched_real_catalog && validate_selectable(&cfg, &models).is_err() {
+                        return;
+                    }
+                    if cat.has_fetched_real_catalog || effective_allowlist(&cfg).is_fleet() {
+                        cat.allowlist_excludes_all = allowlist_matches_nothing(&cfg, &models);
+                    }
+                    cat.models = models;
+                }
+                self.note_catalog_reload();
+                self.reselect_current_model_if_missing(&cfg);
+                self.notify_models_updated();
+            }
+        })
+        .await
+        .iter()
+        .any(|(_, listed)| *listed)
     }
 
     fn spawn_background_refresh_inner(&self, remote_fetch_enabled: bool) {
@@ -2010,25 +2084,11 @@ impl ModelsManager {
             let auth = Self::bounded_startup_auth(&mgr.inner.auth_manager).await;
             let cfg = mgr.inner.cfg.read().clone();
             let fetch_auth = mgr.choose_fetch_auth(&cfg.endpoints);
-            let Some((new_prefetched, _)) = mgr
-                .fetch_throttled(
-                    cfg.endpoints.clone(),
-                    auth,
-                    fetch_auth,
-                    validated,
-                    generation,
-                )
+            if mgr
+                .fetch_throttled(&cfg, auth, fetch_auth, validated, generation, new_etag)
                 .await
-            else {
-                return;
-            };
-            if !mgr.apply_refresh_result_fenced(
-                &cfg,
-                new_prefetched,
-                new_etag,
-                generation,
-                validated,
-            ) {
+                .is_none()
+            {
                 return;
             }
             tracing::info!("models manager refreshed");
@@ -2060,60 +2120,47 @@ impl ModelsManager {
                 "fetch_auth": format!("{fetch_auth:?}"),
             })),
         );
-        let Some((new_prefetched, cached)) = self
-            .fetch_throttled(cfg.endpoints.clone(), auth, fetch_auth, None, generation)
+        let Some(fetched) = self
+            .fetch_throttled(&cfg, auth, fetch_auth, None, generation, None)
             .await
         else {
             return false;
         };
-        let success =
-            self.apply_refresh_result_fenced(&cfg, new_prefetched, None, generation, None);
-        if success {
-            fuigo_telemetry::unified_log::info(
-                "model catalog: fetch succeeded",
-                None,
-                Some(serde_json::json!({
-                    "model_count": self.available().len(),
-                })),
-            );
-        }
-        success && !cached
+        fuigo_telemetry::unified_log::info(
+            "model catalog: fetch succeeded",
+            None,
+            Some(serde_json::json!({
+                "model_count": self.available().len(),
+            })),
+        );
+        fetched
     }
 
-    /// Publish a resolved catalog under one atomic write, then reselect the model (default on first real catalog, else keep current if present).
-    fn apply_catalog(
-        &self,
-        cfg: &config::Config,
-        models: IndexMap<String, ModelEntry>,
-        new_etag: Option<String>,
-    ) {
-        let _ = self.apply_catalog_fenced(cfg, models, new_etag, None, None);
-    }
-
-    /// Discards a result captured before an identity change, or a revalidation of a catalog `revision` that is no
-    /// longer current; returns whether the catalog applied.
+    /// Rejects results for an old identity, superseded revalidations and older snapshots.
     fn apply_catalog_fenced(
         &self,
         cfg: &config::Config,
         models: IndexMap<String, ModelEntry>,
         new_etag: Option<String>,
-        generation: Option<u64>,
+        generation: u64,
         revision: Option<u64>,
+        fetched_at: Option<DateTime<Utc>>,
     ) -> bool {
         let (first_real_catalog, excludes_all) = {
             let mut cat = self.inner.catalog.write();
-            if let Some(generation) = generation
-                && cat.generation != generation
-            {
+            if cat.generation != generation {
                 tracing::info!("model catalog result discarded: identity changed during fetch");
                 return false;
             }
-            if revision.is_some_and(|revision| revision != cat.revision) {
+            if revision.is_some_and(|revision| revision != cat.revision)
+                || fetched_at.is_some_and(|at| cat.fetched_at > Some(at))
+            {
                 tracing::info!(
-                    "model catalog revalidation discarded: a newer catalog applied during it"
+                    "model catalog result discarded: a newer catalog is already applied"
                 );
                 return false;
             }
+            cat.fetched_at = fetched_at.or(cat.fetched_at);
             cat.revision += 1;
             let first_real_catalog = !cat.has_fetched_real_catalog;
             cat.has_fetched_real_catalog = true;
@@ -2151,7 +2198,7 @@ impl ModelsManager {
         new_etag: Option<String>,
     ) -> bool {
         let generation = self.inner.catalog.read().generation;
-        self.apply_refresh_result_fenced(config, new_prefetched, new_etag, generation, None)
+        self.apply_refresh_result_fenced(config, new_prefetched, new_etag, generation, None, None)
     }
 
     fn apply_refresh_result_fenced(
@@ -2161,6 +2208,7 @@ impl ModelsManager {
         new_etag: Option<String>,
         generation: u64,
         revision: Option<u64>,
+        fetched_at: Option<DateTime<Utc>>,
     ) -> bool {
         let Some(new_prefetched) = new_prefetched else {
             tracing::warn!("model refresh failed, leaving existing models unchanged");
@@ -2186,7 +2234,14 @@ impl ModelsManager {
             );
             return false;
         };
-        self.apply_catalog_fenced(config, new_prefetched, new_etag, Some(generation), revision)
+        self.apply_catalog_fenced(
+            config,
+            new_prefetched,
+            new_etag,
+            generation,
+            revision,
+            fetched_at,
+        )
     }
 
     /// Whether this manager's config lets a reasoning-effort route reach model id `routed` (P169 fleet pin).

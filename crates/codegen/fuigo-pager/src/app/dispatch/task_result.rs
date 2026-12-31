@@ -17,7 +17,7 @@ use super::ctx::{find_agent_by_session_id, get_active_agent_mut};
 use super::notes::{handle_btw_response, handle_memory_note_saved};
 use super::prompt::{
     defer_to_open_reload_window, handle_compact_complete, handle_prompt_response,
-    handle_suggestion_debounce_expired,
+    handle_suggestion_debounce_expired, take_deferred_queue_resume,
 };
 use super::queue::push_and_page_flip;
 use super::rewind::{
@@ -842,8 +842,15 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             verdicts,
             prompt_id,
         } => {
-            let effects =
-                handle_prompt_response(app, agent_id, result, http_status, verdicts, prompt_id);
+            let effects = handle_prompt_response(
+                app,
+                agent_id,
+                result,
+                http_status,
+                verdicts,
+                prompt_id,
+                true,
+            );
             app.refresh_status_line_for(agent_id);
             effects
         }
@@ -852,8 +859,32 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             session_id,
             prompt_id,
             error,
+            http_status,
+            verdicts,
             blocks,
         } => {
+            if app.agents.get(&agent_id).is_none_or(|agent| {
+                agent.session.session_id.as_ref() != Some(&session_id)
+                    || agent.shared_queue.iter().any(|row| {
+                        row.id == prompt_id
+                            && row.kind == fuigo_shell::session::prompt_queue::STOPPED_PROMPT_KIND
+                    })
+            }) {
+                return vec![];
+            }
+            let Some(blocks) = blocks else {
+                let effects = handle_prompt_response(
+                    app,
+                    agent_id,
+                    Err(error),
+                    http_status,
+                    verdicts,
+                    Some(prompt_id),
+                    false,
+                );
+                app.refresh_status_line_for(agent_id);
+                return effects;
+            };
             let sid = session_id.0.to_string();
             super::queue::retire_optimistic_echo(
                 &mut app.optimistic_prompt_echoes,
@@ -913,6 +944,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 };
                 agent.session.pending_prompts.push_front(row);
                 agent.show_toast(&format!("Send now failed. Requeued: {error}"));
+                return super::queue::dispatch_confirmed_send_now(app, agent_id, &session_id);
             }
             vec![]
         }
@@ -994,32 +1026,34 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             else {
                 return vec![];
             };
+            let mut effects = Vec::new();
             if switched {
                 agent.session.model_switch_pending = false;
                 agent.session.models.model_changed_during_switch = false;
+                effects.extend(take_deferred_queue_resume(agent));
             }
             let Some(limit) = agent
                 .limit_prompt
                 .as_mut()
                 .filter(|limit| limit.pending == Some(ticket))
             else {
-                return vec![];
+                return effects;
             };
             if let Err(error) = result {
                 limit.pending = None;
                 if let SwitchModelError::Other(message) = error {
                     agent.show_toast(&message);
                 } else if let Some(model) = limit.failover.clone() {
-                    return handle_switch_model_complete(
+                    effects.extend(handle_switch_model_complete(
                         app,
                         id,
                         acp::ModelId::new(model),
                         None,
                         Err(error),
                         None,
-                    );
+                    ));
                 }
-                return vec![];
+                return effects;
             }
             if switched && let Some(model) = limit.failover.clone() {
                 agent
@@ -1033,7 +1067,8 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             if app.reconnect_pending {
                 return vec![];
             }
-            super::queue::maybe_drain_queue_and_note_peek(app, id)
+            effects.extend(super::queue::maybe_drain_queue_and_note_peek(app, id));
+            effects
         }
         TaskResult::SwitchModelComplete {
             agent_id,

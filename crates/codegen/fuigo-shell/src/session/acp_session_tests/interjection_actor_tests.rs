@@ -106,6 +106,125 @@ async fn goal_send_now_routes_text_and_image_as_planner_steering_and_interjectio
         .await;
 }
 
+async fn begin_compacting_goal(actor: &SessionActor) {
+    actor.goal_tracker.lock().create_goal(
+        "goal".into(),
+        "objective".into(),
+        None,
+        0,
+        "2026-01-01T00:00:00Z".into(),
+        None,
+    );
+    let mut state = actor.state.lock().await;
+    state
+        .pending_inputs
+        .push_back(user_item("running", "sender"));
+    state.running_task = Some(AgentTask::new(
+        "running",
+        tokio::task::spawn_local(std::future::pending::<()>()).abort_handle(),
+    ));
+}
+
+async fn stop_compacting_goal(actor: &SessionActor) {
+    let stopped = actor.pending_interjections.drain_all();
+    let outcome = actor
+        .cancel_running_task(crate::session::CancelOptions {
+            trigger: Some(crate::session::CancelTrigger::CtrlC),
+            user_initiated: true,
+            ..Default::default()
+        })
+        .await;
+    assert!(outcome.turn_stopped);
+    actor.hold_stopped_interjections(stopped).await;
+}
+
+#[tokio::test]
+async fn stopped_compaction_puts_send_now_rows_before_later_arrivals() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (actor, _rx) = build_actor().await;
+            begin_compacting_goal(&actor).await;
+            let _compact = actor.compaction.cancel.enter_auto(false);
+            for (id, send_now) in [("first", true), ("second", true), ("later", false)] {
+                let (respond_to, _reply) = tokio::sync::oneshot::channel();
+                let _ = actor
+                    .queue_input(QueueInputRequest {
+                        send_now,
+                        ..queue_input_request(
+                            vec![acp::ContentBlock::Text(acp::TextContent::new(id))],
+                            id,
+                            respond_to,
+                        )
+                    })
+                    .await;
+            }
+
+            stop_compacting_goal(&actor).await;
+            let state = actor.state.lock().await;
+            let rows = actor.build_queue_wire(&state);
+            assert_eq!(
+                rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+                ["first", "second", "later"]
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn stopped_compaction_keeps_the_edited_row_owned_by_its_original_sender() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (actor, _rx) = build_actor().await;
+            begin_compacting_goal(&actor).await;
+            let _compact = actor.compaction.cancel.enter_auto(false);
+            let image = test_image_content();
+            let (mut row, mut reply) = user_item_with_rx("queued", "sender");
+            row.prompt_blocks.push(acp::ContentBlock::Image(image.clone()));
+            actor.state.lock().await.pending_inputs.push_back(row);
+
+            assert!(
+                actor
+                    .handle_interject_queued_prompt(
+                        "queued",
+                        0,
+                        Some("sender"),
+                        Some("edited".into()),
+                    )
+                    .await
+                    .mutated
+            );
+            stop_compacting_goal(&actor).await;
+
+            let state = actor.state.lock().await;
+            let rows = actor.build_queue_wire(&state);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, "queued");
+            assert_eq!(rows[0].owner.as_deref(), Some("sender"));
+            assert_eq!(rows[0].version, 1);
+            assert_eq!(rows[0].text, "edited");
+            assert!(matches!(
+                state.pending_inputs[0].prompt_blocks.as_slice(),
+                [acp::ContentBlock::Text(_), acp::ContentBlock::Image(restored)] if restored.data == image.data
+            ));
+            drop(state);
+            assert!(matches!(
+                reply.try_recv().unwrap().unwrap().completion_kind,
+                PromptCompletionKind::Cancelled { .. }
+            ));
+            assert!(
+                !actor
+                    .handle_remove_queued_prompt("queued", 1, Some("other"))
+                    .await
+            );
+            assert!(
+                actor
+                    .handle_remove_queued_prompt("queued", 1, Some("sender"))
+                    .await
+            );
+        })
+        .await;
+}
+
 /// Draining an image-bearing interjection injects structured `ContentPart::Image` parts (base64 data URLs) on the synthetic user message.
 /// The message keeps `SyntheticReason::Interjection`.
 #[tokio::test]
@@ -334,12 +453,11 @@ async fn cancelled_drain_restores_entries_for_stranded_flush() {
                 // Dropping the pending future here simulates the turn abort.
             }
 
-            let restored: Vec<String> = actor
-                .pending_interjections
-                .snapshot()
-                .into_iter()
-                .map(|e| e.text.text)
-                .collect();
+            let entries = actor.pending_interjections.drain_all();
+            let restored: Vec<String> = entries.iter().map(|e| e.text.text.clone()).collect();
+            for entry in entries {
+                actor.pending_interjections.push(entry);
+            }
             assert_eq!(
                 restored,
                 vec!["first steer".to_string(), "second steer".to_string()],
@@ -791,7 +909,7 @@ async fn aborted_drain_of_a_parent_message_keeps_its_authority_through_the_flush
                 // Dropping the pending future here simulates the turn abort.
             }
 
-            let restored = actor.pending_interjections.snapshot();
+            let restored = actor.pending_interjections.drain_all();
             assert!(
                 matches!(
                     restored.first().map(|e| &e.authority),
@@ -801,6 +919,7 @@ async fn aborted_drain_of_a_parent_message_keeps_its_authority_through_the_flush
                 restored.first().map(|e| &e.authority)
             );
 
+            actor.pending_interjections.restore_front(restored);
             assert_eq!(actor.flush_stranded_interjections().await, 1);
             let state = actor.state.lock().await;
             let row = state
@@ -846,14 +965,16 @@ async fn promoted_then_stranded_subagent_task_row_is_not_requeued_as_a_user_prom
                 state.running_task = Some(running_task_stub("running"));
             }
             actor.promote_queued_as_interjections().await;
-            let promoted = actor.pending_interjections.snapshot();
+            let promoted = actor.pending_interjections.drain_all();
             if let Some(entry) = promoted.first() {
                 assert!(
                     !matches!(entry.authority, InterjectionAuthority::User),
                     "a promoted task row must not be a human interjection"
                 );
             }
-            assert_eq!(actor.flush_stranded_interjections().await, promoted.len());
+            let count = promoted.len();
+            actor.pending_interjections.restore_front(promoted);
+            assert_eq!(actor.flush_stranded_interjections().await, count);
             let state = actor.state.lock().await;
             for row in state
                 .pending_inputs

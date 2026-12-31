@@ -241,7 +241,7 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `features.telemetry` | `boolean / session_metrics / off` | `pin` | `user` | Product telemetry mode. Enterprise default is off. |
 | `features.terminal_theme` | `boolean` | `pin` | `user` | Reveal the transparent `terminal` theme in `/theme` and the settings chooser. Default false. Also `FUIGO_TERMINAL_THEME`. |
 | `features.title_refresh` | `boolean` | `pin` | `user` | Early-session auto-title refresh. It inherits the `turn_summary` setting unless set separately. Pin this in requirements to beat FUIGO_TITLE_REFRESH. |
-| `features.turn_summary` | `boolean` | `pin` | `user` | The terminal requests a summary when the dashboard or an expanded session card can show it. [ACP hosts](15-agent-mode.md) receive it after each turn unless they opt out. `true` makes it for every interactive client, `false` for none. Also `FUIGO_TURN_SUMMARY`. |
+| `features.turn_summary` | `boolean` | `pin` | `user` | The terminal requests a summary when the dashboard or an expanded session card can show it. [ACP hosts](15-agent-mode.md) receive it after each turn if they ask for it. `true` makes it for every interactive client, `false` for none. Also `FUIGO_TURN_SUMMARY`. |
 | `features.two_pass_compaction` | `boolean` | `pin` | `user` | Enable or disable `two_pass_compaction`. Default true. Also `FUIGO_TWO_PASS_COMPACTION`. |
 | `features.code_mode` | `boolean` | — | `user` | Enable the experimental `batch_tools` tool. Default `false`. `FUIGO_CODE_MODE` overrides the file setting. |
 | `features.video_gen` | `boolean` | `pin` | `user` | Enable video tools / `/imagine-video`. |
@@ -431,6 +431,10 @@ A paused workflow survives a restart. Automatic resume requires a trusted folder
 `FUIGO_MAX_SENDS_PER_STEP=N` limits provider requests for one model answer, including the first request. The limit is at least 1, so `0` and `1` both allow a single send. Running a tool starts a fresh count. Dropping a cut-off tool call does not. Each `/btw` question and goal evaluation has its own count. Retries after errors, interrupted streams, sign-in or rate-limit waits, empty replies, thinking-only nudges, doom-loop resampling and automatic compaction all share the count. A summary must leave one send for the answer. A typed `/compact` or an idle summary has its own count, which covers the whole run. A 413 can still trigger a smaller request with pictures omitted inside this limit, even with a low `FUIGO_MAX_RETRIES`.
 
 For example, `4` allows a 502, a 413, a summary and the answer. With `3`, the same two errors leave too little room for a summary, so the step ends with the 413. The setting is environment-only. Unset or invalid values keep the existing retry rules.
+
+After a stream breaks following text, reasoning or tool-call output, the sampler, session and agent recovery share at most two more requests for that answer. Every subsequent request uses that allowance, including loop recovery and media batch resampling. The allowance resets when the answer enters conversation history. A provider retry veto or unavailable model ends recovery immediately. Empty replies, think-only replies and detected loops retain their own retry budgets within the shared limits.
+
+Before any output arrives, an interactive terminal turn with no send limits can retry an overloaded model for up to six minutes from the first request, with at most 15 sends. Hosted and non-interactive clients and sessions with explicit send limits keep the three-minute window. Fuigo waits the full `Retry-After` delay for overloads, up to 120 seconds. If the delay would run past the window, the turn ends without another send. You can cancel while `Retrying` is shown.
 
 ### `model_providers`
 

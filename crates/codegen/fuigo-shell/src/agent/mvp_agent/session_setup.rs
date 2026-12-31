@@ -9,6 +9,7 @@ use super::sampler_prewarm::spawn_sampler_transport_prewarm;
 use super::*;
 use crate::agent::models::Fallback;
 use crate::agent::session_metrics::SessionStartKind;
+use crate::session::storage::ReplayToolCollapser;
 use fuigo_workspace::permission::launch_policy;
 /// Refusals resume must give verbatim, so a test cannot mistake some other `invalid_params` for the guard it is pinning.
 pub(super) const RESUME_REFUSES_CHAT: &str =
@@ -188,10 +189,12 @@ impl AttachPolicy {
 }
 /// Client-supplied routing an attach's replay must echo: the `fuigo/persist` blob, the leader unicast target, and the reconnect cursor.
 /// All ride the load request's `_meta`.
-struct ReplayRouting<'a> {
-    persist_data: Option<&'a serde_json::Value>,
-    target_client_id: Option<&'a serde_json::Value>,
-    cursor: Option<&'a str>,
+pub(super) struct ReplayRouting<'a> {
+    pub(super) persist_data: Option<&'a serde_json::Value>,
+    pub(super) target_client_id: Option<&'a serde_json::Value>,
+    pub(super) cursor: Option<&'a str>,
+    pub(super) pager: Option<&'a serde_json::Value>,
+    pub(super) has_history: bool,
 }
 /// The workspace a session runs in, with its MCP servers already merged.
 struct SessionWorkspace {
@@ -213,13 +216,14 @@ fn owner_state_in_meta(meta: Option<&acp::Meta>) -> Option<&str> {
     meta.and_then(|m| m.get(crate::leader::protocol::LEADER_OWNER_STATE_KEY)).and_then(|v| v.as_str())
 }
 /// What a foreign cold load keeps of its request: the routing of its own replay and nothing that configures the session.
-const FOREIGN_COLD_LOAD_KEEPS: [&str; 6] = [
+const FOREIGN_COLD_LOAD_KEEPS: [&str; 7] = [
     crate::leader::protocol::LEADER_CONNECTION_ID_KEY,
     crate::leader::protocol::LEADER_FOREIGN_DRIVER_KEY,
     "fuigo/leaderClientId",
     "fuigo/persist",
     "cursor",
     "noReplay",
+    crate::leader::protocol::PAGER_REPLAY_META,
 ];
 /// A load the leader flagged foreign that has to start the session itself must not apply what the loader asked for: its MCP
 /// servers and every `_meta` key but the replay routing are dropped, so the session starts from its saved config and defaults.
@@ -1348,7 +1352,10 @@ impl MvpAgent {
                 session_id = %session_id.0,
                 "Reconnect detected: flushing persistence buffer before replay"
             );
-            if !no_replay && let Some(handle) = self.resident_handle(&session_id) {
+            if !no_replay
+                && target_client_id.is_none()
+                && let Some(handle) = self.resident_handle(&session_id)
+            {
                 handle
                     .gateway_enabled
                     .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1591,10 +1598,14 @@ impl MvpAgent {
                     persist_data: persist_data.as_ref(),
                     target_client_id: target_client_id.as_ref(),
                     cursor: cursor.as_deref(),
+                    pager: request_meta
+                        .as_ref()
+                        .and_then(|meta| meta.get(crate::leader::protocol::PAGER_REPLAY_META)),
+                    has_history: summary.num_messages != 0,
                 },
                 no_replay,
             )
-            .await?;
+            .await;
         // A replaying load already carried the marker (it was appended before the replay); resume replays nothing,
         // so the attaching client gets it live, else it would never learn the turn was lost.
         // Queued, not awaited: a client may handle notifications only once its load request has returned (the
@@ -2111,6 +2122,7 @@ impl MvpAgent {
             marker_line,
             persist_data,
             target_client_id,
+            None,
             false,
             &mut collapser,
         );
@@ -2249,20 +2261,28 @@ impl MvpAgent {
     }
     /// Replay-gate phase: replay the transcript (unless `no_replay`), reopen the live-output gate, drain deltas so replay precedes the response.
     /// Stale-task reconciliation runs even under `no_replay`: it corrects state (queued, but awaited only after a replay).
-    async fn replay_transcript_gate(
+    pub(super) async fn replay_transcript_gate(
         &self,
         session_id: &acp::SessionId,
         cwd: &AbsPathBuf,
         updates_file_path: &Option<PathBuf>,
         routing: ReplayRouting<'_>,
         no_replay: bool,
-    ) -> Result<(u64, Vec<(String, String)>, Option<u64>), acp::Error> {
+    ) -> (u64, Vec<(String, String)>, Option<u64>) {
         let session_id = session_id.clone();
         let cwd = cwd.clone();
         let updates_file_path = updates_file_path.clone();
         let persist_data = routing.persist_data.cloned();
         let target_client_id = routing.target_client_id.cloned();
         let cursor = routing.cursor.map(str::to_string);
+        let replay_id = routing.pager.filter(|value| value.is_string());
+        let mut incomplete = false;
+        let mut record_read_error = |error: std::io::Error, expected: bool| {
+            if expected || error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(session_id = %session_id.0, %error, "Could not read the full session history");
+                incomplete = true;
+            }
+        };
         let (initial_total_tokens, delta_completions, unfinished_subagents, replayed_through) = if no_replay {
             tracing::info!(
                 session_id = %session_id.0,
@@ -2275,16 +2295,26 @@ impl MvpAgent {
                 None,
             )
         } else {
-            let (tokens, replay_end_offset, unfinished_subagents) = self
+            let mut collapser = ReplayToolCollapser::new();
+            let (tokens, replay_end_offset, unfinished_subagents) = match self
                 .replay_session_updates(
                     &session_id,
                     &cwd,
                     &updates_file_path,
                     persist_data.as_ref(),
                     target_client_id.as_ref(),
+                    replay_id,
                     cursor.as_deref(),
+                    &mut collapser,
                 )
-                .await?;
+                .await
+            {
+                Ok(replay) => replay,
+                Err(error) => {
+                    record_read_error(error, routing.has_history);
+                    (0, 0, Vec::new())
+                }
+            };
             let cursor_mark_replay = cursor.is_none();
             let _timer = crate::instrumentation_timer!("session.delta_flush_replay");
             let (completions, replayed_through) = match self.flush_session(&session_id).await {
@@ -2294,8 +2324,14 @@ impl MvpAgent {
                     replay_end_offset,
                     persist_data.as_ref(),
                     target_client_id.as_ref(),
+                    replay_id,
                     cursor_mark_replay,
-                ),
+                    &mut collapser,
+                )
+                .unwrap_or_else(|error| {
+                    record_read_error(error, routing.has_history || replay_end_offset != 0);
+                    (Vec::new(), replay_end_offset)
+                }),
                 Err(reason) => {
                     tracing::warn!(
                         session_id = %session_id.0,
@@ -2312,7 +2348,9 @@ impl MvpAgent {
                 Some(replayed_through),
             )
         };
-        if let Some(handle) = self.resident_handle(&session_id) {
+        if target_client_id.is_none()
+            && let Some(handle) = self.resident_handle(&session_id)
+        {
             handle
                 .gateway_enabled
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2340,7 +2378,40 @@ impl MvpAgent {
                 let _ = rx.await;
             }
         }
-        Ok((initial_total_tokens, unfinished_subagents, replayed_through))
+        if incomplete
+            && routing
+                .pager
+                .is_some_and(|value| value.as_bool() == Some(true) || value.is_string())
+        {
+            let mut meta = None;
+            if let Some(id) = replay_id {
+                super::stamp_meta_value(
+                    &mut meta,
+                    crate::leader::protocol::PAGER_REPLAY_META,
+                    id,
+                );
+            }
+            if let Some(target) = target_client_id.as_ref() {
+                super::stamp_meta_value(&mut meta, "fuigo/leaderClientId", target);
+            }
+            let notice = crate::extensions::notification::SessionNotification {
+                session_id,
+                update: crate::extensions::notification::SessionUpdate::ConfigNotice {
+                    message: "Could not read the full session history.".into(),
+                },
+                meta: meta.map(serde_json::Value::Object),
+            };
+            if let Ok(params) = serde_json::value::to_raw_value(&notice) {
+                let _ = self
+                    .gateway
+                    .forward_with_completion(acp::ExtNotification::new(
+                        "fuigo/session/update",
+                        params.into(),
+                    ))
+                    .await;
+            }
+        }
+        (initial_total_tokens, unfinished_subagents, replayed_through)
     }
     /// Enqueue a persist+broadcast of the live task list before `session/load`
     /// returns. Cold spawn has an empty registry, so this writes `tasks: []` and
@@ -2494,7 +2565,12 @@ impl MvpAgent {
         if summary.model_pinned {
             self.require_session_model(session_id, &summary.current_model_id);
         }
-        self.register_model_pick(session_id, &summary.current_model_id, None, summary.model_pinned)
+        self.register_model_pick(
+            session_id,
+            &summary.current_model_id,
+            None,
+            summary.model_pinned,
+        )
     }
     /// Whether a saved session's model is not in the catalog while a list that may name it is missing, or while no list
     /// is coming at all (a pinned model then blocks the prompts).

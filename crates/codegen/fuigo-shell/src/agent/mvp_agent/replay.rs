@@ -87,6 +87,7 @@ impl MvpAgent {
         line: &str,
         persist_data: Option<&serde_json::Value>,
         target_client_id: Option<&serde_json::Value>,
+        replay_id: Option<&serde_json::Value>,
         mark_replay: bool,
         collapser: &mut ReplayToolCollapser,
     ) -> Option<ReplayCompletionRx> {
@@ -112,7 +113,7 @@ impl MvpAgent {
             // The fast-path forwards raw params with no `_meta` round-trip, so it can stamp nothing
             // When a `target_client_id` is present we MUST take the injection path instead
             // Otherwise the replay would lose the target and the leader would broadcast it to every subscriber
-            if target_client_id.is_none() && !mark_replay {
+            if target_client_id.is_none() && replay_id.is_none() && !mark_replay {
                 if let Ok(owned) =
                     serde_json::value::RawValue::from_string(raw_params.get().to_owned())
                     && let Some(owned) = Self::fitted_replay_params(owned)
@@ -140,6 +141,9 @@ impl MvpAgent {
                     }
                     if let Some(pd) = persist_data {
                         m.insert("fuigo/persist".to_string(), pd.clone());
+                    }
+                    if let Some(id) = replay_id {
+                        m.insert(crate::leader::protocol::PAGER_REPLAY_META.into(), id.clone());
                     }
                     if let Some(tid) = target_client_id {
                         m.insert("fuigo/leaderClientId".to_string(), tid.clone());
@@ -182,6 +186,13 @@ impl MvpAgent {
         if let Some(tid) = target_client_id {
             stamp_meta_value(&mut notification.meta, "fuigo/leaderClientId", tid);
         }
+        if let Some(id) = replay_id {
+            stamp_meta_value(
+                &mut notification.meta,
+                crate::leader::protocol::PAGER_REPLAY_META,
+                id,
+            );
+        }
         Some(self.gateway.forward_with_completion(notification))
     }
 
@@ -194,8 +205,10 @@ impl MvpAgent {
         updates_file_path: &Option<PathBuf>,
         persist_data: Option<&serde_json::Value>,
         target_client_id: Option<&serde_json::Value>,
+        replay_id: Option<&serde_json::Value>,
         cursor: Option<&str>,
-    ) -> Result<(u64, u64, Vec<(String, String)>), acp::Error> {
+        collapser: &mut ReplayToolCollapser,
+    ) -> std::io::Result<(u64, u64, Vec<(String, String)>)> {
         let mut replay_timer = crate::instrumentation_timer!("session.load_session_replay");
         replay_timer.with_field("session_id", session_id.0.as_ref());
         replay_timer.with_field("cwd", cwd.as_str());
@@ -211,7 +224,7 @@ impl MvpAgent {
             .unwrap_or(0);
 
         // Inline blocking I/O: spawn_blocking has multi-second latency on LocalSet.
-        let bytes = crate::session::storage::updates_cache::read(updates_path).unwrap_or_default();
+        let bytes = crate::session::storage::updates_cache::read(updates_path)?;
         // Lossy: one invalid byte spoils only its own line, not the whole transcript.
         let raw_contents = String::from_utf8_lossy(&bytes);
         if raw_contents.is_empty() {
@@ -255,14 +268,14 @@ impl MvpAgent {
 
         {
             let _timer = crate::instrumentation_timer!("session.replay.forward_updates");
-            let mut collapser = ReplayToolCollapser::new();
             for line in &lines_to_send {
                 if let Some(rx) = self.forward_raw_replay_line(
                     line,
                     persist_data,
                     target_client_id,
+                    replay_id,
                     mark_replay,
-                    &mut collapser,
+                    collapser,
                 ) {
                     drain.push(rx).await;
                 }
@@ -314,24 +327,22 @@ impl MvpAgent {
         from_offset: u64,
         persist_data: Option<&serde_json::Value>,
         target_client_id: Option<&serde_json::Value>,
+        replay_id: Option<&serde_json::Value>,
         mark_replay: bool,
-    ) -> (Vec<ReplayCompletionRx>, u64) {
+        collapser: &mut ReplayToolCollapser,
+    ) -> std::io::Result<(Vec<ReplayCompletionRx>, u64)> {
         use std::io::{Read, Seek, SeekFrom};
 
         let Some(updates_path) = updates_file_path.as_ref() else {
-            return (Vec::new(), from_offset);
+            return Ok((Vec::new(), from_offset));
         };
 
-        let mut file = match std::fs::File::open(updates_path) {
-            Ok(f) => f,
-            Err(_) => return (Vec::new(), from_offset),
-        };
-        if file.seek(SeekFrom::Start(from_offset)).is_err() {
-            return (Vec::new(), from_offset);
-        }
+        let mut file = std::fs::File::open(updates_path)?;
+        file.seek(SeekFrom::Start(from_offset))?;
         let mut contents = String::new();
-        if file.read_to_string(&mut contents).is_err() || contents.is_empty() {
-            return (Vec::new(), from_offset);
+        file.read_to_string(&mut contents)?;
+        if contents.is_empty() {
+            return Ok((Vec::new(), from_offset));
         }
         // What this read can vouch for having shown the client: whole records only (see `whole_records_end`).
         let preceded_by_boundary = from_offset == 0 || {
@@ -346,14 +357,14 @@ impl MvpAgent {
         let delta_count = live_lines.len();
 
         let mut completions = Vec::with_capacity(live_lines.len());
-        let mut collapser = ReplayToolCollapser::new();
         for line in &live_lines {
             if let Some(rx) = self.forward_raw_replay_line(
                 line,
                 persist_data,
                 target_client_id,
+                replay_id,
                 mark_replay,
-                &mut collapser,
+                collapser,
             ) {
                 completions.push(rx);
             }
@@ -377,7 +388,7 @@ impl MvpAgent {
             );
         }
 
-        (completions, read_through)
+        Ok((completions, read_through))
     }
 }
 

@@ -99,6 +99,7 @@ async fn write_compaction_segment_numbers_and_indexes_resume_safely() {
         items: vec![ConversationItem::user("a"), ConversationItem::user("b")],
         summary: summary.to_string(),
         detail: fuigo_chat_state::CompactionDetail::Verbose,
+        checkpoint: None,
         timestamp: "2026-01-01T00:00:00Z".to_string(),
     };
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
@@ -3141,6 +3142,7 @@ async fn p120_session_files_are_created_owner_only() {
         items: vec![ConversationItem::user("a")],
         summary: "s".to_string(),
         detail: fuigo_chat_state::CompactionDetail::Verbose,
+        checkpoint: None,
         timestamp: "2026-01-01T00:00:00Z".to_string(),
     };
     adapter.write_compaction_segment(&info, &seg).await.unwrap();

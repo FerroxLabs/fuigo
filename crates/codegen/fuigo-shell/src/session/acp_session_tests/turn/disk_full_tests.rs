@@ -35,9 +35,9 @@ pub(super) const TODO_ARGS: &str =
 const SEARCH_REPLACE_ARGS: &str =
     r#"{"file_path":"/tmp/permission-hook.txt","old_string":"a","new_string":"b"}"#;
 
-/// Acks like [`drain_gateway`] but keeps the hook events for the one test that asserts on them.
-fn capture_hook_events(
+fn capture_notifications(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<fuigo_acp_lib::AcpClientMessage>,
+    method: &'static str,
 ) -> std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>> {
     let fired = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let sink = fired.clone();
@@ -48,7 +48,7 @@ fn capture_hook_events(
                     let _ = args.response_tx.send(Ok(()));
                 }
                 fuigo_acp_lib::AcpClientMessage::ExtNotification(args)
-                    if args.request.method.as_ref() == "fuigo/hooks/event" =>
+                    if args.request.method.as_ref() == method =>
                 {
                     sink.borrow_mut()
                         .push(serde_json::from_str(args.request.params.get()).unwrap());
@@ -300,7 +300,7 @@ fn completed_turn_flush_enospc_returns_error_and_reports_stop_failure() {
 
             let (gateway_tx, gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
-            let fired = capture_hook_events(gateway_rx);
+            let fired = capture_notifications(gateway_rx, "fuigo/hooks/event");
             let (persistence_tx, persistence_rx) =
                 tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             drain_persistence_flush_enospc(persistence_rx);
@@ -495,4 +495,256 @@ fn r402_one_prompt_compacts_three_tool_refills() {
             }
         });
     });
+}
+
+#[derive(Clone, Copy)]
+enum SummaryOutcome {
+    Complete,
+    Fail,
+    Stop,
+}
+
+#[test]
+fn goal_send_now_reaches_first_request_after_compaction() {
+    send_during_compaction(SummaryOutcome::Complete);
+}
+
+#[test]
+fn goal_send_now_reaches_first_request_after_compaction_failure() {
+    send_during_compaction(SummaryOutcome::Fail);
+}
+
+#[test]
+fn stop_during_compaction_holds_unsent_goal_messages() {
+    send_during_compaction(SummaryOutcome::Stop);
+}
+
+fn send_during_compaction(outcome: SummaryOutcome) {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    block_on_session(move || {
+        current_thread_local(async move {
+            tokio::time::timeout(Duration::from_secs(60), drive_compaction(outcome))
+                .await
+                .expect("compaction and the next request or Stop must settle");
+        });
+    });
+}
+
+async fn drive_compaction(outcome: SummaryOutcome) {
+    use fuigo_test_support::{InferenceEndpoint, InferenceRequestMatcher};
+
+    let server = MockInferenceServer::start().await.unwrap();
+    let endpoint = InferenceEndpoint::Responses;
+    let response = match outcome {
+        SummaryOutcome::Fail => ScriptedResponse::text(400, "invalid summary request"),
+        SummaryOutcome::Complete | SummaryOutcome::Stop => {
+            let summary = "Earlier work is complete. ".repeat(30);
+            let mut events = responses_api_script_exact(&summary, "test");
+            // Block before response.completed because the sampler can skip the trailing sentinel.
+            events.pop();
+            ScriptedResponse::sse(events)
+        }
+    };
+    let mut summary = server.expect_response_blocked(
+        "summary",
+        InferenceRequestMatcher::auxiliary(endpoint),
+        response,
+    );
+    let mut next = server.expect_response_blocked(
+        "first answer",
+        InferenceRequestMatcher::foreground(endpoint),
+        ScriptedResponse::sse(responses_api_script_exact("done", "test")),
+    );
+    let (gateway, gateway_rx) = mpsc::unbounded_channel();
+    let queues = capture_notifications(
+        gateway_rx,
+        crate::session::prompt_queue::QUEUE_CHANGED_METHOD,
+    );
+    let (persistence, persistence_rx) = mpsc::unbounded_channel();
+    let committed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observed = committed.clone();
+    spawn_persistence_stub_observing(
+        persistence_rx,
+        || Ok(()),
+        move |message| {
+            if matches!(message, PersistenceMsg::CommitCompactionAndAck { .. }) {
+                observed.set(true);
+            }
+        },
+    );
+    let (events, event_rx) = mpsc::unbounded_channel();
+    let actor = actor_with_mock_sampler_configured(
+        &server,
+        "goal-compaction",
+        persistence,
+        gateway,
+        None,
+        None,
+        |actor| actor.event_tx = events,
+    )
+    .await;
+    actor.chat_state_handle.replace_conversation(vec![
+        ConversationItem::system("Help with the task."),
+        ConversationItem::user("Start the task."),
+        ConversationItem::assistant("Earlier progress. ".repeat(2000)),
+    ]);
+    actor
+        .compaction
+        .force_compact
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (cmd, cmd_rx) = mpsc::unbounded_channel();
+    let (_chat, chat_rx) = mpsc::unbounded_channel();
+    tokio::task::spawn_local(run_session(
+        actor.clone(),
+        cmd_rx,
+        chat_rx,
+        event_rx,
+        None,
+        Arc::new(Mutex::new(
+            fuigo_workspace::file_system::CodebaseIndexManager::new(),
+        )),
+        actor.session_info.cwd_path(),
+        fs_watch::FsWatchCapabilities::none(),
+    ));
+    let send = |id: &str, send_now| {
+        let (respond_to, reply) = oneshot::channel();
+        let mut prompt_blocks = super::prompt_gate_tests::text_prompt(id);
+        if matches!(outcome, SummaryOutcome::Stop) && send_now {
+            prompt_blocks.push(acp::ContentBlock::Image(acp::ImageContent::new(
+                "AAAA",
+                "image/png",
+            )));
+        }
+        cmd.send(SessionCommand::Prompt {
+            prompt_id: id.into(),
+            prompt_blocks,
+            prompt_mode: PromptMode::Agent,
+            artifact_upload_ctx: None,
+            client_identifier: Some("owner".into()),
+            screen_mode: None,
+            verbatim: false,
+            traceparent: None,
+            json_schema: None,
+            send_now,
+            admission: None,
+            origin: crate::session::PromptOrigin::User,
+            peer_terminal: None,
+            tool_overrides_update: None,
+            respond_to,
+            prompt_admitted: None,
+            persist_ack: None,
+            parsed_prompt_tx: None,
+        })
+        .unwrap();
+        reply
+    };
+    let _running = send("continue", false);
+    summary.wait_blocked().await;
+    set_goal_harness_for_tests(&actor);
+    actor.goal_tracker.lock().create_goal(
+        "goal".into(),
+        "Finish the task".into(),
+        None,
+        0,
+        "2026-01-01T00:00:00Z".into(),
+        None,
+    );
+    let queued = send("old wording", false);
+    let direct = send("first correction", true);
+    cmd.send(SessionCommand::InterjectQueuedPrompt {
+        id: "old wording".into(),
+        expected_version: 0,
+        owner: Some("owner".into()),
+        new_text: Some("second correction".into()),
+    })
+    .unwrap();
+    let flush_actor = || async {
+        let (respond_to, flushed) = oneshot::channel();
+        cmd.send(SessionCommand::FlushComplete { respond_to })
+            .unwrap();
+        flushed.await.unwrap().unwrap();
+    };
+    flush_actor().await;
+    assert_eq!(actor.pending_interjections.len(), 2);
+    let before = server.request_bodies().len();
+    if matches!(outcome, SummaryOutcome::Stop) {
+        let stop = crate::session::CancelOptions {
+            cancel_subagents: true,
+            trigger: Some(crate::session::CancelTrigger::CtrlC),
+            user_initiated: true,
+            ..Default::default()
+        };
+        cmd.send(SessionCommand::Cancel(stop.clone())).unwrap();
+        cmd.send(SessionCommand::Cancel(stop)).unwrap();
+        flush_actor().await;
+        for mut reply in [direct, queued] {
+            let reply = reply
+                .try_recv()
+                .expect("Stop settles the original request")
+                .unwrap();
+            assert_eq!(reply.stop_reason, acp::StopReason::Cancelled);
+            assert!(matches!(
+                reply.completion_kind,
+                PromptCompletionKind::Cancelled { context: Some(ctx), .. }
+                    if ctx.reason.as_deref() == Some("stopped_prompt")
+            ));
+        }
+        summary.release();
+        let state = actor.state.lock().await;
+        assert!(state.running_task.is_none());
+        let rows = actor.build_queue_wire(&state);
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            ["first correction", "second correction"]
+        );
+        assert_eq!(rows[0].id, "first correction");
+        assert!(matches!(
+            state.pending_inputs[0].prompt_blocks.last(),
+            Some(acp::ContentBlock::Image(image)) if image.data == "AAAA"
+        ));
+        assert!(rows.iter().all(|row| row.owner.as_deref() == Some("owner")));
+        assert!(rows.iter().all(|row| row.kind == "stopped_prompt"));
+        assert!(
+            state
+                .pending_inputs
+                .iter()
+                .all(InputItem::is_queue_editable)
+        );
+        drop(state);
+        let visible = serde_json::to_value(&rows).unwrap();
+        while !queues.borrow().iter().any(|q| q["entries"] == visible) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(server.request_bodies().len(), before);
+        cmd.send(SessionCommand::InterjectQueuedPrompt {
+            id: rows[0].id.clone(),
+            expected_version: rows[0].version,
+            owner: rows[0].owner.clone(),
+            new_text: None,
+        })
+        .unwrap();
+        next.wait_received().await;
+        let input = server.request_bodies()[before]["input"].to_string();
+        assert!(input.contains("first correction"));
+        next.release();
+        return;
+    }
+    summary.release();
+    next.wait_received().await;
+    for reply in [direct, queued] {
+        assert!(matches!(
+            reply.await.unwrap().unwrap().completion_kind,
+            PromptCompletionKind::RemovedFromQueue
+        ));
+    }
+    assert_eq!(committed.get(), matches!(outcome, SummaryOutcome::Complete));
+    let input = server.request_bodies()[before]["input"].to_string();
+    assert_eq!(input.matches("first correction").count(), 1);
+    assert_eq!(input.matches("second correction").count(), 1);
+    assert!(input.find("first correction") < input.find("second correction"));
+    assert!(!input.contains("old wording"));
+    next.release();
 }

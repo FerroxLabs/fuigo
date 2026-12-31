@@ -153,13 +153,88 @@ fn is_replay_bash_execute(update: &acp::SessionUpdate) -> bool {
 }
 
 pub(crate) fn handle(msg: AcpClientMessage, app: &mut AppView) -> bool {
-    let state_changed = handle_inner(msg, app);
+    let state_changed = match msg {
+        AcpClientMessage::ExtNotification(ext)
+            if ext.request.method.as_ref() == crate::acp::leader_bridge::BUFFERED_LOAD_UPDATE =>
+        {
+            let _ = ext.response_tx.send(Ok(()));
+            crate::acp::leader_bridge::decode_buffered_load_update(ext.request.params.get())
+                .is_some_and(|update| stage_load_update(update, app, true))
+        }
+        msg if app
+            .agents
+            .values()
+            .any(|agent| !agent.buffered_load_updates.is_empty()) =>
+        {
+            stage_load_update(msg, app, false)
+        }
+        msg => handle_inner(msg, app),
+    };
     // F5-P: an owed folder-trust reload starts once this view is idle (R3); the event loop runs the close.
     let reload = crate::app::folder_trust_reload::poll(app);
     let reload_started = !reload.is_empty();
     app.pending_effects.extend(reload);
     let flushed = app.flush_image_notices_if_root();
     state_changed || flushed || reload_started
+}
+
+pub(crate) fn flush_buffered_load_updates(app: &mut AppView, id: AgentId) {
+    if let Some(agent) = app.agents.get_mut(&id)
+        && !agent.session.loading_replay
+    {
+        let updates = std::mem::take(&mut agent.buffered_load_updates);
+        if agent.session.session_id.is_some() {
+            for update in updates {
+                handle_inner(update, app);
+            }
+        }
+    }
+}
+
+fn stage_load_update(msg: AcpClientMessage, app: &mut AppView, buffered: bool) -> bool {
+    let session_id = match &msg {
+        AcpClientMessage::SessionNotification(args) => {
+            if args.request.meta.as_ref().is_some_and(|meta| {
+                meta.contains_key("fuigo/leaderClientId")
+                    || meta.get("isReplay").and_then(serde_json::Value::as_bool) == Some(true)
+            }) {
+                return handle_inner(msg, app);
+            }
+            args.request.session_id.clone()
+        }
+        AcpClientMessage::ExtNotification(args)
+            if crate::acp::is_session_update_ext_method(args.request.method.as_ref()) =>
+        {
+            #[derive(serde::Deserialize)]
+            struct Envelope {
+                #[serde(rename = "sessionId")]
+                session_id: acp::SessionId,
+                #[serde(rename = "_meta")]
+                meta: Option<acp::Meta>,
+            }
+            let Ok(envelope) = serde_json::from_str::<Envelope>(args.request.params.get()) else {
+                return handle_inner(msg, app);
+            };
+            if envelope.meta.is_some_and(|meta| {
+                meta.contains_key("fuigo/leaderClientId")
+                    || meta.get("isReplay").and_then(serde_json::Value::as_bool) == Some(true)
+            }) {
+                return handle_inner(msg, app);
+            }
+            envelope.session_id
+        }
+        _ => return handle_inner(msg, app),
+    };
+    if let Some(SessionMatch::Root(id)) = find_session_match(app, &session_id)
+        && let Some(agent) = app.agents.get_mut(&id)
+        && agent.session.session_id.as_ref() == Some(&session_id)
+        && agent.session.loading_replay
+        && (buffered || !agent.buffered_load_updates.is_empty())
+    {
+        agent.buffered_load_updates.push(msg);
+        return false;
+    }
+    handle_inner(msg, app)
 }
 
 fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
@@ -794,11 +869,13 @@ fn handle_interjection(notif: &acp::ExtNotification, app: &mut AppView) -> bool 
         if agent.self_interjection_ids.remove(iid) {
             return false;
         }
+        if agent.is_self_originated_prompt(iid) {
+            agent.pending_prompt_payloads.remove(iid);
+        }
         if agent.is_self_originated_prompt(iid)
             && let Some((entry_id, _)) = agent.send_now_painted_blocks.remove(iid)
         {
             agent.send_now_echo_pending.remove(iid);
-            agent.pending_prompt_payloads.remove(iid);
             agent.clear_send_now_expectation();
             if let Some(index) = agent.scrollback.index_of_id(entry_id)
                 && let Some(RenderBlock::UserPrompt(block)) = agent

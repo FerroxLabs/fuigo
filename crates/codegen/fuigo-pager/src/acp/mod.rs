@@ -15,8 +15,6 @@ pub(crate) use relay_refused::{RelayRefusal, relay_refusal};
 pub(crate) use version_mismatch::{is_version_mismatch_banner, version_mismatch_banner};
 
 /// Ext methods that carry a session-scoped update and may stamp `isReplay`.
-/// TUI dispatch, headless dispatch, and the session-load ACP barrier all share this list.
-/// A new method thus cannot be handled in one path and classified `Unrelated` in another.
 pub(crate) fn is_session_update_ext_method(method: &str) -> bool {
     matches!(
         method,

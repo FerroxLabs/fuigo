@@ -1,8 +1,7 @@
-//! Today's live Flux sends none of the new codes. With no code in the refusal, behaviour is that of 1.0.53:
-//! these tests pass unchanged on the 1.0.53 tree and on this one.
+//! A name outside the code field must not select a coded refusal policy.
 use fuigo_sampler::retry::{RetryDecision, classify_error};
 use fuigo_sampler::{
-    ApiBackend, RequestId, RetryPolicy, SamplerActor, SamplerConfig, SamplingEvent,
+    ApiBackend, RequestId, RetryPolicy, SamplerActor, SamplerConfig, SamplingClient, SamplingEvent,
 };
 use fuigo_sampling_types::refusal::{Action, Signals, decide};
 use fuigo_sampling_types::{ContentPart, ConversationItem, ConversationRequest, UserItem};
@@ -187,6 +186,72 @@ fn no_code_503_keeps_its_fifteen_tries() {
     }
 }
 
+#[tokio::test]
+async fn overload_does_not_override_a_veto_or_an_unavailable_model() {
+    let mut reply = ScriptedResponse::sse(vec![SseEvent::data(
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Busy"}}"#,
+    )]);
+    reply
+        .headers
+        .push(("x-should-retry".into(), "false".into()));
+    assert_eq!(
+        first_event(&ApiBackend::Messages, reply).await,
+        ("failed", 1)
+    );
+    for body in [
+        json!({"error":{"code":"model_unavailable","message":"Model not available"}}),
+        json!({"code":"model_unavailable","error":"Model not available"}),
+        json!({"code":"model_not_found","error":"Model not available"}),
+    ] {
+        let reply = ScriptedResponse::json(503, body);
+        assert_eq!(
+            first_event(&ApiBackend::Responses, reply).await,
+            ("failed", 1)
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_responses_failure_honors_retry_headers() {
+    let server = MockInferenceServer::start().await.unwrap();
+    let client = SamplingClient::new(SamplerConfig {
+        base_url: server.url(),
+        api_backend: ApiBackend::Responses,
+        model: "test-model".into(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    for should_retry in [true, false] {
+        let mut reply = ScriptedResponse::sse(vec![SseEvent::data(
+            json!({"type":"response.failed","sequence_number":0,
+                "response":{"id":"r","object":"response","created_at":1,"model":"m",
+                    "status":"failed","output":[],
+                    "error":{"code":"server_error","message":"Model is at capacity"}}})
+            .to_string(),
+        )]);
+        reply.headers.push(("retry-after".into(), "60".into()));
+        reply
+            .headers
+            .push(("x-should-retry".into(), should_retry.to_string()));
+        server.enqueue_response(path(&ApiBackend::Responses), reply);
+
+        let error = client.conversation_collect(request()).await.unwrap_err();
+        assert_eq!(error.retry_after(), Some(60));
+        assert_eq!(error.should_retry_header(), Some(should_retry));
+        let decision = classify_error(&error, 0, 4, 2);
+        if should_retry {
+            assert!(matches!(
+                decision,
+                RetryDecision::RetryWithClientRebuild { backoff }
+                    if backoff == Duration::from_secs(60)
+            ));
+        } else {
+            assert!(matches!(decision, RetryDecision::Fatal(_)));
+        }
+    }
+}
+
 /// An error frame with no code after the reply began is resent, as it was.
 #[tokio::test]
 async fn no_code_mid_reply_error_is_still_resent() {
@@ -297,7 +362,6 @@ enum Today {
     StripImages,
     /// 400: ends the request.
     NoRetry,
-    /// 503: fifteen tries, waits capped at 30 s.
     Fifteen,
     /// 429: one resend after Retry-After, and none without it.
     TwoTries,
@@ -370,7 +434,15 @@ fn no_code_row(status: u16, name: &str, today: Today) {
                         let RetryDecision::RetryWithClientRebuild { backoff } = first else {
                             panic!("{ctx}: {first:?}");
                         };
-                        assert!(backoff <= Duration::from_secs(36), "{ctx}: {backoff:?}");
+                        if let Some(secs) = retry_after {
+                            assert_eq!(backoff, Duration::from_secs(secs), "{ctx}");
+                        } else {
+                            assert!(
+                                (Duration::from_millis(1600)..=Duration::from_millis(2400))
+                                    .contains(&backoff),
+                                "{ctx}: {backoff:?}"
+                            );
+                        }
                         assert!(
                             matches!(classify_error(&e, 13, 15, 2), RetryDecision::Retry { .. }),
                             "{ctx}"

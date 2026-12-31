@@ -4,10 +4,304 @@
 //! Those turns increment `prompt_index` but push a *synthetic* `User` item.
 //! Truncation that counts only non-synthetic `User` items therefore leaves the "rewound" turn in the model's context.
 
-use super::support::create_test_actor;
+use super::support::{create_test_actor, drain_gateway, give_test_writer};
+use super::{PromptMode, SessionActor};
 
 use crate::sampling::ConversationItem;
 use crate::session::{RewindMode, RewindRequest};
+
+#[tokio::test(flavor = "current_thread")]
+async fn live_prompt_echo_keeps_submitted_blocks_and_saved_pictures_keep_their_slots() {
+    use super::support::spawn_capturing_gateway_loop;
+    use crate::session::{persistence::PersistenceMsg, storage::SessionUpdate};
+    use agent_client_protocol as acp;
+    use base64::Engine as _;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (live, _) = spawn_capturing_gateway_loop(gateway_rx);
+            let gateway = fuigo_acp_lib::AcpAgentGatewaySender::new(gateway_tx.clone());
+            let (persistence_tx, mut persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let actor = std::sync::Arc::new(
+                create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await,
+            );
+            let pixels = image::RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 255]));
+            let mut gif = std::io::Cursor::new(Vec::new());
+            pixels.write_to(&mut gif, image::ImageFormat::Gif).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("first.gif");
+            std::fs::write(&path, gif.get_ref()).unwrap();
+            let uri = url::Url::from_file_path(path).unwrap().to_string();
+            let image = acp::ImageContent::new(
+                base64::engine::general_purpose::STANDARD.encode(gif.into_inner()),
+                "image/gif",
+            );
+            let blocks = vec![
+                acp::ContentBlock::Image(image.clone().uri(uri.clone())),
+                acp::ContentBlock::Text(acp::TextContent::new("Between pictures")),
+                acp::ContentBlock::Image(acp::ImageContent::new("invalid", "image/png")),
+                acp::ContentBlock::Image(image),
+            ];
+            let expected: Vec<_> = blocks
+                .iter()
+                .map(|block| serde_json::to_value(block).unwrap())
+                .collect();
+            let (parsed, ready) = tokio::sync::oneshot::channel();
+            let mut turn = std::pin::pin!(actor.handle_prompt(
+                "pictures",
+                blocks,
+                PromptMode::Agent,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                None,
+                None,
+                Some(parsed),
+            ));
+            tokio::select! {
+                biased;
+                result = ready => {
+                    result.expect("prompt was parsed");
+                }
+                result = &mut turn => panic!("turn ended before it was parsed: {result:?}"),
+            }
+            gateway
+                .forward_with_completion(acp::SessionNotification::new(
+                    actor.session_info.id.clone(),
+                    acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(
+                        Vec::new(),
+                    )),
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            let live_blocks: Vec<_> = live
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|frame| &frame["update"])
+                .filter(|update| update["sessionUpdate"] == "user_message_chunk")
+                .map(|update| update["content"].clone())
+                .collect();
+            assert_eq!(live_blocks, expected);
+
+            let saved: Vec<_> = std::iter::from_fn(|| persistence_rx.try_recv().ok())
+                .filter_map(|msg| match msg {
+                    PersistenceMsg::Update(SessionUpdate::Acp(n)) => match n.update {
+                        acp::SessionUpdate::UserMessageChunk(chunk) => Some(chunk.content),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            use acp::ContentBlock::{Image, Text};
+            let [Image(first), Text(text), Image(last)] = saved.as_slice() else {
+                panic!("expected the two saved pictures around the text: {saved:?}");
+            };
+            assert_eq!(text.text, "Between pictures");
+            assert_eq!(first.uri.as_deref(), Some(uri.as_str()));
+            assert!(last.uri.is_none());
+            assert_eq!(first.mime_type, "image/png");
+            assert_eq!(last.mime_type, "image/png");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn image_only_prompt_keeps_the_same_rewind_points_after_reload() {
+    use crate::session::persistence::{default_model_id, session_dir, test_seam};
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+    use agent_client_protocol as acp;
+    use base64::Engine as _;
+
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            drain_gateway(gateway_rx);
+            let permission_gateway = fuigo_acp_lib::AcpAgentGatewaySender::new(gateway_tx.clone());
+            let (persistence_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
+            let dir = session_dir(&actor.session_info);
+            let storage = JsonlStorageAdapter::with_explicit_session_dir(dir.clone());
+            storage
+                .init_session(&actor.session_info, default_model_id())
+                .await
+                .unwrap();
+            actor.notifications.persistence_tx =
+                test_seam::spawn_actor(actor.session_info.clone(), std::sync::Arc::new(storage));
+            give_test_writer(&mut actor);
+            use fuigo_workspace::permission::rules::parse_permission_rule;
+            use fuigo_workspace::permission::types::{PermissionConfig, RuleAction};
+
+            let denied = actor.tool_context.cwd.join("blocked.png");
+            actor.permissions = fuigo_workspace::permission::spawn_permission_manager(
+                actor.session_info.id.clone(),
+                permission_gateway,
+                actor.tool_context.cwd.clone(),
+                fuigo_workspace::permission::ClientType::Generic,
+                Some(PermissionConfig::new(vec![
+                    parse_permission_rule("Read(blocked.png)", RuleAction::Deny).unwrap(),
+                ])),
+                vec![],
+                vec![],
+                false,
+                None,
+            )
+            .0;
+            let actor = std::sync::Arc::new(actor);
+
+            let pixels = image::RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 255]));
+            let mut gif = std::io::Cursor::new(Vec::new());
+            pixels.write_to(&mut gif, image::ImageFormat::Gif).unwrap();
+            let gif_path = dir.join("allowed.gif");
+            std::fs::write(&gif_path, gif.get_ref()).unwrap();
+            let image = acp::ImageContent::new(
+                base64::engine::general_purpose::STANDARD.encode(gif.into_inner()),
+                "image/gif",
+            )
+            .uri(url::Url::from_file_path(gif_path).unwrap().to_string());
+            let mut png = std::io::Cursor::new(Vec::new());
+            pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let blocked = acp::ImageContent::new(
+                base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
+                "image/png",
+            )
+            .meta(Some(
+                fuigo_shared::placeholder_images::display_number_meta_with_source(
+                    2,
+                    Some(denied.as_ref()),
+                ),
+            ));
+            for (id, blocks) in [
+                (
+                    "picture",
+                    vec![
+                        acp::ContentBlock::Image(image),
+                        acp::ContentBlock::Image(blocked),
+                    ],
+                ),
+                (
+                    "follow-up",
+                    vec![acp::ContentBlock::Text(acp::TextContent::new("Follow-up"))],
+                ),
+            ] {
+                let (ack, committed) = tokio::sync::oneshot::channel();
+                let mut turn = Box::pin(actor.handle_prompt(
+                    id,
+                    blocks,
+                    PromptMode::Agent,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    None,
+                    Some(ack),
+                    None,
+                ));
+                tokio::select! {
+                    biased;
+                    result = committed => result.expect("prompt was committed"),
+                    result = &mut turn => panic!("turn ended before it committed: {result:?}"),
+                }
+            }
+
+            use crate::extensions::notification::{
+                CompactionCheckpointFile, CompactionCheckpointInfo, SessionNotification,
+                SessionUpdate as FuigoUpdate,
+            };
+            use crate::sampling::ContentPart;
+            use crate::session::persistence::PersistenceMsg;
+            use crate::session::storage::SessionUpdate;
+
+            let images = |items: &[ConversationItem]| {
+                items
+                    .iter()
+                    .flat_map(|item| match item {
+                        ConversationItem::User(user) => user.content.as_slice(),
+                        _ => &[],
+                    })
+                    .filter_map(|part| match part {
+                        ContentPart::Image { url } => Some(url.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let sent = images(&actor.chat_state_handle.get_conversation().await);
+            assert!(matches!(sent.as_slice(), [url] if url.starts_with("data:image/png;base64,")));
+            let checkpoint = CompactionCheckpointFile {
+                inherited_prefix_len: None,
+                checkpoint_id: "checkpoint".into(),
+                prompt_index_at_compaction: 2,
+                compacted_history: vec![ConversationItem::user_meta("Summary")],
+                schema_version: 1,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                original_user_info: None,
+                original_head_withheld: false,
+                reread_file_paths: vec![],
+            };
+            let info = CompactionCheckpointInfo {
+                checkpoint_id: checkpoint.checkpoint_id.clone(),
+                prompt_index_at_compaction: checkpoint.prompt_index_at_compaction,
+                checkpoint_file: "compaction_checkpoints/checkpoint.json".into(),
+                auto_continue: None,
+                schema_version: checkpoint.schema_version,
+                created_at: checkpoint.created_at.clone(),
+            };
+            let persist = &actor.notifications.persistence_tx;
+            persist
+                .send(PersistenceMsg::CompactionCheckpoint(checkpoint))
+                .unwrap();
+            persist
+                .send(PersistenceMsg::Update(SessionUpdate::Fuigo(Box::new(
+                    SessionNotification {
+                        session_id: actor.session_info.id.clone(),
+                        update: FuigoUpdate::CompactionCheckpoint(Box::new(info)),
+                        meta: None,
+                    },
+                ))))
+                .unwrap();
+            let (respond_to, flushed) = tokio::sync::oneshot::channel();
+            persist
+                .send(PersistenceMsg::FlushAndAck { respond_to })
+                .unwrap();
+            flushed.await.unwrap().unwrap();
+            let replayed = crate::session::helpers::replay::replay_to_prompt(
+                &dir.join("updates.jsonl"),
+                &dir,
+                1,
+            )
+            .unwrap();
+            assert_eq!(images(&replayed.conversation), sent);
+
+            let live = actor.get_rewind_points().await.rewind_points;
+            let saved =
+                SessionActor::load_user_prompts_from_updates(&dir.join("updates.jsonl")).unwrap();
+            assert_eq!(saved, ["", "Follow-up"]);
+            let mut reopened = actor.chat_state_handle.snapshot().await.unwrap();
+            reopened.prompt_index = saved.len();
+            reopened.prompt_texts = saved;
+            actor.chat_state_handle.restore_snapshot(reopened);
+            let restored = actor.get_rewind_points().await.rewind_points;
+            let previews = |points: Vec<crate::session::acp_types::RewindPointInfo>| {
+                points
+                    .into_iter()
+                    .map(|point| (point.prompt_index, point.prompt_preview))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(previews(live), previews(restored));
+        })
+        .await;
+}
 
 /// Build the canonical session shape that triggered the bug:
 ///

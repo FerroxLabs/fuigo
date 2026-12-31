@@ -517,6 +517,110 @@ fn resend_window_starts_again_after_a_reply_with_output() {
 const STEP_PATH: &str = "/v1/responses";
 const STEP_IMAGE: &str = "data:image/png;base64,YQ==";
 
+fn capacity_reply(status: u16, seconds: u64) -> ScriptedResponse {
+    let mut reply = ScriptedResponse::json(
+        status,
+        serde_json::json!({"error": {"message": "Model is at capacity"}}),
+    );
+    reply
+        .headers
+        .push(("retry-after".into(), seconds.to_string()));
+    reply
+}
+
+#[test]
+fn overload_waits_before_spending_the_last_send() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    on_session_stack(|| {
+        let _home = fuigo_test_support::FuigoHome::new();
+        run_paused(|| async {
+            for photo in [true, false] {
+                let server = MockInferenceServer::start().await.unwrap();
+                server.enqueue_response(STEP_PATH, capacity_reply(503, 60));
+                let start = tokio::time::Instant::now();
+                let result = limited_turn(&server, "2", photo).await;
+                assert!(matches!(result, Ok(TurnOutcome::Completed { .. })));
+                assert_eq!(server.request_count_for(STEP_PATH), 2);
+                assert!(start.elapsed() >= Duration::from_secs(60));
+            }
+        })
+    });
+}
+
+#[test]
+fn only_uncapped_terminal_turns_wait_past_three_minutes_for_capacity() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    on_session_stack(|| {
+        let _home = fuigo_test_support::FuigoHome::new();
+        run_paused(|| async {
+            use fuigo_test_support::EnvGuard;
+            for (mode, expected_sends, waited) in [
+                ("terminal", 4, 300),
+                ("expired", 4, 320),
+                ("hosted", 2, 100),
+                ("headless", 2, 100),
+                ("step", 2, 100),
+                ("configured", 2, 100),
+            ] {
+                let _step =
+                    (mode == "step").then(|| EnvGuard::set("FUIGO_MAX_SENDS_PER_STEP", "8"));
+                let _limit =
+                    (mode == "configured").then(|| EnvGuard::set("FUIGO_MAX_RETRIES", "15"));
+                let server = MockInferenceServer::start().await.unwrap();
+                for status in [503, 529] {
+                    server.enqueue_response(STEP_PATH, capacity_reply(status, 100));
+                }
+                if mode == "expired" {
+                    let mut stream = ScriptedResponse::sse(vec![
+                        fuigo_test_support::SseEvent::data(
+                            r#"{"type":"error","error":{"type":"overloaded_error","message":"Busy"}}"#,
+                        ),
+                    ]);
+                    stream.headers.push(("retry-after".into(), "300".into()));
+                    server.enqueue_response(STEP_PATH, stream);
+                    server.enqueue_response(STEP_PATH, capacity_reply(503, 100));
+                } else {
+                    server.enqueue_response(STEP_PATH, capacity_reply(500, 100));
+                }
+                let (actor, retries) =
+                    actor_under_test(&server, SessionKind::Main, Default::default(), true).await;
+                actor.attach_non_interactive.set(mode == "headless");
+                actor.refusal_prompt.lock().unwrap().wait_capped = mode == "hosted";
+                let start = tokio::time::Instant::now();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(600),
+                    actor.process_conversation_turn_with_recovery(
+                        "capacity",
+                        None,
+                        None,
+                        None,
+                        &mut length_salvage::LengthSalvage::new(None),
+                    ),
+                )
+                .await
+                .expect("turn must finish");
+                pump_local_tasks().await;
+                assert_eq!(result.is_ok(), mode == "terminal", "{mode}");
+                assert_eq!(
+                    server.request_count_for(STEP_PATH),
+                    expected_sends,
+                    "{mode}"
+                );
+                assert_eq!(
+                    retrying_events(&retries).len(),
+                    expected_sends - 1,
+                    "{mode}"
+                );
+                assert!(start.elapsed() >= Duration::from_secs(waited), "{mode}");
+            }
+        })
+    });
+}
+
 async fn limited_turn(
     server: &MockInferenceServer,
     limit: &str,

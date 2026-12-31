@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::extensions::notification::{
     CompactionCheckpointFile, CompactionCheckpointInfo, SessionUpdate as FuigoSessionUpdate,
 };
-use crate::sampling::ConversationItem;
+use crate::sampling::{ContentPart, ConversationItem, SyntheticReason, UserItem};
 use crate::session::storage::{SessionUpdate, UpdatesIterator};
 
 #[derive(Debug)]
@@ -77,7 +77,7 @@ pub fn find_latest_compaction_checkpoint(
     Ok(latest)
 }
 
-/// The text-only rebuild 1.0.10-1.0.19's `load_light` substituted for `chat_history.jsonl` on every resume, under
+/// The rebuild that `load_light` substituted for `chat_history.jsonl` on every resume, under
 /// exactly its eligibility rule: the latest compaction marker's checkpoint is schema 1, carries a resolved prefix
 /// (`inherited_prefix_len`; legacy checkpoints do not), and is still the active compaction after replaying the whole
 /// transcript (no later rewind abandoned it). `None` when the rule does not apply.
@@ -185,6 +185,15 @@ pub fn replay_to_prompt(
         state.prompt_counter = target_prompt_index;
     }
 
+    let stripped_images =
+        crate::session::storage::jsonl::strip_invalid_images(&mut state.conversation);
+    if stripped_images > 0 {
+        tracing::warn!(
+            count = stripped_images,
+            "stripped invalid images from replayed history"
+        );
+    }
+
     Ok(ReplayResult {
         conversation: state.conversation,
         prompt_index_reached: state.prompt_counter,
@@ -245,6 +254,7 @@ struct ReplayState {
 
     /// Partial text accumulator for the current user message.
     current_user_text: String,
+    current_user_parts: Vec<ContentPart>,
 
     /// Whether the run being accumulated is a drained interjection rather than a prompt.
     current_user_is_interjection: bool,
@@ -285,6 +295,7 @@ impl ReplayState {
             prompt_counter: 0,
             in_user_message: false,
             current_user_text: String::new(),
+            current_user_parts: Vec::new(),
             current_user_is_interjection: false,
             current_user_prompt_index: None,
             seen_prompt_index_marker: false,
@@ -376,6 +387,7 @@ impl ReplayState {
         // Drop any in-progress message state (already flushed above when the checkpoint loads).
         self.in_user_message = false;
         self.current_user_text.clear();
+        self.current_user_parts.clear();
         self.current_user_is_interjection = false;
         self.current_user_prompt_index = None;
         self.current_agent_text.clear();
@@ -393,16 +405,6 @@ impl ReplayState {
                 }
 
                 let replaced = std::mem::replace(&mut self.conversation, file.compacted_history);
-                // Checkpoints predate this binary's validation (or the API's current validators), so heal them like the jsonl loader does
-                // Otherwise a cross-compaction rewind re-injects a stripped poison image and every turn 400s until the next restart
-                let stripped_images =
-                    crate::session::storage::jsonl::strip_invalid_images(&mut self.conversation);
-                if stripped_images > 0 {
-                    tracing::warn!(
-                        count = stripped_images,
-                        "stripped invalid images from compaction checkpoint history"
-                    );
-                }
                 // The synthetic auto-continue prompt goes inside the base so neither the counter nor truncation sees it as a turn
                 if let Some(ac) = &info.auto_continue {
                     self.conversation
@@ -464,6 +466,7 @@ impl ReplayState {
         self.markers_seen += 1;
         // Discard any in-progress partial messages: they belong to the timeline being discarded, so we drop them rather than flushing
         self.current_user_text.clear();
+        self.current_user_parts.clear();
         self.current_user_is_interjection = false;
         self.current_user_prompt_index = None;
         self.current_agent_text.clear();
@@ -540,7 +543,6 @@ impl ReplayState {
         if !self.in_user_message {
             self.flush_pending_agent();
             self.in_user_message = true;
-            self.current_user_text.clear();
             self.current_user_prompt_index = chunk_prompt_index;
             self.current_user_is_interjection = interjection;
         } else if (chunk_prompt_index != self.current_user_prompt_index
@@ -551,15 +553,22 @@ impl ReplayState {
             // New run: promptIndex changed, transition between marked/unmarked, or an interjection boundary.
             self.flush_pending_user();
             self.in_user_message = true;
-            self.current_user_text.clear();
             self.current_user_prompt_index = chunk_prompt_index;
             self.current_user_is_interjection = interjection;
         } else if self.current_user_prompt_index.is_none() {
             self.current_user_prompt_index = chunk_prompt_index;
         }
 
-        if let agent_client_protocol::ContentBlock::Text(t) = &chunk.content {
-            self.current_user_text.push_str(&t.text);
+        match &chunk.content {
+            agent_client_protocol::ContentBlock::Text(t) => {
+                self.current_user_text.push_str(&t.text)
+            }
+            agent_client_protocol::ContentBlock::Image(img) => {
+                self.flush_pending_user_text();
+                self.current_user_parts
+                    .push(crate::session::storage::replayed_image_part(img));
+            }
+            _ => {}
         }
 
         // We do NOT early-stop when prompt_counter > target because a later RewindMarker could reset the counter back below the target
@@ -610,29 +619,28 @@ impl ReplayState {
     }
 
     fn flush_pending_user(&mut self) {
+        self.flush_pending_user_text();
         let interjection = std::mem::take(&mut self.current_user_is_interjection);
-        if self.current_user_text.is_empty() {
-            self.current_user_prompt_index = None;
-            return;
-        }
-        let text = std::mem::take(&mut self.current_user_text);
         let pi = self.current_user_prompt_index.take();
-        if interjection {
-            // Tagged like the live drain's item; never a counted turn
-            self.conversation.push(ConversationItem::interjection(text));
+        if self.current_user_parts.is_empty() {
             return;
         }
-        if let Some(pi) = pi {
-            let mut item = ConversationItem::user(text);
-            item.set_prompt_index(pi);
-            self.conversation.push(item);
+        self.conversation.push(ConversationItem::User(UserItem {
+            content: std::mem::take(&mut self.current_user_parts),
+            prompt_index: if interjection { None } else { pi },
+            synthetic_reason: interjection.then_some(SyntheticReason::Interjection),
+            ..Default::default()
+        }));
+        if !interjection && (pi.is_some() || !self.seen_prompt_index_marker) {
             self.prompt_counter += 1;
-        } else if !self.seen_prompt_index_marker {
-            self.conversation.push(ConversationItem::user(text));
-            self.prompt_counter += 1;
-        } else {
-            // Mid-turn phantom after markers: keep text, do not count.
-            self.conversation.push(ConversationItem::user(text));
+        }
+    }
+
+    fn flush_pending_user_text(&mut self) {
+        if !self.current_user_text.is_empty() {
+            self.current_user_parts.push(ContentPart::Text {
+                text: std::mem::take(&mut self.current_user_text).into(),
+            });
         }
     }
 
@@ -2130,36 +2138,105 @@ mod tests {
         );
     }
 
-    /// L-276: a prompt written as one chunk per block (text, image, text) replays as ONE user item whose text keeps the block order.
-    #[test]
-    fn replay_mixed_text_image_blocks_keep_original_order() {
+    #[tokio::test]
+    async fn rewind_across_compaction_and_rebuild_preserve_normalized_gifs() {
+        use base64::Engine as _;
+
         let dir = TempDir::new().unwrap();
-        let image = SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
-            acp::SessionId::new("test"),
-            acp::SessionUpdate::UserMessageChunk(
-                acp::ContentChunk::new(acp::ContentBlock::Image(acp::ImageContent::new(
-                    "AAAA",
-                    "image/png",
-                )))
-                .meta(serde_json::json!({ "promptIndex": 0 }).as_object().cloned()),
-            ),
-        )));
+        let pixels = image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 20, 30, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut bytes, image::ImageFormat::Gif)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+        let image = acp::ImageContent::new(data, "image/gif");
+        let sent = crate::session::image_normalize::normalize_images(vec![image.clone()], false)
+            .await
+            .images
+            .pop()
+            .unwrap();
+        assert_eq!(sent.mime_type, "image/png");
+        let expected_url = format!("data:image/png;base64,{}", sent.data);
+        let image_chunk = |prompt_index| {
+            SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+                acp::SessionId::new("test"),
+                acp::SessionUpdate::UserMessageChunk(
+                    acp::ContentChunk::new(acp::ContentBlock::Image(image.clone())).meta(
+                        serde_json::json!({ "promptIndex": prompt_index })
+                            .as_object()
+                            .cloned(),
+                    ),
+                ),
+            )))
+        };
+        write_summary_checkpoint(dir.path(), "checkpoint", 3, "summary");
         let result = replay_updates(
             &[
-                make_user_update_pi("test", "first ", 0),
-                image,
-                make_user_update_pi("test", "second", 0),
+                image_chunk(0),
                 make_agent_update("test", "ok"),
-                make_user_update_pi("test", "next prompt", 1),
+                make_user_update_pi("test", "first ", 1),
+                image_chunk(1),
+                make_user_update_pi("test", "second", 1),
+                make_user_update_pi("test", "later", 2),
+                make_checkpoint("checkpoint", 3, None),
+                image_chunk(3),
+                make_rewind_marker(2),
+                make_user_update_pi("test", "retained", 2),
             ],
             dir.path(),
             usize::MAX,
         );
-        let texts = texts_of(&result);
-        assert_eq!(texts[0], "first second", "got {texts:?}");
+        let [
+            ConversationItem::User(only),
+            ConversationItem::Assistant(_),
+            ConversationItem::User(mixed),
+            ConversationItem::User(retained),
+        ] = result.conversation.as_slice()
+        else {
+            panic!("expected the two original turns and the replacement prompt");
+        };
+        assert_eq!(only.prompt_index, Some(0));
+        assert!(matches!(
+            only.content.as_slice(),
+            [ContentPart::Image { url }] if url.as_ref() == expected_url
+        ));
+        assert_eq!(mixed.prompt_index, Some(1));
+        assert!(matches!(
+            mixed.content.as_slice(),
+            [ContentPart::Text { text: first }, ContentPart::Image { url }, ContentPart::Text { text: second }]
+                if first.as_ref() == "first " && url.as_ref() == expected_url && second.as_ref() == "second"
+        ));
+        assert!(matches!(
+            retained.content.as_slice(),
+            [ContentPart::Text { text }] if text.as_ref() == "retained"
+        ));
+        let updates = std::fs::read(dir.path().join("updates.jsonl")).unwrap();
         assert_eq!(
-            texts.iter().filter(|t| t.contains("next prompt")).count(),
-            1
+            crate::session::storage::collect_prompts_from_events(
+                crate::session::storage::prompt_extract_events(&updates)
+            ),
+            ["", "first second", "retained"]
         );
+
+        replay_updates(
+            &[make_checkpoint("checkpoint", 3, None), image_chunk(3)],
+            dir.path(),
+            usize::MAX,
+        );
+        let (history, _) = crate::session::storage::chat_rebuild::build_chat_history(dir.path())
+            .unwrap()
+            .unwrap();
+        let tail = std::str::from_utf8(&history)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ConversationItem>(tail).unwrap(),
+            ConversationItem::User(user)
+                if user.prompt_index == Some(3)
+                    && matches!(user.content.as_slice(), [ContentPart::Image { url }]
+                        if url.as_ref() == expected_url)
+        ));
     }
 }

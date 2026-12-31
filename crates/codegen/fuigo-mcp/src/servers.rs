@@ -2422,16 +2422,16 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
             }
         };
         let dispatch = async {
-            // F2-SHARE: a retired, revoked or closed generation ends the wait; nothing is sent again.
             match shared {
-                Some((call, _)) => tokio::select! {
-                    biased;
-                    _ = call.cancelled() => Err(fuigo_tool_runtime::ToolError::custom(
-                        "process_manager",
-                        "Shared call ended before a result was known",
-                    )),
-                    result = dispatch => result,
-                },
+                Some((call, _)) => {
+                    call.await_reply(dispatch, || {
+                        fuigo_tool_runtime::ToolError::custom(
+                            "process_manager",
+                            "Shared call ended before a result was known",
+                        )
+                    })
+                    .await
+                }
                 None => dispatch.await,
             }
         };

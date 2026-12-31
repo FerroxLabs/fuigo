@@ -135,9 +135,9 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
     ),
     (
         "fuigo-mcp/src/share_pool.rs",
-        2,
+        3,
         Coverage::Scoped(
-            "F2-SHARE: `Lease::call_tool` -> `ShareCall::call_tool` sends through `McpClient::call_legacy_tool`, which stamps the calling task's pair (A7); the other is a #[cfg(test)] call",
+            "F2-SHARE: `Lease::call_tool` -> `ShareCall::call_tool` sends through `McpClient::call_legacy_tool`, which stamps the calling task's pair (A7); the others are #[cfg(test)] calls",
         ),
     ),
     (
@@ -218,6 +218,11 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
         "fuigo-shell/src/agent/mvp_agent/session_lifecycle.rs",
         1,
         Coverage::Session("session roster delta"),
+    ),
+    (
+        "fuigo-shell/src/agent/mvp_agent/session_setup.rs",
+        1,
+        Coverage::Session("session/load notice that the history could not be read"),
     ),
     (
         "fuigo-shell/src/agent/park_hold.rs",

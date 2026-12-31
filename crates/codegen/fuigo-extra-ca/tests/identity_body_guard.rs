@@ -227,7 +227,7 @@ const EXPECTED: &[(&str, usize)] = &[
     ("crates/codegen/fuigo-pager/src/app/dispatch/notes.rs", 12), // TUI/T7: +1 agent-view lookup for restored /btw tabs.
     ("crates/codegen/fuigo-pager/src/app/dispatch/peer.rs", 2), // pager-local tab id / in-process `agent_id` field of a TaskResult or action literal (re-pinned by GATE-HYG after U32 pager work); never a request body. Keep.
     ("crates/codegen/fuigo-pager/src/app/dispatch/prompt.rs", 7),
-    ("crates/codegen/fuigo-pager/src/app/dispatch/queue.rs", 5), // R-guard54: +1 `agent_id: AgentId` parameter of `send_held_side_question` (d52be8ca, P193): the pager-local tab id, passed in-process to `start_side_question`; not the machine id. Keep.
+    ("crates/codegen/fuigo-pager/src/app/dispatch/queue.rs", 6), // R-guard54: +1 `agent_id: AgentId` parameter of `send_held_side_question` (d52be8ca, P193): the pager-local tab id, passed in-process to `start_side_question`; not the machine id. Keep. 1.0.58: +1 `agent_id: AgentId` parameter (pager-local tab id, in-process). Keep.
     ("crates/codegen/fuigo-pager/src/app/dispatch/rewind.rs", 11), // 1.0.54: +2, the same tab key in the `RewindUndo` effect literal and as a parameter of its result handler. Keep. LEFTOVERS: +1 `agent_id: AgentId` parameter of `start_forced` (the TUI /rewind files restore); pager-local tab id, passed in-process; never a request body. Keep. Earlier: pager-local tab id / in-process `agent_id` field of a TaskResult or action literal (re-pinned by GATE-HYG after U32 pager work); never a request body. Keep.
     ("crates/codegen/fuigo-pager/src/app/dispatch/router.rs", 19), // 26-6d: the `Effect::SetContextWindow` constructor repeats the in-process `agent_id`; no body site
     (
@@ -236,8 +236,8 @@ const EXPECTED: &[(&str, usize)] = &[
     ),
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/session/lifecycle.rs",
-        8,
-    ), // R-83 (F4/H4a): +1 `agent_id: AgentId` param of `open_model_switch_confirm_question` (in-process tab key for the PreModelSwitch ask dialog; no body site). U33-TUI: in-process `agent_id` params/test literals, never a request body. Keep. // 26-6d: `handle_context_window_set(agent_id)`, in-process routing key; no body site
+        7,
+    ), // R-83 (F4/H4a): +1 `agent_id: AgentId` param of `open_model_switch_confirm_question` (in-process tab key for the PreModelSwitch ask dialog; no body site). U33-TUI: in-process `agent_id` params/test literals, never a request body. Keep. // 26-6d: `handle_context_window_set(agent_id)`, in-process routing key; no body site 1.0.58: -1 parameter.
     // +1 apply_reported_permission_mode uses the tab ID to update local approval state.
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/session/load.rs",
@@ -291,8 +291,8 @@ const EXPECTED: &[(&str, usize)] = &[
     ), // R-415: +1 `agent_id: id` in the `BtwHistoryLoaded` test helper (pager-local tab id, in-process, never a request body). 1.0.42: +4 `agent_id: id` in TaskResult test literals (pager-local tab id, in-process, never a request body). Keep. P152: +2 `agent_id:` are the pager's local tab id in `TaskResult::FeedbackComplete` test literals (an in-process action, never a request body).
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/prompt.rs",
-        57,
-    ), // P152: +2, W3-B: +1, 1.0.40 P2 image tests: +3, TUI/T3 R-95 (f3e71de6) W-TUI-78 token-count test: +1, CMP/C2 W-TUI-14/65 tests (R-428): +3 `agent_id:` are the pager's local tab id in test action literals (in-process, never a request body).
+        61,
+    ), // P152: +2, W3-B: +1, 1.0.40 P2 image tests: +3, TUI/T3 R-95 (f3e71de6) W-TUI-78 token-count test: +1, CMP/C2 W-TUI-14/65 tests (R-428): +3 `agent_id:` are the pager's local tab id in test action literals (in-process, never a request body). 1.0.58: +4 `agent_id:` in test action literals (pager-local tab id, in-process). Keep.
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/queue_release.rs",
         1,
@@ -317,8 +317,8 @@ const EXPECTED: &[(&str, usize)] = &[
     // The BtwResponse fixture uses a pager-local tab ID in an in-process action.
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/session/load.rs",
-        67,
-    ), // Rows B2b: +1 `agent_id:` field of a test literal (pager-local tab id, no body). Keep. P30-PERM-R2: +2 `agent_id:` fields of `TaskResult::SessionCreated` (1) and `TaskResult::SessionLoadFailed` (1) test literals (refused-/resume closes the picker); pager-local tab id, no body. Keep. P30-PERM: +4 `agent_id:` fields of `TaskResult::SessionCreated` (1) and `TaskResult::SessionLoadFailed` (3) test literals (refused-/resume tests); pager-local tab id, no body. Keep. R-guard54: +9 `agent_id:` fields of `TaskResult::SessionLoadFailed/SessionRestoreFailed/SessionCreated/ForkSessionFailed` test literals (P193: 8ef61a39, 7b190af9, e661ed68); pager-local tab id, no body. Keep.
+        70,
+    ), // Rows B2b: +1 `agent_id:` field of a test literal (pager-local tab id, no body). Keep. P30-PERM-R2: +2 `agent_id:` fields of `TaskResult::SessionCreated` (1) and `TaskResult::SessionLoadFailed` (1) test literals (refused-/resume closes the picker); pager-local tab id, no body. Keep. P30-PERM: +4 `agent_id:` fields of `TaskResult::SessionCreated` (1) and `TaskResult::SessionLoadFailed` (3) test literals (refused-/resume tests); pager-local tab id, no body. Keep. R-guard54: +9 `agent_id:` fields of `TaskResult::SessionLoadFailed/SessionRestoreFailed/SessionCreated/ForkSessionFailed` test literals (P193: 8ef61a39, 7b190af9, e661ed68); pager-local tab id, no body. Keep. 1.0.58: +3 `agent_id:` in test action literals (pager-local tab id, in-process). Keep.
     (
         "crates/codegen/fuigo-pager/src/app/dispatch/tests/session/modal.rs",
         6,
@@ -368,7 +368,7 @@ const EXPECTED: &[(&str, usize)] = &[
     // REM/R3 s10: +2 in-process tab keys in the restored-plan-review reconnect test's `AgentLoadOutcome` literals.
     // REM/R3 s13: +2 in-process tab keys in the plan-turn reload test's `SessionLoaded` and `AgentLoadOutcome` literals.
     // +1 in-process tab key in the `AgentLoadOutcome` literal of the reconnect test for an owed folder-trust reload.
-    ("crates/codegen/fuigo-pager/src/app/event_loop.rs", 22), // R-415: +4 `agent_id` fields in the lost-history reconnect test literals (pager-local tab id, in-process, never a request body). P66 (97efd30a) deleted the dead local-workspace feature; pager-local, no body site (re-pinned by P54-K, R080 §11)
+    ("crates/codegen/fuigo-pager/src/app/event_loop.rs", 24), // R-415: +4 `agent_id` fields in the lost-history reconnect test literals (pager-local tab id, in-process, never a request body). P66 (97efd30a) deleted the dead local-workspace feature; pager-local, no body site (re-pinned by P54-K, R080 §11) 1.0.58: +2 `agent_id:` fields (pager-local tab id, in-process). Keep.
     ("crates/codegen/fuigo-pager/src/app/external_editor.rs", 10),
     (
         "crates/codegen/fuigo-pager/src/app/folder_trust_reload.rs",

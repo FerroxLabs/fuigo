@@ -2,8 +2,8 @@
 //! One real agent over ACP with the turn summary explicitly enabled, so only the non-interactive gate can suppress them.
 //! The non-interactive session completes three turns without a turn-summary, title-refresh or model first-prompt title request.
 //! An interactive session on the same agent still issues all three.
-//! Without that explicit setting, the turn summary and title refresh also need a client that did not set
-//! `fuigo/postTurnDisplay` to `false` at `initialize`.
+//! Without that explicit setting, the turn summary and title refresh also need a client that set
+//! `fuigo/postTurnDisplay` to `true` at `initialize`.
 #[allow(dead_code)]
 mod acp_harness;
 
@@ -254,8 +254,8 @@ fn dashboard_side_calls_need_an_interactive_client_that_displays_them() {
         );
         assert_eq!(
             post_turn_calls(&requests, &undeclared),
-            (true, true),
-            "a client that declared nothing gets both, as clients did before the capability existed"
+            (false, false),
+            "a client that declared nothing pays for neither"
         );
         assert_eq!(
             declined_calls,

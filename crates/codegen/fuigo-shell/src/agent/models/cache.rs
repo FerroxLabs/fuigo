@@ -13,9 +13,12 @@ pub(crate) fn is_fresh(fetched_at: DateTime<Utc>, ttl: std::time::Duration) -> b
     age >= ChronoDuration::zero() && age < ttl
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ModelsCache {
     pub(crate) fetched_at: DateTime<Utc>,
+    // Keep the list's age when a renewal restarts its TTL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) list_fetched_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fuigo_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,9 +41,10 @@ pub(crate) struct ModelsCache {
     pub(crate) models: IndexMap<String, ModelEntry>,
 }
 
-pub(crate) struct CacheResult {
-    pub(crate) models: IndexMap<String, ModelEntry>,
-    pub(crate) etag: Option<String>,
+impl ModelsCache {
+    pub(super) fn list_fetched_at(&self) -> DateTime<Utc> {
+        self.list_fetched_at.unwrap_or(self.fetched_at)
+    }
 }
 
 /// Clear every credential field on entries read back from disk.
@@ -136,6 +140,48 @@ pub(crate) struct ModelsCacheManager {
     pub(crate) renew_barrier: Option<std::sync::Arc<RenewBarrier>>,
 }
 
+// Share a pending answer only until its writer finishes.
+static PENDING: parking_lot::Mutex<std::sync::Weak<ModelsCacheWrite>> =
+    parking_lot::Mutex::new(std::sync::Weak::new());
+
+pub(crate) struct ModelsCacheWrite {
+    cache: ModelsCacheManager,
+    pub(super) data: ModelsCache,
+    pub(super) published: AtomicBool,
+}
+
+impl ModelsCacheWrite {
+    pub(super) fn matches(&self, identity: &str, auth: &CacheAuthMethod, origin: &str) -> bool {
+        self.data.identity.as_deref() == Some(identity)
+            && self.data.auth_method.as_ref() == Some(auth)
+            && self.data.origin.as_deref() == Some(origin)
+            && is_fresh(self.data.fetched_at, self.cache.ttl)
+    }
+
+    pub(super) fn rows(&self) -> ModelsCache {
+        let mut cache = self.data.clone();
+        strip_cached_credentials(&mut cache.models);
+        cache
+    }
+
+    pub(super) fn publish(self: Arc<Self>) {
+        if self.published.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let commit = move || {
+            self.cache.write_if_current(&self.data, || {
+                crate::util::config::resolve_remote_fetch_enabled()
+                    && PENDING.lock().ptr_eq(&Arc::downgrade(&self))
+            });
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(commit);
+        } else {
+            std::thread::spawn(commit);
+        }
+    }
+}
+
 impl ModelsCacheManager {
     pub(crate) fn new() -> Self {
         Self::at(
@@ -153,22 +199,39 @@ impl ModelsCacheManager {
         }
     }
 
+    pub(super) fn stage(self, data: ModelsCache) -> Arc<ModelsCacheWrite> {
+        let write = Arc::new(ModelsCacheWrite {
+            cache: self,
+            data,
+            published: AtomicBool::new(false),
+        });
+        *PENDING.lock() = Arc::downgrade(&write);
+        write
+    }
+
+    pub(super) fn pending(
+        &self,
+        identity: &str,
+        auth: &CacheAuthMethod,
+        origin: &str,
+    ) -> Option<Arc<ModelsCacheWrite>> {
+        let write = PENDING.lock().upgrade()?;
+        (write.cache.path == self.path && write.matches(identity, auth, origin)).then_some(write)
+    }
+
     pub(crate) fn load_fresh(
         &self,
         expected_identity: &str,
         expected_auth: &CacheAuthMethod,
         expected_origin: &str,
-    ) -> Option<CacheResult> {
+    ) -> Option<ModelsCache> {
         let cache = self.load_matching(expected_identity, expected_auth, expected_origin)?;
         if !is_fresh(cache.fetched_at, self.ttl) {
             tracing::debug!("models cache is stale");
             return None;
         }
         tracing::debug!(count = cache.models.len(), "loaded models from disk cache");
-        Some(CacheResult {
-            models: cache.models,
-            etag: cache.etag,
-        })
+        Some(cache)
     }
 
     /// The catalog cached for this account, auth method, origin and build, whatever its age; credentials stripped.
@@ -204,6 +267,7 @@ impl ModelsCacheManager {
         Some(cache)
     }
 
+    #[cfg(test)]
     pub(crate) fn persist(
         &self,
         models: &IndexMap<String, ModelEntry>,
@@ -212,66 +276,36 @@ impl ModelsCacheManager {
         auth_method: CacheAuthMethod,
         origin: &str,
     ) {
-        self.persist_validated(models, (etag, None), identity, auth_method, origin);
-    }
-
-    /// [`Self::persist`] with the fetch's validators: its `ETag` and `Last-Modified`.
-    pub(crate) fn persist_validated(
-        &self,
-        models: &IndexMap<String, ModelEntry>,
-        (etag, last_modified): (Option<&str>, Option<&str>),
-        identity: &str,
-        auth_method: CacheAuthMethod,
-        origin: &str,
-    ) {
         let cache = ModelsCache {
             fetched_at: Utc::now(),
+            list_fetched_at: None,
             fuigo_version: Some(fuigo_version::VERSION.to_string()),
             identity: Some(identity.to_string()),
             auth_method: Some(auth_method),
             origin: Some(origin.to_string()),
             etag: etag.map(|s| s.to_string()),
-            last_modified: last_modified.map(str::to_string),
+            last_modified: None,
             models: models.clone(),
         };
         self.atomic_write(&cache);
     }
 
-    /// Stamp a still-matching catalog with a fresh `fetched_at`.
-    ///
-    /// The whole read-modify-write runs under the cache file's `fs_atomic` write
-    /// lock, which [`Self::atomic_write`] takes too. Without it this is a lost
-    /// update: a models fetch that persists a NEW catalog after the read below
-    /// and before the rename is silently overwritten by the stamped copy held
-    /// here, resurrecting a stale catalog for another full TTL. A
-    /// compare-and-swap on `fetched_at` cannot close that on its own -- whatever
-    /// is left between the re-read and the rename (a `create_dir_all`, a
-    /// `sweep_stale_tmp` directory scan, a serialize and a tmp-file write) is
-    /// still a window -- so the lock is the guarantee and the CAS is only a cheap
-    /// second line for a filesystem where the lock could not be taken.
-    ///
-    /// The lock is blocking, so it is acquired on the blocking pool.
+    // Serialize the entire renewal with full writes so it cannot resurrect an older list.
     pub(crate) async fn renew_ttl(
         &self,
         expected_identity: &str,
         expected_auth: &CacheAuthMethod,
         expected_origin: &str,
     ) {
+        let renewed_at = Utc::now();
         let lock_path = self.path.clone();
         let lock = tokio::task::spawn_blocking(move || {
             fuigo_config::fs_atomic::lock_config_for_write(&lock_path)
         })
         .await;
-        let _lock = match lock {
-            Ok(Ok(lock)) => Some(lock),
-            Ok(Err(e)) => {
-                tracing::debug!(error = %e, "models cache renewal lock unavailable; renewing unlocked");
-                None
-            }
-            Err(e) => {
-                tracing::debug!(error = %e, "models cache renewal lock task failed; renewing unlocked");
-                None
-            }
+        let Ok(Ok(lock)) = lock else {
+            tracing::debug!("models cache renewal lock unavailable");
+            return;
         };
 
         let data = match tokio::fs::read(&self.path).await {
@@ -304,9 +338,7 @@ impl ModelsCacheManager {
             barrier.release.notified().await;
         }
 
-        // Cheap second line, for a filesystem where the lock above could not be
-        // taken: if the file moved on, the renewal is moot -- whoever rewrote it
-        // stamped it fresh already.
+        // An external writer may replace the file without taking the lock.
         let snapshot_fetched_at = cache.fetched_at;
         let on_disk_unchanged = tokio::fs::read(&self.path)
             .await
@@ -318,14 +350,21 @@ impl ModelsCacheManager {
             return;
         }
 
-        cache.fetched_at = Utc::now();
-        // Already holding the lock; must not take it again (a second `flock` fd
-        // in this process contends with the one above and would only time out).
+        // A queued full response must outrank a renewal of the previous file.
+        if cache.fetched_at >= renewed_at
+            || self
+                .pending(expected_identity, expected_auth, expected_origin)
+                .is_some_and(|write| write.data.list_fetched_at() > cache.list_fetched_at())
+        {
+            return;
+        }
+        cache.list_fetched_at = Some(cache.list_fetched_at());
+        cache.fetched_at = renewed_at;
         let path = self.path.clone();
         let ttl = self.ttl;
-        let cache_for_write = cache;
         let wrote = tokio::task::spawn_blocking(move || {
-            Self::at(path, ttl).write_locked(&cache_for_write);
+            let _lock = lock;
+            Self::at(path, ttl).write_locked(&cache);
         })
         .await;
         if let Err(e) = wrote {
@@ -340,6 +379,12 @@ impl ModelsCacheManager {
         reason = "models cache under FUIGO_HOME; not inside a session folder"
     )]
     pub(crate) fn invalidate(&self) {
+        {
+            let mut pending = PENDING.lock();
+            if pending.upgrade().is_some_and(|w| w.cache.path == self.path) {
+                *pending = std::sync::Weak::new();
+            }
+        }
         match std::fs::remove_file(&self.path) {
             Ok(()) => tracing::info!("models disk cache invalidated"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -347,18 +392,34 @@ impl ModelsCacheManager {
         }
     }
 
-    /// Replace the cache file, serialized against every other writer of it.
-    ///
-    /// Takes the same `fs_atomic` file lock [`Self::renew_ttl`] holds across its
-    /// whole read-modify-write, which is what actually closes the lost update: an
-    /// atomic rename alone only makes each write all-or-nothing, it does not stop
-    /// a renewal that read before this write from renaming its stale copy back
-    /// afterwards. A lock we could not take is logged and the write proceeds
-    /// anyway -- a cache write must never fail because a filesystem has no
-    /// `flock`; the race simply comes back, exactly as it was before.
+    #[cfg(test)]
     pub(crate) fn atomic_write(&self, cache: &ModelsCache) {
-        let _lock = self.lock_for_write();
-        self.write_locked(cache);
+        self.write_if_current(cache, || true);
+    }
+
+    fn write_if_current(&self, cache: &ModelsCache, accepted: impl FnOnce() -> bool) {
+        let Some(_lock) = self.lock_for_write() else {
+            return;
+        };
+        // Another process may have saved a later answer while this writer was queued.
+        match std::fs::read(&self.path) {
+            Ok(bytes) => {
+                if let Ok(current) = serde_json::from_slice::<ModelsCache>(&bytes)
+                    && current.list_fetched_at() >= cache.list_fetched_at()
+                    && current.list_fetched_at() <= Utc::now()
+                {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::debug!(error = %e, "models cache write skipped after read failure");
+                return;
+            }
+        }
+        if accepted() {
+            self.write_locked(cache);
+        }
     }
 
     /// Acquire the cache file's write lock, or `None` if it could not be taken.
@@ -366,7 +427,7 @@ impl ModelsCacheManager {
         match fuigo_config::fs_atomic::lock_config_for_write(&self.path) {
             Ok(lock) => Some(lock),
             Err(e) => {
-                tracing::debug!(error = %e, "models cache write lock unavailable; writing unlocked");
+                tracing::debug!(error = %e, "models cache write lock unavailable");
                 None
             }
         }

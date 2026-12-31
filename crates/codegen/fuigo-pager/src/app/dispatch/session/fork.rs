@@ -337,7 +337,6 @@ fn build_fork_placeholder(
             available_tools: None,
             model_switch_pending: false,
             hook_block_hold: false,
-            blocked_prompt: None,
             user_model_preference: None,
             // A fork resumes the parent's session and inherits its live model and effort; the launch `-m` must not override them.
             deferred_model_switch: None,
@@ -602,6 +601,7 @@ pub(in crate::app::dispatch) fn handle_fork_session_failed(
         // Only a tab with no session is refused; a bound one is a live session
         if agent.session.session_id.is_none() {
             agent.load_failed = true;
+            agent.session.loading_replay = false;
             super::load::restore_prompts_held_during_load(agent);
         }
         agent

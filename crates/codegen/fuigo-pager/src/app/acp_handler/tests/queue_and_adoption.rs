@@ -270,9 +270,11 @@
             matches!(outcome, InputOutcome::Changed),
             "the send-now against an unconfirmed row must park, got {outcome:?}"
         );
-        assert_eq!(
-            app.agents[&AgentId(0)].send_now_awaiting_confirm.as_deref(),
-            Some(echo_id.as_str())
+        assert!(
+            app.agents[&AgentId(0)]
+                .send_now_awaiting_confirm
+                .iter()
+                .any(|intent| intent.matches_wire_id(&echo_id))
         );
         echo_id
     }
@@ -302,7 +304,7 @@
             &mut app,
         ));
         let agent = &app.agents[&AgentId(0)];
-        assert!(agent.send_now_awaiting_confirm.is_none());
+        assert!(agent.send_now_awaiting_confirm.is_empty());
         assert!(
             agent.optimistic_queue_ids.is_empty(),
             "the broadcast confirms the echo"
@@ -337,7 +339,7 @@
             &mut app,
         ));
         let agent = &app.agents[&AgentId(0)];
-        assert!(agent.send_now_awaiting_confirm.is_none());
+        assert!(agent.send_now_awaiting_confirm.is_empty());
         assert!(
             !app.pending_effects
                 .iter()
@@ -364,9 +366,11 @@
             ),
             &mut app,
         ));
-        assert_eq!(
-            app.agents[&AgentId(0)].send_now_awaiting_confirm.as_deref(),
-            Some(echo_id.as_str()),
+        assert!(
+            app.agents[&AgentId(0)]
+                .send_now_awaiting_confirm
+                .iter()
+                .any(|intent| intent.matches_wire_id(&echo_id)),
             "an unconfirmed park must survive unrelated broadcasts"
         );
         assert!(
@@ -384,7 +388,7 @@
             ),
             &mut app,
         ));
-        assert!(app.agents[&AgentId(0)].send_now_awaiting_confirm.is_none());
+        assert!(app.agents[&AgentId(0)].send_now_awaiting_confirm.is_empty());
         assert!(
             app.pending_effects.iter().any(|e| matches!(
                 e,
@@ -392,6 +396,281 @@
                     if *id == echo_id && *expected_version == 1
             ))
         );
+    }
+
+    #[test]
+    fn parked_send_now_dispatches_in_click_order_after_confirmation() {
+        use crate::app::actions::{Action, Effect, TaskResult};
+        use crate::app::app_view::InputOutcome;
+        use crate::app::dispatch::dispatch;
+
+        let mut app = make_app_with_agent("sess-1");
+        let agent_id = AgentId(0);
+        let agent = app.agents.get_mut(&agent_id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent.session.current_prompt_id = Some("running-turn".into());
+
+        let enqueue = |app: &mut AppView, text: &str| {
+            let effects = dispatch(Action::SendPrompt(text.into()), app);
+            let [Effect::SendPrompt { prompt_id, .. }] = effects.as_slice() else {
+                panic!("expected an optimistic enqueue, got {effects:?}");
+            };
+            prompt_id.clone()
+        };
+        let first = enqueue(&mut app, "first message");
+        let second = enqueue(&mut app, &format!("text {first}"));
+        let failed = enqueue(&mut app, "failed message");
+        let last = enqueue(&mut app, "last message");
+        let agent = app.agents.get_mut(&agent_id).unwrap();
+        agent.sync_queue_pane();
+        let ids = agent.queue.entry_ids();
+        for row in [ids[2], ids[1], ids[0]] {
+            assert!(matches!(agent.force_interject_queue_row(row), InputOutcome::Changed));
+        }
+        let agent = app.agents.get_mut(&agent_id).unwrap();
+        agent.prompt.set_text("local picture ");
+        agent.prompt.set_cursor("local picture ".len());
+        agent
+            .prompt
+            .insert_image(crate::app::agent_view::test_fixtures::test_pasted_image())
+            .unwrap();
+        let text = agent.prompt.text().to_owned();
+        assert!(dispatch(Action::SendPrompt(text), &mut app).is_empty());
+        let agent = app.agents.get_mut(&agent_id).unwrap();
+        agent.sync_queue_pane();
+        let local_id = agent.session.pending_prompts.front().unwrap().id;
+        assert!(matches!(
+            agent.force_interject_queue_row(local_id),
+            InputOutcome::Changed
+        ));
+        assert!(matches!(
+            agent.force_interject_queue_row(ids[3]),
+            InputOutcome::Changed
+        ));
+        assert!(app.pending_effects.is_empty());
+
+        let collect = |effects: Vec<Effect>| {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    Effect::QueueInterject {
+                        id,
+                        expected_version,
+                        ..
+                    } => Some((id, expected_version)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first_row = (first.as_str(), 2, "prompt");
+        let last_row = (last.as_str(), 4, "prompt");
+        let confirmed = [first_row, (second.as_str(), 3, "prompt"), last_row];
+        for rows in [&[first_row][..], &confirmed[..]] {
+            assert!(handle_ext_notification(
+                &queue_changed_versioned("sess-1", rows, Some("running-turn")),
+                &mut app,
+            ));
+            assert!(app.pending_effects.is_empty());
+        }
+
+        let effects = dispatch(
+            Action::TaskComplete(TaskResult::PromptResponse {
+                agent_id,
+                result: Err("enqueue failed".into()),
+                http_status: None,
+                verdicts: None,
+                prompt_id: Some(failed),
+            }),
+            &mut app,
+        );
+        let Some(Effect::SendPromptNow { blocks, prompt_id, .. }) = effects.last() else {
+            panic!("the picture should follow the earlier clicks");
+        };
+        assert!(blocks.iter().any(|block| matches!(block, acp::ContentBlock::Image(_))));
+        let picture_id = prompt_id.clone();
+        assert!(app.agents[&agent_id].session.pending_prompts.is_empty());
+        assert_eq!(collect(effects), vec![(second, 3), (first, 2)]);
+        assert!(app.pending_effects.is_empty());
+
+        let confirmation = queue_changed_versioned("sess-1", &[last_row], Some("running-turn"));
+        let mut params: serde_json::Value = serde_json::from_str(confirmation.params.get()).unwrap();
+        params["bufferedPromptId"] = picture_id.into();
+        let confirmation = acp::ExtNotification::new(
+            "fuigo/queue/changed",
+            serde_json::value::to_raw_value(&params).unwrap().into(),
+        );
+        assert!(handle_ext_notification(&confirmation, &mut app));
+        assert_eq!(collect(std::mem::take(&mut app.pending_effects)), vec![(last, 4)]);
+    }
+
+    #[test]
+    fn resumed_rows_finish_from_their_durable_terminals() {
+        use crate::app::actions::{Action, TaskResult};
+        use crate::app::dispatch::dispatch;
+        use fuigo_shell::session::prompt_queue::STOPPED_PROMPT_KIND;
+
+        let mut app = make_app_with_agent("sess-1");
+        let agent_id = AgentId(0);
+        for id in ["first", "second"] {
+            app.agents
+                .get_mut(&agent_id)
+                .unwrap()
+                .note_self_originated_prompt(id);
+            dispatch(
+                Action::TaskComplete(TaskResult::PromptResponse {
+                    agent_id,
+                    result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled).meta(
+                        serde_json::json!({ "cancellationContext": { "reason": STOPPED_PROMPT_KIND } })
+                            .as_object()
+                            .cloned(),
+                    )),
+                    http_status: None,
+                    verdicts: None,
+                    prompt_id: Some(id.into()),
+                }),
+                &mut app,
+            );
+        }
+        handle_ext_notification(
+            &queue_changed_versioned("sess-1", &[("second", 0, "prompt")], Some("first")),
+            &mut app,
+        );
+        handle_ext_notification(
+            &prompt_complete_ext_with_prompt_id("sess-1", "first", "end_turn"),
+            &mut app,
+        );
+        assert_eq!(
+            app.agents[&agent_id].session.current_prompt_id.as_deref(),
+            Some("first"),
+        );
+        handle_ext_notification(
+            &queue_changed_versioned("sess-1", &[], Some("second")),
+            &mut app,
+        );
+        handle_ext_notification(
+            &fuigo_turn_completed_notif("sess-1", "first", "end_turn", false),
+            &mut app,
+        );
+        assert_eq!(
+            app.agents[&agent_id].session.current_prompt_id.as_deref(),
+            Some("second"),
+        );
+        handle_ext_notification(
+            &fuigo_turn_completed_notif("sess-1", "second", "end_turn", false),
+            &mut app,
+        );
+        assert!(app.agents[&agent_id].session.state.is_idle());
+        assert!(app.pending_running_adoptions.is_empty());
+        assert!(app.agents[&agent_id].pending_turn_end_reconcile.is_none());
+    }
+
+    #[test]
+    fn editing_a_waiting_picture_takes_back_its_send_now() {
+        use crate::app::actions::{Action, Effect};
+        use crate::app::app_view::InputOutcome;
+        use crate::app::dispatch::dispatch;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for (key, expected) in [(KeyCode::Enter, "edited picture"), (KeyCode::Esc, "picture")] {
+            let mut app = make_app_with_agent("sess-1");
+            let echo_id = park_send_now_on_optimistic_bash_row(&mut app);
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.prompt.set_text("picture ");
+            agent.prompt.set_cursor("picture ".len());
+            agent
+                .prompt
+                .insert_image(crate::app::agent_view::test_fixtures::test_pasted_image())
+                .unwrap();
+            let text = agent.prompt.text().to_owned();
+            assert!(dispatch(Action::SendPrompt(text), &mut app).is_empty());
+
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            let id = agent.session.pending_prompts.front().unwrap().id;
+            assert!(matches!(
+                agent.force_interject_queue_row(id),
+                InputOutcome::Changed
+            ));
+            agent.prompt.set_text("draft");
+            agent.enter_queue_edit(id, false, None);
+            agent.prompt.set_cursor(0);
+            agent.prompt.textarea.insert_str("edited ");
+            let edited = agent.prompt.text().to_owned();
+
+            handle_ext_notification(
+                &queue_changed_versioned("sess-1", &[(&echo_id, 3, "bash")], Some("running-turn")),
+                &mut app,
+            );
+            assert!(matches!(
+                app.pending_effects.as_slice(),
+                [Effect::QueueInterject { id, .. }] if id == &echo_id
+            ));
+
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            assert_eq!(agent.prompt.text(), edited);
+            if let Some(InputOutcome::Action(action)) =
+                agent.handle_editing_queued_key(&KeyEvent::new(key, KeyModifiers::NONE))
+            {
+                assert!(dispatch(action, &mut app).is_empty());
+            }
+            let agent = &app.agents[&AgentId(0)];
+            assert!(agent.send_now_awaiting_confirm.is_empty());
+            let row = agent.session.pending_prompts.front().unwrap();
+            assert!(row.text.text.starts_with(expected));
+            assert_eq!(row.images.len(), 1);
+            assert_eq!(app.agents[&AgentId(0)].prompt.text(), "draft");
+        }
+    }
+
+    #[test]
+    fn second_parked_shared_send_now_uses_latest_edit_and_version() {
+        use crate::app::actions::Effect;
+        use crate::app::app_view::InputOutcome;
+        use crate::app::dispatch::dispatch;
+
+        let mut app = make_app_with_agent("sess-1");
+        let echo_id = park_send_now_on_optimistic_bash_row(&mut app);
+        for (version, edit) in [(2, "first edit"), (5, "latest edit")] {
+            handle_ext_notification(
+                &queue_changed_versioned(
+                    "sess-1",
+                    &[("shared", version, "prompt")],
+                    Some("running-turn"),
+                ),
+                &mut app,
+            );
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.sync_queue_pane();
+            let (id, row) = agent
+                .queue
+                .entry_ids()
+                .into_iter()
+                .filter_map(|id| agent.queue.row_ref(id).map(|row| (id, row)))
+                .find(|(_, row)| row.server_id.as_deref() == Some("shared"))
+                .unwrap();
+            agent.enter_queue_edit(id, true, Some(row));
+            agent.prompt.set_text(edit);
+            let Some(InputOutcome::Action(action)) = agent.interject_editing_queued_intercept()
+            else {
+                panic!("expected edited Send Now");
+            };
+            assert!(dispatch(action, &mut app).is_empty());
+        }
+
+        handle_ext_notification(
+            &queue_changed_versioned(
+                "sess-1",
+                &[(&echo_id, 3, "bash"), ("shared", 5, "prompt")],
+                Some("running-turn"),
+            ),
+            &mut app,
+        );
+        assert!(matches!(
+            app.pending_effects.as_slice(),
+            [
+                Effect::QueueInterject { id: first, .. },
+                Effect::QueueInterject { id, expected_version: 5, new_text: Some(text), .. },
+            ] if first == &echo_id && id == "shared" && text.text == "latest edit"
+        ));
     }
 
     /// `handle_queue_changed` adopts `current_prompt_id` from `runningPromptId` only when it was `None`, never overriding an already-set one.
@@ -407,6 +686,8 @@
             running_send_as_text: None,
             running_kind: None,
             running_combined_texts: None,
+            stopped: false,
+            buffered_prompt_id: None,
             withdrawn_ids: None,
         };
         let raw = serde_json::value::to_raw_value(&shell_payload).unwrap();
@@ -1531,6 +1812,8 @@
             running_send_as_text: None,
             running_kind: None,
             running_combined_texts: None,
+            stopped: false,
+            buffered_prompt_id: None,
             withdrawn_ids: None,
         };
         let json = serde_json::to_string(&shell).unwrap();

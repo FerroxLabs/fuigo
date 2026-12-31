@@ -46,6 +46,19 @@ impl AgentView {
         self.session.session_id = Some(session_id);
         self.load_failed = false;
     }
+    pub(crate) fn has_unsent_open_input(&self) -> bool {
+        self.prompt.has_draft()
+            || self.paste_probe_in_flight != 0
+            || !self.session.pending_prompts.is_empty()
+            || self.pending_first_prompt.is_some()
+            || self.prompt_stash.is_some()
+            || self.stashed_prompt.is_some()
+            || self.permission_stashed_prompt.is_some()
+            || self.question_view.is_some()
+            || self.plan_approval_view.is_some()
+            || self.elicitation_view.is_some()
+    }
+
     /// Take a new load attempt number for this agent; the load task echoes it on its result.
     /// Only the latest attempt's result may change the tab, so a late result of an earlier one cannot undo a newer load.
     pub(crate) fn begin_load_attempt(&mut self) -> u64 {
@@ -126,7 +139,7 @@ impl AgentView {
             return;
         }
         self.self_originated_prompt_ids
-            .push_back(prompt_id.to_string());
+            .push_back((prompt_id.to_string(), false));
         while self.self_originated_prompt_ids.len() > SELF_ORIGINATED_PROMPT_CAP {
             self.self_originated_prompt_ids.pop_front();
         }
@@ -135,7 +148,23 @@ impl AgentView {
     pub fn is_self_originated_prompt(&self, prompt_id: &str) -> bool {
         self.self_originated_prompt_ids
             .iter()
-            .any(|p| p == prompt_id)
+            .any(|(id, _)| id == prompt_id)
+    }
+
+    pub(crate) fn note_stopped_prompt_response(&mut self, prompt_id: &str) {
+        if let Some((_, settled)) = self
+            .self_originated_prompt_ids
+            .iter_mut()
+            .find(|(id, _)| id == prompt_id)
+        {
+            *settled = true;
+        }
+    }
+
+    pub(crate) fn has_stopped_prompt_response(&self, prompt_id: &str) -> bool {
+        self.self_originated_prompt_ids
+            .iter()
+            .any(|(id, settled)| id == prompt_id && *settled)
     }
     pub(crate) fn note_rewound_prompt(&mut self, prompt_id: &str) {
         if self.rewound_prompt_ids.iter().any(|p| p == prompt_id) {
@@ -165,6 +194,7 @@ impl AgentView {
             catalog: SubagentCatalogPane::new(),
             queue: QueuePane::new(),
             shared_queue: Vec::new(),
+            server_queue_stopped: None,
             attached_as_viewer: false,
             self_originated_prompt_ids: VecDeque::new(),
             rewound_prompt_ids: VecDeque::new(),
@@ -177,7 +207,7 @@ impl AgentView {
             session_reload: None,
             folder_trust_reload: None,
             unexpected_replay_drops: 0,
-            late_replay_until: None,
+            buffered_load_updates: Vec::new(),
             replayed_terminal_prompts: HashSet::new(),
             replayed_visible_prompts: HashSet::new(),
             replayed_bash_prompts: HashSet::new(),
@@ -472,7 +502,7 @@ impl AgentView {
             expect_send_now_cancel: None,
             front_message_committed: true,
             optimistic_queue_ids: std::collections::HashSet::new(),
-            send_now_awaiting_confirm: None,
+            send_now_awaiting_confirm: VecDeque::new(),
             send_now_painted_blocks: std::collections::HashMap::new(),
             send_now_sent_versions: std::collections::HashMap::new(),
             minimal_cancel_hint_turn: None,
@@ -591,20 +621,8 @@ impl AgentView {
         self.clear_btw_drag_state();
         self.clear_btw_owned_selection();
     }
-    /// How long leftover `isReplay` updates stay accepted after `loading_replay` clears.
-    /// Long enough for the FIFO to drain another session's ACP events from its head after the Unrelated firehose timeout releases the load barrier.
-    pub(crate) const LATE_REPLAY_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-    pub(crate) fn arm_late_replay_grace(&mut self) {
-        self.late_replay_until = Some(std::time::Instant::now() + Self::LATE_REPLAY_GRACE);
-    }
-    /// Whether a replayed (`isReplay`) update should be applied right now.
-    /// True while a `session/load` replay window is open, or while the post-load grace for a late replay tail runs (see `late_replay_until`).
-    /// Anything else is a misrouted replay against a live transcript.
     pub(crate) fn accepts_replayed_update(&self) -> bool {
         self.session.loading_replay
-            || self
-                .late_replay_until
-                .is_some_and(|deadline| std::time::Instant::now() < deadline)
     }
     /// Enter a `session/load` replay window: the fields coupled to that transition (including `cancel_latency`) reset together in one place.
     pub(crate) fn begin_replay_window(&mut self) {
@@ -614,7 +632,7 @@ impl AgentView {
         self.replayed_visible_prompts.clear();
         self.replayed_bash_prompts.clear();
         self.unexpected_replay_drops = 0;
-        self.late_replay_until = None;
+        self.buffered_load_updates.clear();
         self.running_wake_turn = None;
         self.finished_wake_prompts.clear();
         self.pending_cancel_resend = None;
@@ -622,9 +640,10 @@ impl AgentView {
         self.clear_send_now_expectation();
         self.front_message_committed = true;
         self.optimistic_queue_ids.clear();
+        self.server_queue_stopped = None;
         // This is the same session, so the rows asked back stay until the shell says what became of them.
         self.queue_take_backs_reconnected = !self.queue_take_backs.is_empty();
-        self.send_now_awaiting_confirm = None;
+        self.send_now_awaiting_confirm.clear();
         self.send_now_painted_blocks.clear();
         self.send_now_echo_pending.clear();
         self.pending_prompt_payloads.clear();
@@ -1080,9 +1099,6 @@ impl AgentView {
         self.session.loading_replay = false;
         if success {
             self.ask_again_for_take_backs();
-            self.arm_late_replay_grace();
-        } else {
-            self.late_replay_until = None;
         }
         self.session.prompt_history_loading = false;
         self.session.tracker.clear_user_echo_skip();

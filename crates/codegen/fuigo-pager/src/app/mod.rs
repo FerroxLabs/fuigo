@@ -69,7 +69,6 @@ mod mouse;
 mod queue_edit;
 mod reader_thread;
 pub(crate) mod screen_mode_relaunch;
-mod session_load_barrier;
 pub mod signal_handler;
 mod teardown_fence;
 mod terminal_restore;

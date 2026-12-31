@@ -257,7 +257,8 @@ impl AgentView {
         match kind {
             AgentDeferredSend::SendPrompt(prompt) => {
                 let text = self.prompt.text().to_owned();
-                let prompt = if self.prompt.dictated() && !self.prompt.dictated_after_typed_slash()
+                let prompt = if self.prompt.has_submission_mark()
+                    && !self.prompt.dictated_after_typed_slash()
                 {
                     self.prompt.submission(text)
                 } else {
@@ -562,7 +563,6 @@ pub(super) mod paste_key_tests {
                 available_tools: None,
                 model_switch_pending: false,
                 hook_block_hold: false,
-                blocked_prompt: None,
                 user_model_preference: None,
                 deferred_model_switch: None,
                 bg_tasks: std::collections::BTreeMap::new(),

@@ -3085,6 +3085,8 @@ impl AppView {
             running_send_as_text: _,
             running_kind: _,
             running_combined_texts: _,
+            stopped: _,
+            buffered_prompt_id: _,
             withdrawn_ids: _,
         } = changed;
         let mut rekeyed_echo_ids: Vec<(String, String)> = Vec::new();
@@ -3095,9 +3097,26 @@ impl AppView {
                 .cloned()
         });
         if let Some(opt) = self.optimistic_prompt_echoes.get_mut(&session_id) {
+            let waiting_send_now = self
+                .agents
+                .values()
+                .find(|agent| {
+                    agent.session.session_id.as_ref().map(|sid| sid.0.as_ref())
+                        == Some(session_id.as_str())
+                })
+                .map(|agent| &agent.send_now_awaiting_confirm);
             opt.retain(|e| {
-                let id_matches_running = running_prompt_id.as_deref() == Some(e.id.as_str());
-                let id_matches_entry = entries.iter().any(|x| x.id == e.id);
+                if running_prompt_id.as_deref() == Some(e.id.as_str())
+                    || entries.iter().any(|x| x.id == e.id)
+                {
+                    return false;
+                }
+                // A Send Now request can only be confirmed by its own row.
+                if waiting_send_now.is_some_and(|waiting| {
+                    waiting.iter().any(|intent| intent.matches_wire_id(&e.id))
+                }) {
+                    return true;
+                }
                 let same_prompt = |row: &crate::app::prompt_queue::QueueEntryWire| {
                     row.kind == e.kind && row.text == e.text && row.send_as_text == e.send_as_text
                 };
@@ -3111,15 +3130,11 @@ impl AppView {
                             .find(|row| same_prompt(row))
                             .map(|x| x.id.clone())
                     });
-                let retired = id_matches_running || id_matches_entry || content_match_id.is_some();
-                if retired
-                    && !id_matches_running
-                    && !id_matches_entry
-                    && let Some(new_id) = content_match_id
-                {
+                if let Some(new_id) = content_match_id {
                     rekeyed_echo_ids.push((e.id.clone(), new_id));
+                    return false;
                 }
-                !retired
+                true
             });
             for e in opt.iter() {
                 if !entries.iter().any(|x| x.id == e.id) {

@@ -574,7 +574,7 @@ async fn only_the_attached_window_can_release_a_deferred_summary() {
         .run_until(async {
             let agent = leader_agent();
             let sid = uuid::Uuid::new_v4().to_string();
-            let meta = json!({ (SUMMARY_VIEWS): true, (LEADER_CONNECTION_ID_KEY): 4 });
+            let meta = json!({ (SUMMARY_VIEWS): true, "fuigo/postTurnDisplay": true, (LEADER_CONNECTION_ID_KEY): 4 });
             agent
                 .initialize(
                     acp::InitializeRequest::new(acp::ProtocolVersion::V1)
@@ -2330,10 +2330,10 @@ fn a_non_owners_prompt_cannot_declare_the_sessions_mode() {
     });
 }
 
-/// A client that does not mention `fuigo/postTurnDisplay` (every client before 1.0.53) still gets the turn summary and
-/// title; only an explicit `false` turns them off.
+/// Only a client that sets `fuigo/postTurnDisplay` to `true` gets the turn summary and title; one that says nothing does not
+/// pay for them.
 #[tokio::test(flavor = "current_thread")]
-async fn a_client_silent_on_post_turn_display_still_gets_it_and_false_opts_out() {
+async fn only_a_client_that_asks_for_the_post_turn_display_gets_it() {
     use crate::session::post_turn_display::PostTurnGate;
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -2341,6 +2341,7 @@ async fn a_client_silent_on_post_turn_display_still_gets_it_and_false_opts_out()
             for (connection, meta) in [
                 (4, json!({ LEADER_CONNECTION_ID_KEY: 4 })),
                 (5, json!({ "fuigo/postTurnDisplay": false, LEADER_CONNECTION_ID_KEY: 5 })),
+                (6, json!({ "fuigo/postTurnDisplay": true, LEADER_CONNECTION_ID_KEY: 6 })),
             ] {
                 let sid = uuid::Uuid::new_v4().to_string();
                 agent
@@ -2348,7 +2349,7 @@ async fn a_client_silent_on_post_turn_display_still_gets_it_and_false_opts_out()
                     .await
                     .expect("initialize");
                 agent.display_clients.borrow_mut().attached(Some(connection), &sid);
-                assert_eq!(PostTurnGate::WhenDisplayed.open(&sid), connection == 4, "connection {connection}");
+                assert_eq!(PostTurnGate::WhenDisplayed.open(&sid), connection == 6, "connection {connection}");
             }
         })
         .await;

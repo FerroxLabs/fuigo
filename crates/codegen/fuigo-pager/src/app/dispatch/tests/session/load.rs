@@ -888,6 +888,118 @@ fn session_restored_refuses_local_build_under_chat_mode() {
         "placeholder agent must be removed on refuse"
     );
 }
+#[test]
+fn refused_chat_restore_keeps_rows_edit_and_draft_in_their_tab() {
+    use crate::app::agent_view::PromptMode;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = test_app_with_two_agents();
+    let id = AgentId(0);
+    let other = AgentId(1);
+    app.chat_mode = true;
+    let local_session_id = format!("refused-chat-input-{}", std::process::id());
+    let session_dir = plant_local_build_session(&app.cwd, &local_session_id);
+
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.session.loading_replay = true;
+    let first = agent.session.enqueue_prompt("first message".into());
+    let second = agent.session.enqueue_prompt("second message".into());
+    agent.prompt.set_text("unsent draft");
+    agent.sync_queue_pane();
+    agent.queue.overlay.visible = true;
+    agent.queue.overlay.focused = true;
+    agent.queue.list_state.select_by_id(first);
+    let _ = agent.handle_queue_key(
+        &KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &crate::app::agent_view::test_fixtures::non_vscode_registry(),
+    );
+    agent.prompt.set_text("edited first message");
+    app.agents
+        .get_mut(&other)
+        .unwrap()
+        .prompt
+        .set_text("other draft");
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::SessionRestored {
+            agent_id: id,
+            local_session_id,
+        }),
+        &mut app,
+    );
+    let _ = std::fs::remove_dir_all(&session_dir);
+    assert!(effects.is_empty());
+    assert_eq!(app.active_view, ActiveView::Agent(id));
+    assert_eq!(app.agents[&other].prompt.text(), "other draft");
+    let agent = app.agents.get_mut(&id).unwrap();
+    assert!(agent.load_failed);
+    assert!(agent.session.session_id.is_none());
+    assert!(!agent.session.loading_replay);
+    assert!(matches!(agent.prompt_mode, PromptMode::EditingQueued { id, .. } if id == first));
+    assert_eq!(agent.prompt.text(), "edited first message");
+    assert_eq!(agent.session.pending_prompts[0].id, first);
+    assert_eq!(agent.session.pending_prompts[1].id, second);
+    let _ = agent.handle_prompt_key_for_test(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        agent.session.pending_prompts[0].text.as_str(),
+        "edited first message"
+    );
+    assert_eq!(
+        agent.session.pending_prompts[1].text.as_str(),
+        "second message"
+    );
+    assert_eq!(agent.prompt.text(), "unsent draft");
+}
+
+#[test]
+fn failed_creation_keeps_tab_until_pending_picture_attaches() {
+    use crate::app::actions::ProbedAttachment;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = test_app_with_two_agents();
+    let id = AgentId(0);
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.unbind_session_id();
+    agent.set_active_pane(ActivePane::Prompt, true);
+    crate::clipboard::set_clipboard_probe_hook(crate::clipboard::ClipboardProbeHook::with_raster(
+        None,
+    ));
+    let _ =
+        agent.handle_prompt_key_for_test(&KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    let ctx = agent
+        .pending_effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::ProbeClipboardAttachment { ctx, .. } => Some(ctx.clone()),
+            _ => None,
+        })
+        .expect("paste must be pending");
+    crate::clipboard::clear_clipboard_probe_hook();
+
+    dispatch(
+        Action::TaskComplete(TaskResult::SessionFailed {
+            agent_id: id,
+            error: "could not create session".into(),
+        }),
+        &mut app,
+    );
+    let pasted = crate::app::agent_view::test_fixtures::test_pasted_image();
+    let identity = pasted.preview.identity();
+    dispatch(
+        Action::TaskComplete(TaskResult::ClipboardAttachmentProbed {
+            ctx,
+            image: ProbedAttachment::Image(pasted),
+            file_urls: None,
+        }),
+        &mut app,
+    );
+
+    assert_eq!(app.active_view, ActiveView::Agent(id));
+    let agent = &app.agents[&id];
+    assert!(agent.load_failed);
+    assert_eq!(agent.paste_probe_in_flight, 0);
+    assert_eq!(agent.prompt.images[0].preview.identity(), identity);
+}
+
 /// The `SessionRestored` follow-up LoadSession stays `chat_kind: false` (not a picker conversation entry).
 /// Sticky `--chat` with no local disk still opens as chat, so `conversation_entry` and the rename kind are Chat.
 #[test]
@@ -3770,42 +3882,104 @@ fn failed_load_with_a_cleared_edit_returns_the_held_row() {
     assert_eq!("first draft", agent.prompt.text());
 }
 
-/// Several held rows leave the draft alone and are listed as not sent, with their images counted
 #[test]
-fn failed_load_lists_several_held_rows_as_not_sent() {
-    let mut app = test_app();
-    dispatch(Action::LoadSession("dead-1".into(), None, false), &mut app);
-    let agent_0 = AgentId(0);
-    dispatch(Action::SendPrompt("typed while loading".into()), &mut app);
-    dispatch(Action::SendBashCommand("ls".into()), &mut app);
-    let agent = app.agents.get_mut(&agent_0).unwrap();
-    agent
-        .session
-        .pending_prompts
-        .front_mut()
-        .expect("held row")
-        .images
-        .push(test_image());
-    agent.prompt.set_text("still typing");
-    fail_load(&mut app, agent_0);
-    let agent = &app.agents[&agent_0];
-    assert!(agent.session.pending_prompts.is_empty());
-    assert_eq!("still typing", agent.prompt.text());
-    let listed: Vec<String> = agent
-        .scrollback
-        .iter_entries()
-        .filter_map(|(_, entry)| match &entry.block {
-            crate::scrollback::block::RenderBlock::System(system) => Some(system.text.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        listed
-            .iter()
-            .any(|line| line.contains("1 image dropped")
-                && line.contains("typed while loading\n!ls")),
-        "{listed:?}"
-    );
+fn failed_open_keeps_each_held_message_and_the_composer_draft() {
+    use crate::app::agent::QueueEntryKind;
+    use crate::views::prompt_widget::KIND_FILE_REF;
+    use fuigo_shell::extensions::prompt_meta::PromptText;
+    use fuigo_shell::session::session_writer_lock::HELD_ELSEWHERE;
+
+    for error in ["load failed", HELD_ELSEWHERE] {
+        let mut app = test_app_with_agent();
+        let effects = dispatch(Action::LoadSession("dead-1".into(), None, false), &mut app);
+        let (id, attempt) = loading_agent_and_attempt(&effects);
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.prompt.set_text("/clear ");
+        agent.prompt.set_cursor(agent.prompt.text().len());
+        agent
+            .prompt
+            .textarea
+            .insert_element("@notes", KIND_FILE_REF, None);
+        agent.prompt.insert_image(test_image()).unwrap();
+        let literal = agent.prompt.text().to_owned();
+        dispatch_send_prompt(&mut app, PromptText::literal(literal.clone()));
+        dispatch(Action::SendBashCommand("ls".into()), &mut app);
+
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.prompt.set_text("/compact keep this ");
+        agent.prompt.set_cursor(agent.prompt.text().len());
+        agent.prompt.insert_image(test_image()).unwrap();
+        let command = agent.prompt.text().to_owned();
+        dispatch(Action::SendPrompt(command.clone()), &mut app);
+
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.prompt.set_text("still typing ");
+        agent.prompt.set_cursor(agent.prompt.text().len());
+        agent.prompt.insert_image(test_image()).unwrap();
+        let draft = agent.prompt.text().to_owned();
+        let cursor = agent.prompt.cursor();
+        let effects = dispatch(
+            Action::TaskComplete(TaskResult::SessionLoadFailed {
+                attempt,
+                agent_id: id,
+                session_id: acp::SessionId::new("dead-1"),
+                error: error.into(),
+            }),
+            &mut app,
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+        let agent = &app.agents[&id];
+        assert!(agent.load_failed);
+        assert!(agent.queue.is_visible());
+        assert_eq!(agent.prompt.text(), draft);
+        assert_eq!(agent.prompt.cursor(), cursor);
+        assert_eq!(agent.prompt.images.len(), 1);
+        let rows = &agent.session.pending_prompts;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].kind, QueueEntryKind::Prompt);
+        assert_eq!(rows[0].text, PromptText::literal(literal));
+        assert_eq!(rows[0].images.len(), 1);
+        assert_eq!(rows[0].images[0].display_number, 1);
+        assert!(rows[0].chip_elements.iter().any(|chip| {
+            chip.kind == KIND_FILE_REF && &rows[0].text.text[chip.range.clone()] == "@notes"
+        }));
+        assert_eq!(rows[1].kind, QueueEntryKind::BashCommand);
+        assert_eq!(rows[1].text.as_str(), "ls");
+        assert_eq!(rows[2].kind, QueueEntryKind::Command);
+        assert_eq!(rows[2].text.text, command);
+        assert_eq!(rows[2].images.len(), 1);
+    }
+}
+
+#[test]
+fn recovered_literal_text_resubmits_as_literal() {
+    use fuigo_shell::extensions::prompt_meta::PromptText;
+
+    for text in ["/clear", "! ls"] {
+        let mut app = test_app();
+        dispatch(Action::LoadSession("dead-1".into(), None, false), &mut app);
+        dispatch_send_prompt(&mut app, PromptText::literal(text.into()));
+        fail_load(&mut app, AgentId(0));
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        assert_eq!(agent.prompt.text(), text);
+        assert!(agent.session.pending_prompts.is_empty());
+        let draft = agent.prompt.stash();
+
+        let mut app = test_app_with_agent();
+        app.agents
+            .get_mut(&AgentId(0))
+            .unwrap()
+            .prompt
+            .restore(draft);
+        let effects = dispatch(Action::SendPrompt(text.into()), &mut app);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::SendPrompt { text: sent, .. }] if sent == &PromptText::literal(text.into())
+            ),
+            "{effects:?}"
+        );
+    }
 }
 
 fn notes_of(agent: &crate::app::agent_view::AgentView) -> Vec<String> {

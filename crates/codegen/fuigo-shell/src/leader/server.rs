@@ -3144,7 +3144,8 @@ pub async fn run_leader_server(
         HashMap::new();
     let mut child_sessions: HashMap<String, HashSet<String>> = HashMap::new();
     let mut pending_load_by_req: HashMap<String, (ClientId, String)> = HashMap::new();
-    let mut load_live_buffer: HashMap<(ClientId, String), Vec<BufferedLive>> = HashMap::new();
+    let mut load_live_buffer: HashMap<(ClientId, String), (bool, Vec<BufferedLive>)> =
+        HashMap::new();
     let mut orphan_replay_warned: HashSet<ClientId> = HashSet::new();
     let mut load_replay_max_seq: HashMap<(ClientId, String), u64> = HashMap::new();
     let mut interaction_requests: HashMap<String, HashMap<String, Arc<str>>> = HashMap::new();
@@ -3789,7 +3790,12 @@ pub async fn run_leader_server(
                         && let Some((ns_id, _)) = rewritten.as_ref()
                     {
                         pending_load_by_req.insert(ns_id.clone(), (id, load_sid.clone()));
-                        load_live_buffer.entry((id, load_sid)).or_default();
+                        let pager_replay = json["method"] == AGENT_METHOD_NAMES.session_load
+                            && json["params"]["_meta"][super::protocol::PAGER_REPLAY_META]
+                                .is_string();
+                        load_live_buffer
+                            .entry((id, load_sid))
+                            .or_insert_with(|| (pager_replay, Vec::new()));
                     }
                     if let (Some(json), Some((ns_id, _))) = (json.as_ref(), rewritten.as_ref()) {
                         let method = json.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -4270,7 +4276,7 @@ pub async fn run_leader_server(
                     {
                         let replay_cutoff: Option<u64> =
                             load_replay_max_seq.remove(&(buf_client, buf_sid.clone()));
-                        if let Some(buffered) =
+                        if let Some((_, buffered)) =
                             load_live_buffer.remove(&(buf_client, buf_sid.clone()))
                             && let Some(target) = clients.get(&buf_client)
                         {
@@ -4648,11 +4654,25 @@ pub async fn run_leader_server(
                 {
                     let child_event = json.as_ref().and_then(extract_child_session_event);
                     let event_seq = json.as_ref().and_then(event_seq_of);
+                    let transcript_update = json.as_ref().is_some_and(|json| {
+                        json.get("id").is_none()
+                            && matches!(
+                                json["method"].as_str(),
+                                Some(
+                                    "session/update"
+                                        | "_fuigo/session/update"
+                                        | "_fuigo/session_notification"
+                                )
+                            )
+                    });
                     if driver_only {
                         // Routed above.
                     } else if let Some(subs) = session_subscribers.get(sid.as_str()) {
                         for &cid in subs.iter() {
-                            if let Some(buf) = load_live_buffer.get_mut(&(cid, sid.clone())) {
+                            if let Some((pager_replay, buf)) =
+                                load_live_buffer.get_mut(&(cid, sid.clone()))
+                                && !(*pager_replay && transcript_update)
+                            {
                                 if buf.len() < MAX_BUFFERED_LIVE_PER_LOAD {
                                     buf.push((payload.clone(), event_seq));
                                     trace!(

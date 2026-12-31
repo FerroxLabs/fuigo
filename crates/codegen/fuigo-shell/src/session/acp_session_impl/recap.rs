@@ -284,7 +284,7 @@ impl SessionActor {
         if images.is_empty() {
             return images;
         }
-        let images = self
+        let (images, _) = self
             .normalize_images_with_notices(body, images, is_cursor)
             .await;
         if is_cursor && !images.is_empty() {

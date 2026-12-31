@@ -1053,12 +1053,21 @@ pub(crate) fn settle_queue_take_backs(
 ) {
     let mut back = vec![];
     for row in std::mem::take(&mut agent.queue_take_backs) {
-        let taken_out = || {
-            let kind = crate::views::queue_pane::kind_from_wire(&row.kind);
-            QueuedPrompt::plain(0, row.text.clone(), kind)
-        };
         if withdrawn.is_some_and(|ids| ids.contains(&row.id)) {
-            back.push(taken_out());
+            let kind = crate::views::queue_pane::kind_from_wire(&row.kind);
+            let mut returned = QueuedPrompt::plain(0, row.text.clone(), kind);
+            if let Some(sent) = agent.pending_prompt_payloads.remove(&row.id) {
+                if row.text == sent.text.text {
+                    returned.chip_elements = sent.chip_elements;
+                }
+                returned.text = if row.send_as_text && !sent.text.is_dictated() {
+                    fuigo_shell::extensions::prompt_meta::PromptText::literal(row.text)
+                } else {
+                    sent.text.edited(row.text)
+                };
+                returned.images = sent.images;
+            }
+            back.push(returned);
         } else if running == Some(row.id.as_str())
             || agent.send_now_painted_blocks.contains_key(&row.id)
         {
@@ -1077,7 +1086,17 @@ pub(crate) fn settle_queue_take_backs(
     if !agent.session.loading_replay {
         agent.queue_take_backs_reconnected = false;
     }
-    put_back_in_prompt_box(agent, back);
+    if back.len() == 1
+        && back[0].kind == QueueEntryKind::Prompt
+        && (back[0].text.is_literal() || !back[0].images.is_empty())
+        && !agent.prompt.has_draft()
+        && agent.plan_approval_view.is_none()
+        && let Some(row) = back.pop()
+    {
+        agent.restore_queued_prompt(row);
+    } else {
+        put_back_in_prompt_box(agent, back);
+    }
 }
 
 /// Take the user's local queued prompts out of the queue, so nothing left there can implement the plan a second
@@ -1087,7 +1106,7 @@ fn take_back_local_rows(agent: &mut AgentView) {
         .session
         .pending_prompts
         .iter()
-        .filter(|row| row.kind != QueueEntryKind::Cron)
+        .filter(|row| row.kind != QueueEntryKind::Cron && row.hook_block.is_none())
         .map(|row| row.id)
         .collect();
     let rows: Vec<_> = rows
@@ -1143,7 +1162,7 @@ pub(crate) fn put_back_in_prompt_box(agent: &mut AgentView, rows: Vec<QueuedProm
 
 /// Join what the user typed in several places into one prompt, in order, each on a new line. `None` when all are empty.
 /// Every part numbers its images from 1, so a later part's numbers are moved past the ones before it.
-pub(super) fn join_submissions(
+fn join_submissions(
     parts: impl IntoIterator<
         Item = (
             String,

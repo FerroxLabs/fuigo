@@ -463,9 +463,9 @@ fn a_resumed_session_sends_the_model_the_history_it_had() {
                 .expect("fork returns its session id")
                 .to_string(),
         );
-        // A fork copies its source's chat history verbatim, so its summary names the source's transcript directory.
+        // A full fork gets its own copy of the transcript, so its summary names the fork's directory.
         for (name, twin, named) in [
-            ("compacted once, then forked", &fork, &fork_source),
+            ("compacted once, then forked", &fork, &fork),
             (
                 "compacted once, checkpoint file missing",
                 &missing_checkpoint,

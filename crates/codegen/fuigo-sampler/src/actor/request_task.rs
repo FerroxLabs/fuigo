@@ -16,7 +16,7 @@ use tracing::Instrument;
 
 use fuigo_sampling_types::{
     ApiErrorCode, AttemptAccounting, ConversationRequest, ConversationResponse,
-    EmptyResponseContext, SamplingError, SentCredential, TokenUsage,
+    EmptyResponseContext, OutputRetries, SamplingError, SentCredential, TokenUsage,
     error::Result as SamplingResult,
 };
 
@@ -255,6 +255,7 @@ pub(crate) async fn run_request_task(
     // Earlier submissions of the same model call spent part of the one budget
     let mut retry_counts = RetryCounts {
         total: request.prior_sends,
+        output: request.output_retries.take().unwrap_or_default(),
         first_send_at: Some(
             request
                 .first_send_at
@@ -274,6 +275,7 @@ pub(crate) async fn run_request_task(
 
     loop {
         if cancel_token.is_cancelled() {
+            retry_counts.output.stop();
             handle_cancellation(&event_tx, &request_id, &mut completion);
             return request_id;
         }
@@ -290,6 +292,7 @@ pub(crate) async fn run_request_task(
         let receipt =
             crate::request_accounting::Attempt::new(&request, request_id.as_str(), attempt_number);
         let liability = (event_tx.clone(), request_id.clone());
+        let mut streamed = false;
         let mut outcome = receipt
             .scope(crate::request_accounting::watch_liability(
                 move |unknown| liability.0.set_liability(&liability.1, unknown),
@@ -302,6 +305,7 @@ pub(crate) async fn run_request_task(
                     &cancel_token,
                     doom_check,
                     Arc::clone(&output_observed),
+                    &mut streamed,
                 )
                 .instrument(sampling_span.clone()),
             ))
@@ -333,15 +337,28 @@ pub(crate) async fn run_request_task(
             };
         }
 
-        retry_counts.output_streamed = output_observed.load(Ordering::Relaxed);
-        let effective_max_retries =
-            if retry_policy.retry_only_before_output && output_observed.load(Ordering::Relaxed) {
-                0
-            } else {
-                max_retries
-            };
+        let broken_output = match &outcome {
+            AttemptOutcome::Empty {
+                streamed_output, ..
+            } => *streamed_output,
+            AttemptOutcome::Failed { error, .. } | AttemptOutcome::InitFailed { error } => {
+                streamed && !matches!(error, SamplingError::EmptyResponse { .. })
+            }
+            _ => false,
+        };
+        // Disabling sampler resends still leaves room for session resubmits.
+        let send_room = if max_retries == 0 {
+            u32::MAX
+        } else {
+            max_retries.saturating_sub(attempt_number)
+        };
+        retry_counts.output.record_attempt(broken_output, send_room);
+        retry_counts.output_streamed |= streamed || retry_counts.output.remaining().is_some();
+        // Ends only this request's own resends: the session may still ask again for the cut answer.
+        retry_counts.blocked_by_output =
+            retry_policy.retry_only_before_output && output_observed.load(Ordering::Relaxed);
 
-        match outcome {
+        let error = match outcome {
             AttemptOutcome::Completed {
                 mut response,
                 mut metrics,
@@ -412,7 +429,7 @@ pub(crate) async fn run_request_task(
                     finish_reason = context.finish_reason_str(),
                     first_choice_seen = context.first_choice_seen,
                     model = %context.model,
-                    "empty response from model: {reason} (retrying)",
+                    "empty response from model: {reason}",
                     reason = context.reason,
                 );
                 // Once the unchanged resends are spent, a clean think-only reply gets one more resend that asks for the answer
@@ -420,8 +437,8 @@ pub(crate) async fn run_request_task(
                 let nudge_ready = !think_only_nudged
                     && think_only
                     && !streamed_output
-                    && effective_max_retries > 0
-                    && !StepSends::exhausted();
+                    && max_retries > 0
+                    && retry_counts.can_resend();
                 // The same think-only reply twice in a row: the model is stuck, so the plain resends left cannot help
                 let stuck = think_only
                     && reasoning_hash.is_some()
@@ -462,12 +479,7 @@ pub(crate) async fn run_request_task(
                 if nudge_ready
                     && (stuck
                         || resends_spent
-                        || empty_resends_spent(
-                            &err,
-                            &retry_counts,
-                            effective_max_retries,
-                            empty_cap,
-                        ))
+                        || empty_resends_spent(&err, &retry_counts, max_retries, empty_cap))
                 {
                     think_only_nudged = true;
                     think_only_nudges += 1;
@@ -487,23 +499,7 @@ pub(crate) async fn run_request_task(
                     think_only_nudges += 1;
                     set_think_only_nudge(&mut request.items, think_only_nudges);
                 }
-                let resent = apply_retry_decision(
-                    &err,
-                    &mut retry_counts,
-                    effective_max_retries,
-                    &retry_policy,
-                    &event_tx,
-                    &request_id,
-                    &mut request,
-                    &mut client,
-                    &config,
-                    &cancel_token,
-                    &mut completion,
-                )
-                .await;
-                if !hand_off_attempt(resent, &receipt, &cancel_token).await {
-                    return request_id;
-                }
+                err
             }
             AttemptOutcome::Failed {
                 error,
@@ -511,34 +507,15 @@ pub(crate) async fn run_request_task(
                 recovery_items,
             } => {
                 completion.merge_doom_loop_signals(doom_loop_signals);
-                // Doom-loop resamples run on their own budget and never consult the transport classifier
-                // No classifier change can silently debit the transport budget for a doom failure
-                if let SamplingError::DoomLoopDetected { .. } = &error {
-                    // Callers that opted into `retry_only_before_output` cannot retract text already handed to them
-                    // A resample would leave the poisoned prefix in the accepted output, so fail the request instead
-                    if StepSends::exhausted()
-                        || retry_policy.retry_only_before_output
-                            && output_observed.load(Ordering::Relaxed)
-                    {
-                        let terminal_event_queued = emit_failed(&event_tx, &request_id, &error);
-                        send_completion(
-                            &mut completion,
-                            Err(clone_error(&error)),
-                            terminal_event_queued,
-                        );
-                        hand_off_attempt(false, &receipt, &cancel_token).await;
-                        return request_id;
-                    }
+                if let SamplingError::DoomLoopDetected {
+                    triggers,
+                    aborted_at_chunk,
+                } = &error
+                    && retry_counts.can_resend()
+                {
                     let backoff = retry_mod::doom_loop_backoff(doom_retry_count + 1);
                     doom_retry_count += 1;
-                    let (recovery_triggers, aborted_at_chunk) = match &error {
-                        SamplingError::DoomLoopDetected {
-                            triggers,
-                            aborted_at_chunk,
-                        } => (triggers.clone(), *aborted_at_chunk),
-                        _ => unreachable!("doom-loop branch requires DoomLoopDetected"),
-                    };
-                    completion.record_recovery_attempt(recovery_triggers, aborted_at_chunk);
+                    completion.record_recovery_attempt(triggers.clone(), *aborted_at_chunk);
                     append_recovery_context(&mut request, recovery_items);
                     tracing::warn!(
                         target: crate::sampling_log::TARGET,
@@ -562,53 +539,37 @@ pub(crate) async fn run_request_task(
                     handle_cancellation(&event_tx, &request_id, &mut completion);
                     return request_id;
                 }
-                let resent = apply_retry_decision(
-                    &error,
-                    &mut retry_counts,
-                    effective_max_retries,
-                    &retry_policy,
-                    &event_tx,
-                    &request_id,
-                    &mut request,
-                    &mut client,
-                    &config,
-                    &cancel_token,
-                    &mut completion,
-                )
-                .await;
-                if !hand_off_attempt(resent, &receipt, &cancel_token).await {
-                    return request_id;
-                }
+                error
             }
             AttemptOutcome::Cancelled => {
+                retry_counts.output.stop();
                 handle_cancellation(&event_tx, &request_id, &mut completion);
                 return request_id;
             }
-            AttemptOutcome::InitFailed { error } => {
-                let resent = apply_retry_decision(
-                    &error,
-                    &mut retry_counts,
-                    effective_max_retries,
-                    &retry_policy,
-                    &event_tx,
-                    &request_id,
-                    &mut request,
-                    &mut client,
-                    &config,
-                    &cancel_token,
-                    &mut completion,
-                )
-                .await;
-                if !hand_off_attempt(resent, &receipt, &cancel_token).await {
-                    return request_id;
-                }
-            }
+            AttemptOutcome::InitFailed { error } => error,
+        };
+        let resent = apply_retry_decision(
+            &error,
+            &mut retry_counts,
+            max_retries,
+            &retry_policy,
+            &event_tx,
+            &request_id,
+            &mut request,
+            &mut client,
+            &config,
+            &cancel_token,
+            &mut completion,
+        )
+        .await;
+        if !hand_off_attempt(resent, &receipt, &cancel_token).await {
+            return request_id;
         }
     }
 }
 
 /// Resends one request has made so far, per budget (doom-loop resamples keep their own count in the request loop).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 struct RetryCounts {
     /// Every resend; the configured `max_retries` budget bounds these.
     total: u32,
@@ -623,11 +584,17 @@ struct RetryCounts {
     stated_waited: Duration,
     /// First send of the model call, the start of [`retry_mod::RESEND_WINDOW`].
     first_send_at: Option<tokio::time::Instant>,
-    /// Some attempt of this call streamed output: a resend after a stream is never held to the window.
+    /// Nonempty output suspends the resend window for the current model call.
     output_streamed: bool,
+    output: Arc<OutputRetries>,
+    blocked_by_output: bool,
 }
 
 impl RetryCounts {
+    fn can_resend(&self) -> bool {
+        !self.blocked_by_output && StepSends::can_resend(&self.output)
+    }
+
     /// Record one resend and return the attempt number its `Retrying` event announces: the kind's own count for an empty response or a stall, else the total.
     fn record_resend(&mut self, empty_response: bool, stalled: bool) -> u32 {
         self.total += 1;
@@ -658,6 +625,10 @@ fn announce_resend(
 ) {
     let stalled = matches!(err, SamplingError::IdleTimeout { .. });
     let attempt = retry_counts.record_resend(empty_response, stalled);
+    let max_retries = retry_counts
+        .output
+        .remaining()
+        .map_or(max_retries, |left| max_retries.min(attempt + left));
     let announced = if empty_response {
         retry_mod::empty_response_announced_attempts(
             max_retries,
@@ -763,8 +734,13 @@ async fn apply_retry_decision(
         .as_ref()
         .is_some_and(|gate| gate.on_refusal(err));
     let remaining = StepSends::remaining();
-    let mut decision = if prompt_ended
-        || remaining == Some(0)
+    let vetoed = prompt_ended
+        || err.forbids_resubmit() && !err.is_fixed_by_image_strip()
+        || matches!(err, SamplingError::Cancelled);
+    if vetoed {
+        retry_counts.output.stop();
+    }
+    let mut decision = if !retry_counts.can_resend()
         || (empty_response || stalled) && retry_counts.total + 1 >= configured_max_retries
     {
         RetryDecision::Fatal(clone_error(err))
@@ -792,10 +768,7 @@ async fn apply_retry_decision(
         )
     } else {
         // A smaller payload can succeed even when ordinary retries are disabled.
-        let cap = if remaining.is_some()
-            && err.is_payload_too_large()
-            && !(retry_policy.retry_only_before_output && retry_counts.output_streamed)
-        {
+        let cap = if remaining.is_some() && err.is_payload_too_large() {
             max_retries.max(1)
         } else {
             max_retries
@@ -823,15 +796,26 @@ async fn apply_retry_decision(
         }
     }
 
-    // A resend waits out what the server states, but never past the window from the first send: a wait that would end
-    // past it stops the prompt now, with its own sentence (the same final error a capped session gets)
+    let window = if request.extended_overload_window
+        && remaining.is_none()
+        && configured_max_retries == retry_mod::DEFAULT_MAX_RETRIES
+        && config.stated_wait_cap.is_none()
+        && config.rate_limit_retry_threshold.is_none()
+        && err.is_overloaded()
+        && std::env::var_os("FUIGO_MAX_RETRIES").is_none()
+    {
+        retry_mod::OVERLOAD_WINDOW
+    } else {
+        retry_mod::RESEND_WINDOW
+    };
+    // A shortened wait would resend before the provider is ready.
     if let Some(first) = retry_counts.first_send_at
         && !retry_counts.output_streamed
         && retry_mod::window_applies(err)
         && let RetryDecision::Retry { backoff }
         | RetryDecision::RetryWithBackoff { backoff, .. }
         | RetryDecision::RetryWithClientRebuild { backoff } = &decision
-        && first.elapsed() + *backoff > retry_mod::RESEND_WINDOW
+        && first.elapsed() + *backoff > window
     {
         let over = retry_mod::wait_over_error(err);
         if let Some(gate) = config.dispatch_gate.as_ref() {
@@ -874,24 +858,7 @@ async fn apply_retry_decision(
         max_retries
     };
     match decision {
-        RetryDecision::Retry { backoff } => {
-            announce_resend(
-                retry_counts,
-                empty_response,
-                configured_max_retries,
-                announced_max_retries,
-                event_tx,
-                request_id,
-                err,
-            );
-            if sleep_or_cancel(backoff, cancel_token).await {
-                true
-            } else {
-                handle_cancellation(event_tx, request_id, completion);
-                false
-            }
-        }
-        RetryDecision::RetryWithBackoff { backoff, .. } => {
+        RetryDecision::Retry { backoff } | RetryDecision::RetryWithBackoff { backoff, .. } => {
             announce_resend(
                 retry_counts,
                 empty_response,
@@ -1007,20 +974,24 @@ async fn apply_retry_decision(
             false
         }
         RetryDecision::Fatal(mut fatal_err) => {
-            // Emit only on true budget exhaustion (hit the retry / rate-limit cap), mirroring `classify_error`'s Fatal conditions
-            // A server `x-should-retry: false` or a non-retryable error is also Fatal but is not "exhausted"
+            // A provider veto ends the request independently of the attempt count.
             let next_attempt = retry_counts.total + 1;
-            let server_said_stop = matches!(err.should_retry_header(), Some(false));
-            let budget_exhausted = !server_said_stop
-                && if err.is_rate_limited() {
-                    next_attempt
-                        >= retry_mod::rate_limit_attempts(err, max_retries, rate_limit_threshold)
-                } else if empty_response {
-                    retry_counts.empty_response + 1 >= max_retries
-                        || next_attempt >= configured_max_retries
-                } else {
-                    err.is_retryable() && next_attempt >= max_retries
-                };
+            let budget_exhausted = !vetoed
+                && ((retry_counts.blocked_by_output || retry_counts.output.remaining() == Some(0))
+                    && err.is_retryable()
+                    || if err.is_rate_limited() {
+                        next_attempt
+                            >= retry_mod::rate_limit_attempts(
+                                err,
+                                max_retries,
+                                rate_limit_threshold,
+                            )
+                    } else if empty_response {
+                        retry_counts.empty_response + 1 >= max_retries
+                            || next_attempt >= configured_max_retries
+                    } else {
+                        err.is_retryable() && next_attempt >= max_retries
+                    });
             if budget_exhausted {
                 let exhausted_span = tracing::info_span!(
                     "http.retries_exhausted",
@@ -1107,7 +1078,6 @@ async fn sleep_or_cancel(duration: Duration, cancel_token: &CancellationToken) -
 ///
 /// `doom_check` is the doom-loop policy while the resample budget lasts.
 /// `None` disarms the mid-stream abort and the terminal confidence check so the attempt completes and its response can be accepted.
-#[allow(clippy::too_many_arguments)]
 /// Races the attempt's stream construction (which can sit at the dispatch gate while the session is parked) against
 /// `cancel_token`, so a cancelled call ends without ever dispatching.
 async fn init_or_cancel<T>(
@@ -1121,6 +1091,7 @@ async fn init_or_cancel<T>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_one_attempt(
     client: &SamplingClient,
     request: ConversationRequest,
@@ -1130,6 +1101,7 @@ async fn run_one_attempt(
     cancel_token: &CancellationToken,
     doom_check: Option<fuigo_sampling_types::DoomLoopRecoveryPolicy>,
     output_observed: Arc<AtomicBool>,
+    streamed: &mut bool,
 ) -> AttemptOutcome {
     let length_policy = request.length_policy;
     match client.api_backend() {
@@ -1150,19 +1122,22 @@ async fn run_one_attempt(
                 None,
                 FailedResponseCapture::default(),
                 output_observed,
+                streamed,
                 length_policy,
             )
             .await
         }
         ApiBackend::Responses => {
             let client_tools = crate::stream::ClientTools::of_request(&request.tools);
-            let (raw, metadata, doom_loop) =
-                match init_or_cancel(client.conversation_stream_responses(request), cancel_token)
-                    .await
-                {
-                    Ok(parts) => parts,
-                    Err(outcome) => return outcome,
-                };
+            let ((raw, metadata, doom_loop), retry_headers) = match init_or_cancel(
+                client.conversation_stream_responses_with_retry_headers(request),
+                cancel_token,
+            )
+            .await
+            {
+                Ok(parts) => parts,
+                Err(outcome) => return outcome,
+            };
             if doom_check.is_none()
                 && let Some(collector) = &doom_loop
             {
@@ -1184,6 +1159,7 @@ async fn run_one_attempt(
                 Arc::clone(&output_observed),
                 failed_response.clone(),
                 client_tools,
+                retry_headers,
             );
             drive_l2(
                 l2,
@@ -1194,6 +1170,7 @@ async fn run_one_attempt(
                 doom_check,
                 failed_response,
                 output_observed,
+                streamed,
                 length_policy,
             )
             .await
@@ -1217,6 +1194,7 @@ async fn run_one_attempt(
                 None,
                 FailedResponseCapture::default(),
                 output_observed,
+                streamed,
                 length_policy,
             )
             .await
@@ -1264,6 +1242,7 @@ async fn drive_l2(
     doom_check: Option<fuigo_sampling_types::DoomLoopRecoveryPolicy>,
     failed_response: FailedResponseCapture,
     output_observed: Arc<AtomicBool>,
+    streamed: &mut bool,
     length_policy: fuigo_sampling_types::LengthPolicy,
 ) -> AttemptOutcome {
     let mut l2 = pin!(l2);
@@ -1292,8 +1271,9 @@ async fn drive_l2(
                             triggers: all_triggers.clone(),
                         });
                     }
-                    // Doom outranks the truncation/empty classes: a confident loop poisons the attempt whatever else it looks like
-                    if let Some(policy) = doom_check {
+                    let content_filtered = response.stop_reason
+                        == Some(fuigo_sampling_types::StopReason::ContentFilter);
+                    if !content_filtered && let Some(policy) = doom_check {
                         let triggers = policy.confident_triggers(&response.doom_loop_signals);
                         if !triggers.is_empty() {
                             return AttemptOutcome::Failed {
@@ -1319,11 +1299,6 @@ async fn drive_l2(
                                 };
                             }
                         };
-                    // A content-filtered turn (Anthropic refusal, OpenAI
-                    // content_filter stop reason) is legitimately content-less and
-                    // deterministic — resampling it would retry-storm.
-                    let content_filtered = response.stop_reason
-                        == Some(fuigo_sampling_types::StopReason::ContentFilter);
                     if !content_filtered && let Some(reason) = response.empty_reason() {
                         let context = build_empty_context(reason, &response);
                         return AttemptOutcome::Empty {
@@ -1361,7 +1336,7 @@ async fn drive_l2(
                     });
                 }
                 Some(other) => {
-                    streamed_output |= match &other {
+                    let answer_output = match &other {
                         SamplingEvent::ChannelToken {
                             channel: SamplingChannel::Text,
                             text,
@@ -1372,6 +1347,9 @@ async fn drive_l2(
                         | SamplingEvent::BackendToolCallCompleted { .. } => true,
                         _ => false,
                     };
+                    streamed_output |= answer_output;
+                    *streamed |= answer_output
+                        || matches!(&other, SamplingEvent::ChannelToken { text, .. } if !text.is_empty());
                     if matches!(
                         other,
                         SamplingEvent::FirstToken { .. }
@@ -1657,6 +1635,7 @@ mod tests {
             None,
             FailedResponseCapture::default(),
             Arc::new(AtomicBool::new(false)),
+            &mut false,
             fuigo_sampling_types::LengthPolicy::Fail,
         )
         .await
@@ -1791,6 +1770,7 @@ mod tests {
             None,
             FailedResponseCapture::default(),
             Arc::new(AtomicBool::new(false)),
+            &mut false,
             fuigo_sampling_types::LengthPolicy::Fail,
         )
         .await;
@@ -1857,6 +1837,7 @@ mod tests {
             None,
             FailedResponseCapture::default(),
             Arc::new(AtomicBool::new(false)),
+            &mut false,
             policy,
         )
         .await
@@ -1878,6 +1859,7 @@ mod tests {
             None,
             FailedResponseCapture::default(),
             Arc::new(AtomicBool::new(false)),
+            &mut false,
             fuigo_sampling_types::LengthPolicy::Fail,
         )
         .await
@@ -1940,6 +1922,7 @@ mod tests {
             None,
             FailedResponseCapture::default(),
             Arc::new(AtomicBool::new(false)),
+            &mut false,
             fuigo_sampling_types::LengthPolicy::Fail,
         )
         .await;
@@ -2226,8 +2209,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retry_decision_cancellation_emits_terminal_cancel() {
+        assert_retry_cancelled(SamplingError::EventStreamError("retry me".into()), None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overload_can_be_cancelled_after_the_normal_backoff_cap() {
+        let mut error = overloaded_503();
+        if let SamplingError::Api {
+            retry_after_secs, ..
+        } = &mut error
+        {
+            *retry_after_secs = Some(60);
+        }
+        assert_retry_cancelled(error, Some(Duration::from_secs(45))).await;
+    }
+
+    async fn assert_retry_cancelled(error: SamplingError, cancel_after: Option<Duration>) {
         let cancel_token = CancellationToken::new();
-        cancel_token.cancel();
+        if cancel_after.is_none() {
+            cancel_token.cancel();
+        }
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let event_tx = AccountingEvents::new(event_tx);
         let (completion_tx, completion_rx) = oneshot::channel();
@@ -2240,24 +2241,29 @@ mod tests {
             ..Default::default()
         };
         let mut client = SamplingClient::new(config.clone()).expect("test client");
-        let error = SamplingError::EventStreamError("retry me".into());
-
-        let should_continue = apply_retry_decision(
+        let policy = RetryPolicy::default();
+        let id = RequestId::from("cancel-backoff");
+        let retry = apply_retry_decision(
             &error,
             &mut retry_counts,
             2,
-            &RetryPolicy::default(),
+            &policy,
             &event_tx,
-            &RequestId::from("cancel-backoff"),
+            &id,
             &mut request,
             &mut client,
             &config,
             &cancel_token,
             &mut completion,
-        )
-        .await;
-
-        assert!(!should_continue);
+        );
+        tokio::pin!(retry);
+        if let Some(after) = cancel_after {
+            assert!(tokio::time::timeout(after, &mut retry).await.is_err());
+            cancel_token.cancel();
+        }
+        let cancelled = tokio::time::Instant::now();
+        assert!(!retry.await);
+        assert_eq!(cancelled.elapsed(), Duration::ZERO);
         assert!(matches!(
             event_rx.recv().await,
             Some(SamplingEvent::Retrying { .. })

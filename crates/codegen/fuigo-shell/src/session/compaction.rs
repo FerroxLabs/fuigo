@@ -3115,7 +3115,7 @@ If the user refers to it, say that you have not read all of it and ask for it in
             }
             return Err(crate::acp_error::compaction(refused.refusal));
         }
-        let (_cancel, _cancel_scope) = self.compaction.cancel.enter();
+        let _cancel_scope = self.compaction.cancel.enter_auto(trigger_info.idle);
         self.record_compaction_variant();
         let tokens_before = self.chat_state_handle.get_total_tokens().await;
         tracing::Span::current().record("pre_tokens", tokens_before as i64);
@@ -3345,7 +3345,9 @@ If the user refers to it, say that you have not read all of it and ask for it in
         self.chat_state_handle
             .commit_compaction(epoch, compacted_history, cancel, async move {
                 use fuigo_chat_state::commands::CompactionCommitError;
-                if let Some(segment) = segment {
+                if let Some(mut segment) = segment {
+                    segment.checkpoint =
+                        Some((file_data.checkpoint_id.clone(), prompt_index_at_compaction));
                     let _ = persistence_tx.send(PersistenceMsg::CompactionSegment(segment));
                 }
                 let (respond_to, ack) = tokio::sync::oneshot::channel();

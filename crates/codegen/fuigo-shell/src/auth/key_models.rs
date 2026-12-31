@@ -18,6 +18,7 @@ use crate::agent::config::{ConfigModelOverride, EnvKeys};
 use crate::agent::key_discovery::{self, Provider};
 use crate::agent::model_providers::ModelProviderConfig;
 use crate::auth::AuthProviderConfig;
+use futures::{FutureExt, StreamExt, stream};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ use std::time::Duration;
 pub const STALE_SECS: u64 = 24 * 60 * 60;
 /// A hostile or broken `/models` answer cannot grow memory or the cache.
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_LISTS: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, Deserialize)]
@@ -246,6 +248,9 @@ async fn get_model_ids<'a>(
     limit_1000: bool,
 ) -> Result<Listed, FetchError> {
     use fuigo_extra_ca::dispatch::{AsyncRequestBuilderExt as _, DispatchError};
+    // Startup and an explicit refresh can overlap.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_LISTS);
+    let _slot = SLOTS.acquire().await.map_err(|_| FetchError::Transport)?;
     let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
     let mut request = crate::http::shared_client().get(&url).timeout(TIMEOUT);
     request = if x_api_key {
@@ -336,6 +341,19 @@ pub async fn refresh(
     force: bool,
     base_url: impl Fn(&Provider, &str) -> Option<String>,
 ) -> Vec<Refreshed> {
+    stream::iter(key_requests(home, lookup, only, force, base_url))
+        .buffered(MAX_CONCURRENT_LISTS)
+        .collect()
+        .await
+}
+
+fn key_requests(
+    home: &Path,
+    lookup: impl Fn(&str) -> Option<String>,
+    only: Option<&str>,
+    force: bool,
+    base_url: impl Fn(&Provider, &str) -> Option<String>,
+) -> Vec<impl Future<Output = Refreshed>> {
     let mut out = Vec::new();
     for found in key_discovery::discover_matching(&lookup, |p, var| base_url(p, var).is_some()) {
         let p = found.provider;
@@ -348,16 +366,18 @@ pub async fn refresh(
         let Some(base) = base_url(p, found.env_var) else {
             continue;
         };
-        let result = match fetch_model_ids(p, &base, found.key()).await {
-            Ok((ids, windows)) => write_cached_models(home, p.id, &ids, &windows)
-                .map(|()| ids.len())
-                .map_err(|_| FetchError::BadBody),
-            Err(e) => Err(e),
-        };
-        out.push(Refreshed {
-            provider_id: p.id,
-            label: p.label,
-            result,
+        out.push(async move {
+            let result = match fetch_model_ids(p, &base, found.key()).await {
+                Ok((ids, windows)) => write_cached_models(home, p.id, &ids, &windows)
+                    .map(|()| ids.len())
+                    .map_err(|_| FetchError::BadBody),
+                Err(e) => Err(e),
+            };
+            Refreshed {
+                provider_id: p.id,
+                label: p.label,
+                result,
+            }
         });
     }
     out
@@ -474,19 +494,31 @@ pub async fn refresh_config_providers(
     only: Option<&str>,
     force: bool,
 ) -> Vec<(String, Result<usize, FetchError>)> {
-    let mut out = Vec::new();
-    for (id, provider, base, built_in) in listable_config_providers(providers) {
-        if only.is_some_and(|wanted| wanted != id)
-            || (!force && !cache_is_stale(home, id))
-            || !entry_lists_built_in(built_in, providers, &lookup)
-        {
-            continue;
-        }
-        let Some(key) =
-            config_provider_credential(id, provider, auth_providers, &lookup, force).await
-        else {
-            continue;
-        };
+    let requests = config_requests(home, providers, auth_providers, &lookup, only, force);
+    stream::iter(requests)
+        .buffered(MAX_CONCURRENT_LISTS)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
+}
+
+type ConfigListResult = (String, Result<usize, FetchError>);
+
+fn config_requests(
+    home: &Path,
+    providers: &IndexMap<String, ModelProviderConfig>,
+    auth_providers: &IndexMap<String, AuthProviderConfig>,
+    lookup: &impl Fn(&str) -> Option<String>,
+    only: Option<&str>,
+    force: bool,
+) -> Vec<impl Future<Output = Option<ConfigListResult>>> {
+    let entries = listable_config_providers(providers).filter(|&(id, _, _, built_in)| {
+        only.is_none_or(|wanted| wanted == id)
+            && (force || cache_is_stale(home, id))
+            && entry_lists_built_in(built_in, providers, lookup)
+    });
+    let requests = entries.map(|(id, provider, base, built_in)| async move {
+        let key = config_provider_credential(id, provider, auth_providers, lookup, force).await?;
         // What the entry leaves unset comes from the built-in provider it names.
         let x_api_key = provider.auth_scheme.map_or_else(
             || built_in.is_some_and(|b| b.auth_scheme == "x_api_key"),
@@ -507,9 +539,9 @@ pub async fn refresh_config_providers(
                 .map_err(|_| FetchError::BadBody),
             Err(e) => Err(e),
         };
-        out.push((id.to_owned(), result));
-    }
-    out
+        Some((id.to_owned(), result))
+    });
+    requests.collect()
 }
 
 /// Whether `FUIGO_DISABLE_MODEL_REFRESH` turns the background model-list fetches off: any
@@ -519,54 +551,45 @@ pub fn model_refresh_disabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-/// Background refresh at startup: real environment, real home, the providers' own endpoints (or
-/// the user's `[model_providers.<id>].base_url`), then the user's own listable provider entries.
-/// Returns each provider asked and whether its list was fetched and cached. With `FUIGO_DISABLE_MODEL_REFRESH` set it makes no request and the cache (or built-in list) stands.
 pub async fn refresh_stale(
     providers: &IndexMap<String, ModelProviderConfig>,
     auth_providers: &IndexMap<String, AuthProviderConfig>,
 ) -> Vec<(String, bool)> {
-    let Some(home) = fuigo_dirs::resolve_fuigo_home() else {
-        return Vec::new();
-    };
-    let disabled =
-        model_refresh_disabled(std::env::var_os("FUIGO_DISABLE_MODEL_REFRESH").as_deref());
-    refresh_stale_in(
-        Path::new(&home),
-        |name| std::env::var(name).ok(),
-        disabled,
-        providers,
-        auth_providers,
-    )
-    .await
+    refresh_lists(providers, auth_providers, false, |_, _| {}).await
 }
 
-/// `/models`: list every found provider key's models and the user's own provider entries now, whatever
-/// the cache's age. An explicit user action, so a command `auth` helper runs if it must; the startup refresh never
-/// runs one. Returns whether any list changed.
 pub async fn refresh_config_providers_forced(
     providers: &IndexMap<String, ModelProviderConfig>,
     auth_providers: &IndexMap<String, AuthProviderConfig>,
 ) -> bool {
+    refresh_lists(providers, auth_providers, true, |_, _| {})
+        .await
+        .iter()
+        .any(|(_, listed)| *listed)
+}
+
+pub(crate) async fn refresh_lists(
+    providers: &IndexMap<String, ModelProviderConfig>,
+    auth_providers: &IndexMap<String, AuthProviderConfig>,
+    force: bool,
+    publish: impl FnMut(&str, bool),
+) -> Vec<(String, bool)> {
     let Some(home) = fuigo_dirs::resolve_fuigo_home() else {
-        return false;
+        return Vec::new();
     };
-    if model_refresh_disabled(std::env::var_os("FUIGO_DISABLE_MODEL_REFRESH").as_deref()) {
-        return false;
-    }
     refresh_all_in(
         Path::new(&home),
         |name| std::env::var(name).ok(),
-        true,
+        model_refresh_disabled(std::env::var_os("FUIGO_DISABLE_MODEL_REFRESH").as_deref()),
+        force,
         providers,
         auth_providers,
+        publish,
     )
     .await
-    .iter()
-    .any(|(_, ok)| *ok)
 }
 
-/// `refresh_stale` with its home, environment and switch passed in.
+#[cfg(test)]
 async fn refresh_stale_in(
     home: &Path,
     lookup: impl Fn(&str) -> Option<String>,
@@ -574,32 +597,52 @@ async fn refresh_stale_in(
     providers: &IndexMap<String, ModelProviderConfig>,
     auth_providers: &IndexMap<String, AuthProviderConfig>,
 ) -> Vec<(String, bool)> {
-    if disabled {
-        return Vec::new();
-    }
-    refresh_all_in(home, lookup, false, providers, auth_providers).await
+    refresh_all_in(
+        home,
+        lookup,
+        disabled,
+        false,
+        providers,
+        auth_providers,
+        |_, _| {},
+    )
+    .await
 }
 
-/// Found provider keys first, then the listable `[model_providers.*]` entries (a built-in id is listed by only one
-/// of the two); `force` ignores the cache's age.
 async fn refresh_all_in(
     home: &Path,
     lookup: impl Fn(&str) -> Option<String>,
+    disabled: bool,
     force: bool,
     providers: &IndexMap<String, ModelProviderConfig>,
     auth_providers: &IndexMap<String, AuthProviderConfig>,
+    mut publish: impl FnMut(&str, bool),
 ) -> Vec<(String, bool)> {
-    let keyed = refresh(home, &lookup, None, force, |p, var| {
+    if disabled {
+        return Vec::new();
+    }
+    let keyed = key_requests(home, &lookup, None, force, |p, var| {
         base_url_for(p, var, providers)
     })
-    .await;
-    let configured =
-        refresh_config_providers(home, providers, auth_providers, &lookup, None, force).await;
-    keyed
+    .into_iter()
+    .map(|request| {
+        request
+            .map(|r| Some((r.provider_id.to_owned(), r.result)))
+            .left_future()
+    });
+    let configured = config_requests(home, providers, auth_providers, &lookup, None, force)
         .into_iter()
-        .map(|r| (r.provider_id.to_owned(), r.result.is_ok()))
-        .chain(configured.into_iter().map(|(id, r)| (id, r.is_ok())))
-        .collect()
+        .map(FutureExt::right_future);
+    let requests: Vec<_> = keyed.chain(configured).collect();
+    let mut answers = stream::iter(requests).buffer_unordered(MAX_CONCURRENT_LISTS);
+    let mut listed = Vec::new();
+    while let Some(answer) = answers.next().await {
+        if let Some((id, result)) = answer {
+            publish(&id, result.is_ok());
+            listed.push((id, result.is_ok()));
+        }
+    }
+    listed
 }
 
 fn parse_serde<T: serde::de::DeserializeOwned>(spelling: &str) -> Option<T> {
@@ -1237,13 +1280,23 @@ mod tests {
             home.path(),
             env(&pairs),
             false,
+            false,
             &providers,
             &IndexMap::new(),
+            |_, _| {},
         )
         .await;
         assert!(lazy.is_empty() && seen.0.lock().unwrap().is_empty());
-        let forced =
-            refresh_all_in(home.path(), env(&pairs), true, &providers, &IndexMap::new()).await;
+        let forced = refresh_all_in(
+            home.path(),
+            env(&pairs),
+            false,
+            true,
+            &providers,
+            &IndexMap::new(),
+            |_, _| {},
+        )
+        .await;
         assert_eq!(forced, [("openai".to_owned(), true)]);
         assert_eq!(cached_model_ids(home.path(), "openai"), ["gpt-new"]);
     }

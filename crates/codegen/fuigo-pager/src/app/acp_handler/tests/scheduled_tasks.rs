@@ -740,10 +740,6 @@
         assert_eq!(agent.scrollback.len(), 1, "duplicate delivery is a no-op");
     }
 
-    /// A replayed expiry tombstone renders only while the agent accepts replay.
-    /// That means an open `session/load` window (`loading_replay`) or the post-load `late_replay_until` grace.
-    /// Legitimate replay tails still arrive after `SessionLoaded` during that grace.
-    /// A misrouted replay against a live transcript (neither open) must remove the chip but never duplicate history.
     #[test]
     fn replayed_expiry_notice_requires_replay_window() {
         use fuigo_tools::notification::ScheduledTaskRemovedReason;
@@ -751,12 +747,10 @@
         enum ReplayPhase {
             None,
             LoadWindow,
-            LateGrace,
         }
         for (phase, expected_lines) in [
             (ReplayPhase::None, 0),
             (ReplayPhase::LoadWindow, 1),
-            (ReplayPhase::LateGrace, 1),
         ] {
             let mut app = make_app_with_agent("sess-1");
             seed_loop(&mut app, "loop-exp");
@@ -764,7 +758,6 @@
             match phase {
                 ReplayPhase::None => {}
                 ReplayPhase::LoadWindow => agent.session.loading_replay = true,
-                ReplayPhase::LateGrace => agent.arm_late_replay_grace(),
             }
 
             let notif = make_deleted_ext_notif_with_reason(

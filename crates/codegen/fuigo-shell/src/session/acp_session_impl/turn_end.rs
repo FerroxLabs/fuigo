@@ -367,7 +367,14 @@ impl SessionActor {
                 return false;
             };
             owned_completion = true;
-            let _ = input.respond_to.send(result.clone()).ok();
+            let reply = result.clone().map_err(|error| {
+                if input.send_now && state.front_message_committed {
+                    crate::acp_error::prompt_committed(error)
+                } else {
+                    error
+                }
+            });
+            let _ = input.respond_to.send(reply);
             // The completed prompt left the queue, so re-broadcast the authoritative queue
             // That happens below, after `running_task` clears, so the wire's `running_prompt_id` does not advertise the finished turn
             broadcast_queue = input.queue_meta.is_some();

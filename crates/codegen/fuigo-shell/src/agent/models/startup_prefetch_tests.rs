@@ -111,7 +111,7 @@ fn accept_deadline_spends_the_budget() {
     *INFLIGHT.lock().unwrap() = Some(never_finishing.clone());
     let (accept, degraded) = accept_within(Duration::ZERO);
     assert!(
-        matches!(accept, Accept::Consumed(None)),
+        matches!(accept, Accept::Consumed(None, None)),
         "a timed-out wait must spend the budget, not trigger a refetch"
     );
     assert_eq!(
@@ -155,7 +155,7 @@ fn abandoned_fetch_commits_caches_when_the_worker_finishes() {
     });
     *INFLIGHT.lock().unwrap() = Some(cell.clone());
     let (accept, degraded) = accept_within(Duration::ZERO);
-    assert!(matches!(accept, Accept::Consumed(None)));
+    assert!(matches!(accept, Accept::Consumed(None, None)));
     assert_eq!(degraded, Some(DegradedStartCause::DeadlineMissed));
 
     // The worker's final act: store its pending write, then finish.
@@ -198,7 +198,7 @@ fn fallback_fetch_honors_the_caller_deadline() {
     let (settings, degraded) =
         super::fetch_now_before_policy_gate(&Config::default(), Duration::from_millis(30));
     assert!(
-        settings.is_none(),
+        matches!(settings, Accept::Consumed(None, None)),
         "a deadline miss must not invent settings"
     );
     assert_eq!(degraded, Some(DegradedStartCause::DeadlineMissed));
@@ -292,7 +292,7 @@ fn no_auth_boot_is_not_a_degraded_start() {
     register_finished(None, false);
     let (accept, degraded) = accept_within(Duration::ZERO);
     assert!(
-        matches!(accept, Accept::Consumed(None)),
+        matches!(accept, Accept::Consumed(None, None)),
         "a no-auth boot still consumes the (empty) fetch"
     );
     assert!(
@@ -321,7 +321,7 @@ fn attempted_settings_fetch_failure_is_a_degraded_start() {
     // A real fetch ran and yielded no settings.
     register_finished(None, true);
     let (accept, degraded) = accept_within(Duration::ZERO);
-    assert!(matches!(accept, Accept::Consumed(None)));
+    assert!(matches!(accept, Accept::Consumed(None, None)));
     assert_eq!(
         degraded,
         Some(DegradedStartCause::FetchFailed),
@@ -352,11 +352,11 @@ fn wait_settings_leaves_the_fetch_for_accept() {
         Some(true),
     );
     match accept_within(Duration::from_secs(5)).0 {
-        Accept::Consumed(settings) => assert_eq!(
+        Accept::Consumed(settings, None) => assert_eq!(
             settings.and_then(|s| s.path_not_found_hints),
             Some(true),
             "wait_settings must not consume the fetch"
         ),
-        Accept::Miss => panic!("wait_settings consumed the fetch"),
+        _ => panic!("wait_settings consumed the fetch"),
     }
 }

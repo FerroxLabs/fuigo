@@ -134,7 +134,7 @@ fn requeue_consumed(
         });
 }
 
-/// A tab whose session never opened cannot send: the consumed payload returns to the composer, or is listed as not sent, with the notice.
+/// Return the consumed payload with the other unsent input when the session never opened.
 fn give_back_consumed(
     agent: &mut crate::app::agent_view::AgentView,
     text: PromptText,
@@ -202,12 +202,48 @@ pub(super) fn dispatch_send_prompt_now(
         return vec![];
     };
 
+    if !agent.send_now_awaiting_confirm.is_empty() {
+        let queue_id = agent.session.next_queue_id;
+        agent.session.next_queue_id += 1;
+        agent
+            .session
+            .pending_prompts
+            .push_back(crate::app::agent::QueuedPrompt {
+                images,
+                chip_elements,
+                ..crate::app::agent::QueuedPrompt::plain(
+                    queue_id,
+                    text,
+                    crate::app::agent::QueueEntryKind::Prompt,
+                )
+            });
+        agent
+            .send_now_awaiting_confirm
+            .push_back(crate::app::agent_view::PendingSendNow::Local(queue_id));
+        return vec![];
+    }
     agent.record_prompt_in_history(&text.text);
 
+    send_queued_prompt_blocks(app, id, session_id, text, images, chip_elements)
+}
+
+pub(super) fn send_queued_prompt_blocks(
+    app: &mut AppView,
+    id: AgentId,
+    session_id: agent_client_protocol::SessionId,
+    text: PromptText,
+    images: Vec<crate::prompt_images::PastedImage>,
+    chip_elements: Vec<crate::app::agent::ChipElement>,
+) -> Vec<Effect> {
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return vec![];
+    };
     let prompt_id = uuid::Uuid::new_v4().to_string();
     // Self-originated: the ACP gate must treat this prompt's deltas as ours.
     agent.note_self_originated_prompt(&prompt_id);
-    // Expect the shell's send-now cancel so the turn-end handling suppresses its marker
+    agent.send_now_awaiting_confirm.push_front(
+        crate::app::agent_view::PendingSendNow::DirectInFlight(prompt_id.clone()),
+    );
     super::queue::arm_send_now_and_paint_dispatched(agent, &prompt_id, &text.text);
 
     let build = crate::prompt_images::build_content_blocks_with_workspace_report_ref(
@@ -253,7 +289,6 @@ pub(super) fn dispatch_send_prompt_now(
         Some(&sid_str),
         Some(serde_json::json!({ "len": text.text.len(), "prompt_id": prompt_id })),
     );
-
     vec![Effect::SendPromptNow {
         agent_id: id,
         session_id,

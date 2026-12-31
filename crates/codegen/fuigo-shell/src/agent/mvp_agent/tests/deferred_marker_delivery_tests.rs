@@ -129,8 +129,11 @@ async fn run(lands: Lands, target: Option<Value>) -> Vec<Seen> {
         0,
         None,
         target.as_ref(),
+        None,
         true,
-    );
+        &mut crate::session::storage::ReplayToolCollapser::new(),
+    )
+    .expect("read delta");
     for completion in completions {
         let _ = completion.await;
     }
@@ -239,6 +242,8 @@ fn one_invalid_utf8_byte_does_not_empty_the_replay() {
                 None,
                 None,
                 None,
+                None,
+                &mut crate::session::storage::ReplayToolCollapser::new(),
             )
             .await
             .expect("replay");
@@ -247,5 +252,128 @@ fn one_invalid_utf8_byte_does_not_empty_the_replay() {
             tokio::task::yield_now().await;
         }
         assert_eq!(*replayed.borrow(), vec![1, 3], "the valid lines around the bad byte are replayed");
+    });
+}
+
+#[test]
+fn a_search_completed_during_reopen_replays_as_a_full_tool_call() {
+    use crate::session::SessionCommand;
+    use acp::{SessionUpdate as AcpUpdate, ToolCall, ToolCallStatus, ToolCallUpdate};
+
+    run_local_for_bridge_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("updates.jsonl");
+        let updates = Some(path.clone());
+        let cwd = fuigo_paths::AbsPathBuf::new(dir.path().to_path_buf()).unwrap();
+        let sid = acp::SessionId::new(SID);
+        let tool_id = acp::ToolCallId::new("search");
+        let append = |update| {
+            write_marker(
+                &path,
+                &SessionUpdate::Acp(Box::new(acp::SessionNotification::new(sid.clone(), update))),
+            );
+        };
+        append(AcpUpdate::ToolCall(
+            ToolCall::new(tool_id.clone(), "Search")
+                .kind(acp::ToolKind::Search)
+                .status(ToolCallStatus::InProgress),
+        ));
+
+        let (agent, mut gateway_rx) = build_agent_with_gateway_rx();
+        let (handle, _cmd_tx, mut cmd_rx) = make_live_session_handle(&sid, None);
+        agent.insert_resident(&sid, handle);
+        let target = Value::from(1);
+        let load = agent.replay_transcript_gate(
+            &sid,
+            &cwd,
+            &updates,
+            super::super::session_setup::ReplayRouting {
+                persist_data: None,
+                target_client_id: Some(&target),
+                cursor: None,
+                pager: None,
+                has_history: true,
+            },
+            false,
+        );
+        let mut load = std::pin::pin!(load);
+        let command = tokio::select! {
+            _ = &mut load => panic!("load returned before flushing"),
+            command = cmd_rx.recv() => command.unwrap(),
+        };
+        let SessionCommand::FlushComplete { respond_to } = command else {
+            panic!("expected the flush between replay reads");
+        };
+        append(AcpUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            tool_id.clone(),
+            acp::ToolCallUpdateFields::new().status(Some(ToolCallStatus::Completed)),
+        )));
+        respond_to.send(Ok(())).unwrap();
+
+        let notification = tokio::select! {
+            _ = &mut load => panic!("load returned without the completed search"),
+            message = gateway_rx.recv() => message.unwrap(),
+        };
+        let fuigo_acp_lib::AcpClientMessage::SessionNotification(args) = notification else {
+            panic!("expected a session update");
+        };
+        let AcpUpdate::ToolCall(call) = args.request.update else {
+            panic!("the search must replay with its original row");
+        };
+        assert_eq!(call.tool_call_id, tool_id);
+        assert_eq!(call.title, "Search");
+        assert_eq!(call.kind, acp::ToolKind::Search);
+        assert_eq!(call.status, ToolCallStatus::Completed);
+        args.response_tx.send(Ok(())).unwrap();
+        load.await;
+        assert!(gateway_rx.try_recv().is_err());
+    });
+}
+
+#[test]
+fn an_unreadable_transcript_warns_the_pager_once() {
+    run_local_for_bridge_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unreadable = Some(dir.path().to_path_buf());
+        let cwd = fuigo_paths::AbsPathBuf::new(dir.path().to_path_buf()).expect("abs cwd");
+        let (agent, mut rx) = build_agent_with_gateway_rx();
+        let sid = acp::SessionId::new(SID);
+        let target = Value::from(1);
+        let capability = Value::Bool(true);
+        for pager in [Some(&capability), None] {
+            let load = agent.replay_transcript_gate(
+                &sid,
+                &cwd,
+                &unreadable,
+                super::super::session_setup::ReplayRouting {
+                    persist_data: None,
+                    target_client_id: Some(&target),
+                    cursor: None,
+                    pager,
+                    has_history: true,
+                },
+                false,
+            );
+            let mut load = std::pin::pin!(load);
+            if pager.is_some() {
+                let message = tokio::select! {
+                    _ = &mut load => panic!("load completed without a notice"),
+                    message = rx.recv() => message.expect("notice"),
+                };
+                let fuigo_acp_lib::AcpClientMessage::ExtNotification(args) = message else {
+                    panic!("expected a session notice");
+                };
+                let notice: Value = serde_json::from_str(args.request.params.get()).unwrap();
+                assert_eq!(notice["sessionId"], SID);
+                assert_eq!(notice["_meta"]["fuigo/leaderClientId"], target);
+                assert_eq!(
+                    notice["update"]["message"],
+                    "Could not read the full session history."
+                );
+                let _ = args.response_tx.send(Ok(()));
+            }
+            load.await;
+            assert!(rx.try_recv().is_err(), "unexpected extra notification");
+        }
     });
 }

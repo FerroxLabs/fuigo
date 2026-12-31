@@ -105,6 +105,7 @@ pub struct QueuedPrompt {
     /// (`scheduler-fired-<ticket>`) so the shell can verify the fire; absent for a shell that predates tickets.
     pub fire_ticket: Option<FireTicket>,
     pub file_fire: bool,
+    pub(crate) hook_block: Option<BlockedPromptContext>,
 }
 impl QueuedPrompt {
     /// Base row with every optional field at its default.
@@ -126,6 +127,7 @@ impl QueuedPrompt {
             side_question_minimal: false,
             fire_ticket: None,
             file_fire: false,
+            hook_block: None,
         }
     }
     /// Whether the wire payload is exactly the display text.
@@ -665,7 +667,7 @@ impl AgentState {
         }
     }
 }
-/// Context of a hook-blocked prompt requeued at the local queue front; see [`AgentSession::blocked_prompt`].
+/// Context for reopening the card while its queue row is blocked.
 #[derive(Debug, Clone)]
 pub struct BlockedPromptContext {
     /// Local queue row id of the requeued blocked prompt.
@@ -771,17 +773,8 @@ pub struct AgentSession {
     /// Cleared on `SwitchModelComplete`, or by `begin_session_reload` when a reconnect drops the in-flight RPC.
     /// Without that, a lost completion jams the queue forever.
     pub model_switch_pending: bool,
-    /// A `UserPromptSubmit` hook blocked the last turn, so hold the local drip-feed queue (`maybe_drain_queue`).
-    /// Queued follow-ups must never auto-run as if the blocked prompt had succeeded.
-    /// Client-side mirror of the shell's server-queue hold (which cannot see this queue).
-    /// Cleared on user re-engagement: a fresh submit, send-now or interjection, or a save or removal of the blocked row itself.
-    /// Also cleared by `begin_session_reload`, so a stale flag cannot jam a restored queue.
-    /// An edit exit that resolves nothing (Esc, pane switch, unrelated row) keeps the hold and reopens the blocked-prompt card.
+    /// Follow-ups wait for user action after a hook denial, including denials with no local row.
     pub hook_block_hold: bool,
-    /// The hook-blocked prompt requeued at the queue front, while [`Self::hook_block_hold`] is set on the client that owns the card.
-    /// Lets the card reopen after an exit that resolved nothing.
-    /// Cleared with the hold (`release_hook_block_hold`, session reload).
-    pub blocked_prompt: Option<BlockedPromptContext>,
     /// Model the user chose this session via `/model` or the model picker, or the last applied live remote `ModelChanged` (leader-mode fan-out).
     /// Survives reconnect (`begin_session_reload` does **not** clear it).
     /// History-replay silent-revert of a prior choice is suppressed on the shell side via `ReconnectState::user_selected_model`.
@@ -1276,7 +1269,6 @@ mod tests {
             available_tools: None,
             model_switch_pending: false,
             hook_block_hold: false,
-            blocked_prompt: None,
             user_model_preference: None,
             deferred_model_switch: None,
             bg_tasks: BTreeMap::new(),

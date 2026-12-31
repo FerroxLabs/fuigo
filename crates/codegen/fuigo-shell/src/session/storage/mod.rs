@@ -3,7 +3,7 @@ use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::extensions::notification::SessionNotification;
-use crate::sampling::ConversationItem;
+use crate::sampling::{ContentPart, ConversationItem};
 use crate::session::info::Info;
 use crate::session::persistence::Summary;
 use crate::session::signals::SessionSignals;
@@ -553,6 +553,23 @@ fn temp_sibling(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+pub(super) fn replayed_image_part(image: &acp::ImageContent) -> ContentPart {
+    let url = image
+        .uri
+        .as_deref()
+        .filter(|uri| image.data.is_empty() && uri.starts_with("data:"));
+    ContentPart::Image {
+        url: match url {
+            Some(url) => url.into(),
+            None => super::image_normalize::transcode_replayed_image(image)
+                .unwrap_or_else(|| {
+                    crate::session::acp_session::prompt_build::pick_user_image_url(image)
+                })
+                .into(),
+        },
+    }
+}
+
 /// Rebuild the derived `chat_history.jsonl` cache from `updates.jsonl`, the durable source of truth.
 /// A session then restores from its update stream alone.
 pub(crate) mod chat_rebuild {
@@ -639,8 +656,7 @@ pub(crate) mod chat_rebuild {
 
         // This reducer keeps tool calls but does not apply rewinds. When a rewind follows the latest compaction, the
         // projection written above may be one the rewind abandoned. If that compaction is still active, use the
-        // rewind-aware replay (text only; what 1.0.10-1.0.19 loaded here, under the same rule). Otherwise drop the
-        // projection and keep the reducer's tail, which is what this rebuild produced before P88.
+        // rewind-aware replay. Otherwise drop the projection and keep the reducer's tail.
         let mut drop_projection = 0;
         if reducer.rewound_after_checkpoint {
             match crate::session::helpers::replay::replay_if_latest_compaction_active(
@@ -936,11 +952,7 @@ pub(crate) mod chat_rebuild {
                     });
                 }
                 acp::ContentBlock::Image(img) => {
-                    if let Some(uri) = &img.uri {
-                        self.user_parts.push(ContentPart::Image {
-                            url: std::sync::Arc::<str>::from(uri.clone()),
-                        });
-                    }
+                    self.user_parts.push(super::replayed_image_part(img))
                 }
                 _ => {} // Audio, Resource, etc. not needed for chat replay
             }
@@ -1354,8 +1366,14 @@ impl SessionUpdateEnvelope {
 
     /// Parse a session update directly from a JSON string, avoiding intermediate `Value` allocation.
     pub(crate) fn from_str(line: &str) -> Result<SessionUpdate, serde_json::Error> {
+        Self::from_str_with_timestamp(line).map(|(update, _)| update)
+    }
+
+    fn from_str_with_timestamp(line: &str) -> Result<(SessionUpdate, u64), serde_json::Error> {
         #[derive(serde::Deserialize)]
         struct BorrowedEnvelope<'a> {
+            #[serde(default, borrow)]
+            timestamp: Option<&'a serde_json::value::RawValue>,
             #[serde(default)]
             method: Option<&'a str>,
             #[serde(borrow)]
@@ -1364,18 +1382,23 @@ impl SessionUpdateEnvelope {
 
         if let Ok(envelope) = serde_json::from_str::<BorrowedEnvelope<'_>>(line) {
             let raw_params = envelope.params.get();
-            return if envelope.method == Some(FUIGO_SESSION_UPDATE_METHOD) {
+            let update = if envelope.method == Some(FUIGO_SESSION_UPDATE_METHOD) {
                 let notification: SessionNotification = serde_json::from_str(raw_params)?;
-                Ok(SessionUpdate::Fuigo(Box::new(notification)))
+                SessionUpdate::Fuigo(Box::new(notification))
             } else {
                 let notification: acp::SessionNotification = serde_json::from_str(raw_params)?;
-                Ok(SessionUpdate::Acp(Box::new(notification)))
+                SessionUpdate::Acp(Box::new(notification))
             };
+            let timestamp = envelope
+                .timestamp
+                .and_then(|value| serde_json::from_str(value.get()).ok())
+                .unwrap_or_default();
+            return Ok((update, timestamp));
         }
 
         // Backwards compatibility: legacy format without envelope
         let notification: acp::SessionNotification = serde_json::from_str(line)?;
-        Ok(SessionUpdate::Acp(Box::new(notification)))
+        Ok((SessionUpdate::Acp(Box::new(notification)), 0))
     }
 }
 
@@ -1495,7 +1518,7 @@ pub struct CopySessionOptions {
     /// Whether to copy `announcement_state.json`. Defaults to `true`.
     pub copy_announcement_state: bool,
     /// Whether to copy the `compaction/` segment archive (`segment_*.md` and `INDEX.md`, the verbose pre-compaction transcripts).
-    /// Defaults to `false`: these can be large and most copy paths don't need them.
+    /// Defaults to `false`; only whole-session copies can carry this archive.
     /// Forks enable it so the child retains the parent's pre-compaction history.
     pub copy_compaction_segments: bool,
     /// When true, apply fork-safety filtering to copied chat history:
@@ -2756,6 +2779,8 @@ pub(crate) struct RawChunkMetaPeek {
     pub prompt_index: Option<u64>,
     #[serde(default, rename = "hostTurn")]
     pub host_turn: Option<bool>,
+    #[serde(default)]
+    interjection: Option<bool>,
     /// Set on the user chunk of a turn the runtime started on its own (see [`AUTOMATIC_TURN_META_KEY`]).
     #[serde(default, rename = "automaticTurn")]
     pub automatic_turn: Option<bool>,
@@ -2928,6 +2953,9 @@ pub enum PromptExtractEvent {
         text: String,
         prompt_index: Option<usize>,
     },
+    UserImageChunk {
+        prompt_index: Option<usize>,
+    },
 
     /// A `RewindMarker` Ferrox Labs update: truncate accumulated prompts to this index.
     ///
@@ -2960,7 +2988,7 @@ impl PromptExtractEvent {
 /// Instead it uses zero-copy `serde_json` deserialization with `&RawValue` to peek at the discriminant field.
 /// It only extracts the one or two fields actually needed for prompt reconstruction:
 ///
-/// - ACP `"user_message_chunk"` → `update.content.text`
+/// - ACP `"user_message_chunk"` → text or an image within the current prompt
 /// - Ferrox Labs `"rewind_marker"`      → `update.target_prompt_index`
 /// - everything else             → [`PromptExtractEvent::NotUserMessage`]
 ///
@@ -3034,6 +3062,7 @@ pub fn prompt_extract_events(bytes: &[u8]) -> impl Iterator<Item = PromptExtract
 pub fn collect_prompts_from_events(iter: impl Iterator<Item = PromptExtractEvent>) -> Vec<String> {
     let mut prompts: Vec<String> = Vec::new();
     let mut current = String::new();
+    let mut has_image = false;
     let mut in_user = false;
     let mut current_run_pi: Option<usize> = None;
     let mut current_counts = false;
@@ -3042,6 +3071,7 @@ pub fn collect_prompts_from_events(iter: impl Iterator<Item = PromptExtractEvent
     fn flush(
         prompts: &mut Vec<String>,
         current: &mut String,
+        has_image: &mut bool,
         in_user: &mut bool,
         current_run_pi: &mut Option<usize>,
         current_counts: &mut bool,
@@ -3049,11 +3079,12 @@ pub fn collect_prompts_from_events(iter: impl Iterator<Item = PromptExtractEvent
         if *in_user {
             if *current_counts {
                 let trimmed = current.trim().to_string();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() || *has_image {
                     prompts.push(trimmed);
                 }
             }
             current.clear();
+            *has_image = false;
             *in_user = false;
             *current_run_pi = None;
             *current_counts = false;
@@ -3061,70 +3092,49 @@ pub fn collect_prompts_from_events(iter: impl Iterator<Item = PromptExtractEvent
     }
 
     for event in iter {
-        match event {
-            PromptExtractEvent::UserTextChunk { text, prompt_index } => {
-                if prompt_index.is_some() {
-                    seen_marker = true;
-                }
-                let counts = if seen_marker {
-                    prompt_index.is_some()
-                } else {
-                    true
-                };
-                let new_run = if !in_user {
-                    true
-                } else if seen_marker || prompt_index.is_some() {
-                    prompt_index != current_run_pi
-                } else {
-                    false
-                };
-                if new_run {
-                    flush(
-                        &mut prompts,
-                        &mut current,
-                        &mut in_user,
-                        &mut current_run_pi,
-                        &mut current_counts,
-                    );
-                    in_user = true;
-                    current_run_pi = prompt_index;
-                    current_counts = counts;
-                    current.push_str(&text);
-                } else {
-                    current.push_str(&text);
-                    if current_run_pi.is_none() && prompt_index.is_some() {
-                        current_run_pi = prompt_index;
-                        current_counts = true;
-                    }
-                }
-            }
-            PromptExtractEvent::RewindTo(target_index) => {
-                // Flush any in-progress user message before truncating.
-                // Rewinding TO prompt N keeps prompts[0..N].
+        let (text, prompt_index) = match event {
+            PromptExtractEvent::UserTextChunk { text, prompt_index } => (Some(text), prompt_index),
+            PromptExtractEvent::UserImageChunk { prompt_index } => (None, prompt_index),
+            boundary => {
                 flush(
                     &mut prompts,
                     &mut current,
+                    &mut has_image,
                     &mut in_user,
                     &mut current_run_pi,
                     &mut current_counts,
                 );
-                prompts.truncate(target_index);
+                if let PromptExtractEvent::RewindTo(target_index) = boundary {
+                    prompts.truncate(target_index);
+                }
+                continue;
             }
-            PromptExtractEvent::NotUserMessage => {
-                flush(
-                    &mut prompts,
-                    &mut current,
-                    &mut in_user,
-                    &mut current_run_pi,
-                    &mut current_counts,
-                );
-            }
+        };
+        seen_marker |= prompt_index.is_some();
+        if !in_user || prompt_index != current_run_pi {
+            flush(
+                &mut prompts,
+                &mut current,
+                &mut has_image,
+                &mut in_user,
+                &mut current_run_pi,
+                &mut current_counts,
+            );
+            in_user = true;
+            current_run_pi = prompt_index;
+            current_counts = !seen_marker || prompt_index.is_some();
+        }
+        if let Some(text) = text {
+            current.push_str(&text);
+        } else {
+            has_image = true;
         }
     }
 
     flush(
         &mut prompts,
         &mut current,
+        &mut has_image,
         &mut in_user,
         &mut current_run_pi,
         &mut current_counts,
@@ -3423,38 +3433,27 @@ pub(crate) fn parse_prompt_extract_event(line: &str) -> PromptExtractEvent {
 
     let tag = peek.update.session_update;
 
-    if !is_fuigo && tag == *USER_MESSAGE_CHUNK {
-        if let Some(content) = peek.update.content
-            && content.content_type == Some("text")
-            && let Some(text) = content.text
+    if !is_fuigo
+        && tag == *USER_MESSAGE_CHUNK
+        && let Some(content) = peek.update.content
+    {
+        let meta = peek.update.meta.as_ref();
+        if meta.is_some_and(|m| m.host_turn == Some(true))
+            || content.meta.is_some_and(|m| m.bash_command.is_some())
         {
-            if content
-                .meta
-                .as_ref()
-                .is_some_and(|m| m.bash_command.is_some())
-            {
-                return PromptExtractEvent::NotUserMessage;
-            }
-            if peek
-                .update
-                .meta
-                .as_ref()
-                .is_some_and(|m| m.host_turn == Some(true))
-            {
-                return PromptExtractEvent::NotUserMessage;
-            }
-            let prompt_index = peek
-                .update
-                .meta
-                .as_ref()
-                .and_then(|m| m.prompt_index.map(|v| v as usize));
-            return PromptExtractEvent::UserTextChunk {
+            return PromptExtractEvent::NotUserMessage;
+        }
+        let prompt_index = meta.and_then(|m| m.prompt_index.map(|v| v as usize));
+        return match (content.content_type, content.text) {
+            (Some("text"), Some(text)) => PromptExtractEvent::UserTextChunk {
                 text: text.into_owned(),
                 prompt_index,
-            };
-        }
-        // user_message_chunk with non-text content (e.g., image) still ends any in-progress user message
-        return PromptExtractEvent::NotUserMessage;
+            },
+            (Some("image"), _) if meta.is_none_or(|m| m.interjection != Some(true)) => {
+                PromptExtractEvent::UserImageChunk { prompt_index }
+            }
+            _ => PromptExtractEvent::NotUserMessage,
+        };
     }
 
     if is_fuigo && tag == *REWIND_MARKER {

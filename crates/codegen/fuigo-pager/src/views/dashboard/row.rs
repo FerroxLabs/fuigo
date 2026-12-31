@@ -374,6 +374,7 @@ fn build_local_rows(
     for (id, agent) in agents.iter() {
         let top_id = DashboardRowId::TopLevel(*id);
         if is_empty_top_level(agent)
+            && (!agent.load_failed || !agent.has_unsent_open_input())
             && !pinned.contains(&top_id)
             && !matches!(
                 classify_top_level(agent),
@@ -2024,7 +2025,6 @@ mod tests {
             available_tools: None,
             model_switch_pending: false,
             hook_block_hold: false,
-            blocked_prompt: None,
             user_model_preference: None,
             deferred_model_switch: None,
             bg_tasks: std::collections::BTreeMap::new(),

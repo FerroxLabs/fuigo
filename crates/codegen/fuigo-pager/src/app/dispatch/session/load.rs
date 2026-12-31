@@ -188,7 +188,6 @@ fn dispatch_load_session_ungated(
             available_tools: None,
             model_switch_pending: false,
             hook_block_hold: false,
-            blocked_prompt: None,
             user_model_preference: None,
             deferred_model_switch: app.deferred_model_switch_from_cli(),
             bg_tasks: std::collections::BTreeMap::new(),
@@ -1020,7 +1019,6 @@ pub(in crate::app::dispatch) fn dispatch_load_session_with_restore(
             available_tools: None,
             model_switch_pending: false,
             hook_block_hold: false,
-            blocked_prompt: None,
             user_model_preference: None,
             deferred_model_switch: app.deferred_model_switch_from_cli(),
             bg_tasks: std::collections::BTreeMap::new(),
@@ -1115,7 +1113,6 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
         agent.scrollback.end_batch();
         agent.session.loading_replay = false;
         agent.ask_again_for_take_backs();
-        agent.arm_late_replay_grace();
         agent.session.restore_degree = restore_degree;
         agent.session.finish_turn(&mut agent.scrollback);
         agent.mark_turn_finished(TurnEnd::Aborted);
@@ -1171,6 +1168,10 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
                 child.scrollback.finish_all_running();
             }
         }
+        crate::app::acp_handler::flush_buffered_load_updates(app, agent_id);
+        let Some(agent) = app.agents.get_mut(&agent_id) else {
+            return vec![];
+        };
         let mut effects = std::mem::take(&mut agent.pending_effects);
         if !app.screen_mode.is_minimal() {
             effects.extend(crate::app::dispatch::notes::fetch_btw_history_after_load(
@@ -1329,15 +1330,12 @@ pub(in crate::app::dispatch) fn handle_session_load_failed(
         return effects;
     }
     if let Some(agent) = app.agents.get_mut(&agent_id) {
-        agent.pending_extensions_fetch = false;
-        agent.session.prompt_history_loading = false;
-        agent.session.finish_command();
-        agent.mark_turn_finished(TurnEnd::Aborted);
-        agent.scrollback.end_batch();
         agent.session.loading_replay = false;
-        agent.pending_fork_banner = None;
-        agent.unbind_session_id();
         agent.load_failed = true;
+    }
+    crate::app::acp_handler::flush_buffered_load_updates(app, agent_id);
+    if let Some(agent) = app.agents.get_mut(&agent_id) {
+        mark_open_failed(agent);
         restore_prompts_held_during_load(agent);
         agent
             .scrollback
@@ -1351,6 +1349,17 @@ pub(in crate::app::dispatch) fn handle_session_load_failed(
         push_fork_hint(agent, &session_id, &error);
     }
     vec![]
+}
+pub(super) fn mark_open_failed(agent: &mut AgentView) {
+    agent.pending_extensions_fetch = false;
+    agent.session.prompt_history_loading = false;
+    agent.session.finish_command();
+    agent.mark_turn_finished(TurnEnd::Aborted);
+    agent.scrollback.end_batch();
+    agent.session.loading_replay = false;
+    agent.pending_fork_banner = None;
+    agent.unbind_session_id();
+    agent.load_failed = true;
 }
 /// R-75 (F3-SNAP-04): a session another window holds can be worked on as a copy; the refusal itself stays as it is.
 pub(super) fn fork_hint(session_id: &acp::SessionId) -> String {
@@ -1382,11 +1391,7 @@ fn return_from_load_held_elsewhere(
     }
     let agent = app.agents.get(&failed)?;
     let return_to = agent.load_return_to?;
-    if !agent.session.pending_prompts.is_empty()
-        || agent.pending_first_prompt.is_some()
-        || !agent.prompt.text().trim().is_empty()
-        || !agent.prompt.images.is_empty()
-    {
+    if agent.has_unsent_open_input() {
         return None;
     }
     let mut effects = Vec::new();
@@ -1431,93 +1436,65 @@ fn return_from_load_held_elsewhere(
     Some(effects)
 }
 /// A reconnect load that fails leaves the new leader without this session: unbind the tab and refuse it like any failed open.
-/// Held rows go back to the composer or are listed, and `/resume` starts a fresh load.
 /// A late result of an earlier load attempt for this tab is dropped as stale, so it can neither revive nor refuse the tab again.
 pub(crate) fn fail_agent_after_failed_reconnect(agent: &mut AgentView) {
     agent.session.loading_replay = false;
     agent.unbind_session_id();
     agent.load_failed = true;
-    // A replayed permission owns the composer. Recover unsent rows into the draft behind it.
-    let followup = agent.permission_stashed_prompt.take().map(|draft| {
-        let followup = agent.prompt.stash();
-        agent.prompt.restore(draft);
-        followup
-    });
     restore_prompts_held_during_load(agent);
-    if let Some(followup) = followup {
-        agent.permission_stashed_prompt = Some(agent.prompt.stash());
-        agent.prompt.restore(followup);
-    }
     // Minimal mode shows no toasts, so the notice also goes to the scrollback
     agent.scrollback.push_block(RenderBlock::system(
         crate::app::dispatch::prompt::LOAD_FAILED_NOTICE.to_owned(),
     ));
     agent.show_toast(crate::app::dispatch::prompt::LOAD_FAILED_NOTICE);
 }
-/// A single row held during the load returns whole when the composer is empty, as a queue edit would.
-/// Otherwise the draft stays, and the held rows are listed as not sent, since their image numbers would clash.
 pub(in crate::app::dispatch) fn restore_prompts_held_during_load(agent: &mut AgentView) {
-    // A fork's first message waits in `pending_first_prompt`; it is held like the rows typed during the load
+    use crate::app::agent::QueueEntryKind;
+    use crate::app::agent_view::PromptMode;
+
     if let Some(directive) = agent.pending_first_prompt.take() {
         agent.session.enqueue_prompt_front(directive);
     }
-    if let crate::app::agent_view::PromptMode::EditingQueued {
+    if let PromptMode::EditingQueued {
         id,
         server_id: None,
         ..
     } = agent.prompt_mode
+        && agent.session.queue_position(id).is_some()
     {
-        if agent.prompt.text().trim().is_empty() {
+        if agent.prompt.text().is_empty() && agent.prompt.images.is_empty() {
             agent.exit_editing_mode();
         } else {
             agent.save_local_queued_edit(id, None);
         }
     }
-    let held: Vec<_> = agent.session.pending_prompts.drain(..).collect();
-    if held.is_empty() {
+    if agent.session.pending_prompts.is_empty() {
         return;
     }
-    if agent.prompt.text().is_empty()
-        && let [row] = held.as_slice()
-    {
-        let mut draft = crate::views::prompt_widget::StashedPrompt::from_submission(
-            row.text.text.clone(),
-            row.images.clone(),
-            row.chip_elements.clone(),
-        );
-        // Only a row the pager marked as dictated returns as a transcript.
-        if row.text.is_dictated() {
-            draft.dictated = crate::views::prompt_widget::Dictation::Literal;
-        }
-        agent.prompt.restore(draft);
-        agent.prompt_input_mode = if row.kind == crate::app::agent::QueueEntryKind::BashCommand {
-            crate::app::agent_view::PromptInputMode::Bash
-        } else {
-            crate::app::agent_view::PromptInputMode::Normal
-        };
-        return;
-    }
-    let mut dropped_images = 0;
-    let lines: Vec<String> = held
-        .into_iter()
-        .map(|mut row| {
-            dropped_images += row.images.len();
-            crate::prompt_images::drain_and_cleanup(&mut row.images);
-            match row.kind {
-                crate::app::agent::QueueEntryKind::BashCommand => format!("!{}", row.text.text),
-                _ => row.text.text,
-            }
+    if !agent.prompt.has_draft()
+        && agent.paste_probe_in_flight == 0
+        && matches!(agent.prompt_mode, PromptMode::Normal)
+        && agent.question_view.is_none()
+        && agent.permission_stashed_prompt.is_none()
+        && agent.plan_approval_view.is_none()
+        && agent.elicitation_view.is_none()
+        && agent.session.pending_prompts.len() == 1
+        && agent.session.pending_prompts.front().is_some_and(|row| {
+            row.hook_block.is_none()
+                && row.kind != QueueEntryKind::Cron
+                && row.wire_blocks.is_none()
         })
-        .collect();
-    let images = match dropped_images {
-        0 => String::new(),
-        1 => " (1 image dropped)".to_owned(),
-        n => format!(" ({n} images dropped)"),
-    };
-    agent.scrollback.push_block(RenderBlock::system(format!(
-        "Not sent, since the session didn't open{images}:\n{}",
-        lines.join("\n")
-    )));
+        && let Some(row) = agent.session.dequeue_prompt()
+    {
+        agent.restore_queued_prompt(row);
+        agent.sync_queue_pane();
+        return;
+    }
+    agent.queue.overlay.visible = true;
+    agent.sync_queue_pane();
+    agent.scrollback.push_block(RenderBlock::system(
+        "Unsent messages are still in the prompt queue.".to_owned(),
+    ));
 }
 pub(in crate::app::dispatch) fn handle_session_search_debounce_expired(
     app: &mut AppView,

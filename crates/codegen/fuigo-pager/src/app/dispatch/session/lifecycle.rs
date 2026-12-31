@@ -14,7 +14,9 @@ use crate::app::dispatch::ctx::{
     SwitchCause, get_active_agent, reseed_tip_for_new_session, show_welcome, switch_to_agent,
 };
 use crate::app::dispatch::modes::inherit_auto_mode;
-use crate::app::dispatch::prompt::{consume_chat_kind, dispatch_initial_prompt};
+use crate::app::dispatch::prompt::{
+    consume_chat_kind, dispatch_initial_prompt, take_deferred_queue_resume,
+};
 use crate::app::dispatch::queue::{QueueDrain, maybe_drain_queue, note_peek_page_flip};
 use crate::app::dispatch::router::dispatch;
 use crate::app::dispatch::status::notify_session_ready;
@@ -575,7 +577,6 @@ fn register_new_agent(
             available_tools: None,
             model_switch_pending: false,
             hook_block_hold: false,
-            blocked_prompt: None,
             user_model_preference: None,
             deferred_model_switch: app.deferred_model_switch_from_cli(),
             bg_tasks: std::collections::BTreeMap::new(),
@@ -1141,7 +1142,6 @@ pub(in crate::app::dispatch) fn dispatch_new_worktree_session(
             available_tools: None,
             model_switch_pending: false,
             hook_block_hold: false,
-            blocked_prompt: None,
             user_model_preference: None,
             deferred_model_switch: app.deferred_model_switch_from_cli(),
             bg_tasks: std::collections::BTreeMap::new(),
@@ -1228,12 +1228,27 @@ pub(in crate::app::dispatch) fn dispatch_new_session_with_id(
     let (_agent_id, effects) = dispatch_new_session_inner_with_id(app, None, false);
     effects
 }
-/// Tear down a placeholder agent that must not proceed under sticky `--chat` (local Build refuse).
-/// Never leave a half-loaded slot with a bound session id.
 pub(in crate::app::dispatch) fn refuse_chat_mode_build_agent(app: &mut AppView, agent_id: AgentId) {
-    app.show_toast(crate::app::session_startup::CHAT_MODE_LOCAL_BUILD_REFUSAL);
+    use crate::app::session_startup::CHAT_MODE_LOCAL_BUILD_REFUSAL;
+
+    app.show_toast(CHAT_MODE_LOCAL_BUILD_REFUSAL);
+    if let Some(agent) = app.agents.get_mut(&agent_id)
+        && agent.has_unsent_open_input()
+    {
+        agent.begin_load_attempt();
+        agent.mode_report_owed = false;
+        super::load::mark_open_failed(agent);
+        if let Some(prompt) = agent.pending_first_prompt.take() {
+            agent.session.enqueue_prompt_front(prompt);
+        }
+        agent.sync_queue_pane();
+        agent.scrollback.push_block(RenderBlock::system(
+            CHAT_MODE_LOCAL_BUILD_REFUSAL.to_owned(),
+        ));
+        agent.show_toast(CHAT_MODE_LOCAL_BUILD_REFUSAL);
+        return;
+    }
     let fallback = app.agents.keys().copied().find(|id| *id != agent_id);
-    let salvaged = take_orphan_input(app, agent_id);
     remove_agent_and_cleanup(app, agent_id);
     if let Some(target) = fallback {
         switch_to_agent(app, target, SwitchCause::Picker);
@@ -1245,7 +1260,7 @@ pub(in crate::app::dispatch) fn refuse_chat_mode_build_agent(app: &mut AppView, 
         app.session_picker_state.selected = 0;
         app.session_picker_content_results = None;
         app.session_picker_content_loading = false;
-        let msg = crate::app::session_startup::CHAT_MODE_LOCAL_BUILD_REFUSAL.to_string();
+        let msg = CHAT_MODE_LOCAL_BUILD_REFUSAL.to_owned();
         if !app.startup_warnings.iter().any(|w| w.message == msg) {
             app.startup_warnings.push(crate::startup::StartupWarning {
                 severity: crate::startup::WarningSeverity::Warning,
@@ -1556,52 +1571,6 @@ fn restore_dashboard_attach_after_orphan_remove(
         None => d.close_popup(),
     }
 }
-/// Pull everything the user typed into a session that never came up: its queued prompts, then its composer draft.
-/// The caller removes the agent afterwards, so without this the text would be dropped with it.
-fn take_orphan_input(
-    app: &mut AppView,
-    agent_id: AgentId,
-) -> Option<crate::views::prompt_widget::StashedPrompt> {
-    let agent = app.agents.get_mut(&agent_id)?;
-    let queued: Vec<_> = agent.session.pending_prompts.drain(..).collect();
-    let composer = agent.prompt.stash().into_submission();
-    super::super::modes::join_submissions(
-        queued
-            .into_iter()
-            .map(|row| (row.text.text, row.images, row.chip_elements))
-            .chain(std::iter::once(composer)),
-    )
-}
-/// Put salvaged input back into whichever prompt the user is now looking at.
-/// Text already in that prompt is kept after the salvaged text.
-fn return_orphan_input(
-    app: &mut AppView,
-    salvaged: Option<crate::views::prompt_widget::StashedPrompt>,
-) {
-    let Some(salvaged) = salvaged else {
-        return;
-    };
-    let prompt = match app.active_view {
-        ActiveView::Agent(id) if app.agents.contains_key(&id) => {
-            &mut app.agents.get_mut(&id).unwrap().prompt
-        }
-        ActiveView::AgentDashboard if app.dashboard.is_some() => {
-            &mut app.dashboard.as_mut().unwrap().dispatch
-        }
-        _ => &mut app.welcome_prompt,
-    };
-    let existing = prompt.stash();
-    if existing.is_effectively_empty() {
-        prompt.restore(salvaged);
-        return;
-    }
-    let parts = [salvaged.into_submission(), existing.into_submission()];
-    if let Some(joined) = super::super::modes::join_submissions(parts) {
-        prompt.restore(joined);
-    }
-}
-/// Failed plain `CreateSession`: drop orphan placeholders, clear the starting-session spinner, and report the error.
-/// The report is a toast when an agent remains; on the welcome screen, which has no toast, it is a startup warning.
 pub(in crate::app::dispatch) fn handle_session_failed(
     app: &mut AppView,
     agent_id: AgentId,
@@ -1615,29 +1584,14 @@ pub(in crate::app::dispatch) fn handle_session_failed(
     if app.optimistic_home_husk == Some(agent_id) {
         app.optimistic_home_husk = None;
     }
-    let is_orphan = app
-        .agents
-        .get(&agent_id)
-        .is_some_and(|a| a.session.session_id.is_none() && a.session.forked_from.is_none());
-    // W-TUI-115: a tab opened to implement an approved plan stays, with the plan in its own prompt box.
-    let keeps_plan = is_orphan
-        && app
-            .agents
-            .get(&agent_id)
-            .is_some_and(|a| a.holds_approved_plan);
-    if keeps_plan {
-        let plan = take_orphan_input(app, agent_id);
-        if let Some(agent) = app.agents.get_mut(&agent_id) {
-            agent.load_failed = true;
-            if let Some(plan) = plan {
-                agent.prompt.restore(plan);
-            }
-        }
-    }
-    if is_orphan && !keeps_plan {
-        let failed_was_active = matches!(app.active_view, ActiveView::Agent(id) if id == agent_id);
+    let failed_was_active = matches!(app.active_view, ActiveView::Agent(id) if id == agent_id);
+    if app.agents.get(&agent_id).is_some_and(|agent| {
+        agent.session.session_id.is_none()
+            && agent.session.forked_from.is_none()
+            && !agent.has_unsent_open_input()
+            && !agent.holds_approved_plan
+    }) {
         let fallback = app.agents.keys().copied().find(|id| *id != agent_id);
-        let salvaged = take_orphan_input(app, agent_id);
         remove_agent_and_cleanup(app, agent_id);
         if let Some(target) = fallback {
             if failed_was_active {
@@ -1660,7 +1614,6 @@ pub(in crate::app::dispatch) fn handle_session_failed(
             restore_dashboard_attach_after_orphan_remove(app, agent_id, None);
             push_session_create_failure_warning(app, &msg);
         }
-        return_orphan_input(app, salvaged);
     } else if let Some(agent) = app.agents.get_mut(&agent_id) {
         agent.pending_extensions_fetch = false;
         agent.session.prompt_history_loading = false;
@@ -1669,8 +1622,14 @@ pub(in crate::app::dispatch) fn handle_session_failed(
         agent.session.finish_command();
         let elapsed = agent.turn_elapsed();
         agent.mark_turn_finished(TurnEnd::Aborted);
-        agent.pending_first_prompt = None;
         agent.pending_fork_banner = None;
+        if agent.session.session_id.is_none() {
+            agent.load_failed = true;
+            agent.session.loading_replay = false;
+            super::load::restore_prompts_held_during_load(agent);
+        } else {
+            agent.pending_first_prompt = None;
+        }
         agent.show_toast(&msg);
         agent
             .scrollback
@@ -1678,6 +1637,13 @@ pub(in crate::app::dispatch) fn handle_session_failed(
                 error,
                 elapsed,
             }));
+        if !failed_was_active {
+            if matches!(app.active_view, ActiveView::Welcome) {
+                push_session_create_failure_warning(app, &msg);
+            } else {
+                app.show_toast(&msg);
+            }
+        }
     }
     vec![]
 }
@@ -1687,13 +1653,12 @@ pub(in crate::app::dispatch) fn handle_worktree_session_failed(
     error: String,
 ) -> Vec<Effect> {
     tracing::error!(agent = ?agent_id, error = %error, "Worktree session creation failed");
-    let is_orphan = app
-        .agents
-        .get(&agent_id)
-        .is_some_and(|a| a.session.session_id.is_none() && a.session.forked_from.is_none());
-    if is_orphan {
+    if app.agents.get(&agent_id).is_some_and(|agent| {
+        agent.session.session_id.is_none()
+            && agent.session.forked_from.is_none()
+            && !agent.has_unsent_open_input()
+    }) {
         let fallback = app.agents.keys().copied().find(|id| *id != agent_id);
-        let salvaged = take_orphan_input(app, agent_id);
         remove_agent_and_cleanup(app, agent_id);
         if let Some(target) = fallback {
             switch_to_agent(app, target, SwitchCause::Picker);
@@ -1708,7 +1673,6 @@ pub(in crate::app::dispatch) fn handle_worktree_session_failed(
             app.session_picker_content_loading = false;
             restore_dashboard_attach_after_orphan_remove(app, agent_id, None);
         }
-        return_orphan_input(app, salvaged);
         let msg = format!("Cannot create worktree: {error}");
         if !app.startup_warnings.iter().any(|w| w.message == msg) {
             app.startup_warnings.push(crate::startup::StartupWarning {
@@ -1725,8 +1689,14 @@ pub(in crate::app::dispatch) fn handle_worktree_session_failed(
         agent.session.finish_command();
         let elapsed = agent.turn_elapsed();
         agent.mark_turn_finished(TurnEnd::Aborted);
-        agent.pending_first_prompt = None;
         agent.pending_fork_banner = None;
+        if agent.session.session_id.is_none() {
+            agent.load_failed = true;
+            agent.session.loading_replay = false;
+            super::load::restore_prompts_held_during_load(agent);
+        } else {
+            agent.pending_first_prompt = None;
+        }
         agent
             .scrollback
             .push_block(RenderBlock::session_event(SessionEvent::TurnFailed {
@@ -1769,7 +1739,7 @@ pub(in crate::app::dispatch) fn handle_context_window_set(
             )));
         }
     }
-    let mut effects = Vec::new();
+    let mut effects: Vec<_> = take_deferred_queue_resume(agent).into_iter().collect();
     let drain = maybe_drain_queue(agent, &mut app.pending_image_notices);
     effects.extend(drain.effects);
     note_peek_page_flip(app, agent_id, drain.page_flip_entry);
@@ -1800,6 +1770,7 @@ pub(in crate::app::dispatch) fn handle_switch_model_complete(
     let mut app_model_rollback: Option<acp::ModelId> = None;
     let mut effects = if let Some(agent) = app.agents.get_mut(&agent_id) {
         agent.session.model_switch_pending = false;
+        let resume = take_deferred_queue_resume(agent);
         let mut effects = match result {
             Ok(()) => {
                 agent.session.user_model_preference = Some(model_id.clone());
@@ -1843,7 +1814,10 @@ pub(in crate::app::dispatch) fn handle_switch_model_complete(
                 }
                 agent.active_modal = None;
                 let display_name = agent.session.models.display_name_for(&model_id);
-                return open_agent_type_mismatch_question(app, model_id, effort, &display_name);
+                let mut effects =
+                    open_agent_type_mismatch_question(app, model_id, effort, &display_name);
+                effects.extend(resume);
+                return effects;
             }
             Err(SwitchModelError::HookAsk { .. }) => unreachable!("mapped to Other above"),
             Err(SwitchModelError::Other(msg)) => {
@@ -1872,6 +1846,7 @@ pub(in crate::app::dispatch) fn handle_switch_model_complete(
                 }
             }
         };
+        effects.extend(resume);
         let drain = maybe_drain_queue(agent, &mut app.pending_image_notices);
         effects.extend(drain.effects);
         note_peek_page_flip(app, agent_id, drain.page_flip_entry);

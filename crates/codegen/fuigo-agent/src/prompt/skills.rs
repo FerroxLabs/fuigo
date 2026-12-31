@@ -14,9 +14,8 @@ pub use fuigo_tools::types::compat::CompatConfig;
 
 use fuigo_tools::implementations::skills::discovery::{
     COMMAND_SUBDIR, MAX_SKILL_WALK_DEPTH, SKILL_SUBDIRS, SkillWalk, find_command_paths_in,
-    find_skill_md_paths, find_skill_md_paths_in, find_skill_paths, find_skill_paths_in,
-    is_valid_skill_name, normalize_skill_name, parse_skill_files_in, scan_md_files_in,
-    walk_for_skill_md,
+    find_skill_md_paths_in, find_skill_paths_in, is_valid_skill_name, normalize_skill_name,
+    parse_skill_files_in, scan_md_files_in, walk_for_skill_md_in,
 };
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -31,13 +30,13 @@ pub struct SkillsConfig {
     pub paths: Vec<String>,
 
     /// Path prefixes to exclude.
-    /// Any skill whose resolved path starts with one of these entries is filtered out.
+    /// An ignored link excludes only that route to a skill.
     /// Supports `~` expansion.
     #[serde(default)]
     pub ignore: Vec<String>,
 
     /// Skill names that are disabled.
-    /// Disabled skills remain in the list (unlike `ignore` which hides them entirely).
+    /// Disabled skills remain in the list.
     /// They are excluded from the system prompt and skill tool invocation.
     #[serde(default)]
     pub disabled: Vec<String>,
@@ -59,7 +58,7 @@ pub struct SkillsConfig {
 /// → Server (injected `config.server_skill_dirs`)
 /// → Bundled (injected `config.bundled_skill_dirs` + `~/.fuigo/bundled`; lowest precedence).
 ///
-/// `config.ignore` globs are applied across all sources after collection.
+/// Ignored paths are skipped before deduplication.
 /// Skills with the same name from higher-priority sources override lower-priority ones.
 ///
 /// When `working_directory` is `None`, only User-scoped skills are returned.
@@ -143,6 +142,7 @@ fn scan_filesystem_skills(
         (None, None)
     };
 
+    let ignored = skill_ignore_paths(&config.ignore);
     let mut skills = if config.auto_discover == Some(false) {
         Vec::new()
     } else {
@@ -151,6 +151,7 @@ fn scan_filesystem_skills(
             discovery_user_dir,
             &fuigo_tools::util::fuigo_home::fuigo_home(),
             compat,
+            &ignored,
         )
     };
 
@@ -159,15 +160,21 @@ fn scan_filesystem_skills(
             .ok()
             .and_then(|repo| repo.workdir().map(|p| p.to_path_buf()))
     });
-    skills.extend(collect_config_skills(&config.paths, git_root.as_deref()));
+    skills.extend(collect_config_skills(
+        &config.paths,
+        git_root.as_deref(),
+        &ignored,
+    ));
 
     skills.extend(collect_injected_skills(
         &config.server_skill_dirs,
         SkillScope::Server,
+        &ignored,
     ));
     skills.extend(collect_injected_skills(
         &config.bundled_skill_dirs,
         SkillScope::Bundled,
+        &ignored,
     ));
     skills
 }
@@ -186,14 +193,12 @@ where
     }
 }
 
-/// Everything after the filesystem walk: ignore filtering, scope ordering, plugin merge, disable marking.
-/// In-memory only, so it is re-run per session even when the scan itself came from the cache.
+/// Apply session-specific choices even when discovery came from the cache.
 fn finish_skills(
-    scanned: Vec<SkillInfo>,
+    mut skills: Vec<SkillInfo>,
     config: &SkillsConfig,
     plugins: Option<&crate::plugins::PluginRegistry>,
 ) -> Vec<SkillInfo> {
-    let mut skills = filter_skills(scanned, &config.ignore);
     skills.sort_by_key(|s| s.scope);
 
     let plugin_skills = if let Some(registry) = plugins {
@@ -204,8 +209,6 @@ fn finish_skills(
 
     let mut merged = merge_skills_with_plugins(skills, plugin_skills);
 
-    // Mark disabled skills
-    // Disabled skills remain in the list (unlike `ignore` which hides them) but are excluded from the system prompt and skill tool invocation
     if !config.disabled.is_empty() {
         let disabled_set: HashSet<&str> = config.disabled.iter().map(|s| s.as_str()).collect();
         for skill in &mut merged {
@@ -623,6 +626,7 @@ pub fn collect_skill_config_dirs(
         global_dir,
         config_paths,
         compat,
+        &[],
     )
 }
 
@@ -632,19 +636,24 @@ fn collect_skill_config_dirs_from_sources(
     global_dir: &Path,
     config_paths: &[String],
     compat: CompatConfig,
+    ignored: &[PathBuf],
 ) -> Vec<PathBuf> {
     let fuigo_home = global_dir.to_path_buf();
 
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
 
-    // Helper: add if the directory exists and hasn't been seen yet.
     let mut try_add = |dir: PathBuf| {
         if !dir.is_dir() {
             return;
         }
-        let canonical = dunce::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if seen.insert(canonical) {
+        // Two spellings of a config dir can have different ignored children.
+        let key = if ignored.is_empty() {
+            dunce::canonicalize(&dir).unwrap_or_else(|_| dir.clone())
+        } else {
+            dir.clone()
+        };
+        if seen.insert(key) {
             dirs.push(dir);
         }
     };
@@ -806,7 +815,13 @@ async fn list_skills_with_options(
     global_dir: &Path,
     compat: CompatConfig,
 ) -> Vec<SkillInfo> {
-    list_skills_with_options_blocking(working_directory, workspace_user_dir, global_dir, compat)
+    list_skills_with_options_blocking(
+        working_directory,
+        workspace_user_dir,
+        global_dir,
+        compat,
+        &[],
+    )
 }
 
 /// The blocking walk behind [`list_skills_with_options`]; never call it from a tokio worker directly.
@@ -815,6 +830,7 @@ fn list_skills_with_options_blocking(
     workspace_user_dir: Option<&Path>,
     global_dir: &Path,
     compat: CompatConfig,
+    ignored: &[PathBuf],
 ) -> Vec<SkillInfo> {
     let cwd = working_directory.map(fuigo_paths::path_from_key);
     let project_sources = cwd.as_ref().map(|cwd| {
@@ -827,8 +843,13 @@ fn list_skills_with_options_blocking(
         .as_ref()
         .and_then(|sources| sources.chain.git_root.as_deref());
 
-    let config_dirs =
-        collect_skill_config_dirs_from_sources(project_sources.as_ref(), global_dir, &[], compat);
+    let config_dirs = collect_skill_config_dirs_from_sources(
+        project_sources.as_ref(),
+        global_dir,
+        &[],
+        compat,
+        ignored,
+    );
 
     let mut skill_files: Vec<(
         PathBuf,
@@ -839,7 +860,8 @@ fn list_skills_with_options_blocking(
 
     for config_dir in &config_dirs {
         let scope = scope_for_config_dir(config_dir, cwd.as_deref(), git_root);
-        let mut walk = skill_walk_for_config_dir(config_dir, project_sources.as_ref(), global_dir);
+        let mut walk = skill_walk_for_config_dir(config_dir, project_sources.as_ref(), global_dir)
+            .with_ignored_paths(ignored);
 
         // Skills before commands: skills win name collisions.
         let skills = find_skill_paths_in(config_dir, &mut walk);
@@ -862,7 +884,10 @@ fn list_skills_with_options_blocking(
 
     let bundled_dir = global_dir.join("bundled");
     collect_discovered_paths(
-        find_skill_paths(&bundled_dir),
+        find_skill_paths_in(
+            &bundled_dir,
+            &mut SkillWalk::follow_links().with_ignored_paths(ignored),
+        ),
         SkillScope::Bundled,
         None,
         &mut seen_canonical_paths,
@@ -887,7 +912,11 @@ fn expand_tilde(raw: &str) -> PathBuf {
 /// Each entry is either a direct SKILL.md file or a directory to walk recursively.
 /// `~` is expanded.
 /// Scope is `Repo` if the resolved path falls inside `git_root`, otherwise `User`.
-fn collect_config_skills(config_paths: &[String], git_root: Option<&Path>) -> Vec<SkillInfo> {
+fn collect_config_skills(
+    config_paths: &[String],
+    git_root: Option<&Path>,
+    ignored: &[PathBuf],
+) -> Vec<SkillInfo> {
     let mut skill_files: Vec<(
         PathBuf,
         SkillScope,
@@ -895,6 +924,7 @@ fn collect_config_skills(config_paths: &[String], git_root: Option<&Path>) -> Ve
     )> = Vec::new();
     let mut seen = HashSet::new();
 
+    let mut walk = SkillWalk::follow_links().with_ignored_paths(ignored);
     for raw in config_paths {
         let expanded = expand_tilde(raw);
         let scope = match git_root {
@@ -903,6 +933,9 @@ fn collect_config_skills(config_paths: &[String], git_root: Option<&Path>) -> Ve
         };
 
         if expanded.is_file() && expanded.file_name().is_some_and(|n| n == "SKILL.md") {
+            if !admit_skill_file(&mut walk, &expanded) {
+                continue;
+            }
             collect_discovered_paths(
                 std::iter::once(expanded),
                 scope,
@@ -911,7 +944,7 @@ fn collect_config_skills(config_paths: &[String], git_root: Option<&Path>) -> Ve
                 &mut skill_files,
             );
         } else if expanded.is_dir() {
-            let dir_paths = find_skill_md_paths(&expanded);
+            let dir_paths = find_skill_md_paths_in(&expanded, &mut walk);
             collect_discovered_paths(dir_paths, scope, None, &mut seen, &mut skill_files);
         } else {
             tracing::warn!(
@@ -933,7 +966,11 @@ fn collect_config_skills(config_paths: &[String], git_root: Option<&Path>) -> Ve
     skills
 }
 
-fn collect_injected_skills(dirs: &[String], scope: SkillScope) -> Vec<SkillInfo> {
+fn collect_injected_skills(
+    dirs: &[String],
+    scope: SkillScope,
+    ignored: &[PathBuf],
+) -> Vec<SkillInfo> {
     let mut skill_files: Vec<(
         PathBuf,
         SkillScope,
@@ -943,11 +980,12 @@ fn collect_injected_skills(dirs: &[String], scope: SkillScope) -> Vec<SkillInfo>
 
     for raw in dirs {
         let expanded = expand_tilde(raw);
-        if !expanded.is_dir() {
+        let mut walk = SkillWalk::follow_links().with_ignored_paths(ignored);
+        if !expanded.is_dir() || !walk.admit(&expanded) {
             continue;
         }
         let mut dir_paths = Vec::new();
-        walk_for_skill_md(&expanded, &mut dir_paths, 0);
+        walk_for_skill_md_in(&expanded, &mut dir_paths, 0, &mut walk);
         collect_discovered_paths(dir_paths, scope, None, &mut seen, &mut skill_files);
     }
 
@@ -1168,35 +1206,36 @@ fn merge_skills_with_plugins(
 
     deduped
 }
-/// Filter a list of skills, removing any whose canonical path matches or is within the ignore paths
-pub fn filter_skills(skills: Vec<SkillInfo>, ignore_paths: &[String]) -> Vec<SkillInfo> {
-    if ignore_paths.is_empty() {
-        return skills;
+
+fn skill_ignore_paths(paths: &[String]) -> Vec<PathBuf> {
+    let mut ignored = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let path = expand_tilde(raw);
+        let path = std::path::absolute(&path).unwrap_or(path);
+        // Resolving an ignored link would exclude every other route to its target.
+        if !fuigo_config::path_has_symlink_component(&path)
+            && let Ok(canonical) = dunce::canonicalize(&path)
+            && canonical != path
+        {
+            ignored.push(canonical);
+        }
+        ignored.push(path);
     }
-    let expanded: Vec<PathBuf> = ignore_paths
-        .iter()
-        .map(|p| {
-            let path = expand_tilde(p);
-            dunce::canonicalize(&path).unwrap_or(path)
-        })
-        .collect();
+    ignored
+}
+
+fn admit_skill_file(walk: &mut SkillWalk, path: &Path) -> bool {
+    // Direct file entries bypass the directory walk, and SKILL.md can itself be a link.
+    path.parent().is_none_or(|dir| walk.admit(dir)) && walk.admit(path)
+}
+
+pub fn filter_skills(mut skills: Vec<SkillInfo>, ignore_paths: &[String]) -> Vec<SkillInfo> {
+    if !ignore_paths.is_empty() {
+        let mut walk =
+            SkillWalk::follow_links().with_ignored_paths(&skill_ignore_paths(ignore_paths));
+        skills.retain(|skill| admit_skill_file(&mut walk, Path::new(&skill.path)));
+    }
     skills
-        .into_iter()
-        .filter(|skill| {
-            let canonical =
-                dunce::canonicalize(&skill.path).unwrap_or_else(|_| PathBuf::from(&skill.path));
-            // The skill's folder as it is laid out, not where a symlinked SKILL.md leads: `ignore` names folders
-            let in_place = Path::new(&skill.path)
-                .parent()
-                .and_then(|dir| dunce::canonicalize(dir).ok())
-                .map(|dir| dir.join(Path::new(&skill.path).file_name().unwrap_or_default()));
-            // >MAX_PATH caveat (see workspace clippy.toml); fail-open here: over-long ignored skills stay included
-            !expanded.iter().any(|ignore| {
-                canonical.starts_with(ignore)
-                    || in_place.as_ref().is_some_and(|p| p.starts_with(ignore))
-            })
-        })
-        .collect()
 }
 
 /// Format a skill for prompt injection (if body is populated).
@@ -1265,8 +1304,9 @@ pub(crate) async fn resolve_preloaded_skills(
 mod tests {
     use super::*;
     use fuigo_tools::implementations::skills::discovery::{
-        MAX_BODY_PEEK_BYTES, SkillParseError, extract_first_paragraph, is_valid_skill_name,
-        normalize_skill_name, parse_skill_files, parse_skill_frontmatter,
+        MAX_BODY_PEEK_BYTES, SkillParseError, extract_first_paragraph, find_skill_paths,
+        is_valid_skill_name, normalize_skill_name, parse_skill_files, parse_skill_frontmatter,
+        walk_for_skill_md,
     };
     use std::fs;
 
@@ -1979,7 +2019,7 @@ mod tests {
         write_skill_md(&tmp.path().join("beta"), "beta");
 
         let paths = vec![tmp.path().to_str().unwrap().to_string()];
-        let skills = collect_config_skills(&paths, None);
+        let skills = collect_config_skills(&paths, None, &[]);
 
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"alpha"), "alpha not found: {names:?}");
@@ -1993,7 +2033,7 @@ mod tests {
         write_skill_md(&skill_dir, "my-skill");
 
         let paths = vec![skill_dir.join("SKILL.md").to_str().unwrap().to_string()];
-        let skills = collect_config_skills(&paths, None);
+        let skills = collect_config_skills(&paths, None, &[]);
 
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "my-skill");
@@ -2008,7 +2048,7 @@ mod tests {
         write_skill_md(&outside.join("ext-skill"), "ext-skill");
 
         let paths = vec![outside.to_str().unwrap().to_string()];
-        let skills = collect_config_skills(&paths, Some(&repo));
+        let skills = collect_config_skills(&paths, Some(&repo), &[]);
 
         assert_eq!(skills[0].scope, SkillScope::User);
     }
@@ -2021,7 +2061,7 @@ mod tests {
         write_skill_md(&inside.join("repo-skill"), "repo-skill");
 
         let paths = vec![inside.to_str().unwrap().to_string()];
-        let skills = collect_config_skills(&paths, Some(&repo));
+        let skills = collect_config_skills(&paths, Some(&repo), &[]);
 
         assert_eq!(skills[0].scope, SkillScope::Repo);
     }
@@ -2033,7 +2073,7 @@ mod tests {
         write_skill_md(tmp.path(), "root-skill");
 
         let paths = vec![tmp.path().to_str().unwrap().to_string()];
-        let skills = collect_config_skills(&paths, None);
+        let skills = collect_config_skills(&paths, None, &[]);
 
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "root-skill");
@@ -2042,7 +2082,7 @@ mod tests {
     #[test]
     fn collect_config_skills_nonexistent_path_is_skipped() {
         let paths = vec!["/nonexistent/path/to/skills".to_string()];
-        let skills = collect_config_skills(&paths, None);
+        let skills = collect_config_skills(&paths, None, &[]);
         assert!(skills.is_empty());
     }
 
@@ -2054,7 +2094,7 @@ mod tests {
         // Same directory listed twice
         let dir = tmp.path().to_str().unwrap().to_string();
         let paths = vec![dir.clone(), dir];
-        let skills = collect_config_skills(&paths, None);
+        let skills = collect_config_skills(&paths, None, &[]);
 
         assert_eq!(skills.len(), 1, "Same file should not appear twice");
     }
@@ -2065,7 +2105,7 @@ mod tests {
         write_skill_md(&tmp.path().join("cfg-skill"), "cfg-skill");
 
         let paths = vec![tmp.path().to_str().unwrap().to_string()];
-        let skills = collect_config_skills(&paths, None);
+        let skills = collect_config_skills(&paths, None, &[]);
 
         assert_eq!(skills.len(), 1);
         match &skills[0].config_source {
@@ -2528,6 +2568,85 @@ mod tests {
             "the symlinked skill must be ignored by its folder: {ignored:?}"
         );
         assert!(ignored.contains(&"wanted".to_string()), "{ignored:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(home_env)]
+    async fn ignoring_linked_root_keeps_home_agents_skill() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", home.path());
+        let global = home.path().join(".fuigo");
+        let _global = EnvVarGuard::set("FUIGO_HOME", &global);
+        let store = home.path().join(".agents/skills");
+        write_skill_md(&store.join("shared"), "shared");
+        fs::create_dir_all(&global).unwrap();
+        std::os::unix::fs::symlink(&store, global.join("skills")).unwrap();
+
+        let mut config = SkillsConfig {
+            ignore: vec!["~/.fuigo/skills/".into()],
+            ..Default::default()
+        };
+        let skills = list_skills(None, &config, CompatConfig::default(), true).await;
+        assert_eq!(skills.len(), 1);
+        assert_eq!(Path::new(&skills[0].path), store.join("shared/SKILL.md"));
+        assert_eq!(skills[0].scope, SkillScope::User);
+
+        config.ignore = vec!["~/.agents/skills".into()];
+        let skills = list_skills(None, &config, CompatConfig::default(), true).await;
+        assert!(skills.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ignored_link_keeps_configured_skill_path_and_source() {
+        use fuigo_tools::implementations::skills::skill::load_skill_content;
+        use fuigo_tools::types::config_source::ConfigSource;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        write_skill_md(&store.join("shared"), "shared");
+        let link = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&store, &link).unwrap();
+        let config = SkillsConfig {
+            auto_discover: Some(false),
+            paths: vec![link.display().to_string(), store.display().to_string()],
+            ignore: vec![link.display().to_string()],
+            ..Default::default()
+        };
+        let skills = list_skills(None, &config, CompatConfig::default(), true).await;
+        assert_eq!(skills.len(), 1);
+        let skill = &skills[0];
+        let path = store.join("shared/SKILL.md");
+        assert_eq!(Path::new(&skill.path), path);
+        assert_eq!(skill.config_source, Some(ConfigSource::ConfigToml { path }));
+        assert!(skill.enabled && skill.user_invocable);
+        assert_eq!(
+            load_skill_content(skill).await.unwrap().trim(),
+            "Skill body here."
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ignored_nested_link_does_not_claim_later_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("shared");
+        write_skill_md(&real.join("nested"), "nested");
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let file_link = tmp.path().join("early/SKILL.md");
+        fs::create_dir_all(file_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(real.join("nested/SKILL.md"), &file_link).unwrap();
+        let config = SkillsConfig {
+            auto_discover: Some(false),
+            paths: vec![tmp.path().display().to_string()],
+            ignore: vec![alias.display().to_string(), file_link.display().to_string()],
+            ..Default::default()
+        };
+        let skills = list_skills(None, &config, CompatConfig::default(), true).await;
+        assert_eq!(skills.len(), 1);
+        assert_eq!(Path::new(&skills[0].path), real.join("nested/SKILL.md"));
     }
 
     #[tokio::test]

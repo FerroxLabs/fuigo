@@ -3032,13 +3032,22 @@ impl StorageAdapter for JsonlStorageAdapter {
         let w = self.owner(info)?;
         w.create_dir(w.rel_of(&base)?.to_path_buf()).await?;
         let index = next_compaction_segment_index(&base).await;
-        let md = render_segment_md(
+        let mut md = render_segment_md(
             &segment.items,
             &segment.summary,
             index,
             segment.detail,
             &segment.timestamp,
         );
+        if let Some((id, prompt_index)) = &segment.checkpoint {
+            md = md.replacen(
+                "## Segment metadata\n",
+                &format!(
+                    "## Segment metadata\n- Checkpoint: {id}\n- Next prompt: {prompt_index}\n"
+                ),
+                1,
+            );
+        }
         let segment_path = base.join(segment_filename(index));
         super::write_bytes_atomic_as_async(&w, &segment_path, md.clone().into_bytes()).await?;
         let index_path = base.join(INDEX_FILE);

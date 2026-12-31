@@ -20,12 +20,13 @@ pub(super) struct SkillDispatch {
     pub outcome: Option<ToolLoop>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct PendingInterjection {
     pub text: crate::extensions::prompt_meta::PromptText,
     pub attachments: Vec<acp::ImageContent>,
     pub authority: InterjectionAuthority,
     pub(super) dispatches: SkillDispatches,
+    pub(super) stopped_row: Option<Box<InputItem>>,
 }
 
 pub(crate) type InterjectionBuffer = fuigo_interjection_core::EventQueue<PendingInterjection>;
@@ -72,12 +73,39 @@ impl SessionActor {
         entry: PendingInterjection,
         front: bool,
     ) {
+        let Some(item) = self.interjection_fallback_item(entry, front) else {
+            return;
+        };
+        let mut state = self.state.lock().await;
+        if front {
+            // Never displace the running front.
+            let insert_at = usize::from(matches!(
+                (state.pending_inputs.front(), state.running_prompt_id()),
+                (Some(front_item), Some(running)) if front_item.prompt_id == running
+            ));
+            state.pending_inputs.insert(insert_at, item);
+        } else {
+            state.pending_inputs.push_back(item);
+        }
+        tracing::info!("Converted stranded interjection into a queued prompt turn");
+    }
+
+    fn interjection_fallback_item(
+        &self,
+        entry: PendingInterjection,
+        front: bool,
+    ) -> Option<InputItem> {
         let PendingInterjection {
             text,
             attachments: images,
             authority,
             dispatches,
+            stopped_row,
         } = entry;
+        if let Some(mut item) = stopped_row {
+            item.input_origin.dispatches = dispatches;
+            return Some(*item);
+        }
         let prompt_id = match &authority {
             InterjectionAuthority::Peer { message_id, from } if is_machine_peer(from) => {
                 format!("peer-message-{message_id}")
@@ -125,7 +153,7 @@ impl SessionActor {
                         )
                         .is_err()
                 {
-                    return;
+                    return None;
                 }
                 InputOrigin::new(super::super::PromptOrigin::PeerMessage { message_id, from })
             }
@@ -142,7 +170,7 @@ impl SessionActor {
                 self.peer_admission.human_prompt();
             }
         }
-        let item = InputItem {
+        Some(InputItem {
             prompt_id,
             prompt_blocks,
             prompt_mode,
@@ -165,19 +193,39 @@ impl SessionActor {
             // Send-now placement (see doc): a later real send-now must not leapfrog this fallback in `queue_input`'s FIFO scan
             send_now: front,
             traceparent: None,
-        };
-        let mut state = self.state.lock().await;
-        if front {
-            // Never displace a running front (see doc): insert after it when the front row is the in-flight turn's own item
-            let insert_at = usize::from(matches!(
-                (state.pending_inputs.front(), state.running_prompt_id()),
-                (Some(front_item), Some(running)) if front_item.prompt_id == running
-            ));
-            state.pending_inputs.insert(insert_at, item);
-        } else {
-            state.pending_inputs.push_back(item);
+        })
+    }
+
+    pub(super) async fn hold_stopped_interjections(&self, entries: Vec<PendingInterjection>) {
+        if entries.is_empty() {
+            return;
         }
-        tracing::info!("Converted stranded interjection into a queued prompt turn");
+        let mut state = self.state.lock().await;
+        state.hook_block_hold = HookBlockHold::Stopped;
+        for entry in entries.into_iter().rev() {
+            if let Some(mut item) = entry.stopped_row {
+                item.input_origin.dispatches = entry.dispatches;
+                let reply = std::mem::replace(&mut item.respond_to, oneshot::channel().0);
+                state.pending_inputs.push_front(*item);
+                let _ = reply.send(Ok(PromptTurnOk {
+                    left_out: Default::default(),
+                    stop_reason: acp::StopReason::Cancelled,
+                    total_tokens: 0,
+                    turn_snapshot: None,
+                    completion_kind: PromptCompletionKind::Cancelled {
+                        category: None,
+                        context: Some(crate::session::commands::CancellationContext {
+                            reason: Some(crate::session::prompt_queue::STOPPED_PROMPT_KIND.into()),
+                            ..Default::default()
+                        }),
+                    },
+                    structured_output: None,
+                    usage: None,
+                    tool_overrides: None,
+                }));
+            }
+        }
+        self.broadcast_queue_changed(&state);
     }
 
     /// Convert interjections that missed their turn's final drain into queued prompt turns, front of the queue in original order.
@@ -204,7 +252,7 @@ impl SessionActor {
             return images;
         }
         let is_cursor = self.is_cursor_harness();
-        let images = self
+        let (images, _) = self
             .normalize_images_with_notices(wrapped, images, is_cursor)
             .await;
         if !is_cursor {
@@ -533,6 +581,7 @@ impl SessionActor {
             attachments,
             authority,
             dispatches,
+            ..
         } in &mut guard.entries
         {
             // The sanitizer rewrites `[Image #N: <path>]` to `[Image #N]` before the text reaches the model
@@ -653,10 +702,14 @@ impl SessionActor {
             );
         }
         // A joined message never runs as its own turn, so its recorded origin is dropped here.
-        for entry in &guard.entries {
+        for entry in &mut guard.entries {
             if let InterjectionAuthority::ParentAgent { message_id, .. } = &entry.authority {
                 let row_id = super::parent_message::parent_message_prompt_id(message_id);
                 self.tool_context.prompt_scope.take_internal_origin(&row_id);
+            }
+            if let Some(item) = entry.stopped_row.take() {
+                self.broadcast_interjection(&entry.text.text, Some(&item.prompt_id));
+                Self::respond_removed_prompt(item.respond_to);
             }
         }
         guard.defuse();

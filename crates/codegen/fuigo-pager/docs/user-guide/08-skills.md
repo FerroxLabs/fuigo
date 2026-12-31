@@ -43,11 +43,15 @@ Add directories, exclude paths, or disable individual skills via `[skills]` in `
 ```toml
 [skills]
 paths = ["~/my-team-skills"]          # Additional directories to scan
-ignore = ["~/my-team-skills/wip"]     # Paths to exclude (hidden entirely)
+ignore = ["~/my-team-skills/wip"]     # Paths to exclude
 disabled = ["wip-skill"]              # Skill names to keep listed but inactive
 ```
 
-Each entry in `paths` is a `SKILL.md` file or a directory that Fuigo walks recursively. `ignore` hides a skill completely; `disabled` keeps it in the list but excludes it from the system prompt and from invocation. `paths` and `ignore` take filesystem paths and support `~` expansion; `disabled` takes skill names.
+Each entry in `paths` is a `SKILL.md` file or a directory that Fuigo walks recursively. Both `paths` and `ignore` support `~` expansion.
+
+Ignoring a symlink skips only that path. If the same skill is available through `~/.agents/skills` or another configured path, Fuigo still lists it once. Ignoring the real folder hides its skills even through symlinks.
+
+`disabled` takes skill names. Disabled skills stay in the list but are excluded from the system prompt and cannot be invoked.
 
 ---
 

@@ -58,8 +58,9 @@ pub(in crate::app) use prompt::{
     present_export_copy_tip, show_small_screen_tip, show_ssh_wrap_tip,
 };
 pub(super) use queue::{
-    apply_turn_start_shim, arm_send_now_and_paint, maybe_drain_queue_and_note_peek,
-    note_peek_page_flip, shim_renders_own_user_block,
+    apply_turn_start_shim, arm_send_now_and_paint, dispatch_confirmed_send_now,
+    maybe_drain_queue_and_note_peek, note_peek_page_flip, shim_renders_own_user_block,
+    stopped_server_queue,
 };
 pub(in crate::app) use rewind::{find_user_prompt_entry_for_shell_index, shell_prompt_index_at};
 pub(crate) use router::{dispatch, flush_image_notices};
@@ -72,7 +73,7 @@ pub(crate) use settings::ui::refresh_open_settings_modals;
 pub(crate) use status::{commit_minimal_manual_update_notice, commit_minimal_update_notice};
 pub(crate) use turn::{
     StaleKind, StaleRequestKey, cancel_resend_due, reconcile_overdue_cancels,
-    reconcile_overdue_turn_ends, stale_request_keys, turn_end_reconcile_due,
+    reconcile_overdue_turn_ends, reconcile_turn_ends, stale_request_keys, turn_end_reconcile_due,
 };
 pub(crate) use voice::submit_voice_turn;
 

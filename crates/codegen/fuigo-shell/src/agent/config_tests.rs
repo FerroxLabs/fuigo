@@ -3973,6 +3973,57 @@ fn e2e_user_override_explicit_base_url_wins_over_endpoints() {
     );
 }
 #[test]
+#[serial]
+fn a_new_bundled_key_keeps_the_custom_endpoints_wire_defaults() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    unset_endpoint_env_vars();
+    let _credential = fuigo_test_support::EnvGuard::set("CUSTOM_MODEL_KEY", "fixture");
+    let default = crate::models::default_model();
+    let (_, models) = resolve_models_from_toml(
+        &format!(
+            r#"
+            [model_providers.gateway]
+            base_url = "https://inference.example.com/v1"
+            env_key = "CUSTOM_MODEL_KEY"
+
+            [model.kimi-k3]
+            model_provider = "gateway"
+
+            [model."{default}"]
+            base_url = "https://inference.example.com/v1"
+            "#,
+        ),
+        None,
+    );
+    let custom = resolve_sampling(&models["kimi-k3"], None);
+    assert_eq!(custom.model, "kimi-k3");
+    assert_eq!(custom.api_backend, ApiBackend::ChatCompletions);
+    assert_eq!(custom.base_url, "https://inference.example.com/v1");
+    assert_eq!(custom.api_key.as_deref(), Some("fixture"));
+
+    let existing = resolve_sampling(&models[default], None);
+    assert_eq!(existing.model, default);
+    assert_eq!(existing.api_backend, ApiBackend::Responses);
+
+    let (_, models) = resolve_models_from_toml(
+        r#"
+        [model_providers.gateway]
+        base_url = "https://inference.example.com/v1"
+
+        [model.custom-alias]
+        model = "flux-pinned-kimi-k3"
+        model_provider = "gateway"
+        "#,
+        None,
+    );
+    let alias = resolve_sampling(&models["custom-alias"], None);
+    assert_eq!(alias.model, "flux-pinned-kimi-k3");
+    assert_eq!(alias.api_backend, ApiBackend::ChatCompletions);
+}
+
+#[test]
 fn e2e_models_endpoint_serde_alias_parses_as_models_list_url() {
     let raw: toml::Value = toml::from_str(
         r#"

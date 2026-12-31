@@ -817,6 +817,10 @@ async fn a_cached_list_is_used_with_a_saved_key() {
         let reply = cold.reply(&prompt).await;
         assert_eq!(reply["result"]["stopReason"], "end_turn", "{row}: {reply}");
         cold.only_on(LISTED, PROMPT);
+        cold.until(&sid, "the cached list", |cold| {
+            cold.dirs[0].path().join("models_cache.json").exists()
+        })
+        .await;
         cold.hold();
         if stale {
             age_the_cached_list(&cold);
@@ -1498,7 +1502,10 @@ async fn a_subagent_waits_for_the_model_set_for_it() {
         })
         .await;
         if status != CACHED {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            cold.until(&sid, &format!("{row}: the list was requested"), |cold| {
+                cold.list.asked.load(Ordering::SeqCst) > 0
+            })
+            .await;
             assert_eq!(
                 child_turns(&cold.server, CHILD),
                 Vec::<String>::new(),

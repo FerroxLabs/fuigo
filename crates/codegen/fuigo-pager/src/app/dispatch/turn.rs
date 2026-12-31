@@ -666,14 +666,14 @@ pub(crate) fn reconcile_overdue_turn_ends(app: &mut AppView) -> Option<Vec<Effec
         })
         .map(|(id, _)| *id)
         .collect();
-    if overdue.is_empty() {
-        return None;
-    }
+    reconcile_turn_ends(app, overdue)
+}
 
+pub(crate) fn reconcile_turn_ends(app: &mut AppView, ids: Vec<AgentId>) -> Option<Vec<Effect>> {
     let mut fired = false;
     let mut effects = Vec::new();
     let mut drained_ids = Vec::new();
-    for id in overdue {
+    for id in ids {
         // Take the stashed adoption before borrowing the agent (disjoint `app` fields; same pattern as the PromptResponse arm)
         let pending_adoption = app.pending_running_adoptions.remove(&id);
         let Some(agent) = app.agents.get_mut(&id) else {

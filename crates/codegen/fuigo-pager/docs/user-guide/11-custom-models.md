@@ -65,7 +65,7 @@ Fuigo supports three API backends. Set `api_backend` in your `[model.*]` config 
 | `"responses"` | OpenAI Responses (`/v1/responses`) | |
 | `"messages"` | Anthropic Messages (`/v1/messages`) | |
 
-When you omit `api_backend`, Fuigo uses `chat_completions`.
+An independent custom endpoint uses the `[model.<name>]` table name as its model ID and `chat_completions` as its backend when you omit `model` and `api_backend`. Provider defaults and existing catalog overrides can still supply those fields. A new bundled entry with the same name does not change the defaults for a model that sets `base_url` directly or inherits it from its named provider.
 
 For Anthropic API-key authentication, set `auth_scheme = "x_api_key"` with `env_key`. Use `extra_headers` for static headers such as the protocol version, and `env_http_headers` for additional secret headers supplied by environment variables.
 
@@ -104,7 +104,7 @@ Fuigo resolves the API key in this order:
 
 ### Context Window
 
-To set a fixed context size, put `context_window = 128000` (in tokens) under `[model.<id>]` in `~/.fuigo/config.toml`. Fuigo uses your value as it is for the context display and to decide when to compact, so keep it within what the provider accepts. When you override a known model, Fuigo inherits that model's context window. When you define a new model and omit `context_window`, Fuigo defaults to 200,000 tokens, so set it explicitly to match your provider.
+To set a fixed context size, put `context_window = 128000` (in tokens) under `[model.<id>]` in `~/.fuigo/config.toml`. Fuigo uses your value as it is for the context display and to decide when to compact, so keep it within what the provider accepts. When no context window is configured or known for the model at that endpoint, Fuigo starts from 200,000 tokens and applies any known limits.
 
 #### Several context windows
 

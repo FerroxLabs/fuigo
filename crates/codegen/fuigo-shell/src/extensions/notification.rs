@@ -1942,6 +1942,7 @@ pub struct CompactionSegmentFile {
     /// Curated summary, analysis tags already stripped.
     pub summary: String,
     pub detail: fuigo_chat_state::CompactionDetail,
+    pub checkpoint: Option<(String, usize)>,
     /// ISO-8601, for the segment metadata.
     pub timestamp: String,
 }

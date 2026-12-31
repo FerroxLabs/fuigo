@@ -656,7 +656,10 @@ impl SessionActor {
             // A cancel can also race ahead of `maybe_start_running_task`
             // Gating on `running_task` there would drop the front's `respond_to` and hang the client's `session/prompt` forever
             // The TUI spinner would never return to idle
-            let pending_inputs = if rewound_input.is_some() {
+            // A repeated Stop must not mistake a held message for a running front.
+            let held =
+                state.running_task.is_none() && state.hook_block_hold == HookBlockHold::Stopped;
+            let pending_inputs = if rewound_input.is_some() || (held && !kill_background_tasks) {
                 VecDeque::new()
             } else if kill_background_tasks {
                 std::mem::take(&mut state.pending_inputs)

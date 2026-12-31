@@ -20,6 +20,7 @@ impl SessionActor {
             items,
             summary: format_compact_summary(summary),
             detail,
+            checkpoint: None,
             timestamp: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         })
     }

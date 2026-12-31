@@ -5457,23 +5457,26 @@ fn clear_context_failed_start_keeps_the_plan_in_the_new_tab() {
     assert_eq!(app.agents[&AgentId(1)].prompt.text(), queued);
 }
 
-/// Every other tab whose session cannot start is removed as before, and its input goes to the tab then in view.
 #[test]
-fn failed_start_of_an_ordinary_new_tab_still_removes_it() {
+fn failed_start_of_a_new_tab_returns_a_single_prompt() {
     let mut app = app_in_mode(crate::app::actions::PermissionModeKind::Ask);
     dispatch(Action::NewSession, &mut app);
-    let new = app.agents.get_mut(&AgentId(1)).unwrap();
+    let id = AgentId(1);
+    let new = app.agents.get_mut(&id).unwrap();
     new.session.enqueue_prompt("typed early".into());
     dispatch(
         Action::TaskComplete(TaskResult::SessionFailed {
-            agent_id: AgentId(1),
+            agent_id: id,
             error: "No space left on device".into(),
         }),
         &mut app,
     );
-    assert!(!app.agents.contains_key(&AgentId(1)));
-    assert!(matches!(app.active_view, ActiveView::Agent(AgentId(0))));
-    assert_eq!(app.agents[&AgentId(0)].prompt.text(), "typed early");
+    assert!(matches!(app.active_view, ActiveView::Agent(active) if active == id));
+    let new = &app.agents[&id];
+    assert!(new.load_failed);
+    assert_eq!(new.prompt.text(), "typed early");
+    assert!(new.session.pending_prompts.is_empty());
+    assert_eq!(app.agents[&AgentId(0)].prompt.text(), "");
 }
 
 /// W-TUI-115: a double key press, or the action arriving twice, opens one tab.
@@ -6404,9 +6407,8 @@ fn a_prompt_with_images_or_of_another_session_is_not_taken_back() {
     assert!(history_has(&app, "implement"), "its text is not lost");
 }
 
-/// A tab that could not start gives its input back, and the images of two joined prompts keep their own numbers.
 #[test]
-fn a_failed_start_keeps_the_images_of_joined_prompts_apart() {
+fn failed_start_keeps_each_tabs_draft_images() {
     let prompt = |name: &str| {
         let mut image = crate::prompt_images::from_clipboard_data(&crate::clipboard::ImageData {
             data: name.as_bytes().to_vec(),
@@ -6437,10 +6439,16 @@ fn a_failed_start_keeps_the_images_of_joined_prompts_apart() {
         }),
         &mut app,
     );
-    let prompt = &app.agents[&AgentId(0)].prompt;
-    assert_eq!(prompt.text(), "new [Image #1]\nold [Image #2]");
-    let numbers: Vec<_> = prompt.images.iter().map(|i| i.display_number).collect();
-    assert_eq!(numbers, [1, 2]);
+    for (id, name) in [(AgentId(0), "old"), (id, "new")] {
+        let prompt = &app.agents[&id].prompt;
+        assert_eq!(prompt.text(), format!("{name} [Image #1]"));
+        assert_eq!(prompt.images.len(), 1);
+        assert_eq!(prompt.images[0].display_number, 1);
+        assert_eq!(
+            prompt.images[0].encoded_bytes.as_deref(),
+            Some(name.as_bytes())
+        );
+    }
 }
 
 /// W-TUI-121: a queued prompt the shell holds is asked back by Esc, once. an update that does not name it as withdrawn

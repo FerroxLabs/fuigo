@@ -18,6 +18,7 @@ use fuigo_sampling_types::{
     TokenUsage, messages as messages_types, rs,
 };
 
+use crate::client::ResponsesRetryHeaders;
 use crate::doom_loop_recovery::FailedResponseCapture;
 use crate::events::{SamplingChannel, SamplingErrorInfo, SamplingEvent};
 use crate::metrics::InferenceLatencyStats;
@@ -226,7 +227,6 @@ impl ClientTools {
 
 /// Yields exactly one terminal event ([`SamplingEvent::Completed`] or [`SamplingEvent::Failed`]) per request.
 /// Server-side `ResponseFailed` and `ResponseError` events are translated to `SamplingError::Api { status: 500, .. }`.
-/// The 500 status makes the actor's retry loop treat them as retryable.
 ///
 /// `doom_loop` is the collector returned alongside `raw_stream` by `SamplingClient::conversation_stream_responses`.
 /// Any signals the SSE decoder recorded are drained onto the final `ConversationResponse`.
@@ -239,6 +239,26 @@ pub fn stream_responses<'a>(
     doom_loop: Option<crate::doom_loop::DoomLoopSignalCollector>,
     client_tools: ClientTools,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    stream_responses_with_retry_headers(
+        raw_stream,
+        model_metadata,
+        request_id,
+        idle_timeout,
+        doom_loop,
+        client_tools,
+        ResponsesRetryHeaders::default(),
+    )
+}
+
+pub(crate) fn stream_responses_with_retry_headers<'a>(
+    raw_stream: BoxStream<'a, Result<rs::ResponseStreamEvent, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    doom_loop: Option<crate::doom_loop::DoomLoopSignalCollector>,
+    client_tools: ClientTools,
+    retry_headers: ResponsesRetryHeaders,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     stream_responses_tracked(
         raw_stream,
         model_metadata,
@@ -248,6 +268,7 @@ pub fn stream_responses<'a>(
         Arc::new(AtomicBool::new(false)),
         FailedResponseCapture::default(),
         client_tools,
+        retry_headers,
     )
 }
 
@@ -263,6 +284,7 @@ pub(crate) fn stream_responses_tracked<'a>(
     // Names of the client tools the request advertised: a `custom_tool_call` naming one is a freeform client tool
     // call (streamed like a function call); any other `custom_tool_call` is backend-executed x_search
     client_tools: ClientTools,
+    retry_headers: ResponsesRetryHeaders,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     let ClientTools {
         all: client_tools,
@@ -534,8 +556,8 @@ pub(crate) fn stream_responses_tracked<'a>(
                         status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
                         message: error_message,
                         model_metadata: None,
-                        retry_after_secs: None,
-                        should_retry: None,
+                        retry_after_secs: retry_headers.retry_after_secs,
+                        should_retry: retry_headers.should_retry,
                         error_code: response
                             .error
                             .as_ref()
@@ -562,8 +584,8 @@ pub(crate) fn stream_responses_tracked<'a>(
                         status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
                         message: error_message,
                         model_metadata: None,
-                        retry_after_secs: None,
-                        should_retry: None,
+                        retry_after_secs: retry_headers.retry_after_secs,
+                        should_retry: retry_headers.should_retry,
                         // The wire code, absent when the event carried none.
                         error_code: error_event
                             .code
@@ -998,6 +1020,7 @@ mod tests {
                 Some(collector),
                 Arc::new(AtomicBool::new(false)),
                 capture.clone(),
+                Default::default(),
                 Default::default(),
             ))
             .await;
@@ -1523,6 +1546,7 @@ mod tests {
             None,
             Arc::clone(&output_observed),
             FailedResponseCapture::default(),
+            Default::default(),
             Default::default(),
         ))
         .await;

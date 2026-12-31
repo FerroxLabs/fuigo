@@ -258,11 +258,13 @@ The model error kinds `chatgpt_route_closed` and `chatgpt_sign_in_refused` keep 
 New values can be added in later releases, so treat an unknown `error_kind` as a generic failure.
 
 **Models still loading.** `session/new` does not wait for the model lists, so on a first start it may name only some
-models. A `session/set_model` (or the `model` config option) for a model not listed yet waits up to 10 seconds for the
-lists to load. If a list fails or takes longer, the `-32602` error's `data.message` says the model list could not be
-loaded: try again. Closing the session, the client leaving, or a later model change ends the wait with `-32800`. A
-`session/prompt` sent meanwhile waits too and runs on the picked model. If the change is refused, the previous
-model and any existing block stay in effect. `session/cancel` ends the prompt, not the model change.
+models. Each `_fuigo/models/update` carries the current list as more models arrive. A `session/set_model` (or the
+`model` config option) for a model not listed yet waits up to 10 seconds. It can succeed as soon as the model
+appears, even while other providers are loading. If the list fails or takes longer, the `-32602` error's
+`data.message` says the model list could not be loaded. Try again. Closing the session, the client leaving, or a
+later model change ends the wait with `-32800`. A `session/prompt` sent meanwhile waits too and runs on the picked
+model. If the change is refused, the previous model and any existing block stay in effect. `session/cancel` ends
+the prompt, not the model change.
 
 **Pinned models.** A nonempty `_meta.modelId` on `session/new` pins the session to that model, including after
 `session/load` or `session/resume`. Creating the session can succeed while the model is unavailable. Before refusing
@@ -402,7 +404,9 @@ Each update names its type, so a client can render distinct panels for reasoning
 
 **Retry progress.** While a model request is being retried, and once when it finally fails, the agent also sends a live-only `agent_thought_chunk` such as `Retrying the model (1/3): empty response from model (reasoning_only)`, `The model request failed after 3 attempts: ...` when a retry budget ran out, or `The model request failed: ...` for a terminal failure with no budget behind it. (A failure that is not the model's - running out of disk while saving the session - names its own subject instead.) Clients that render only the standard updates therefore show progress in their thinking area instead of silence, and the text never becomes part of the answer: retry progress is never sent as `agent_message_chunk`. It arrives in order with the rest of the stream, after any answer text generated before the retry, and opens its own paragraph when it follows streamed reasoning. The chunk's `_meta["fuigo/retryStatus"]` holds the structured retry state (the same object as the `retry_state` session notification). A client that already renders `fuigo/session_notification` retry state should skip chunks carrying that key. These chunks are never persisted, so they do not replay on `session/load`.
 
-An empty reply from the model (reasoning tokens but no text or tool call, or nothing at all) is resent at most twice, 2 s apart, on one budget of three attempts shared by every empty reply of a request, far below `max_retries`, because resending the identical request rarely answers differently and each resend is billed. The progress line's denominator is that cap, lowered when the configured retry budget cannot fund it, and spending it closes with the exhaustion line naming the attempts made (`The model request failed after 3 attempts: ...`), as a spent rate-limit budget does.
+An empty reply can be resent twice, 2 s apart. The configured retry budget can lower the attempt count shown in the progress line, and the exhaustion line names the attempts made. A reply with only reasoning can use the separate think-only budget described in the configuration reference.
+
+If a stream shows answer text or tool fragments and then cuts off or ends with an empty reply, every further request for that answer uses the shared allowance of up to two resends. If the provider forbids retrying or reports that the model is unavailable, the host receives the failure without a retry notification. When the last attempt stalls, the host receives a terminal idle-timeout error and keeps the partial answer from that attempt visible.
 
 ---
 
@@ -464,14 +468,14 @@ Optional fields on `session/new`:
 
 After a turn Fuigo can make two extra model calls for display only: a one-line summary of the turn, and, early in a
 session, a better session title. Each sends the whole conversation to the model. They run only while a client that
-displays them is attached. A client that does not mention the capability is taken to display them, as before 1.0.53.
-If your host does not show them, say so, and neither call is made or billed:
+displays them is attached. If your host shows them, ask for them:
 
 ```json
-{ "method": "initialize", "params": { "protocolVersion": 1, "_meta": { "fuigo/postTurnDisplay": false } } }
+{ "method": "initialize", "params": { "protocolVersion": 1, "_meta": { "fuigo/postTurnDisplay": true } } }
 ```
 
-`true` declares that the host shows them. `FUIGO_TURN_SUMMARY`, `FUIGO_TITLE_REFRESH`, the
+Without it, or with `false`, neither call is made or billed. Before 1.0.58 a host that did not mention the capability got
+both. `FUIGO_TURN_SUMMARY`, `FUIGO_TITLE_REFRESH`, the
 matching `[features]` keys and a requirements pin still decide on their own, on or off, whatever the client declares. A
 session with `startupHints.nonInteractive` never makes these calls. When several clients share a session, one that
 declares it is enough.
@@ -670,13 +674,13 @@ try {
 | --- | --- | --- |
 | `clientIdentifier` | `initialize` `_meta` | Names your client |
 | `fuigo/permissionPrompts` | `initialize` `_meta` | Your host answers `session/request_permission` |
-| `fuigo/postTurnDisplay` | `initialize` `_meta` | Whether your host displays the turn summary and refreshed title (`false` turns both calls off) |
+| `fuigo/postTurnDisplay` | `initialize` `_meta` | Whether your host displays the turn summary and refreshed title (both calls are made only with `true`) |
 | `fuigo/apiKey` | `authenticate` `_meta` | A key supplied at runtime |
 | `yoloMode` | `session/new` `_meta` | Always-approve for this session |
 | `fuigo/session/fork` | extension method | Fork a session |
 | `fuigo/compact_conversation` | extension method | Compact the conversation |
 | `fuigo/prompt_history` | extension method | Read prompt history |
-| `fuigo/models/list` | extension method | List models |
+| `fuigo/models/list` | extension method | List models. `refresh: "force"` refreshes the hosted and configured provider lists concurrently. The hosted list can arrive through `fuigo/models/update` while the reply is still waiting for providers. Pass `provider` with `force` to refresh only that provider. |
 | `fuigo/commands/list` | extension method | List slash commands |
 | `fuigo/interject` | extension method | Add a message to a running turn |
 | `projectTrusted` | `session/prompt` response `_meta` | `true` when the folder was trusted both when the prompt was received and when the turn ended. Present on turns that ran the model; treat a missing value as not trusted |

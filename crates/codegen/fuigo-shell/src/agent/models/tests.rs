@@ -279,6 +279,43 @@ async fn hanging_fetch_does_not_block_refresh() {
     );
 }
 
+#[test]
+#[serial]
+fn waiting_for_a_blocking_thread_does_not_time_out_a_catalog_hit() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("FUIGO_HOME", home.path());
+    let _keys = api_key_env_unset();
+    let mgr = cold_manager(config::Config::default(), Arc::new(HttpModelsEndpoint));
+    ModelsCacheManager::new().persist(
+        &make_prefetched(&["queued-model"]),
+        None,
+        &mgr.cache_identity(),
+        mgr.inner.fetch_auth.read().cache_auth_method(),
+        &mgr.cache_origin(),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || gate.recv());
+        let mut fetch = std::pin::pin!(mgr.fetch_and_apply_inner(true));
+        assert!(futures::poll!(fetch.as_mut()).is_pending());
+        tokio::time::advance(crate::http::STARTUP_FETCH_TIMEOUT * 2).await;
+        assert!(futures::poll!(fetch.as_mut()).is_pending());
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        fetch.await;
+        assert!(mgr.names_model("queued-model"));
+    });
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_fetch_within_timeout_still_applies() {
     let mgr = cold_manager(
@@ -536,6 +573,77 @@ fn an_effort_variant_is_its_model_at_that_effort() {
     assert_eq!(variant("flux-reasoning"), None);
 }
 
+#[tokio::test]
+#[serial]
+async fn a_provider_model_is_available_while_an_earlier_list_is_held() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("FUIGO_HOME", home.path());
+    let _key = EnvGuard::set("CAT_GATEWAY_TEST_KEY", "a-test-value");
+    let _switch = EnvGuard::unset("FUIGO_DISABLE_MODEL_REFRESH");
+    let _keys: Vec<EnvGuard> = crate::agent::key_discovery::PROVIDERS
+        .iter()
+        .flat_map(|p| p.env_vars.iter().copied())
+        .map(EnvGuard::unset)
+        .collect();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let held = axum::routing::get({
+        let (started, release) = (started.clone(), release.clone());
+        move || {
+            let (started, release) = (started.clone(), release.clone());
+            async move {
+                started.notify_one();
+                release.notified().await;
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    });
+    let fast = axum::routing::get(|| async {
+        axum::Json(serde_json::json!({"data": [{"id": "chat"}, {"id": "hidden-row"}]}))
+    });
+    let app = axum::Router::new()
+        .route("/a/models", held)
+        .route("/b/models", fast);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = config_from_toml(&format!(
+        r#"
+[models]
+disabled_models = ["b/hidden-row"]
+[model_providers.a]
+base_url = "{base}/a"
+env_key = "CAT_GATEWAY_TEST_KEY"
+[model_providers.b]
+base_url = "{base}/b"
+env_key = "CAT_GATEWAY_TEST_KEY"
+"#
+    ));
+    let mgr = cold_manager(cfg, Arc::new(FailingEndpoint));
+    let mut lists = mgr.inner.provider_lists.subscribe();
+    mgr.spawn_provider_model_refresh();
+    tokio::time::timeout(FIRST_CATALOG_BUDGET, async {
+        started.notified().await;
+        mgr.wait_for_model_inner("b/chat", true, false).await;
+    })
+    .await
+    .expect("the slow provider held back the fast one");
+    assert!(mgr.names_model("b/chat"));
+    assert!(!mgr.names_model("b/hidden-row"));
+    assert!(lists.borrow().loading > 0);
+    release.notify_one();
+    let settled = tokio::time::timeout(FIRST_CATALOG_BUDGET, lists.wait_for(|s| s.loading == 0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(settled.failed_for("a/chat"));
+    assert!(!settled.failed_for("b/chat"));
+    assert!(mgr.names_model("b/chat"));
+}
+
 /// A failed provider list counts for that provider's own ids only, and a second refresh that fails at once does not
 /// settle the first one, which is still loading.
 #[tokio::test]
@@ -739,11 +847,12 @@ fn stale_fetch_result_is_discarded_after_identity_change() {
         None,
         stale_generation,
         None,
+        None,
     ));
     assert!(!mgr.models().contains_key("stale-model"));
     assert!(!mgr.has_fetched_real_catalog());
 
-    assert!(!mgr.apply_refresh_result_fenced(&cfg, None, None, stale_generation, None));
+    assert!(!mgr.apply_refresh_result_fenced(&cfg, None, None, stale_generation, None, None));
     assert_eq!(
         *mgr.inner.catalog_progress.borrow(),
         CatalogProgress::Pending,
@@ -1510,7 +1619,7 @@ fn from_config_without_prefetch_produces_usable_catalog() {
     let auth_manager = Arc::new(AuthManager::new(tmp.path(), FuigoComConfig::default()));
     let cfg = config::Config::default();
 
-    let mgr = ModelsManager::from_config(&cfg, None, auth_manager).unwrap();
+    let mgr = ModelsManager::from_config(&cfg, None, auth_manager, None).unwrap();
 
     let cat = mgr.inner.catalog.read();
     let catalog = &cat.models;
@@ -1997,6 +2106,7 @@ fn reload_from_disk_cache_ignores_stale_cache() {
     let auth_method = mgr.inner.fetch_auth.read().cache_auth_method();
     let stale = ModelsCache {
         fetched_at: Utc::now() - ChronoDuration::seconds(3600),
+        list_fetched_at: None,
         fuigo_version: Some(fuigo_version::VERSION.to_string()),
         identity: Some(mgr.cache_identity()),
         auth_method: Some(auth_method),
@@ -2071,6 +2181,7 @@ fn reload_from_disk_cache_ignores_legacy_cache_without_origin() {
     let auth_method = mgr.inner.fetch_auth.read().cache_auth_method();
     let legacy = ModelsCache {
         fetched_at: Utc::now(),
+        list_fetched_at: None,
         fuigo_version: Some(fuigo_version::VERSION.to_string()),
         identity: Some(mgr.cache_identity()),
         auth_method: Some(auth_method),
@@ -2848,6 +2959,7 @@ fn a_cache_without_an_identity_is_a_miss() {
 
     let legacy = ModelsCache {
         fetched_at: Utc::now(),
+        list_fetched_at: None,
         fuigo_version: Some(fuigo_version::VERSION.to_string()),
         identity: None,
         auth_method: Some(auth_method.clone()),
@@ -2896,6 +3008,28 @@ fn models_cache_identity_tracks_the_credential_without_naming_it() {
     }
 }
 
+#[test]
+fn a_delayed_write_keeps_the_newer_catalog_and_its_validator() {
+    let home = tempfile::tempdir().unwrap();
+    let cache = test_cache_manager(home.path());
+    let method = CacheAuthMethod::Session;
+    cache.persist(
+        &make_prefetched(&["new-model"]),
+        Some("new"),
+        "account",
+        method.clone(),
+        "origin",
+    );
+    let mut delayed = cache.load_matching("account", &method, "origin").unwrap();
+    delayed.fetched_at -= ChronoDuration::seconds(1);
+    delayed.models = make_prefetched(&["old-model"]);
+    delayed.etag = Some("old".into());
+    cache.atomic_write(&delayed);
+    let current = cache.load_matching("account", &method, "origin").unwrap();
+    assert!(current.models.contains_key("new-model"));
+    assert_eq!(current.etag.as_deref(), Some("new"));
+}
+
 #[tokio::test]
 async fn ttl_renewal_does_not_resurrect_a_catalog_rewritten_since_its_read() {
     // `renew_ttl` is an unlocked read-modify-write: read, stamp `fetched_at`,
@@ -2942,6 +3076,7 @@ async fn ttl_renewal_does_not_resurrect_a_catalog_rewritten_since_its_read() {
     // second line that has to catch it.
     writer.write_locked(&ModelsCache {
         fetched_at: Utc::now(),
+        list_fetched_at: None,
         fuigo_version: Some(fuigo_version::VERSION.to_string()),
         identity: Some(identity.clone()),
         auth_method: Some(auth_method.clone()),
@@ -2981,6 +3116,7 @@ async fn ttl_renewal_still_stamps_an_untouched_cache() {
 
     let aged = ModelsCache {
         fetched_at: Utc::now() - ChronoDuration::seconds(240),
+        list_fetched_at: None,
         fuigo_version: Some(fuigo_version::VERSION.to_string()),
         identity: Some(identity.clone()),
         auth_method: Some(auth_method.clone()),
@@ -3817,17 +3953,44 @@ async fn revalidate_304(disk_row_added: bool) {
     )
     .cache(ModelsCacheManager::at(cache_path.clone(), CACHE_TTL))
     .build();
-    mgr.fetch_and_apply_inner(true).await;
+    let held = fuigo_config::fs_atomic::lock_config_for_write(&cache_path).unwrap();
+    assert!(mgr.fetch_and_apply_inner(true).await);
     assert!(
         mgr.models().contains_key("r94-a"),
         "the first fetch applies the catalog"
     );
+    assert!(!cache_path.exists());
+    assert!(
+        !mgr.fetch_and_apply_inner(true).await,
+        "reuse the pending list"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    drop(held);
+    tokio::time::timeout(FIRST_CATALOG_BUDGET, async {
+        while !cache_path.exists()
+            || mgr
+                .inner
+                .cache
+                .pending(
+                    &mgr.cache_identity(),
+                    &mgr.inner.fetch_auth.read().cache_auth_method(),
+                    &mgr.cache_origin(),
+                )
+                .is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the deferred write finished");
     let read_cache = || -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap()
     };
     let mut cached = read_cache();
     assert_eq!(cached["etag"], "\"v1\"");
     let stale = Utc::now() - ChronoDuration::hours(1);
+    // Keep the external disk snapshot newer than the one applied from the initial fetch.
+    mgr.inner.catalog.write().fetched_at = Some(stale - ChronoDuration::seconds(1));
     cached["fetched_at"] = serde_json::to_value(stale).unwrap();
     if disk_row_added {
         cached["models"]["r94-c"] = cached["models"]["r94-a"].clone();
@@ -3879,6 +4042,86 @@ async fn revalidate_304(disk_row_added: bool) {
     }
 }
 
+#[tokio::test]
+#[serial]
+async fn a_delayed_etag_cannot_restore_an_older_model_list() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use axum::{Json, Router, http::HeaderMap, routing::get};
+
+    let home = tempfile::TempDir::new().unwrap();
+    let _env = [
+        EnvGuard::set("FUIGO_HOME", home.path()),
+        EnvGuard::set("FUIGO_API_KEY", "fuigo-test-not-a-key"),
+        EnvGuard::unset("FUIGO_CODE_API_KEY"),
+        EnvGuard::set("FUIGO_DISABLE_MODEL_REFRESH", "1"),
+    ];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/v1/models",
+        get(|headers: HeaderMap| async move {
+            assert_eq!(headers["if-none-match"], "\"old\"");
+            (
+                [("etag", "\"new\"")],
+                Json(serde_json::json!({"data": [{"id": "new-model"}]})),
+            )
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = config_from_toml(&format!(
+        "[endpoints]\nmodels_base_url = \"http://{addr}/v1\"\nmodels_list_url = \"http://{addr}/v1/models\"\n"
+    ));
+    let auth = Arc::new(AuthManager::new(home.path(), FuigoComConfig::default()));
+    let mgr = ModelsManager::from_config(&cfg, None, auth, None).unwrap();
+    let identity = mgr.cache_identity();
+    let method = ModelFetchAuth::CustomEndpoint.cache_auth_method();
+    let origin = mgr.cache_origin();
+    mgr.inner.cache.persist(
+        &make_prefetched(&["old-model"]),
+        Some("\"old\""),
+        &identity,
+        method.clone(),
+        &origin,
+    );
+    mgr.reload_from_disk_cache();
+    assert!(mgr.names_model("old-model"));
+
+    let _held = fuigo_config::fs_atomic::lock_config_for_write(&mgr.inner.cache.path).unwrap();
+    let mut reloads = mgr.subscribe_catalog_reload();
+    mgr.refresh_catalog(CatalogRefresh::Revalidate).await;
+    let next_reload = std::time::Duration::from_secs(10);
+    tokio::time::timeout(next_reload, reloads.changed())
+        .await
+        .expect("the revalidation applied")
+        .unwrap();
+    assert!(mgr.names_model("new-model"));
+    mgr.set_current_model_id(acp::ModelId::new("new-model"));
+
+    mgr.refresh_if_new_etag("\"old\"".to_owned()).await;
+    tokio::time::timeout(next_reload, async {
+        while mgr.inner.refresh_in_flight.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the refresh resolved its cached list");
+    assert!(mgr.names_model("new-model"));
+    assert!(!mgr.names_model("old-model"));
+    assert_eq!(mgr.current_model_id().0.as_ref(), "new-model");
+    assert_eq!(mgr.inner.catalog.read().etag.as_deref(), Some("\"new\""));
+
+    let path = &mgr.inner.cache.path;
+    let mut disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    disk["list_fetched_at"] = disk["fetched_at"].clone();
+    disk["fetched_at"] = serde_json::to_value(Utc::now()).unwrap();
+    std::fs::write(path, serde_json::to_vec(&disk).unwrap()).unwrap();
+    mgr.reload_from_disk_cache();
+    assert!(mgr.names_model("new-model"));
+}
+
 /// A `/v1/models` whose full fetches answer `full` in turn (the last repeats) and whose conditional fetch
 /// waits for `gate`, then answers 304 with `stale`: the rows the cache held when that request was sent.
 struct GatedRevalidate {
@@ -3912,9 +4155,87 @@ impl ModelsEndpoint for GatedRevalidate {
         Box::pin(async move {
             sent.notify_one();
             gate.notified().await;
-            ModelsFetchOutcome::NotModified(rows)
+            ModelsFetchOutcome::NotModified(ModelsCache {
+                fetched_at: Utc::now(),
+                list_fetched_at: None,
+                fuigo_version: None,
+                auth_method: None,
+                identity: None,
+                origin: None,
+                etag: None,
+                last_modified: None,
+                models: rows,
+            })
         })
     }
+}
+
+#[tokio::test]
+#[serial]
+async fn a_forced_refresh_publishes_the_hosted_list_while_a_provider_is_waiting() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use axum::{Json, Router, routing::get};
+    use tokio::sync::Notify;
+
+    let home = tempfile::TempDir::new().unwrap();
+    let _home = EnvGuard::set("FUIGO_HOME", home.path());
+    let _key = EnvGuard::set("MODEL_GATEWAY_KEY", "fixture-value");
+    let _switch = EnvGuard::unset("FUIGO_DISABLE_MODEL_REFRESH");
+    let _keys: Vec<EnvGuard> = crate::agent::key_discovery::PROVIDERS
+        .iter()
+        .flat_map(|p| p.env_vars.iter().copied())
+        .map(EnvGuard::unset)
+        .collect();
+    let requested = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = Router::new().route(
+        "/v1/models",
+        get({
+            let (requested, release) = (requested.clone(), release.clone());
+            move || {
+                let (requested, release) = (requested.clone(), release.clone());
+                async move {
+                    requested.notify_one();
+                    release.notified().await;
+                    Json(serde_json::json!({"data": [{"id": "listed"}]}))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = config_from_toml(&format!(
+        "[model_providers.gateway]\nbase_url = \"http://{addr}/v1\"\nenv_key = \"MODEL_GATEWAY_KEY\"\n"
+    ));
+    let mgr = cold_manager(
+        cfg,
+        Arc::new(GatedRevalidate {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            full: vec![vec!["hosted-model"]],
+            stale: Vec::new(),
+            sent: Arc::new(Notify::new()),
+            gate: Arc::new(Notify::new()),
+        }),
+    );
+    let mut reloads = mgr.subscribe_catalog_reload();
+    let (refreshed, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(mgr.refresh_catalog(CatalogRefresh::Force), async {
+            requested.notified().await;
+            while !mgr.names_model("hosted-model") {
+                reloads.changed().await.unwrap();
+            }
+            assert!(!mgr.names_model("gateway/listed"));
+            release.notify_one();
+        })
+    })
+    .await
+    .expect("the hosted list should arrive before the provider answers");
+    assert!(refreshed);
+    assert!(mgr.names_model("gateway/listed"));
+    assert!(mgr.names_model("hosted-model"));
 }
 
 /// A revalidate that validated catalog v1 is answered 304 only after a concurrent `force` installed v2. The
@@ -4082,7 +4403,7 @@ fn a_refused_reload_does_not_change_the_prompt_cache_key_option() {
 
     let home = tempfile::tempdir().unwrap();
     let auth = Arc::new(AuthManager::new(home.path(), FuigoComConfig::default()));
-    ModelsManager::from_config(&with_option, None, auth).unwrap();
+    ModelsManager::from_config(&with_option, None, auth, None).unwrap();
     assert!(chat_prompt_cache_key(), "start");
 }
 

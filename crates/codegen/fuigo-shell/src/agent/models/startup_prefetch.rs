@@ -1,8 +1,6 @@
 //! One shared startup fetch of `/v1/models` and `/v1/settings` per process.
 //! A process global because the begin side (pager) and the commit side
-//! (`bootstrap`) share no owner object. Cache writes land at one policy
-//! re-checked commit point: normally in [`accept_within`], or in the worker as it
-//! finishes when the boot has stopped waiting.
+//! (`bootstrap`) share no owner object. Bootstrap takes the accepted models before persistence.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -35,7 +33,7 @@ struct State {
     // Set when a deadline-missed accept stops waiting; the worker then runs the
     // cache commit itself so a finished fetch's writes still land.
     abandoned: bool,
-    models_write: Option<ModelsCacheWrite>,
+    models_write: Option<Arc<ModelsCacheWrite>>,
     settings_write: Option<SettingsCacheWrite>,
 }
 
@@ -133,7 +131,9 @@ fn begin_inner(auth: impl FnOnce() -> Option<FuigoAuth>) -> bool {
             SettingsPrefetch::Failed => state.settings_attempted = true,
             SettingsPrefetch::Skipped => {}
         }
-        state.models_write = models.into_deferred_write();
+        if let super::ModelsFetchOutcome::Deferred(write) = models {
+            state.models_write = Some(write);
+        }
         state.settings_write = settings_write;
     });
     *inflight = Some(cell);
@@ -272,14 +272,12 @@ pub(crate) enum Accept {
     /// A fetch was consumed. The boot's settings budget is spent even when it
     /// carried no settings: an empty fetch must not trigger a second
     /// pre-first-screen retry sequence (#278686).
-    Consumed(Option<Box<RemoteSettings>>),
+    Consumed(Option<Box<RemoteSettings>>, Option<Arc<ModelsCacheWrite>>),
     /// Nothing usable was in flight; the caller may fetch under current policy.
     Miss,
 }
 
-/// The only commit point: consume the fetch, re-check policy, then persist and yield.
-/// Waits at most `deadline` (the boot's `STARTUP_SETTINGS_WAIT_DEADLINE`): a miss spends the
-/// settings budget and hands the cache commit to the still-running worker.
+/// A deadline miss spends the settings budget and leaves both cache writes to the worker.
 pub(crate) fn accept_within(deadline: Duration) -> (Accept, Option<DegradedStartCause>) {
     // A registry test owns the entry; consuming it here would blank the cell that
     // test is asserting on. See `REGISTRY_OWNER`. A no-op when unowned.
@@ -303,7 +301,7 @@ pub(crate) fn accept_within(deadline: Duration) -> (Accept, Option<DegradedStart
         // degraded start is logged by `record_degraded_start`; a personal offline
         // boot is the expected path, so no unconditional warn here.
         return (
-            Accept::Consumed(None),
+            Accept::Consumed(None, None),
             Some(DegradedStartCause::DeadlineMissed),
         );
     };
@@ -316,7 +314,7 @@ pub(crate) fn accept_within(deadline: Duration) -> (Accept, Option<DegradedStart
     let settings_attempted = state.settings_attempted;
     let models_write = state.models_write.take();
     let settings_write = state.settings_write.take();
-    if !commit_cache_writes(&origin, models_write, settings_write) {
+    if !commit_cache_writes(&origin, None, settings_write) {
         return (Accept::Miss, None);
     }
     let degraded = if settings.is_some() {
@@ -330,7 +328,10 @@ pub(crate) fn accept_within(deadline: Duration) -> (Accept, Option<DegradedStart
         // No fetch ran (e.g. no session auth): a healthy no-auth boot, not degraded.
         None
     };
-    (Accept::Consumed(settings.map(Box::new)), degraded)
+    (
+        Accept::Consumed(settings.map(Box::new), models_write),
+        degraded,
+    )
 }
 
 /// One blocking fetch under the rules of [`begin_before_policy_gate`].
@@ -340,14 +341,11 @@ pub(crate) fn accept_within(deadline: Duration) -> (Accept, Option<DegradedStart
 pub(crate) fn fetch_now_before_policy_gate(
     cfg: &Config,
     deadline: Duration,
-) -> (Option<RemoteSettings>, Option<DegradedStartCause>) {
+) -> (Accept, Option<DegradedStartCause>) {
     if !begin_before_policy_gate(cfg) {
-        return (None, None);
+        return (Accept::Miss, None);
     }
-    match accept_within(deadline) {
-        (Accept::Consumed(settings), degraded) => (settings.map(|s| *s), degraded),
-        (Accept::Miss, _) => (None, None),
-    }
+    accept_within(deadline)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -360,14 +358,14 @@ pub fn clear_for_tests() {
 /// fetch is no longer accepted (writes are dropped).
 fn commit_cache_writes(
     origin: &str,
-    models_write: Option<ModelsCacheWrite>,
+    models_write: Option<Arc<ModelsCacheWrite>>,
     settings_write: Option<SettingsCacheWrite>,
 ) -> bool {
     if !still_accepted(origin) {
         return false;
     }
     if let Some(write) = models_write {
-        write.commit();
+        write.publish();
     }
     if let Some(write) = settings_write {
         write.commit();

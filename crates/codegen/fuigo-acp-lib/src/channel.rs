@@ -36,6 +36,17 @@ where
     T: AcpRequest,
     R: From<AcpArgs<T>> + fmt::Debug,
 {
+    acp_enqueue(request, tx).await
+}
+
+pub fn acp_enqueue<R, T>(
+    request: T,
+    tx: &mpsc::UnboundedSender<R>,
+) -> impl std::future::Future<Output = AcpResult<T::Response>> + use<R, T>
+where
+    T: AcpRequest,
+    R: From<AcpArgs<T>> + fmt::Debug,
+{
     let (response_tx, response_rx) = oneshot::channel();
     let method = request.method_name();
     let args = AcpArgs {
@@ -43,19 +54,21 @@ where
         response_tx,
     };
 
-    tx.send(args.into()).map_err(|_| {
-        acp_channel_failure_error(
-            format!("unable to send '{method}' request, channel closed"),
-            AcpChannelFailure::SendFailed,
-        )
-    })?;
-
-    response_rx.await.map_err(|_| {
-        acp_channel_failure_error(
-            format!("unable to receive '{method}' response, channel closed"),
-            AcpChannelFailure::RecvFailed,
-        )
-    })?
+    let sent = tx.send(args.into()).is_ok();
+    async move {
+        if !sent {
+            return Err(acp_channel_failure_error(
+                format!("unable to send '{method}' request, channel closed"),
+                AcpChannelFailure::SendFailed,
+            ));
+        }
+        response_rx.await.map_err(|_| {
+            acp_channel_failure_error(
+                format!("unable to receive '{method}' response, channel closed"),
+                AcpChannelFailure::RecvFailed,
+            )
+        })?
+    }
 }
 
 #[cfg(test)]

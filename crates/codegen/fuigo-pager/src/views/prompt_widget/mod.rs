@@ -425,18 +425,20 @@ pub(crate) enum Dictation {
     Literal,
     // A typed unknown command still needs confirmation for the combined draft.
     AfterTypedSlash,
+    SendAsText,
 }
 
 impl Dictation {
     pub(crate) fn is_present(self) -> bool {
-        self != Self::None
+        matches!(self, Self::Literal | Self::AfterTypedSlash)
     }
 
     fn from_mark(mark: u8) -> Self {
         match mark {
             0 => Self::None,
             1 => Self::Literal,
-            _ => Self::AfterTypedSlash,
+            2 => Self::AfterTypedSlash,
+            _ => Self::SendAsText,
         }
     }
 }
@@ -531,6 +533,23 @@ impl StashedPrompt {
             chip_elements,
             image_undo_stash: Vec::new(),
         }
+    }
+
+    pub(crate) fn from_prompt_text(
+        text: fuigo_shell::extensions::prompt_meta::PromptText,
+        images: Vec<PastedImage>,
+        chip_elements: Vec<crate::app::agent::ChipElement>,
+    ) -> Self {
+        let dictated = if text.is_dictated() {
+            Dictation::Literal
+        } else if text.is_literal() {
+            Dictation::SendAsText
+        } else {
+            Dictation::None
+        };
+        let mut stash = Self::from_submission(text.text, images, chip_elements);
+        stash.dictated = dictated;
+        stash
     }
 
     /// Clone for freeform prefill while this stash remains the session draft.
@@ -1081,6 +1100,9 @@ impl PromptWidget {
             self.set_text(&text);
         }
         self.set_dictation(stash.dictated);
+        if self.has_submission_mark() {
+            self.slash_close();
+        }
         self.restore_chip_elements(&chip_elements);
         self.set_images(images);
         self.image_counter = self.image_counter.max(image_counter);
@@ -1106,6 +1128,14 @@ impl PromptWidget {
         self.dictation().is_present()
     }
 
+    pub(crate) fn has_submission_mark(&self) -> bool {
+        self.dictation() != Dictation::None
+    }
+
+    pub(crate) fn has_draft(&self) -> bool {
+        !self.text().is_empty() || !self.images.is_empty() || !self.image_undo_stash.is_empty()
+    }
+
     pub(crate) fn dictated_after_typed_slash(&self) -> bool {
         self.dictation() == Dictation::AfterTypedSlash
     }
@@ -1117,7 +1147,7 @@ impl PromptWidget {
             Dictation::None if self.text().trim_start().starts_with('/') => {
                 Dictation::AfterTypedSlash
             }
-            Dictation::None => Dictation::Literal,
+            Dictation::None | Dictation::SendAsText => Dictation::Literal,
             dictated => dictated,
         };
         self.set_text(text);
@@ -1128,10 +1158,11 @@ impl PromptWidget {
         &self,
         text: String,
     ) -> fuigo_shell::extensions::prompt_meta::PromptText {
-        if self.dictated() {
-            fuigo_shell::extensions::prompt_meta::PromptText::dictated(text)
-        } else {
-            text.into()
+        use fuigo_shell::extensions::prompt_meta::PromptText;
+        match self.dictation() {
+            Dictation::None => text.into(),
+            Dictation::Literal | Dictation::AfterTypedSlash => PromptText::dictated(text),
+            Dictation::SendAsText => PromptText::literal(text),
         }
     }
 
@@ -1230,7 +1261,7 @@ impl PromptWidget {
     /// This is the only way to update the slash snapshot: `AgentView` never touches `slash_controller` or `slash_state` directly.
     ///
     pub fn refresh_slash(&mut self, models: &crate::acp::model_state::ModelState) {
-        if self.dictated() {
+        if self.has_submission_mark() {
             self.slash_close();
             return;
         }
@@ -1819,9 +1850,8 @@ impl PromptWidget {
         consumed
     }
 
-    /// A draft is literal only while it still holds dictated text; undo and yank bring the mark back with the text.
     fn drop_mark_if_emptied(&mut self) {
-        if self.dictated() && self.text().trim().is_empty() {
+        if self.has_submission_mark() && self.text().trim().is_empty() {
             self.set_dictation(Dictation::None);
         }
     }

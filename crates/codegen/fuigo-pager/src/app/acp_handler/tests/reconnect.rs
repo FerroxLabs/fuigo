@@ -59,7 +59,10 @@
         assert!(matches!(answer.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
         dispatch(Action::PermissionCancel, &mut app);
         assert!(matches!(answer.try_recv().unwrap().unwrap().outcome, acp::RequestPermissionOutcome::Cancelled));
-        assert_eq!(app.agents[&id].prompt.text(), "continue");
+        let queued = &app.agents[&id].session.pending_prompts;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text.text, "continue");
+        assert!(app.agents[&id].queue.overlay.visible);
     }
 
     #[test]
@@ -542,7 +545,7 @@
     }
 
     #[test]
-    fn late_grace_replay_rebuilds_subagent_row_after_full_reload_finalize() {
+    fn last_replay_update_rebuilds_subagent_row_before_reload_finalizes() {
         let mut app = make_app_with_agent("sess-subagent-late-replay");
         let id = AgentId(0);
         let _ = handle(
@@ -563,7 +566,6 @@
             ),
             &mut app,
         ));
-        assert!(app.agents.get_mut(&id).unwrap().finish_session_reload(1, true));
 
         let replay = subagent_ext_replay(
             "sess-subagent-late-replay",
@@ -574,7 +576,8 @@
             .unwrap(),
             "sess-subagent-late-replay-2",
         );
-        assert!(handle_ext_notification(&replay, &mut app));
+        handle_ext_notification(&replay, &mut app);
+        assert!(app.agents.get_mut(&id).unwrap().finish_session_reload(1, true));
 
         let agent = &app.agents[&id];
         assert_eq!(agent.scrollback.len(), 2);
@@ -582,7 +585,7 @@
         assert!(
             info.scrollback_entry_id
                 .is_some_and(|entry_id| agent.scrollback.get_by_id(entry_id).is_some()),
-            "late-grace replay must rebuild a subagent row discarded with the stash"
+            "the replayed spawn must survive the reload"
         );
     }
 

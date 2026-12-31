@@ -109,6 +109,11 @@ fn retry_vetoes_mirror_sampler_classifier() {
         !transient_retry_eligible(&overflow),
         "5xx-wrapped context overflow must stay terminal"
     );
+    for code in ["context_length_exceeded", "model_unavailable"] {
+        let mut error = error_of_kind(K::Api, Some(503));
+        error.error_code = Some(fuigo_sampling_types::ApiErrorCode::parse(code));
+        assert!(!transient_retry_eligible(&error), "{code}");
+    }
 }
 
 /// A Flux 503 with a few-attempt code already spent its attempts in the sampler; the turn does not resubmit it.
@@ -480,6 +485,19 @@ async fn sends_already_made_count_against_the_one_send_budget() {
             assert!(
                 spent.is_err(),
                 "three sends under a cap of three leave no resubmit"
+            );
+            let spent_by_sampler = actor
+                .handle_sampling_failure(
+                    error_of_kind(fuigo_sampler::SamplingErrorKind::Api, Some(503)),
+                    3,
+                    capped(0),
+                    false,
+                    crate::session::acp_session::TurnParkState::Fresh,
+                )
+                .await;
+            assert!(
+                spent_by_sampler.is_err(),
+                "the sampler spent all three sends"
             );
             match actor
                 .handle_sampling_failure(

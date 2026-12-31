@@ -240,6 +240,8 @@ pub enum ClientMode {
     Stdio,
 }
 
+pub const PAGER_REPLAY_META: &str = "fuigo/pagerReplay";
+
 pub const LEADER_PROTOCOL_VERSION: u32 = 1;
 
 /// Client capabilities reported during registration.
