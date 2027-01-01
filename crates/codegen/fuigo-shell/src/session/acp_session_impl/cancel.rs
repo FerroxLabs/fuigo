@@ -341,7 +341,7 @@ impl SessionActor {
                     self.finish_screen(true).await;
                     self.abort_turn_task(&task, turn_epoch, false);
                     // Before anything is awaited: the next turn may start and use the slot
-                    self.record_cut_request();
+                    self.record_cut_request(None);
                     self.cancel_active_sampling_requests();
                 }
                 if let Some(gate) = &self.tool_context.task_wake_suppressed {
@@ -823,7 +823,7 @@ impl SessionActor {
 
         // The stopped turn can no longer record its own request
         if tore_down_task {
-            self.record_cut_request();
+            self.record_cut_request(None);
         }
         // No multi-second drain here (the actor loop would block RecordSubagentUsage)
         // Uses the same `UsageDrainOutcome` policy as freeze, via `finalize_usage_from_outcome`

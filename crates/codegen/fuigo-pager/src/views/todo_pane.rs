@@ -328,6 +328,15 @@ impl TodoPane {
         }
     }
 
+    pub(crate) fn prepare_reader(&mut self, height: u16) {
+        self.rebuild_entries();
+        self.list_state.prepare_layout(&self.entries, 80, height);
+    }
+
+    pub(crate) fn reader_row(&self) -> (&str, usize, usize) {
+        self.list_state.reader_row(&self.entries)
+    }
+
     // -- Input handling ------------------------------------------------------
 
     /// Handle a key event when the todo pane is focused.

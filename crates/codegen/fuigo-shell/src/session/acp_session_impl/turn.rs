@@ -20,6 +20,26 @@ const STRUCTURED_OUTPUT_MAX_RETRIES: u32 = 3;
 /// dispose. The child completion path's bounded parent awaits are sized to
 /// fit inside this (compile-time asserted at `PARENT_ACK_TIMEOUT`).
 pub(crate) const SUBAGENT_USAGE_DRAIN: std::time::Duration = std::time::Duration::from_secs(120);
+#[derive(Default)]
+struct ModelStep {
+    output: Arc<OutputRetries>,
+    first_send_at: Option<tokio::time::Instant>,
+    send_cap: Option<u32>,
+}
+
+impl ModelStep {
+    fn next(&mut self) {
+        StepSends::next_step();
+        self.output = Arc::default();
+        self.first_send_at = None;
+    }
+
+    fn can_recover(&self) -> bool {
+        StepSends::can_resend(&self.output)
+            && self.send_cap.is_none_or(|cap| self.output.sends() < cap)
+    }
+}
+
 /// What a `StructuredOutput` tool call means for the turn (see
 /// `handle_structured_output_tool_call`).
 enum StructuredOutputStep {
@@ -2763,7 +2783,7 @@ impl SessionActor {
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let mut output_retries = Arc::default();
+        let mut step = ModelStep::default();
         // Release the agent borrow before inference can rebuild it.
         let recovery = self
             .agent
@@ -2782,7 +2802,7 @@ impl SessionActor {
                     artifact_tracker.as_ref(),
                     json_schema,
                     &mut *salvage,
-                    &mut output_retries,
+                    &mut step,
                 )
                 .await;
         };
@@ -2793,7 +2813,7 @@ impl SessionActor {
                 artifact_tracker.as_ref(),
                 json_schema.clone(),
                 &mut *salvage,
-                &mut output_retries,
+                &mut step,
             )
             .await;
         let mut attempt = 0u32;
@@ -2828,7 +2848,7 @@ impl SessionActor {
                 }
                 _ => {}
             }
-            if !StepSends::can_resend(&output_retries) {
+            if !step.can_recover() {
                 return result;
             }
             attempt += 1;
@@ -2853,6 +2873,13 @@ impl SessionActor {
                 recovery.max_delay_ms,
             );
             let delay = std::time::Duration::from_millis(delay_ms);
+            if !self.unaccepted_output.request_had_output()
+                && step.first_send_at.is_some_and(|first| {
+                    first.elapsed() + delay > fuigo_sampler::retry::RESEND_WINDOW
+                })
+            {
+                return result;
+            }
             tracing::warn!(
                 "Auto-recovery attempt {}/{} for session {}: {error_desc}. Retrying in {}ms",
                 attempt,
@@ -2900,7 +2927,7 @@ impl SessionActor {
                     artifact_tracker.as_ref(),
                     None,
                     &mut *salvage,
-                    &mut output_retries,
+                    &mut step,
                 )
                 .await;
         }
@@ -3277,7 +3304,7 @@ impl SessionActor {
         artifact_tracker: Option<&crate::upload::manifest::ArtifactTracker>,
         json_schema: Option<serde_json::Value>,
         salvage: &mut super::length_salvage::LengthSalvage,
-        output_retries: &mut Arc<OutputRetries>,
+        step: &mut ModelStep,
     ) -> Result<TurnOutcome, acp::Error> {
         let execution = crate::session::execution_state::Execution::for_prompt(
             &self.session_info.id.to_string(),
@@ -3386,15 +3413,16 @@ impl SessionActor {
         let mut transient_retry_attempts: u32 = 0;
         // The sampler's own budget, resolved as it does. A configured zero turns the sampler's resends off and leaves the
         // turn loop's own resubmits (3 per step) as the only repeats, so it sets no cap here
-        let send_cap = match sampling_config
-            .as_ref()
-            .and_then(|config| config.max_retries)
-        {
-            Some(0) => u32::MAX,
-            configured => fuigo_sampler::resolve_max_retries(configured),
-        };
-        let mut model_call_sends: u32 = 0;
-        let mut call_first_send_at: Option<tokio::time::Instant> = None;
+        let send_cap = *step.send_cap.get_or_insert_with(|| {
+            let configured = sampling_config
+                .as_ref()
+                .and_then(|config| config.max_retries)
+                .unwrap_or(self.max_retries);
+            match configured {
+                0 => u32::MAX,
+                cap => fuigo_sampler::resolve_max_retries(Some(cap)),
+            }
+        });
         let transient_retry_enabled =
             self.transient_retry_enabled && !self.attach_non_interactive.get();
         let mut turn_span_totals = TurnSpanTotals::default();
@@ -4048,11 +4076,13 @@ impl SessionActor {
                         prompt_attempts: self.transient_retries_prompt_total.get(),
                         episode_start: self.transient_episode_start.get(),
                         enabled: transient_retry_enabled,
-                        sends_used: model_call_sends,
-                        output_retries: Arc::clone(output_retries),
+                        sends_used: step.output.sends(),
+                        output_retries: Arc::clone(&step.output),
                         send_cap,
                         first_send_at: Some(
-                            *call_first_send_at.get_or_insert_with(tokio::time::Instant::now),
+                            *step
+                                .first_send_at
+                                .get_or_insert_with(tokio::time::Instant::now),
                         ),
                     },
                     salvage.awaiting_continuation(),
@@ -4061,6 +4091,7 @@ impl SessionActor {
                 .await
             {
                 Ok(SamplerTurnOutcome::Response(mut r, latency)) => {
+                    step.output.note_sends(latency.attempts);
                     if self.is_hook_agent() {
                         if let Some(assistant) = r.assistant_mut()
                             && let std::borrow::Cow::Owned(text) =
@@ -4103,7 +4134,7 @@ impl SessionActor {
                             Err(stop) => return Ok(stop),
                             Ok(false) => {}
                             Ok(true) => {
-                                StepSends::next_step();
+                                step.next();
                                 salvage.round_boundary();
                                 tracing::info!(
                                     "Drained interjection(s) after an empty continuation; continuing"
@@ -4144,13 +4175,12 @@ impl SessionActor {
                     kind,
                     status_code,
                     upstream,
-                    sends,
                     delay,
+                    ..
                 }) => {
-                    model_call_sends = sends;
                     // A reply that showed output was no wait: the next request has its own window.
                     if self.unaccepted_output.request_had_output() {
-                        call_first_send_at = None;
+                        step.first_send_at = None;
                     }
                     // A server error closes the charged incident but proves nothing about a missing credential:
                     // keep the park so the next credential-less 401 re-parks without a fresh recovery dispatch
@@ -4166,7 +4196,7 @@ impl SessionActor {
                     }
                     let mut display_max =
                         transient_display_ceiling(transient_retry_attempts, prompt_total);
-                    if let Some(left) = output_retries.remaining() {
+                    if let Some(left) = step.output.remaining() {
                         display_max = display_max.min(transient_retry_attempts + left - 1);
                     }
                     fuigo_telemetry::unified_log::warn(
@@ -4206,14 +4236,13 @@ impl SessionActor {
                 Ok(SamplerTurnOutcome::CompactAndResubmit) => {
                     auth_retry_schedule.reset_on_success();
                     transient_retry_attempts = 0;
-                    // Compaction restarts the legacy retry policy within the same step.
-                    model_call_sends = 0;
-                    call_first_send_at = None;
+                    // The time a summary takes is not the provider's.
+                    step.first_send_at = None;
                     continue;
                 }
                 Ok(SamplerTurnOutcome::RefreshAuthAndResubmit { credential, store }) => {
                     // The wait for a sign-in is not the provider's: the resend window starts again.
-                    call_first_send_at = None;
+                    step.first_send_at = None;
                     if auth_retry_schedule.reset_if_incident_spans_suspend() {
                         tracing::info!("auth 401 retry: incident spanned a suspend; budget reset");
                         fuigo_telemetry::unified_log::info(
@@ -4405,14 +4434,6 @@ impl SessionActor {
                     "tokens_per_sec": tokens_per_sec,
                 })),
             );
-            if let Some(usage) = response.usage.as_ref() {
-                self.chat_state_handle.record_token_usage(
-                    latency
-                        .last_attempt_total_tokens
-                        .unwrap_or(u64::from(usage.total_tokens)),
-                );
-                self.send_available_commands_update().await;
-            }
             turn_span_totals.record(&tracing::Span::current(), &response);
             let _ = self.compaction.auto_compact_suppressed.compare_exchange(
                 crate::session::compaction_config::SUPPRESS_UNTIL_SUCCESS,
@@ -4454,6 +4475,10 @@ impl SessionActor {
             );
             self.chat_state_handle
                 .record_last_attempt_usage(latency.last_attempt_usage.clone());
+            let usage_reported = latency.last_attempt_total_tokens.is_some();
+            if usage_reported {
+                self.send_available_commands_update().await;
+            }
             // A resend may have lost its images or gained a nudge, so the estimate is not of what was counted
             if let (Some(model), Some(usage), 1) =
                 (sent_model, &latency.last_attempt_usage, latency.attempts)
@@ -4462,7 +4487,10 @@ impl SessionActor {
                 let density = &self.compaction.density;
                 density.replace(Some((model, sent_estimate, counted)));
             }
-            let response_completed = self.response_completed_update(&response);
+            let response_completed = self.response_completed_update(
+                &response,
+                sampling_cfg.as_ref().map(|cfg| &cfg.api_backend),
+            );
             if let Some(mut pt) = prompt_timing.take() {
                 pt.record_stream_latency(
                     latency.time_to_first_token_ms,
@@ -4553,7 +4581,7 @@ impl SessionActor {
                 ));
             }
             let over_cap = self.media_gen_over_cap(&tool_calls);
-            if StepSends::can_resend(output_retries)
+            if step.can_recover()
                 && response.stop_reason != Some(fuigo_sampling_types::StopReason::ContentFilter)
                 && fuigo_tools::media_gen_limits::should_resample_egregious(
                     &over_cap,
@@ -4597,7 +4625,6 @@ impl SessionActor {
                 ))
                 .await;
                 self.push_system_reminder(&reminder);
-                model_call_sends = latency.attempts;
                 continue;
             }
             metrics_drop_guard.record_model_response(tool_calls.len());
@@ -4644,12 +4671,8 @@ impl SessionActor {
                 }
                 LengthSalvageAction::NotSalvage => {}
             }
-            let usage_reported = response.usage.is_some();
             self.record_response_items(response.items, usage_reported)
                 .await;
-            *output_retries = Arc::default();
-            model_call_sends = 0;
-            call_first_send_at = None;
             self.unaccepted_output.accept();
             if let Some(text) = fallback_text {
                 tracing::warn!(
@@ -4713,7 +4736,7 @@ impl SessionActor {
                 && cut_call.is_none()
                 && schema_complete_at_cap.is_none()
             {
-                match salvage.on_length_stop() {
+                match salvage.on_length_stop(step.can_recover()) {
                     super::length_salvage::SalvageStep::Continue { inject_reminder } => {
                         if inject_reminder {
                             let tag = self.reminder_wrapper_tag();
@@ -4772,17 +4795,17 @@ impl SessionActor {
                     true,
                 )
                 .await?;
-                if tool_calls.is_empty() && !turn_refused && StepSends::exhausted() {
+                if tool_calls.is_empty() && !turn_refused && !step.can_recover() {
                     self.tool_context.fail_task_output_usage_closed();
                     return Err(self.fail_turn_length_salvage_exhausted().await);
                 }
             }
-            if tool_calls.is_empty() && (cut_call.is_none() || StepSends::exhausted()) {
+            if tool_calls.is_empty() && (cut_call.is_none() || !step.can_recover()) {
                 if !finalize_response
                     && !schema_ok
                     && !turn_refused
                     && !salvage.is_truncated()
-                    && !StepSends::exhausted()
+                    && step.can_recover()
                     && let Some(gate_cfg) = self.todo_gate_policy()
                 {
                     let collected = self.collect_todo_gate_input(req_id).await;
@@ -4840,7 +4863,7 @@ impl SessionActor {
                     Err(stop) => return Ok(stop),
                     Ok(false) => {}
                     Ok(true) => {
-                        StepSends::next_step();
+                        step.next();
                         salvage.round_boundary();
                         tracing::info!(
                             "Drained interjection(s) before turn completion; continuing"
@@ -4860,7 +4883,7 @@ impl SessionActor {
                     Err(stop) => return Ok(stop),
                     Ok(false) => {}
                     Ok(true) => {
-                        StepSends::next_step();
+                        step.next();
                         salvage.round_boundary();
                         tracing::info!(
                             "Drained late interjection(s) during turn-end bookkeeping; continuing"
@@ -4900,7 +4923,7 @@ impl SessionActor {
                 });
             }
             if !tool_calls.is_empty() {
-                StepSends::next_step();
+                step.next();
             }
             salvage.step_boundary();
             if finalize_response && tool_calls.is_empty() {

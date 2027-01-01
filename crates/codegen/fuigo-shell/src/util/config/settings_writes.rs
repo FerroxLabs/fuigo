@@ -406,7 +406,7 @@ pub async fn set_cancel_subagents_on_turn_cancel(value: String) -> Result<()> {
     .await
 }
 
-/// Persist `[ui].screen_mode` (`fullscreen` | `minimal`). Empty clears the key.
+/// Persist `[ui].screen_mode` (`fullscreen` | `minimal` | `reader`). Empty clears the key.
 pub async fn set_screen_mode(value: String) -> Result<()> {
     update_config(|cfg| {
         cfg.ui.screen_mode = if value.is_empty() {

@@ -1304,13 +1304,14 @@ fn make_test_handle(
     client_id: Option<&str>,
 ) -> crate::session::SessionHandle {
     crate::agent::folder_trust::install_project_agent_trust();
+    let cwd = crate::test_support::abs_tmp();
     let (cmd_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
     let (hunk_event_tx, _hunk_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let hunk_cancel = tokio_util::sync::CancellationToken::new();
     let hunk_tracker_handle = fuigo_hunk_tracker::HunkTrackerActor::spawn(
         "test".to_string(),
-        std::path::PathBuf::from("/tmp"),
+        cwd.clone(),
         hunk_event_tx,
         fuigo_hunk_tracker::TrackingMode::AllDirty,
         hunk_cancel,
@@ -1325,7 +1326,7 @@ fn make_test_handle(
         )),
         info: crate::session::info::Info {
             id: acp::SessionId::new("test"),
-            cwd: "/tmp".to_string(),
+            cwd: fuigo_paths::path_key(&cwd),
         },
         max_turns: None,
         resolved_tool_overrides: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -1344,9 +1345,9 @@ fn make_test_handle(
         upload_queue: Arc::new(OnceLock::new()),
         upload_failures_since_success: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tool_context: crate::tools::ToolContext::new_local_context(
-            fuigo_paths::AbsPathBuf::new(crate::test_support::abs_tmp()).unwrap(),
+            fuigo_paths::AbsPathBuf::new(cwd.clone()).unwrap(),
             std::sync::Arc::new(fuigo_workspace::file_system::LocalFs::new(
-                std::path::PathBuf::from("/tmp"),
+                cwd.clone(),
             )),
             std::sync::Arc::new(crate::terminal::LocalTerminalRunner),
         ),
@@ -1366,7 +1367,7 @@ fn make_test_handle(
         ask_user_question_enabled: true,
         non_interactive: false,
         plan_mode: std::sync::Arc::new(parking_lot::Mutex::new(
-            crate::session::plan_mode::PlanModeTracker::new(std::path::PathBuf::from("/tmp")),
+            crate::session::plan_mode::PlanModeTracker::new(cwd),
         )),
         current_prompt_mode: std::sync::Arc::new(parking_lot::Mutex::new(
             crate::session::plan_mode::PromptMode::Agent,
@@ -5312,10 +5313,7 @@ fn make_live_session_handle(
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut handle = make_test_handle("test-model", false, Some("fuigo-tui"));
     handle.cmd_tx = cmd_tx.clone();
-    handle.info = crate::session::info::Info {
-        id: sid.clone(),
-        cwd: "/tmp".to_string(),
-    };
+    handle.info.id = sid.clone();
     if let Some(pid) = running_prompt {
         *handle.current_prompt_id.lock().unwrap() = Some(pid.to_string());
     }
@@ -7314,6 +7312,228 @@ fn interactive_trust_prompt_grant_reloads_project_mcp() {
         );
     });
 }
+#[test]
+#[allow(clippy::disallowed_methods, reason = "temporary home and repositories for the session fixture")]
+fn folder_trust_reload_keeps_pending_mcp_connections() {
+    use crate::extensions::mcp::mcp_methods::SERVERS_UPDATED;
+    use crate::session::acp_session::mcp::cache_init_tests::Fixture;
+    use acp::Agent as _;
+    use fuigo_acp_lib::AcpClientMessage;
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    const CHILD: &str = "FUIGO_MCP_RELOAD_FIXTURE";
+    const WAIT: Duration = Duration::from_secs(30);
+    let Some(home) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1)
+            .enable_all().build().unwrap();
+        let model = runtime.block_on(fuigo_test_support::MockInferenceServer::start()).unwrap();
+        let output = fuigo_test_support::env::child_command()
+            .args(["--exact", "agent::mvp_agent::tests::folder_trust_reload_keeps_pending_mcp_connections", "--nocapture"])
+            .current_dir(home.path())
+            .env(CHILD, home.path())
+            .env("FUIGO_HOME", home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env(fuigo_version::TEST_VERSION_ENV, "0.0-sim")
+            .env("FUIGO_CLI_CHAT_PROXY_BASE_URL", model.url())
+            .env("FUIGO_API_BASE_URL", model.url())
+            .env("FUIGO_API_KEY", "fixture")
+            .env("FUIGO_TELEMETRY_ENABLED", "false")
+            .env("FUIGO_FEEDBACK_ENABLED", "false")
+            .env("FUIGO_TRACE_UPLOAD", "false")
+            .env_remove("FUIGO_FOLDER_TRUST")
+            .env_remove("FUIGO_MODELS_BASE_URL")
+            .env_remove("FUIGO_MODELS_LIST_URL")
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(home.path().join("finished").is_file());
+        return;
+    };
+
+    async fn incarnation(handle: &crate::session::SessionHandle, server: &str) -> String {
+        let result = tokio::time::timeout(WAIT, handle.call_mcp_tool(
+            server.to_owned(), None, "incarnation".to_owned(), json!({}),
+        )).await.unwrap().unwrap();
+        result.content[0].text.clone()
+    }
+
+    fuigo_extra_ca::ensure_default_crypto_provider();
+    std::fs::write(home.join("config.toml"), "[plugins]\nenabled = [\"addition\"]\n").unwrap();
+    run_local_for_bridge_test(|| async {
+        for (folder_server, plugin_server, hold_lists) in [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let repo = tempfile::tempdir_in(&home).unwrap();
+            git2::Repository::init(repo.path()).unwrap();
+            let tools = || json!([{"name":"incarnation","inputSchema":{"type":"object"}}]);
+            let mut peers = Vec::new();
+            let mut held_lists = Vec::new();
+            let mut configs = Vec::new();
+            for name in ["agents", "browser", "memory"] {
+                let peer = Fixture::new(tools(), !hold_lists && name == "memory");
+                if hold_lists {
+                    held_lists.push(peer.hold_list());
+                }
+                let url = peer.serve().await;
+                configs.push(acp::McpServer::Http(acp::McpServerHttp::new(name, url)));
+                peers.push((name, peer));
+            }
+            if folder_server || plugin_server {
+                let peer = Fixture::new(tools(), false);
+                let entry = json!({"type":"http","url":peer.serve().await});
+                if folder_server {
+                    std::fs::write(repo.path().join(".mcp.json"), json!({"mcpServers":{"addition":entry}}).to_string()).unwrap();
+                    let servers = crate::util::config::load_mcp_json_servers(repo.path());
+                    let stamp = crate::util::config::mcp_approvals::read_stamp(&servers[0]).unwrap();
+                    crate::util::config::mcp_approvals::approve_mcp_definition(&stamp.key, &stamp.digest).unwrap();
+                } else {
+                    let dir = repo.path().join(".fuigo/plugins/addition");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let plugin = json!({"name":"addition","version":"0.1.0","mcpServers":{"addition":entry}});
+                    std::fs::write(dir.join("plugin.json"), plugin.to_string()).unwrap();
+                }
+                peers.push(("addition", peer));
+            }
+
+            let cfg = crate::agent::config::Config::default();
+            let (gateway, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (trust_tx, mut trust_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (frames_tx, mut frames) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+            let pump = tokio::task::spawn_local(async move {
+                while let Some(message) = rx.recv().await {
+                    match message {
+                        AcpClientMessage::ExtMethod(args) if args.request.method.as_ref() == "fuigo/folder_trust/request" => {
+                            let _ = trust_tx.send(args.response_tx);
+                        }
+                        AcpClientMessage::ExtNotification(args) => {
+                            let method = args.request.method.to_string();
+                            if matches!(method.as_str(), SERVERS_UPDATED | "fuigo/mcp_initialized") {
+                                let _ = frames_tx.send((method, serde_json::from_str(args.request.params.get()).unwrap()));
+                            }
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        AcpClientMessage::SessionNotification(args) => {
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let agent = MvpAgent::new(GatewaySender::new(gateway), &cfg, Arc::new(cfg.create_auth_manager()), None).unwrap();
+            agent.initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+                .client_capabilities(acp::ClientCapabilities::new()
+                    .meta(json!({"fuigo/folderTrust":{"v2":true}}).as_object().unwrap().clone()))
+                .meta(json!({"startupHints":{"skipGitStatus":true,"skipProjectLayout":true}})
+                    .as_object().unwrap().clone())
+            ).await.unwrap();
+            let (method, _) = tokio::time::timeout(WAIT, frames.recv()).await.unwrap().unwrap();
+            assert_eq!(method, SERVERS_UPDATED);
+            let session = tokio::time::timeout(WAIT, agent.new_session(
+                acp::NewSessionRequest::new(repo.path().to_path_buf()).mcp_servers(configs),
+            )).await.unwrap().unwrap();
+            let handle = agent.resident_handle(&session.session_id).unwrap();
+            let reply = tokio::time::timeout(WAIT, trust_rx.recv()).await.unwrap().unwrap();
+
+            for (_, peer) in &peers[..3] {
+                peer.await_start().await;
+            }
+            let mut release_lists = Vec::new();
+            for (entered, release) in held_lists {
+                tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+                release_lists.push(release);
+            }
+            let initial_ids = peers[..3].iter().map(|(_, peer)| {
+                let ids = peer.incarnations();
+                assert_eq!(ids.len(), 1);
+                ids[0].clone()
+            }).collect::<Vec<_>>();
+            if !hold_lists {
+                for ((name, _), id) in peers[..2].iter().zip(&initial_ids) {
+                    assert_eq!(&incarnation(&handle, name).await, id);
+                }
+            }
+            let before = handle.get_mcp_status().await;
+            assert_eq!(before.configs.len(), 3);
+            assert!(!before.is_resolved);
+            if let Some((_, added)) = peers.get(3) {
+                assert_eq!(added.starts(), 0);
+            }
+
+            let response = acp::ExtResponse::new(Arc::from(serde_json::value::to_raw_value(
+                &json!({"outcome":"trust","scope":"configAndCommands"}),
+            ).unwrap()));
+            reply.send(Ok(response)).unwrap();
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    let (method, _) = frames.recv().await.unwrap();
+                    assert_ne!(method, "fuigo/mcp_initialized", "a list is still held");
+                    if method == SERVERS_UPDATED {
+                        break;
+                    }
+                }
+            }).await.unwrap();
+            if let Some((_, added)) = peers.get(3) {
+                added.await_start().await;
+            }
+            let processed = handle.get_mcp_status().await;
+            assert_eq!(processed.configs.len(), peers.len());
+            assert!(!processed.is_resolved);
+            assert!(!std::iter::from_fn(|| frames.try_recv().ok()).any(|(method, _)| method == "fuigo/mcp_initialized"));
+            if hold_lists {
+                for release in release_lists {
+                    release.send(true).unwrap();
+                }
+            } else {
+                peers[2].1.release();
+            }
+
+            let replies = if plugin_server { 3 } else { 2 };
+            for _ in 0..replies {
+                let params = tokio::time::timeout(WAIT, async {
+                    loop {
+                        let (method, params) = frames.recv().await.unwrap();
+                        if method == "fuigo/mcp_initialized" {
+                            break params;
+                        }
+                    }
+                }).await.unwrap();
+                assert_eq!(params["sessionId"].as_str(), Some(session.session_id.0.as_ref()));
+                assert_eq!(params["mcpToolCount"], peers.len());
+            }
+            for ((name, _), id) in peers[..3].iter().zip(initial_ids) {
+                assert_eq!(incarnation(&handle, name).await, id);
+            }
+            if let Some((name, peer)) = peers.get(3) {
+                assert_eq!(incarnation(&handle, name).await, peer.incarnations()[0]);
+            }
+            for (_, peer) in &peers {
+                assert_eq!(peer.starts(), 1);
+                assert_eq!(peer.exits(), 0);
+            }
+            assert!(handle.get_mcp_status().await.is_resolved);
+            assert!(tokio::time::timeout(Duration::from_millis(150), async {
+                while let Some((method, _)) = frames.recv().await {
+                    if method == "fuigo/mcp_initialized" {
+                        return;
+                    }
+                }
+            }).await.is_err(), "unexpected list completion");
+            pump.abort();
+        }
+    });
+    std::fs::write(home.join("finished"), "").unwrap();
+}
+
 #[test]
 #[serial_test::serial]
 fn interactive_trust_prompt_reject_keeps_gated() {
@@ -9385,7 +9605,7 @@ async fn set_session_model_runs_pre_model_switch_first_and_a_refusal_stops_it() 
             _ => panic!("expected the harness compatibility check"),
         }
         match rx.recv().await.unwrap() {
-            crate::session::SessionCommand::PreModelSwitch { switch, responds_to } => {
+            crate::session::SessionCommand::PreModelSwitch { switch, responds_to, .. } => {
                 assert_eq!(switch.from_model, "test-model");
                 assert_eq!(switch.to_model, "hooked-model");
                 match switch.origin {
@@ -9451,7 +9671,7 @@ async fn switch_hooks_see_the_catalog_key_not_the_routing_slug() {
             _ => panic!("expected the harness compatibility check"),
         }
         match rx.recv().await.unwrap() {
-            crate::session::SessionCommand::PreModelSwitch { switch, responds_to } => {
+            crate::session::SessionCommand::PreModelSwitch { switch, responds_to, .. } => {
                 assert_eq!(switch.from_model, "test-model");
                 assert_eq!(switch.to_model, "claude-opus");
                 assert_eq!(switch.requested_model, "claude-opus");
@@ -10627,7 +10847,7 @@ fn spawn_accepting_switch_actor(
                 C::GetActiveAgent { responds_to } => {
                     let _ = responds_to.send(None);
                 }
-                C::PreModelSwitch { switch, responds_to } => {
+                C::PreModelSwitch { switch, responds_to, .. } => {
                     let auto = matches!(switch.origin, crate::session::ModelSwitchOrigin::Auto);
                     let _ = pre_tx.send((switch.to_model.clone(), auto));
                     let _ = responds_to.send(Ok(()));
@@ -10989,7 +11209,7 @@ async fn r101_user_switch_during_the_auto_hook_neither_blocks_nor_notifies() {
                         C::GetActiveAgent { responds_to } => {
                             let _ = responds_to.send(None);
                         }
-                        C::PreModelSwitch { switch, responds_to } => {
+                        C::PreModelSwitch { switch, responds_to, .. } => {
                             if matches!(switch.origin, crate::session::ModelSwitchOrigin::Auto) {
                                 let _ = held_tx.send(responds_to);
                             } else {
@@ -11061,7 +11281,7 @@ async fn r104_the_pin_is_rechecked_after_the_auto_hook() {
                         C::GetActiveAgent { responds_to } => {
                             let _ = responds_to.send(None);
                         }
-                        C::PreModelSwitch { switch, responds_to } => {
+                        C::PreModelSwitch { switch, responds_to, .. } => {
                             if matches!(switch.origin, crate::session::ModelSwitchOrigin::Auto) {
                                 let _ = held_tx.send(responds_to);
                             } else {
@@ -11249,6 +11469,177 @@ async fn failed_pinned_restore_keeps_the_block_on_retry() {
     }).await;
 }
 
+/// Connecting also sends a session its skills, commands and notices, at any time; these tests follow the switch only.
+fn is_switch_command(command: &crate::session::SessionCommand) -> bool {
+    use crate::session::SessionCommand as C;
+    matches!(command, C::GetActiveAgent { .. } | C::PreModelSwitch { .. } | C::SetSessionModel { .. } | C::Cancel(_))
+}
+
+async fn next_switch_command(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::session::SessionCommand>,
+) -> Option<crate::session::SessionCommand> {
+    loop {
+        let command = rx.recv().await?;
+        if is_switch_command(&command) {
+            return Some(command);
+        }
+    }
+}
+
+fn no_switch_command(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::session::SessionCommand>) -> bool {
+    std::iter::from_fn(|| rx.try_recv().ok()).all(|command| !is_switch_command(&command))
+}
+
+fn switch_summary_initialize(capability: Option<serde_json::Value>) -> acp::InitializeRequest {
+    let mut meta = acp::Meta::new();
+    if let Some(capability) = capability {
+        meta.insert("fuigo/modelSwitchSummary".to_string(), capability);
+    }
+    acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+        .client_capabilities(acp::ClientCapabilities::new().meta(meta))
+}
+
+#[tokio::test]
+async fn plain_stop_during_the_model_hook_requires_boolean_opt_in() {
+    use crate::agent::credential_scrub::ScrubSentCredentials;
+    use crate::session::SessionCommand as C;
+    use acp::Agent as _;
+    use serde_json::json;
+
+    tokio::task::LocalSet::new().run_until(async {
+        for (capability, opted_in) in [(Some(json!(true)), true), (Some(json!(false)), false),
+            (Some(json!("true")), false), (None, false)]
+        {
+            let (agent, sid, mut rx) = switch_hooks_agent("model-stop", "test-model", None);
+            let agent = ScrubSentCredentials::new(agent);
+            agent.initialize(switch_summary_initialize(capability)).await.unwrap();
+            let set = agent.set_session_model(set_model_request(&sid, "claude-opus"));
+            let actor = async {
+                let Some(C::GetActiveAgent { responds_to }) = next_switch_command(&mut rx).await else {
+                    panic!("expected harness compatibility check");
+                };
+                responds_to.send(None).unwrap();
+                let Some(C::PreModelSwitch { responds_to, .. }) = next_switch_command(&mut rx).await else {
+                    panic!("expected model hook");
+                };
+                agent.cancel(acp::CancelNotification::new(sid.clone())).await.unwrap();
+                if opted_in {
+                    let mut hook = responds_to;
+                    hook.closed().await;
+                    assert!(no_switch_command(&mut rx), "Stop should end the switch without stopping a prompt");
+                } else {
+                    assert!(matches!(next_switch_command(&mut rx).await, Some(C::Cancel(_))));
+                    responds_to.send(Ok(())).unwrap();
+                    let Some(C::SetSessionModel { sampling_config, responds_to, .. }) = next_switch_command(&mut rx).await else {
+                        panic!("expected model installation");
+                    };
+                    responds_to.send(Ok(acp::ModelId::new(sampling_config.model))).unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(set, actor)
+            }).await.expect("Stop and model choice should settle");
+            if opted_in {
+                let error = result.expect_err("the held choice was cancelled");
+                assert_eq!(error.code, acp::Error::request_cancelled().code);
+                assert_eq!(error.data.unwrap()["code"], "model_switch_summary");
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        }
+    }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn model_choice_spends_one_deadline_across_compatibility_and_hook_waits() {
+    use crate::agent::credential_scrub::ScrubSentCredentials;
+    use crate::session::SessionCommand as C;
+    use acp::Agent as _;
+    use std::time::Duration;
+
+    tokio::task::LocalSet::new().run_until(async {
+        let (agent, sid, mut rx) = switch_hooks_agent("model-deadline", "test-model", None);
+        let agent = ScrubSentCredentials::new(agent);
+        agent.initialize(switch_summary_initialize(Some(serde_json::json!(true)))).await.unwrap();
+        let set = agent.set_session_model(set_model_request(&sid, "claude-opus"));
+        let actor = async {
+            let Some(C::GetActiveAgent { responds_to }) = next_switch_command(&mut rx).await else {
+                panic!("expected harness compatibility check");
+            };
+            tokio::time::advance(Duration::from_secs(200)).await;
+            responds_to.send(None).unwrap();
+            let Some(C::PreModelSwitch { mut responds_to, .. }) = next_switch_command(&mut rx).await else {
+                panic!("expected model hook");
+            };
+            tokio::time::advance(Duration::from_secs(99)).await;
+            assert!(!responds_to.is_closed());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            responds_to.closed().await;
+            assert!(no_switch_command(&mut rx), "an expired switch must not install a model");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(301), async {
+            tokio::join!(set, actor)
+        }).await.expect("the first deadline should end the wait");
+        let error = result.expect_err("the held choice expired");
+        assert_eq!(error.code, acp::Error::internal_error().code);
+        assert!(error.message.contains("timed out after five minutes"));
+    }).await;
+}
+
+#[tokio::test]
+async fn another_connection_cannot_stop_a_choice_and_owner_eof_ends_it() {
+    use crate::agent::credential_scrub::{ScrubSentCredentials, agent_side_connection, write_client_line};
+    use crate::session::SessionCommand as C;
+    use acp::Agent as _;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+    tokio::task::LocalSet::new().run_until(async {
+        let scenario = async {
+            let (agent, sid, mut rx) = switch_hooks_agent("model-disconnect", "test-model", None);
+            let agent = std::rc::Rc::new(agent);
+            let other = ScrubSentCredentials::new(agent.clone());
+            other.initialize(switch_summary_initialize(Some(json!(true)))).await.unwrap();
+            let (client, transport) = tokio::io::duplex(1 << 16);
+            let (incoming, outgoing) = tokio::io::split(transport);
+            let (_connection, io) = agent_side_connection(agent, outgoing.compat_write(), incoming.compat());
+            tokio::task::spawn_local(io);
+            let (reader, mut writer) = tokio::io::split(client);
+            let mut replies = BufReader::new(reader).lines();
+            let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": 1, "clientCapabilities": {"_meta": {"fuigo/modelSwitchSummary": true}}
+            }});
+            write_client_line(&mut writer, &init.to_string()).await.unwrap();
+            loop {
+                let frame: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+                if frame["id"] == 1 {
+                    assert!(frame["result"].is_object(), "{frame}");
+                    break;
+                }
+            }
+            let set = json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_model",
+                "params": {"sessionId": sid.0.as_ref(), "modelId": "claude-opus"}});
+            write_client_line(&mut writer, &set.to_string()).await.unwrap();
+            let Some(C::GetActiveAgent { responds_to }) = next_switch_command(&mut rx).await else {
+                panic!("expected harness compatibility check");
+            };
+            responds_to.send(None).unwrap();
+            let Some(C::PreModelSwitch { mut responds_to, .. }) = next_switch_command(&mut rx).await else {
+                panic!("expected model hook");
+            };
+            other.cancel(acp::CancelNotification::new(sid.clone())).await.unwrap();
+            assert!(matches!(next_switch_command(&mut rx).await, Some(C::Cancel(_))));
+            assert!(!responds_to.is_closed());
+            writer.shutdown().await.unwrap();
+            responds_to.closed().await;
+            assert!(no_switch_command(&mut rx), "a disconnected choice must not install a model");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), scenario)
+            .await.expect("the disconnected choice should settle");
+    }).await;
+}
+
 /// The last pick wins also while the earlier one is in its `PreModelSwitch` hook: the hook's answer comes too
 /// late, and the session is switched once.
 #[tokio::test]
@@ -11266,7 +11657,7 @@ async fn a_pick_replaced_during_its_hook_never_lands() {
                 C::GetActiveAgent { responds_to } => {
                     let _ = responds_to.send(None);
                 }
-                C::PreModelSwitch { switch, responds_to } if switch.to_model == "claude-opus" => {
+                C::PreModelSwitch { switch, responds_to, .. } if switch.to_model == "claude-opus" => {
                     let _ = slow_hook.take().expect("one slow hook").send(responds_to);
                 }
                 C::PreModelSwitch { responds_to, .. } => {
@@ -11314,7 +11705,7 @@ async fn a_pick_replaced_during_the_switch_is_not_the_default() {
                     let _ = responds_to.send(Ok(()));
                 }
                 C::SetSessionModel { sampling_config, responds_to, .. } => {
-                    agent.register_model_pick(&sid, &acp::ModelId::new("gpt-5"), None, true);
+                    agent.register_model_pick(&sid, &acp::ModelId::new("gpt-5"), None, true, None);
                     let _ = responds_to.send(Ok(acp::ModelId::new(sampling_config.model.clone())));
                 }
                 C::PostModelSwitch { .. } => return rx,
@@ -11456,7 +11847,7 @@ async fn f7_registers_a_client_pick_and_runs_hooks_even_when_pinned() {
         while let Some(command) = rx.recv().await {
             match command {
                 C::GetActiveAgent { responds_to } => { let _ = responds_to.send(None); }
-                C::PreModelSwitch { switch, responds_to } => {
+                C::PreModelSwitch { switch, responds_to, .. } => {
                     assert!(matches!(switch.origin, ModelSwitchOrigin::Client { .. }));
                     assert_eq!(agent.pending_model(&sid), Some(request.model_id.clone()));
                     assert_eq!(switch.to_model, "alternate");

@@ -93,7 +93,7 @@ page_flip_on_send = true               # pin a just-sent prompt at the top of th
 follow_up_behavior = "queue"           # mid-turn follow-ups: "queue" (wait for turn end; default) or
                                        # "steer" (plain Enter still queues visibly, then injects at the
                                        # next tool/model safe gap). See Keyboard Shortcuts → Mid-turn.
-screen_mode = "fullscreen"             # default render mode: "fullscreen" | "minimal"
+screen_mode = "fullscreen"             # default render mode: "fullscreen" | "minimal" | "reader"
                                        # (unset → fullscreen); set via /settings → Default screen mode
 background_mark = true                 # faint dot-matrix Wind mark above the welcome screen's text
                                        # (default: true); never overlaps the text; hidden under 70x24,
@@ -209,6 +209,7 @@ vim = "all"   # "off" (default), "nav" (scrollback keys only) or "all" (scrollba
 | Value | Behavior |
 |-------|----------|
 | unset | Settings shows **Fullscreen**. There's no sticky preference at startup: legacy `pager.toml` `[terminal] minimal` can still force minimal, and terminals that leak mouse reports (JediTerm/Windows) may auto-open minimal until you set an explicit value. Otherwise the alt-screen policy picks fullscreen vs inline. |
+| `"reader"` | [Screen reader (preview)](32-screen-reader.md). `--fullscreen` overrides it for one launch. |
 | `"fullscreen"` | Sticky non-minimal. Fullscreen-vs-inline still follows the alt-screen policy (`--no-alt-screen`, `[terminal] alt_screen`, terminal auto-detection). |
 | `"minimal"` | Sticky minimal (scrollback-native) mode. |
 

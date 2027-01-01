@@ -689,6 +689,152 @@ async fn limited<T>(
 }
 
 #[test]
+fn retry_bill_keeps_known_cost_and_context_uses_the_answer() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start().await.unwrap();
+            for _ in 0..2 {
+                server.enqueue_response(
+                    STEP_PATH,
+                    ScriptedResponse::json(
+                        502,
+                        serde_json::json!({
+                            "error": {"message": "Temporary failure"},
+                            "usage": {"input_tokens": 44_995, "output_tokens": 5, "cost_in_usd_ticks": 7}
+                        }),
+                    ),
+                );
+            }
+            let mut answer = fuigo_test_support::sse::responses_api_script_exact("answer", "test");
+            let terminal = &mut answer[2];
+            let mut body: serde_json::Value = serde_json::from_str(&terminal.data).unwrap();
+            assert_eq!(body["type"], "response.completed");
+            body["response"].as_object_mut().unwrap().remove("usage");
+            terminal.data = body.to_string();
+            server.enqueue_response(STEP_PATH, ScriptedResponse::sse(answer));
+            let (actor, _) = actor_under_test(
+                &server,
+                SessionKind::Main,
+                fuigo_sampler::RetryPolicy {
+                    max_retries: 3,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await;
+
+            let result = actor
+                .process_conversation_turn_with_recovery(
+                    "retry-bill",
+                    None,
+                    None,
+                    None,
+                    &mut length_salvage::LengthSalvage::new(None),
+                )
+                .await;
+            assert!(matches!(result, Ok(TurnOutcome::Completed { .. })));
+            let bill = actor
+                .chat_state_handle
+                .try_get_session_usage()
+                .await
+                .unwrap()
+                .totals;
+            assert_eq!(bill.total_tokens(), 90_000);
+            assert_eq!(bill.cost_usd_ticks, Some(14));
+            assert!(bill.cost_is_partial());
+            let reported = actor.chat_state_handle.get_total_tokens().await;
+            let estimated = actor.chat_state_handle.get_estimated_total_tokens().await;
+            assert!(
+                reported < 90_000,
+                "failed requests must not fill the live context"
+            );
+            assert!(
+                estimated > reported,
+                "the accepted answer must still be estimated"
+            );
+            let billed = actor.chat_state_handle.get_last_turn_usage().await;
+            let accepted = actor.chat_state_handle.get_last_attempt_usage().await;
+            let meta = crate::agent::mvp_agent::build_prompt_response_meta(
+                crate::agent::mvp_agent::PromptResponseMetaArgs {
+                    session_id: "retry-bill",
+                    prompt_id: "retry-bill",
+                    total_tokens: estimated,
+                    model_id: "test",
+                    last_turn_usage: billed.as_ref(),
+                    last_attempt_usage: accepted.as_ref(),
+                    prompt_usage: None,
+                    cancellation_category: None,
+                    cancellation_context: None,
+                    cancel_trigger: None,
+                    structured_output: None,
+                    tool_overrides: None,
+                    project_trusted: None,
+                    left_out: Default::default(),
+                },
+            );
+            assert_eq!(meta["billedTotalTokens"], 90_000);
+            assert!(meta.get("inputTokens").is_none());
+        })
+    });
+}
+
+#[test]
+fn size_repair_keeps_the_picture_for_the_next_turn() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start().await.unwrap();
+            server.enqueue_response(
+                STEP_PATH,
+                ScriptedResponse::json(
+                    400,
+                    serde_json::json!({"error": {
+                        "message": "Request too large",
+                        "code": "payload_too_large"
+                    }}),
+                ),
+            );
+            server.set_response("answer");
+            let (actor, _) = actor_under_test(
+                &server,
+                SessionKind::Main,
+                fuigo_sampler::RetryPolicy {
+                    max_retries: 2,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await;
+            let mut query = fuigo_sampling_types::ConversationItem::user("Review this picture");
+            query.add_image(STEP_IMAGE);
+            actor.chat_state_handle.replace_conversation(vec![query]);
+
+            for prompt in ["first", "next"] {
+                let result = actor
+                    .process_conversation_turn_with_recovery(
+                        prompt,
+                        None,
+                        None,
+                        None,
+                        &mut length_salvage::LengthSalvage::new(None),
+                    )
+                    .await;
+                assert!(matches!(result, Ok(TurnOutcome::Completed { .. })));
+                actor.chat_state_handle.push_user_message(
+                    fuigo_sampling_types::ConversationItem::user("Keep reviewing"),
+                );
+            }
+            let bodies = server.request_bodies();
+            let [first, smaller, next] = bodies.as_slice() else {
+                panic!("expected an initial request, a reduced request, and the next turn");
+            };
+            assert!(first.to_string().contains(STEP_IMAGE));
+            assert!(!smaller.to_string().contains(STEP_IMAGE));
+            assert!(next.to_string().contains(STEP_IMAGE));
+        })
+    });
+}
+
+#[test]
 fn step_limit_counts_compaction_and_reserves_the_answer() {
     if fuigo_test_support::env::rerun_in_own_process() {
         return;

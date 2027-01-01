@@ -114,9 +114,8 @@ pub async fn assert_plan_approval_restored_after_resume() -> Result<()> {
     resumed
         .inject_keys(b"\x1b")
         .context("press Esc to focus the preview")?;
-    resumed
-        .wait_for_text(":copy plan", Duration::from_secs(5))
-        .context("preview shortcuts after Esc")?;
+    // The hints look the same before Esc, and Esc and `a` read together are Alt+A: leave the gap a person leaves.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     resumed.inject_keys(b"a").context("press 'a' to approve")?;
     resumed
         .wait_for_text(IMPLEMENT_SENTINEL, Duration::from_secs(30))

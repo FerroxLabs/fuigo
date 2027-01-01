@@ -761,6 +761,7 @@ pub struct AppView {
     /// Taken by whichever path reaches a usable session (or interactive idle) first.
     pub pending_startup: Option<fuigo_telemetry::startup::PendingStartup>,
     pub active_view: ActiveView,
+    pub(crate) reader: Option<Box<super::reader::ReaderState>>,
     /// View to return to after a mid-session login flow completes or is cancelled.
     /// `Some` only while a `/login` (or 401-triggered re-auth) initiated from an active session is in progress.
     /// It lets the auth UI take over the `Welcome` screen and then restore the caller's view (e.g. `Agent`) afterwards.
@@ -953,10 +954,11 @@ pub struct AppView {
         std::collections::HashMap<String, Vec<crate::app::prompt_queue::QueueEntryWire>>,
     /// Server-authoritative running prompts that drained into the running slot while the previous turn was still finishing locally (handoff race).
     /// Keyed by `AgentId`. Never persisted.
-    /// Consumed by the `PromptResponse` handler after `finish_turn` clears `current_prompt_id`.
-    /// That handler then adopts the prompt and runs the turn-start shim.
-    pub(crate) pending_running_adoptions:
-        std::collections::HashMap<AgentId, crate::app::acp_handler::PendingRunningAdoption>,
+    /// Consumed in queue order after the previous turn clears the running slot.
+    pub(crate) pending_running_adoptions: std::collections::HashMap<
+        AgentId,
+        std::collections::VecDeque<crate::app::acp_handler::PendingRunningAdoption>,
+    >,
     /// Whether the session picker groups entries by repo name with non-selectable headers.
     /// Gated by `FUIGO_SESSION_PICKER_GROUPED` env var or remote settings `session_picker_grouped`; defaults to `false`.
     pub session_picker_grouped: bool,
@@ -1799,6 +1801,7 @@ impl AppView {
         Self {
             pending_startup: None,
             active_view: ActiveView::Welcome,
+            reader: None,
             auth_return_view: None,
             agents: IndexMap::new(),
             next_agent_id: 0,
@@ -2773,6 +2776,27 @@ impl AppView {
         self.leader_notices.push(text);
         self.drain_leader_notices();
     }
+
+    pub(super) fn note_native_store_timeout(&mut self) -> bool {
+        use fuigo_shell::extensions::notification::NATIVE_STORE_TIMEOUT_NOTICE;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static SHOWN: AtomicBool = AtomicBool::new(false);
+        if SHOWN.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        if matches!(self.active_view, ActiveView::Welcome) {
+            self.startup_warnings.push(crate::startup::StartupWarning {
+                severity: crate::startup::WarningSeverity::Warning,
+                message: NATIVE_STORE_TIMEOUT_NOTICE.into(),
+                action: None,
+            });
+        } else {
+            self.note_leader_notice(NATIVE_STORE_TIMEOUT_NOTICE.into());
+        }
+        true
+    }
+
     /// P142: show the pending leader notices in the session the user is looking at, if it is quiet; `true` when shown.
     fn drain_leader_notices(&mut self) -> bool {
         if self.leader_notices.is_empty() {
@@ -3224,6 +3248,7 @@ impl AppView {
     /// `/density` later overrides the density for that one session and never writes the setting back.
     pub(crate) fn new_scrollback(&self) -> crate::scrollback::state::ScrollbackState {
         let mut scrollback = crate::scrollback::state::ScrollbackState::new();
+        scrollback.set_reader(self.screen_mode.is_reader());
         scrollback.set_appearance(self.appearance.clone());
         if let Some(raw) = self.current_ui.tool_density.as_deref() {
             scrollback
@@ -3471,7 +3496,12 @@ impl AppView {
         if matches!(ev, Event::Key(_)) && !self.agents.values().any(|a| a.peer.key_taken()) {
             self.note_screen_disturbed();
         }
-        self.note_focus_change_since(focus_before);
+        if self.screen_mode.is_reader() {
+            self.note_focus_change_since(focus_before.clone());
+            super::reader::input_finished(self, focus_before);
+        } else {
+            self.note_focus_change_since(focus_before);
+        }
         outcome
     }
 
@@ -3487,6 +3517,9 @@ impl AppView {
     /// If the focused view changed since `before`: disturb the screen and close every open peer dialog (token dropped, one notice).
     pub(crate) fn note_focus_change_since(&mut self, before: (ActiveView, Option<String>)) {
         if self.focus_signature() != before {
+            if self.screen_mode.is_reader() {
+                super::reader::invalidate(self);
+            }
             for agent in self.agents.values_mut() {
                 agent.prompt.disarm_unknown_slash();
                 agent.peer_view_changed();
@@ -3504,6 +3537,14 @@ impl AppView {
             matches!(ev, Event::Paste(_)) || paste_provenance == PasteProvenance::Terminal,
             "non-paste events cannot carry paste provenance"
         );
+        if self.screen_mode.is_reader()
+            && let Event::Paste(text) = ev
+        {
+            super::reader::note_paste(self, text.chars().count());
+        }
+        if self.screen_mode.is_reader() && matches!(ev, Event::Mouse(_)) {
+            return InputOutcome::Unchanged;
+        }
         let normalized = self.keyboard_normalizer.rescue(ev);
         let ev: &Event = &normalized;
         let key_event = match ev {
@@ -3524,6 +3565,12 @@ impl AppView {
             self.pending_action = None;
             agent.cancel_trigger_hint = Some(super::actions::CancelTrigger::CtrlC);
             return InputOutcome::Action(Action::CancelTopLevelTurn(id));
+        }
+        if self.screen_mode.is_reader()
+            && let Some(key) = key_event
+            && let Some(outcome) = super::reader::input(self, key, arrived_at)
+        {
+            return outcome;
         }
         if Self::event_disturbs_screen(ev) {
             self.note_screen_disturbed();
@@ -3713,11 +3760,16 @@ impl AppView {
             self.pick_make_default,
         );
         let flux_env_var = menu_status.flux_env_var().map(str::to_owned);
+        let reader_decision = self
+            .screen_mode
+            .is_reader()
+            .then(|| super::reader::decision_ready(self));
         let outcome = match self.active_view {
             ActiveView::Welcome => handle_welcome_input(
                 ev,
                 &mut WelcomeInputCtx {
                     registry: &self.registry,
+                    reader_decision,
                     auth_state: &self.auth_state,
                     trust_state: &self.trust_state,
                     consent_state: &self.consent_state,
@@ -4439,6 +4491,7 @@ use crate::views::session_picker::{
 struct WelcomeInputCtx<'a> {
     /// The welcome screen looks up `ActionId::OpenSessions` here, so it opens the session picker on the same key the agent screen uses.
     registry: &'a crate::actions::ActionRegistry,
+    reader_decision: Option<bool>,
     auth_state: &'a AuthState,
     /// Folder-trust state.
     /// When `Pending` (and auth is `Done`), the trust question intercepts keys and swallows the rest so no session starts.
@@ -4635,7 +4688,7 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
         && !ctx.is_zdr_blocked
         && matches!(ctx.consent_state, ConsentState::Pending { .. })
     {
-        return crate::app::consent::handle_answer(
+        let outcome = crate::app::consent::handle_answer(
             ev,
             &mut crate::app::consent::ConsentInputCtx {
                 state: ctx.consent_state,
@@ -4646,6 +4699,14 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                 hover_link: ctx.consent_hover_link,
             },
         );
+        return match outcome {
+            InputOutcome::Action(Action::AcceptConsent | Action::OpenConsentLink(_))
+                if ctx.reader_decision == Some(false) =>
+            {
+                InputOutcome::Changed
+            }
+            _ => outcome,
+        };
     }
     if matches!(ctx.auth_state, AuthState::Done)
         && ctx.has_access
@@ -4660,7 +4721,7 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             if key!('c', CONTROL).matches(key) || key!('d', CONTROL).matches(key) {
                 return InputOutcome::Action(Action::Quit);
             }
-            if input_predates_question {
+            if input_predates_question || ctx.reader_decision == Some(false) {
                 return InputOutcome::Unchanged;
             }
             if key!('y').matches(key) || key!('Y').matches(key) || key!(Enter).matches(key) {
@@ -4704,7 +4765,10 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
         use crate::views::session_picker::session_picker_row_painted;
         let ready = !ctx.sp_loading && !ctx.sp_lanes.awaiting_draw;
         let row_painted = |state: &crate::views::picker::PickerState, i| {
-            ready && session_picker_row_painted(state, i)
+            ready
+                && ctx
+                    .reader_decision
+                    .unwrap_or_else(|| session_picker_row_painted(state, i))
         };
         let source_filter = *ctx.sp_source_filter;
         let current_repo =
@@ -4762,10 +4826,14 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             search_only_on_slash: false,
             vim_normal_first: crate::appearance::cache::load_vim_mode(),
         };
-        if !row_painted(ctx.sp_state, ctx.sp_state.selected) {
+        if ctx.reader_decision.is_none() && !row_painted(ctx.sp_state, ctx.sp_state.selected) {
             *ctx.sp_pending_delete = None;
         }
-        match crate::views::session_picker::handle_pending_delete_key(ctx.sp_pending_delete, ev) {
+        match crate::views::session_picker::handle_pending_delete_key(
+            ctx.sp_pending_delete,
+            ev,
+            ready && ctx.reader_decision.unwrap_or(true),
+        ) {
             crate::views::session_picker::PendingDeleteKey::Confirm(pd) => {
                 if crate::views::session_picker::pending_delete_from_selection(
                     ctx.sp_state.selected,
@@ -4845,7 +4913,11 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                     None => return InputOutcome::Changed,
                 }
             }
-            PickerOutcome::SubmitQuery if !ctx.sp_loading && !ctx.sp_lanes.foreign_loading => {
+            PickerOutcome::SubmitQuery
+                if !ctx.sp_loading
+                    && !ctx.sp_lanes.foreign_loading
+                    && ctx.reader_decision.unwrap_or(true) =>
+            {
                 if let Some(sid) =
                     crate::views::session_picker::session_id_for_direct_load(ctx.sp_state.query())
                 {
@@ -4952,7 +5024,10 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             PickerOutcome::FilterCycled => {
                 return InputOutcome::Action(Action::CycleSessionSourceFilter);
             }
-            PickerOutcome::Action('d') if row_painted(ctx.sp_state, ctx.sp_state.selected) => {
+            PickerOutcome::Action('d')
+                if ctx.reader_decision.is_some()
+                    || row_painted(ctx.sp_state, ctx.sp_state.selected) =>
+            {
                 *ctx.sp_pending_delete =
                     crate::views::session_picker::pending_delete_from_selection(
                         ctx.sp_state.selected,
@@ -5888,6 +5963,9 @@ impl AppView {
 
     /// Apply the writer's completion time only to the screen in that exact frame.
     pub fn welcome_frame_written(&mut self, sequence: u64, flushed_at: Instant) {
+        if self.screen_mode.is_reader() {
+            super::reader::written(self, sequence, flushed_at);
+        }
         if let Some(review) = self.dream_review()
             && review.frame == Some(sequence)
         {
@@ -5920,9 +5998,51 @@ impl AppView {
         record_consent_paint(&mut self.consent_state, frame.consent, flushed_at);
     }
 
+    pub(super) fn record_reader_welcome(
+        &mut self,
+        sequence: u64,
+        trust: bool,
+        consent: Option<crate::app::consent::ConsentLegibility>,
+    ) {
+        self.welcome_frame = Some(WelcomeFrame {
+            sequence,
+            trust,
+            consent,
+        });
+    }
+
+    pub(super) fn reader_dream_notice(
+        &mut self,
+        sequence: Option<u64>,
+    ) -> Option<Vec<std::borrow::Cow<'static, str>>> {
+        let notice = self.dream_notice.as_mut()?;
+        if !matches!(self.active_view, ActiveView::Agent(_))
+            || !notice.visible
+            || notice.shown.is_some()
+            || notice.sequence.is_some()
+        {
+            return None;
+        }
+        if let Some(sequence) = sequence {
+            notice.sequence = Some(sequence);
+            None
+        } else {
+            Some(DreamNotice::lines(120))
+        }
+    }
+
     /// Render the current view to the terminal.
     pub fn draw(&mut self, terminal: &mut PagerTerminal) {
         self.welcome_needs_redraw = false;
+        if self.screen_mode.is_reader() {
+            self.resync_announcement_slash_gate_on_divergence();
+            if let Err(error) = super::reader::present(self, terminal.backend_mut().writer_mut()) {
+                tracing::warn!(%error, "Screen reader output failed");
+            }
+            fuigo_telemetry::startup::record_first_frame();
+            crate::memory_release::run_deferred_release();
+            return;
+        }
         let queued_before = (matches!(self.active_view, ActiveView::Welcome)
             || self
                 .dream_notice
@@ -6998,8 +7118,10 @@ impl AppView {
         needs_redraw |= self.minimal_state.needs_frames();
         needs_redraw |= self.poll_clipboard_focus_tip();
         if matches!(self.active_view, ActiveView::Welcome) {
-            // Returning to the welcome screen replays the background mark's spin
-            crate::views::welcome::note_visible();
+            if !self.screen_mode.is_reader() {
+                // Returning to the welcome screen replays the background mark's spin
+                crate::views::welcome::note_visible();
+            }
             self.welcome_tick = self.welcome_tick.wrapping_add(1);
             if let Some(expires_at) = self.welcome_toast.as_ref().map(|(_, at)| *at) {
                 if std::time::Instant::now() >= expires_at {
@@ -7016,7 +7138,7 @@ impl AppView {
                 )
             {
                 needs_redraw = true;
-            } else {
+            } else if !self.screen_mode.is_reader() {
                 let frame = crate::views::welcome::mark_frame();
                 if frame != self.welcome_shimmer_frame {
                     self.welcome_shimmer_frame = frame;

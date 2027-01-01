@@ -315,6 +315,11 @@ const SCREEN_MODE_CHOICES: &[EnumChoice] = &[
         display: "Minimal",
         description: "Open plain fuigo in scrollback-native (minimal) mode.",
     },
+    EnumChoice {
+        canonical: "reader",
+        display: "Screen reader (preview)",
+        description: "Read linear text in terminal history. Takes effect on next launch.",
+    },
 ];
 
 const TOOL_DENSITY_CHOICES: &[EnumChoice] = &[
@@ -565,7 +570,7 @@ pub fn default_settings() -> Vec<SettingMeta> {
             owner: SettingOwner::Shell,
             label: "Default screen mode",
             description: "How plain fuigo opens next time: Fullscreen (default when unset) or \
-                          Minimal. Writes [ui] screen_mode in config.toml. Restart required. \
+                          Minimal or Screen reader (preview). Writes [ui] screen_mode in config.toml. Restart required. \
                           Switch this session only with /minimal or /fullscreen.",
             keywords: &[
                 "screen",
@@ -576,6 +581,10 @@ pub fn default_settings() -> Vec<SettingMeta> {
                 "scrollback",
                 "native",
                 "alt-screen",
+                "accessibility",
+                "screen reader",
+                "braille",
+                "linear",
                 "render",
                 "default",
             ],

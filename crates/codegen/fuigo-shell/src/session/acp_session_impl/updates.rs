@@ -1190,6 +1190,7 @@ impl SessionActor {
     pub(super) fn response_completed_update(
         &self,
         response: &fuigo_sampling_types::ConversationResponse,
+        backend: Option<&fuigo_sampling_types::ApiBackend>,
     ) -> FuigoSessionUpdate {
         let usage =
             response
@@ -1210,7 +1211,10 @@ impl SessionActor {
         let signature = response.last_reasoning_signature().map(str::to_owned);
         FuigoSessionUpdate::ResponseCompleted {
             message_id: response.message_id.clone(),
-            stop_reason: response.raw_stop_reason.clone(),
+            stop_reason: response
+                .raw_stop_reason
+                .clone()
+                .filter(|_| backend != Some(&fuigo_sampling_types::ApiBackend::ChatCompletions)),
             usage,
             signature,
             stop_sequence: response.stop_sequence.clone(),

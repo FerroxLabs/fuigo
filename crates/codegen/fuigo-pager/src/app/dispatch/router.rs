@@ -344,7 +344,9 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             super::dispatch_initial_prompt(app, prompt)
         }
         Action::RelaunchInScreenMode { minimal } => {
-            if !crate::app::screen_mode_relaunch::exec_switch_forced() {
+            if app.screen_mode.is_reader()
+                || !crate::app::screen_mode_relaunch::exec_switch_forced()
+            {
                 app.pending_screen_mode_switch = Some(if minimal {
                     crate::app::ScreenMode::Minimal
                 } else {
@@ -820,6 +822,10 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         }
         Action::ExportConversation { file_path } => {
             dispatch_export_conversation(app, file_path);
+            vec![]
+        }
+        Action::ReaderRepeatFocus => {
+            crate::app::reader::repeat(app);
             vec![]
         }
         Action::OpenTranscriptPager => {
@@ -1708,6 +1714,10 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                     skill_token_ranges: Vec::new(),
                 }];
             }
+            vec![]
+        }
+        Action::OpenGboom | Action::OpenStoke if app.screen_mode.is_reader() => {
+            app.show_toast("Use /fullscreen to play this game.");
             vec![]
         }
         Action::OpenGboom => dispatch_open_gboom(app),

@@ -14,18 +14,22 @@ tokio::task_local! {
     static ON_LIABILITY: Box<dyn Fn(bool) + Send + Sync>;
 }
 
+type RecordUsage = Box<dyn Fn(&str, Option<&TokenUsage>, Option<i64>, bool) + Send>;
+
 struct CallUsage {
     backend: ApiBackend,
     model: String,
     usage: Option<TokenUsage>,
     cost: Option<i64>,
-    record: Box<dyn Fn(String, TokenUsage, Option<i64>) + Send>,
+    complete: bool,
+    record: RecordUsage,
+    live: bool,
 }
 
 impl Drop for CallUsage {
     fn drop(&mut self) {
-        if let Some(usage) = self.usage.take() {
-            (self.record)(std::mem::take(&mut self.model), usage, self.cost);
+        if !self.live {
+            (self.record)(&self.model, self.usage.as_ref(), self.cost, self.complete);
         }
     }
 }
@@ -35,30 +39,107 @@ impl crate::SamplingClient {
     pub async fn conversation_collect_with_usage(
         &self,
         request: ConversationRequest,
-        record: impl Fn(String, TokenUsage, Option<i64>) + Send + 'static,
+        idle_timeout: std::time::Duration,
+        record: impl Fn(String, Option<TokenUsage>, Option<i64>, bool) + Send + 'static,
     ) -> fuigo_sampling_types::Result<ConversationResponse> {
+        self.scope_usage(
+            request.model.clone().unwrap_or_default(),
+            false,
+            move |model, usage, cost, complete| {
+                if usage.is_some() || cost.is_some() {
+                    record(model.to_owned(), usage.cloned(), cost, complete);
+                }
+            },
+            self.conversation_collect_with_idle_timeout(request, idle_timeout),
+        )
+        .await
+    }
+
+    pub async fn scope_usage<F: std::future::Future>(
+        &self,
+        model: String,
+        live: bool,
+        record: impl Fn(&str, Option<&TokenUsage>, Option<i64>, bool) + Send + 'static,
+        future: F,
+    ) -> F::Output {
         let call = CallUsage {
             backend: self.api_backend(),
-            model: request.model.clone().unwrap_or_default(),
+            model,
             usage: None,
             cost: None,
+            complete: false,
             record: Box::new(record),
+            live,
         };
-        CALL_USAGE
-            .scope(RefCell::new(call), self.conversation_collect(request))
-            .await
+        CALL_USAGE.scope(RefCell::new(call), future).await
     }
 }
 
-pub(crate) fn observe_usage(model: &str, usage: &TokenUsage, cost: Option<i64>) {
+pub(crate) fn observed_wire_accounting() -> bool {
+    CALL_USAGE
+        .try_with(|call| {
+            let call = call.borrow();
+            call.usage.is_some() || call.cost.is_some()
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn observe(
+    model: Option<&str>,
+    usage: Option<&TokenUsage>,
+    cost: Option<i64>,
+    complete: bool,
+) {
     let _ = CALL_USAGE.try_with(|call| {
         let mut call = call.borrow_mut();
-        if !model.is_empty() {
+        if let Some(model) = model.filter(|model| !model.is_empty()) {
             model.clone_into(&mut call.model);
         }
-        call.usage = Some(usage.clone());
+        if let Some(usage) = usage {
+            call.usage = Some(usage.clone());
+            call.complete = complete;
+        }
         call.cost = fuigo_sampling_types::reported_cost_ticks(cost).or(call.cost);
+        if call.live {
+            (call.record)(&call.model, call.usage.as_ref(), call.cost, call.complete);
+        }
     });
+}
+
+pub(crate) fn observe_message_usage(
+    event: &fuigo_sampling_types::messages::MessageStreamEvent,
+    usage: &mut MessagesUsage,
+) {
+    use fuigo_sampling_types::messages::MessageStreamEvent;
+    let (model, complete) = match event {
+        MessageStreamEvent::MessageStart { message } => {
+            *usage = message.usage.clone();
+            (Some(message.model.as_str()), false)
+        }
+        MessageStreamEvent::MessageDelta {
+            delta: message,
+            usage: delta,
+            ..
+        } => {
+            usage.input_tokens = delta.input_tokens.unwrap_or(usage.input_tokens);
+            usage.cache_read_input_tokens = delta
+                .cache_read_input_tokens
+                .unwrap_or(usage.cache_read_input_tokens);
+            usage.cache_creation_input_tokens = delta
+                .cache_creation_input_tokens
+                .unwrap_or(usage.cache_creation_input_tokens);
+            usage.output_tokens = delta.output_tokens;
+            (None, message.stop_reason.is_some())
+        }
+        _ => return,
+    };
+    let tokens = crate::stream::messages::message_usage(
+        usage.input_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
+        usage.output_tokens,
+    );
+    observe(model, Some(&tokens), None, complete);
 }
 
 pub fn responses_usage(usage: &serde_json::Value) -> Option<TokenUsage> {
@@ -98,12 +179,9 @@ pub(crate) fn observe_error_usage(body: &[u8]) {
             )
         }),
     };
-    if let Some(tokens) = tokens {
-        observe_usage(
-            reply["model"].as_str().unwrap_or_default(),
-            &tokens,
-            usage["cost_in_usd_ticks"].as_i64(),
-        );
+    let cost = usage["cost_in_usd_ticks"].as_i64();
+    if tokens.is_some() || cost.is_some() {
+        observe(reply["model"].as_str(), tokens.as_ref(), cost, true);
     }
 }
 

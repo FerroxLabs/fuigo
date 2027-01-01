@@ -9,9 +9,8 @@ use super::ctx::with_active_agent;
 use super::interject;
 use super::permissions::drain_permission_queue_at_turn_end;
 use super::queue::{
-    apply_turn_start_shim, drain_prompt_state_to_last_queued, immediate_server_send_eligible,
-    maybe_drain_queue, note_peek_page_flip, push_and_page_flip, push_server_queue_echo,
-    retire_optimistic_echo,
+    drain_prompt_state_to_last_queued, immediate_server_send_eligible, maybe_drain_queue,
+    note_peek_page_flip, push_and_page_flip, push_server_queue_echo, retire_optimistic_echo,
 };
 use super::router::dispatch;
 use super::voice::voice_stop_on_submit;
@@ -1452,6 +1451,7 @@ pub(super) fn handle_prompt_response(
             .and_then(|response| response.meta.as_ref())
             .and_then(|meta| meta.get("promptId"))
             .and_then(|value| value.as_str())
+            .filter(|pid| !pid.is_empty())
             .map(str::to_string)
             .or_else(|| prompt_id.clone());
         // The turn-end RPC for this prompt arrived: clear the lost-response reconcile that `handle_prompt_complete` set for it
@@ -1476,13 +1476,17 @@ pub(super) fn handle_prompt_response(
                 agent.session.current_prompt_id = Some(response_pid.to_string());
             } else {
                 // Not the running turn: this response (Ok rewound/stale, or Err from a queued/removed prompt) must not touch the active turn
-                // Restore the adoption we popped above so a genuinely-draining next prompt can still be adopted by the real running turn's PromptResponse
-                // Unless it is the stashed turn's own response: that spent the turn's only exit, so consume (discard), never restore
-                if let Some(p) = pending_adoption {
-                    if p.prompt_id == response_pid {
-                        agent.discard_pending_adoption_updates(&p.prompt_id);
-                    } else {
-                        app.pending_running_adoptions.insert(agent_id, p);
+                if let Some(mut pending) = pending_adoption {
+                    pending.retain(|p| {
+                        if p.prompt_id == response_pid && p.terminal.is_none() {
+                            agent.discard_pending_adoption_updates(&p.prompt_id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !pending.is_empty() {
+                        app.pending_running_adoptions.insert(agent_id, pending);
                     }
                 }
                 // P152: a queued prompt the leader connection lost was never delivered. Its error is the
@@ -1934,7 +1938,7 @@ pub(super) fn handle_prompt_response(
         // Cancelled turns resume queue processing one item at a time through the same drain path as normal completions
         // `maybe_drain_queue` keeps the idle-only and editing-front guards so we do not send from under the user
         if app.reconnect_pending {
-            if let Some(p) = pending_adoption {
+            for p in pending_adoption.into_iter().flatten() {
                 agent.discard_pending_adoption_updates(&p.prompt_id);
             }
             return vec![];
@@ -1961,7 +1965,7 @@ pub(super) fn handle_prompt_response(
 
             // Defer the upsell until the subscription re-check completes
             // Queue drain and billing fetch happen in the CreditLimitRecheckComplete handler
-            if let Some(p) = pending_adoption {
+            for p in pending_adoption.into_iter().flatten() {
                 agent.discard_pending_adoption_updates(&p.prompt_id);
             }
             return vec![Effect::CreditLimitRecheck { agent_id }];
@@ -1974,28 +1978,22 @@ pub(super) fn handle_prompt_response(
         if free_usage_blocked {
             let auth_method = app.login_method_id.as_ref().map(|id| id.0.to_string());
             super::billing::open_free_usage_upsell(agent, auth_method);
-            if let Some(p) = pending_adoption {
+            for p in pending_adoption.into_iter().flatten() {
                 agent.discard_pending_adoption_updates(&p.prompt_id);
             }
             return vec![];
         }
 
-        // FIFO order: a server-authoritative prompt may have drained into the running slot during this turn's teardown
-        // Adopt it now (finish_turn cleared current_prompt_id) and run the turn-start shim
-        // This sets `TurnRunning`, so the `maybe_drain_queue` below no-ops rather than draining a local prompt; the leader owns the drain order
-        let adopted_page_flip = if let Some(p) = pending_adoption
-            && agent.session.current_prompt_id.is_none()
-        {
-            if response_pid.as_deref() != Some(p.prompt_id.as_str())
-                && agent.should_adopt_running_prompt(&p.prompt_id)
-            {
-                apply_turn_start_shim(agent, p.prompt_id, p.text, &p.kind, p.combined_texts)
-            } else {
-                agent.discard_pending_adoption_updates(&p.prompt_id);
-                None
-            }
-        } else {
-            None
+        let adopted_page_flip = pending_adoption.and_then(|pending| {
+            crate::app::turn_completion::adopt_pending_running(
+                app,
+                agent_id,
+                pending,
+                response_pid.as_deref(),
+            )
+        });
+        let Some(agent) = app.agents.get_mut(&agent_id) else {
+            return vec![];
         };
 
         let drain = maybe_drain_queue(agent, &mut app.pending_image_notices);
@@ -2095,12 +2093,7 @@ pub(super) fn handle_compact_complete(
         agent.activity_started_at = None;
         agent.last_activity = None;
 
-        if app.reconnect_pending {
-            return vec![];
-        }
-        let drain = maybe_drain_queue(agent, &mut app.pending_image_notices);
-        note_peek_page_flip(app, agent_id, drain.page_flip_entry);
-        return drain.effects;
+        return crate::app::queue_edit::wake_queued_prompts(app, agent_id);
     }
     vec![]
 }

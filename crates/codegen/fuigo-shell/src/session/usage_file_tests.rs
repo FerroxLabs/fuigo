@@ -48,6 +48,23 @@ fn first_turn_writes_session_and_one_turn() {
 }
 
 #[test]
+fn merging_priced_and_unpriced_switch_usage_marks_the_saved_price_partial() {
+    let priced = live(&[("original", 100, 20, Some(50))]);
+    let unpriced = live(&[("target", 40, 10, None)]);
+    for (first, summary) in [(&priced, &unpriced), (&unpriced, &priced)] {
+        let mut file = SessionUsageFile::new("session");
+        file.apply_turn(1, "t1", first, None);
+        file.apply_switch_usage(summary);
+
+        let saved = serde_json::to_value(file).unwrap();
+        for row in [&saved["session"], &saved["turns"][0]] {
+            assert_eq!(row["costUsdTicks"], 50, "{row}");
+            assert_eq!(row["costIsPartial"], true, "{row}");
+        }
+    }
+}
+
+#[test]
 fn session_primary_model_is_the_most_used_not_the_last_turn() {
     let mut file = SessionUsageFile::new("sess-1");
     let first = live(&[("grok-4", 100, 20, Some(50)), ("grok-4", 80, 10, Some(40))]);
@@ -317,6 +334,7 @@ async fn capped_rows_are_archived_and_still_readable() {
     adapter
         .update_usage(
             &info,
+            None,
             Box::new(move |file| {
                 let mut file = file.unwrap();
                 file.apply_turn(501, "t501", &one(), None);

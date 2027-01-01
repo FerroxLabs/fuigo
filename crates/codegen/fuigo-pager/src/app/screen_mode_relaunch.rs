@@ -101,6 +101,7 @@ pub(crate) fn build_screen_mode_relaunch_args(
             s.as_ref(),
             "--minimal"
                 | "--fullscreen"
+                | "--screen-reader"
                 | "--continue"
                 | "-c"
                 | "--fork-session"
@@ -308,6 +309,7 @@ pub(crate) fn exec_screen_mode_relaunch(session_id: &str, want_minimal: bool) ->
 /// | Value | Mode |
 /// |---|---|
 /// | `minimal` | [`super::ScreenMode::Minimal`] |
+/// | `reader` | [`super::ScreenMode::Reader`] |
 /// | `fullscreen` / `full` | [`super::ScreenMode::Fullscreen`] |
 /// | anything else / absent | `None`; normal resolution continues |
 pub(crate) fn parse_screen_mode(value: Option<&str>) -> Option<super::ScreenMode> {
@@ -317,6 +319,8 @@ pub(crate) fn parse_screen_mode(value: Option<&str>) -> Option<super::ScreenMode
     }
     if raw.eq_ignore_ascii_case("minimal") {
         Some(super::ScreenMode::Minimal)
+    } else if raw.eq_ignore_ascii_case("reader") {
+        Some(super::ScreenMode::Reader)
     } else if raw.eq_ignore_ascii_case("fullscreen") || raw.eq_ignore_ascii_case("full") {
         Some(super::ScreenMode::Fullscreen)
     } else {
@@ -343,7 +347,7 @@ pub(crate) fn take_screen_mode_env_override() -> Option<super::ScreenMode> {
         // inherit the override.
         unsafe { std::env::remove_var(FUIGO_SCREEN_MODE_ENV) };
     }
-    parse_screen_mode(raw.as_deref().and_then(OsStr::to_str))
+    parse_screen_mode(raw.as_deref().and_then(OsStr::to_str)).filter(|mode| !mode.is_reader())
 }
 
 /// CLI > `[ui] screen_mode` > pager.toml `[terminal] minimal` > no preference.
@@ -372,7 +376,20 @@ pub(crate) fn effective_minimal_preference(
     }
 }
 
-/// Env override > minimal flag/config > alt-screen policy.
+pub(crate) fn reader_preference(
+    cli_reader: bool,
+    cli_minimal: bool,
+    cli_fullscreen: bool,
+    saved: Option<&str>,
+) -> Option<super::ScreenMode> {
+    (cli_reader
+        || (!cli_minimal
+            && !cli_fullscreen
+            && parse_screen_mode(saved).is_some_and(|mode| mode.is_reader())))
+    .then_some(super::ScreenMode::Reader)
+}
+
+/// Env override or Reader preference, then minimal flag/config, then alt-screen policy.
 pub(crate) fn resolve_screen_mode(
     env_override: Option<super::ScreenMode>,
     minimal_cli_or_config: bool,
@@ -841,6 +858,24 @@ mod tests {
             resolve_screen_mode(Some(ScreenMode::Minimal), false, true),
             ScreenMode::Minimal
         );
+    }
+
+    #[test]
+    fn reader_preference_respects_visual_overrides() {
+        use super::super::ScreenMode;
+        let saved = Some(" ReAdEr ");
+        let preference = reader_preference(false, false, false, saved);
+        assert_eq!(
+            resolve_screen_mode(preference, true, true),
+            ScreenMode::Reader
+        );
+        assert_eq!(reader_preference(false, true, false, saved), None);
+        assert_eq!(reader_preference(false, false, true, saved), None);
+        assert_eq!(
+            reader_preference(true, false, false, Some("minimal")),
+            Some(ScreenMode::Reader)
+        );
+        assert_eq!(crate::settings::canonical_screen_mode(saved), "reader");
     }
 
     #[test]

@@ -201,16 +201,6 @@ pub fn stream_messages<'a>(
                     final_input_tokens = message.usage.input_tokens;
                     final_cache_read_input_tokens = message.usage.cache_read_input_tokens;
                     final_cache_creation_input_tokens = message.usage.cache_creation_input_tokens;
-                    crate::request_accounting::observe_usage(
-                        &message.model,
-                        &message_usage(
-                            final_input_tokens,
-                            final_cache_read_input_tokens,
-                            final_cache_creation_input_tokens,
-                            message.usage.output_tokens,
-                        ),
-                        None,
-                    );
                     // Yield the real id, model, and input usage before any content
                     // Partial-mode framing then emits them on the real `message_start` instead of a synthesized placeholder
                     yield SamplingEvent::ResponseStarted {
@@ -614,16 +604,6 @@ pub fn stream_messages<'a>(
                     if let Some(cache_creation) = usage.cache_creation_input_tokens {
                         final_cache_creation_input_tokens = cache_creation;
                     }
-                    crate::request_accounting::observe_usage(
-                        final_model.as_deref().unwrap_or_default(),
-                        &message_usage(
-                            final_input_tokens,
-                            final_cache_read_input_tokens,
-                            final_cache_creation_input_tokens,
-                            final_output_tokens,
-                        ),
-                        None,
-                    );
                 }
 
                 // The terminal event ends the read (see `drain_after_terminal` below)

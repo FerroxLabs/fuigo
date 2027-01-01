@@ -313,6 +313,11 @@ pub(super) fn handle_session_notification_with_origin(
         return false;
     };
     match &session_notif.update {
+        FuigoSessionUpdate::ConfigNotice { message }
+            if message == fuigo_shell::extensions::notification::NATIVE_STORE_TIMEOUT_NOTICE =>
+        {
+            return app.note_native_store_timeout();
+        }
         FuigoSessionUpdate::TaskBackgrounded { .. } => {
             return handle_task_backgrounded(notif, app);
         }
@@ -418,6 +423,8 @@ pub(super) fn handle_session_notification_with_origin(
     let mut welcome_notice: Option<String> = None;
     let mut deferred_subagent_finish: Option<SessionNotification> = None;
     let root_session_id: &str = session_notif.session_id.0.as_ref();
+    let reader_silent = agent.scrollback.reader_silent;
+    agent.scrollback.reader_silent |= meta.is_replay || agent.session.loading_replay;
     let changed = match session_notif.update {
         // F3-SNAP-13: a session file that could not be saved is one toast; it does not fail the turn.
         FuigoSessionUpdate::RetryState(
@@ -644,30 +651,31 @@ pub(super) fn handle_session_notification_with_origin(
                     true
                 }
             } else {
-                terminal_outcome =
-                    Some(super::super::turn_completion::finalize_turn_from_terminal(
-                        agent,
-                        root_session_id,
-                        super::super::turn_completion::TerminalSignal {
-                            prompt_id: Some(&prompt_id),
-                            stop_reason: Some(&stop_reason),
-                            agent_result: agent_result.as_deref(),
-                            cancel_trigger: terminal_meta_str(
-                                session_notif.meta.as_ref(),
-                                super::super::turn_completion::CANCEL_TRIGGER_KEY,
-                            ),
-                            cancellation_category: terminal_meta_str(
-                                session_notif.meta.as_ref(),
-                                super::super::turn_completion::CANCELLATION_CATEGORY_KEY,
-                            ),
-                            cancellation_context: session_notif.meta.as_ref().and_then(|m| {
-                                m.get(super::super::turn_completion::CANCELLATION_CONTEXT_KEY)
-                            }),
-                            error_kind,
-                            verdicts: verdicts.as_ref(),
-                            tokens,
-                        },
-                    ));
+                terminal_outcome = Some(super::super::turn_completion::apply_live_terminal(
+                    agent,
+                    app.pending_running_adoptions.get_mut(&parent_id),
+                    true,
+                    root_session_id,
+                    super::super::turn_completion::TerminalSignal {
+                        prompt_id: Some(&prompt_id),
+                        stop_reason: Some(&stop_reason),
+                        agent_result: agent_result.as_deref(),
+                        cancel_trigger: terminal_meta_str(
+                            session_notif.meta.as_ref(),
+                            super::super::turn_completion::CANCEL_TRIGGER_KEY,
+                        ),
+                        cancellation_category: terminal_meta_str(
+                            session_notif.meta.as_ref(),
+                            super::super::turn_completion::CANCELLATION_CATEGORY_KEY,
+                        ),
+                        cancellation_context: session_notif.meta.as_ref().and_then(|m| {
+                            m.get(super::super::turn_completion::CANCELLATION_CONTEXT_KEY)
+                        }),
+                        error_kind,
+                        verdicts: verdicts.as_ref(),
+                        tokens,
+                    },
+                ));
                 false
             }
         }
@@ -843,6 +851,9 @@ pub(super) fn handle_session_notification_with_origin(
             child_view
                 .prompt
                 .set_screen_mode(agent.prompt.slash_controller.screen_mode());
+            child_view
+                .scrollback
+                .set_reader(agent.scrollback.reader.is_some());
             child_view.app_chat_mode = agent.app_chat_mode;
             let recap_visible = agent
                 .prompt
@@ -1097,6 +1108,7 @@ pub(super) fn handle_session_notification_with_origin(
         }
         FuigoSessionUpdate::HookAnnotation { message } => {
             if app.appearance.disable_plugins {
+                agent.scrollback.reader_silent = reader_silent;
                 return false;
             }
             tracing::debug!("Hook annotation: {message}");
@@ -1311,6 +1323,7 @@ pub(super) fn handle_session_notification_with_origin(
                 if selection_changed {
                     agent.refresh_context_total();
                 }
+                agent.scrollback.reader_silent = reader_silent;
                 return selection_changed;
             }
             use fuigo_shell::sampling::types::ReasoningEffort;
@@ -1518,9 +1531,13 @@ pub(super) fn handle_session_notification_with_origin(
                 notif.method.as_ref(),
                 std::mem::discriminant(&session_notif.update)
             );
+            agent.scrollback.reader_silent = reader_silent;
             return false;
         }
     };
+    if let Some(agent) = app.agents.get_mut(&parent_id) {
+        agent.scrollback.reader_silent = reader_silent;
+    }
     let mut changed = changed;
     let welcome_changed =
         welcome_notice.is_some_and(|message| show_notice_on_welcome(app, parent_id, &message));

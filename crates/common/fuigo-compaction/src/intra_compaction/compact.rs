@@ -805,7 +805,9 @@ where
 fn compaction_sample_error_to_intra(err: CompactionSampleError) -> IntraCompactionError {
     match err {
         CompactionSampleError::Timeout { .. } => IntraCompactionError::Timeout,
-        CompactionSampleError::Build(msg) => IntraCompactionError::SamplerBuild(msg),
+        CompactionSampleError::Build(msg) | CompactionSampleError::RetryVeto(msg) => {
+            IntraCompactionError::SamplerBuild(msg)
+        }
         CompactionSampleError::Start(msg) => IntraCompactionError::SamplerStart(msg),
         CompactionSampleError::ContextOverflow(msg) => IntraCompactionError::ContextOverflow(msg),
         CompactionSampleError::EmptyResponse => IntraCompactionError::EmptyResponse,

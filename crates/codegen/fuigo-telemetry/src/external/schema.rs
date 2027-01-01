@@ -577,7 +577,8 @@ pub(crate) fn sanitize_client_identifier(raw: &str) -> &'static str {
 /// `screen_mode` allowlist (pinned by test).
 /// Like `client_identifier`, the underlying value is externally controlled free text from ACP prompt metadata (`_meta.screenMode`).
 /// It must never pass verbatim; unknown values collapse to `"other"`.
-pub(crate) const KNOWN_SCREEN_MODES: &[&str] = &["fullscreen", "inline", "minimal", "headless"];
+pub(crate) const KNOWN_SCREEN_MODES: &[&str] =
+    &["fullscreen", "inline", "minimal", "headless", "reader"];
 
 pub(crate) fn sanitize_screen_mode(raw: &str) -> &'static str {
     KNOWN_SCREEN_MODES

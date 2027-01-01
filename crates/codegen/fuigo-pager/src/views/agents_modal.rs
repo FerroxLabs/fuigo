@@ -2182,13 +2182,22 @@ fn switch_agents_tab(state: &mut AgentsModalState, tab: AgentsTab) {
     state.search_active = false;
 }
 /// Handle a key event while the agents modal is open.
-pub fn handle_agents_key(state: &mut AgentsModalState, key: &KeyEvent) -> AgentsModalOutcome {
+#[cfg(test)]
+fn handle_agents_key(state: &mut AgentsModalState, key: &KeyEvent) -> AgentsModalOutcome {
+    handle_agents_key_with_decision(state, key, true)
+}
+
+pub(crate) fn handle_agents_key_with_decision(
+    state: &mut AgentsModalState,
+    key: &KeyEvent,
+    ready: bool,
+) -> AgentsModalOutcome {
     state.message = None;
     if state.persona_input.is_some() && state.active_tab == AgentsTab::Personas {
-        return handle_persona_create_form_key(state, key);
+        return handle_persona_create_form_key(state, key, ready);
     }
     if state.persona_confirm.is_some() && state.active_tab == AgentsTab::Personas {
-        return handle_persona_confirm_key(state, key);
+        return handle_persona_confirm_key(state, key, ready);
     }
     if state.search_active {
         if key.code == KeyCode::Esc {
@@ -2245,7 +2254,7 @@ pub fn handle_agents_key(state: &mut AgentsModalState, key: &KeyEvent) -> Agents
         return AgentsModalOutcome::Changed;
     }
     match state.active_tab {
-        AgentsTab::Agents => handle_agents_tab_key(state, key),
+        AgentsTab::Agents => handle_agents_tab_key(state, key, ready),
         AgentsTab::Personas => handle_personas_tab_key(state, key),
     }
 }
@@ -2287,7 +2296,11 @@ fn finish_line_edit(outcome: LineEditOutcome) -> AgentsModalOutcome {
     }
 }
 /// Handle key input specific to the Agents tab.
-fn handle_agents_tab_key(state: &mut AgentsModalState, key: &KeyEvent) -> AgentsModalOutcome {
+fn handle_agents_tab_key(
+    state: &mut AgentsModalState,
+    key: &KeyEvent,
+    ready: bool,
+) -> AgentsModalOutcome {
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => {
             state.select_next();
@@ -2357,7 +2370,7 @@ fn handle_agents_tab_key(state: &mut AgentsModalState, key: &KeyEvent) -> Agents
             AgentsModalOutcome::Changed
         }
         KeyCode::Char('q') => AgentsModalOutcome::Close,
-        KeyCode::Char('s') => {
+        KeyCode::Char('s') if ready => {
             let Some((is_plugin, name)) = state
                 .agents
                 .get(state.selected)
@@ -2384,7 +2397,7 @@ fn handle_agents_tab_key(state: &mut AgentsModalState, key: &KeyEvent) -> Agents
                 },
             )
         }
-        KeyCode::Char('t') => {
+        KeyCode::Char('t') if ready => {
             let Some((name, enabled)) = state
                 .agents
                 .get(state.selected)
@@ -2561,6 +2574,7 @@ fn persona_create_form_field_nav_scroll(
 fn handle_persona_create_form_key(
     state: &mut AgentsModalState,
     key: &KeyEvent,
+    ready: bool,
 ) -> AgentsModalOutcome {
     let Some(input) = state.persona_input.as_mut() else {
         return AgentsModalOutcome::Unchanged;
@@ -2586,6 +2600,9 @@ fn handle_persona_create_form_key(
         return AgentsModalOutcome::Changed;
     }
     if key.code == KeyCode::Enter {
+        if !ready {
+            return AgentsModalOutcome::Unchanged;
+        }
         let name = input.name().trim().to_string();
         let description = input.description().trim().to_string();
         let instructions = input.instructions().trim().to_string();
@@ -2615,9 +2632,13 @@ fn handle_persona_create_form_key(
     finish_line_edit(editor.handle_key(key))
 }
 /// Handle key input in the persona confirm dialog.
-fn handle_persona_confirm_key(state: &mut AgentsModalState, key: &KeyEvent) -> AgentsModalOutcome {
+fn handle_persona_confirm_key(
+    state: &mut AgentsModalState,
+    key: &KeyEvent,
+    ready: bool,
+) -> AgentsModalOutcome {
     match key.code {
-        KeyCode::Char('y') | KeyCode::Char('Y') => {
+        KeyCode::Char('y') | KeyCode::Char('Y') if ready => {
             let Some(confirm) = state.persona_confirm.take() else {
                 return AgentsModalOutcome::Unchanged;
             };
@@ -3214,7 +3235,7 @@ mod tests {
             s.active_tab = AgentsTab::Agents;
             assert!(!s.search_active);
             assert!(matches!(
-                handle_agents_tab_key(&mut s, &KeyEvent::new(code, KeyModifiers::NONE)),
+                handle_agents_tab_key(&mut s, &KeyEvent::new(code, KeyModifiers::NONE), true),
                 AgentsModalOutcome::Changed
             ));
             assert!(s.search_active, "{code:?} must activate Agents-tab search");
@@ -3243,7 +3264,7 @@ mod tests {
             let mut agents = make_persona_state(vec![], "", 0);
             agents.active_tab = AgentsTab::Agents;
             assert!(matches!(
-                handle_agents_tab_key(&mut agents, &KeyEvent::new(KeyCode::Char('i'), mods)),
+                handle_agents_tab_key(&mut agents, &KeyEvent::new(KeyCode::Char('i'), mods), true),
                 AgentsModalOutcome::Unchanged
             ));
             assert!(!agents.search_active);
@@ -3757,7 +3778,11 @@ mod tests {
     }
 
     fn press(state: &mut AgentsModalState, c: char) -> AgentsModalOutcome {
-        handle_agents_tab_key(state, &KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+        handle_agents_tab_key(
+            state,
+            &KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            true,
+        )
     }
 
     #[test]

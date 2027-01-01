@@ -210,6 +210,14 @@ impl SubagentCatalogPane {
         Some((entry.kind?, &entry.label))
     }
 
+    pub(crate) fn prepare_reader(&mut self, height: u16) {
+        self.list_state.prepare_layout(&self.entries, 80, height);
+    }
+
+    pub(crate) fn reader_row(&self) -> (&str, usize, usize) {
+        self.list_state.reader_row(&self.entries)
+    }
+
     // -- Input handling ------------------------------------------------------
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> bool {

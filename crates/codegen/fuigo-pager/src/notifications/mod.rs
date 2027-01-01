@@ -127,9 +127,17 @@ impl NotificationService {
         if !self.is_event_enabled(&event.kind) {
             return;
         }
+        let protocol = if crate::app::current_screen_mode().is_reader() {
+            if self.config.method != NotificationMethod::Bel {
+                return;
+            }
+            protocol::NotificationProtocol::Bel
+        } else {
+            self.protocol
+        };
         if self.should_emit_terminal() {
             protocol::emit_notification(
-                self.protocol,
+                protocol,
                 &event.title,
                 &event.body,
                 self.terminal_ctx,
@@ -167,6 +175,9 @@ impl NotificationService {
     /// Flush the tab title and progress bar to the idle state through the writer queue.
     /// Call before `notify()` so Ghostty's notification popup picks up the updated (non-spinning) title instead of a stale "Responding" subtitle.
     pub fn flush_idle_state(&mut self, state: &title::TitleState<'_>) {
+        if crate::app::current_screen_mode().is_reader() {
+            return;
+        }
         let mut buf = String::new();
 
         if self.config.title.enabled
@@ -187,6 +198,9 @@ impl NotificationService {
     /// The caller can route these through the frame pipeline (`pending_notification_escapes`) so they go through the writer thread.
     /// They are then ordered correctly relative to previous frames that may still carry the busy title.
     pub fn build_idle_escapes(&mut self, state: &title::TitleState<'_>) -> Option<String> {
+        if crate::app::current_screen_mode().is_reader() {
+            return None;
+        }
         let mut buf = String::new();
 
         if self.config.title.enabled
@@ -208,6 +222,9 @@ impl NotificationService {
     /// Returns escape sequences to emit (title and progress) as a single `String`, or `None` if nothing changed.
     /// The caller should route these bytes through the frame pipeline's `post_flush_escapes`.
     pub fn on_tick(&mut self, state: &title::TitleState<'_>) -> Option<String> {
+        if crate::app::current_screen_mode().is_reader() {
+            return None;
+        }
         let mut buf = String::new();
 
         if self.config.title.enabled
@@ -245,6 +262,9 @@ impl NotificationService {
     }
 
     pub fn shutdown(&mut self) {
+        if crate::app::current_screen_mode().is_reader() {
+            return;
+        }
         // Reset the tab title back to "fuigo" so it doesn't linger on the last activity label after exit
         let mut buf = self.title_manager.reset();
         self.clear_progress_into(&mut buf);

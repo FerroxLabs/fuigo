@@ -470,6 +470,8 @@ async fn e2e_config_removed_keeps_replacement_client_marks_shutdown_no_restart()
             tx.send(McpClientEvent::ConfigDiff {
                 added: vec![],
                 removed: vec!["svr".to_string()],
+                retained_cached: Vec::new(),
+                removed_in_backoff: Vec::new(),
             })
             .unwrap();
             tokio::task::yield_now().await;
@@ -533,6 +535,8 @@ async fn e2e_intentional_shutdown_suppresses_restart_on_transport_closed() {
             tx.send(McpClientEvent::ConfigDiff {
                 added: vec![],
                 removed: vec!["svr".to_string()],
+                retained_cached: Vec::new(),
+                removed_in_backoff: Vec::new(),
             })
             .unwrap();
             tokio::task::yield_now().await;
@@ -752,17 +756,13 @@ async fn e2e_burst_transport_closed_coalesces_to_single_restart() {
         .await;
 }
 
-/// Scenario 9: flapping server, never reliably available.
-///
-/// A server that repeatedly crashes across SEPARATE coalesce windows must produce one independent restart cycle per crash.
-/// Each crash is treated as a fresh transport death (the previous `Ready` cleared any shutdown mark).
-/// Every cycle therefore drops the client and restarts again.
-///
-/// The mock's `respawn_stdio` re-inserts the recovered `Arc<McpClient>` into `owned_clients` on a scripted `Ok` (mirroring production).
-/// Each cycle therefore starts from an "available" state with no manual re-seeding between cycles.
 #[tokio::test(start_paused = true, flavor = "current_thread")]
-async fn e2e_flapping_server_restarts_on_each_crash_cycle() {
-    let mcp_state = Arc::new(TokioMutex::new(McpState::new(vec![])));
+async fn e2e_four_short_runs_spend_one_restart_budget() {
+    let mcp_state = Arc::new(TokioMutex::new(McpState::new(vec![
+        agent_client_protocol::McpServer::Stdio(agent_client_protocol::McpServerStdio::new(
+            "flappy", "/fixture",
+        )),
+    ])));
     seed_clients(&mcp_state, &["flappy"]).await;
     let shutdown = new_shutdown_state();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<McpClientEvent>();
@@ -792,7 +792,7 @@ async fn e2e_flapping_server_restarts_on_each_crash_cycle() {
                 std::path::PathBuf::from("."),
             ));
 
-            for cycle in 0..3 {
+            for (cycle, backoff) in [1, 4, 16, 1].into_iter().enumerate() {
                 // Each cycle: client is up, then the transport dies.
                 send_transport_closed(&tx, &mcp_state, "flappy").await;
                 tokio::task::yield_now().await;
@@ -808,9 +808,17 @@ async fn e2e_flapping_server_restarts_on_each_crash_cycle() {
                     "cycle {cycle}: a crash is never an intentional teardown",
                 );
 
-                tokio::time::advance(Duration::from_secs(1)).await; // BACKOFF[0] fires the respawn
+                tokio::time::advance(Duration::from_secs(backoff)).await;
                 settle().await;
 
+                if cycle == 3 {
+                    assert!(!has_client(&mcp_state, "flappy").await);
+                    assert_eq!(
+                        assert_actions.pushes_with_reason(McpServerStatusReason::RestartFailed),
+                        1
+                    );
+                    continue;
+                }
                 assert_eq!(
                     assert_actions.respawn_calls().len(),
                     cycle + 1,
@@ -826,7 +834,7 @@ async fn e2e_flapping_server_restarts_on_each_crash_cycle() {
             assert_eq!(
                 assert_actions.respawn_calls(),
                 vec!["flappy".to_string(); 3],
-                "three crash cycles → three independent restarts",
+                "four crashes share three attempts",
             );
             assert_eq!(
                 assert_actions.pushes_with_reason(McpServerStatusReason::RestartSucceeded),
@@ -1015,6 +1023,8 @@ async fn e2e_remove_readd_race_keeps_replacement_client() {
             tx.send(McpClientEvent::ConfigDiff {
                 added: vec!["demo-mcp".to_string()],
                 removed: vec!["demo-mcp".to_string()],
+                retained_cached: Vec::new(),
+                removed_in_backoff: Vec::new(),
             })
             .unwrap();
 

@@ -158,6 +158,8 @@ mod mcp_failed_reminder;
 mod mcp_share;
 #[path = "acp_session_impl/model_switch.rs"]
 mod model_switch;
+pub(in crate::session) use model_switch::is_model_minted;
+pub(crate) use model_switch::switch_outcome_unknown;
 #[path = "acp_session_impl/parent_message.rs"]
 mod parent_message;
 #[path = "acp_session_impl/peer_admit.rs"]

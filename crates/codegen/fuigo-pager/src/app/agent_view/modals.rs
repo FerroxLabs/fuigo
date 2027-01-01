@@ -16,10 +16,11 @@ impl AgentView {
         &mut self,
         key: &crossterm::event::KeyEvent,
     ) -> InputOutcome {
+        let ready = self.decision_ready();
         let Some(ref mut state) = self.agents_modal else {
             return InputOutcome::Unchanged;
         };
-        match crate::views::agents_modal::handle_agents_key(state, key) {
+        match crate::views::agents_modal::handle_agents_key_with_decision(state, key, ready) {
             crate::views::agents_modal::AgentsModalOutcome::Close => {
                 self.agents_modal = None;
                 InputOutcome::Changed

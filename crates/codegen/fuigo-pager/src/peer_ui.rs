@@ -692,6 +692,10 @@ impl PeerHoldDialog {
     }
 
     /// Whether the last frame painted the fixed sentence and legend and no resize came since (what lets `a` act).
+    pub(crate) fn reader_delivered(&self) {
+        self.fits.set(!self.expired);
+    }
+
     pub fn fits(&self) -> bool {
         self.fits.get()
     }

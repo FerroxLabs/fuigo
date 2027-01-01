@@ -448,14 +448,16 @@ fn cancel_login_from_dashboard_drops_reauth_stashed_prompt() {
 }
 #[test]
 fn resolve_location_input_expands_and_joins() {
-    let cwd = PathBuf::from("/work/dir");
+    let root = std::env::temp_dir();
+    let cwd = root.join("work").join("dir");
+    let absolute = root.join("abs").join("path");
     assert_eq!(
-        resolve_location_input("/abs/path", &cwd),
-        Some(PathBuf::from("/abs/path"))
+        resolve_location_input(&absolute.to_string_lossy(), &cwd),
+        Some(absolute)
     );
     assert_eq!(
         resolve_location_input("sub/dir", &cwd),
-        Some(PathBuf::from("/work/dir/sub/dir"))
+        Some(cwd.join("sub").join("dir"))
     );
     let home = fuigo_dirs::home_dir().expect("home dir");
     assert_eq!(resolve_location_input("~", &cwd), Some(home.clone()));
@@ -466,18 +468,20 @@ fn resolve_location_input_expands_and_joins() {
 /// shell completes it); both name the same folder as the bare text.
 #[test]
 fn resolve_location_input_accepts_quoted_and_escaped_paths() {
-    let cwd = PathBuf::from("/work/dir");
+    let root = std::env::temp_dir();
+    let cwd = root.join("work").join("dir");
+    let absolute = root.join("abs").join("my dir");
     assert_eq!(
-        resolve_location_input("\"/abs/my dir\"", &cwd),
-        Some(PathBuf::from("/abs/my dir"))
+        resolve_location_input(&format!("\"{}\"", absolute.display()), &cwd),
+        Some(absolute.clone())
     );
     assert_eq!(
-        resolve_location_input("'/abs/my dir'", &cwd),
-        Some(PathBuf::from("/abs/my dir"))
+        resolve_location_input(&format!("'{}'", absolute.display()), &cwd),
+        Some(absolute)
     );
     assert_eq!(
         resolve_location_input("  \"sub dir/x\"  ", &cwd),
-        Some(PathBuf::from("/work/dir/sub dir/x"))
+        Some(cwd.join("sub dir").join("x"))
     );
     let home = fuigo_dirs::home_dir().expect("home dir");
     assert_eq!(
@@ -496,9 +500,10 @@ fn resolve_location_input_accepts_quoted_and_escaped_paths() {
         );
     }
     // Quotes that do not wrap the whole text are part of the name.
+    let apostrophe = root.join("abs").join("it's");
     assert_eq!(
-        resolve_location_input("/abs/it's", &cwd),
-        Some(PathBuf::from("/abs/it's"))
+        resolve_location_input(&apostrophe.to_string_lossy(), &cwd),
+        Some(apostrophe)
     );
     assert_eq!(resolve_location_input("\"\"", &cwd), None);
 }
@@ -3827,11 +3832,11 @@ fn dashboard_attach_subagent_switches_to_parent_with_subagent_focused() {
 fn dashboard_attach_subagent_lazily_replays_deferred_transcript() {
     let child_sid = "child-dash-defer".to_string();
     let home = tempfile::tempdir().unwrap();
-    let session_dir = home
-        .path()
-        .join("sessions")
-        .join(urlencoding::encode("/tmp").as_ref())
-        .join(&child_sid);
+    let mut app = test_app_with_agent();
+    #[allow(clippy::disallowed_methods)] // test fixture in a temporary home
+    let session_dir =
+        fuigo_config::sessions_cwd_dir_in(home.path(), &fuigo_paths::path_key(&app.cwd))
+            .join(&child_sid);
     std::fs::create_dir_all(&session_dir).unwrap();
     std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
     let tool_line = format!(
@@ -3839,7 +3844,6 @@ fn dashboard_attach_subagent_lazily_replays_deferred_transcript() {
     );
     std::fs::write(session_dir.join("updates.jsonl"), tool_line + "\n").unwrap();
     crate::app::subagent::set_replay_fuigo_home_for_tests(Some(home.path().to_path_buf()));
-    let mut app = test_app_with_agent();
     open_dashboard(&mut app);
     let parent = AgentId(0);
     app.agents

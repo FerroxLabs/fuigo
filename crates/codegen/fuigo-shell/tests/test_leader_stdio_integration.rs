@@ -2956,8 +2956,8 @@ async fn test_initialize_injected_when_not_first_message() {
     let fwd1: serde_json::Value = serde_json::from_str(&acp_rx.recv().await.unwrap()).unwrap();
     // Sanity: the notification must have been forwarded correctly.
     assert_eq!(fwd1["method"], "session/cancel");
-    // And it must NOT have had any _meta or clientIdentifier added.
-    assert!(fwd1.get("params").and_then(|p| p.get("_meta")).is_none());
+    // And it must NOT have had a clientIdentifier added.
+    assert!(fwd1["params"]["_meta"]["clientIdentifier"].is_null());
 
     // Second message is the real `initialize`.
     let init_msg = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;

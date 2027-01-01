@@ -1,5 +1,7 @@
 # Terminal Support and Troubleshooting
 
+[Screen reader (preview)](32-screen-reader.md) writes labeled text to terminal history and uses the terminal’s own screen reader.
+
 Fuigo runs as a full-screen TUI. It relies on terminal support for color,
 clipboard, keyboard input, mouse input, and full-screen display. Terminals,
 multiplexers, containers, and SSH sessions can handle these features differently.

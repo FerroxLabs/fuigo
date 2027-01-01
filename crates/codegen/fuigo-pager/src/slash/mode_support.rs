@@ -27,6 +27,7 @@ impl ModeSupport {
         match self {
             Self::Both => true,
             Self::FullscreenOnly(_) => !mode.is_minimal(),
+            Self::MinimalOnly(Remedy::AlreadyInMode) => mode.is_minimal() || mode.is_reader(),
             Self::MinimalOnly(_) => mode.is_minimal(),
         }
     }

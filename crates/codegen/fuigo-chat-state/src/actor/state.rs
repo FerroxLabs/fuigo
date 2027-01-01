@@ -172,13 +172,7 @@ pub(crate) struct ChatState {
     /// (or last reseed). `total_tokens − estimate_at_last_response` is the
     /// provider-side overhead carried across compaction.
     pub estimate_at_last_response: u64,
-    /// Per-turn token usage from the most recent model response.
-    /// Stashed by `record_last_turn_usage()` and read at `PromptResponse`
-    /// construction to enrich `_meta` with `inputTokens` / `outputTokens` /
-    /// `cachedReadTokens`. `None` means no model turn has completed yet
-    /// in this session (or this is a freshly restored session that did not
-    /// persist last_turn_usage). Always overwritten by the most recent turn —
-    /// historical turns are not retained here.
+    /// Billed usage of the most recent model call with a usage report, for the `billed*` prompt response fields.
     pub last_turn_usage: Option<TokenUsage>,
     /// The last attempt's own usage within that response (`last_turn_usage` sums every resend for billing).
     pub last_attempt_usage: Option<TokenUsage>,

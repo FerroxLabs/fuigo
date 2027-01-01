@@ -607,15 +607,15 @@ fn tool_cache_seal_needs_the_digest_in_the_approved_set_and_never_changes_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(STORE_FILENAME);
     // No record at all: refused, nothing written.
-    assert!(seal_tool_cache_at(&path, "k", "d1", "h1").is_err());
+    assert!(seal_tool_cache_at(&path, "k", "k", "d1", "h1").is_err());
     assert!(matches!(load_store_at(&path), StoreState::Missing));
 
     approve_mcp_definition_at(&path, "k", "d1").unwrap();
     // A digest outside the set: refused.
-    assert!(seal_tool_cache_at(&path, "k", "d2", "h1").is_err());
+    assert!(seal_tool_cache_at(&path, "k", "k", "d2", "h1").is_err());
     assert_eq!(load_store_at(&path).tool_cache_seal("k"), None);
 
-    assert!(seal_tool_cache_at(&path, "k", "d1", "h1").unwrap());
+    assert!(seal_tool_cache_at(&path, "k", "k", "d1", "h1").unwrap());
     let state = load_store_at(&path);
     assert_eq!(state.tool_cache_seal("k"), Some("h1"));
     assert_eq!(state.digests("k"), Some(&["d1".to_string()][..]));
@@ -626,11 +626,11 @@ fn an_identical_seal_makes_no_store_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(STORE_FILENAME);
     approve_mcp_definition_at(&path, "k", "d1").unwrap();
-    assert!(seal_tool_cache_at(&path, "k", "d1", "h1").unwrap());
+    assert!(seal_tool_cache_at(&path, "k", "k", "d1", "h1").unwrap());
     let before = std::fs::metadata(&path).unwrap().modified().unwrap();
     let bytes = std::fs::read(&path).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    assert!(!seal_tool_cache_at(&path, "k", "d1", "h1").unwrap());
+    assert!(!seal_tool_cache_at(&path, "k", "k", "d1", "h1").unwrap());
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(
         std::fs::metadata(&path).unwrap().modified().unwrap(),
@@ -658,7 +658,7 @@ fn stores_with_and_without_the_seal_field_load_both_ways() {
         Some(&["d1".to_string()][..])
     );
 
-    assert!(seal_tool_cache_at(&path, "k", "d1", "h1").unwrap());
+    assert!(seal_tool_cache_at(&path, "k", "k", "d1", "h1").unwrap());
     let new = std::fs::read(&path).unwrap();
     assert!(String::from_utf8_lossy(&new).contains("tool_cache"));
     let parsed: StoreFile1050 = serde_json::from_slice(&new).expect("1.0.50 parses the new store");
@@ -670,7 +670,7 @@ fn an_unavailable_store_refuses_the_seal_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(STORE_FILENAME);
     std::fs::write(&path, b"{not json").unwrap();
-    assert!(seal_tool_cache_at(&path, "k", "d1", "h1").is_err());
+    assert!(seal_tool_cache_at(&path, "k", "k", "d1", "h1").is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
 }
 
@@ -682,7 +682,7 @@ fn a_read_only_store_fails_the_seal_write() {
     approve_mcp_definition_at(&path, "k", "d1").unwrap();
     let result = {
         let _ro = fuigo_config::fs_atomic::stage_fault::fail_writes_under(dir.path());
-        seal_tool_cache_at(&path, "k", "d1", "h1")
+        seal_tool_cache_at(&path, "k", "k", "d1", "h1")
     };
     assert!(result.is_err());
     assert_eq!(load_store_at(&path).tool_cache_seal("k"), None);

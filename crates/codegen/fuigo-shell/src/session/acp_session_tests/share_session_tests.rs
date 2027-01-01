@@ -124,7 +124,8 @@ where
 fn trace(host: &Host) -> Vec<serde_json::Value> {
     std::fs::read_to_string(host.root.join("trace.jsonl"))
         .unwrap_or_default()
-        .lines()
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n')) // the child may be writing the last one
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
@@ -392,12 +393,14 @@ fn a_revocation_refuses_new_calls_from_a_session_that_holds_the_server() {
         let text = std::fs::read_to_string(&host.config).unwrap();
         std::fs::write(&host.config, format!("{text}enabled = false\n")).unwrap();
         let refused = call(&a, "disabled").await.unwrap_err();
+        assert!(refused.starts_with("MCP call was not sent: "), "{refused}");
         assert!(refused.contains("disabled"), "{refused}");
         std::fs::write(&host.config, &text).unwrap();
         call(&b, "enabled-again").await.unwrap();
 
         std::fs::remove_file(ap::store_path()).unwrap();
         let refused = call(&b, "revoked").await.unwrap_err();
+        assert!(refused.starts_with("MCP call was not sent: "), "{refused}");
         assert!(refused.contains("revoked"), "{refused}");
 
         assert_eq!(
@@ -1440,7 +1443,7 @@ async fn reload(host: &Host, actor: &SessionActor, file: String) {
         ap::approve_mcp_definition(&definition.key, &definition.digest).unwrap();
     }
     let turn = actor.mcp_merge.turn.lock().await;
-    let changed = actor.swap_mcp_servers(desired, Vec::new()).await;
+    let changed = actor.swap_mcp_servers(desired, Vec::new(), false).await;
     drop(turn);
     assert!(changed, "the list changed");
     actor.ensure_mcp_tools_initialized().await;
@@ -1509,6 +1512,44 @@ fn a_config_change_keeps_following_the_shared_server() {
             assert_eq!(count(&host, "label", label), 1, "{label} was sent once");
         }
         drop(a);
+        share.close().await;
+    });
+}
+
+#[test]
+fn a_queued_private_relist_cannot_erase_shared_tools() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let host = host("share = false");
+    run(async {
+        let share = crate::agent::share_host::HostShare::new();
+        let pool = share.pool();
+        let actor = session(&host, Some(&pool), true).await;
+        let (tx, mut queued) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(actor.mcp_state.lock().await.relist_request(SERVER))
+            .unwrap();
+        let config = std::fs::read_to_string(&host.config).unwrap();
+        reload(
+            &host,
+            &actor,
+            config.replace("share = false", "share = true"),
+        )
+        .await;
+        wait_for("the replacement lease lists its tools", || async {
+            shared(&actor).await && lists(&actor).await
+        })
+        .await;
+        actor.relist_mcp_request(queued.recv().await.unwrap()).await;
+
+        assert!(
+            call(&actor, "after-queued-list")
+                .await
+                .unwrap()
+                .contains("after-queued-list")
+        );
+        assert_eq!(count(&host, "event", "start"), 2);
+        drop(actor);
         share.close().await;
     });
 }
@@ -1615,14 +1656,19 @@ fn a_private_start_beside_a_held_lease_spawns_nothing_and_keeps_the_tools() {
         let pool = share.pool();
         let a = session(&host, Some(&pool), true).await;
         assert!(shared(&a).await);
-        let generation_now = a.mcp_state.lock().await.generation();
+        let id = a
+            .mcp_state
+            .lock()
+            .await
+            .server_id(SERVER)
+            .expect("configured");
 
         let (tools, _) = a
-            .start_shared_privately(SERVER, generation_now)
+            .start_shared_privately(SERVER, id)
             .await
             .expect("the loser of the race takes the lease's listing");
         assert!(tools.iter().any(|tool| tool.name == "echo"), "{tools:?}");
-        assert!(a.respawn_stdio(SERVER).await.is_err());
+        assert!(a.respawn_stdio(SERVER, None).await.is_err());
         assert_eq!(
             count(&host, "event", "start"),
             1,
@@ -2352,6 +2398,89 @@ fn a_server_that_keeps_dying_stops_restarting_and_runs_privately() {
         assert_eq!(count(&host, "event", "start"), 5, "nothing restarts after");
         assert_eq!(count(&host, "label", "private"), 1);
         drop(a);
+        share.close().await;
+    });
+}
+
+async fn call_with_final_reply_parked(host: &Host, actor: &SessionActor) -> String {
+    let (client, member) = {
+        let state = actor.mcp_state.lock().await;
+        (
+            state.get_client(SERVER).cloned(),
+            state.pooled_membership(SERVER),
+        )
+    };
+    let gate = host.root.join("hold-reply");
+    std::fs::write(&gate, "").unwrap();
+    std::fs::write(host.root.join("exit-after-reply"), "").unwrap();
+    let request = call(actor, "final");
+    tokio::pin!(request);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut request => panic!("the reply is still held: {result:?}"),
+            _ = async {
+                while count(host, "label", "final") == 0 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        std::fs::remove_file(gate).unwrap();
+        if let Some(client) = client {
+            while client.is_healthy().await {
+                tokio::task::yield_now().await;
+            }
+            actor
+                .mcp_state
+                .lock()
+                .await
+                .update_configs_diff(vec![])
+                .unwrap();
+        } else {
+            assert!(member.is_some());
+            while actor.mcp_state.lock().await.pooled_membership(SERVER) == member {
+                tokio::task::yield_now().await;
+            }
+        }
+        let reply = request.await.expect("the buffered reply survives cleanup");
+        assert_eq!(count(host, "label", "final"), 1);
+        reply
+    })
+    .await
+    .expect("the transport exited with the caller parked")
+}
+
+#[test]
+fn a_buffered_private_reply_survives_removal() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let host = host("share = false");
+    run(async {
+        let actor = session(&host, None, false).await;
+        assert!(
+            call_with_final_reply_parked(&host, &actor)
+                .await
+                .contains("final")
+        );
+    });
+}
+
+#[test]
+fn a_buffered_shared_reply_survives_the_session_watcher() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let host = host("share = true");
+    run(async {
+        let share = crate::agent::share_host::HostShare::new();
+        let actor = session(&host, Some(&share.pool()), true).await;
+        assert!(shared(&actor).await);
+        assert!(
+            call_with_final_reply_parked(&host, &actor)
+                .await
+                .contains("final")
+        );
+        drop(actor);
         share.close().await;
     });
 }

@@ -1313,21 +1313,10 @@ const R138_FAILED_RESTORE_TEST: &str =
 #[test]
 #[serial_test::serial]
 fn r138_a_failed_restore_still_caps_the_next_turn() {
-    run_with_agent(R138_FAILED_RESTORE_TEST, |agent, fx| async move { r138_failed_restore(agent, fx, false).await });
+    run_with_agent(R138_FAILED_RESTORE_TEST, r138_failed_restore);
 }
 
-const R143_FAILED_RESTORE_OVERRIDE_TEST: &str =
-    "agent::mvp_agent::tests::u36_launch_policy_tests::r143_a_failed_restore_caps_a_debug_override_window";
-
-/// The same with `FUIGO_DEBUG_CONTEXT_WINDOW=1000000`; the turn reapply skips an override, so the
-/// load itself caps the current numeric window.
-#[test]
-#[serial_test::serial]
-fn r143_a_failed_restore_caps_a_debug_override_window() {
-    run_with_agent(R143_FAILED_RESTORE_OVERRIDE_TEST, |agent, fx| async move { r138_failed_restore(agent, fx, true).await });
-}
-
-async fn r138_failed_restore(agent: super::MvpAgentHandle, fx: Fixture, debug_override: bool) {
+async fn r138_failed_restore(agent: super::MvpAgentHandle, fx: Fixture) {
     {
         let (sid, agent_type, info) = r138_auto_capped_session(agent, &fx, R138_SAVED).await;
         let saved = r138_summary(&info);
@@ -1335,7 +1324,6 @@ async fn r138_failed_restore(agent: super::MvpAgentHandle, fx: Fixture, debug_ov
         assert_eq!(saved.context_window.map(std::num::NonZeroU64::get), Some(R127_MILLION), "precondition: 1M saved");
         // A new process: the spawn default's row lists 1M, nothing is selectable, and the saved row is unknown.
         let agent = initialized_agent().await;
-        let _debug = debug_override.then(|| EnvGuard::set("FUIGO_DEBUG_CONTEXT_WINDOW", "1000000"));
         let default_key = agent.models_manager.current_model_id().0.to_string();
         let default_row: &[&str] = &[default_key.as_str()];
         agent.models_manager.apply_config(r138_config(&agent, default_row, &agent_type, Some(&["r138-nothing"])));

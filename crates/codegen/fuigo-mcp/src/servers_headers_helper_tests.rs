@@ -371,7 +371,7 @@ async fn a_failing_helper_fails_the_connect_without_naming_its_output() {
         .expect_err("helper failed");
     let shown = format!("{err} {err:?}");
     assert!(
-        shown.contains("hh") && shown.contains("headers_helper"),
+        shown.contains("headers_helper exited with code 2"),
         "{shown}"
     );
     assert!(!shown.contains("fake-helper-LEAK-5e6f"), "{shown}");

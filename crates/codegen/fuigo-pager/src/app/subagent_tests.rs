@@ -66,6 +66,76 @@ fn seed_tool_call(view: &mut AgentView) {
     );
 }
 #[test]
+fn reader_announces_a_covered_question_and_keeps_rebuilt_history_quiet() {
+    use crate::app::agent_view::test_fixtures::make_followup_permission_state;
+    use crate::app::reader::tests::{reader_agent, write_focus};
+    use crate::views::agent::ActivePane;
+
+    let mut app = reader_agent();
+    let id = app.active_view.agent_id().unwrap();
+    let child_sid = "research-child";
+    let parent = app.agents.get_mut(&id).unwrap();
+    parent.scrollback.set_reader(true);
+    let mut child = make_min_child_view();
+    child.scrollback.set_reader(true);
+    child.active_pane = ActivePane::Scrollback;
+    parent
+        .subagent_views
+        .insert(child_sid.into(), Box::new(child));
+    parent.active_subagent = Some(child_sid.into());
+
+    let mut question = make_followup_permission_state();
+    question.subagent_label = Some("Researcher".into());
+    parent.permission_queue.push_back(question);
+    let (text, _) = write_focus(&mut app);
+    assert!(
+        text.contains("Waiting for your answer Researcher. Escape returns"),
+        "{text}"
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let parent = app.agents.get_mut(&id).unwrap();
+    parent.permission_queue.clear();
+    let session_dir = home
+        .path()
+        .join("sessions")
+        .join(fuigo_config::encode_cwd_dirname(
+            &parent.session.cwd.to_string_lossy(),
+        ))
+        .join(child_sid);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+    let echo = serde_json::json!({
+        "method": "session/update",
+        "params": {
+            "sessionId": child_sid,
+            "update": {
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "Earlier task" },
+            },
+        },
+    });
+    std::fs::write(session_dir.join("updates.jsonl"), format!("{echo}\n")).unwrap();
+    let mut info = make_info();
+    info.child_session_id = child_sid.into();
+    info.finished = true;
+    info.is_background = false;
+    info.duration_ms = Some(1000);
+    parent.subagent_sessions.insert(child_sid.into(), info);
+    set_replay_fuigo_home_for_tests(Some(home.path().to_path_buf()));
+    let outcome = ensure_subagent_child_replayed(parent, child_sid);
+    set_replay_fuigo_home_for_tests(None);
+    assert_eq!(outcome, ChildReplayOutcome::Replayed);
+    assert!(!parent.subagent_views[child_sid].scrollback.is_empty());
+    crate::app::reader::repeat(&mut app);
+    let (text, _) = write_focus(&mut app);
+    assert!(
+        !text.contains("You sent") && !text.contains("Reply complete"),
+        "{text}"
+    );
+}
+
+#[test]
 fn scrollback_is_footer_only_classifies_content() {
     let empty = make_min_child_view();
     assert!(scrollback_is_footer_only(&empty.scrollback), "empty");

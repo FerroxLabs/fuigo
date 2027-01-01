@@ -73,6 +73,7 @@ async fn selection_applies_to_the_sampling_config_and_is_persisted() {
                         &[100_000, 400_000],
                     ),
                     None,
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -117,6 +118,7 @@ async fn a_window_the_model_does_not_list_is_refused_and_forgotten() {
                         &[100_000, 400_000],
                     ),
                     None,
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -135,6 +137,7 @@ async fn a_window_the_model_does_not_list_is_refused_and_forgotten() {
                         SwitchContextWindow::Set(Some(w(900_000))),
                         &[100_000, 400_000],
                     ),
+                    None,
                     None,
                 )
                 .await
@@ -172,6 +175,7 @@ async fn a_plain_switch_carries_the_selection_only_while_the_new_model_lists_it(
                         &[100_000, 400_000],
                     ),
                     None,
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -186,6 +190,7 @@ async fn a_plain_switch_carries_the_selection_only_while_the_new_model_lists_it(
                     true,
                     85.into(),
                     switch(SwitchContextWindow::Preserve, &[200_000, 400_000]),
+                    None,
                     None,
                 )
                 .await
@@ -202,6 +207,7 @@ async fn a_plain_switch_carries_the_selection_only_while_the_new_model_lists_it(
                     true,
                     85.into(),
                     switch(SwitchContextWindow::Preserve, &[128_000]),
+                    None,
                     None,
                 )
                 .await
@@ -237,6 +243,7 @@ async fn selected_window_is_the_compaction_basis_and_survives_server_overflow_ru
                         SwitchContextWindow::Set(Some(w(400_000))),
                         &[100_000, 400_000],
                     ),
+                    None,
                     None,
                 )
                 .await
@@ -297,6 +304,7 @@ async fn switch_threshold(
             threshold,
             switch(selection, &[256_000, 1_000_000, 2_000_000]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -317,6 +325,44 @@ async fn threshold_actor(total_tokens: u64, window: u64) -> SessionActor {
     let (gateway, _) = mpsc::unbounded_channel();
     let (persistence, _) = mpsc::unbounded_channel();
     create_test_actor(total_tokens, window, 85, gateway, persistence).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restored_automatic_switch_caps_the_session_override() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut actor = threshold_actor(1_000, 1_000_000).await;
+            actor.compaction.context_window_override = Some(w(1_000_000));
+            let actor = Arc::new(actor);
+            let sampling = target("flux-fast", 1_000_000);
+            let limit = crate::agent::config::window_for_pair(
+                &sampling.model,
+                &sampling.base_url,
+                Some(w(1_000_000)),
+            )
+            .0
+            .get();
+            assert!(limit < 1_000_000);
+            let mut restore = switch(SwitchContextWindow::Set(Some(w(1_000_000))), &[1_000_000]);
+            restore.origin_auto = Some(true);
+            actor
+                .handle_set_session_model(
+                    sampling,
+                    false,
+                    false,
+                    false,
+                    true,
+                    85.into(),
+                    restore,
+                    None,
+                    None,
+                )
+                .await
+                .expect("restore the automatic switch");
+            assert_eq!(window_of(&actor).await, limit);
+            assert_eq!(selection_of(&actor), Some(w(1_000_000)));
+        })
+        .await;
 }
 
 #[tokio::test]

@@ -172,11 +172,44 @@ impl ChatStateHandle {
         api_duration_ms: Option<u64>,
         cost_usd_ticks: Option<i64>,
     ) {
-        let _ = self.cmd_tx.send(ChatStateCommand::RecordModelCallUsage {
-            model_id,
-            usage,
-            api_duration_ms,
+        let totals = crate::usage::UsageTotals::from_call(&usage, api_duration_ms, cost_usd_ticks);
+        let _ = self
+            .cmd_tx
+            .send(ChatStateCommand::RecordModelCallUsage { model_id, totals });
+    }
+
+    pub fn record_billed_model_call(
+        &self,
+        model_id: Option<String>,
+        accounting: &fuigo_sampling_types::AttemptAccounting,
+        api_duration_ms: Option<u64>,
+    ) {
+        let totals = crate::usage::UsageTotals::from_accounting(accounting, api_duration_ms);
+        let _ = self
+            .cmd_tx
+            .send(ChatStateCommand::RecordModelCallUsage { model_id, totals });
+    }
+
+    pub fn record_side_call_usage(
+        &self,
+        model_id: String,
+        usage: Option<&TokenUsage>,
+        cost_usd_ticks: Option<i64>,
+        attribute_to_prompt: bool,
+    ) {
+        if usage.is_none() && cost_usd_ticks.is_none() {
+            return;
+        }
+        let totals = crate::usage::UsageTotals::from_call(
+            usage.unwrap_or(&TokenUsage::default()),
+            None,
             cost_usd_ticks,
+        );
+        let _ = self.cmd_tx.send(ChatStateCommand::FoldUsage {
+            by_model: vec![(model_id, totals)],
+            attribute_to_prompt,
+            incomplete: false,
+            reply: None,
         });
     }
 
@@ -199,13 +232,11 @@ impl ChatStateHandle {
         attribute_to_prompt: bool,
         incomplete: bool,
     ) -> bool {
-        self.query("RecordSubagentUsage", |reply| {
-            ChatStateCommand::RecordSubagentUsage {
-                by_model,
-                attribute_to_prompt,
-                incomplete,
-                reply,
-            }
+        self.query("RecordSubagentUsage", |reply| ChatStateCommand::FoldUsage {
+            by_model,
+            attribute_to_prompt,
+            incomplete,
+            reply: Some(reply),
         })
         .await
         .is_some()
@@ -323,7 +354,7 @@ impl ChatStateHandle {
         commit: impl std::future::Future<Output = Result<(), crate::commands::CompactionCommitError>>
         + Send
         + 'static,
-    ) -> std::io::Result<()> {
+    ) -> Result<(), crate::commands::CompactionCommitError> {
         self.query("CommitCompaction", |reply| {
             ChatStateCommand::CommitCompaction {
                 epoch,
@@ -334,7 +365,11 @@ impl ChatStateHandle {
             }
         })
         .await
-        .unwrap_or_else(|| Err(std::io::Error::other("compaction acknowledgement lost")))
+        .unwrap_or_else(|| {
+            Err(crate::commands::CompactionCommitError::Indeterminate(
+                std::io::Error::other("compaction acknowledgement lost"),
+            ))
+        })
     }
 
     fn send_replace(&self, items: Vec<ConversationItem>, is_compaction: bool) {
@@ -352,8 +387,27 @@ impl ChatStateHandle {
         &self,
         urls: Vec<std::sync::Arc<str>>,
     ) -> crate::StripOutcome {
+        self.apply_conversation_image_strip(urls, false).await
+    }
+
+    pub async fn omit_conversation_images(
+        &self,
+        images: Vec<std::sync::Arc<str>>,
+    ) -> crate::StripOutcome {
+        self.apply_conversation_image_strip(images, true).await
+    }
+
+    async fn apply_conversation_image_strip(
+        &self,
+        urls: Vec<std::sync::Arc<str>>,
+        omit_only: bool,
+    ) -> crate::StripOutcome {
         self.query("StripConversationImages", |reply| {
-            ChatStateCommand::StripConversationImages { urls, reply }
+            ChatStateCommand::StripConversationImages {
+                urls,
+                omit_only,
+                reply,
+            }
         })
         .await
         .unwrap_or(crate::StripOutcome::ActorUnavailable)
@@ -556,8 +610,10 @@ impl ChatStateHandle {
             .and_then(|config| config.max_request_bytes);
         let (trigger_bytes, reclaim_target_bytes) =
             crate::image_budget::request_image_limits(max_request_bytes, tools);
+        let mut items = self.get_conversation().await;
+        ConversationItem::omit_rejected_images(&mut items);
         let budgeted = crate::image_budget::apply_image_budget_with_limits(
-            self.get_conversation().await,
+            items,
             trigger_bytes,
             reclaim_target_bytes,
         );

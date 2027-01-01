@@ -49,7 +49,7 @@ pub enum TrustStatus {
 }
 
 impl TrustStatus {
-    fn line(self) -> &'static str {
+    pub(crate) fn line(self) -> &'static str {
         match self {
             Self::Trusted => {
                 "Trusted: its settings load and its shell commands run without asking each time."
@@ -280,7 +280,7 @@ fn shown(path: &Path) -> String {
     fuigo_tty_utils::untrusted(fuigo_tty_utils::scrub_unsafe_display_keep_text(&path)).to_string()
 }
 
-fn confirm_text(confirm: &Confirm) -> String {
+pub(crate) fn confirm_text(confirm: &Confirm) -> String {
     match confirm {
         Confirm::Grant => {
             "Trust this folder? Its settings load and its shell commands run without asking. \

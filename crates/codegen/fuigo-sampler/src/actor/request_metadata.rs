@@ -37,6 +37,8 @@ pub(crate) struct CompletionState {
     doom_loop_signals: Vec<String>,
     doom_loop_recovery_attempts: Vec<DoomLoopRecoveryAttempt>,
     attempts: u32,
+    pub(crate) provider_veto: bool,
+    pub(crate) image_probe: Vec<Arc<str>>,
     pub(crate) accounting: Arc<Mutex<AccountingLedger>>,
 }
 
@@ -47,6 +49,8 @@ impl CompletionState {
             doom_loop_signals: Vec::new(),
             doom_loop_recovery_attempts: Vec::new(),
             attempts: 0,
+            provider_veto: false,
+            image_probe: Vec::new(),
             accounting: Arc::default(),
         }
     }
@@ -85,6 +89,7 @@ impl CompletionState {
                 doom_loop_signals: std::mem::take(&mut self.doom_loop_signals),
                 doom_loop_recovery_attempts: std::mem::take(&mut self.doom_loop_recovery_attempts),
                 attempts: self.attempts,
+                provider_veto: self.provider_veto,
                 accounting: self
                     .accounting
                     .lock()

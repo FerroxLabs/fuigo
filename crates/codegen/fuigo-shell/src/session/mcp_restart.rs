@@ -72,7 +72,7 @@ use std::time::Duration;
 
 use agent_client_protocol as acp;
 use async_trait::async_trait;
-use fuigo_mcp::servers::{McpClientEventKind, McpServerName};
+use fuigo_mcp::servers::{McpClientEvent, McpClientEventKind, McpServerName};
 
 use crate::session::mcp_dispatcher::{
     McpServerStatus, McpServerStatusPayload, McpServerStatusReason, SERVER_STATUS_METHOD,
@@ -161,6 +161,14 @@ pub(crate) trait RestartActions {
     ///    The new `Arc<McpClient>` is dropped, `kill_on_drop` SIGKILLs the spawned child, and a "raced with config change" error bubbles up.
     async fn respawn_stdio(&self, server: &str) -> Result<(), String>;
 
+    async fn respawn_owned_stdio(
+        &self,
+        server: &str,
+        _id: u64,
+    ) -> Result<Option<McpClientEvent>, String> {
+        self.respawn_stdio(server).await.map(|()| None)
+    }
+
     /// Push an already-built `fuigo/mcp/server_status` payload to the pager.
     /// The production impl wraps the dispatcher's gateway sender via [`forward_status`].
     fn push_status(&self, payload: &McpServerStatusPayload);
@@ -201,30 +209,9 @@ pub(crate) trait RestartActions {
         true
     }
 
-    /// F2 A2 (P-89): after exhaustion, keep `server`'s registered tools and install a client that starts it on the next
-    /// tool call. `false` when it cannot (no cached tool list, or the server is gone): the caller unregisters instead.
-    /// `cooling`: calls made in the next 60 s fail instead, as after a failed start.
+    /// Install a client that can start again after exhaustion, preserving its last accepted list.
+    /// Returns whether the client was installed, even when it had no list.
     async fn park_deferred(&self, server: &str, cooling: bool) -> bool;
-}
-
-/// F2 A2: `server` was parked, a call started it, and it stopped right away. Park it again with the cool-down
-/// instead of running the ladder: that failed for it before, and would spawn it three more times for every call.
-pub(crate) async fn park_again(
-    actions: &dyn RestartActions,
-    session_id: &str,
-    server: &str,
-) -> bool {
-    if actions.is_in_shutting_down(server) || !actions.park_deferred(server, true).await {
-        return false;
-    }
-    push_parked(
-        actions,
-        session_id,
-        server,
-        "stopped right after its last start; a tool call made after 60s starts it again"
-            .to_string(),
-    );
-    true
 }
 
 fn push_parked(actions: &dyn RestartActions, session_id: &str, server: &str, detail: String) {
@@ -239,17 +226,63 @@ fn push_parked(actions: &dyn RestartActions, session_id: &str, server: &str, det
     actions.push_status(&payload);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartOrigin {
+    Spawn,
+    Handshake,
+    Closed,
+}
+
+pub(crate) struct RestartTarget {
+    state: std::sync::Arc<tokio::sync::Mutex<fuigo_mcp::servers::McpState>>,
+    id: u64,
+    lifetime: tokio_util::sync::CancellationToken,
+    _claim: std::sync::Arc<()>,
+    origin: Option<RestartOrigin>,
+}
+
+impl RestartTarget {
+    pub(crate) async fn claim(
+        state: &std::sync::Arc<tokio::sync::Mutex<fuigo_mcp::servers::McpState>>,
+        name: &str,
+        id: u64,
+        origin: Option<RestartOrigin>,
+    ) -> Option<Self> {
+        let mut locked = state.lock().await;
+        Some(Self {
+            state: state.clone(),
+            id,
+            lifetime: locked.server_lifetime(name, id)?,
+            _claim: locked.claim_server_restart(name, id)?,
+            origin,
+        })
+    }
+}
+
 /// Decide whether to schedule an [`auto_restart_stdio`] task for the given event.
 /// Applies the guard rails (see the module doc and the inline `Guard N` comments below).
 /// Returns `true` iff a task was spawned; `false` for any guard-rail rejection or non-restart kind.
 ///
 /// Calls `tokio::task::spawn_local`, so it MUST run inside a `LocalSet`; in production the dispatcher's `run_dispatcher` task is.
+#[cfg(test)]
 pub(crate) async fn maybe_schedule_restart(
     actions: Rc<dyn RestartActions>,
     session_id: String,
     server: McpServerName,
     kind: McpClientEventKind,
     cancel: tokio_util::sync::CancellationToken,
+) -> bool {
+    schedule_restart(actions, session_id, server, kind, cancel, None, false).await
+}
+
+pub(crate) async fn schedule_restart(
+    actions: Rc<dyn RestartActions>,
+    session_id: String,
+    server: McpServerName,
+    kind: McpClientEventKind,
+    cancel: tokio_util::sync::CancellationToken,
+    target: Option<RestartTarget>,
+    cooling: bool,
 ) -> bool {
     // Guard 1: only transport-dead events trigger a restart.
     if !matches!(
@@ -260,7 +293,7 @@ pub(crate) async fn maybe_schedule_restart(
     }
 
     // Guard 2: intentional teardown from a config diff / toggle (cheap sync check before the async configured-set probe)
-    if actions.is_in_shutting_down(&server) {
+    if target.is_none() && actions.is_in_shutting_down(&server) {
         record_skipped(&server, SkipReason::ShuttingDown);
         return false;
     }
@@ -277,19 +310,27 @@ pub(crate) async fn maybe_schedule_restart(
     // Two tasks would each `start_mcp_server` and race on `owned_clients.insert`, orphaning a stdio child
     // The claim is atomic: no `.await` between here and the `spawn_local` below
     // Released by the RAII guard on every exit path.
-    if !actions.begin_restart(&server) {
+    if target.is_none() && !actions.begin_restart(&server) {
         record_skipped(&server, SkipReason::InProgress);
         return false;
     }
 
     let task_actions = Rc::clone(&actions);
     tokio::task::spawn_local(async move {
-        // RAII: release the in-flight claim taken above when the task exits for any reason
-        let _in_flight = RestartInFlightGuard {
+        let _in_flight = target.is_none().then(|| RestartInFlightGuard {
             actions: Rc::clone(&task_actions),
             server: server.clone(),
-        };
-        auto_restart_stdio(task_actions, session_id, server, cancel).await;
+        });
+        if let Some(target) = target.as_ref() {
+            tokio::select! {
+                biased;
+                _ = target.lifetime.cancelled() => {}
+                _ = cancel.cancelled() => {}
+                _ = do_restart_stdio(task_actions, session_id, server, cancel.clone(), Some(target), cooling) => {}
+            }
+        } else {
+            do_restart_stdio(task_actions, session_id, server, cancel, None, cooling).await;
+        }
     });
     true
 }
@@ -318,17 +359,59 @@ impl Drop for RestartInFlightGuard {
 /// On `Ok` it emits `Reason::RestartSucceeded`, and it is the SOLE success emitter.
 /// `respawn_stdio` wires `set_event_tx` AFTER `ensure_initialized`, so the dispatcher's mapping from `Ready` to `Initialized` does not fire.
 /// On `Err` it emits `Reason::RestartFailed` and continues; after three failures the server is parked (recovery is via explicit Refresh).
+#[cfg(test)]
 pub(crate) async fn auto_restart_stdio(
     actions: Rc<dyn RestartActions>,
     session_id: String,
     server: McpServerName,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    for (idx, wait) in BACKOFF.iter().enumerate() {
+    do_restart_stdio(actions, session_id, server, cancel, None, false).await;
+}
+
+async fn do_restart_stdio(
+    actions: Rc<dyn RestartActions>,
+    session_id: String,
+    server: McpServerName,
+    cancel: tokio_util::sync::CancellationToken,
+    target: Option<&RestartTarget>,
+    cooling: bool,
+) {
+    let origin = target.and_then(|target| target.origin);
+    let spent = match target {
+        Some(target) => {
+            let Some(spent) = target
+                .state
+                .lock()
+                .await
+                .restart_attempts(&server, target.id)
+            else {
+                return;
+            };
+            spent
+        }
+        None => 0,
+    };
+    let spent = if cooling { BACKOFF.len() } else { spent };
+    for (idx, wait) in BACKOFF.iter().enumerate().skip(spent) {
         let attempt = idx + 1;
 
         // On graceful shutdown the dispatcher cancels this token
         // Select on it so the backoff sleep aborts promptly instead of delaying shutdown or pushing through a tearing-down gateway
+        let sleeping = match target {
+            Some(target) if origin != Some(RestartOrigin::Spawn) => {
+                let Some(sleeping) = target
+                    .state
+                    .lock()
+                    .await
+                    .begin_restart_backoff(&server, target.id)
+                else {
+                    return;
+                };
+                Some(sleeping)
+            }
+            _ => None,
+        };
         tokio::select! {
             _ = tokio::time::sleep(*wait) => {}
             _ = cancel.cancelled() => {
@@ -340,6 +423,8 @@ pub(crate) async fn auto_restart_stdio(
                 return;
             }
         }
+
+        drop(sleeping);
 
         // Also short-circuit before the (multi-second) respawn call if cancellation landed between the sleep completing and now
         if cancel.is_cancelled() {
@@ -370,7 +455,7 @@ pub(crate) async fn auto_restart_stdio(
             );
             return;
         }
-        if actions.is_in_shutting_down(&server) {
+        if target.is_none() && actions.is_in_shutting_down(&server) {
             tracing::info!(
                 server = %server,
                 attempt,
@@ -380,10 +465,24 @@ pub(crate) async fn auto_restart_stdio(
             return;
         }
 
-        record_attempted(&server, attempt);
+        let result = if let Some(target) = target {
+            if !target
+                .state
+                .lock()
+                .await
+                .record_restart_attempt(&server, target.id)
+            {
+                return;
+            }
+            record_attempted(&server, attempt);
+            actions.respawn_owned_stdio(&server, target.id).await
+        } else {
+            record_attempted(&server, attempt);
+            actions.respawn_stdio(&server).await.map(|()| None)
+        };
 
-        match actions.respawn_stdio(&server).await {
-            Ok(()) => {
+        match result {
+            Ok(event) => {
                 tracing::info!(
                     server = %server,
                     attempt,
@@ -395,18 +494,29 @@ pub(crate) async fn auto_restart_stdio(
                     &session_id,
                     &server,
                     McpServerStatus::Ready,
-                    McpServerStatusReason::RestartSucceeded,
+                    if origin == Some(RestartOrigin::Spawn) {
+                        McpServerStatusReason::Initialized
+                    } else {
+                        McpServerStatusReason::RestartSucceeded
+                    },
                     None,
                 );
+                if let (Some(target), Some(event)) = (target, event)
+                    && let Some(tx) = target.state.lock().await.client_event_tx()
+                {
+                    let _ = tx.send(event);
+                }
                 return;
             }
             Err(reason) => {
                 tracing::warn!(
                     server = %server,
                     attempt,
-                    %reason,
                     "auto-restart attempt failed",
                 );
+                if origin == Some(RestartOrigin::Spawn) {
+                    continue;
+                }
                 push(
                     &*actions,
                     &session_id,
@@ -424,22 +534,49 @@ pub(crate) async fn auto_restart_stdio(
         }
     }
 
-    // All three attempts failed; park the server
-    record_exhausted(&server);
-    if actions.park_deferred(&server, false).await {
-        push_parked(
-            &*actions,
-            &session_id,
-            &server,
-            format!(
-                "exhausted after {} attempts; it starts again on the next tool call",
-                BACKOFF.len()
-            ),
-        );
+    if cooling && actions.is_in_shutting_down(&server) {
         return;
     }
-    // The evicted client's tools are still registered.
-    if !actions.unregister_server_tools(&server).await {
+    record_exhausted(&server);
+    let installed = actions
+        .park_deferred(&server, cooling || target.is_some())
+        .await;
+    if matches!(
+        origin,
+        Some(RestartOrigin::Spawn | RestartOrigin::Handshake)
+    ) {
+        return;
+    }
+    if installed {
+        let eligible = if let Some(target) = target {
+            let Some(sealed) = crate::session::acp_session::SessionActor::parked_status_eligible(
+                &target.state,
+                &server,
+                target.id,
+                cooling,
+            )
+            .await
+            else {
+                return;
+            };
+            sealed
+        } else {
+            true
+        };
+        if eligible {
+            let detail = if cooling {
+                "stopped right after its last start; a tool call made after 60s starts it again"
+                    .to_owned()
+            } else {
+                format!(
+                    "exhausted after {} attempts; it starts again on the next tool call",
+                    BACKOFF.len()
+                )
+            };
+            push_parked(&*actions, &session_id, &server, detail);
+            return;
+        }
+    } else if !actions.unregister_server_tools(&server).await {
         return;
     }
     push(
@@ -457,13 +594,23 @@ pub(crate) async fn auto_restart_stdio(
 /// Pushes no status (`ensure_initialized` owns it).
 /// Same guard rails as [`maybe_schedule_restart`] (shutting-down / configured / in-flight dedup).
 /// Returns `true` iff a task was spawned; must run inside a `LocalSet`.
+#[cfg(test)]
 pub(crate) async fn maybe_schedule_http_recovery(
     actions: Rc<dyn RestartActions>,
     server: McpServerName,
     cancel: tokio_util::sync::CancellationToken,
 ) -> bool {
+    schedule_http_recovery(actions, server, cancel, None).await
+}
+
+pub(crate) async fn schedule_http_recovery(
+    actions: Rc<dyn RestartActions>,
+    server: McpServerName,
+    cancel: tokio_util::sync::CancellationToken,
+    target: Option<RestartTarget>,
+) -> bool {
     // Guard: intentional teardown (config diff / toggle-off).
-    if actions.is_in_shutting_down(&server) {
+    if target.is_none() && actions.is_in_shutting_down(&server) {
         record_http_recovery_skipped(&server, SkipReason::ShuttingDown);
         return false;
     }
@@ -476,19 +623,27 @@ pub(crate) async fn maybe_schedule_http_recovery(
 
     // Guard: dedup. Shares the `in_flight_restart` slot with stdio respawn.
     // Atomic: no `.await` between the claim and `spawn_local`.
-    if !actions.begin_restart(&server) {
+    if target.is_none() && !actions.begin_restart(&server) {
         record_http_recovery_skipped(&server, SkipReason::InProgress);
         return false;
     }
 
     let task_actions = Rc::clone(&actions);
     tokio::task::spawn_local(async move {
-        // RAII: release the in-flight claim on every exit path.
-        let _in_flight = RestartInFlightGuard {
+        let _in_flight = target.is_none().then(|| RestartInFlightGuard {
             actions: Rc::clone(&task_actions),
             server: server.clone(),
-        };
-        http_recovery_loop(task_actions, server, cancel).await;
+        });
+        if let Some(target) = target.as_ref() {
+            tokio::select! {
+                biased;
+                _ = target.lifetime.cancelled() => {}
+                _ = cancel.cancelled() => {}
+                _ = http_recovery_loop(task_actions, server, cancel.clone(), Some(target)) => {}
+            }
+        } else {
+            http_recovery_loop(task_actions, server, cancel, None).await;
+        }
     });
     true
 }
@@ -501,12 +656,25 @@ async fn http_recovery_loop(
     actions: Rc<dyn RestartActions>,
     server: McpServerName,
     cancel: tokio_util::sync::CancellationToken,
+    target: Option<&RestartTarget>,
 ) {
     // `wait_before` is the delay before each attempt: `None` for the immediate first, then each `HTTP_RECOVERY_BACKOFF` step
     let waits = std::iter::once(None).chain(HTTP_RECOVERY_BACKOFF.iter().map(Some));
     let total = HTTP_RECOVERY_BACKOFF.len() + 1;
 
-    for (idx, wait_before) in waits.enumerate() {
+    let (spent, incumbent) = if let Some(target) = target {
+        let state = target.state.lock().await;
+        let (Some(spent), Some(client)) = (
+            state.restart_attempts(&server, target.id),
+            state.owned_clients.get(&server),
+        ) else {
+            return;
+        };
+        (spent, Some(client.clone()))
+    } else {
+        (0, None)
+    };
+    for (idx, wait_before) in waits.enumerate().skip(spent) {
         let attempt = idx + 1;
 
         if let Some(wait) = wait_before {
@@ -521,7 +689,7 @@ async fn http_recovery_loop(
         }
 
         // Re-check guards each attempt: a config toggle-off / shutdown can land between attempts (same LocalSet)
-        if actions.is_in_shutting_down(&server) {
+        if target.is_none() && actions.is_in_shutting_down(&server) {
             record_http_recovery_skipped(&server, SkipReason::ShuttingDown);
             return;
         }
@@ -530,6 +698,20 @@ async fn http_recovery_loop(
             return;
         }
 
+        if let (Some(target), Some(incumbent)) = (target, &incumbent) {
+            if incumbent.is_healthy().await {
+                return;
+            }
+            let mut state = target.state.lock().await;
+            if !state
+                .owned_clients
+                .get(&server)
+                .is_some_and(|c| std::sync::Arc::ptr_eq(c, incumbent))
+                || !state.record_restart_attempt(&server, target.id)
+            {
+                return;
+            }
+        }
         record_http_recovery_attempted(&server);
         match actions.reset_http_client(&server).await {
             Ok(()) => {
@@ -541,20 +723,28 @@ async fn http_recovery_loop(
                 record_http_recovery_succeeded(&server);
                 return;
             }
-            Err(reason) => {
+            Err(_) => {
                 // Keep retrying; the `Pending` client keeps lazy recovery alive.
                 tracing::warn!(
                     server = %server,
                     attempt,
-                    %reason,
                     "in-place HTTP transport recovery attempt failed",
                 );
             }
         }
     }
 
-    // Ladder exhausted; park the server
-    // A later tool call still triggers lazy recovery via `ensure_initialized`
+    if let (Some(target), Some(incumbent)) = (target, incumbent) {
+        let state = target.state.lock().await;
+        if state.server_id(&server) == Some(target.id)
+            && state
+                .owned_clients
+                .get(&server)
+                .is_some_and(|c| std::sync::Arc::ptr_eq(c, &incumbent))
+        {
+            incumbent.mark_http_recovery_exhausted().await;
+        }
+    }
     record_http_recovery_exhausted(&server);
     tracing::warn!(
         server = %server,
@@ -575,7 +765,7 @@ fn push(
     actions.push_status(&status_payload(session_id, server, status, reason, detail));
 }
 
-fn status_payload(
+pub(crate) fn status_payload(
     session_id: &str,
     server: &str,
     status: McpServerStatus,

@@ -7,14 +7,20 @@
 //! whatever method produced the error and whichever transport (stdio, the relay bridge, the in-process leader) carries
 //! it. Successful results are not touched: some carry data a client acts on.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use agent_client_protocol::{self as acp};
 use fuigo_acp_lib::LineBufferedRead;
 use fuigo_telemetry::sent_credentials;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// Scrub display text and provider-supplied hold details. Agent-written discriminators drive client decisions.
 pub fn scrub_acp_error(mut err: acp::Error) -> acp::Error {
@@ -82,6 +88,164 @@ fn stamp_error_verdicts(err: &mut acp::Error) {
     }
 }
 
+const MODEL_SWITCH_SUMMARY_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(crate) fn switch_summary_error(cancelled: bool, detail: &str) -> acp::Error {
+    let code = if cancelled { -32800 } else { -32603 };
+    let message = format!("Continuing on the previous model. {detail}");
+    acp::Error::new(code, message.clone()).data(crate::acp_error::error_data_with_fields(
+        crate::acp_error::AcpErrorKind::Internal,
+        message,
+        serde_json::json!({"code": "model_switch_summary"}),
+    ))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SwitchBilling {
+    pub(crate) liable: bool,
+    pub(crate) settled: bool,
+    pub(crate) ledger: Option<fuigo_chat_state::UsageLedger>,
+    pub(crate) reply: Option<crate::extensions::notification::PromptUsage>,
+}
+
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SwitchControl {
+    owner: Arc<CancellationToken>,
+    pub(crate) cancel: CancellationToken,
+    transport: CancellationToken,
+    deadline: Instant,
+    pub(crate) dispatched: AtomicBool,
+    pub(crate) checkpoint: crate::session::persistence::AckGate,
+    pub(crate) billing: std::sync::Mutex<SwitchBilling>,
+}
+
+impl SwitchControl {
+    #[cfg(test)]
+    pub(crate) fn for_test(session_id: &acp::SessionId) -> Arc<Self> {
+        SwitchConnection {
+            lifetime: Arc::new(CancellationToken::new()),
+            transport: CancellationToken::new(),
+            requests: RefCell::new(HashMap::new()),
+        }
+        .request(session_id)
+    }
+
+    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.checkpoint.abandon();
+        self.cancel.cancel();
+    }
+
+    pub(crate) fn check(&self) -> acp::Result<()> {
+        if self.cancel.is_cancelled() || self.transport.is_cancelled() {
+            Err(switch_summary_error(
+                true,
+                "The model change was cancelled.",
+            ))
+        } else if Instant::now() >= self.deadline {
+            Err(switch_summary_error(
+                false,
+                "The history summary timed out after five minutes.",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn claim(&self) -> acp::Result<()> {
+        self.check()?;
+        if self.checkpoint.start() {
+            Ok(())
+        } else {
+            Err(switch_summary_error(
+                true,
+                "The model change was cancelled.",
+            ))
+        }
+    }
+
+    pub(crate) async fn stopped(&self) -> acp::Error {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {}
+            _ = self.transport.cancelled() => {}
+            _ = tokio::time::sleep_until(self.deadline) => {}
+        }
+        self.check().expect_err("switch was stopped")
+    }
+
+    pub(crate) async fn wait<T>(&self, work: impl Future<Output = T>) -> acp::Result<T> {
+        tokio::select! {
+            biased;
+            error = self.stopped() => Err(error),
+            value = work => Ok(value),
+        }
+    }
+}
+
+struct SwitchConnection {
+    lifetime: Arc<CancellationToken>,
+    transport: CancellationToken,
+    requests: RefCell<HashMap<acp::SessionId, Vec<Weak<SwitchControl>>>>,
+}
+
+impl SwitchConnection {
+    fn request(&self, session_id: &acp::SessionId) -> Arc<SwitchControl> {
+        let control = Arc::new(SwitchControl {
+            owner: self.lifetime.clone(),
+            cancel: self.lifetime.child_token(),
+            transport: self.transport.clone(),
+            deadline: Instant::now() + MODEL_SWITCH_SUMMARY_TIMEOUT,
+            dispatched: Default::default(),
+            checkpoint: Default::default(),
+            billing: Default::default(),
+        });
+        let mut requests = self.requests.borrow_mut();
+        requests.retain(|_, pending| {
+            pending.retain(|request| request.strong_count() != 0);
+            !pending.is_empty()
+        });
+        requests
+            .entry(session_id.clone())
+            .or_default()
+            .push(Arc::downgrade(&control));
+        control
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static SWITCH_REQUEST: Arc<SwitchControl>;
+    static SWITCH_STOP: Rc<SwitchConnection>;
+}
+
+pub(crate) fn stop_model_switch(session_id: &acp::SessionId, pick: Option<&SwitchControl>) -> bool {
+    SWITCH_STOP
+        .try_with(|owner| {
+            if let Some(pick) = pick.filter(|pick| Arc::ptr_eq(&pick.owner, &owner.lifetime)) {
+                pick.stop();
+                true
+            } else {
+                let requests = owner.requests.borrow();
+                let mut stopped = false;
+                for request in requests
+                    .get(session_id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Weak::upgrade)
+                {
+                    request.stop();
+                    stopped = true;
+                }
+                stopped
+            }
+        })
+        .unwrap_or(false)
+}
+
 /// An [`acp::Agent`] whose errors go through [`scrub_acp_error`]. Results pass through unchanged.
 ///
 /// It also fits each error to its client: the over-cap facts
@@ -89,21 +253,27 @@ fn stamp_error_verdicts(err: &mut acp::Error) {
 /// `initialize` asked for them. Behind a leader ([`Self::behind_leader`]) they always pass: the leader fits them per
 /// client.
 ///
-/// The last field is whether the client reads partial costs, shared with the connection's [`FitPartialCost`].
+/// The direct client's partial-cost preference is shared with the connection's [`FitPartialCost`].
 pub struct ScrubSentCredentials<A>(
     A,
     std::cell::Cell<bool>,
     std::cell::Cell<bool>,
     bool,
     Arc<AtomicBool>,
+    CancellationToken,
+    RefCell<HashMap<Option<u64>, Rc<SwitchConnection>>>,
+    Option<RelaySwitchLifetime>,
 );
+
+pub(crate) type RelaySwitchLifetime = Arc<parking_lot::Mutex<CancellationToken>>;
 
 /// Writes a direct connection's lines, each usage object fitted to the client
 /// ([`fit_partial_cost`](crate::extensions::notification::fit_partial_cost)). The ACP library hands over one whole line
 /// per write.
 struct FitPartialCost<W> {
     inner: W,
-    wanted: Arc<AtomicBool>,
+    wanted: Option<Arc<AtomicBool>>,
+    transport: CancellationToken,
     /// What is left to write of a line that was changed.
     fitted: Option<Vec<u8>>,
 }
@@ -115,20 +285,31 @@ impl<W: futures::AsyncWrite + Unpin> futures::AsyncWrite for FitPartialCost<W> {
         line: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = &mut *self;
-        if this.fitted.is_none() {
+        if this.fitted.is_none()
+            && let Some(wanted) = &this.wanted
+        {
             this.fitted = std::str::from_utf8(line).ok().and_then(|line| {
-                let wanted = this.wanted.load(Ordering::Relaxed);
+                let wanted = wanted.load(Ordering::Relaxed);
                 let fitted = crate::extensions::notification::fit_partial_cost(line, wanted)?;
                 Some((fitted + "\n").into_bytes())
             });
         }
         let Some(fitted) = &mut this.fitted else {
-            return Pin::new(&mut this.inner).poll_write(cx, line);
+            let result = Pin::new(&mut this.inner).poll_write(cx, line);
+            if matches!(&result, Poll::Ready(Err(_)) | Poll::Ready(Ok(0))) {
+                this.transport.cancel();
+            }
+            return result;
         };
         while !fitted.is_empty() {
-            match std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, fitted))? {
-                0 => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
-                n => drop(fitted.drain(..n)),
+            match std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, fitted)) {
+                Ok(n) if n != 0 => drop(fitted.drain(..n)),
+                result => {
+                    this.transport.cancel();
+                    return Poll::Ready(
+                        result.and_then(|_| Err(std::io::ErrorKind::WriteZero.into())),
+                    );
+                }
             }
         }
         this.fitted = None;
@@ -136,10 +317,15 @@ impl<W: futures::AsyncWrite + Unpin> futures::AsyncWrite for FitPartialCost<W> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let result = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(&result, Poll::Ready(Err(_))) {
+            self.transport.cancel();
+        }
+        result
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.transport.cancel();
         Pin::new(&mut self.inner).poll_close(cx)
     }
 }
@@ -158,6 +344,9 @@ impl<A> ScrubSentCredentials<A> {
             std::cell::Cell::new(false),
             false,
             Arc::default(),
+            CancellationToken::new(),
+            RefCell::default(),
+            None,
         )
     }
 
@@ -169,7 +358,30 @@ impl<A> ScrubSentCredentials<A> {
             std::cell::Cell::new(true),
             true,
             Arc::default(),
+            CancellationToken::new(),
+            RefCell::default(),
+            None,
         )
+    }
+
+    pub(crate) fn with_transport(
+        mut self,
+        token: CancellationToken,
+        relay: Option<RelaySwitchLifetime>,
+    ) -> Self {
+        self.5 = token;
+        self.7 = relay;
+        self
+    }
+
+    fn connection_id(&self, meta: Option<&acp::Meta>) -> Option<u64> {
+        self.3
+            .then(|| crate::agent::mvp_agent::leader_connection_id(meta))
+            .flatten()
+    }
+
+    fn switch_connection(&self, meta: Option<&acp::Meta>) -> Option<Rc<SwitchConnection>> {
+        self.6.borrow().get(&self.connection_id(meta)).cloned()
     }
 
     fn fit(&self, err: acp::Error) -> acp::Error {
@@ -205,7 +417,34 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
                 Ordering::Relaxed,
             );
         }
-        self.0.initialize(args).await.map_err(|e| self.fit(e))
+        let id = self.connection_id(args.meta.as_ref());
+        let next = args
+            .client_capabilities
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("fuigo/modelSwitchSummary"))
+            == Some(&serde_json::Value::Bool(true));
+        let relay = self
+            .7
+            .as_ref()
+            .filter(|_| !self.3 || id == Some(crate::leader::server::RELAY_CONNECTION_ID));
+        let relay_parent = relay.map(|relay| relay.lock().clone());
+        let result = self.0.initialize(args).await.map_err(|e| self.fit(e))?;
+        let mut connections = self.6.borrow_mut();
+        if let Some(old) = connections.remove(&id) {
+            old.lifetime.cancel();
+        }
+        if next {
+            connections.insert(
+                id,
+                Rc::new(SwitchConnection {
+                    lifetime: Arc::new(relay_parent.as_ref().unwrap_or(&self.5).child_token()),
+                    transport: self.5.clone(),
+                    requests: RefCell::default(),
+                }),
+            );
+        }
+        Ok(result)
     }
     async fn authenticate(
         &self,
@@ -244,7 +483,12 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         self.0.prompt(args).await.map_err(|e| self.fit(e))
     }
     async fn cancel(&self, args: acp::CancelNotification) -> acp::Result<()> {
-        self.0.cancel(args).await.map_err(|e| self.fit(e))
+        let result = if let Some(owner) = self.switch_connection(args.meta.as_ref()) {
+            SWITCH_STOP.scope(owner, self.0.cancel(args)).await
+        } else {
+            self.0.cancel(args).await
+        };
+        result.map_err(|e| self.fit(e))
     }
     async fn load_session(
         &self,
@@ -265,20 +509,36 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         args: acp::SetSessionModelRequest,
     ) -> acp::Result<acp::SetSessionModelResponse> {
         self.require_matching_launch_auth()?;
-        self.0
-            .set_session_model(args)
-            .await
-            .map_err(|e| self.fit(e))
+        let result = if let Some(owner) = self.switch_connection(args.meta.as_ref()) {
+            SWITCH_REQUEST
+                .scope(
+                    owner.request(&args.session_id),
+                    self.0.set_session_model(args),
+                )
+                .await
+        } else {
+            self.0.set_session_model(args).await
+        };
+        result.map_err(|e| self.fit(e))
     }
     async fn set_session_config_option(
         &self,
         args: acp::SetSessionConfigOptionRequest,
     ) -> acp::Result<acp::SetSessionConfigOptionResponse> {
         self.require_matching_launch_auth()?;
-        self.0
-            .set_session_config_option(args)
-            .await
-            .map_err(|e| self.fit(e))
+        let result = if args.config_id.0.as_ref() == crate::agent::session_config::CONFIG_ID_MODEL
+            && let Some(owner) = self.switch_connection(args.meta.as_ref())
+        {
+            SWITCH_REQUEST
+                .scope(
+                    owner.request(&args.session_id),
+                    self.0.set_session_config_option(args),
+                )
+                .await
+        } else {
+            self.0.set_session_config_option(args).await
+        };
+        result.map_err(|e| self.fit(e))
     }
     async fn list_sessions(
         &self,
@@ -318,6 +578,14 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
     }
     async fn ext_notification(&self, args: acp::ExtNotification) -> acp::Result<()> {
         self.require_matching_launch_auth()?;
+        if self.3
+            && args.method.as_ref() == crate::leader::protocol::InternalMethod::ClientGone.name()
+            && let Ok(params) = serde_json::from_str::<serde_json::Value>(args.params.get())
+            && let Some(id) = params["connectionId"].as_u64()
+            && let Some(owner) = self.6.borrow().get(&Some(id))
+        {
+            owner.lifetime.cancel();
+        }
         self.0.ext_notification(args).await.map_err(|e| self.fit(e))
     }
 }
@@ -336,13 +604,7 @@ pub fn agent_side_connection<A>(
 where
     A: acp::Agent + 'static,
 {
-    let agent = ScrubSentCredentials::new(agent);
-    let outgoing = FitPartialCost {
-        inner: outgoing,
-        wanted: Arc::clone(&agent.4),
-        fitted: None,
-    };
-    connect(agent, outgoing, incoming)
+    connect(ScrubSentCredentials::new(agent), outgoing, incoming)
 }
 
 /// [`agent_side_connection`] for the agent behind a leader ([`ScrubSentCredentials::behind_leader`]).
@@ -364,7 +626,7 @@ where
     )
 }
 
-fn connect<A: acp::Agent + 'static>(
+pub(crate) fn connect<A: acp::Agent + 'static>(
     agent: ScrubSentCredentials<A>,
     outgoing: impl futures::AsyncWrite + Unpin + 'static,
     incoming: impl futures::AsyncRead + Unpin + 'static,
@@ -372,9 +634,26 @@ fn connect<A: acp::Agent + 'static>(
     acp::AgentSideConnection,
     impl std::future::Future<Output = acp::Result<()>>,
 ) {
-    let incoming = LineBufferedRead::spawn_local(incoming);
-    acp::AgentSideConnection::new(agent, outgoing, incoming, |fut| {
+    let outgoing = FitPartialCost {
+        inner: outgoing,
+        wanted: (!agent.3).then(|| agent.4.clone()),
+        transport: agent.5.clone(),
+        fitted: None,
+    };
+    let guard = agent.5.clone().drop_guard();
+    let reader = agent.5.clone().drop_guard();
+    let incoming = LineBufferedRead::new(incoming, |fut| {
+        tokio::task::spawn_local(async move {
+            let _guard = reader;
+            fut.await;
+        });
+    });
+    let (connection, io) = acp::AgentSideConnection::new(agent, outgoing, incoming, |fut| {
         tokio::task::spawn_local(fut);
+    });
+    (connection, async move {
+        let _guard = guard;
+        io.await
     })
 }
 

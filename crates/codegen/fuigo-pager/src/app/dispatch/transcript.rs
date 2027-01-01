@@ -234,6 +234,10 @@ pub(super) fn dispatch_export_conversation(
 ///
 /// Other modes keep the compact markdown export: string concatenation, no layout or highlighting, cheap enough to stay synchronous.
 pub(crate) fn dispatch_open_transcript_pager(app: &mut AppView) {
+    if app.screen_mode.is_reader() {
+        crate::app::reader::open_review(app);
+        return;
+    }
     if app.screen_mode.is_minimal() {
         crate::minimal_api::request_minimal_transcript(app);
         return;

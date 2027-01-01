@@ -732,6 +732,7 @@ fn open_fork_question_refuses_when_existing_question_is_open() {
 #[test]
 fn dispatch_fork_resolved_no_worktree_emits_fork_effect() {
     let mut app = fork_test_app();
+    let expected_cwd = app.agents[&AgentId(0)].session.cwd.clone();
     let effects = dispatch(Action::Fork(fork_args(Some(false), None)), &mut app);
     match effects.as_slice() {
         [
@@ -746,7 +747,7 @@ fn dispatch_fork_resolved_no_worktree_emits_fork_effect() {
         ] => {
             assert_eq!(*agent_id, AgentId(1));
             assert_eq!(parent_session_id.0.as_ref(), "test-session");
-            assert_eq!(parent_cwd, std::path::Path::new("/tmp"));
+            assert_eq!(parent_cwd, &expected_cwd);
             assert!(!*parent_is_worktree);
         }
         other => panic!("expected ForkSession, got {other:?}"),

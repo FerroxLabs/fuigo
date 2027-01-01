@@ -254,6 +254,9 @@ pub enum PriorTurnInterrupt {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserItem {
     pub content: Vec<ContentPart>,
+    /// Original parts withheld from future model requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_image_parts: Vec<u32>,
     /// Set when this item was synthesized by the runtime rather than typed by a real user.
     /// `None` for all genuine user messages.
     ///
@@ -395,6 +398,8 @@ pub struct ToolResultItem {
     /// When non-empty, the API conversion layers embed these directly in the tool result message rather than in a separate follow-up user message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ContentPart>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_image_parts: Vec<u32>,
 }
 
 const SCREEN_NOTE: &str = "[Screen content withheld]";
@@ -413,6 +418,25 @@ impl std::fmt::Debug for ScreenView {
 }
 
 impl ToolResultItem {
+    pub fn retain_images(&mut self, mut keep: impl FnMut(usize, &ContentPart) -> bool) {
+        let rejected = std::mem::take(&mut self.rejected_image_parts);
+        let mut old_index = 0;
+        let mut kept = 0;
+        self.images.retain(|part| {
+            let retain = keep(old_index, part);
+            if retain {
+                if u32::try_from(old_index).is_ok_and(|index| rejected.contains(&index))
+                    && let Ok(index) = u32::try_from(kept)
+                {
+                    self.rejected_image_parts.push(index);
+                }
+                kept += 1;
+            }
+            old_index += 1;
+            retain
+        });
+    }
+
     pub fn keep_screen_local(&mut self, session: String, provider: Option<String>) {
         let content = std::mem::replace(&mut self.content, SCREEN_NOTE.into());
         let images = std::mem::take(&mut self.images);
@@ -956,15 +980,19 @@ mod request_purpose_tests {
 
 // Zero leaves the allowance inactive until a reply breaks after showing output.
 #[derive(Debug, Default)]
-pub struct OutputRetries(AtomicU32);
+pub struct OutputRetries {
+    remaining: AtomicU32,
+    sends: AtomicU32,
+    stripped: std::sync::Mutex<Vec<Arc<str>>>,
+}
 
 impl OutputRetries {
     pub fn remaining(&self) -> Option<u32> {
-        self.0.load(Ordering::Relaxed).checked_sub(1)
+        self.remaining.load(Ordering::Relaxed).checked_sub(1)
     }
 
     pub fn stop(&self) {
-        self.0.store(1, Ordering::Relaxed);
+        self.remaining.store(1, Ordering::Relaxed);
     }
 
     pub fn record_attempt(&self, broken_output: bool, send_room: u32) {
@@ -973,7 +1001,45 @@ impl OutputRetries {
             None if broken_output => 2.min(send_room),
             None => return,
         };
-        self.0.store(remaining + 1, Ordering::Relaxed);
+        self.remaining.store(remaining + 1, Ordering::Relaxed);
+    }
+
+    pub fn sends(&self) -> u32 {
+        self.sends.load(Ordering::Relaxed)
+    }
+
+    pub fn note_sends(&self, sends: u32) {
+        self.sends.fetch_max(sends, Ordering::Relaxed);
+    }
+
+    pub fn image_repaired(&self) -> bool {
+        !self.stripped.lock().expect("image repair").is_empty()
+    }
+
+    pub fn repair_images(&self, strip: impl FnOnce() -> Vec<Arc<str>>) -> Vec<Arc<str>> {
+        let mut stripped = self.stripped.lock().expect("image repair");
+        if !stripped.is_empty() {
+            return Vec::new();
+        }
+        *stripped = strip();
+        stripped.clone()
+    }
+
+    pub fn apply_image_repair(&self, request: &mut ConversationRequest) {
+        let mut stripped = self.stripped.lock().expect("image repair").clone();
+        if stripped.is_empty() {
+            return;
+        }
+        let removed = strip_images_where(&mut request.items, |_, url| {
+            let Some(index) = stripped.iter().position(|old| Arc::ptr_eq(old, url)) else {
+                return false;
+            };
+            stripped.swap_remove(index);
+            true
+        });
+        if !removed.is_empty() {
+            request.input_estimate_and_window = None;
+        }
     }
 }
 
@@ -1047,7 +1113,17 @@ pub struct ConversationRequest {
 impl ConversationRequest {
     /// Strip every image; returns the stripped URLs.
     pub fn strip_images(&mut self) -> Vec<Arc<str>> {
-        let stripped = strip_images_where(&mut self.items, |_| true);
+        let stripped = strip_images_where(&mut self.items, |_, _| true);
+        if !stripped.is_empty() {
+            self.input_estimate_and_window = None;
+        }
+        stripped
+    }
+
+    pub fn strip_image_instances(&mut self, images: &[Arc<str>]) -> Vec<Arc<str>> {
+        let stripped = strip_images_where(&mut self.items, |_, url| {
+            images.iter().any(|image| Arc::ptr_eq(image, url))
+        });
         if !stripped.is_empty() {
             self.input_estimate_and_window = None;
         }
@@ -1091,7 +1167,7 @@ impl ConversationRequest {
             chosen.insert(n);
         }
         let mut seen = 0;
-        let stripped = strip_images_where(&mut self.items, |_| {
+        let stripped = strip_images_where(&mut self.items, |_, _| {
             seen += 1;
             chosen.contains(&(seen - 1))
         });
@@ -1102,6 +1178,50 @@ impl ConversationRequest {
     }
 }
 
+impl ConversationItem {
+    pub fn image_parts(&self) -> &[ContentPart] {
+        match self {
+            Self::User(user) => &user.content,
+            Self::ToolResult(result) => &result.images,
+            _ => &[],
+        }
+    }
+
+    pub fn mark_rejected_images(&mut self, images: &[Arc<str>]) -> usize {
+        let (parts, rejected) = match self {
+            Self::User(user) => (&user.content, &mut user.rejected_image_parts),
+            Self::ToolResult(result) => (&result.images, &mut result.rejected_image_parts),
+            _ => return 0,
+        };
+        let before = rejected.len();
+        for (index, part) in parts.iter().enumerate() {
+            if let ContentPart::Image { url } = part
+                && images.iter().any(|sent| Arc::ptr_eq(sent, url))
+                && let Ok(index) = u32::try_from(index)
+                && !rejected.contains(&index)
+            {
+                rejected.push(index);
+            }
+        }
+        rejected.len() - before
+    }
+
+    pub fn omit_rejected_images(items: &mut [Self]) {
+        for item in items {
+            let rejected = match item {
+                Self::User(user) => std::mem::take(&mut user.rejected_image_parts),
+                Self::ToolResult(result) => std::mem::take(&mut result.rejected_image_parts),
+                _ => continue,
+            };
+            if !rejected.is_empty() {
+                strip_images_where(std::slice::from_mut(item), |index, _| {
+                    u32::try_from(index).is_ok_and(|index| rejected.contains(&index))
+                });
+            }
+        }
+    }
+}
+
 /// Strip only `urls`.
 /// Unlisted images (compaction, newer turns) stay.
 /// Returns the number of stripped occurrences (one per replaced part, so a URL stored twice counts twice).
@@ -1109,7 +1229,10 @@ impl ConversationRequest {
 /// Invariant: replaces parts in place, never adds or removes a `ConversationItem` (the `&mut [_]` signature cannot resize).
 /// Chat-state relies on this to skip turn-capture rebasing.
 pub fn strip_images_by_url(items: &mut [ConversationItem], urls: &[Arc<str>]) -> usize {
-    strip_images_where(items, |url| urls.iter().any(|u| u.as_ref() == url)).len()
+    strip_images_where(items, |_, url| {
+        urls.iter().any(|u| u.as_ref() == url.as_ref())
+    })
+    .len()
 }
 
 /// Replaces a stripped user image.
@@ -1124,15 +1247,15 @@ pub const TOOL_IMAGE_STRIP_NOTE: &str = "[One or more images of this tool result
 /// User images become [`IMAGE_STRIP_PLACEHOLDER`]; tool-result images are dropped and [`TOOL_IMAGE_STRIP_NOTE`] says so.
 fn strip_images_where(
     items: &mut [ConversationItem],
-    mut should_strip: impl FnMut(&str) -> bool,
+    mut should_strip: impl FnMut(usize, &Arc<str>) -> bool,
 ) -> Vec<Arc<str>> {
     let mut stripped = Vec::new();
     for item in items {
         match item {
             ConversationItem::User(user) => {
-                for part in &mut user.content {
+                for (index, part) in user.content.iter_mut().enumerate() {
                     match part {
-                        ContentPart::Image { url } if should_strip(url) => {
+                        ContentPart::Image { url } if should_strip(index, url) => {
                             stripped.push(Arc::clone(url));
                             *part = ContentPart::Text {
                                 text: Arc::<str>::from(IMAGE_STRIP_PLACEHOLDER),
@@ -1144,12 +1267,14 @@ fn strip_images_where(
             }
             ConversationItem::ToolResult(t) => {
                 let before = stripped.len();
-                t.images.retain(|part| match part {
-                    ContentPart::Image { url } if should_strip(url) => {
+                t.retain_images(|index, part| {
+                    if let ContentPart::Image { url } = part
+                        && should_strip(index, url)
+                    {
                         stripped.push(Arc::clone(url));
-                        false
+                        return false;
                     }
-                    ContentPart::Image { .. } | ContentPart::Text { .. } => true,
+                    true
                 });
                 if stripped.len() > before && !t.content.contains(TOOL_IMAGE_STRIP_NOTE) {
                     t.content = format!("{}\n\n{TOOL_IMAGE_STRIP_NOTE}", t.content).into();
@@ -1299,6 +1424,8 @@ pub struct AttemptAccounting {
     pub usage: Option<TokenUsage>,
     pub cost_usd_ticks: Option<i64>,
     pub unknown_liability: bool,
+    #[serde(default)]
+    pub cost_missing_calls: u64,
 }
 
 impl From<Usage> for TokenUsage {
@@ -1355,7 +1482,7 @@ pub struct ConversationResponse {
     pub stop_message: Option<String>,
     /// Provider message id (Messages `message.id`); `None` on backends that do not carry one (OAI Chat Completions / Responses).
     pub message_id: Option<String>,
-    /// Wire stop reason before it collapses into [`StopReason`]: verbatim on the Messages backend (e.g. `end_turn`, `tool_use`, `pause_turn`).
+    /// Wire stop reason before it collapses into [`StopReason`]: verbatim on Messages and Chat Completions.
     /// On the Responses backend only length cuts on tool-less turns are carried.
     /// Those map from `incomplete_details.reason` to `max_tokens` (output cap) or `model_context_window_exceeded` (context window).
     /// The Messages strings are reused for one client vocabulary, not backend parity.
@@ -1498,6 +1625,7 @@ impl ConversationItem {
     /// For synthetic injections, use a dedicated constructor such as [`ConversationItem::user_meta`] or [`ConversationItem::system_reminder`].
     pub fn user(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1515,6 +1643,7 @@ impl ConversationItem {
     /// `synthetic_reason` is `None`; this represents real user input.
     pub fn user_with_parts(parts: Vec<ContentPart>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: parts,
             synthetic_reason: None,
             cwd_generation: None,
@@ -1553,6 +1682,7 @@ impl ConversationItem {
     /// Tagged with [`SyntheticReason::CompactionMeta`] so downstream code (pruning, compaction helpers) skips it.
     pub fn user_meta(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1593,6 +1723,7 @@ impl ConversationItem {
     /// Tagged with [`SyntheticReason::SystemReminder`] so downstream code can skip it when counting real user prompts.
     pub fn system_reminder(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1608,6 +1739,7 @@ impl ConversationItem {
     /// The synthetic continue reminder, tagged [`SyntheticReason::LengthContinue`].
     pub fn length_continue_reminder(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1638,6 +1770,7 @@ impl ConversationItem {
     /// Once in the conversation, it is replaced at most once (on the folder-trust grant path) and never re-inserted; see the variant docstring.
     pub fn project_instructions(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1653,6 +1786,7 @@ impl ConversationItem {
     /// Working-directory switch reminder with a structural generation marker.
     pub fn working_directory_switch(content: impl Into<String>, cwd_generation: u64) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1668,6 +1802,7 @@ impl ConversationItem {
     /// Create an untrusted message received from a peer session (already wrapped by the receive path).
     pub fn peer_message(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1695,6 +1830,7 @@ impl ConversationItem {
             )
         };
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(text),
             }],
@@ -1710,6 +1846,7 @@ impl ConversationItem {
     /// Persisted marker that the S6.6 `integrity` hold is up (never sent to the model).
     pub fn peer_integrity_tripped_marker() -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from("[state marker: peer integrity hold]"),
             }],
@@ -1755,6 +1892,7 @@ impl ConversationItem {
 
     fn peer_state_item(reason: SyntheticReason, text: String) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(text),
             }],
@@ -1803,6 +1941,7 @@ impl ConversationItem {
     /// Create a model-authored message received from another agent.
     pub fn agent_message(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1821,6 +1960,7 @@ impl ConversationItem {
     /// Tagged with [`SyntheticReason::AutoContinue`] so it is not counted as a real user prompt by truncation / rewind logic.
     pub fn auto_continue(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1839,6 +1979,7 @@ impl ConversationItem {
     /// Tagged with [`SyntheticReason::AutoRecovery`] so it is not counted as a real user prompt by truncation / rewind logic.
     pub fn auto_recovery(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1858,6 +1999,7 @@ impl ConversationItem {
     /// Compaction, replay, and analytics can then distinguish it from real prompts and other synthetic injections.
     pub fn interjection(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1873,6 +2015,7 @@ impl ConversationItem {
     /// Auto-wake synthetic prompt for a completed background bash task.
     pub fn task_completed(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1888,6 +2031,7 @@ impl ConversationItem {
     /// Auto-wake synthetic prompt for a completed background subagent.
     pub fn subagent_completed(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1903,6 +2047,7 @@ impl ConversationItem {
     /// Idle-gated notification drain (batched completions / monitor events).
     pub fn notification_drain(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1918,6 +2063,7 @@ impl ConversationItem {
     /// Goal orchestrator summary turn.
     pub fn goal_summary(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1935,6 +2081,7 @@ impl ConversationItem {
     /// The wire role/tag is the same `<system-reminder>` shape for both.
     pub fn goal_classifier_nudge(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1950,6 +2097,7 @@ impl ConversationItem {
     /// Scheduled task (`/loop`) prompt fired by the scheduler.
     pub fn scheduler_fired(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -1965,6 +2113,7 @@ impl ConversationItem {
     /// See [`SyntheticReason::StopHookFeedback`].
     pub fn stop_hook_feedback(content: impl Into<String>) -> Self {
         Self::User(UserItem {
+            rejected_image_parts: Vec::new(),
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
@@ -2019,6 +2168,7 @@ impl ConversationItem {
     /// Create a tool result message
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self::ToolResult(ToolResultItem {
+            rejected_image_parts: Vec::new(),
             screen: None,
             tool_call_id: tool_call_id.into(),
             content: Arc::<str>::from(content.into()),
@@ -2035,6 +2185,7 @@ impl ConversationItem {
         images: Vec<ContentPart>,
     ) -> Self {
         Self::ToolResult(ToolResultItem {
+            rejected_image_parts: Vec::new(),
             screen: None,
             tool_call_id: tool_call_id.into(),
             content: Arc::<str>::from(content.into()),

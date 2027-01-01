@@ -45,6 +45,8 @@ pub enum ActionId {
     /// Start/stop mic capture (Ctrl+Space / Esc).
     /// Starting also enables voice mode and spawns the pipeline if needed; `/voice` is not a prerequisite.
     VoiceToggle,
+    ReaderRepeat,
+    ReaderReview,
 
     // Navigation
     ScrollUp,

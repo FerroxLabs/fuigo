@@ -64,6 +64,7 @@ impl ChatStateActor {
             &tool_definitions,
         );
         let mut items = self.state.conversation.clone();
+        ConversationItem::omit_rejected_images(&mut items);
         for item in &mut items {
             if let ConversationItem::ToolResult(result) = item {
                 result.present_screen(&conv_id, &self.state.sampling_config.base_url);

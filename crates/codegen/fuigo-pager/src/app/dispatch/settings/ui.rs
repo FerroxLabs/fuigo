@@ -542,6 +542,10 @@ pub(in crate::app::dispatch) fn dispatch_toggle_timestamps(app: &mut AppView) ->
 ///
 /// [`MOUSE_CAPTURE_ENABLED`]: crate::app::MOUSE_CAPTURE_ENABLED
 pub(in crate::app::dispatch) fn dispatch_toggle_mouse_capture(app: &mut AppView) {
+    if app.screen_mode.is_reader() {
+        app.show_toast("Mouse reporting is off in Screen reader (preview)");
+        return;
+    }
     use std::sync::atomic::Ordering;
 
     // User took ownership; do not restore our previous hold when the native-select surface closes.

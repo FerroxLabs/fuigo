@@ -39,6 +39,8 @@ mod pinned_feature_stays_off_in_the_terminal;
 mod plan_revise_empty_enter_does_not_approve;
 #[path = "pty_e2e/question_tab_cycles_answers.rs"]
 mod question_tab_cycles_answers;
+#[path = "pty_e2e/reader.rs"]
+mod reader;
 #[path = "pty_e2e/renders_on_action.rs"]
 mod renders_on_action;
 #[path = "pty_e2e/requirements_version_failure_exits_2_with_guidance.rs"]

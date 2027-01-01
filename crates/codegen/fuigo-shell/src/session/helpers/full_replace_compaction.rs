@@ -17,7 +17,9 @@ use fuigo_compaction::{
     FullReplaceObserver, LlmCompactionOutput,
 };
 use fuigo_sampler::SamplerConfig as SamplingConfig;
-use fuigo_sampling_types::{ConversationItem, HostedTool, ToolSpec};
+use fuigo_sampling_types::{
+    ConversationItem, ConversationRequest, HostedTool, RequestPurpose, StopReason, ToolSpec,
+};
 use fuigo_telemetry::events::{CompactionRetryDegraded, CompactionTrigger};
 
 use fuigo_chat_state::compaction_utils::{
@@ -31,6 +33,10 @@ use crate::session::helpers::prepared_compaction_history::{
 use crate::session::helpers::session_compact::{
     COMPACT_FAILED_PREFIX, CompactFailure, CompactOutput, generate_session_compact,
 };
+
+pub(crate) type SummaryUsageRecorder = std::sync::Arc<
+    dyn Fn(&str, Option<&fuigo_sampling_types::TokenUsage>, Option<i64>) + Send + Sync,
+>;
 
 #[derive(Default)]
 struct SamplerState {
@@ -62,6 +68,7 @@ pub(crate) struct ShellCompactionSampler {
     hosted_tools: Vec<HostedTool>,
     compaction_tool_tokens: u64,
     client: fuigo_sampler::SamplingClient,
+    record_usage: SummaryUsageRecorder,
     session_id: acp::SessionId,
     sampling_config: SamplingConfig,
     /// Per-chunk idle timeout forwarded to `generate_session_compact`.
@@ -71,6 +78,7 @@ pub(crate) struct ShellCompactionSampler {
     wall_clock_budget_secs: u64,
     tool_choice: crate::util::config::CompactionToolChoice,
     cancel: tokio_util::sync::CancellationToken,
+    pub(crate) switch: Option<std::sync::Arc<crate::agent::credential_scrub::SwitchControl>>,
     state: Mutex<SamplerState>,
 }
 
@@ -83,6 +91,7 @@ impl ShellCompactionSampler {
         hosted_tools: Vec<HostedTool>,
         compaction_tool_tokens: u64,
         client: fuigo_sampler::SamplingClient,
+        record_usage: SummaryUsageRecorder,
         session_id: acp::SessionId,
         sampling_config: SamplingConfig,
         idle_timeout: Duration,
@@ -97,18 +106,109 @@ impl ShellCompactionSampler {
             hosted_tools,
             compaction_tool_tokens,
             client,
+            record_usage,
             session_id,
             sampling_config,
             idle_timeout,
             wall_clock_budget_secs,
             tool_choice,
             cancel,
+            switch: None,
             state: Mutex::new(SamplerState::default()),
         }
     }
 
     pub(crate) fn take_last_success(&self) -> Option<CompactOutput> {
         self.state.lock().unwrap().last_success.take()
+    }
+
+    async fn collect_switch_summary(
+        &self,
+        history: PreparedCompactionHistory,
+        control: &std::sync::Arc<crate::agent::credential_scrub::SwitchControl>,
+    ) -> Result<CompactOutput, CompactFailure> {
+        let request = ConversationRequest {
+            purpose: RequestPurpose::Compaction,
+            items: history.items,
+            model: Some(self.sampling_config.model.clone()),
+            temperature: Some(1.0),
+            reasoning_effort: self.sampling_config.reasoning_effort,
+            x_fuigo_conv_id: Some(self.session_id.to_string()),
+            x_fuigo_req_id: Some(format!("fuigo-compact-{}", uuid::Uuid::new_v4())),
+            x_fuigo_session_id: Some(self.session_id.to_string()),
+            x_fuigo_agent_id: Some(fuigo_telemetry::id::agent_id()),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let receipt = control.clone();
+        let liability = control.clone();
+        let collect = fuigo_sampler::watch_liability(
+            move |liable| liability.billing.lock().unwrap().liable = liable,
+            self.client.conversation_collect_with_usage(
+                request,
+                self.idle_timeout,
+                move |model, usage, cost, complete| {
+                    let mut ledger = fuigo_chat_state::UsageLedger {
+                        incomplete: !complete || usage.is_none(),
+                        ..Default::default()
+                    };
+                    ledger.record_side_call(
+                        &model,
+                        &usage.unwrap_or_default(),
+                        start.elapsed().as_millis() as u64,
+                        cost,
+                    );
+                    receipt.billing.lock().unwrap().ledger = Some(ledger);
+                },
+            ),
+        );
+        let response = if self.wall_clock_budget_secs == 0 {
+            collect.await
+        } else {
+            tokio::time::timeout(Duration::from_secs(self.wall_clock_budget_secs), collect)
+                .await
+                .map_err(|_| {
+                    CompactFailure::Transient(crate::acp_error::compaction(
+                        "The history summary exceeded its time limit.",
+                    ))
+                })?
+        }
+        .map_err(super::session_compact::classify_sampling_error)?;
+        let content = response.assistant_text();
+        let normal_stop = match self.client.api_backend() {
+            fuigo_sampler::ApiBackend::ChatCompletions => response
+                .raw_stop_reason
+                .as_deref()
+                .is_some_and(|stop| matches!(stop, "stop" | "eos" | "end_turn" | "stop_sequence")),
+            _ => response
+                .raw_stop_reason
+                .as_deref()
+                .is_none_or(|stop| matches!(stop, "end_turn" | "stop_sequence")),
+        };
+        if response.stop_reason != Some(StopReason::Stop)
+            || !normal_stop
+            || response
+                .items
+                .iter()
+                .any(|item| matches!(item, ConversationItem::BackendToolCall(_)))
+            || response
+                .assistant()
+                .is_some_and(|assistant| !assistant.tool_calls.is_empty())
+            || content.trim().is_empty()
+        {
+            return Err(CompactFailure::Deterministic(crate::acp_error::compaction(
+                "The model did not return a complete history summary.",
+            )));
+        }
+        Ok(CompactOutput {
+            content,
+            stop_reason: Some("stop".into()),
+            truncated: false,
+            ttft_ms: None,
+            stream_ms: None,
+            delta_count: response.message_chunks_emitted,
+            itl_max_ms: None,
+        })
     }
 
     /// What the provider said about the latest failed attempt (its code, the retry-after seconds), if anything.
@@ -147,21 +247,45 @@ impl CompactionSampler for ShellCompactionSampler {
             state.last_upstream = Default::default();
         }
 
-        match generate_session_compact(
-            chat_history,
-            self.compaction_tool_tokens,
-            self.tools.clone(),
-            self.hosted_tools.clone(),
-            self.client.clone(),
-            self.session_id.clone(),
-            &self.sampling_config,
-            self.idle_timeout,
-            self.wall_clock_budget_secs,
-            self.tool_choice,
-            &self.cancel,
-        )
-        .await
-        {
+        let (result, veto) = if let Some(control) = &self.switch {
+            (
+                self.collect_switch_summary(chat_history, control).await,
+                false,
+            )
+        } else {
+            let summary = Box::pin(generate_session_compact(
+                chat_history,
+                self.compaction_tool_tokens,
+                self.tools.clone(),
+                self.hosted_tools.clone(),
+                self.client.clone(),
+                self.session_id.clone(),
+                &self.sampling_config,
+                self.idle_timeout,
+                self.wall_clock_budget_secs,
+                self.tool_choice,
+                &self.cancel,
+            ));
+            let record = self.record_usage.clone();
+            let usage = self.client.scope_usage(
+                self.sampling_config.model.clone(),
+                false,
+                move |model, usage, cost, _| record(model, usage, cost),
+                summary,
+            );
+            fuigo_sampler::with_retry_veto(usage).await
+        };
+        match result {
+            Ok(output)
+                if veto
+                    && fuigo_compaction::code_compaction::is_degenerate_summary(
+                        &output.content,
+                    ) =>
+            {
+                Err(CompactionSampleError::RetryVeto(format!(
+                    "{COMPACT_FAILED_PREFIX}provider returned an unusable summary and declined a retry"
+                )))
+            }
             Ok(output) => {
                 let response = output.content.clone();
                 self.state.lock().unwrap().last_success = Some(output);
@@ -173,7 +297,16 @@ impl CompactionSampler for ShellCompactionSampler {
             Err(failure) => {
                 self.state.lock().unwrap().last_upstream =
                     crate::session::helpers::session_compact::failure_upstream(&failure);
-                Err(compact_failure_to_sample_error(failure))
+                Err(match failure {
+                    CompactFailure::Transient(err)
+                    | CompactFailure::Overflow(err)
+                    | CompactFailure::Deterministic(err)
+                        if veto =>
+                    {
+                        CompactionSampleError::RetryVeto(acp_error_message(&err))
+                    }
+                    failure => compact_failure_to_sample_error(failure),
+                })
             }
         }
     }

@@ -83,6 +83,25 @@ impl AgentView {
         prompt
     }
 
+    pub(in crate::app) fn remove_shared_queue_row(
+        &mut self,
+        id: String,
+        expected_version: u64,
+    ) -> InputOutcome {
+        if matches!(&self.prompt_mode, super::PromptMode::EditingQueued { server_id: Some(editing), .. } if editing == &id)
+        {
+            self.exit_editing_mode_keeping_hold();
+        }
+        self.shared_queue.retain(|row| row.id != id);
+        if self.visible_queue_is_empty() {
+            self.hide_queue_pane();
+        }
+        InputOutcome::Action(Action::QueueRemoveShared {
+            id,
+            expected_version,
+        })
+    }
+
     pub(in crate::app) fn restore_queued_prompt(&mut self, row: crate::app::agent::QueuedPrompt) {
         use super::PromptInputMode;
         use crate::app::agent::QueueEntryKind;
@@ -332,7 +351,6 @@ impl AgentView {
     /// Returns `false` for the armed (expects-cancel) Send Now path and for non-goal rows, so their retirement behavior is unchanged.
     pub(crate) fn is_send_now_awaiting_interjection_claim(&self, prompt_id: &str) -> bool {
         self.send_now_painted_blocks.contains_key(prompt_id)
-            && self.is_self_originated_prompt(prompt_id)
             && self.expect_send_now_cancel.as_deref() != Some(prompt_id)
             && self
                 .goal_state
@@ -544,15 +562,29 @@ impl AgentView {
             self.show_toast("No turn running: prompt will send when ready");
             return InputOutcome::Changed;
         }
-        if is_server {
-            // Resolve capabilities before any optimistic park, paint, or action.
-            if let Some(row) = row.as_ref()
-                && !self
+        if is_server
+            && row.as_ref().is_some_and(|row| {
+                !self
                     .server_row_capabilities(row)
-                    .is_some_and(|capabilities| capabilities.can_send_now())
-            {
-                return InputOutcome::Unchanged;
+                    .is_some_and(|caps| caps.can_send_now())
+            })
+        {
+            return InputOutcome::Unchanged;
+        }
+        if let super::PromptMode::EditingQueued {
+            id: editing_id,
+            server_id: editing_server,
+            kind,
+            ..
+        } = &self.prompt_mode
+            && match editing_server.as_deref() {
+                Some(editing) => server_id == Some(editing),
+                None => !is_server && *editing_id == id,
             }
+        {
+            return self.interject_edited_queued(id, editing_server.clone(), *kind, true);
+        }
+        if is_server {
             if let Some(row) = row.as_ref()
                 && let Some(server_id) = row.server_id.clone()
             {
@@ -735,7 +767,7 @@ impl AgentView {
         }
     }
 
-    /// Apply the updates buffered for `prompt_id`; other pids' entries are dropped.
+    /// Apply the updates buffered for `prompt_id` in delivery order.
     pub(crate) fn flush_pending_adoption_updates(&mut self, prompt_id: &str) {
         if self.pending_adoption_updates.is_empty() {
             return;
@@ -749,6 +781,8 @@ impl AgentView {
                 }
                 self.session
                     .handle_update(update, &meta, &mut self.scrollback);
+            } else {
+                self.pending_adoption_updates.push((pid, update, meta));
             }
         }
     }
@@ -819,14 +853,7 @@ impl AgentView {
                         if let (Some(_sid), Some(row)) = (self.session.session_id.as_ref(), row)
                             && let Some(server_id) = row.server_id
                         {
-                            self.shared_queue.retain(|e| e.id != server_id);
-                            if self.visible_queue_is_empty() {
-                                self.hide_queue_pane();
-                            }
-                            return InputOutcome::Action(Action::QueueRemoveShared {
-                                id: server_id,
-                                expected_version: row.version,
-                            });
+                            return self.remove_shared_queue_row(server_id, row.version);
                         }
                         return InputOutcome::Changed;
                     }

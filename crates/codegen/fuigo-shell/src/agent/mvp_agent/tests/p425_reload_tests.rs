@@ -101,7 +101,7 @@ async fn a_project_reload_does_not_bring_back_a_server_the_client_removed_meanwh
                         }
                         crate::session::SessionCommand::UpdateMcpServers { mcp_servers, respond_to } => {
                             let _turn = looped.mcp_merge.turn.lock().await;
-                            looped.swap_mcp_servers(mcp_servers, Vec::new()).await;
+                            looped.swap_mcp_servers(mcp_servers, Vec::new(), false).await;
                             let _ = respond_to.send(Ok(()));
                         }
                         crate::session::SessionCommand::FlushComplete { respond_to } => {

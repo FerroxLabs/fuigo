@@ -1646,6 +1646,12 @@ async fn run_agent_command(
     fuigo_shell::agent::mvp_agent::warm_async_http_client();
     let is_stdio = matches!(agent_args.mode, Some(AgentCmd::Stdio));
     let is_leader = matches!(agent_args.mode, Some(AgentCmd::Leader(_)));
+    let _native_store_notice =
+        matches!(agent_args.mode, None | Some(AgentCmd::Headless(_))).then(|| {
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                fuigo_pager::headless::watch_native_store_timeout(),
+            ))
+        });
     // 1.0.36 item a (R2): `agent leader` under a launch policy is a conflict (exit 78).
     if is_leader && fuigo_workspace::permission::launch_policy::has_process_policy() {
         fuigo_pager::app::exit_leader_conflict();

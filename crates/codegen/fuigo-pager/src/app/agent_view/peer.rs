@@ -78,6 +78,11 @@ impl AgentView {
                 return Some(InputOutcome::Unchanged);
             }
             return Some(match self.peer.dialog_key(key) {
+                PeerDialogOutcome::Release | PeerDialogOutcome::Refuse
+                    if !self.decision_ready() =>
+                {
+                    InputOutcome::Changed
+                }
                 PeerDialogOutcome::Release => {
                     InputOutcome::Action(Action::PeerUi(PeerUiAction::Decide { refuse: false }))
                 }

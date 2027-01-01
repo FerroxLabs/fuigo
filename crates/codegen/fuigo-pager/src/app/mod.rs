@@ -67,6 +67,7 @@ mod modals;
 pub(crate) mod mode_switch;
 mod mouse;
 mod queue_edit;
+pub(crate) mod reader;
 mod reader_thread;
 pub(crate) mod screen_mode_relaunch;
 pub mod signal_handler;
@@ -377,6 +378,7 @@ pub(crate) enum ScreenMode {
     /// `crate::minimal_hook` dispatches into minimal's `draw`/transcript; `crate::minimal_api` is what minimal reads.
     /// If you don't work on minimal, treat this variant as opaque; the fullscreen/inline paths are unaffected.
     Minimal,
+    Reader,
 }
 impl ScreenMode {
     const INITIAL_U8: u8 = 1;
@@ -385,12 +387,14 @@ impl ScreenMode {
             Self::Fullscreen => 0,
             Self::Inline => 1,
             Self::Minimal => 2,
+            Self::Reader => 3,
         }
     }
     pub(crate) fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::Fullscreen,
             2 => Self::Minimal,
+            3 => Self::Reader,
             _ => Self::Inline,
         }
     }
@@ -401,13 +405,16 @@ impl ScreenMode {
     pub(crate) fn is_minimal(self) -> bool {
         matches!(self, Self::Minimal)
     }
+    pub(crate) fn is_reader(self) -> bool {
+        matches!(self, Self::Reader)
+    }
     /// Stable wire label for the `_meta.screenMode` prompt-telemetry field (headless sends `"headless"`).
     /// Values are pinned by the telemetry allowlist (`fuigo-telemetry`'s `KNOWN_SCREEN_MODES`).
     /// Renaming one silently collapses it to `"other"` on the external stream.
     pub(crate) fn meta_label(self) -> &'static str {
         match self {
             Self::Fullscreen => "fullscreen",
-            Self::Inline => "inline",
+            Self::Inline | Self::Reader => "inline",
             Self::Minimal => "minimal",
         }
     }
@@ -422,15 +429,15 @@ fn apply_screen_mode_globals(screen_mode: ScreenMode) {
     let minimal = screen_mode.is_minimal();
     set_current_screen_mode(screen_mode);
     MINIMAL_MODE_ACTIVE.store(minimal, Ordering::Release);
-    crate::terminal::image::set_inline_overlay_force_off(minimal);
+    crate::terminal::image::set_inline_overlay_force_off(minimal || screen_mode.is_reader());
     crate::views::modal_window::set_embedded(minimal);
     crate::render::scrollbar::set_scrollbars_hidden(minimal);
-    crate::theme::cache::set_terminal_native_lock(minimal);
+    crate::theme::cache::set_terminal_native_lock(minimal || screen_mode.is_reader());
 }
 /// Startup theme state for the *requested* screen mode, step 1 of the two-phase startup theme handshake (step 2: [`finish_theme_after_probe`]).
 /// Must run before `init_terminal`, whose `apply_cursor_color()` reads the state installed here.
 fn engage_startup_theme(screen_mode: ScreenMode) {
-    if screen_mode.is_minimal() {
+    if screen_mode.is_minimal() || screen_mode.is_reader() {
         crate::theme::cache::set_terminal_native_lock(true);
     } else {
         let initial_theme = crate::theme::cache::resolve_initial_theme();
@@ -1127,7 +1134,19 @@ pub async fn run(
     let mut config_watcher = crate::appearance::ConfigWatcher::start().await?;
     let alt_screen_config_mode = config_watcher.current().alt_screen;
     let term_ctx = crate::terminal::terminal_context();
-    let is_control_mode = crate::terminal::detect_tmux_control_mode(term_ctx);
+    let saved_ui = fuigo_shell::config::load_from_disk().ok();
+    let reader = screen_mode_relaunch::reader_preference(
+        args.screen_reader,
+        args.minimal,
+        args.fullscreen,
+        saved_ui
+            .as_ref()
+            .and_then(|cfg| cfg.get("ui")?.get("screen_mode")?.as_str()),
+    );
+    let is_control_mode = !screen_mode_override
+        .or(reader)
+        .is_some_and(ScreenMode::is_reader)
+        && crate::terminal::detect_tmux_control_mode(term_ctx);
     let alt_screen_wants_fullscreen = crate::terminal::determine_alt_screen_policy(
         args.no_alt_screen,
         alt_screen_config_mode,
@@ -1146,7 +1165,7 @@ pub async fn run(
         config_watcher.current().minimal,
     );
     let screen_mode = screen_mode_relaunch::resolve_screen_mode(
-        screen_mode_override,
+        screen_mode_override.or(reader),
         explicit_minimal.unwrap_or(auto_minimal_mouse_leak),
         alt_screen_wants_fullscreen,
     );
@@ -1155,18 +1174,20 @@ pub async fn run(
         Ordering::Release,
     );
     let minimal = screen_mode.is_minimal();
-    connect_flags.status_line = status_line_policy::reserves_a_row_with_admin(
-        &event_loop::load_initial_ui_config().status_line,
-    );
+    connect_flags.status_line = !screen_mode.is_reader()
+        && status_line_policy::reserves_a_row_with_admin(
+            &event_loop::load_initial_ui_config().status_line,
+        );
     // Read before the screen-mode globals are installed, so minimal is excluded by the mode itself.
-    connect_flags.inline_image_previews =
-        !minimal && crate::terminal::image::scrollback_inline_overlay_active();
+    connect_flags.inline_image_previews = !minimal
+        && !screen_mode.is_reader()
+        && crate::terminal::image::scrollback_inline_overlay_active();
     let relaunched_into_minimal = screen_mode_override == Some(ScreenMode::Minimal);
     let relaunched_into_fullscreen = screen_mode_override == Some(ScreenMode::Fullscreen);
     tracing::info!(
         use_alt_screen = screen_mode.is_fullscreen(),
         minimal = screen_mode.is_minimal(),
-        mouse_capture = !screen_mode.is_minimal(),
+        mouse_capture = !screen_mode.is_minimal() && !screen_mode.is_reader(),
         minimal_live_rows = config_watcher.current().minimal_live_rows,
         is_control_mode,
         no_alt_screen_cli = args.no_alt_screen,
@@ -1396,12 +1417,9 @@ pub async fn run(
     // Config writes the user made just before quitting (CTA dismissal, agents
     // modal, `/provider`) run off the input thread; let them land.
     let config_writes = crate::config_write_queue::drain(std::time::Duration::from_secs(3)).await;
-    let restore_result = restore_terminal(
-        terminal,
-        writer_thread,
-        reader_thread,
-        current_screen_mode(),
-    );
+    let final_screen_mode = current_screen_mode();
+    let restore_result =
+        restore_terminal(terminal, writer_thread, reader_thread, final_screen_mode);
     // After the restore, so the user sees it on the normal screen.
     for line in config_writes.messages() {
         fuigo_tty_utils::cli_eprintln!("{line}");
@@ -1452,7 +1470,14 @@ pub async fn run(
             }
             if let Some(info) = run_result.exit_info {
                 let width = crossterm::terminal::size().map_or(80, |(cols, _)| cols as usize);
-                print_exit_resume_hint(&info, width, &mut io::stderr());
+                if final_screen_mode.is_reader() {
+                    let sid = fuigo_tty_utils::escape_unsafe_display(&info.session_id);
+                    fuigo_tty_utils::cli_eprintln!(
+                        "Resume this session with fuigo --screen-reader --resume {sid}"
+                    );
+                } else {
+                    print_exit_resume_hint(&info, width, &mut io::stderr());
+                }
             }
             end_process_after_restore();
             Ok(false)
@@ -1817,8 +1842,18 @@ fn init_terminal(
     writer_sync: crate::render::draw::WriterSync,
     cursor_blink: Option<bool>,
 ) -> io::Result<TerminalInit> {
+    fuigo_crash_handler::terminal::set_paste_only_restore(mode.is_reader());
     fuigo_crash_handler::enable_terminal_escape_restore();
-    terminal::enable_raw_mode()?;
+    terminal::enable_raw_mode().map_err(|error| {
+        if mode.is_reader() {
+            io::Error::new(
+                error.kind(),
+                format!("{error}. Use -p for noninteractive input."),
+            )
+        } else {
+            error
+        }
+    })?;
     #[cfg(windows)]
     configure_windows_console();
     let want_minimal = mode.is_minimal();
@@ -1827,6 +1862,32 @@ fn init_terminal(
         startup_typeahead.extend(event_loop::capture_startup_typeahead(
             std::time::Duration::from_millis(0),
         ));
+        if mode.is_reader() {
+            set_current_screen_mode(mode);
+            set_panic_hook();
+            signal_handler::install(mode);
+            MOUSE_CAPTURE_ENABLED.store(false, Ordering::Release);
+            fuigo_shell::util::with_locked_stderr(|stderr| {
+                execute!(stderr, event::EnableBracketedPaste)
+            })?;
+            event_loop::normalize_startup_submissions(&mut startup_typeahead);
+            let backend = CrosstermBackend::new(
+                crate::render::draw::TermWriter::new(frame_tx, writer_sync)
+                    .map_err(io::Error::other)?,
+            );
+            let (cols, rows) = terminal::size().unwrap_or((80, 24));
+            let view = ratatui::Viewport::Fixed(ratatui::layout::Rect::new(
+                0,
+                0,
+                cols.min(400),
+                rows.min(200),
+            ));
+            let terminal = fuigo_ratatui_inline::Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions { viewport: view },
+            )?;
+            return Ok((terminal, mode));
+        }
         set_terminal_title("");
         if want_minimal && clear_main_screen {
             fuigo_shell::util::with_locked_stderr(|stderr| {
@@ -2081,6 +2142,9 @@ fn terminal_still_reads(joined: &io::Result<crate::render::draw::WriterJoin>) ->
     matches!(joined, Ok(crate::render::draw::WriterJoin::Joined))
 }
 pub(crate) fn set_terminal_title(title: &str) {
+    if current_screen_mode().is_reader() {
+        return;
+    }
     let full = terminal_title_string(title);
     fuigo_shell::util::with_locked_stderr(|stderr| {
         let _ = execute!(stderr, SetTitle(full));

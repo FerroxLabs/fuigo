@@ -1,6 +1,7 @@
 #![cfg_attr(rustfmt, rustfmt::skip)]
 #![allow(unused_imports)]
 use super::*;
+use crate::agent::credential_scrub::{SWITCH_REQUEST, SwitchControl, stop_model_switch};
 use fuigo_telemetry::instrument_task;
 use fuigo_telemetry::region;
 use fuigo_telemetry::region::Parent;
@@ -243,6 +244,22 @@ impl MvpAgent {
             Ok(auth_method::cached_token_auth_method())
         }
     }
+    fn watch_native_store_notice(&self, session_id: acp::SessionId, connection: Option<u64>) {
+        if self.leader_mode && connection != Some(crate::leader::server::RELAY_CONNECTION_ID) {
+            return;
+        }
+        self.spawn_bound(move |agent_ref| Box::pin(async move {
+            let timed_out = fuigo_extra_ca::native_store_timed_out().await;
+            let agent = agent_ref.get();
+            if timed_out && agent.is_resident(&session_id) {
+                crate::extensions::notification::notify_native_store_timeout(
+                    &agent.gateway,
+                    session_id,
+                    &crate::extensions::notification::NATIVE_STORE_NOTICE_SENT,
+                );
+            }
+        }));
+    }
 }
 
 #[async_trait::async_trait(?Send)]
@@ -416,7 +433,7 @@ impl acp::Agent for MvpAgent {
         self.display_clients.borrow_mut().initialized(connection, displays_post_turn, on_demand);
         let hosted = super::agent_ops::host_owns_screen(arguments.client_capabilities.meta.as_ref());
         self.screen_hosts.borrow_mut().insert(connection, hosted);
-        if !hosted && self.cfg.borrow().toolset.screen {
+        if hosted != Some(true) && self.cfg.borrow().toolset.screen {
             crate::session::acp_session::screen::check_driver_updates(
                 client_type,
                 crate::http::origin_client_info_from_meta(arguments.meta.as_ref()).as_ref(),
@@ -1256,13 +1273,17 @@ impl acp::Agent for MvpAgent {
         &self,
         arguments: acp::NewSessionRequest,
     ) -> Result<acp::NewSessionResponse, acp::Error> {
-        self.new_session_inner(arguments).await
+        let connection = super::session_setup::leader_connection_id(arguments.meta.as_ref());
+        let response = self.new_session_inner(arguments).await?;
+        self.watch_native_store_notice(response.session_id.clone(), connection);
+        Ok(response)
     }
     async fn load_session(
         &self,
         arguments: acp::LoadSessionRequest,
     ) -> Result<acp::LoadSessionResponse, acp::Error> {
         let session_id = arguments.session_id.clone();
+        let connection = super::session_setup::leader_connection_id(arguments.meta.as_ref());
         // P189: a parked load's MCP reconnect may exchange `_fuigo/mcp/sdk_call` with the client,
         // as part of answering the client's own load; other reverse MCP calls of the parked tree wait.
         let _parked_load = crate::session::quiesce::entry(session_id.0.as_ref())
@@ -1283,6 +1304,7 @@ impl acp::Agent for MvpAgent {
                     ready,
                 );
         }
+        self.watch_native_store_notice(session_id, connection);
         Ok(response)
     }
     async fn list_sessions(
@@ -1295,7 +1317,11 @@ impl acp::Agent for MvpAgent {
         &self,
         args: acp::ResumeSessionRequest,
     ) -> Result<acp::ResumeSessionResponse, acp::Error> {
-        self.resume_session_inner(args).await
+        let connection = super::session_setup::leader_connection_id(args.meta.as_ref());
+        let session_id = args.session_id.clone();
+        let response = self.resume_session_inner(args).await?;
+        self.watch_native_store_notice(session_id, connection);
+        Ok(response)
     }
     async fn close_session(
         &self,
@@ -2578,6 +2604,15 @@ impl acp::Agent for MvpAgent {
     }
     async fn cancel(&self, args: acp::CancelNotification) -> Result<(), acp::Error> {
         tracing::info!("Received cancel request {args:?}");
+        if args.meta.as_ref().and_then(|meta| meta.get("promptId")).is_none()
+            && self.resident_handle(&args.session_id).is_none_or(|handle| {
+                handle.current_prompt_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none()
+            })
+            && stop_model_switch(&args.session_id, self.model_pick(&args.session_id)
+                .as_deref().and_then(|pick| pick.control.as_deref()))
+        {
+            return Ok(());
+        }
         let _ = self.prompt_cancels.send(args.session_id.clone());
         let handle = self.session_handle_waiting_for_load(&args.session_id).await;
         let cancel_trigger = args
@@ -2672,15 +2707,13 @@ impl acp::Agent for MvpAgent {
         Ok(acp::SetSessionModeResponse::new())
     }
     async fn set_session_model(&self, args: acp::SetSessionModelRequest) -> Result<acp::SetSessionModelResponse, acp::Error> {
-        self.wait_for_in_flight_session_load(&args.session_id).await;
-        self.wait_for_own_session_loads(&args.session_id, super::session_setup::leader_connection_id(args.meta.as_ref())).await;
+        self.wait_for_model_rpc_load(&args.session_id, args.meta.as_ref()).await?;
         self.ensure_session_owner(args.meta.as_ref(), "set_model")?;
         let connection = super::session_setup::leader_connection_id(args.meta.as_ref());
         self.set_model_gated(args, connection).await
     }
     async fn set_session_config_option(&self, args: acp::SetSessionConfigOptionRequest) -> Result<acp::SetSessionConfigOptionResponse, acp::Error> {
-        self.wait_for_in_flight_session_load(&args.session_id).await;
-        self.wait_for_own_session_loads(&args.session_id, super::session_setup::leader_connection_id(args.meta.as_ref())).await;
+        self.wait_for_model_rpc_load(&args.session_id, args.meta.as_ref()).await?;
         self.ensure_session_owner(args.meta.as_ref(), "set_config_option")?;
         crate::agent::handlers::config_option::apply(self, args).await
     }
@@ -3076,7 +3109,7 @@ impl acp::Agent for MvpAgent {
                 crate::extensions::pr::handle(self, &args).await
             }
             s if s.starts_with(crate::extensions::mcp::mcp_methods::PREFIX) => {
-                crate::extensions::mcp::handle(self, &args).await
+                Box::pin(crate::extensions::mcp::handle(self, &args)).await
             }
             s if s.starts_with("fuigo/task/") => {
                 crate::extensions::task::handle(self, &args).await
@@ -3187,7 +3220,7 @@ impl acp::Agent for MvpAgent {
                 && let Some(handle) = self.resident_handle(&acp::SessionId::new(sid))
                 && scope_and_target(sid, &handle)
             {
-                let hosted = self.screen_hosts.borrow().get(&Some(connection)).copied().unwrap_or(false);
+                let hosted = self.screen_hosts.borrow().get(&Some(connection)).copied().flatten() == Some(true);
                 handle.client_caps.pager_dream.store(pager && !hosted, std::sync::atomic::Ordering::Relaxed);
             }
             let permission_mode = params
@@ -3667,6 +3700,8 @@ enum PickEnd {
 /// session's model yet. A session has at most one; it keeps how it ended for whoever waits for it.
 pub(crate) struct ModelPick {
     model_id: acp::ModelId,
+    pub(crate) control: Option<Arc<SwitchControl>>,
+    plain: std::cell::Cell<bool>,
     /// The leader connections that asked.
     connections: RefCell<Vec<Option<u64>>>,
     /// The user named the model for this session, so landing pins it.
@@ -3680,6 +3715,11 @@ pub(crate) struct ModelPick {
 impl ModelPick {
     /// The first end stands.
     fn end(&self, end: PickEnd) {
+        if matches!(&end, PickEnd::Replaced(_) | PickEnd::Closed)
+            && let Some(control) = &self.control
+        {
+            control.stop();
+        }
         self.end.send_if_modified(|now| {
             let first = now.is_none();
             now.get_or_insert(end);
@@ -3693,6 +3733,9 @@ impl ModelPick {
     }
     /// The error of a pick that already ended without landing.
     pub(crate) fn still_wanted(&self) -> Result<(), acp::Error> {
+        if let Some(control) = &self.control {
+            control.check()?;
+        }
         match &*self.end.borrow() {
             None | Some(PickEnd::Landed(_)) => Ok(()),
             Some(end) => end.clone().answer().map(drop),
@@ -3753,9 +3796,12 @@ impl MvpAgent {
         model_id: &acp::ModelId,
         connection: Option<u64>,
         pin: bool,
+        control: Option<Arc<SwitchControl>>,
     ) -> Rc<ModelPick> {
         let pick = Rc::new(ModelPick {
             model_id: model_id.clone(),
+            control,
+            plain: std::cell::Cell::new(false),
             connections: RefCell::new(vec![connection]),
             pin: std::cell::Cell::new(pin),
             announced: std::cell::Cell::new(false),
@@ -3860,7 +3906,9 @@ impl MvpAgent {
                 PickEnd::Closed => return Ok(false),
                 PickEnd::Replaced(next) => pending = Some(next),
                 PickEnd::Refused(error) => {
-                    self.announce_refused_pick(session_id, &pick, &error).await;
+                    if error.data.as_ref().and_then(|data| data["code"].as_str()) != Some("model_switch_summary") {
+                        self.announce_refused_pick(session_id, &pick, &error).await;
+                    }
                     break;
                 }
             }
@@ -4023,6 +4071,18 @@ impl MvpAgent {
         let restored = self.restore_saved_model(session_id, summary, effort, Some(pick)).await;
         known.and(restored)
     }
+    async fn wait_for_model_rpc_load(&self, id: &acp::SessionId, meta: Option<&acp::Meta>) -> acp::Result<()> {
+        let work = async {
+            self.wait_for_in_flight_session_load(id).await;
+            self.wait_for_own_session_loads(id, super::session_setup::leader_connection_id(meta)).await;
+        };
+        if let Ok(control) = SWITCH_REQUEST.try_with(Arc::clone) {
+            control.wait(work).await
+        } else {
+            work.await;
+            Ok(())
+        }
+    }
     pub(crate) async fn set_model_gated(
         &self,
         args: acp::SetSessionModelRequest,
@@ -4058,19 +4118,62 @@ impl MvpAgent {
             .iter()
             .any(|key| meta.contains_key(*key))
         });
+        let control = SWITCH_REQUEST.try_with(Arc::clone).ok();
         if plain
             && let Some(pick) = self.model_pick(&args.session_id)
             && pick.model_id == args.model_id
+            && match (&control, &pick.control) {
+                (None, None) => true,
+                (Some(control), Some(prior)) => pick.plain.get() && control.same_owner(prior) && prior.check().is_ok(),
+                _ => false,
+            }
         {
             pick.connections.borrow_mut().push(connection);
             pick.pin.set(true);
             return pick.ended().await.answer();
         }
-        let run = ModelPickRun {
-            agent: self,
-            session_id: args.session_id.clone(),
-            pick: self.register_model_pick(&args.session_id, &args.model_id, connection, false),
-        };
+        let pick = self.register_model_pick(&args.session_id, &args.model_id, connection, false, control.clone());
+        pick.plain.set(plain);
+        if let Some(control) = control {
+            let guard = control.cancel.clone().drop_guard();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.spawn_bound(move |agent_ref| Box::pin(async move {
+                let agent = agent_ref.get();
+                let run = ModelPickRun { agent, session_id: args.session_id.clone(), pick };
+                let work = agent.set_picked_model(args, &run.pick);
+                tokio::pin!(work);
+                let set = match control.wait(&mut work).await {
+                    Ok(set) => set,
+                    Err(error) => {
+                        if control.dispatched.load(std::sync::atomic::Ordering::Relaxed) {
+                            work.await
+                        } else {
+                            Err(error)
+                        }
+                    }
+                };
+                run.pick.end(match &set {
+                    Ok(response) => PickEnd::Landed(response.clone()),
+                    Err(error) if crate::session::acp_session::switch_outcome_unknown(error) => PickEnd::Closed,
+                    Err(error) => PickEnd::Refused(error.clone()),
+                });
+                let usage = control.billing.lock().unwrap().reply.take();
+                let answer = match set {
+                    Ok(mut response) => {
+                        if let Some(usage) = usage.and_then(|usage| serde_json::to_value(usage).ok()) {
+                            response.meta.get_or_insert_with(Default::default).insert("usage".into(), usage);
+                        }
+                        Ok(response)
+                    }
+                    Err(error) => Err(crate::sampling::error::attach_prompt_usage(error, usage)),
+                };
+                let _ = tx.send(answer);
+            }));
+            let result = rx.await.map_err(|_| crate::acp_error::session_unavailable("model change stopped"))?;
+            let _ = guard.disarm();
+            return result;
+        }
+        let run = ModelPickRun { agent: self, session_id: args.session_id.clone(), pick };
         let set = self.set_picked_model(args, &run.pick).await;
         run.pick.end(match &set {
             Ok(response) => PickEnd::Landed(response.clone()),

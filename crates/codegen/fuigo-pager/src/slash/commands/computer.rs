@@ -71,7 +71,8 @@ pub(crate) fn configure(enabled: Option<bool>) -> Result<String, String> {
         message.push_str("\nUse /computer on or /computer off, then /new to apply the change.");
     }
     message.push_str(
-        "\nWhen enabled, Fuigo can read, click and type in signed-in windows or use a separate browser. \
+        "\nBy default, Fuigo asks to use each desktop app, then works behind your windows where supported. \
+         It asks separately to use your pointer and keyboard in front or to use the clean browser. \
          The model may see screen content.\nFuigo downloads missing drivers only after you say yes. \
          Installed drivers can update automatically.\n",
     );

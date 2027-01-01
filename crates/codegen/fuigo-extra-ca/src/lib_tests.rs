@@ -157,6 +157,26 @@ fn first_der_item_parses_der_length_forms_and_rejects_malformed() {
 }
 
 #[test]
+fn native_store_that_never_answers_stops_holding_up_startup() {
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let (completed, result) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let native = read_native_store(Duration::from_millis(10), move || {
+            let _ = blocked.recv();
+            rustls_native_certs::CertificateResult::default()
+        });
+        completed
+            .send(matches!(native, Err(RecvTimeoutError::Timeout)))
+            .unwrap();
+    });
+
+    let timed_out = result.recv_timeout(Duration::from_secs(5));
+    drop(release);
+    waiter.join().unwrap();
+    assert!(timed_out.expect("startup waited for the blocked system store"));
+}
+
+#[test]
 fn native_trust_store_loads_once_across_many_builds() {
     for _ in 0..4 {
         build_reqwest_client(|builder| builder).expect("h2 client");

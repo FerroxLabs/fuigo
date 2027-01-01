@@ -1,7 +1,22 @@
 use super::*;
+use crate::agent::credential_scrub::SwitchControl;
 use crate::remote::DEFAULT_CONTEXT_WINDOW;
 use fuigo_agent::prompt::context::PromptAudience;
 use fuigo_chat_state::conversation_util::replace_or_insert_system_head;
+pub(crate) fn switch_outcome_unknown(error: &acp::Error) -> bool {
+    error.data.as_ref().and_then(|data| data["code"].as_str())
+        == Some("model_switch_outcome_unknown")
+}
+
+pub(in crate::session) fn is_model_minted(item: &ConversationItem) -> bool {
+    matches!(
+        item,
+        ConversationItem::Assistant(_)
+            | ConversationItem::Reasoning(_)
+            | ConversationItem::BackendToolCall(_)
+    )
+}
+
 impl SessionActor {
     /// The model id to save for the session: the catalog key of the row in use, so a resume or restart picks the same
     /// row when several rows send the same model id (a subscription row and an API-key row).
@@ -45,25 +60,24 @@ impl SessionActor {
         auto_compact_threshold: crate::session::AutoCompactThreshold,
         context_window: crate::session::ContextWindowSwitch,
         catalog_key: Option<String>,
+        control: Option<std::sync::Arc<SwitchControl>>,
     ) -> Result<acp::ModelId, acp::Error> {
         // The new model's instructions are read into the history and written back: no idle commit in between.
-        let _idle_hold = self.hold_idle_work().await;
-        // F8: the family the session is leaving, read before the new config replaces it.
+        let _idle_hold = if let Some(control) = &control {
+            control.wait(self.hold_idle_work()).await?
+        } else {
+            self.hold_idle_work().await
+        };
         let previous = self.chat_state_handle.get_sampling_config().await;
-        if let Some(screen) = &self.screen
-            && previous
-                .as_ref()
-                .is_some_and(|cfg| cfg.base_url != sampling_config.base_url)
-        {
-            if screen.busy() {
-                return Err(crate::acp_error::internal_error(
-                    "Wait for the screen step to finish or stop it before changing providers.",
-                ));
-            }
-            self.finish_screen(false).await;
+        let old_model = previous.as_ref().map(|config| config.model.as_str());
+        let provider_changed = previous
+            .as_ref()
+            .is_some_and(|cfg| cfg.base_url != sampling_config.base_url);
+        if provider_changed && self.screen.as_ref().is_some_and(|screen| screen.busy()) {
+            return Err(crate::acp_error::internal_error(
+                "Wait for the screen step to finish or stop it before changing providers.",
+            ));
         }
-        self.invalidate_model_state();
-        let old_model = previous.map(|config| config.model);
         let model_id = acp::ModelId::new(sampling_config.model.clone());
         let crate::session::ContextWindowSwitch {
             selection: context_window_selection,
@@ -78,21 +92,8 @@ impl SessionActor {
                     &self.compaction.context_window_selection,
                 )
             }
-            crate::session::SwitchContextWindow::Set(selection) => {
-                let selection = selection.filter(supported);
-                // An automatic switch uses the value for this switch only; the user's stored selection stays.
-                if !auto {
-                    self.compaction.context_window_selection.store(
-                        selection.map_or(0, std::num::NonZeroU64::get),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                }
-                selection
-            }
+            crate::session::SwitchContextWindow::Set(selection) => selection.filter(supported),
         };
-        self.compaction.density.take();
-        // The replayed side-call tool list aligned with the old model's cache; the next main turn records a fresh one
-        self.last_sent_tool_specs.replace(None);
         let default_window = std::num::NonZeroU64::new(sampling_config.context_window)
             .unwrap_or_else(|| {
                 std::num::NonZeroU64::new(DEFAULT_CONTEXT_WINDOW)
@@ -100,23 +101,103 @@ impl SessionActor {
             });
         // The same function as the turn-start reapply. the origin is kept for the reapply. a
         // restore loads or keeps it, so a resumed automatic switch stays capped.
-        if let Some(origin_auto) = origin_auto {
-            self.last_switch_auto.set(origin_auto);
-        }
+        let effective_auto = origin_auto.unwrap_or_else(|| self.last_switch_auto.get());
         let resolved_window = Self::effective_window(
             &sampling_config.model,
             &sampling_config.base_url,
             default_window,
             &supported_context_windows,
             selection,
-            self.last_switch_auto.get(),
+            effective_auto,
         );
         // The debug override caps only an automatic switch; a user switch keeps it verbatim.
         let new_context_window = match self.compaction.context_window_override {
-            Some(window) if auto => window.min(resolved_window),
+            Some(window) if effective_auto => window.min(resolved_window),
             Some(window) => window,
             None => resolved_window,
         };
+        let target_config = fuigo_sampling_types::SamplingConfig {
+            base_url: sampling_config.base_url.clone(),
+            model: sampling_config.model.clone(),
+            max_completion_tokens: sampling_config.max_completion_tokens,
+            temperature: sampling_config.temperature,
+            top_p: sampling_config.top_p,
+            max_retries: Some(fuigo_sampler::resolve_max_retries(
+                sampling_config.max_retries,
+            )),
+            api_backend: sampling_config.api_backend.clone(),
+            extra_headers: sampling_config.extra_headers.clone(),
+            query_params: sampling_config.query_params.clone(),
+            env_http_headers: sampling_config.env_http_headers.clone(),
+            context_window: new_context_window,
+            max_request_bytes: sampling_config.max_request_bytes,
+            reasoning_effort: sampling_config.reasoning_effort,
+            stream_tool_calls: Some(sampling_config.stream_tool_calls),
+            mtls_cert_dir: sampling_config.mtls_cert_dir.clone(),
+            prompt_cache_ttl: sampling_config.prompt_cache_ttl,
+            rate_limit_retry_threshold: sampling_config.rate_limit_retry_threshold,
+            reasoning_summary: sampling_config.reasoning_summary,
+        };
+        let sid = self.session_info.id.0.as_ref();
+        let mut parked = false;
+        let mut credentials = None;
+        if let Some(control) = &control {
+            control.check()?;
+            let idle = self.state.lock().await.running_task.is_none();
+            if is_family_switch && idle && self.history_has_model_minted_items().await {
+                let leaving = old_model.map(|model| self.model_family_identity(model));
+                let arriving = self.model_family_identity(&sampling_config.model);
+                let mut park_claim = Ok(());
+                parked = crate::session::quiesce::owe(sid, |owed| {
+                    park_claim = control.claim();
+                    if park_claim.is_ok() {
+                        owed.note_model_switch(true, leaving, &arriving);
+                    }
+                });
+                park_claim?;
+                if !parked {
+                    let template = (apply_prompt_override && !skip_prompt_rewrite)
+                        .then(|| self.model_switch_template(use_concise));
+                    credentials = Some(
+                        self.run_switch_summary(
+                            control,
+                            &sampling_config,
+                            &target_config,
+                            &auto_compact_threshold,
+                            catalog_key.as_deref(),
+                            template,
+                        )
+                        .await?,
+                    );
+                }
+            }
+            if credentials.is_none() && !parked {
+                control.claim()?;
+            }
+        }
+        let summarized = credentials.is_some();
+
+        if provider_changed && self.screen.is_some() {
+            self.finish_screen(false).await;
+        }
+        self.invalidate_model_state();
+        if !auto
+            && matches!(
+                context_window_selection,
+                crate::session::SwitchContextWindow::Set(_)
+            )
+        {
+            self.compaction.context_window_selection.store(
+                selection.map_or(0, std::num::NonZeroU64::get),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        self.compaction.density.take();
+        // The next main turn records the tool list for its own model's cache.
+        self.last_sent_tool_specs.replace(None);
+        if let Some(origin_auto) = origin_auto {
+            self.last_switch_auto.set(origin_auto);
+        }
         let prev_threshold = self.compaction.threshold_percent.get();
         let auto_compact_threshold_percent =
             self.set_compaction_threshold(new_context_window.get(), auto_compact_threshold);
@@ -147,65 +228,22 @@ impl SessionActor {
             })),
         );
         self.refusal_prompt.lock().unwrap().retry_limit_set = sampling_config.max_retries.is_some();
-        self.chat_state_handle
-            .update_sampling_config(fuigo_sampling_types::SamplingConfig {
-                base_url: sampling_config.base_url.clone(),
-                model: sampling_config.model.clone(),
-                max_completion_tokens: sampling_config.max_completion_tokens,
-                temperature: sampling_config.temperature,
-                top_p: sampling_config.top_p,
-                max_retries: Some(fuigo_sampler::resolve_max_retries(
-                    sampling_config.max_retries,
-                )),
-                api_backend: sampling_config.api_backend.clone(),
-                extra_headers: sampling_config.extra_headers.clone(),
-                query_params: sampling_config.query_params.clone(),
-                env_http_headers: sampling_config.env_http_headers.clone(),
-                context_window: new_context_window,
-                max_request_bytes: sampling_config.max_request_bytes,
-                reasoning_effort: sampling_config.reasoning_effort,
-                stream_tool_calls: Some(sampling_config.stream_tool_calls),
-                mtls_cert_dir: sampling_config.mtls_cert_dir.clone(),
-                prompt_cache_ttl: sampling_config.prompt_cache_ttl,
-                rate_limit_retry_threshold: sampling_config.rate_limit_retry_threshold,
-                reasoning_summary: sampling_config.reasoning_summary,
-            });
-        let existing = self.chat_state_handle.get_credentials().await;
-        let session_key = self
-            .auth_manager
-            .as_ref()
-            .and_then(|am| am.current_or_expired().map(|a| a.key));
-        self.chat_state_handle
-            .update_credentials(fuigo_chat_state::Credentials {
-                api_key: sampling_config.api_key.clone(),
-                auth_type: crate::agent::config::resolve_chat_state_auth_type(
-                    sampling_config.model.as_str(),
-                    session_key.as_deref(),
-                    existing.auth_type,
-                ),
-                alpha_test_key: existing.alpha_test_key,
-                client_version: sampling_config.client_version.clone(),
-            });
+        self.chat_state_handle.update_sampling_config(target_config);
+        let credentials = match credentials {
+            Some(credentials) => credentials,
+            None => self.model_switch_credentials(&sampling_config).await,
+        };
+        self.chat_state_handle.update_credentials(credentials);
         self.signals_handle()
             .record_model_usage(&sampling_config.model);
-        if apply_prompt_override && !skip_prompt_rewrite {
+        if summarized {
+            self.record_turn_model().await;
+        } else if apply_prompt_override && !skip_prompt_rewrite {
             let mut conversation = self.chat_state_handle.get_conversation().await;
-            for item in conversation.iter_mut() {
-                if let ConversationItem::System(sys) = item {
-                    let template = if use_concise {
-                        fuigo_agent::prompt::template::COMPACT_SYSTEM_PROMPT.to_owned()
-                    } else {
-                        self.agent.borrow().system_prompt().to_owned()
-                    };
-                    // The memory block is injected once per segment, so the rewrite must carry it over
-                    sys.content =
-                        std::sync::Arc::<str>::from(crate::session::human_rules::keep_memory_tail(
-                            self.recompose_system_prompt(&template, Some(&sys.content)),
-                            &sys.content,
-                        ));
-                    break;
-                }
-            }
+            self.rewrite_model_switch_system(
+                &mut conversation,
+                &self.model_switch_template(use_concise),
+            );
             self.chat_state_handle.replace_conversation(conversation);
             self.note_history_not_rewritten("the new model's instructions")
                 .await;
@@ -229,16 +267,34 @@ impl SessionActor {
             &sampling_config.base_url,
             &sampling_config.api_backend,
         );
+        let (respond_to, saved) = if summarized {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let _ = self
             .notifications
             .persistence_tx
             .send(PersistenceMsg::CurrentModel {
+                respond_to,
                 model_id: Some(persisted_model),
                 agent_name: Some(agent_name),
                 reasoning_effort: Some(sampling_config.reasoning_effort),
                 context_window: Some(selection),
             });
+        if let Some(saved) = saved
+            && !matches!(saved.await, Ok(Ok(())))
+        {
+            self.emit_switch_warning(
+                "The model changed for this session, but Fuigo could not save the selected model.",
+            )
+            .await;
+        }
         self.emit_status_snapshot_detached();
+        if summarized || parked {
+            return Ok(model_id);
+        }
         let turn_in_flight = self.state.lock().await.running_task.is_some();
         if turn_in_flight && is_family_switch {
             tracing::warn!("Family-switch compact skipped: turn in flight");
@@ -246,16 +302,12 @@ impl SessionActor {
         // A parked (or parking) session makes no model call and its actor must stay free for the unpark: the
         // compaction is owed and runs at the implicit unpark, before the prompt's turn. The debt is tracked
         // against the ORIGIN family, so a switch that returns to it owes nothing.
-        let identity_of = |model: &str| {
-            let models = self.models_manager.models();
-            crate::agent::config::find_model_by_id(&models, model)
-                .and_then(|e| e.info.model_family.clone())
-                .unwrap_or_else(|| model.to_owned())
-        };
-        let arriving = identity_of(&sampling_config.model);
-        let leaving = old_model.as_deref().map(identity_of);
-        let minted =
-            is_family_switch && !turn_in_flight && self.history_has_model_minted_items().await;
+        let arriving = self.model_family_identity(&sampling_config.model);
+        let leaving = old_model.map(|model| self.model_family_identity(model));
+        let minted = control.is_none()
+            && is_family_switch
+            && !turn_in_flight
+            && self.history_has_model_minted_items().await;
         let parked = crate::session::quiesce::owe(&self.session_info.id.0, |o| {
             o.note_model_switch(minted, leaving.clone(), &arriving);
         });
@@ -267,12 +319,75 @@ impl SessionActor {
         }
         Ok(model_id)
     }
+    pub(in crate::session) async fn emit_switch_warning(&self, message: &str) {
+        self.emit_notification_direct(acp::SessionNotification::new(
+            self.session_info.id.clone(),
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+                acp::TextContent::new(message),
+            ))),
+        ))
+        .await;
+    }
+
+    pub(in crate::session) async fn model_switch_credentials(
+        &self,
+        sampling_config: &fuigo_sampler::SamplerConfig,
+    ) -> fuigo_chat_state::Credentials {
+        let existing = self.chat_state_handle.get_credentials().await;
+        let session_key = self
+            .auth_manager
+            .as_ref()
+            .and_then(|am| am.current_or_expired().map(|a| a.key));
+        fuigo_chat_state::Credentials {
+            api_key: sampling_config.api_key.clone(),
+            auth_type: crate::agent::config::resolve_chat_state_auth_type(
+                sampling_config.model.as_str(),
+                session_key.as_deref(),
+                existing.auth_type,
+            ),
+            alpha_test_key: existing.alpha_test_key,
+            client_version: sampling_config.client_version.clone(),
+        }
+    }
+    fn model_family_identity(&self, model: &str) -> String {
+        let models = self.models_manager.models();
+        crate::agent::config::find_model_by_id(&models, model)
+            .and_then(|e| e.info.model_family.clone())
+            .unwrap_or_else(|| model.to_owned())
+    }
+
+    fn model_switch_template(&self, use_concise: bool) -> String {
+        if use_concise {
+            fuigo_agent::prompt::template::COMPACT_SYSTEM_PROMPT.to_owned()
+        } else {
+            self.agent.borrow().system_prompt().to_owned()
+        }
+    }
+
+    pub(in crate::session) fn rewrite_model_switch_system(
+        &self,
+        conversation: &mut [ConversationItem],
+        template: &str,
+    ) {
+        for item in conversation {
+            if let ConversationItem::System(sys) = item {
+                sys.content = crate::session::human_rules::keep_memory_tail(
+                    self.recompose_system_prompt(template, Some(&sys.content)),
+                    &sys.content,
+                )
+                .into();
+                break;
+            }
+        }
+    }
+
     /// Compacts the model-minted history after a family switch; a failure is logged and the switch stands.
     pub(super) async fn run_family_switch_compact(self: &std::sync::Arc<Self>) {
         self.abort_and_clear_prefire().await;
-        let Some((settings, estimated)) = self.compaction_pressure().await else {
+        let Some((mut settings, estimated)) = self.compaction_pressure().await else {
             return;
         };
+        settings.legacy_family_switch = true;
         if let Err(e) = self
             .run_auto_compaction(settings.attempt(estimated), true)
             .await
@@ -349,6 +464,7 @@ impl SessionActor {
             .notifications
             .persistence_tx
             .send(PersistenceMsg::CurrentModel {
+                respond_to: None,
                 model_id: (!stands_in && model_changed).then_some(persisted_model),
                 agent_name: Some(agent_name),
                 reasoning_effort: Some(Some(effort)),
@@ -704,14 +820,7 @@ impl SessionActor {
             .get_conversation()
             .await
             .iter()
-            .any(|item| {
-                matches!(
-                    item,
-                    fuigo_sampling_types::ConversationItem::Assistant(_)
-                        | fuigo_sampling_types::ConversationItem::Reasoning(_)
-                        | fuigo_sampling_types::ConversationItem::BackendToolCall(_)
-                )
-            })
+            .any(is_model_minted)
     }
     /// Abort and join an in-flight prefire pass-1 and drop its NOTE1 cache.
     pub(super) async fn abort_and_clear_prefire(&self) {

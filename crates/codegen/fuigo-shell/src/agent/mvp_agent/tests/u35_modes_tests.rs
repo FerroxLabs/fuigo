@@ -270,7 +270,7 @@ async fn switch_rebuild_definition(
                 SessionCommand::PreModelSwitch { responds_to, .. } => {
                     let _ = responds_to.send(Ok(()));
                 }
-                SessionCommand::RebuildAgentForDefinition { definition, responds_to } => {
+                SessionCommand::RebuildAgentForDefinition { definition, responds_to, .. } => {
                     rebuilt = Some(definition);
                     let _ = responds_to.send(Ok(Vec::new()));
                 }

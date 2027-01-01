@@ -59,23 +59,28 @@ impl AgentView {
 
     /// Move the composer into the single stash slot. The composer stays in its current `!`/`#` mode; only the chord resets that.
     pub(in crate::app) fn stash_prompt_draft(&mut self, cause: StashCause) {
-        if self.prompt.text().is_empty() && self.prompt.images.is_empty() {
+        if !self.prompt.has_draft() {
             return;
         }
 
-        let entry = PromptStashEntry {
-            prompt: self.prompt.stash(),
-            input_mode: self.prompt_input_mode,
-            cause,
-        };
+        let draft = self.prompt.stash();
         self.prompt.set_text("");
-        // Or undo puts the draft back while the slot still holds it, and the next send restores a second copy over the top
+        // Undo must not put this draft back over the next send.
         self.prompt.clear_history();
+        self.store_prompt_stash(draft, self.prompt_input_mode, cause);
+    }
 
-        // A second stash discards the draft in the slot
-        // The history does not hold it: `Ctrl+S` was the only way back
-        self.prompt_stash = Some(entry);
-
+    pub(in crate::app) fn store_prompt_stash(
+        &mut self,
+        prompt: StashedPrompt,
+        input_mode: PromptInputMode,
+        cause: StashCause,
+    ) {
+        self.prompt_stash = Some(PromptStashEntry {
+            prompt,
+            input_mode,
+            cause,
+        });
         self.note_stash_change_in_minimal(
             "Draft stashed. Press the stash key again to restore it.",
         );
@@ -105,6 +110,12 @@ impl AgentView {
     /// A queued edit, a mid-send draft, or a `!`/`#` composer is never overwritten.
     pub(in crate::app) fn auto_restore_stash_after_send(&mut self) {
         if !self.composer_is_idle_and_empty() {
+            return;
+        }
+        if let Some(draft) = self.stashed_prompt.take() {
+            self.prompt.restore(draft);
+            self.prompt.refresh_slash(&self.session.models);
+            self.note_stash_change_in_minimal("Previous draft restored.");
             return;
         }
         let Some(entry) = self.prompt_stash.take_if(|e| e.cause == StashCause::Chord) else {

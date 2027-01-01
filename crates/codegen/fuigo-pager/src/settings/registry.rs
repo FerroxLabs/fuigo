@@ -417,11 +417,13 @@ pub fn canonical_tool_density(value: Option<&str>) -> &'static str {
     }
 }
 
-/// `minimal` stays; everything else (including unset and the legacy `default`) becomes `fullscreen`.
+/// The saved mode defaults to fullscreen.
 pub fn canonical_screen_mode(value: Option<&str>) -> &'static str {
     let raw = value.unwrap_or_default().trim();
     if raw.eq_ignore_ascii_case("minimal") {
         "minimal"
+    } else if raw.eq_ignore_ascii_case("reader") {
+        "reader"
     } else {
         "fullscreen"
     }

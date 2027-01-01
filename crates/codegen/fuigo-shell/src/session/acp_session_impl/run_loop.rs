@@ -709,7 +709,8 @@ pub(super) async fn run_session(
             };
         // `tools/list_changed` re-lists run one at a time, off the dispatcher; a weak handle so this task
         // does not keep the session alive.
-        let (relist_tx, mut relist_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (relist_tx, mut relist_rx) =
+            tokio::sync::mpsc::unbounded_channel::<fuigo_mcp::servers::McpRelist>();
         // Init queues a re-list here for a server whose `list_changed` arrived while it was still cached.
         session.mcp_state.lock().await.relist_tx = Some(relist_tx.clone());
         let relist_session = Arc::downgrade(&session);
@@ -718,7 +719,7 @@ pub(super) async fn run_session(
                 let Some(session) = relist_session.upgrade() else {
                     break;
                 };
-                session.relist_mcp_server_tools(&server).await;
+                session.relist_mcp_request(server).await;
             }
         });
         tokio::task::spawn_local(async move {
@@ -906,6 +907,7 @@ pub(super) async fn run_session(
                 }
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
+                        session.mcp_state.lock().await.close_list_replies();
                         session.hook_watch.borrow_mut().stop();
                         session.finish_screen(true).await;
                         // ── session_end (channel-closed path) ────────
@@ -1122,15 +1124,30 @@ pub(super) async fn run_session(
                             session.handle_session_mode(session_mode).await;
                             let _ = responds_to.send(());
                         }
-                        SessionCommand::SetSessionModel { sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, context_window_selection, supported_context_windows, auto, origin_auto, catalog_key, responds_to } => {
-                            let updated_model_id = session.handle_set_session_model(sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, crate::session::ContextWindowSwitch { selection: context_window_selection, supported: supported_context_windows, auto, origin_auto }, catalog_key).await;
+                        SessionCommand::SetSessionModel { sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, context_window_selection, supported_context_windows, auto, origin_auto, catalog_key, control, responds_to } => {
+                            let updated_model_id = session.handle_set_session_model(sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, crate::session::ContextWindowSwitch { selection: context_window_selection, supported: supported_context_windows, auto, origin_auto }, catalog_key, control).await;
+                            let close = updated_model_id.as_ref().is_err_and(super::model_switch::switch_outcome_unknown);
                             let _ = responds_to.send(updated_model_id);
+                            if close {
+                                cmd_rx.close();
+                                while cmd_rx.try_recv().is_ok() {}
+                            }
                         }
                         // Off the actor loop: a switch hook may run up to its timeout, and cancels must still land.
-                        SessionCommand::PreModelSwitch { switch, responds_to } => {
+                        SessionCommand::PreModelSwitch { switch, cancellable, mut responds_to } => {
                             let session = session.clone();
                             tokio::task::spawn_local(async move {
-                                let _ = responds_to.send(session.handle_pre_model_switch(switch).await);
+                                let hook = session.handle_pre_model_switch(switch);
+                                let result = if cancellable {
+                                    tokio::select! {
+                                        biased;
+                                        _ = responds_to.closed() => return,
+                                        result = hook => result,
+                                    }
+                                } else {
+                                    hook.await
+                                };
+                                let _ = responds_to.send(result);
                             });
                         }
                         SessionCommand::PostModelSwitch { switch } => {
@@ -1141,9 +1158,19 @@ pub(super) async fn run_session(
                             let result = session.handle_set_reasoning_effort(effort, stands_in, catalog_key).await;
                             let _ = responds_to.send(result);
                         }
-                        SessionCommand::RebuildAgentForDefinition { definition, responds_to } => {
-                            let outcome = session.handle_rebuild_agent_for_definition(definition).await
-                                .map(|()| crate::session::agent_rebuild::reported_tool_names(
+                        SessionCommand::RebuildAgentForDefinition { definition, control, responds_to } => {
+                            let outcome = async {
+                                if let Some(control) = control {
+                                    control.check()?;
+                                    if session.history_has_model_minted_items().await {
+                                        return Err(crate::acp_error::invalid_request(
+                                            "Start a new session to use this model with a different harness.",
+                                        ));
+                                    }
+                                    control.claim()?;
+                                }
+                                session.handle_rebuild_agent_for_definition(definition).await
+                            }.await.map(|()| crate::session::agent_rebuild::reported_tool_names(
                                     session.agent.borrow().tool_bridge(),
                                     session.rebuild_spec.mcp_configured.load(std::sync::atomic::Ordering::Relaxed),
                                 ));
@@ -1960,6 +1987,7 @@ pub(super) async fn run_session(
                             let (diff, dispatch_event_tx) = {
                                 let mut mcp_state = session.mcp_state.lock().await;
                                 let diff = mcp_state.update_configs_diff(session.installable_mcp_servers(admission.servers()));
+                                mcp_state.queue_list_reply();
                                 session.notifications.client_caps.update_child_mcp_servers(&mcp_state.configs);
                                 let tx = mcp_state.client_event_tx();
                                 (diff, tx)
@@ -1973,6 +2001,7 @@ pub(super) async fn run_session(
                                     "MCP configs unchanged for session '{}', skipping re-initialization",
                                     session.session_info.id.0
                                 );
+                                session.flush_mcp_list_replies().await;
                                 let _ = respond_to.send(Ok(()));
                                 continue;
                             };
@@ -1981,34 +2010,7 @@ pub(super) async fn run_session(
                             // The reason is `ConfigAdded` or `ConfigRemoved`
                             // Best-effort: a dropped dispatcher means `mcp.liveness_watchers` is off or the session has shut down
                             // The tool-bridge tear-down and re-init below still happen
-                            if (!diff.added.is_empty() || !diff.removed.is_empty())
-                                && let Some(tx) = &dispatch_event_tx
-                            {
-                                let _ = tx.send(
-                                    fuigo_mcp::servers::McpClientEvent::ConfigDiff {
-                                        added: diff.added.clone(),
-                                        removed: diff.removed.clone(),
-                                    },
-                                );
-                            }
-
-                            for name in &diff.removed {
-                                let prefix = format!(
-                                    "{}{}",
-                                    name,
-                                    crate::session::mcp_servers::MCP_TOOL_NAME_DELIMITER
-                                );
-                                let removed_count = session
-                                    .agent
-                                    .borrow()
-                                    .tool_bridge()
-                                    .unregister_tools_by_prefix(&prefix);
-                                tracing::info!(
-                                    server = name.as_str(),
-                                    tools_removed = removed_count,
-                                    "Unregistered tools for removed MCP server"
-                                );
-                            }
+                            session.apply_mcp_config_diff(&diff, dispatch_event_tx);
 
                             let session_for_mcp = session.clone();
                             tokio::task::spawn_local(async move {
@@ -2022,30 +2024,27 @@ pub(super) async fn run_session(
                                 enabled,
                             });
                             let _turn = session.mcp_merge.turn.lock().await;
-                            let mut configs = session.mcp_state.lock().await.configs.clone();
-
-                            if enabled {
-                                if let Some(config) = server_config {
-                                    // Replace any prior entry so enabling after setup can swap an unresolved placeholder for a resolved URL
-                                    configs.retain(|c| {
-                                        crate::session::mcp_servers::mcp_server_name(c)
-                                            != server_name
-                                    });
-                                    configs.push(config);
-                                } else {
-                                    let already_present = configs.iter().any(|c| {
-                                        crate::session::mcp_servers::mcp_server_name(c)
-                                            == server_name
-                                    });
-                                    if already_present {
-                                        let _ = respond_to.send(Ok(()));
-                                        continue;
-                                    }
-                                    let _ = respond_to.send(Err(crate::acp_error::invalid_params(format!("server '{}' not found in config", server_name))));
+                            let mut configs = {
+                                let mut state = session.mcp_state.lock().await;
+                                if enabled && server_config.is_none() {
+                                    let outcome = if state.configs.iter().any(|config| {
+                                        crate::session::mcp_servers::mcp_server_name(config) == server_name
+                                    }) {
+                                        state.queue_list_reply();
+                                        drop(state);
+                                        session.flush_mcp_list_replies().await;
+                                        Ok(())
+                                    } else {
+                                        Err(crate::acp_error::invalid_params(format!("server '{}' not found in config", server_name)))
+                                    };
+                                    let _ = respond_to.send(outcome);
                                     continue;
                                 }
-                            } else {
-                                configs.retain(|c| crate::session::mcp_servers::mcp_server_name(c) != server_name);
+                                state.configs.clone()
+                            };
+                            configs.retain(|c| crate::session::mcp_servers::mcp_server_name(c) != server_name);
+                            if enabled && let Some(config) = server_config {
+                                configs.push(config);
                             }
 
                             // MC-03: the toggled-on object passes the gate like any other install, on the blocking pool
@@ -2059,6 +2058,7 @@ pub(super) async fn run_session(
                             let (diff, dispatch_event_tx) = {
                                 let mut mcp_state = session.mcp_state.lock().await;
                                 let diff = mcp_state.update_configs_diff(session.installable_mcp_servers(admission.servers()));
+                                mcp_state.queue_list_reply();
                                 // Snapshot the dispatcher sender under the lock so the emit below survives any later mutation
                                 (diff, mcp_state.client_event_tx())
                             };
@@ -2073,40 +2073,14 @@ pub(super) async fn run_session(
                             }
 
                             let Some(diff) = diff else {
+                                session.flush_mcp_list_replies().await;
                                 let _ = respond_to.send(outcome);
                                 continue;
                             };
 
                             // ToggleMcpServer mirrors UpdateMcpServers: fan out per-server status via the dispatcher
                             // The reason codes on `mcp/server_status` are `ConfigAdded` and `ConfigRemoved`
-                            if (!diff.added.is_empty() || !diff.removed.is_empty())
-                                && let Some(tx) = &dispatch_event_tx
-                            {
-                                let _ = tx.send(
-                                    fuigo_mcp::servers::McpClientEvent::ConfigDiff {
-                                        added: diff.added.clone(),
-                                        removed: diff.removed.clone(),
-                                    },
-                                );
-                            }
-
-                            for name in &diff.removed {
-                                let prefix = format!(
-                                    "{}{}",
-                                    name,
-                                    crate::session::mcp_servers::MCP_TOOL_NAME_DELIMITER
-                                );
-                                let removed_count = session
-                                    .agent
-                                    .borrow()
-                                    .tool_bridge()
-                                    .unregister_tools_by_prefix(&prefix);
-                                tracing::info!(
-                                    server = name.as_str(),
-                                    tools_removed = removed_count,
-                                    "Unregistered tools for toggled MCP server"
-                                );
-                            }
+                            session.apply_mcp_config_diff(&diff, dispatch_event_tx);
 
                             let session_for_mcp = session.clone();
                             let sname = server_name.clone();
@@ -2264,7 +2238,8 @@ pub(super) async fn run_session(
                                         schema,
                                         meta,
                                     );
-                                    if let Ok(reg) = mcp_tool.into_registration() {
+                                    if let Ok(mut reg) = mcp_tool.into_registration() {
+                                        reg.tool.bind_server(mcp_state.server_id(&server_name));
                                         mcp_state
                                             .disabled_tool_registrations
                                             .insert(qualified.clone(), reg);
@@ -2278,6 +2253,7 @@ pub(super) async fn run_session(
                                     .insert(tool_name.clone());
                             }
 
+                            mcp_state.invalidate_tool_snapshot();
                             // Collect the new disabled set for this server before dropping lock.
                             let disabled_vec: Vec<String> = mcp_state
                                 .disabled_tools
@@ -2359,10 +2335,9 @@ pub(super) async fn run_session(
                             });
                         }
                         SessionCommand::CallMcpTool { server_name, server_url, tool_name, arguments, respond_to } => {
-                            let mcp_state = session.mcp_state.clone();
+                            let s = session.clone();
                             tokio::task::spawn_local(async move {
-                                let result = crate::extensions::mcp::call_mcp_tool(
-                                    &mcp_state,
+                                let result = s.call_mcp_tool(
                                     &server_name,
                                     server_url.as_deref(),
                                     &tool_name,
@@ -2399,6 +2374,7 @@ pub(super) async fn run_session(
                             let s = session.clone();
                             tokio::task::spawn_local(async move {
                                 let result = s.handle_mcp_auth_trigger(&server_name, request_id).await;
+                                s.finish_mcp_list_request().await;
                                 let _ = respond_to.send(result);
                             });
                         }
@@ -2411,8 +2387,10 @@ pub(super) async fn run_session(
                         SessionCommand::RetryAuthRequiredServers { respond_to } => {
                             let s = session.clone();
                             tokio::task::spawn_local(async move {
+                                s.renew_mcp_recovery().await;
                                 s.retry_auth_required_servers().await;
                                 s.retry_unreachable_servers().await;
+                                s.finish_mcp_list_request().await;
                                 let _ = respond_to.send(());
                             });
                         }
@@ -2843,6 +2821,7 @@ pub(super) async fn run_session(
                             );
                         }
                         SessionCommand::Shutdown(kind) => {
+                            session.mcp_state.lock().await.close_list_replies();
                             session.hook_watch.borrow_mut().stop();
                             session.finish_screen(true).await;
                             // A running idle compaction stops here and none starts later; nothing waits for it
@@ -2917,6 +2896,7 @@ pub(super) async fn run_session(
                         completed_by_peer,
                     }) = maybe_completion
                     else {
+                        session.mcp_state.lock().await.close_list_replies();
                         session.hook_watch.borrow_mut().stop();
                         session.finish_screen(true).await;
                         // Completion channel closed: full feedback teardown so the final signal sync and upload drain still run

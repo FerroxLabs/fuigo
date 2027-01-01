@@ -29,6 +29,7 @@ pub enum ElicitationActionFocus {
 }
 
 pub struct ElicitationViewState {
+    pub(crate) reader_id: u64,
     pub tool_call_id: String,
     pub server_name: String,
     /// Verbatim wire `serverName` for equality against later notifications (the display `server_name` above is sanitized/truncated).
@@ -354,6 +355,7 @@ impl ElicitationViewState {
         };
 
         Self {
+            reader_id: crate::app::reader::next_card_id(),
             tool_call_id: req.tool_call_id,
             server_name: sanitize_server_text(&req.server_name, MAX_ELICIT_TITLE_CHARS),
             server_name_wire: req.server_name,

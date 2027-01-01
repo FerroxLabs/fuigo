@@ -2231,6 +2231,7 @@ mod tests {
                     let Some(SessionCommand::PreModelSwitch {
                         switch,
                         responds_to,
+                        ..
                     }) = command
                     else {
                         panic!()

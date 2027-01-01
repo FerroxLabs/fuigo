@@ -2,7 +2,7 @@ use super::*;
 use fuigo_shell::extensions::prompt_meta::PromptText;
 
 /// A server-authoritative running prompt that drained into the running slot while the previous turn was still finishing locally (FIFO handoff race).
-/// Stashed on [`AppView::pending_running_adoptions`] and consumed by the `PromptResponse` handler after `finish_turn` clears `current_prompt_id`.
+/// Stashed until the preceding turn clears the running slot.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingRunningAdoption {
     /// The `prompt_id` the leader reported as `running_prompt_id`.
@@ -16,6 +16,17 @@ pub(crate) struct PendingRunningAdoption {
     pub kind: String,
     /// Set when a `running=None` broadcast spares this stash (one-shot: the next `running=None` tears it down).
     pub turn_ended: bool,
+    pub terminal: Option<super::super::agent_view::PendingTurnEnd>,
+    pub scope: Option<(u32, u64)>,
+}
+
+impl PendingRunningAdoption {
+    pub(in crate::app) fn matches_view(&self, agent: &AgentView) -> bool {
+        !agent.session.loading_replay
+            && self
+                .scope
+                .is_none_or(|scope| scope == (agent.session_binding_epoch, agent.load_attempt))
+    }
 }
 
 /// Wire payload of `fuigo/session/prompt_complete`, emitted by `MvpAgent::prompt()` on the shell after every turn.
@@ -228,6 +239,7 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
         let stashed_pid = app
             .pending_running_adoptions
             .get(&aid)
+            .and_then(|pending| pending.back())
             .map(|p| p.prompt_id.clone());
         if let Some(agent) = app.agents.get_mut(&aid) {
             agent.shared_queue = snapshot;
@@ -324,15 +336,34 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
                     "exiting EditingQueued: row is no longer in the shared queue"
                 );
                 agent.cancel_editing_queued_for_lost_row();
-            }
-            if super::super::dispatch::stopped_server_queue(agent) {
-                agent.send_now_awaiting_confirm.clear();
+                app.pending_effects.append(&mut agent.pending_effects);
             }
             agent.resolve_send_now_awaiting_confirm(
                 &raw_entries,
                 running_prompt_id.as_deref(),
                 buffered_prompt_id.as_deref(),
             );
+            let stopped = super::super::dispatch::stopped_server_queue(agent);
+            agent.send_now_awaiting_confirm.retain(|intent| {
+                let super::super::agent_view::PendingSendNow::Shared { id, new_text, .. } = intent
+                else {
+                    return !stopped;
+                };
+                if !stopped
+                    && (agent.optimistic_queue_ids.contains(id)
+                        || raw_entries.iter().any(|(row_id, _)| row_id == id))
+                {
+                    return true;
+                }
+                if new_text.is_some() {
+                    app.pending_effects
+                        .push(super::super::actions::Effect::QueueReleaseEdit {
+                            session_id: sid.clone(),
+                            id: id.clone(),
+                        });
+                }
+                false
+            });
         }
         let effects = super::super::dispatch::dispatch_confirmed_send_now(app, aid, &sid);
         app.pending_effects.extend(effects);
@@ -366,24 +397,26 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
     // The single-client idle path stays inert: the pager already set `current_prompt_id` locally at `start_turn`
     // The confirming broadcast then arrives with `running_prompt_id == current_prompt_id` and the `Some(c) if c == pid` arm makes this a no-op
     match (running_prompt_id, agent_id) {
-        // No turn running on the server: drop any stale pending adoption
-        // Exception (`turn_ended`, one-shot): a turn ending inside the handoff window must leave the stash for the previous turn's PromptResponse
-        // The stash stays whatever the update buffer holds
-        // This ext broadcast can overtake the turn's `session/update`s (separate, reorderable channels)
         (None, Some(aid)) => {
-            let retain = app
-                .pending_running_adoptions
-                .get(&aid)
-                .is_some_and(|p| !p.turn_ended);
-            if retain {
-                if let Some(p) = app.pending_running_adoptions.get_mut(&aid) {
-                    p.turn_ended = true;
-                }
-            } else if let Some(p) = app.pending_running_adoptions.remove(&aid)
-                && let Some(agent) = app.agents.get_mut(&aid)
+            if let Some(pending) = app.pending_running_adoptions.get_mut(&aid)
+                && let Some(last) = pending.back_mut()
+                && last.terminal.is_none()
             {
-                agent.discard_pending_adoption_updates(&p.prompt_id);
+                if last.turn_ended {
+                    let last = pending.pop_back().expect("checked above");
+                    if let Some(agent) = app.agents.get_mut(&aid) {
+                        agent.discard_pending_adoption_updates(&last.prompt_id);
+                    }
+                } else {
+                    last.turn_ended = true;
+                }
+                if pending.is_empty() {
+                    app.pending_running_adoptions.remove(&aid);
+                }
             }
+            // A removed row's RPC can finish first and clear the mirror before this snapshot arrives.
+            let effects = crate::app::queue_edit::wake_queued_prompts(app, aid);
+            app.pending_effects.extend(effects);
         }
         // Non-adoptable running prompt (see `AgentView::should_adopt_running_prompt`); two cases
         // One: an actor-run synthetic turn with no `prompt_complete` or `PromptResponse` exit, so nothing would ever call `finish_turn`
@@ -435,21 +468,7 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
                 // Stash it; the `PromptResponse` handler adopts it after `finish_turn` clears `current_prompt_id`
                 // Never corrupt the in-flight turn
                 Some(_) => {
-                    // The leader emits this prompt's user-echo right after this broadcast (it has no `promptId`, so the gate can't drop it)
-                    // That echo lands before the previous turn's `PromptResponse` runs the deferred shim
-                    // Set the echo-skip now so the echo doesn't render a duplicate user block
-                    // Do that ONLY when THIS client will actually paint the block via the deferred shim
-                    //
-                    // The deferred shim runs exclusively in the `PromptResponse` handler
-                    // That handler fires only for the client that DROVE the currently-finishing turn (`!attached_as_viewer`)
-                    // A viewer of that turn ends it via `prompt_complete`, which clears (and removes) the stash without ever running the shim
-                    // On a viewer the echo is the ONLY source of the user block and must not be swallowed
-                    //
-                    // Key the guard on driver-vs-viewer of the *current* turn, NOT on who originated the draining prompt
-                    // A client can be `attached_as_viewer` on another client's turn yet immediate-send (self-originate) a queued prompt of its own
-                    // That client still won't run the shim, so an `is_self_originated`-based guard would wrongly swallow the echo and drop the block
-                    // The symmetric hazard: a driver adopting ANOTHER client's drained prompt DOES run the shim, so it must swallow the echo
-                    // An origination-based guard would miss that and double-render the block
+                    // Skip the echo only if the driver will paint its own block on adoption.
                     let drives_current_turn =
                         app.agents.get(&aid).is_some_and(|a| !a.attached_as_viewer);
                     let will_render_own_block = drives_current_turn
@@ -467,30 +486,32 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
                         prompt_id = %pid,
                         "stashing running-prompt adoption (FIFO handoff race)",
                     );
-                    // A rebroadcast for the SAME running prompt (every queue edit or no-op rebroadcasts) must not clobber the stash
-                    // The first broadcast consumed the drained row from the mirror, so this pass re-derives `text: None`
-                    // The deferred shim would then render no user block (and the echo-skip set above already swallowed the shell's echo)
-                    if app
-                        .pending_running_adoptions
-                        .get(&aid)
-                        .is_some_and(|p| p.prompt_id == pid)
+                    let Some(agent) = app.agents.get_mut(&aid) else {
+                        return false;
+                    };
+                    let pending = app.pending_running_adoptions.entry(aid).or_default();
+                    if pending
+                        .iter()
+                        .any(|p| p.prompt_id == pid && p.matches_view(agent))
                     {
                         return true;
                     }
-                    // A newer running prompt supersedes any earlier stash.
-                    if let Some(prev) = app.pending_running_adoptions.insert(
-                        aid,
-                        PendingRunningAdoption {
-                            prompt_id: pid.clone(),
-                            text: running_text,
-                            combined_texts: running_combined,
-                            kind: running_kind,
-                            turn_ended: false,
-                        },
-                    ) && let Some(agent) = app.agents.get_mut(&aid)
+                    if pending
+                        .back()
+                        .is_some_and(|p| p.terminal.is_none() || !p.matches_view(agent))
                     {
-                        agent.discard_pending_adoption_updates(&prev.prompt_id);
+                        let previous = pending.pop_back().expect("checked above");
+                        agent.discard_pending_adoption_updates(&previous.prompt_id);
                     }
+                    pending.push_back(PendingRunningAdoption {
+                        prompt_id: pid,
+                        text: running_text,
+                        combined_texts: running_combined,
+                        kind: running_kind,
+                        turn_ended: false,
+                        terminal: None,
+                        scope: Some((agent.session_binding_epoch, agent.load_attempt)),
+                    });
                 }
             }
         }
@@ -536,8 +557,10 @@ pub(super) fn handle_prompt_complete(notif: &acp::ExtNotification, app: &mut App
 
     // Finalize on the agent, then map the outcome to the return bool in the one shared place both terminal rails use
     // The outcome is returned directly; arming reports a change unconditionally so a background tab still wakes the reconcile tick
-    let outcome = super::super::turn_completion::finalize_turn_from_terminal(
+    let outcome = super::super::turn_completion::apply_live_terminal(
         agent,
+        app.pending_running_adoptions.get_mut(&id),
+        false,
         session_id,
         super::super::turn_completion::TerminalSignal {
             prompt_id: payload.prompt_id.as_deref(),

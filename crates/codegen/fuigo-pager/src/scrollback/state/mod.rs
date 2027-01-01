@@ -51,6 +51,8 @@ enum DeferredWarmAbove {
 /// Unified scrollback state for the v3 pager.
 #[derive(Debug)]
 pub struct ScrollbackState {
+    pub(crate) reader: Option<Box<crate::app::reader::Transcript>>,
+    pub(crate) reader_silent: bool,
     // Content
     /// All entries in the scrollback, keyed by EntryId for O(1) lookup.
     /// IndexMap preserves insertion order for rendering.
@@ -259,6 +261,8 @@ impl ScrollbackState {
     /// Create a new empty state.
     pub fn new() -> Self {
         Self {
+            reader: None,
+            reader_silent: false,
             entries: IndexMap::new(),
             next_id: 1, // Start at 1 so 0 can be a sentinel
             running: HashSet::new(),
@@ -343,6 +347,8 @@ impl ScrollbackState {
     pub fn fresh_continuation(&self) -> Self {
         let mut fresh = Self::new();
         fresh.next_id = self.next_id;
+        fresh.set_reader(self.reader.is_some());
+        fresh.reader_silent = self.reader_silent;
         fresh.appearance = self.appearance.clone();
         fresh.thinking_display_mode = self.thinking_display_mode;
         fresh.tool_density = self.tool_density;
@@ -671,6 +677,45 @@ impl ScrollbackState {
     /// Add an entry, assigning it a unique ID.
     ///
     /// Returns the assigned EntryId which can be used to access this entry later.
+    pub(crate) fn set_reader(&mut self, enabled: bool) {
+        if enabled {
+            self.reader.get_or_insert_with(Default::default);
+        } else {
+            self.reader = None;
+        }
+    }
+
+    pub(crate) fn reader_records(&mut self, describe: impl FnOnce(&Self, &mut String)) {
+        if !self.reader_silent
+            && let Some(mut reader) = self.reader.take()
+        {
+            let mut out = String::new();
+            describe(self, &mut out);
+            if !out.is_empty() {
+                reader.push(crate::app::reader::Delta::Record(out));
+            }
+            self.reader = Some(reader);
+        }
+    }
+
+    fn reader_row(&mut self, id: EntryId) {
+        use crate::app::reader::Delta;
+        if !self.reader_silent
+            && let Some(reader) = self.reader.as_mut()
+            && let Some(entry) = self.entries.get(&id)
+        {
+            match &entry.block {
+                RenderBlock::UserPrompt(_) => {
+                    reader.new_attempt();
+                    reader.push(Delta::Row(id));
+                }
+                RenderBlock::AgentMessage(b) if b.text().is_empty() => {}
+                RenderBlock::Thinking(_) | RenderBlock::ToolCall(_) | RenderBlock::Btw(_) => {}
+                _ => reader.push(Delta::Row(id)),
+            }
+        }
+    }
+
     pub fn push(&mut self, entry: ScrollbackEntry) -> EntryId {
         let id = EntryId::new(self.next_id);
         self.next_id += 1;
@@ -687,6 +732,7 @@ impl ScrollbackState {
         }
 
         self.entries.insert(id, entry);
+        self.reader_row(id);
         if self.batch_depth == 0 {
             self.rebuild_turns();
             // Try to extend the cache incrementally
@@ -758,6 +804,7 @@ impl ScrollbackState {
             self.running.insert(id);
         }
         self.entries.shift_insert(index, id, entry);
+        self.reader_row(id);
 
         if let Some(selected) = self.selected.as_mut()
             && *selected >= index
@@ -999,6 +1046,15 @@ impl ScrollbackState {
             entry.invalidate_cache();
             self.dirty_heights.insert(id);
             self.bump_content_generation();
+            if !self.reader_silent
+                && let Some(reader) = self.reader.as_mut()
+            {
+                reader.push(crate::app::reader::Delta::Text(
+                    id,
+                    "Assistant",
+                    chunk.to_owned(),
+                ));
+            }
             return true;
         }
         false
@@ -1052,6 +1108,16 @@ impl ScrollbackState {
             entry.invalidate_cache();
             self.dirty_heights.insert(id);
             self.bump_content_generation();
+            if !self.reader_silent
+                && self.thinking_display_mode == DisplayMode::Expanded
+                && let Some(reader) = self.reader.as_mut()
+            {
+                reader.push(crate::app::reader::Delta::Text(
+                    id,
+                    "Working",
+                    chunk.to_owned(),
+                ));
+            }
             return true;
         }
         false
@@ -1122,6 +1188,9 @@ impl ScrollbackState {
 
     /// Clear all entries.
     pub fn clear(&mut self) {
+        if let Some(reader) = self.reader.as_mut() {
+            **reader = Default::default();
+        }
         self.entries.clear();
         self.running.clear();
         self.flashing.clear();
@@ -1244,6 +1313,9 @@ impl ScrollbackState {
             self.running.insert(entry.id);
         } else if !running && was_running {
             self.running.remove(&entry.id);
+        }
+        if running && !was_running {
+            self.reader_records(|sb, out| crate::app::reader::tool_status(sb, out, id, false));
         }
     }
 
@@ -1421,6 +1493,11 @@ impl ScrollbackState {
     ///
     /// For thinking blocks, the thinking_time_ms will be displayed in collapsed mode.
     pub fn finish_running_with_time(&mut self, id: EntryId, thinking_time_ms: Option<i64>) {
+        if !self.reader_silent
+            && let Some(reader) = self.reader.as_mut()
+        {
+            reader.push(crate::app::reader::Delta::End(id));
+        }
         self.running.remove(&id);
         // Track the finish-flash window so `tick()` checks O(flashing) entries instead of scanning the whole scrollback per tick
         if self.entries.contains_key(&id) && !self.flashing.contains(&id) {

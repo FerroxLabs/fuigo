@@ -126,6 +126,14 @@ again.
 
 Servers without `share = true` show no sharing text.
 
+With automatic restart enabled, a private stdio server gets up to three
+automatic respawns between healthy runs. The budget resets after the server
+has stayed ready for a minute or its definition changes. After the budget
+runs out, a call can try once the server has had a minute to recover.
+A failed try starts another one-minute pause. Refresh in `/mcps` can make
+that try due sooner. This works in the same session, including for servers
+without a saved tool list.
+
 ### HTTP/SSE Transport (Remote Server)
 
 For remote MCP servers accessible over HTTP:
@@ -204,7 +212,7 @@ fuigo mcp list-tools github --json
 fuigo mcp login linear
 ```
 
-`fuigo mcp list-tools` prints each tool as `name(required, optional?)` with the first line of its description. It also fills the server's [tool cache](#tool-cache), so the next session has those tools at once. `fuigo mcp login` signs in from the shell; see [MCP OAuth](#mcp-oauth).
+`fuigo mcp list-tools` prints each tool as `name(required, optional?)` with the first line of its description. It also fills the server's [tool cache](#tool-cache) when its launch values can be verified across sessions. `fuigo mcp login` signs in from the shell; see [MCP OAuth](#mcp-oauth).
 
 `doctor`, `list-tools` and `login` start only servers a session would start: not a disabled one, one your organization blocks, one [held until you approve it](#changed-servers-are-held-until-you-approve-them), or a project server in a folder you have not trusted. To trust the folder, run `fuigo --trust` in it once; `--trust` is an option of `fuigo` itself, not of `fuigo mcp`. `list-tools` and `login` also leave out servers from a vendor source you turned off (see [Compatibility](#compatibility)) and name that setting; `doctor` checks those servers too.
 
@@ -301,7 +309,7 @@ The model has access to two built-in tools for working with MCP servers:
 
 ### Tool Cache
 
-Fuigo keeps the tool list of each server defined in your own or a project's config under `~/.fuigo/mcp/tool-cache`. A new session offers those tools at once while the server is still connecting, then replaces them with the live list. A list is used only for the exact definition you approved. To turn the cache off:
+Fuigo can save tool lists for servers defined in your own or a project's config under `~/.fuigo/mcp/tool-cache`. A new session offers a saved list while the server connects, then replaces it with the live list. Servers whose launch values depend on substitutions or external sign-in credentials list their tools live. To turn the cache off:
 
 ```toml
 # ~/.fuigo/config.toml
@@ -319,9 +327,17 @@ A local server (one with a `command`) can wait until one of its tools is called 
 lazy_start = true    # default: false; a server's own `lazy` wins
 ```
 
-The first session still starts the server, because Fuigo needs its tool list in the [tool cache](#tool-cache). After that, its tools are listed at once and `/mcps` shows `idle (starts on first use)` until the server starts. The first call waits up to `startup_timeout_sec` for the process to start. Reading a resource or listing resources by server name also starts it. Listing all resources leaves idle servers alone. If that start fails, the call reports why, and calls in the next 60 seconds fail at once instead of trying again. `lazy` has no effect on remote servers, on servers supplied by a plugin or an ACP client, or with the tool cache off.
+The first session starts the server and records that it discovered the approved definition.
+Later sessions can show it as `idle (starts on first use)`. A static definition offers its
+saved tools right away. For a definition with substituted values, Fuigo saves only the
+fact that discovery ran. The first MCP tool search, direct tool call, or named resource
+request discovers the current tools. Listing all resources leaves idle servers alone.
+A failed start pauses retries for 60 seconds. Lazy start applies to local commands
+with an approved definition and a usable cache record.
 
-A local server with a cached tool list also keeps its tools when it crashes and three automatic restarts fail: the next call to one of them tries once more. If the server stops again within a minute of that start, calls in the next 60 seconds fail at once.
+A local server keeps the tools already listed in the session when its automatic
+restarts run out. Remote servers also wait one minute before a new connection is due.
+Refreshing `/mcps` can make a new attempt due sooner.
 
 A server's `lazy` counts from the file that defines the server, so a folder you do not trust cannot change it for your own servers. When you stop trusting a folder, its MCP servers stop in all sessions of this Fuigo process, and a child agent that is already running drops the stopped servers' tools before its next request. Trusting the folder again brings the servers back in those sessions; a child agent that is already running does not get them back, only child agents started afterwards do. Idle servers cannot start. Disabling a server also blocks the next start, even before the configuration watcher reloads.
 

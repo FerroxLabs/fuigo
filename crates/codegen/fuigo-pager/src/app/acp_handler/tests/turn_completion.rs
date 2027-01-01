@@ -2,6 +2,133 @@
     use super::*;
 
     #[test]
+    fn remote_successor_ends_inside_driver_grace() {
+        for durable in [false, true] {
+            for rpc_arrives in [false, true] {
+                let mut app = make_app_with_agent("sess-1");
+                let id = AgentId(0);
+                app.agents[&id].session.state = AgentState::TurnRunning;
+                app.agents[&id].session.current_prompt_id = Some("first".into());
+                handle(make_agent_chunk_message_with_prompt("sess-1", "first answer", "first", false), &mut app);
+                handle_ext_notification(
+                    &prompt_complete_ext_with_prompt_id("sess-1", "first", "end_turn"),
+                    &mut app,
+                );
+
+                let running = queue_changed_running_ex(
+                    "sess-1", &[], Some("second"), Some("second question"), None, None,
+                );
+                handle_queue_changed(&running, &mut app);
+                handle(make_agent_chunk_message_with_prompt("sess-1", "second answer", "second", false), &mut app);
+                let terminal = if durable {
+                    fuigo_turn_completed_notif("sess-1", "second", "end_turn", false)
+                } else {
+                    prompt_complete_ext_with_prompt_id("sess-1", "second", "end_turn")
+                };
+                handle_ext_notification(&terminal, &mut app);
+                handle_queue_changed(&running, &mut app);
+                for _ in 0..2 {
+                    handle_queue_changed(&queue_changed_running("sess-1", &[], None), &mut app);
+                }
+                assert_eq!(app.agents[&id].session.current_prompt_id.as_deref(), Some("first"));
+                if rpc_arrives {
+                    prompt_response(&mut app, "first");
+                } else {
+                    app.agents[&id].pending_turn_end_reconcile.as_mut().unwrap().received_at -=
+                        crate::app::dispatch::TURN_END_RECONCILE_GRACE;
+                    assert!(crate::app::dispatch::reconcile_overdue_turn_ends(&mut app).is_some());
+                }
+                let agent = &app.agents[&id];
+                assert!(agent.session.state.is_idle());
+                assert!(agent.session.current_prompt_id.is_none());
+                let entries = agent.scrollback.entries_in_range(0..agent.scrollback.len());
+                assert!(entries.iter().any(|e| matches!(&e.block,
+                    RenderBlock::UserPrompt(block) if block.text == "second question")));
+                let transcript = agent_message_text(agent);
+                assert!(transcript.contains("first answer"));
+                assert!(transcript.contains("second answer"));
+                assert!(matches!(last_session_event(&agent.scrollback), Some(SessionEvent::TurnCompleted { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn viewer_completion_sends_a_locally_queued_picture() {
+        use crate::app::actions::{Action, Effect};
+        use crate::app::dispatch::dispatch;
+
+        for durable in [false, true] {
+            let mut app = make_app_with_agent("sess-1");
+            let id = AgentId(0);
+            handle_queue_changed(
+                &queue_changed_running_ex("sess-1", &[], Some("peer-row"), Some("peer question"), None, None),
+                &mut app,
+            );
+            let agent = &mut app.agents[&id];
+            assert!(agent.attached_as_viewer);
+            agent.prompt.set_text("my picture ");
+            agent.prompt.set_cursor("my picture ".len());
+            let mut image = crate::app::agent_view::test_fixtures::test_pasted_image();
+            // Keep the fixture in memory without writing a copy to the user's session directory.
+            image.session_image_path = crate::prompt_images::session_images_dir(
+                agent.session.session_id.as_ref(), &agent.session.cwd,
+            ).map(|dir| dir.join("fixture.png"));
+            agent.prompt.insert_image(image).unwrap();
+            let text = agent.prompt.text().to_owned();
+            assert!(dispatch(Action::SendPrompt(text), &mut app).is_empty());
+
+            let terminal = if durable {
+                fuigo_turn_completed_notif("sess-1", "peer-row", "end_turn", false)
+            } else {
+                prompt_complete_ext_with_prompt_id("sess-1", "peer-row", "end_turn")
+            };
+            handle_ext_notification(&terminal, &mut app);
+            assert!(matches!(app.pending_effects.as_slice(),
+                [Effect::SendPromptBlocks { agent_id, blocks, .. }] if *agent_id == id
+                    && blocks.iter().any(|block| matches!(block, acp::ContentBlock::Image(_)))));
+            assert!(!app.agents[&id].attached_as_viewer);
+        }
+    }
+
+    #[test]
+    fn viewer_stale_terminal_cannot_end_next_goal() {
+        let mut app = make_app_with_agent("sess-1");
+        let id = AgentId(0);
+        app.agents[&id].attached_as_viewer = true;
+        handle_queue_changed(&queue_changed_running("sess-1", &[], Some("first")), &mut app);
+        handle_queue_changed(&queue_changed_running("sess-1", &[], Some("second")), &mut app);
+        let ended = prompt_complete_ext_with_prompt_id("sess-1", "first", "end_turn");
+        let failed = fuigo_turn_completed_notif("sess-1", "second", "error", false);
+        handle_ext_notification(&failed, &mut app);
+        app.agents[&id].insert_subagent_view("child".into(), Box::new(make_agent(Some("child"))));
+        handle_ext_notification(
+            &fuigo_turn_completed_notif("child", "second", "end_turn", false),
+            &mut app,
+        );
+        handle_ext_notification(
+            &fuigo_turn_completed_notif("sess-1", "second", "end_turn", true),
+            &mut app,
+        );
+        handle_ext_notification(
+            &prompt_complete_ext_with_prompt_id("sess-1", "second", "end_turn"),
+            &mut app,
+        );
+        handle_queue_changed(&queue_changed_running("sess-1", &[], Some("third")), &mut app);
+        assert_eq!(app.agents[&id].session.current_prompt_id.as_deref(), Some("first"));
+        handle_ext_notification(&ended, &mut app);
+        handle_ext_notification(&ended, &mut app);
+        prompt_response(&mut app, "first");
+        assert_eq!(app.agents[&id].session.current_prompt_id.as_deref(), Some("third"));
+        assert!(app.agents[&id].session.state.is_turn_running());
+        assert!(matches!(last_session_event(&app.agents[&id].scrollback), Some(SessionEvent::TurnFailed { .. })));
+        handle_ext_notification(
+            &fuigo_turn_completed_notif("sess-1", "third", "end_turn", false),
+            &mut app,
+        );
+        assert!(app.agents[&id].session.state.is_idle());
+    }
+
+    #[test]
     fn driver_prompt_complete_without_prompt_id_arms_reconcile_not_finish() {
         // Driver still owns the turn via PromptResponse: prompt_complete must NOT finish immediately
         // Missing wire promptId (legacy shells) arms lost-PR reconcile on current_prompt_id so grace teardown can run if the RPC never arrives

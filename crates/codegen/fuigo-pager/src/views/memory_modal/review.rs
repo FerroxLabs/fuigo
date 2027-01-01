@@ -373,18 +373,26 @@ impl Review {
         Ok(())
     }
 
-    pub(crate) fn key(&mut self, key: &KeyEvent, arrived: Option<std::time::Instant>) {
+    pub(crate) fn key(
+        &mut self,
+        key: &KeyEvent,
+        arrived: Option<std::time::Instant>,
+        reader_decision: Option<bool>,
+    ) {
         if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
             return;
         }
+        if reader_decision.is_some() {
+            self.bottom = self.body.lines().count().saturating_sub(1);
+        }
+        let ready = reader_decision.unwrap_or_else(|| {
+            self.shown
+                .is_some_and(|at| arrived.is_some_and(|t| t >= at))
+        });
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => self.scroll = (self.scroll + 1).min(self.bottom),
             KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::Char(ch)
-                if self
-                    .shown
-                    .is_some_and(|at| arrived.is_some_and(|t| t >= at)) =>
-            {
+            KeyCode::Char(ch) if ready || ch == 'l' && reader_decision.is_some() => {
                 if let Err(error) = self.decide(ch) {
                     self.body = error.to_string();
                     self.scroll = 0;
@@ -415,10 +423,31 @@ impl Review {
         }
     }
 
+    pub(crate) fn reader_target(&self) -> Option<String> {
+        self.items.front().map(Value::to_string)
+    }
+
+    pub(crate) fn reader_focus(&self) -> String {
+        format!(
+            "Memory review. Line {} of {}. {}.\n{}\n{}",
+            self.scroll + 1,
+            self.body.lines().count(),
+            self.body.lines().nth(self.scroll).unwrap_or_default(),
+            self.body,
+            self.available_choices(),
+        )
+    }
+
     pub(super) fn choices(&self) -> &'static str {
         if self.scroll < self.bottom && self.shown.is_none() {
             "↓ scroll to read the full change   Esc close"
-        } else if self.receipt.is_none() && !self.items.is_empty() {
+        } else {
+            self.available_choices()
+        }
+    }
+
+    fn available_choices(&self) -> &'static str {
+        if self.receipt.is_none() && !self.items.is_empty() {
             "l later   ↑/↓ scroll   Esc close"
         } else if self.items.is_empty() {
             "Esc close"

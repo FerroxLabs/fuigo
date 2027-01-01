@@ -122,7 +122,21 @@ impl AgentView {
             }
             return InputOutcome::Changed;
         }
-        Self::rewind_input_to_outcome(input)
+        let outcome = Self::rewind_input_to_outcome(input);
+        match outcome {
+            InputOutcome::Action(ref action)
+                if !self.decision_ready()
+                    && !matches!(
+                        action,
+                        Action::RewindDismiss
+                            | Action::RewindDismissError
+                            | Action::RewindConflict(crate::views::rewind::ConflictChoice::Cancel)
+                    ) =>
+            {
+                InputOutcome::Changed
+            }
+            _ => outcome,
+        }
     }
     /// Map a terminal `RewindInput` (one that doesn't itself move the cursor) to the corresponding `InputOutcome`.
     /// Shared by the key and mouse paths so the two can't drift.

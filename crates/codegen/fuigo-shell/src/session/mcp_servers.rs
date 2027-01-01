@@ -126,6 +126,7 @@ fn launch_digest(admitted: &AdmittedMcpLaunch) -> Option<String> {
 pub(crate) async fn build_pending_clients(
     mcp_state: &tokio::sync::Mutex<inner::McpState>,
     configs_to_start: Vec<AdmittedMcpLaunch>,
+    acp_pending_names: &[String],
     cwd: Option<&Path>,
     meta_config_map: &inner::McpMetaConfigMap,
     oauth_config_map: &McpOAuthConfigMap,
@@ -141,19 +142,24 @@ pub(crate) async fn build_pending_clients(
     .await;
     // Re-resolve SDK (ACP) config.toml overrides for THIS init, matching HTTP/stdio, so a mid-session config change applies on the next init
     // The overrides are resolved outside the lock (resolution reads config.toml), then handed to the pure, under-lock builder
-    let acp_overrides: HashMap<String, inner::McpClientTimeoutOverrides> = {
-        let names = mcp_state.lock().await.pending_acp_server_names();
-        names
-            .iter()
-            .filter_map(|name| resolve_overrides(name, cwd).map(|o| (name.clone(), o)))
-            .collect()
-    };
-    // Brief lock, no `.await` held: the SDK clients are built synchronously (pure).
+    let acp_overrides: HashMap<String, inner::McpClientTimeoutOverrides> = acp_pending_names
+        .iter()
+        .filter_map(|name| resolve_overrides(name, cwd).map(|o| (name.clone(), o)))
+        .collect();
     let acp_clients = mcp_state
         .lock()
         .await
         .build_pending_acp_clients(&acp_overrides);
-    results.extend(acp_clients.into_iter().map(Ok));
+    results.extend(
+        acp_clients
+            .into_iter()
+            .filter(|client| {
+                acp_pending_names
+                    .iter()
+                    .any(|name| name == client.server_name())
+            })
+            .map(Ok),
+    );
     results
 }
 

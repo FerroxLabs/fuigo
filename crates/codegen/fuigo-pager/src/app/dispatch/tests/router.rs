@@ -1817,14 +1817,10 @@ fn chat_mode_resume_without_local_disk_loads_as_chat() {
 /// Process-wide `--chat` refuses local Build disk rows (no LoadSession).
 #[test]
 fn chat_mode_refuses_local_build_disk_load() {
-    let cwd = PathBuf::from(format!(
-        "/tmp/chat-mode-build-refuse-{}",
-        std::process::id()
-    ));
-    let session_id = format!("build-disk-{}", std::process::id());
-    let sess_dir = plant_local_build_session(&cwd, &session_id);
     let mut app = test_app();
-    app.cwd = cwd;
+    app.cwd = app.cwd.join("chat-mode-build-refuse");
+    let session_id = format!("build-disk-{}", std::process::id());
+    let sess_dir = plant_local_build_session(&app.cwd, &session_id);
     app.chat_mode = true;
     let effects = dispatch(Action::LoadSession(session_id, None, false), &mut app);
     let _ = std::fs::remove_dir_all(&sess_dir);
@@ -1840,11 +1836,10 @@ fn chat_mode_refuses_local_build_disk_load() {
 /// Conversation entry under `--chat` still loads even if a local path exists.
 #[test]
 fn chat_mode_allows_conversation_entry_even_if_local_path() {
-    let cwd = PathBuf::from(format!("/tmp/chat-mode-conv-ok-{}", std::process::id()));
-    let session_id = format!("conv-also-local-{}", std::process::id());
-    let sess_dir = plant_local_build_session(&cwd, &session_id);
     let mut app = test_app();
-    app.cwd = cwd;
+    app.cwd = app.cwd.join("chat-mode-conv-ok");
+    let session_id = format!("conv-also-local-{}", std::process::id());
+    let sess_dir = plant_local_build_session(&app.cwd, &session_id);
     app.chat_mode = true;
     let effects = dispatch(Action::LoadSession(session_id, None, true), &mut app);
     let _ = std::fs::remove_dir_all(&sess_dir);

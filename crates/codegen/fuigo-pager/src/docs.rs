@@ -203,6 +203,11 @@ pub static USER_GUIDE: &[Doc] = &[
         "Computer and Browser Control",
         "Enable screen tools, review permissions and stop a task"
     ),
+    guide!(
+        "32-screen-reader.md",
+        "Screen reader (preview)",
+        "Read conversation, tools and decisions in terminal history"
+    ),
 ];
 
 /// Non-user-guide reference docs.

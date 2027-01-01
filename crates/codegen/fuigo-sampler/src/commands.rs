@@ -21,6 +21,7 @@ pub(crate) enum SamplerCommand {
         step: crate::retry::StepSends,
         config: Option<Box<SamplerConfig>>,
         completion_tx: Option<oneshot::Sender<CollectedSamplingResult>>,
+        accounting: Option<std::sync::Arc<std::sync::Mutex<crate::AccountingLedger>>>,
     },
 
     Cancel {

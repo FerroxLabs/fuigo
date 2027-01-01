@@ -845,6 +845,7 @@ impl MvpAgent {
                 // The session outlives the client that started it, and so does its model.
                 None,
                 client_named,
+                None,
             )
         });
         let spawn_res = {
@@ -1886,6 +1887,7 @@ impl MvpAgent {
             // The effort given with the load is the saved model's: saved now, not only once the model lands.
             if let Some(effort) = initial_reasoning_effort {
                 let _ = handle.persistence_tx.send(crate::session::persistence::PersistenceMsg::CurrentModel {
+                    respond_to: None,
                     model_id: None,
                     agent_name: None,
                     reasoning_effort: Some(Some(effort)),
@@ -2570,6 +2572,7 @@ impl MvpAgent {
             &summary.current_model_id,
             None,
             summary.model_pinned,
+            None,
         )
     }
     /// Whether a saved session's model is not in the catalog while a list that may name it is missing, or while no list

@@ -93,6 +93,18 @@ impl Agent {
     }
 
     async fn connect_with(&mut self, client_capabilities: Value) -> String {
+        self.initialize_with(client_capabilities).await;
+        let ws = self.workspace.clone();
+        let new = self
+            .call("session/new", json!({ "cwd": ws, "mcpServers": [] }))
+            .await;
+        new["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("session/new returned no sessionId: {new}"))
+            .to_owned()
+    }
+
+    async fn initialize_with(&mut self, client_capabilities: Value) {
         let init = self
             .call(
                 "initialize",
@@ -107,14 +119,6 @@ impl Agent {
             .call("authenticate", json!({ "methodId": "fuigo.api_key" }))
             .await;
         assert_eq!(auth.get("result"), Some(&json!({})), "authenticate: {auth}");
-        let ws = self.workspace.clone();
-        let new = self
-            .call("session/new", json!({ "cwd": ws, "mcpServers": [] }))
-            .await;
-        new["result"]["sessionId"]
-            .as_str()
-            .unwrap_or_else(|| panic!("session/new returned no sessionId: {new}"))
-            .to_owned()
     }
 
     async fn prompt(&mut self, session_id: &str, text: &str) -> Value {
@@ -1190,4 +1194,524 @@ async fn park_stop_is_unadvertised_everywhere() {
     );
     let prompt = agent.prompt(&session, "hello").await;
     assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+}
+
+const SWITCH_TARGET: &str = "target-model";
+const LATEST_REQUEST: &str = "Find the latest approval in the project notes.";
+const SAVED_SUMMARY: &str = concat!(
+    "The user is reviewing the project notes. They want the date and author of the latest approval. ",
+    "Preserve their request, keep the workspace read only, and use the notes as the source for any answer. ",
+    "The conversation has not established which approval is newest. Look for an explicit approval, ",
+    "rather than treating a discussion or draft as a final decision. Compare dates before choosing an entry. ",
+    "The assistant already acknowledged the request and began checking the notes. When reporting the result, ",
+    "name the note that supports it, quote the date as written, and explain any ambiguity about the author.",
+);
+
+fn switch_capabilities() -> Value {
+    json!({ "_meta": { "fuigo/modelSwitchSummary": true } })
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "write the mock catalog to the child's isolated home"
+)]
+async fn switch_agent() -> (Agent, MockInferenceServer) {
+    let source = MockInferenceServer::start_with_models(vec![
+        MockModelEntry::new(MODEL).with_model_family("original-family"),
+    ])
+    .await
+    .unwrap();
+    let target = MockInferenceServer::start().await.unwrap();
+    source.set_response("I checked the notes.");
+    target.set_response("The notes are ready.");
+    let sandbox = TestSandbox::new();
+    let workspace = sandbox.workspace().to_path_buf();
+    let mut models = String::new();
+    for (model, family, url) in [
+        (MODEL, "original-family", source.url()),
+        (SWITCH_TARGET, "target-family", target.url()),
+    ] {
+        models.push_str(&format!(
+            "[model.{model}]\nmodel = \"{model}\"\nmodel_family = \"{family}\"\nbase_url = \"{url}\"\n\
+             api_key = \"fixture\"\napi_backend = \"chat_completions\"\ncontext_window = 200000\n"
+        ));
+    }
+    std::fs::write(sandbox.fuigo_home().join("config.toml"), models).unwrap();
+    let client = RawStdioClient::spawn_with_spec(
+        &source,
+        &workspace,
+        sandbox,
+        &AgentSpawnSpec {
+            leading_args: GLOBAL_BYPASS,
+            agent_args: AGENT_ARGS,
+            ..AgentSpawnSpec::default()
+        },
+    )
+    .await;
+    (
+        Agent {
+            client,
+            server: source,
+            workspace,
+            next_id: 0,
+        },
+        target,
+    )
+}
+
+fn paid_summary(finish_reason: &str) -> ScriptedResponse {
+    let mut events =
+        fuigo_test_support::sse::chat_completion_script_exact(SAVED_SUMMARY, SWITCH_TARGET);
+    for event in events.iter_mut().filter(|event| event.data != "[DONE]") {
+        let mut frame: Value = serde_json::from_str(&event.data).unwrap();
+        if frame.get("usage").is_some() {
+            frame["usage"] = json!({
+                "prompt_tokens": 123, "completion_tokens": 45, "total_tokens": 168,
+                "cost_in_usd_ticks": 75000
+            });
+        }
+        if frame["choices"][0]["finish_reason"] == "stop" {
+            frame["choices"][0]["finish_reason"] = json!(finish_reason);
+        }
+        event.data = frame.to_string();
+    }
+    ScriptedResponse::sse(events)
+}
+
+fn switch_dir(agent: &Agent, session: &str) -> std::path::PathBuf {
+    std::fs::read_dir(fuigo_config::sessions_root_in(
+        agent.client.sandbox().fuigo_home(),
+    ))
+    .unwrap()
+    .map(|entry| entry.unwrap().path().join(session))
+    .find(|path| path.is_dir())
+    .expect("session files")
+}
+
+fn saved_usage(agent: &Agent, session: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(switch_dir(agent, session).join("usage.json")).unwrap())
+        .unwrap()
+}
+
+fn assert_paid_summary(usage: &Value) {
+    assert_eq!(usage["inputTokens"], 123, "{usage}");
+    assert_eq!(usage["outputTokens"], 45, "{usage}");
+    assert_eq!(usage["modelCalls"], 1, "{usage}");
+    assert_eq!(usage["costUsdTicks"], 75000, "{usage}");
+}
+
+fn requested_prompt(server: &MockInferenceServer, text: &str, model: &str) -> Value {
+    server
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.path == "/v1/chat/completions" && request.header("x-fuigo-turn-idx").is_some()
+        })
+        .filter_map(|request| request.body)
+        .find(|body| body["model"] == model && body["messages"].to_string().contains(text))
+        .expect("the next prompt reached the expected model")
+}
+
+async fn verify_switch_bill(agent: &mut Agent, session: &str, usage: &Value) {
+    assert_paid_summary(usage);
+    assert_eq!(usage["numTurns"], 0, "{usage}");
+    let live = agent
+        .call("_fuigo/session/usage", json!({ "sessionId": session }))
+        .await;
+    let live = &live["result"]["usage"];
+    assert_eq!(live["numTurns"], 1, "{live}");
+    let row = &live["modelUsage"][SWITCH_TARGET];
+    assert_eq!(row["inputTokens"], 123, "{live}");
+    assert_eq!(row["outputTokens"], 45, "{live}");
+    assert_eq!(row["modelCalls"], 1, "{live}");
+    let saved = saved_usage(agent, session);
+    assert_paid_summary(&saved["session"]["modelUsage"][SWITCH_TARGET]);
+    assert_paid_summary(&saved["turns"][0]["modelUsage"][SWITCH_TARGET]);
+    assert_eq!(saved["session"]["turnCount"], 1);
+}
+
+async fn reopen_and_fork_switch_bill(agent: &mut Agent, session: &str, next_reply: &Value) {
+    let next_input =
+        next_reply["result"]["_meta"]["usage"]["modelUsage"][SWITCH_TARGET]["inputTokens"]
+            .as_u64()
+            .unwrap_or(0);
+    assert!(
+        agent
+            .client
+            .close_stdin_and_wait(scaled(RPC))
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let sandbox = agent.client.take_sandbox();
+    agent.client = RawStdioClient::spawn_with_spec(
+        &agent.server,
+        &agent.workspace,
+        sandbox,
+        &AgentSpawnSpec {
+            leading_args: GLOBAL_BYPASS,
+            agent_args: AGENT_ARGS,
+            ..AgentSpawnSpec::default()
+        },
+    )
+    .await;
+    agent.initialize_with(switch_capabilities()).await;
+    let cwd = agent.workspace.clone();
+    let reopened = agent.call(
+        "session/load",
+        json!({ "sessionId": session, "cwd": cwd, "mcpServers": [], "_meta": { "noReplay": true } }),
+    ).await;
+    assert!(reopened["result"].is_object(), "{reopened}");
+    let source = saved_usage(agent, session);
+    assert_paid_summary(&source["turns"][0]["modelUsage"][SWITCH_TARGET]);
+    assert_eq!(
+        source["turns"][1]["modelUsage"][SWITCH_TARGET]["inputTokens"]
+            .as_u64()
+            .unwrap_or(0),
+        next_input,
+        "{source}",
+    );
+    assert_eq!(
+        source["session"]["modelUsage"][SWITCH_TARGET]["inputTokens"],
+        123 + next_input
+    );
+    let fork = agent
+        .call(
+            "_fuigo/session/fork",
+            json!({
+                "sourceSessionId": session, "sourceCwd": cwd, "newCwd": cwd, "targetPromptIndex": 0
+            }),
+        )
+        .await;
+    let fork_id = fork["result"]["newSessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{fork}"));
+    let copy = saved_usage(agent, fork_id);
+    assert_eq!(copy["session"]["turnCount"], 1, "{copy}");
+    assert_paid_summary(&copy["session"]["modelUsage"][SWITCH_TARGET]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn family_switch_saves_the_target_summary_and_bills_it_once() {
+    let (mut agent, target) = switch_agent().await;
+    let session = agent.connect_with(switch_capabilities()).await;
+    let initial = agent.prompt(&session, LATEST_REQUEST).await;
+    assert_eq!(initial["result"]["stopReason"], "end_turn", "{initial}");
+    let summary = target.expect_response(
+        "completed summary",
+        InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions)
+            .containing(SWITCH_TARGET),
+        paid_summary("stop"),
+    );
+    let reply = agent
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId": session, "configId": "model", "value": SWITCH_TARGET
+            }),
+        )
+        .await;
+    summary.assert_satisfied();
+    assert_eq!(
+        target
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v1/chat/completions")
+            .count(),
+        1
+    );
+    verify_switch_bill(&mut agent, &session, &reply["result"]["_meta"]["usage"]).await;
+    let next = agent.prompt(&session, "Continue with the approval.").await;
+    assert_eq!(next["result"]["stopReason"], "end_turn", "{next}");
+    let request = requested_prompt(&target, "Continue with the approval.", SWITCH_TARGET);
+    assert!(
+        request["messages"].to_string().contains(LATEST_REQUEST),
+        "{request}"
+    );
+    assert!(
+        request["messages"].to_string().contains(SAVED_SUMMARY),
+        "{request}"
+    );
+    reopen_and_fork_switch_bill(&mut agent, &session, &next).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cut_summary_keeps_the_exact_history_and_bills_the_reported_usage_once() {
+    for finish_reason in ["length", "error", "guardrail_intervened"] {
+        let (mut agent, target) = switch_agent().await;
+        let session = agent.connect_with(switch_capabilities()).await;
+        let initial = agent.prompt(&session, LATEST_REQUEST).await;
+        assert_eq!(initial["result"]["stopReason"], "end_turn", "{initial}");
+        let history = switch_dir(&agent, &session).join("chat_history.jsonl");
+        let before = std::fs::read(&history).unwrap();
+        let summary = target.expect_response(
+            "cut summary",
+            InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions)
+                .containing(SWITCH_TARGET),
+            paid_summary(finish_reason),
+        );
+        let reply = agent
+            .call(
+                "session/set_model",
+                json!({ "sessionId": session, "modelId": SWITCH_TARGET }),
+            )
+            .await;
+        summary.assert_satisfied();
+        assert_eq!(reply["error"]["code"], -32603, "{reply}");
+        assert_eq!(
+            reply["error"]["data"]["code"], "model_switch_summary",
+            "{reply}"
+        );
+        assert_eq!(std::fs::read(history).unwrap(), before);
+        verify_switch_bill(&mut agent, &session, &reply["error"]["data"]["promptUsage"]).await;
+        let next = agent.prompt(&session, "Continue with the approval.").await;
+        assert_eq!(next["result"]["stopReason"], "end_turn", "{next}");
+        requested_prompt(&agent.server, "Continue with the approval.", MODEL);
+        reopen_and_fork_switch_bill(&mut agent, &session, &next).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupted_summary_bills_known_usage_as_incomplete() {
+    let (mut agent, target) = switch_agent().await;
+    let session = agent.connect_with(switch_capabilities()).await;
+    let initial = agent.prompt(&session, LATEST_REQUEST).await;
+    assert_eq!(initial["result"]["stopReason"], "end_turn", "{initial}");
+    let mut events =
+        fuigo_test_support::sse::chat_completion_script_exact(SAVED_SUMMARY, SWITCH_TARGET);
+    let mut interim = events.remove(events.len() - 2);
+    let mut frame: Value = serde_json::from_str(&interim.data).unwrap();
+    frame["usage"] = json!({
+        "prompt_tokens": 123, "completion_tokens": 4, "total_tokens": 127,
+        "cost_in_usd_ticks": 75000
+    });
+    interim.data = frame.to_string();
+    events.truncate(2);
+    events.insert(1, interim);
+    let summary = target.expect_response(
+        "summary interrupted after interim usage",
+        InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions)
+            .containing(SWITCH_TARGET),
+        ScriptedResponse::sse(events),
+    );
+    let reply = agent
+        .call(
+            "session/set_model",
+            json!({ "sessionId": session, "modelId": SWITCH_TARGET }),
+        )
+        .await;
+    summary.assert_satisfied();
+    let bill = &reply["error"]["data"]["promptUsage"];
+    assert_eq!(bill["inputTokens"], 123, "{reply}");
+    assert_eq!(bill["outputTokens"], 4, "{reply}");
+    assert_eq!(bill["usageIsIncomplete"], true, "{reply}");
+    assert!(bill["costUsdTicks"].is_null(), "{reply}");
+    let live = agent
+        .call("_fuigo/session/usage", json!({ "sessionId": session }))
+        .await;
+    let usage = &live["result"]["usage"];
+    assert_eq!(
+        usage["modelUsage"][SWITCH_TARGET]["inputTokens"], 123,
+        "{live}"
+    );
+    assert_eq!(usage["usageIsIncomplete"], true, "{live}");
+    let saved = saved_usage(&agent, &session);
+    assert_eq!(
+        saved["session"]["modelUsage"][SWITCH_TARGET]["inputTokens"], 123,
+        "{saved}"
+    );
+    assert_eq!(saved["session"]["usageIsIncomplete"], true, "{saved}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stopping_the_summary_releases_the_waiting_prompt_on_the_previous_model() {
+    let (mut agent, target) = switch_agent().await;
+    let session = agent.connect_with(switch_capabilities()).await;
+    let initial = agent.prompt(&session, LATEST_REQUEST).await;
+    assert_eq!(initial["result"]["stopReason"], "end_turn", "{initial}");
+    let mut events =
+        fuigo_test_support::sse::chat_completion_script_exact(SAVED_SUMMARY, SWITCH_TARGET);
+    events.truncate(2);
+    let mut summary = target.expect_response_blocked(
+        "paused summary stream",
+        InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions)
+            .containing(SWITCH_TARGET),
+        ScriptedResponse::sse(events),
+    );
+    let front = agent.client.transcript().len();
+    agent
+        .client
+        .send_line(
+            &json!({
+                "jsonrpc": "2.0", "id": "choice", "method": "session/set_model",
+                "params": { "sessionId": session, "modelId": SWITCH_TARGET }
+            })
+            .to_string(),
+        )
+        .await;
+    tokio::time::timeout(scaled(RPC), summary.wait_blocked())
+        .await
+        .expect("summary stream started");
+    agent.client.send_line(&json!({
+        "jsonrpc": "2.0", "id": "waiting", "method": "session/prompt",
+        "params": { "sessionId": session, "prompt": [{ "type": "text", "text": "Continue with the approval." }] }
+    }).to_string()).await;
+    agent
+        .client
+        .send_line(
+            &json!({
+                "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session }
+            })
+            .to_string(),
+        )
+        .await;
+    let mut result = None;
+    let mut waiting = None;
+    while result.is_none() || waiting.is_none() {
+        let reply = agent
+            .client
+            .wait_for_message(
+                "switch and prompt replies",
+                RPC,
+                |msg| {
+                    msg.get("method").is_none()
+                        && matches!(msg["id"].as_str(), Some("choice" | "waiting"))
+                },
+                refuse,
+            )
+            .await
+            .expect("both requests must settle");
+        if reply["id"] == "choice" {
+            result = Some(reply);
+        } else {
+            waiting = Some(reply);
+        }
+    }
+    summary.release();
+    let result = result.unwrap();
+    assert_eq!(result["error"]["code"], -32800, "{result}");
+    assert_eq!(
+        result["error"]["data"]["code"], "model_switch_summary",
+        "{result}"
+    );
+    let waiting = waiting.unwrap();
+    assert_eq!(waiting["result"]["stopReason"], "end_turn", "{waiting}");
+    assert!(frames_since(&agent, front).iter().all(|frame| !matches!(
+        frame["params"]["update"]["sessionUpdate"].as_str(),
+        Some("model_changed" | "model_auto_switched")
+    )));
+    requested_prompt(&agent.server, "Continue with the approval.", MODEL);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_family_summary_leaves_usage_unchanged_but_manual_compaction_adds_its_bill() {
+    let (mut agent, target) = switch_agent().await;
+    let session = agent.connect().await;
+    let initial = agent.prompt(&session, LATEST_REQUEST).await;
+    assert_eq!(initial["result"]["stopReason"], "end_turn", "{initial}");
+    let params = json!({ "sessionId": session });
+    let before = agent.call("_fuigo/session/usage", params.clone()).await;
+    assert!(before["result"]["usage"].is_object(), "{before}");
+
+    let summary = target.expect_response(
+        "legacy family summary",
+        InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions)
+            .containing(SWITCH_TARGET),
+        paid_summary("stop"),
+    );
+    let reply = agent
+        .call(
+            "session/set_model",
+            json!({ "sessionId": session, "modelId": SWITCH_TARGET }),
+        )
+        .await;
+    summary.assert_satisfied();
+    assert_eq!(reply["result"]["_meta"]["model"], SWITCH_TARGET, "{reply}");
+    let after = agent.call("_fuigo/session/usage", params.clone()).await;
+    assert_eq!(after["result"]["usage"], before["result"]["usage"]);
+
+    let manual = target.expect_response(
+        "manual compaction after the switch",
+        InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions)
+            .containing(SWITCH_TARGET),
+        paid_summary("stop"),
+    );
+    let reply = agent
+        .call(
+            "_fuigo/compact_conversation",
+            json!({ "session_id": session }),
+        )
+        .await;
+    manual.assert_satisfied();
+    assert!(reply["result"].is_object(), "{reply}");
+    let after = agent.call("_fuigo/session/usage", params).await;
+    let row = &after["result"]["usage"]["modelUsage"][SWITCH_TARGET];
+    assert_eq!(row["inputTokens"], 123, "{after}");
+    assert_eq!(row["outputTokens"], 45, "{after}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unnegotiated_switch_still_lands_after_a_refused_summary() {
+    let mut baseline = None;
+    for caps in [
+        json!({}),
+        json!({ "_meta": { "fuigo/modelSwitchSummary": false } }),
+        json!({
+            "_meta": { "fuigo/modelSwitchSummary": "true" }
+        }),
+    ] {
+        let (mut agent, target) = switch_agent().await;
+        let session = agent.connect_with(caps).await;
+        let initial = agent.prompt(&session, LATEST_REQUEST).await;
+        assert_eq!(initial["result"]["stopReason"], "end_turn", "{initial}");
+        let summary = target.expect_response(
+            "legacy summary refusal",
+            InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions)
+                .containing(SWITCH_TARGET),
+            ScriptedResponse::json(400, json!({ "error": { "message": "summary refused" } })),
+        );
+        let front = agent.client.transcript().len();
+        let reply = agent
+            .call(
+                "session/set_model",
+                json!({ "sessionId": session, "modelId": SWITCH_TARGET }),
+            )
+            .await;
+        summary.assert_satisfied();
+        assert_eq!(
+            reply["result"]["_meta"],
+            json!({ "model": SWITCH_TARGET }),
+            "{reply}"
+        );
+        let frames: Vec<_> = frames_since(&agent, front)
+            .iter()
+            .filter_map(|frame| {
+                let kind = frame["params"]["update"]["sessionUpdate"].as_str()?;
+                matches!(
+                    kind,
+                    "auto_compact_started"
+                        | "auto_compact_failed"
+                        | "model_changed"
+                        | "config_option_update"
+                )
+                .then(|| (frame["method"].clone(), kind.to_owned()))
+            })
+            .collect();
+        if let Some(baseline) = &baseline {
+            assert_eq!(&frames, baseline);
+        } else {
+            assert!(
+                frames
+                    .iter()
+                    .any(|(_, kind)| kind == "auto_compact_started"),
+                "{frames:?}"
+            );
+            assert!(
+                frames.iter().any(|(_, kind)| kind == "model_changed"),
+                "{frames:?}"
+            );
+            baseline = Some(frames);
+        }
+    }
 }

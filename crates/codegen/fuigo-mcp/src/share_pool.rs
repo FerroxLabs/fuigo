@@ -11,7 +11,8 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::servers::{
-    DeferredStartCheck, McpClient, McpClientEvent, STDIO_SHUTDOWN_GRACE, start_pooled_stdio,
+    CallDelivery, DeferredStartCheck, McpClient, McpClientEvent, STDIO_SHUTDOWN_GRACE,
+    start_pooled_stdio,
 };
 use crate::share_types::{
     MembershipId, Prepared, SessionIncarnation, ShareChange, ShareError, ShareKey, ShareStatus,
@@ -52,6 +53,9 @@ struct Backoff {
     attempts: usize,
     retry: Option<Instant>,
 }
+
+const RETRY_BACKOFF_SECS: [u64; 3] = [1, 4, 16];
+const RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 
 impl Entries {
     // Only preparations made before the retirement was first seen. A session that prepares
@@ -166,6 +170,7 @@ struct Member {
     generation: Arc<Generation>,
     id: MembershipId,
     revoked: CancellationToken,
+    detached: AtomicBool,
     endpoint: mpsc::Sender<()>,
 }
 
@@ -178,17 +183,20 @@ impl Member {
 
     fn live(&self) -> bool {
         !self.is_revoked()
+            && !self.detached.load(Relaxed)
             && !self.generation.ended.is_cancelled()
             && !self.generation.broken.is_cancelled()
     }
 
-    fn remove(&self) {
+    fn remove(&self, revoke: bool) {
         let pool = &self.pool.0;
         let mut map = pool.map.lock();
-        if self.revoked.is_cancelled() {
+        if self.detached.swap(true, Relaxed) {
             return;
         }
-        self.revoked.cancel();
+        if revoke {
+            self.revoked.cancel();
+        }
         let g = &self.generation;
         if g.members.fetch_sub(1, Relaxed) == 1 {
             if g.approved.load(Relaxed) {
@@ -204,13 +212,21 @@ impl Member {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0.remove();
+        self.0.remove(true);
     }
 }
 
-pub struct ShareCall(Arc<Member>);
+pub struct ShareCall(Arc<Member>, CallDelivery);
 
 impl ShareCall {
+    pub(crate) fn delivery(&self) -> &CallDelivery {
+        &self.1
+    }
+
+    pub fn lost_call_message(&self) -> &'static str {
+        self.1.lost_message()
+    }
+
     pub async fn cancelled(&self) {
         tokio::select! {
             _ = self.0.revoked.cancelled() => (),
@@ -225,45 +241,21 @@ impl ShareCall {
         request: impl Future<Output = Result<T, E>>,
         ended: impl FnOnce() -> E,
     ) -> Result<T, E> {
-        use futures::FutureExt as _;
-
-        tokio::pin!(request);
-        let mut polled = false;
         tokio::select! {
             biased;
-            _ = self.cancelled() => {
-                // A reply already buffered for a pending request can outlive the transport.
-                if polled
-                    && !self.0.is_revoked()
-                    && let Some(Ok(reply)) = request.now_or_never()
-                    && !self.0.is_revoked()
-                {
-                    return Ok(reply);
-                }
-                Err(ended())
-            }
-            result = std::future::poll_fn(|cx| {
-                polled = true;
-                request.as_mut().poll(cx)
-            }) => result,
+            result = request => result,
+            _ = self.cancelled() => Err(ended()),
         }
     }
 
     async fn before_deadline<T, E>(
-        &self,
         deadline: Instant,
         request: impl Future<Output = Result<T, E>>,
-        error: impl Fn(ShareError) -> E,
+        timeout_error: impl FnOnce() -> E,
     ) -> Result<T, E> {
-        let result = timeout_at(deadline, request).await;
-        let closed = match &result {
-            Ok(Ok(_)) => self.0.is_revoked(),
-            _ => !self.is_live(),
-        };
-        if closed {
-            return Err(error(ShareError::Closed));
-        }
-        result.map_err(|_| error(ShareError::Timeout))?
+        timeout_at(deadline, request)
+            .await
+            .map_err(|_| timeout_error())?
     }
 
     pub fn is_live(&self) -> bool {
@@ -290,11 +282,16 @@ impl ShareCall {
         use crate::servers::McpError;
         let client = self
             .client()
-            .ok_or_else(|| McpError::ClientError(ShareError::Closed.to_string()))?;
-        let request = client.call_legacy_tool(tool, arguments, Some((self, deadline)));
+            .ok_or_else(|| McpError::ClientError(self.lost_call_message().into()))?;
+        let request =
+            client.call_legacy_tool(tool, arguments, Some((self, deadline)), self.delivery());
+        let timeout_secs = deadline.saturating_duration_since(Instant::now()).as_secs();
         self.await_reply(
-            self.before_deadline(deadline, request, |e| McpError::ClientError(e.to_string())),
-            || McpError::ClientError("Shared call ended before a result was known".into()),
+            Self::before_deadline(deadline, request, || McpError::Timeout {
+                server: client.server_name().to_owned(),
+                timeout_secs,
+            }),
+            || McpError::ClientError(self.lost_call_message().into()),
         )
         .await
     }
@@ -312,7 +309,7 @@ impl ShareCall {
                 return Err(ShareError::Closed.to_string());
             }
             self.await_reply(
-                self.before_deadline(deadline, request, |e| e.to_string()),
+                Self::before_deadline(deadline, request, || ShareError::Timeout.to_string()),
                 || ShareError::Closed.to_string(),
             )
             .await
@@ -320,19 +317,20 @@ impl ShareCall {
     }
 
     /// A fresh, uncached `tools/list` walk for this caller. Refused once the generation drains.
-    pub async fn list_tools(
-        &self,
-        deadline: Instant,
-    ) -> Result<Vec<rmcp::model::Tool>, crate::servers::McpError> {
-        use crate::servers::McpError;
-        let closed = || McpError::ClientError(ShareError::Closed.to_string());
+    pub async fn list_tools(&self, deadline: Instant) -> Result<Vec<rmcp::model::Tool>, String> {
+        let closed = || ShareError::Closed.to_string();
         if !self.can_send(deadline) {
             return Err(closed());
         }
         let client = self.client().ok_or_else(closed)?;
-        let request = client.fetch_tools_with(Some((self, deadline)));
+        let request = async {
+            client
+                .fetch_tools_with(Some((self, deadline)))
+                .await
+                .map_err(|e| e.safe_detail())
+        };
         self.await_reply(
-            self.before_deadline(deadline, request, |e| McpError::ClientError(e.to_string())),
+            Self::before_deadline(deadline, request, || ShareError::Timeout.to_string()),
             closed,
         )
         .await
@@ -478,7 +476,7 @@ impl SharePool {
         budget: Duration,
         restart: bool,
     ) -> Result<Reservation, ShareError> {
-        self.reserve(prepared, session, endpoint, budget, restart)
+        self.reserve(prepared, session, endpoint, budget, restart, false)
             .await
     }
 
@@ -488,8 +486,16 @@ impl SharePool {
     }
 
     pub fn reconnect(&self, prepared: &Prepared) {
-        self.0.map.lock().failures.remove(&prepared.key);
-        self.0.wake.notify_waiters();
+        let mut map = self.0.map.lock();
+        if !map.sources.contains_key(&prepared.source)
+            && let Some(failure) = map.failures.get_mut(&prepared.key)
+            && failure.revision == prepared.revision
+            && failure.attempts > RETRY_BACKOFF_SECS.len()
+            && let Some(retry) = failure.retry.as_mut()
+        {
+            *retry = Instant::now();
+            self.0.wake.notify_waiters();
+        }
     }
 
     pub async fn reserve(
@@ -499,6 +505,7 @@ impl SharePool {
         endpoint: mpsc::Sender<()>,
         budget: Duration,
         restart: bool,
+        renew: bool,
     ) -> Result<Reservation, ShareError> {
         let deadline = Instant::now() + budget;
         let pool = &self.0;
@@ -566,7 +573,14 @@ impl SharePool {
                             return Err(ShareError::Stale);
                         }
                         if revision == failure.revision {
-                            retry = Some(failure.retry.ok_or(ShareError::Unavailable)?);
+                            let due = failure.retry.ok_or(ShareError::Unavailable)?;
+                            if failure.attempts > RETRY_BACKOFF_SECS.len() {
+                                if due > Instant::now() && !(restart && renew) {
+                                    return Err(ShareError::Unavailable);
+                                }
+                            } else {
+                                retry = Some(due);
+                            }
                         } else {
                             map.failures.remove(&key);
                         }
@@ -613,6 +627,7 @@ impl SharePool {
                         generation,
                         id: MembershipId(id),
                         revoked: CancellationToken::new(),
+                        detached: AtomicBool::new(false),
                         endpoint: endpoint.clone(),
                     })
                 })
@@ -651,7 +666,7 @@ impl SharePool {
                     _ = member.generation.ended.cancelled() => (),
                     _ = member.revoked.cancelled() => (),
                     _ = member.pool.0.closing.cancelled() => (),
-                    _ = member.endpoint.closed() => member.remove(),
+                    _ = member.endpoint.closed() => member.remove(true),
                 }
             });
             return Ok(reservation);
@@ -731,9 +746,8 @@ impl Worker {
                 }
                 g.publish(&pool.runtime);
                 pool.wake.notify_waiters();
-                let connected = Instant::now();
                 self.drive(&mut rx).await;
-                if connected.elapsed() >= Duration::from_secs(60) {
+                if client.healthy_run_at_close() {
                     pool.map.lock().failures.remove(&g.key);
                 }
             }
@@ -837,10 +851,12 @@ impl Drop for Worker {
                     attempts: 0,
                     retry: None,
                 });
-                failure.retry = [1, 4, 16]
-                    .get(failure.attempts)
-                    .filter(|_| g.restart)
-                    .map(|&seconds| Instant::now() + Duration::from_secs(seconds));
+                failure.retry = g.restart.then(|| {
+                    Instant::now()
+                        + RETRY_BACKOFF_SECS
+                            .get(failure.attempts)
+                            .map_or(RETRY_COOLDOWN, |&seconds| Duration::from_secs(seconds))
+                });
                 failure.attempts += 1;
             }
         }
@@ -890,7 +906,7 @@ impl Reservation {
             failed => failed,
         };
         if result.is_err() {
-            self.lease.0.remove();
+            self.lease.0.remove(true);
         }
         result
     }
@@ -961,6 +977,10 @@ impl Lease {
 pub struct InheritedLease(std::sync::Weak<Member>);
 
 impl InheritedLease {
+    pub fn id(&self) -> Option<MembershipId> {
+        Some(self.0.upgrade()?.id)
+    }
+
     pub fn client(&self) -> Option<Arc<McpClient>> {
         self.0.upgrade()?.generation.client.get().cloned()
     }
@@ -1009,7 +1029,7 @@ impl Member {
             return Err(ShareError::Stale);
         }
         g.calls.fetch_add(1, Relaxed);
-        Ok(ShareCall(self.clone()))
+        Ok(ShareCall(self.clone(), CallDelivery::default()))
     }
 }
 
@@ -1039,6 +1059,10 @@ impl Lease {
         }
         g.publish(&pool.runtime);
         pool.wake.notify_waiters();
+    }
+
+    pub(crate) fn detach(self) {
+        self.0.remove(false);
     }
 
     pub fn release(self) {}
@@ -1078,11 +1102,18 @@ mod tests {
         let wait = Duration::from_secs(5);
         let (tx, _rx) = mpsc::channel(1);
         let a = pool
-            .reserve(prepared(), SessionIncarnation(1), tx.clone(), wait, false)
+            .reserve(
+                prepared(),
+                SessionIncarnation(1),
+                tx.clone(),
+                wait,
+                false,
+                false,
+            )
             .await
             .unwrap();
         let b = pool
-            .reserve(prepared(), SessionIncarnation(2), tx, wait, false)
+            .reserve(prepared(), SessionIncarnation(2), tx, wait, false, false)
             .await
             .unwrap();
         assert!(matches!(a.ready().await, Err(ShareError::Start)));
@@ -1125,7 +1156,12 @@ mod tests {
             .unwrap();
         assert!(
             client
-                .call_legacy_tool("echo", serde_json::json!({}), Some((&call, Instant::now())))
+                .call_legacy_tool(
+                    "echo",
+                    serde_json::json!({}),
+                    Some((&call, Instant::now())),
+                    call.delivery(),
+                )
                 .await
                 .is_err()
         );
@@ -1203,7 +1239,7 @@ mod tests {
     async fn reply_after_exit<T>(
         request: impl Future<Output = T>,
         sent: impl Future<Output = ()>,
-        ended: &CancellationToken,
+        closed: impl Future<Output = ()>,
         gate: &std::path::Path,
         deadline: Instant,
     ) -> T {
@@ -1214,7 +1250,7 @@ mod tests {
             sent = timeout_at(deadline, sent) => sent.expect("request reached the server"),
         }
         std::fs::remove_file(gate).unwrap();
-        timeout_at(deadline, ended.cancelled())
+        timeout_at(deadline, closed)
             .await
             .expect("transport ended with the caller parked");
         request.await
@@ -1251,7 +1287,7 @@ mod tests {
             let view = r.ready().await.unwrap();
             state
                 .publish_shared(
-                    state.generation(),
+                    state.server_id("synthetic").unwrap(),
                     "synthetic".into(),
                     r,
                     &view,
@@ -1262,7 +1298,17 @@ mod tests {
             let mut changes = lease.changes();
             let deadline = Instant::now() + Duration::from_secs(10);
             let call = lease.start_call(deadline).unwrap();
-            let ended = &call.0.generation.ended;
+            let watch = lease.changes();
+            let state = Arc::new(tokio::sync::Mutex::new(state));
+            let closed = async {
+                let mut watch = watch;
+                watch
+                    .wait_for(|view| view.status != ShareStatus::Ready)
+                    .await
+                    .unwrap();
+                state.lock().await.detach_closed_shared("synthetic");
+                call.0.generation.ended.cancelled().await;
+            };
             let gate = dir.path().join("hold-reply");
             std::fs::write(&gate, []).unwrap();
             std::fs::write(dir.path().join("exit-after-reply"), []).unwrap();
@@ -1280,7 +1326,7 @@ mod tests {
                         async {
                             changes.wait_for(|c| c.tools_revision == 1).await.unwrap();
                         },
-                        ended,
+                        closed,
                         &gate,
                         deadline,
                     )
@@ -1302,7 +1348,7 @@ mod tests {
                             call.call_tool("echo", json!({"label": "final reply"}), deadline),
                         ),
                         sent.notified(),
-                        ended,
+                        closed,
                         &gate,
                         deadline,
                     )
@@ -1315,12 +1361,12 @@ mod tests {
                     "tools/call"
                 }
                 "model" => {
-                    state.set_progress_sink(Some(sink));
+                    state.lock().await.set_progress_sink(Some(sink));
                     let tool = McpTool::new(
                         "echo".into(),
                         String::new(),
                         "synthetic".into(),
-                        Arc::new(tokio::sync::Mutex::new(state)),
+                        state.clone(),
                         json!({"type": "object"}),
                         None,
                     )
@@ -1330,7 +1376,7 @@ mod tests {
                     let reply = reply_after_exit(
                         tool.run(ToolCallContext::default(), json!({"label": "final reply"})),
                         sent.notified(),
-                        ended,
+                        closed,
                         &gate,
                         deadline,
                     )
@@ -1518,13 +1564,27 @@ mod tests {
         let wait = Duration::from_secs(30);
         let (tx, _rx) = mpsc::channel(1);
         let first = pool
-            .reserve(prepared(), SessionIncarnation(1), tx.clone(), wait, false)
+            .reserve(
+                prepared(),
+                SessionIncarnation(1),
+                tx.clone(),
+                wait,
+                false,
+                false,
+            )
             .await
             .unwrap();
         assert!(matches!(first.ready().await, Err(ShareError::Reap)));
         assert!(matches!(
-            pool.reserve(prepared(), SessionIncarnation(2), tx.clone(), wait, false)
-                .await,
+            pool.reserve(
+                prepared(),
+                SessionIncarnation(2),
+                tx.clone(),
+                wait,
+                false,
+                false
+            )
+            .await,
             Err(ShareError::Reap)
         ));
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1540,7 +1600,7 @@ mod tests {
         .expect("the confirmed reap frees the source");
         pool.0.map.lock().failures.clear();
         let again = pool
-            .reserve(prepared(), SessionIncarnation(3), tx, wait, false)
+            .reserve(prepared(), SessionIncarnation(3), tx, wait, false, false)
             .await
             .expect("sharing can start again");
         assert!(matches!(again.ready().await, Err(ShareError::Start)));

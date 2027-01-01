@@ -62,6 +62,14 @@ pub(super) fn emit_terminal_teardown_sequences(mode: ScreenMode, inline_cursor_r
     #[cfg(windows)]
     use crate::app::win_native_selection;
 
+    if mode.is_reader() {
+        fuigo_shell::util::with_locked_stderr(|stderr| {
+            let _ = stderr.write_all(b"\r\n");
+            let _ = execute!(stderr, event::DisableBracketedPaste);
+        });
+        return;
+    }
+
     // Clear the OSC 9;4 progress bar unconditionally
     // Emitting a no-op clear to terminals that don't support it is harmless
     // This path runs from signal/panic handlers that cannot access NotificationService

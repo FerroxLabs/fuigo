@@ -433,12 +433,14 @@ pub enum SessionCommand {
         /// from the same endpoint, so only this key says which one. `None` (an effort variant, an older caller) resolves
         /// the key from the sampling config instead.
         catalog_key: Option<String>,
+        control: Option<std::sync::Arc<crate::agent::credential_scrub::SwitchControl>>,
         responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
     },
     /// F4 B4: run the `PreModelSwitch` hooks for a switch `apply` is about to make, before it touches the session (the
     /// zero-turn harness rebuild included). `Err` refuses the switch.
     PreModelSwitch {
         switch: ModelSwitchHookInput,
+        cancellable: bool,
         responds_to: oneshot::Sender<Result<(), acp::Error>>,
     },
     /// F4 B4: the `PostModelSwitch` observers for a switch that was applied.
@@ -453,6 +455,7 @@ pub enum SessionCommand {
     /// It only fires while no user message has been sent (`turn_count == 0`).
     RebuildAgentForDefinition {
         definition: fuigo_agent::AgentDefinition,
+        control: Option<std::sync::Arc<crate::agent::credential_scrub::SwitchControl>>,
         responds_to: oneshot::Sender<Result<Vec<String>, acp::Error>>,
     },
     /// Override the model name and optionally inject extra HTTP headers into the session's sampling config.

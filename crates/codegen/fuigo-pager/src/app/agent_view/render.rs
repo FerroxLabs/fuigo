@@ -65,6 +65,31 @@ enum ShortcutsBarContent {
     Hidden,
 }
 impl AgentView {
+    pub(crate) fn sync_tasks_pane(&mut self) {
+        let queued_cron_ids: HashSet<&str> = self
+            .session
+            .pending_prompts
+            .iter()
+            .filter(|p| p.kind == crate::app::agent::QueueEntryKind::Cron)
+            .filter_map(|p| p.task_id.as_deref())
+            .collect();
+        self.tasks.goal = self
+            .goal_state
+            .as_ref()
+            .map(|g| (g.objective.clone(), g.status));
+        self.tasks.sync(
+            &self.session.bg_tasks,
+            &self.subagent_sessions,
+            &self.session.scheduled_tasks,
+            self.cron_task_id.as_deref(),
+            &queued_cron_ids,
+            &self.workflow_runs,
+        );
+        if self.active_pane == ActivePane::Tasks && !self.tasks.is_visible() {
+            self.active_pane = ActivePane::Scrollback;
+        }
+    }
+
     pub fn mcp_starting_lines(&self) -> impl Iterator<Item = String> + '_ {
         self.starting_mcps
             .iter()
@@ -1373,28 +1398,7 @@ impl AgentView {
                 }
             }
         }
-        let queued_cron_ids: HashSet<&str> = self
-            .session
-            .pending_prompts
-            .iter()
-            .filter(|p| p.kind == crate::app::agent::QueueEntryKind::Cron)
-            .filter_map(|p| p.task_id.as_deref())
-            .collect();
-        self.tasks.goal = self
-            .goal_state
-            .as_ref()
-            .map(|g| (g.objective.clone(), g.status));
-        self.tasks.sync(
-            &self.session.bg_tasks,
-            &self.subagent_sessions,
-            &self.session.scheduled_tasks,
-            self.cron_task_id.as_deref(),
-            &queued_cron_ids,
-            &self.workflow_runs,
-        );
-        if self.active_pane == ActivePane::Tasks && !self.tasks.is_visible() {
-            self.active_pane = ActivePane::Scrollback;
-        }
+        self.sync_tasks_pane();
         self.catalog.sync_from_bundle(bundle_state);
         if self.active_pane == ActivePane::Catalog && !self.catalog.is_visible() {
             self.active_pane = ActivePane::Scrollback;
