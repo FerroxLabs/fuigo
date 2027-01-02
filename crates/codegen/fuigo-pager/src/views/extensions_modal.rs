@@ -2818,59 +2818,39 @@ pub(crate) fn marketplace_components_summary(
 /// Show each spinner frame for this many animation ticks.
 const SPINNER_DIVISOR: u64 = 4;
 
-pub fn render_extensions_modal(
-    buf: &mut Buffer,
-    full_area: Rect,
-    state: &mut ExtensionsModalState,
-    _shortcuts_area: Option<Rect>,
-    compact: bool,
-    tick: u64,
-) {
-    let theme = Theme::current();
+struct ExtensionRows {
+    marketplace_row_plugins: std::collections::HashMap<usize, (usize, String, String)>,
+    entry_labels: Vec<String>,
+    entry_right_labels: Vec<String>,
+    entry_desc_lines: Vec<Vec<String>>,
+    entry_summary_lines: Vec<Vec<String>>,
+    entry_fields: Vec<Vec<(String, String)>>,
+    entry_is_header: Vec<bool>,
+    entry_dimmed: Vec<bool>,
+    entry_indent: Vec<u8>,
+    entry_group_keys: Vec<Option<String>>,
+    entry_badge_text: Vec<String>,
+    entry_badge_color: Vec<Option<ratatui::style::Color>>,
+    entry_data_indices: Vec<Option<usize>>,
+}
 
-    // Guard: if terminal is too small, bail.
-    if full_area.width < 40 || full_area.height < 12 {
-        state.button_areas.clear();
-        return;
-    }
-
-    // When switching into (or rendering) a tab while a search query is active, force-expand all items of that tab
-    // Search then shows every match, even inside groups that were collapsed before the user switched tabs
-    if !state.picker_state.query().is_empty() {
-        state.picker_state.expand_all_for_search(8192);
-    }
-
-    // Tab labels and active index.
-    let labels: Vec<&str> = ExtensionsTab::ALL.iter().map(|t| t.label()).collect();
-    let active_idx = ExtensionsTab::ALL
-        .iter()
-        .position(|t| *t == state.active_tab)
-        .unwrap_or(0);
-    state.window.active_tab = active_idx;
-    state.window.tabs_focused = state.picker_state.tabs_focused;
-
-    // Determine filter for current tab.
-    let has_filter = matches!(
-        state.active_tab,
-        ExtensionsTab::Hooks
-            | ExtensionsTab::Plugins
-            | ExtensionsTab::McpServers
-            | ExtensionsTab::Skills
-    );
-    let filter = match state.active_tab {
+fn active_status_filter(state: &ExtensionsModalState) -> StatusFilter {
+    match state.active_tab {
         ExtensionsTab::Hooks => state.hooks_filter,
         ExtensionsTab::Plugins => state.plugins_filter,
         ExtensionsTab::McpServers => state.mcps_filter,
         ExtensionsTab::Skills => state.skills_filter,
         _ => StatusFilter::All,
-    };
+    }
+}
 
-    // Determine if this tab is loading.
-    let loading = state.active_tab_is_loading();
-
-    // Input mode hides the entry list (form overlay owns the content area).
-    let in_input_mode = state.input.is_some() || state.mcp_setup.is_some();
-
+fn build_extension_rows(
+    state: &mut ExtensionsModalState,
+    theme: &Theme,
+    filter: StatusFilter,
+    loading: bool,
+    in_input_mode: bool,
+) -> ExtensionRows {
     // Rebuild the entry list *before* footer action labels so Space enable/disable can use this frame's mapping, not last frame's filter/tab/query
     // The mapping is passed as locals to `action_key_footer_desc_for_mapping`
     // ── Build PickerEntry list for current tab ──
@@ -3527,7 +3507,7 @@ pub fn render_extensions_modal(
                             } else {
                                 (
                                     format!("[{}]", server.status.label()),
-                                    Some(server.status.theme_color(&theme)),
+                                    Some(server.status.theme_color(theme)),
                                 )
                             };
                             entry_badge_text.push(badge_text);
@@ -3603,6 +3583,107 @@ pub fn render_extensions_modal(
             *color = Some(theme.accent_success);
         }
     }
+    ExtensionRows {
+        marketplace_row_plugins,
+        entry_labels,
+        entry_right_labels,
+        entry_desc_lines,
+        entry_summary_lines,
+        entry_fields,
+        entry_is_header,
+        entry_dimmed,
+        entry_indent,
+        entry_group_keys,
+        entry_badge_text,
+        entry_badge_color,
+        entry_data_indices,
+    }
+}
+
+impl ExtensionsModalState {
+    pub(crate) fn prepare_reader_rows(&mut self) {
+        let loading = self.active_tab_is_loading();
+        let in_input_mode = self.input.is_some() || self.mcp_setup.is_some();
+        let filter = active_status_filter(self);
+        let rows = build_extension_rows(self, &Theme::current(), filter, loading, in_input_mode);
+        self.entry_non_selectable =
+            build_entry_non_selectable(&rows.entry_is_header, &rows.entry_group_keys);
+        self.entry_non_selectable_clickable =
+            build_entry_non_selectable_clickable(&rows.entry_group_keys);
+        self.picker_state.selected = picker::first_selectable_index(
+            self.picker_state.selected,
+            rows.entry_labels.len(),
+            &self.entry_non_selectable,
+        );
+        self.entry_data_indices = rows.entry_data_indices;
+        self.marketplace_row_plugins = rows.marketplace_row_plugins;
+        self.entry_labels_cache = rows.entry_labels;
+        self.entry_group_keys = rows.entry_group_keys;
+    }
+}
+
+pub fn render_extensions_modal(
+    buf: &mut Buffer,
+    full_area: Rect,
+    state: &mut ExtensionsModalState,
+    _shortcuts_area: Option<Rect>,
+    compact: bool,
+    tick: u64,
+) {
+    let theme = Theme::current();
+
+    // Guard: if terminal is too small, bail.
+    if full_area.width < 40 || full_area.height < 12 {
+        state.button_areas.clear();
+        return;
+    }
+
+    // When switching into (or rendering) a tab while a search query is active, force-expand all items of that tab
+    // Search then shows every match, even inside groups that were collapsed before the user switched tabs
+    if !state.picker_state.query().is_empty() {
+        state.picker_state.expand_all_for_search(8192);
+    }
+
+    // Tab labels and active index.
+    let labels: Vec<&str> = ExtensionsTab::ALL.iter().map(|t| t.label()).collect();
+    let active_idx = ExtensionsTab::ALL
+        .iter()
+        .position(|t| *t == state.active_tab)
+        .unwrap_or(0);
+    state.window.active_tab = active_idx;
+    state.window.tabs_focused = state.picker_state.tabs_focused;
+
+    // Determine filter for current tab.
+    let has_filter = matches!(
+        state.active_tab,
+        ExtensionsTab::Hooks
+            | ExtensionsTab::Plugins
+            | ExtensionsTab::McpServers
+            | ExtensionsTab::Skills
+    );
+    let filter = active_status_filter(state);
+
+    // Determine if this tab is loading.
+    let loading = state.active_tab_is_loading();
+
+    // Input mode hides the entry list (form overlay owns the content area).
+    let in_input_mode = state.input.is_some() || state.mcp_setup.is_some();
+
+    let ExtensionRows {
+        marketplace_row_plugins,
+        entry_labels,
+        entry_right_labels,
+        entry_desc_lines,
+        entry_summary_lines,
+        entry_fields,
+        entry_is_header,
+        entry_dimmed,
+        entry_indent,
+        entry_group_keys,
+        entry_badge_text,
+        entry_badge_color,
+        entry_data_indices,
+    } = build_extension_rows(state, &theme, filter, loading, in_input_mode);
     // Build the PickerField slices from owned data.
     let field_slices: Vec<Vec<picker::PickerField<'_>>> = entry_fields
         .iter()

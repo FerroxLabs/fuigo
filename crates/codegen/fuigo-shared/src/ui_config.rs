@@ -171,7 +171,7 @@ pub struct UiConfig {
     /// Config-file-only knob (no /settings row).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_picker_outside_workspace: Option<bool>,
-    /// `"fullscreen"` | `"minimal"`; unset uses the product default, fullscreen.
+    /// `"fullscreen"` | `"minimal"` | `"reader"`; unset uses the product default, fullscreen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_mode: Option<String>,
     /// `"compact"` | `"detailed"`: how much of each tool call the transcript shows at startup.

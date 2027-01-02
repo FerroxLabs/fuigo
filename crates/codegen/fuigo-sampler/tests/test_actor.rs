@@ -656,6 +656,99 @@ async fn too_large_413_strips_only_the_oldest_images_needed() {
     );
 }
 
+#[tokio::test]
+async fn a_rebuilt_submission_keeps_the_first_image_repair() {
+    let old = format!("data:image/png;base64,{}", "a".repeat(4_000));
+    let recent = format!("data:image/png;base64,{}", "b".repeat(2_000));
+    let reject_recent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let old_image_in_reentry = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let old = old.clone();
+            let recent = recent.clone();
+            let reject_recent = Arc::clone(&reject_recent);
+            let old_image_in_reentry = Arc::clone(&old_image_in_reentry);
+            move |body: String| {
+                let old_sent = body.contains(&old);
+                let reentry = reject_recent.load(Ordering::Relaxed);
+                if old_sent && reentry {
+                    old_image_in_reentry.store(true, Ordering::Relaxed);
+                }
+                let rejected = old_sent || (reentry && body.contains(&recent));
+                async move {
+                    if rejected {
+                        Err::<Sse<_>, _>((
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "request entity too large",
+                        ))
+                    } else {
+                        Ok(Sse::new(stream::iter(
+                            sse::chat_completion_events("accepted", "test-model")
+                                .into_iter()
+                                .map(Ok::<_, std::convert::Infallible>),
+                        )))
+                    }
+                }
+            }
+        }),
+    );
+    let server = MockServer::spawn(app).await;
+    let (events, _rx) = mpsc::unbounded_channel();
+    let mut config = test_config(server.base_url(), "test-model");
+    config.max_request_bytes = std::num::NonZeroU64::new(5_000);
+    config.max_retries = Some(6);
+    let handle = SamplerActor::spawn(config, RetryPolicy::default(), events);
+    let mut request = user_request("photos");
+    for url in [old, recent] {
+        let mut user = ConversationItem::user("look");
+        user.add_image(url);
+        request.items.push(user);
+    }
+    request.output_retries = Some(Arc::default());
+    let first = handle
+        .submit_and_collect_with_metadata(RequestId::random(), request.clone())
+        .await;
+    assert!(first.result.is_ok());
+
+    reject_recent.store(true, Ordering::Relaxed);
+    request.prior_sends = first.attempts;
+    let error = tokio::time::timeout(
+        Duration::from_secs(15),
+        handle.submit_and_collect(RequestId::random(), request),
+    )
+    .await
+    .expect("rebuilt submission finishes")
+    .expect_err("the second rejection must end the step");
+    server.shutdown();
+    assert!(error.is_payload_too_large());
+    assert!(!old_image_in_reentry.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn unauthorized_error_keeps_the_provider_retry_veto() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                [("x-should-retry", "false")],
+                r#"{"error":{"message":"Credential refused"}}"#,
+            )
+        }),
+    );
+    let server = MockServer::spawn(app).await;
+    let client =
+        fuigo_sampler::SamplingClient::new(test_config(server.base_url(), "test-model")).unwrap();
+    let error = client
+        .conversation_collect(user_request("hello"))
+        .await
+        .unwrap_err();
+    server.shutdown();
+    assert!(error.is_auth_error());
+    assert!(error.forbids_resubmit());
+}
+
 /// A legacy-phrase 400 with no code still strips and recovers, but the reason is `PayloadHeuristic`.
 /// Without the deterministic code the server blamed nothing specific, so the strip must stay request-local.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -839,7 +932,15 @@ async fn image_400_with_nothing_left_to_strip_is_fatal_after_one_cycle() {
 
     let strips = events
         .iter()
-        .filter(|e| matches!(e, SamplingEvent::ImagesStripped { .. }))
+        .filter(|e| {
+            matches!(
+                e,
+                SamplingEvent::ImagesStripped {
+                    reason: StripReason::ServerRejected,
+                    ..
+                }
+            )
+        })
         .count();
     assert_eq!(strips, 1, "exactly one strip cycle");
     assert!(

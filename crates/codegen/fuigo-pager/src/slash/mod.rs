@@ -1277,7 +1277,8 @@ pub(crate) fn command_offered(
         && command.visible(ctx)
         && !(hide_session_scoped
             && command.session_scoped()
-            && !command.offered_when_session_less())
+            && !command.offered_when_session_less()
+            && !(ctx.screen_mode.is_reader() && matches!(command.name(), "minimal" | "fullscreen")))
         // Dashboard-only commands (`/cd`) are the inverse of session-scoped
         // They only make sense on the session-less dashboard surface (where `hide_session_scoped` is set), so suppress them everywhere else
         // Offered only when the command isn't dashboard-only or we're on the dashboard

@@ -1997,6 +1997,7 @@ pub(crate) async fn run_shell_child(
     let _ = persistence
         .tx
         .send(crate::session::persistence::PersistenceMsg::CurrentModel {
+            respond_to: None,
             model_id: Some(effective_model_id.clone()),
             agent_name: Some(definition.name.clone()),
             reasoning_effort: Some(effective_sampling_config.reasoning_effort),

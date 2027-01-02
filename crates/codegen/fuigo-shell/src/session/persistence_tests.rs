@@ -1,19 +1,19 @@
 use super::*;
 use crate::session::storage::jsonl::AppendDurability;
 
-struct ActorGuard {
-    handle: PersistenceHandle,
+pub(in crate::session) struct ActorGuard {
+    pub(in crate::session) handle: PersistenceHandle,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl ActorGuard {
-    async fn stop(self) {
+    pub(in crate::session) async fn stop(self) {
         self.task.abort();
         let _ = self.task.await;
     }
 }
 
-fn test_actor(info: Info, storage: Arc<dyn StorageAdapter>) -> ActorGuard {
+pub(in crate::session) fn test_actor(info: Info, storage: Arc<dyn StorageAdapter>) -> ActorGuard {
     test_actor_with_remote_sync(info, storage, None)
 }
 
@@ -105,6 +105,62 @@ fn notification(info: &Info, text: &str) -> acp::SessionNotification {
 
 fn neutral_update(info: &Info, text: &str) -> SessionUpdate {
     SessionUpdate::Acp(Box::new(notification(info, text)))
+}
+
+#[tokio::test]
+async fn closing_saves_a_turn_whose_usage_lock_was_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = Info {
+        id: acp::SessionId::new("contended-usage"),
+        cwd: fuigo_paths::path_key(dir.path()),
+    };
+    let storage = Arc::new(JsonlStorageAdapter::with_explicit_session_dir(
+        dir.path().to_path_buf(),
+    ));
+    storage
+        .init_session(&info, default_model_id())
+        .await
+        .unwrap();
+    let lock = std::fs::File::create(dir.path().join("usage.json.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let actor = test_actor(info.clone(), storage.clone());
+    actor
+        .handle
+        .tx
+        .send(PersistenceMsg::UsageTurn {
+            turn_number: 1,
+            live: UsageSummary {
+                input_tokens: 42,
+                model_calls: 1,
+                ..UsageSummary::default()
+            },
+        })
+        .unwrap();
+    let (respond_to, probed) = tokio::sync::oneshot::channel();
+    actor
+        .handle
+        .tx
+        .send(PersistenceMsg::ProbeWritable { respond_to })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), probed)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(lock);
+
+    actor.handle.tx.send(PersistenceMsg::ReleaseWriter).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), actor.task)
+        .await
+        .unwrap()
+        .unwrap();
+    let persisted = storage
+        .read_usage(&info)
+        .await
+        .unwrap()
+        .expect("saved usage");
+    assert_eq!(persisted.session.input_tokens, 42);
+    assert_eq!(persisted.turns[0].usage.input_tokens, 42);
 }
 
 #[tokio::test]
@@ -2486,6 +2542,7 @@ async fn commit_compaction(
         .handle
         .tx
         .send(PersistenceMsg::CommitCompactionAndAck {
+            control: None,
             checkpoint,
             activation,
             cancel: tokio_util::sync::CancellationToken::new(),
@@ -2678,6 +2735,7 @@ async fn committed_compaction_queues_its_checkpoint_for_remote_sync() {
         .handle
         .tx
         .send(PersistenceMsg::CommitCompactionAndAck {
+            control: None,
             checkpoint: file,
             activation: SessionUpdate::Fuigo(Box::new(marker)),
             cancel: tokio_util::sync::CancellationToken::new(),
@@ -2723,6 +2781,7 @@ async fn cancelled_compaction_queues_no_checkpoint() {
         .handle
         .tx
         .send(PersistenceMsg::CommitCompactionAndAck {
+            control: None,
             checkpoint: file,
             activation: SessionUpdate::Fuigo(Box::new(marker)),
             cancel,

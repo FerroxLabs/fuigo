@@ -7,6 +7,9 @@
 //! carries `discardEmitted: true` (see [`crate::extensions::notification::RetryState::Retrying`]), which clears
 //! the note. Committing the response to history (`record_response_items`) or starting a turn clears it too.
 
+use std::sync::{Arc, Mutex};
+
+use fuigo_sampler::{AccountingLedger, RequestId};
 use fuigo_sampling_types::AttemptAccounting;
 
 /// Unaccepted visible output of the current model response. Shared by the sampler-event drainer (which notes
@@ -15,7 +18,7 @@ use fuigo_sampling_types::AttemptAccounting;
 pub(crate) struct UnacceptedOutput {
     inner: parking_lot::Mutex<State>,
     /// Latest accounting of the main request in flight, until its usage is recorded. Whoever takes it records it.
-    request: parking_lot::Mutex<Option<(fuigo_sampler::RequestId, AttemptAccounting)>>,
+    request: parking_lot::Mutex<Option<(RequestId, Arc<Mutex<AccountingLedger>>)>>,
 }
 
 #[derive(Debug, Default)]
@@ -38,22 +41,23 @@ pub(crate) struct Discard {
 }
 
 impl UnacceptedOutput {
-    pub(crate) fn begin_request(&self, id: fuigo_sampler::RequestId) {
-        *self.request.lock() = Some((id, AttemptAccounting::default()));
+    pub(crate) fn begin_request(&self, id: RequestId) -> Arc<Mutex<AccountingLedger>> {
+        let accounting = Arc::new(Mutex::new(AccountingLedger::default()));
+        *self.request.lock() = Some((id, Arc::clone(&accounting)));
         self.inner.lock().request_output = false;
+        accounting
     }
 
-    /// Ignored once the request was taken, so a late event cannot be recorded twice.
-    pub(crate) fn note_accounting(&self, id: &fuigo_sampler::RequestId, latest: AttemptAccounting) {
-        if let Some((current, accounting)) = self.request.lock().as_mut()
-            && current == id
-        {
-            *accounting = latest;
-        }
-    }
-
-    pub(crate) fn take_request(&self) -> Option<AttemptAccounting> {
-        self.request.lock().take().map(|(_, accounting)| accounting)
+    pub(crate) fn take_request(&self, id: Option<&RequestId>) -> Option<AttemptAccounting> {
+        self.request
+            .lock()
+            .take_if(|(current, _)| id.is_none_or(|id| id == &*current))
+            .map(|(_, accounting)| {
+                accounting
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot()
+            })
     }
 
     /// A visible chunk of the current response went to clients.

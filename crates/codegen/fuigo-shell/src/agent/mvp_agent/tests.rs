@@ -1304,13 +1304,14 @@ fn make_test_handle(
     client_id: Option<&str>,
 ) -> crate::session::SessionHandle {
     crate::agent::folder_trust::install_project_agent_trust();
+    let cwd = crate::test_support::abs_tmp();
     let (cmd_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
     let (hunk_event_tx, _hunk_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let hunk_cancel = tokio_util::sync::CancellationToken::new();
     let hunk_tracker_handle = fuigo_hunk_tracker::HunkTrackerActor::spawn(
         "test".to_string(),
-        std::path::PathBuf::from("/tmp"),
+        cwd.clone(),
         hunk_event_tx,
         fuigo_hunk_tracker::TrackingMode::AllDirty,
         hunk_cancel,
@@ -1325,7 +1326,7 @@ fn make_test_handle(
         )),
         info: crate::session::info::Info {
             id: acp::SessionId::new("test"),
-            cwd: "/tmp".to_string(),
+            cwd: fuigo_paths::path_key(&cwd),
         },
         max_turns: None,
         resolved_tool_overrides: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -1344,9 +1345,9 @@ fn make_test_handle(
         upload_queue: Arc::new(OnceLock::new()),
         upload_failures_since_success: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tool_context: crate::tools::ToolContext::new_local_context(
-            fuigo_paths::AbsPathBuf::new(crate::test_support::abs_tmp()).unwrap(),
+            fuigo_paths::AbsPathBuf::new(cwd.clone()).unwrap(),
             std::sync::Arc::new(fuigo_workspace::file_system::LocalFs::new(
-                std::path::PathBuf::from("/tmp"),
+                cwd.clone(),
             )),
             std::sync::Arc::new(crate::terminal::LocalTerminalRunner),
         ),
@@ -1366,7 +1367,7 @@ fn make_test_handle(
         ask_user_question_enabled: true,
         non_interactive: false,
         plan_mode: std::sync::Arc::new(parking_lot::Mutex::new(
-            crate::session::plan_mode::PlanModeTracker::new(std::path::PathBuf::from("/tmp")),
+            crate::session::plan_mode::PlanModeTracker::new(cwd),
         )),
         current_prompt_mode: std::sync::Arc::new(parking_lot::Mutex::new(
             crate::session::plan_mode::PromptMode::Agent,
@@ -2102,6 +2103,7 @@ async fn restore_effort_via_load(
         }
     });
     agent.insert_resident(&sid, handle);
+    agent.set_stands_in(&sid, true);
     let info = crate::session::info::Info {
         id: sid.clone(),
         cwd: "/tmp".to_string(),
@@ -5312,10 +5314,7 @@ fn make_live_session_handle(
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut handle = make_test_handle("test-model", false, Some("fuigo-tui"));
     handle.cmd_tx = cmd_tx.clone();
-    handle.info = crate::session::info::Info {
-        id: sid.clone(),
-        cwd: "/tmp".to_string(),
-    };
+    handle.info.id = sid.clone();
     if let Some(pid) = running_prompt {
         *handle.current_prompt_id.lock().unwrap() = Some(pid.to_string());
     }
@@ -7314,6 +7313,228 @@ fn interactive_trust_prompt_grant_reloads_project_mcp() {
         );
     });
 }
+#[test]
+#[allow(clippy::disallowed_methods, reason = "temporary home and repositories for the session fixture")]
+fn folder_trust_reload_keeps_pending_mcp_connections() {
+    use crate::extensions::mcp::mcp_methods::SERVERS_UPDATED;
+    use crate::session::acp_session::mcp::cache_init_tests::Fixture;
+    use acp::Agent as _;
+    use fuigo_acp_lib::AcpClientMessage;
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    const CHILD: &str = "FUIGO_MCP_RELOAD_FIXTURE";
+    const WAIT: Duration = Duration::from_secs(30);
+    let Some(home) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1)
+            .enable_all().build().unwrap();
+        let model = runtime.block_on(fuigo_test_support::MockInferenceServer::start()).unwrap();
+        let output = fuigo_test_support::env::child_command()
+            .args(["--exact", "agent::mvp_agent::tests::folder_trust_reload_keeps_pending_mcp_connections", "--nocapture"])
+            .current_dir(home.path())
+            .env(CHILD, home.path())
+            .env("FUIGO_HOME", home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env(fuigo_version::TEST_VERSION_ENV, "0.0-sim")
+            .env("FUIGO_CLI_CHAT_PROXY_BASE_URL", model.url())
+            .env("FUIGO_API_BASE_URL", model.url())
+            .env("FUIGO_API_KEY", "fixture")
+            .env("FUIGO_TELEMETRY_ENABLED", "false")
+            .env("FUIGO_FEEDBACK_ENABLED", "false")
+            .env("FUIGO_TRACE_UPLOAD", "false")
+            .env_remove("FUIGO_FOLDER_TRUST")
+            .env_remove("FUIGO_MODELS_BASE_URL")
+            .env_remove("FUIGO_MODELS_LIST_URL")
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(home.path().join("finished").is_file());
+        return;
+    };
+
+    async fn incarnation(handle: &crate::session::SessionHandle, server: &str) -> String {
+        let result = tokio::time::timeout(WAIT, handle.call_mcp_tool(
+            server.to_owned(), None, "incarnation".to_owned(), json!({}),
+        )).await.unwrap().unwrap();
+        result.content[0].text.clone()
+    }
+
+    fuigo_extra_ca::ensure_default_crypto_provider();
+    std::fs::write(home.join("config.toml"), "[plugins]\nenabled = [\"addition\"]\n").unwrap();
+    run_local_for_bridge_test(|| async {
+        for (folder_server, plugin_server, hold_lists) in [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let repo = tempfile::tempdir_in(&home).unwrap();
+            git2::Repository::init(repo.path()).unwrap();
+            let tools = || json!([{"name":"incarnation","inputSchema":{"type":"object"}}]);
+            let mut peers = Vec::new();
+            let mut held_lists = Vec::new();
+            let mut configs = Vec::new();
+            for name in ["agents", "browser", "memory"] {
+                let peer = Fixture::new(tools(), !hold_lists && name == "memory");
+                if hold_lists {
+                    held_lists.push(peer.hold_list());
+                }
+                let url = peer.serve().await;
+                configs.push(acp::McpServer::Http(acp::McpServerHttp::new(name, url)));
+                peers.push((name, peer));
+            }
+            if folder_server || plugin_server {
+                let peer = Fixture::new(tools(), false);
+                let entry = json!({"type":"http","url":peer.serve().await});
+                if folder_server {
+                    std::fs::write(repo.path().join(".mcp.json"), json!({"mcpServers":{"addition":entry}}).to_string()).unwrap();
+                    let servers = crate::util::config::load_mcp_json_servers(repo.path());
+                    let stamp = crate::util::config::mcp_approvals::read_stamp(&servers[0]).unwrap();
+                    crate::util::config::mcp_approvals::approve_mcp_definition(&stamp.key, &stamp.digest).unwrap();
+                } else {
+                    let dir = repo.path().join(".fuigo/plugins/addition");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let plugin = json!({"name":"addition","version":"0.1.0","mcpServers":{"addition":entry}});
+                    std::fs::write(dir.join("plugin.json"), plugin.to_string()).unwrap();
+                }
+                peers.push(("addition", peer));
+            }
+
+            let cfg = crate::agent::config::Config::default();
+            let (gateway, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (trust_tx, mut trust_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (frames_tx, mut frames) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+            let pump = tokio::task::spawn_local(async move {
+                while let Some(message) = rx.recv().await {
+                    match message {
+                        AcpClientMessage::ExtMethod(args) if args.request.method.as_ref() == "fuigo/folder_trust/request" => {
+                            let _ = trust_tx.send(args.response_tx);
+                        }
+                        AcpClientMessage::ExtNotification(args) => {
+                            let method = args.request.method.to_string();
+                            if matches!(method.as_str(), SERVERS_UPDATED | "fuigo/mcp_initialized") {
+                                let _ = frames_tx.send((method, serde_json::from_str(args.request.params.get()).unwrap()));
+                            }
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        AcpClientMessage::SessionNotification(args) => {
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let agent = MvpAgent::new(GatewaySender::new(gateway), &cfg, Arc::new(cfg.create_auth_manager()), None).unwrap();
+            agent.initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+                .client_capabilities(acp::ClientCapabilities::new()
+                    .meta(json!({"fuigo/folderTrust":{"v2":true}}).as_object().unwrap().clone()))
+                .meta(json!({"startupHints":{"skipGitStatus":true,"skipProjectLayout":true}})
+                    .as_object().unwrap().clone())
+            ).await.unwrap();
+            let (method, _) = tokio::time::timeout(WAIT, frames.recv()).await.unwrap().unwrap();
+            assert_eq!(method, SERVERS_UPDATED);
+            let session = tokio::time::timeout(WAIT, agent.new_session(
+                acp::NewSessionRequest::new(repo.path().to_path_buf()).mcp_servers(configs),
+            )).await.unwrap().unwrap();
+            let handle = agent.resident_handle(&session.session_id).unwrap();
+            let reply = tokio::time::timeout(WAIT, trust_rx.recv()).await.unwrap().unwrap();
+
+            for (_, peer) in &peers[..3] {
+                peer.await_start().await;
+            }
+            let mut release_lists = Vec::new();
+            for (entered, release) in held_lists {
+                tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+                release_lists.push(release);
+            }
+            let initial_ids = peers[..3].iter().map(|(_, peer)| {
+                let ids = peer.incarnations();
+                assert_eq!(ids.len(), 1);
+                ids[0].clone()
+            }).collect::<Vec<_>>();
+            if !hold_lists {
+                for ((name, _), id) in peers[..2].iter().zip(&initial_ids) {
+                    assert_eq!(&incarnation(&handle, name).await, id);
+                }
+            }
+            let before = handle.get_mcp_status().await;
+            assert_eq!(before.configs.len(), 3);
+            assert!(!before.is_resolved);
+            if let Some((_, added)) = peers.get(3) {
+                assert_eq!(added.starts(), 0);
+            }
+
+            let response = acp::ExtResponse::new(Arc::from(serde_json::value::to_raw_value(
+                &json!({"outcome":"trust","scope":"configAndCommands"}),
+            ).unwrap()));
+            reply.send(Ok(response)).unwrap();
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    let (method, _) = frames.recv().await.unwrap();
+                    assert_ne!(method, "fuigo/mcp_initialized", "a list is still held");
+                    if method == SERVERS_UPDATED {
+                        break;
+                    }
+                }
+            }).await.unwrap();
+            if let Some((_, added)) = peers.get(3) {
+                added.await_start().await;
+            }
+            let processed = handle.get_mcp_status().await;
+            assert_eq!(processed.configs.len(), peers.len());
+            assert!(!processed.is_resolved);
+            assert!(!std::iter::from_fn(|| frames.try_recv().ok()).any(|(method, _)| method == "fuigo/mcp_initialized"));
+            if hold_lists {
+                for release in release_lists {
+                    release.send(true).unwrap();
+                }
+            } else {
+                peers[2].1.release();
+            }
+
+            let replies = if plugin_server { 3 } else { 2 };
+            for _ in 0..replies {
+                let params = tokio::time::timeout(WAIT, async {
+                    loop {
+                        let (method, params) = frames.recv().await.unwrap();
+                        if method == "fuigo/mcp_initialized" {
+                            break params;
+                        }
+                    }
+                }).await.unwrap();
+                assert_eq!(params["sessionId"].as_str(), Some(session.session_id.0.as_ref()));
+                assert_eq!(params["mcpToolCount"], peers.len());
+            }
+            for ((name, _), id) in peers[..3].iter().zip(initial_ids) {
+                assert_eq!(incarnation(&handle, name).await, id);
+            }
+            if let Some((name, peer)) = peers.get(3) {
+                assert_eq!(incarnation(&handle, name).await, peer.incarnations()[0]);
+            }
+            for (_, peer) in &peers {
+                assert_eq!(peer.starts(), 1);
+                assert_eq!(peer.exits(), 0);
+            }
+            assert!(handle.get_mcp_status().await.is_resolved);
+            assert!(tokio::time::timeout(Duration::from_millis(150), async {
+                while let Some((method, _)) = frames.recv().await {
+                    if method == "fuigo/mcp_initialized" {
+                        return;
+                    }
+                }
+            }).await.is_err(), "unexpected list completion");
+            pump.abort();
+        }
+    });
+    std::fs::write(home.join("finished"), "").unwrap();
+}
+
 #[test]
 #[serial_test::serial]
 fn interactive_trust_prompt_reject_keeps_gated() {
@@ -9385,7 +9606,7 @@ async fn set_session_model_runs_pre_model_switch_first_and_a_refusal_stops_it() 
             _ => panic!("expected the harness compatibility check"),
         }
         match rx.recv().await.unwrap() {
-            crate::session::SessionCommand::PreModelSwitch { switch, responds_to } => {
+            crate::session::SessionCommand::PreModelSwitch { switch, responds_to, .. } => {
                 assert_eq!(switch.from_model, "test-model");
                 assert_eq!(switch.to_model, "hooked-model");
                 match switch.origin {
@@ -9451,7 +9672,7 @@ async fn switch_hooks_see_the_catalog_key_not_the_routing_slug() {
             _ => panic!("expected the harness compatibility check"),
         }
         match rx.recv().await.unwrap() {
-            crate::session::SessionCommand::PreModelSwitch { switch, responds_to } => {
+            crate::session::SessionCommand::PreModelSwitch { switch, responds_to, .. } => {
                 assert_eq!(switch.from_model, "test-model");
                 assert_eq!(switch.to_model, "claude-opus");
                 assert_eq!(switch.requested_model, "claude-opus");
@@ -9704,6 +9925,7 @@ async fn an_effort_change_made_during_the_pre_hook_is_kept() {
 async fn a_restore_fires_post_model_switch_but_never_pre() {
     use crate::agent::handlers::model_switch::{ConfigNotice, SwitchContextWindow, SwitchEffort, apply};
     let (agent, sid, mut rx) = switch_hooks_agent("hook-restore-test", "test-model", None);
+    agent.set_stands_in(&sid, true);
     let (result, ()) = tokio::join!(
         apply(
             &agent,
@@ -10627,7 +10849,7 @@ fn spawn_accepting_switch_actor(
                 C::GetActiveAgent { responds_to } => {
                     let _ = responds_to.send(None);
                 }
-                C::PreModelSwitch { switch, responds_to } => {
+                C::PreModelSwitch { switch, responds_to, .. } => {
                     let auto = matches!(switch.origin, crate::session::ModelSwitchOrigin::Auto);
                     let _ = pre_tx.send((switch.to_model.clone(), auto));
                     let _ = responds_to.send(Ok(()));
@@ -10670,114 +10892,66 @@ async fn load_live_session(
     pre
 }
 
-/// W-CLI-07: a catalog update that drops a live session's model moves it to the first model of the same family, through
-/// the automatic-switch hooks, and the client hears `ModelAutoSwitched` mid-session. No new session is needed.
+/// A catalog update that drops a live session's model blocks the session, whether the user picked the model or not: no
+/// switch is tried, prompts are refused, and the session goes on when the model returns.
 #[tokio::test(flavor = "current_thread")]
-async fn catalog_drop_switches_live_session_same_family_and_notifies() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let (agent, mut notes) = catalog_drop_agent(
-                dir.path(),
-                vec![
-                    vec!["grok-other", "fuigo-build-old", "fuigo-build-new"],
-                    vec!["grok-other", "fuigo-build-new"],
-                ],
-            );
-            agent.models_manager.refresh_if_new_etag("catalog-1".into()).await;
-            wait_until("the first catalog", || agent.models_manager.models().contains_key("fuigo-build-old")).await;
-            let sid = acp::SessionId::new("catalog-drop-live");
-            let mut pre = load_live_session(&agent, &sid, "fuigo-build-old").await;
-            assert!(pre.try_recv().is_err(), "the model is in the catalog: no switch at load");
-
-            agent.models_manager.refresh_if_new_etag("catalog-2".into()).await;
-            let (to_model, auto) = tokio::time::timeout(std::time::Duration::from_secs(10), pre.recv())
-                .await
-                .expect("the drop switches the live session")
-                .expect("actor alive");
-            assert_eq!(to_model, "fuigo-build-new", "the first model of the same family, not the first model");
-            assert!(auto, "an automatic switch: its hooks fire and `ask` counts as a refusal");
-            let note = loop {
-                let note = tokio::time::timeout(std::time::Duration::from_secs(10), notes.recv())
-                    .await
-                    .expect("the client is told")
-                    .expect("gateway open");
-                if note.contains("no longer available") {
-                    break note;
+async fn catalog_drop_blocks_a_live_session_until_its_model_returns() {
+    for picked in [false, true] {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let all = vec!["grok-other", "fuigo-build-old", "fuigo-build-new"];
+                let (agent, mut notes) = catalog_drop_agent(
+                    dir.path(),
+                    vec![all.clone(), vec!["grok-other", "fuigo-build-new"], all],
+                );
+                agent.models_manager.refresh_if_new_etag("catalog-1".into()).await;
+                wait_until("the first catalog", || agent.models_manager.models().contains_key("fuigo-build-old")).await;
+                let sid = acp::SessionId::new("catalog-drop-live");
+                let start = if picked { "grok-other" } else { "fuigo-build-old" };
+                let mut pre = load_live_session(&agent, &sid, start).await;
+                if picked {
+                    user_switch(&agent, &sid, "fuigo-build-old").await.expect("the user picks fuigo-build-old");
+                    assert_eq!(pre.try_recv().ok(), Some(("fuigo-build-old".to_string(), false)));
                 }
-            };
-            assert!(note.contains("fuigo-build-old") && note.contains("fuigo-build-new"), "{note}");
-            wait_until("the session runs the fallback", || {
-                agent.resident_handle(&sid).is_some_and(|h| h.model_id.0.as_ref() == "fuigo-build-new")
-            })
-            .await;
-            assert!(agent.session_registry.unavailable_model(&sid).is_none(), "switched, not blocked");
-        })
-        .await;
-}
 
-/// W-CLI-07: a refused automatic switch (a PreModelSwitch hook says no) keeps today's path: the session is blocked
-/// until its model returns, and the client is told to start a new session.
-#[tokio::test(flavor = "current_thread")]
-async fn catalog_drop_with_refused_switch_blocks_the_session() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let (agent, mut notes) = catalog_drop_agent(
-                dir.path(),
-                vec![vec!["fuigo-build-old", "fuigo-build-new"], vec!["fuigo-build-new"]],
-            );
-            agent.models_manager.refresh_if_new_etag("catalog-1".into()).await;
-            wait_until("the first catalog", || agent.models_manager.models().contains_key("fuigo-build-old")).await;
-            let sid = acp::SessionId::new("catalog-drop-refused");
-            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut handle = make_test_handle("fuigo-build-old", false, None);
-            handle.cmd_tx = cmd_tx;
-            handle.info = crate::session::info::Info { id: sid.clone(), cwd: "/tmp".to_string() };
-            agent.insert_resident(&sid, handle);
-            agent.ensure_catalog_drop_watcher();
-            tokio::task::spawn_local(async move {
-                use crate::session::SessionCommand as C;
-                while let Some(command) = cmd_rx.recv().await {
-                    match command {
-                        C::GetActiveAgent { responds_to } => {
-                            let _ = responds_to.send(None);
-                        }
-                        C::PreModelSwitch { responds_to, .. } => {
-                            let _ = responds_to.send(Err(crate::acp_error::invalid_request("blocked by hook")));
-                        }
-                        C::SetSessionModel { sampling_config, responds_to, .. } => {
-                            let _ = responds_to.send(Ok(acp::ModelId::new(sampling_config.model.clone())));
-                        }
-                        _ => {}
+                agent.models_manager.refresh_if_new_etag("catalog-2".into()).await;
+                wait_until("the session is blocked", || {
+                    agent.session_registry.unavailable_model(&sid).is_some_and(|m| m.0.as_ref() == "fuigo-build-old")
+                })
+                .await;
+                let note = loop {
+                    let note = tokio::time::timeout(std::time::Duration::from_secs(10), notes.recv())
+                        .await
+                        .expect("the client is told")
+                        .expect("gateway open");
+                    if note.contains("no longer available") {
+                        break note;
                     }
-                }
-            });
-            let info = crate::session::info::Info { id: sid.clone(), cwd: "/tmp".to_string() };
-            let summary =
-                crate::session::persistence::Summary::new(&info, acp::ModelId::new("fuigo-build-old")).unwrap();
-            agent.restore_persisted_model(&sid, &summary, None).await;
+                };
+                assert!(note.contains("fuigo-build-old") && note.contains("choose a model"), "{note}");
+                assert!(!note.contains("fuigo-build-new"), "{note}");
+                let prompt = || {
+                    acp::PromptRequest::new(sid.clone(), vec![acp::ContentBlock::Text(acp::TextContent::new("hi"))])
+                };
+                let error = acp::Agent::prompt(&agent, prompt()).await.expect_err("a blocked prompt is refused");
+                assert_eq!(error.data.expect("model error")["code"], "model_unavailable");
+                assert!(pre.try_recv().is_err(), "no switch was tried");
+                assert_eq!(agent.resident_handle(&sid).unwrap().model_id.0.as_ref(), "fuigo-build-old");
 
-            agent.models_manager.refresh_if_new_etag("catalog-2".into()).await;
-            wait_until("the refused switch blocks the session", || {
-                agent.session_registry.unavailable_model(&sid).is_some()
+                agent.models_manager.refresh_if_new_etag("catalog-3".into()).await;
+                wait_until("the model is back", || agent.models_manager.models().contains_key("fuigo-build-old")).await;
+                if picked {
+                    agent.side_call_pick_settled(&sid).await.expect("a side question finds the model back too");
+                } else {
+                    // The test's actor answers no prompt; only the block is looked at.
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), acp::Agent::prompt(&agent, prompt())).await;
+                }
+                assert!(agent.session_registry.unavailable_model(&sid).is_none(), "unblocked");
+                assert_eq!(agent.resident_handle(&sid).unwrap().model_id.0.as_ref(), "fuigo-build-old");
             })
             .await;
-            assert_eq!(agent.resident_handle(&sid).unwrap().model_id.0.as_ref(), "fuigo-build-old");
-            let note = loop {
-                let note = tokio::time::timeout(std::time::Duration::from_secs(10), notes.recv())
-                    .await
-                    .expect("the client is told")
-                    .expect("gateway open");
-                if note.contains("start a new session") {
-                    break note;
-                }
-            };
-            assert!(note.contains("fuigo-build-old"), "{note}");
-        })
-        .await;
+    }
 }
 
 /// W-CLI-07: a reset to the bundled catalog (sign-out) is not a removal. A live session is neither switched nor
@@ -10870,290 +11044,16 @@ async fn user_switch(agent: &MvpAgent, sid: &acp::SessionId, model: &str) -> Res
     .await
 }
 
-/// A model the user picked for the session is never auto-replaced. When it leaves the catalog the session is
-/// blocked with a notice; no automatic switch is tried (no automatic PreModelSwitch fires).
+/// Resuming a session whose model left the catalog, picked by the user or not, keeps the model (never a silent fallback,
+/// never a cleared pin) and blocks the first prompt with a notice.
 #[tokio::test(flavor = "current_thread")]
-async fn r101_catalog_drop_blocks_a_pinned_session_instead_of_switching() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let (agent, mut notes) = catalog_drop_agent(
-                dir.path(),
-                vec![
-                    vec!["grok-other", "fuigo-build-old", "fuigo-build-new"],
-                    vec!["grok-other", "fuigo-build-new"],
-                ],
-            );
-            agent.models_manager.refresh_if_new_etag("catalog-1".into()).await;
-            wait_until("the first catalog", || agent.models_manager.models().contains_key("fuigo-build-old")).await;
-            let sid = acp::SessionId::new("r101-pinned");
-            let mut pre = load_live_session(&agent, &sid, "grok-other").await;
-            user_switch(&agent, &sid, "fuigo-build-old").await.expect("the user picks fuigo-build-old");
-            assert_eq!(pre.try_recv().ok(), Some(("fuigo-build-old".to_string(), false)), "the user's own switch");
-
-            agent.models_manager.refresh_if_new_etag("catalog-2".into()).await;
-            wait_until("the pinned session is blocked", || {
-                agent.session_registry.unavailable_model(&sid).is_some_and(|m| m.0.as_ref() == "fuigo-build-old")
-            })
-            .await;
-            assert!(pre.try_recv().is_err(), "a pinned model is never auto-switched: no automatic switch was tried");
-            assert_eq!(agent.resident_handle(&sid).unwrap().model_id.0.as_ref(), "fuigo-build-old");
-            let note = loop {
-                let note = tokio::time::timeout(std::time::Duration::from_secs(10), notes.recv())
-                    .await
-                    .expect("the client is told")
-                    .expect("gateway open");
-                if note.contains("no longer available") {
-                    break note;
-                }
-            };
-            assert!(note.contains("fuigo-build-old") && note.contains("choose a model"), "{note}");
-        })
-        .await;
+async fn a_model_missing_at_load_is_kept_and_blocks_the_prompt() {
+    for pinned in [false, true] {
+        a_model_missing_at_load_is_kept_and_blocks_the_prompt_case(pinned).await;
+    }
 }
 
-/// An automatic switch moves one session only. The process default (what new sessions and the picker
-/// start on) stays the model the user chose.
-#[tokio::test(flavor = "current_thread")]
-async fn r101_auto_switch_leaves_the_process_default_alone() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let (agent, _notes) = catalog_drop_agent(
-                dir.path(),
-                vec![
-                    vec!["grok-other", "fuigo-build-old", "fuigo-build-new"],
-                    vec!["grok-other", "fuigo-build-new"],
-                ],
-            );
-            agent.models_manager.refresh_if_new_etag("catalog-1".into()).await;
-            wait_until("the first catalog", || agent.models_manager.models().contains_key("fuigo-build-old")).await;
-            let sid = acp::SessionId::new("r101-default");
-            let mut pre = load_live_session(&agent, &sid, "fuigo-build-old").await;
-            // The user's pick, made after the load (a restore re-applies the session's own model).
-            agent.models_manager.set_current_model_id(acp::ModelId::new("grok-other"));
-
-            agent.models_manager.refresh_if_new_etag("catalog-2".into()).await;
-            let (to_model, auto) = tokio::time::timeout(std::time::Duration::from_secs(10), pre.recv())
-                .await
-                .expect("the drop switches the live session")
-                .expect("actor alive");
-            assert_eq!((to_model.as_str(), auto), ("fuigo-build-new", true));
-            wait_until("the session runs the fallback", || {
-                agent.resident_handle(&sid).is_some_and(|h| h.model_id.0.as_ref() == "fuigo-build-new")
-            })
-            .await;
-            tokio::task::yield_now().await;
-            assert_eq!(
-                agent.models_manager.current_model_id().0.as_ref(),
-                "grok-other",
-                "the automatic switch must not become the process default"
-            );
-        })
-        .await;
-}
-
-/// The user moves the session off the removed model while the automatic switch's PreModelSwitch hook
-/// runs. The stale automatic switch is dropped, and the session, now on a valid model, is neither blocked nor told
-/// its model is gone.
-#[tokio::test(flavor = "current_thread")]
-async fn r101_user_switch_during_the_auto_hook_neither_blocks_nor_notifies() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let (agent, mut notes) = catalog_drop_agent(
-                dir.path(),
-                vec![
-                    vec!["grok-other", "fuigo-build-old", "fuigo-build-new"],
-                    vec!["grok-other", "fuigo-build-new"],
-                ],
-            );
-            agent.models_manager.refresh_if_new_etag("catalog-1".into()).await;
-            wait_until("the first catalog", || agent.models_manager.models().contains_key("fuigo-build-old")).await;
-            let sid = acp::SessionId::new("r101-recheck");
-            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut handle = make_test_handle("fuigo-build-old", false, None);
-            handle.cmd_tx = cmd_tx;
-            handle.info = crate::session::info::Info { id: sid.clone(), cwd: "/tmp".to_string() };
-            agent.insert_resident(&sid, handle);
-            agent.ensure_catalog_drop_watcher();
-            // Automatic PreModelSwitch responders go to the test; a user's is answered at once.
-            let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
-            tokio::task::spawn_local(async move {
-                use crate::session::SessionCommand as C;
-                while let Some(command) = cmd_rx.recv().await {
-                    match command {
-                        C::GetActiveAgent { responds_to } => {
-                            let _ = responds_to.send(None);
-                        }
-                        C::PreModelSwitch { switch, responds_to } => {
-                            if matches!(switch.origin, crate::session::ModelSwitchOrigin::Auto) {
-                                let _ = held_tx.send(responds_to);
-                            } else {
-                                let _ = responds_to.send(Ok(()));
-                            }
-                        }
-                        C::SetSessionModel { sampling_config, responds_to, .. } => {
-                            let _ = responds_to.send(Ok(acp::ModelId::new(sampling_config.model.clone())));
-                        }
-                        _ => {}
-                    }
-                }
-            });
-            tokio::task::yield_now().await;
-
-            agent.models_manager.refresh_if_new_etag("catalog-2".into()).await;
-            let hook = tokio::time::timeout(std::time::Duration::from_secs(10), held.recv())
-                .await
-                .expect("the automatic switch fires its PreModelSwitch hook")
-                .expect("actor alive");
-            user_switch(&agent, &sid, "grok-other").await.expect("the user's switch lands while the hook runs");
-            let _ = hook.send(Ok(()));
-            for _ in 0..50 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            assert_eq!(agent.resident_handle(&sid).unwrap().model_id.0.as_ref(), "grok-other");
-            assert!(
-                agent.session_registry.unavailable_model(&sid).is_none(),
-                "a session on a valid model must not be blocked"
-            );
-            while let Ok(note) = notes.try_recv() {
-                assert!(!note.contains("no longer available"), "{note}");
-            }
-        })
-        .await;
-}
-
-/// The pin is read again after the automatic switch's PreModelSwitch hook. While the hook runs, the removed
-/// model comes back and the user picks it again (the same id, so the model-id recheck alone passes). The automatic
-/// switch is dropped, and the session, on a listed model again, is neither blocked nor told it is gone.
-#[tokio::test(flavor = "current_thread")]
-async fn r104_the_pin_is_rechecked_after_the_auto_hook() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let (agent, mut notes) = catalog_drop_agent(
-                dir.path(),
-                vec![
-                    vec!["grok-other", "fuigo-build-old", "fuigo-build-new"],
-                    vec!["grok-other", "fuigo-build-new"],
-                    vec!["grok-other", "fuigo-build-old", "fuigo-build-new"],
-                ],
-            );
-            agent.models_manager.refresh_if_new_etag("catalog-1".into()).await;
-            wait_until("the first catalog", || agent.models_manager.models().contains_key("fuigo-build-old")).await;
-            let sid = acp::SessionId::new("r104-repin");
-            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut handle = make_test_handle("fuigo-build-old", false, None);
-            handle.cmd_tx = cmd_tx;
-            handle.info = crate::session::info::Info { id: sid.clone(), cwd: "/tmp".to_string() };
-            agent.insert_resident(&sid, handle);
-            agent.ensure_catalog_drop_watcher();
-            let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
-            tokio::task::spawn_local(async move {
-                use crate::session::SessionCommand as C;
-                while let Some(command) = cmd_rx.recv().await {
-                    match command {
-                        C::GetActiveAgent { responds_to } => {
-                            let _ = responds_to.send(None);
-                        }
-                        C::PreModelSwitch { switch, responds_to } => {
-                            if matches!(switch.origin, crate::session::ModelSwitchOrigin::Auto) {
-                                let _ = held_tx.send(responds_to);
-                            } else {
-                                let _ = responds_to.send(Ok(()));
-                            }
-                        }
-                        C::SetSessionModel { sampling_config, responds_to, .. } => {
-                            let _ = responds_to.send(Ok(acp::ModelId::new(sampling_config.model.clone())));
-                        }
-                        _ => {}
-                    }
-                }
-            });
-            tokio::task::yield_now().await;
-
-            agent.models_manager.refresh_if_new_etag("catalog-2".into()).await;
-            let hook = tokio::time::timeout(std::time::Duration::from_secs(10), held.recv())
-                .await
-                .expect("the automatic switch fires its PreModelSwitch hook")
-                .expect("actor alive");
-            agent.models_manager.refresh_if_new_etag("catalog-3".into()).await;
-            wait_until("the model is back", || agent.models_manager.models().contains_key("fuigo-build-old")).await;
-            user_switch(&agent, &sid, "fuigo-build-old").await.expect("the user picks it again while the hook runs");
-            let _ = hook.send(Ok(()));
-            for _ in 0..50 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            assert_eq!(
-                agent.resident_handle(&sid).unwrap().model_id.0.as_ref(),
-                "fuigo-build-old",
-                "a model pinned while the hook ran is never auto-replaced"
-            );
-            assert!(agent.session_registry.unavailable_model(&sid).is_none(), "a listed model is not blocked");
-            while let Ok(note) = notes.try_recv() {
-                assert!(!note.contains("no longer available"), "{note}");
-            }
-        })
-        .await;
-}
-
-/// An automatic switch never rewrites the process key (in Leader mode, the key of the user's last pick);
-/// only a user switch does.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
-async fn r104_auto_switch_leaves_the_process_key_alone() {
-    let _keys = [
-        fuigo_test_support::EnvGuard::unset("FUIGO_API_KEY"),
-        fuigo_test_support::EnvGuard::unset("FUIGO_CODE_API_KEY"),
-    ];
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let (agent, _notes) = catalog_drop_agent(
-                dir.path(),
-                vec![
-                    vec!["grok-other", "fuigo-build-old", "fuigo-build-new"],
-                    vec!["grok-other", "fuigo-build-new"],
-                ],
-            );
-            agent.models_manager.refresh_if_new_etag("catalog-1".into()).await;
-            wait_until("the first catalog", || agent.models_manager.models().contains_key("fuigo-build-old")).await;
-            let sid = acp::SessionId::new("r104-key");
-            let mut pre = load_live_session(&agent, &sid, "fuigo-build-old").await;
-            agent.auth_manager.set_process_static_api_key(Some("r104-user-key-0123456789".to_owned()));
-
-            agent.models_manager.refresh_if_new_etag("catalog-2".into()).await;
-            let (to_model, auto) = tokio::time::timeout(std::time::Duration::from_secs(10), pre.recv())
-                .await
-                .expect("the drop switches the live session")
-                .expect("actor alive");
-            assert_eq!((to_model.as_str(), auto), ("fuigo-build-new", true));
-            wait_until("the session runs the fallback", || {
-                agent.resident_handle(&sid).is_some_and(|h| h.model_id.0.as_ref() == "fuigo-build-new")
-            })
-            .await;
-            for _ in 0..20 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            assert_eq!(
-                agent.auth_manager.static_api_key_for_export().as_deref(),
-                Some("r104-user-key-0123456789"),
-                "the automatic switch must not rewrite the process key"
-            );
-        })
-        .await;
-}
-
-/// Resuming a pinned session whose model left the catalog keeps the pin (never a silent fallback, never a
-/// cleared pin) and blocks the first prompt with the R-101 (1) notice.
-#[tokio::test(flavor = "current_thread")]
-async fn r109_a_pinned_model_missing_at_load_keeps_the_pin_and_blocks_the_prompt() {
+async fn a_model_missing_at_load_is_kept_and_blocks_the_prompt_case(pinned: bool) {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -11170,13 +11070,15 @@ async fn r109_a_pinned_model_missing_at_load_keeps_the_pin_and_blocks_the_prompt
             let mut pre = spawn_accepting_switch_actor(cmd_rx);
             let info = crate::session::info::Info { id: sid.clone(), cwd: "/tmp".to_string() };
             let mut summary = crate::session::persistence::Summary::new(&info, acp::ModelId::new("fuigo-build-old")).unwrap();
-            summary.model_pinned = true;
+            summary.model_pinned = pinned;
             summary.context_window = std::num::NonZeroU64::new(512_000);
+            summary.reasoning_effort = Some(fuigo_sampling_types::ReasoningEffort::High);
             agent.restore_persisted_model(&sid, &summary, None).await;
+            assert_eq!(agent.resident_handle(&sid).unwrap().reasoning_effort, summary.reasoning_effort, "kept for when the model is back");
             let stored = agent.resident_handle(&sid).unwrap().context_window_selection.load(std::sync::atomic::Ordering::Relaxed);
             assert_eq!(stored, 512_000, "R-114 (6): the saved window selection is kept while the model is missing");
 
-            assert!(agent.session_model_pinned(&sid), "the load keeps the user's pin");
+            assert_eq!(agent.session_model_pinned(&sid), pinned, "the load keeps the user's pin");
             assert!(pre.try_recv().is_err(), "no silent fallback switch");
             assert_eq!(agent.resident_handle(&sid).unwrap().model_id.0.as_ref(), "fuigo-build-old");
             assert_eq!(agent.session_registry.unavailable_model(&sid).map(|m| m.0.to_string()), Some("fuigo-build-old".to_string()));
@@ -11202,13 +11104,19 @@ async fn r109_a_pinned_model_missing_at_load_keeps_the_pin_and_blocks_the_prompt
                 }
             };
             assert!(note.contains("choose a model"), "{note}");
-            assert!(agent.session_model_pinned(&sid), "the pin survives the blocked prompt");
+            assert_eq!(agent.session_model_pinned(&sid), pinned, "the pin survives the blocked prompt");
         })
         .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn failed_pinned_restore_keeps_the_block_on_retry() {
+async fn failed_restore_keeps_the_block_on_retry() {
+    for pinned in [false, true] {
+        failed_restore_keeps_the_block_on_retry_case(pinned).await;
+    }
+}
+
+async fn failed_restore_keeps_the_block_on_retry_case(pinned: bool) {
     tokio::task::LocalSet::new().run_until(async {
         let dir = tempfile::tempdir().unwrap();
         let (agent, _notes) = catalog_drop_agent(dir.path(), vec![vec!["requested", "default"]]);
@@ -11220,8 +11128,9 @@ async fn failed_pinned_restore_keeps_the_block_on_retry() {
         handle.cmd_tx = tx;
         handle.info.id = sid.clone();
         let mut saved = crate::session::persistence::Summary::new(&handle.info, acp::ModelId::new("requested")).unwrap();
-        saved.model_pinned = true;
+        saved.model_pinned = pinned;
         agent.insert_resident(&sid, handle);
+        agent.set_stands_in(&sid, true);
         let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
         let count = attempts.clone();
         tokio::task::spawn_local(async move {
@@ -11244,8 +11153,273 @@ async fn failed_pinned_restore_keeps_the_block_on_retry() {
         let error = acp::Agent::prompt(&agent, prompt).await.expect_err("retry failed");
         assert_eq!(error.data.unwrap()["message"], "restore failed");
         assert_eq!(attempts.get(), 2);
-        assert!(agent.session_model_pinned(&sid));
+        assert_eq!(agent.session_model_pinned(&sid), pinned);
         assert_eq!(agent.session_registry.unavailable_model(&sid), Some(saved.current_model_id));
+    }).await;
+}
+
+/// A second client attaches. A blocked session stays blocked while the list is missing, and one the user moved to another
+/// model after the attach read the file stays there.
+#[tokio::test(flavor = "current_thread")]
+async fn an_attach_neither_unblocks_a_session_nor_undoes_a_pick() {
+    tokio::task::LocalSet::new().run_until(async {
+        for blocked in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (agent, _notes) = catalog_drop_agent(dir.path(), vec![vec!["other"]]);
+            if blocked {
+                agent.auth_manager.hot_swap(crate::auth::FuigoAuth::test_default());
+                assert!(agent.models_manager.model_lists_incomplete("saved"), "precondition: no list yet");
+            } else {
+                agent.models_manager.refresh_if_new_etag("catalog".into()).await;
+                wait_until("catalog", || agent.models_manager.names_model("other")).await;
+            }
+            let sid = acp::SessionId::new("attach");
+            let mut handle = make_test_handle(if blocked { "saved" } else { "other" }, false, None);
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            handle.cmd_tx = tx;
+            handle.info.id = sid.clone();
+            let saved = crate::session::persistence::Summary::new(&handle.info, acp::ModelId::new("saved")).unwrap();
+            agent.insert_resident(&sid, handle);
+            let _pre = spawn_accepting_switch_actor(rx);
+            if blocked {
+                agent.set_stands_in(&sid, true);
+                agent.session_registry.set_unavailable_model(&sid, acp::ModelId::new("saved"));
+            }
+            agent.restore_persisted_model(&sid, &saved, None).await;
+            assert_eq!(agent.session_registry.unavailable_model(&sid).is_some(), blocked);
+            assert_eq!(agent.resident_handle(&sid).unwrap().model_id.0.as_ref(), if blocked { "saved" } else { "other" });
+        }
+    }).await;
+}
+
+/// A session opened under a model's own name is still on the model saved under its catalog key.
+#[tokio::test]
+async fn a_bare_model_name_is_not_another_model() {
+    use crate::agent::config::{EndpointsConfig, ModelEntry};
+    let agent = build_minimal_agent_for_tests();
+    for (key, model) in [("gateway/bare", "bare"), ("other", "other")] {
+        agent.models_manager.insert_test_entry(key, ModelEntry::fallback(model, &EndpointsConfig::default()));
+    }
+    let sid = acp::SessionId::new("bare-name");
+    let mut handle = make_test_handle("bare", false, None);
+    handle.info.id = sid.clone();
+    agent.insert_resident(&sid, handle);
+    assert!(!agent.left_saved_model(&sid, &acp::ModelId::new("gateway/bare")));
+    agent.block_session_model(&sid, &acp::ModelId::new("gateway/bare"));
+    assert!(!crate::session::quiesce::awaits_own_model(&sid.0), "a second client attaches");
+    agent.set_stands_in(&sid, false);
+    agent.block_session_model(&sid, &acp::ModelId::new("bare-high"));
+    assert!(!crate::session::quiesce::awaits_own_model(&sid.0), "saved under an effort's own id");
+    agent.block_session_model(&sid, &acp::ModelId::new("other"));
+    assert!(crate::session::quiesce::awaits_own_model(&sid.0), "a stand-in is held");
+    agent.set_stands_in(&sid, false);
+    assert!(agent.left_saved_model(&sid, &acp::ModelId::new("other")));
+}
+
+/// A restore that waited while the user chose another model does not put the saved one back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restore_behind_a_users_pick_is_refused() {
+    tokio::task::LocalSet::new().run_until(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, _notes) = catalog_drop_agent(dir.path(), vec![vec!["saved", "picked"]]);
+        let agent = std::rc::Rc::new(agent);
+        agent.models_manager.refresh_if_new_etag("catalog".into()).await;
+        wait_until("catalog", || agent.models_manager.names_model("saved")).await;
+        let sid = acp::SessionId::new("late-restore");
+        let mut handle = make_test_handle("default", false, None);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        handle.cmd_tx = tx;
+        handle.info.id = sid.clone();
+        let saved = crate::session::persistence::Summary::new(&handle.info, acp::ModelId::new("saved")).unwrap();
+        agent.insert_resident(&sid, handle);
+        agent.set_stands_in(&sid, true);
+        let _pre = spawn_accepting_switch_actor(rx);
+        let lock = agent.config_mutation_lock(&sid).lock_owned().await;
+        let restore = tokio::task::spawn_local({
+            let (agent, sid) = (agent.clone(), sid.clone());
+            async move { agent.restore_persisted_model(&sid, &saved, None).await.is_some() }
+        });
+        wait_until("the restore to wait", || agent.session_registry.unavailable_model(&sid).is_some()).await;
+        // What a landed pick leaves behind.
+        agent.with_resident_mut(&sid, |handle| handle.model_id = acp::ModelId::new("picked"));
+        agent.model_selected(&sid, &acp::ModelId::new("picked"));
+        drop(lock);
+        restore.await.unwrap();
+        assert_eq!(agent.resident_handle(&sid).unwrap().model_id.0.as_ref(), "picked");
+    }).await;
+}
+
+/// Connecting also sends a session its skills, commands and notices, at any time; these tests follow the switch only.
+fn is_switch_command(command: &crate::session::SessionCommand) -> bool {
+    use crate::session::SessionCommand as C;
+    matches!(command, C::GetActiveAgent { .. } | C::PreModelSwitch { .. } | C::SetSessionModel { .. } | C::Cancel(_))
+}
+
+async fn next_switch_command(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::session::SessionCommand>,
+) -> Option<crate::session::SessionCommand> {
+    loop {
+        let command = rx.recv().await?;
+        if is_switch_command(&command) {
+            return Some(command);
+        }
+    }
+}
+
+fn no_switch_command(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::session::SessionCommand>) -> bool {
+    std::iter::from_fn(|| rx.try_recv().ok()).all(|command| !is_switch_command(&command))
+}
+
+fn switch_summary_initialize(capability: Option<serde_json::Value>) -> acp::InitializeRequest {
+    let mut meta = acp::Meta::new();
+    if let Some(capability) = capability {
+        meta.insert("fuigo/modelSwitchSummary".to_string(), capability);
+    }
+    acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+        .client_capabilities(acp::ClientCapabilities::new().meta(meta))
+}
+
+#[tokio::test]
+async fn plain_stop_during_the_model_hook_requires_boolean_opt_in() {
+    use crate::agent::credential_scrub::ScrubSentCredentials;
+    use crate::session::SessionCommand as C;
+    use acp::Agent as _;
+    use serde_json::json;
+
+    tokio::task::LocalSet::new().run_until(async {
+        for (capability, opted_in) in [(Some(json!(true)), true), (Some(json!(false)), false),
+            (Some(json!("true")), false), (None, false)]
+        {
+            let (agent, sid, mut rx) = switch_hooks_agent("model-stop", "test-model", None);
+            let agent = ScrubSentCredentials::new(agent);
+            agent.initialize(switch_summary_initialize(capability)).await.unwrap();
+            let set = agent.set_session_model(set_model_request(&sid, "claude-opus"));
+            let actor = async {
+                let Some(C::GetActiveAgent { responds_to }) = next_switch_command(&mut rx).await else {
+                    panic!("expected harness compatibility check");
+                };
+                responds_to.send(None).unwrap();
+                let Some(C::PreModelSwitch { responds_to, .. }) = next_switch_command(&mut rx).await else {
+                    panic!("expected model hook");
+                };
+                agent.cancel(acp::CancelNotification::new(sid.clone())).await.unwrap();
+                if opted_in {
+                    let mut hook = responds_to;
+                    hook.closed().await;
+                    assert!(no_switch_command(&mut rx), "Stop should end the switch without stopping a prompt");
+                } else {
+                    assert!(matches!(next_switch_command(&mut rx).await, Some(C::Cancel(_))));
+                    responds_to.send(Ok(())).unwrap();
+                    let Some(C::SetSessionModel { sampling_config, responds_to, .. }) = next_switch_command(&mut rx).await else {
+                        panic!("expected model installation");
+                    };
+                    responds_to.send(Ok(acp::ModelId::new(sampling_config.model))).unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(set, actor)
+            }).await.expect("Stop and model choice should settle");
+            if opted_in {
+                let error = result.expect_err("the held choice was cancelled");
+                assert_eq!(error.code, acp::Error::request_cancelled().code);
+                assert_eq!(error.data.unwrap()["code"], "model_switch_summary");
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        }
+    }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn model_choice_spends_one_deadline_across_compatibility_and_hook_waits() {
+    use crate::agent::credential_scrub::ScrubSentCredentials;
+    use crate::session::SessionCommand as C;
+    use acp::Agent as _;
+    use std::time::Duration;
+
+    tokio::task::LocalSet::new().run_until(async {
+        let (agent, sid, mut rx) = switch_hooks_agent("model-deadline", "test-model", None);
+        let agent = ScrubSentCredentials::new(agent);
+        agent.initialize(switch_summary_initialize(Some(serde_json::json!(true)))).await.unwrap();
+        let set = agent.set_session_model(set_model_request(&sid, "claude-opus"));
+        let actor = async {
+            let Some(C::GetActiveAgent { responds_to }) = next_switch_command(&mut rx).await else {
+                panic!("expected harness compatibility check");
+            };
+            tokio::time::advance(Duration::from_secs(200)).await;
+            responds_to.send(None).unwrap();
+            let Some(C::PreModelSwitch { mut responds_to, .. }) = next_switch_command(&mut rx).await else {
+                panic!("expected model hook");
+            };
+            tokio::time::advance(Duration::from_secs(99)).await;
+            assert!(!responds_to.is_closed());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            responds_to.closed().await;
+            assert!(no_switch_command(&mut rx), "an expired switch must not install a model");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(301), async {
+            tokio::join!(set, actor)
+        }).await.expect("the first deadline should end the wait");
+        let error = result.expect_err("the held choice expired");
+        assert_eq!(error.code, acp::Error::internal_error().code);
+        assert!(error.message.contains("timed out after five minutes"));
+    }).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn another_connection_cannot_stop_a_choice_and_owner_eof_ends_it() {
+    // `initialize` checks a key it finds here over the network.
+    let _keys = ["FUIGO_API_KEY", "FUIGO_CODE_API_KEY", "FLUX_API_KEY"].map(fuigo_test_support::EnvGuard::unset);
+    use crate::agent::credential_scrub::{ScrubSentCredentials, agent_side_connection, write_client_line};
+    use crate::session::SessionCommand as C;
+    use acp::Agent as _;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+    tokio::task::LocalSet::new().run_until(async {
+        let scenario = async {
+            let (agent, sid, mut rx) = switch_hooks_agent("model-disconnect", "test-model", None);
+            let agent = std::rc::Rc::new(agent);
+            let other = ScrubSentCredentials::new(agent.clone());
+            other.initialize(switch_summary_initialize(Some(json!(true)))).await.unwrap();
+            let (client, transport) = tokio::io::duplex(1 << 16);
+            let (incoming, outgoing) = tokio::io::split(transport);
+            let (_connection, io) = agent_side_connection(agent, outgoing.compat_write(), incoming.compat());
+            tokio::task::spawn_local(io);
+            let (reader, mut writer) = tokio::io::split(client);
+            let mut replies = BufReader::new(reader).lines();
+            let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": 1, "clientCapabilities": {"_meta": {"fuigo/modelSwitchSummary": true}}
+            }});
+            write_client_line(&mut writer, &init.to_string()).await.unwrap();
+            loop {
+                let frame: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+                if frame["id"] == 1 {
+                    assert!(frame["result"].is_object(), "{frame}");
+                    break;
+                }
+            }
+            let set = json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_model",
+                "params": {"sessionId": sid.0.as_ref(), "modelId": "claude-opus"}});
+            write_client_line(&mut writer, &set.to_string()).await.unwrap();
+            let Some(C::GetActiveAgent { responds_to }) = next_switch_command(&mut rx).await else {
+                panic!("expected harness compatibility check");
+            };
+            responds_to.send(None).unwrap();
+            let Some(C::PreModelSwitch { mut responds_to, .. }) = next_switch_command(&mut rx).await else {
+                panic!("expected model hook");
+            };
+            other.cancel(acp::CancelNotification::new(sid.clone())).await.unwrap();
+            assert!(matches!(next_switch_command(&mut rx).await, Some(C::Cancel(_))));
+            assert!(!responds_to.is_closed());
+            writer.shutdown().await.unwrap();
+            responds_to.closed().await;
+            assert!(no_switch_command(&mut rx), "a disconnected choice must not install a model");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), scenario)
+            .await.expect("the disconnected choice should settle");
     }).await;
 }
 
@@ -11266,7 +11440,7 @@ async fn a_pick_replaced_during_its_hook_never_lands() {
                 C::GetActiveAgent { responds_to } => {
                     let _ = responds_to.send(None);
                 }
-                C::PreModelSwitch { switch, responds_to } if switch.to_model == "claude-opus" => {
+                C::PreModelSwitch { switch, responds_to, .. } if switch.to_model == "claude-opus" => {
                     let _ = slow_hook.take().expect("one slow hook").send(responds_to);
                 }
                 C::PreModelSwitch { responds_to, .. } => {
@@ -11314,7 +11488,7 @@ async fn a_pick_replaced_during_the_switch_is_not_the_default() {
                     let _ = responds_to.send(Ok(()));
                 }
                 C::SetSessionModel { sampling_config, responds_to, .. } => {
-                    agent.register_model_pick(&sid, &acp::ModelId::new("gpt-5"), None, true);
+                    agent.register_model_pick(&sid, &acp::ModelId::new("gpt-5"), None, true, None);
                     let _ = responds_to.send(Ok(acp::ModelId::new(sampling_config.model.clone())));
                 }
                 C::PostModelSwitch { .. } => return rx,
@@ -11456,7 +11630,7 @@ async fn f7_registers_a_client_pick_and_runs_hooks_even_when_pinned() {
         while let Some(command) = rx.recv().await {
             match command {
                 C::GetActiveAgent { responds_to } => { let _ = responds_to.send(None); }
-                C::PreModelSwitch { switch, responds_to } => {
+                C::PreModelSwitch { switch, responds_to, .. } => {
                     assert!(matches!(switch.origin, ModelSwitchOrigin::Client { .. }));
                     assert_eq!(agent.pending_model(&sid), Some(request.model_id.clone()));
                     assert_eq!(switch.to_model, "alternate");

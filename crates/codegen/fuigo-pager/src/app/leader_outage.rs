@@ -14,6 +14,10 @@ use super::app_view::AppView;
 /// window, the one a user retrying right after `fuigo leader kill` hits, unguarded.
 pub(crate) fn on_leader_reconnecting(app: &mut AppView, attempt: u32) {
     app.reconnect_pending = true;
+    if app.screen_mode.is_reader() && attempt == 1 {
+        super::reader::invalidate(app);
+        app.show_toast("Connection lost. Outcome unknown.");
+    }
     // P125: the leader's relay refusal may change while disconnected; it re-sends its current one
     // when this client registers again.
     app.clear_relay_refusal();

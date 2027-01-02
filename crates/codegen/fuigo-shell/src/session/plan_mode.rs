@@ -6,6 +6,9 @@
 //! The `SessionActor` owns one `PlanModeTracker` (behind a `Mutex`).
 //! It calls the tracker's methods at the appropriate points (`handle_session_mode`, `handle_prompt`, `handle_completion`, `run_compact`).
 use std::path::{Path, PathBuf};
+
+pub(crate) const PLAN_MARKDOWN_FILE: &str = "plan.md";
+
 /// Lives alongside `session_yolo_mode` and `active_agent_type`: it is session-scoped mutable state, not part of AgentDefinition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PlanModeState {
@@ -92,7 +95,7 @@ impl PlanModeTracker {
             awaiting_plan_approval: false,
             pending_activation: None,
             browser_use: false,
-            plan_file_path: session_dir.join("plan.md"),
+            plan_file_path: session_dir.join(PLAN_MARKDOWN_FILE),
         }
     }
     /// `session_dir` is used to recompute `plan_file_path`.
@@ -117,7 +120,7 @@ impl PlanModeTracker {
             awaiting_plan_approval: snapshot.awaiting_plan_approval,
             pending_activation: None,
             browser_use: false,
-            plan_file_path: session_dir.join("plan.md"),
+            plan_file_path: session_dir.join(PLAN_MARKDOWN_FILE),
         }
     }
     /// Whether browser mode is on (in memory only; see the field).

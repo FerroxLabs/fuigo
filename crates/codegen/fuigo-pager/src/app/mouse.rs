@@ -533,14 +533,7 @@ impl AgentView {
                                     (self.session.session_id.as_ref(), row)
                                     && let Some(server_id) = row.server_id
                                 {
-                                    self.shared_queue.retain(|e| e.id != server_id);
-                                    if self.visible_queue_is_empty() {
-                                        self.hide_queue_pane();
-                                    }
-                                    return InputOutcome::Action(Action::QueueRemoveShared {
-                                        id: server_id,
-                                        expected_version: row.version,
-                                    });
+                                    return self.remove_shared_queue_row(server_id, row.version);
                                 }
                                 return InputOutcome::Changed;
                             }
@@ -551,10 +544,8 @@ impl AgentView {
                             }
                             return InputOutcome::Changed;
                         }
-                        if let Some(id) = self.queue.send_now_click(mouse.column, mouse.row)
-                            && let InputOutcome::Action(action) = self.force_interject_queue_row(id)
-                        {
-                            return InputOutcome::Action(action);
+                        if let Some(id) = self.queue.send_now_click(mouse.column, mouse.row) {
+                            return self.force_interject_queue_row(id);
                         }
                         if let Some(id) = self.queue.edit_click(mouse.column, mouse.row)
                             && (!matches!(self.prompt_mode, PromptMode::EditingQueued { .. })
@@ -1412,6 +1403,79 @@ mod tests {
         click_queue_button(agent, selected_id, |a, c, r| a.queue.edit_click(c, r))
     }
     #[test]
+    fn mouse_interject_uses_live_row() {
+        let mut agent = make_running_agent();
+        let ids = agent.queue.entry_ids();
+        click_edit(&mut agent, ids[0]);
+        agent.prompt.set_text("edited shared question");
+        assert!(matches!(click_send_now(&mut agent, ids[0]),
+            InputOutcome::Action(Action::QueueInterjectShared { id, expected_version: 2, new_text: Some(text) })
+                if id == "p1" && text.text == "edited shared question"));
+
+        click_edit(&mut agent, ids[1]);
+        agent.prompt.set_text("edited local question ");
+        agent.prompt.set_cursor(agent.prompt.text().len());
+        agent
+            .prompt
+            .insert_image(crate::app::agent_view::test_fixtures::test_pasted_image())
+            .unwrap();
+        let identity = agent.prompt.images[0].preview.identity();
+        agent.park_shared_send_now("p1".into(), None, None);
+        assert!(matches!(
+            click_send_now(&mut agent, ids[0]),
+            InputOutcome::Changed
+        ));
+        assert_eq!(agent.editing_queue_row_id(), Some(ids[1]));
+        assert!(matches!(
+            click_send_now(&mut agent, ids[1]),
+            InputOutcome::Changed
+        ));
+        let row = agent.session.pending_prompts.front().unwrap();
+        assert!(row.text.text.starts_with("edited local question"));
+        assert_eq!(row.images[0].preview.identity(), identity);
+        assert!(matches!(agent.send_now_awaiting_confirm.front(),
+            Some(crate::app::agent_view::PendingSendNow::Shared { id, .. }) if id == "p1"));
+        assert!(matches!(agent.send_now_awaiting_confirm.back(),
+            Some(crate::app::agent_view::PendingSendNow::Local(id)) if *id == ids[1]));
+
+        let mut stopped = make_running_agent();
+        let row = stopped.queue.entry_ids()[0];
+        stopped.session.state = AgentState::Idle;
+        stopped.server_queue_stopped = Some(false);
+        click_edit(&mut stopped, row);
+        stopped.prompt.set_text("edited stopped question");
+        assert!(matches!(stopped.force_interject_queue_row(row),
+            InputOutcome::Action(Action::QueueInterjectShared { new_text: Some(text), .. })
+                if text.text == "edited stopped question"));
+    }
+
+    #[test]
+    fn mouse_send_now_keeps_a_provider_key_in_the_open_edit() {
+        let mut agent = make_running_agent();
+        let row = agent.queue.entry_ids()[0];
+        click_edit(&mut agent, row);
+        let draft = "/provider gateway https://gateway.example/v1 mock-value";
+        agent.prompt.set_text(draft);
+
+        assert!(matches!(
+            click_send_now(&mut agent, row),
+            InputOutcome::Changed
+        ));
+        assert_eq!(agent.editing_queue_row_id(), Some(row));
+        assert_eq!(agent.prompt.text(), draft);
+        assert!(
+            agent
+                .toast
+                .as_ref()
+                .is_some_and(|(msg, _)| msg.contains("that looks like a key"))
+        );
+
+        agent.prompt.set_text("/btw why");
+        assert!(matches!(click_send_now(&mut agent, row),
+            InputOutcome::Action(Action::RunEditedQueuedCommand { text, .. }) if text == "/btw why"));
+    }
+
+    #[test]
     fn mouse_send_now_tracks_automatic_wake_cancellation() {
         let mut active = running_agent_local_only();
         active.session.state = AgentState::Idle;
@@ -1491,10 +1555,10 @@ mod tests {
         assert!(!agent.queue.overlay.focused);
         assert_eq!(agent.active_pane, AgentPane::Scrollback);
     }
-    /// Send-now `[Interject]` on the lone local row while it is being dirty-edited: the removal must discard the edit via the canonical helper.
+    /// Send-now `[Interject]` on the lone local row while it is being dirty-edited: it sends the edited text and leaves edit mode via the canonical helper.
     /// The old inline removal stranded `EditingQueued` and left an invisible modal active.
     #[test]
-    fn mouse_send_now_edited_lone_local_row_discards_edit_without_orphaned_modal() {
+    fn mouse_send_now_edited_lone_local_row_sends_edit_without_orphaned_modal() {
         let mut agent = running_agent_local_only();
         let ids = agent.queue.entry_ids();
         agent.stashed_prompt = Some(crate::views::prompt_widget::StashedPrompt {
@@ -1516,7 +1580,7 @@ mod tests {
         let outcome = click_send_now(&mut agent, ids[0]);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text.text, "local one")
+                assert_eq!(text.text, "local one EDITED")
             }
             other => panic!("expected SendPromptNow action, got {other:?}"),
         }

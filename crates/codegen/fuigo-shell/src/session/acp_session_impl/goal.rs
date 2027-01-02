@@ -142,7 +142,9 @@ impl SessionActor {
                 active_model.clone(),
                 &session_id,
             );
-            let response = match client.conversation_collect(request).await {
+            let (response, veto) =
+                fuigo_sampler::with_retry_veto(client.conversation_collect(request)).await;
+            let response = match response {
                 Ok(response) => response,
                 Err(error) => {
                     let _ = self
@@ -150,6 +152,9 @@ impl SessionActor {
                         .mark_usage_incomplete(true, true)
                         .await;
                     last_error = format!("goal evaluator request failed: {error}");
+                    if veto || error.forbids_resubmit() {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -159,11 +164,17 @@ impl SessionActor {
                     .mark_usage_incomplete(true, true)
                     .await;
                 last_error = "goal evaluator response omitted usage accounting".to_string();
+                if veto {
+                    break;
+                }
                 continue;
             }
             match parse_goal_evaluator_verdict(&response.assistant_text()) {
                 Ok(verdict) => return Ok(verdict),
                 Err(error) => last_error = error.to_string(),
+            }
+            if veto {
+                break;
             }
         }
         // P70b display sink: the evaluator's error goes into the goal history, the pause message, `goal/state.json`
@@ -2400,6 +2411,42 @@ mod role_capability_tests {
         assert!(RoleCapability::Strategist.is_satisfied(&summary(true, true, true)));
         assert!(!RoleCapability::Strategist.is_satisfied(&summary(true, true, false)));
         assert!(!RoleCapability::Strategist.is_satisfied(&summary(true, false, true)));
+    }
+}
+
+#[cfg(test)]
+mod evaluator_retry_tests {
+    use super::*;
+    use crate::session::acp_session::rate_limit_backoff_tests::{SessionKind, actor_under_test};
+    use crate::session::goal_tracker::{GoalStatus, GoalTracker, make_base_orchestration};
+    use fuigo_test_support::{
+        MockInferenceServer, ScriptedResponse, sse::responses_api_script_exact,
+    };
+
+    #[tokio::test]
+    async fn evaluator_keeps_the_veto_when_output_is_invalid() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let server = MockInferenceServer::start().await.unwrap();
+                let mut invalid =
+                    ScriptedResponse::sse(responses_api_script_exact("invalid JSON", "test"));
+                invalid
+                    .headers
+                    .push(("x-should-retry".into(), "false".into()));
+                server.enqueue_response("/v1/responses", invalid);
+                server.set_response(r#"{"decision":"continue","evidence":"More work remains","next_step":"Continue","blocker_key":""}"#);
+
+                let (actor, _) =
+                    actor_under_test(&server, SessionKind::Main, Default::default(), false).await;
+                let dir = tempfile::tempdir().unwrap();
+                let mut goal = make_base_orchestration();
+                goal.status = GoalStatus::Complete;
+                *actor.goal_tracker.lock() = GoalTracker::from_snapshot(dir.path().into(), goal);
+
+                assert!(actor.evaluate_goal_round().await.is_err());
+                assert_eq!(server.request_count_for("/v1/responses"), 1);
+            })
+            .await;
     }
 }
 

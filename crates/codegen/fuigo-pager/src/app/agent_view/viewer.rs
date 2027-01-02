@@ -230,11 +230,19 @@ impl AgentView {
 
         // Caps Lock sends `A` for `a`, so both cases of a key do the same.
         if in_plan_approval && (key!('a').matches(key) || key!('A').matches(key)) {
-            return self.approve_plan();
+            return if self.decision_ready() {
+                self.approve_plan()
+            } else {
+                InputOutcome::Changed
+            };
         }
         // Not `n`: that is the next match of a `/` search in the preview.
         if in_plan_approval && (key!('t').matches(key) || key!('T').matches(key)) {
-            return InputOutcome::Action(crate::app::actions::Action::ImplementPlanInNewTab);
+            return if self.decision_ready() {
+                InputOutcome::Action(crate::app::actions::Action::ImplementPlanInNewTab)
+            } else {
+                InputOutcome::Changed
+            };
         }
 
         // s: switch to prompt so the user can type an overall revision message before submitting
@@ -247,7 +255,11 @@ impl AgentView {
         }
 
         if in_plan_approval && key!('q').matches(key) {
-            return self.abandon_plan();
+            return if self.decision_ready() {
+                self.abandon_plan()
+            } else {
+                InputOutcome::Changed
+            };
         }
 
         if !in_plan_approval

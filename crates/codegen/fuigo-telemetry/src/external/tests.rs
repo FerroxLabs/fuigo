@@ -260,7 +260,7 @@ fn client_identifier_allowlist_is_pinned() {
 
 #[test]
 fn screen_mode_allowlist_is_pinned() {
-    let expected: &[&str] = &["fullscreen", "inline", "minimal", "headless"];
+    let expected: &[&str] = &["fullscreen", "inline", "minimal", "headless", "reader"];
     assert_eq!(schema::KNOWN_SCREEN_MODES, expected);
     assert_eq!(schema::sanitize_screen_mode("minimal"), "minimal");
     assert_eq!(

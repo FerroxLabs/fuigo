@@ -258,14 +258,21 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
                             .prompt_id
                             .as_deref()
                             .is_some_and(|p| p.starts_with("peer-message-"));
-                    let stashed_adoption_pid = app
-                        .pending_running_adoptions
-                        .get(&id)
-                        .map(|p| p.prompt_id.clone());
                     let agent = app
                         .agents
                         .get_mut(&id)
                         .expect("find_session_match returned an existing AgentId");
+
+                    let stashed_adoption = !agent.session.loading_replay
+                        && meta.prompt_id.as_deref().is_some_and(|pid| {
+                            app.pending_running_adoptions
+                                .get(&id)
+                                .is_some_and(|pending| {
+                                    pending
+                                        .iter()
+                                        .any(|p| p.prompt_id == pid && p.matches_view(agent))
+                                })
+                        });
 
                     let dedup_drop = !meta.is_replay
                         && meta.event_seq.is_some_and(|seq| {
@@ -293,6 +300,7 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
                         && let Some(notif_pid) = meta.prompt_id.as_deref()
                         && agent.session.current_prompt_id.as_deref() != Some(notif_pid)
                         && !is_server_initiated_prompt(notif_pid)
+                        && !stashed_adoption
                     {
                         agent.attached_as_viewer = !agent.is_self_originated_prompt(notif_pid);
                     }
@@ -337,8 +345,7 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
                     } else if !meta.is_replay
                         && let Some(notif_pid) = meta.prompt_id.as_ref()
                         && agent.session.current_prompt_id.as_ref() != Some(notif_pid)
-                        && !agent.attached_as_viewer
-                        && stashed_adoption_pid.as_deref() == Some(notif_pid.as_str())
+                        && stashed_adoption
                     {
                         if agent.pending_adoption_updates.len()
                             < super::agent_view::MAX_PENDING_ADOPTION_UPDATES
@@ -872,9 +879,8 @@ fn handle_interjection(notif: &acp::ExtNotification, app: &mut AppView) -> bool 
         if agent.is_self_originated_prompt(iid) {
             agent.pending_prompt_payloads.remove(iid);
         }
-        if agent.is_self_originated_prompt(iid)
-            && let Some((entry_id, _)) = agent.send_now_painted_blocks.remove(iid)
-        {
+        // Only this window paints into the map, also for a row another window queued
+        if let Some((entry_id, _)) = agent.send_now_painted_blocks.remove(iid) {
             agent.send_now_echo_pending.remove(iid);
             agent.clear_send_now_expectation();
             if let Some(index) = agent.scrollback.index_of_id(entry_id)

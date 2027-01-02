@@ -119,6 +119,9 @@ impl AppView {
     }
 
     pub(crate) fn status_line_tick_demand_at(&self, now: Instant) -> TickDemand {
+        if self.screen_mode.is_reader() {
+            return TickDemand::None;
+        }
         let source = self.active_view.agent_id();
         status_line_tick_demand(TickInputs {
             // `reserves_a_row`, not `resolve`: a row whose config could not be read still takes space, and the tick paints the problem into it
@@ -178,6 +181,9 @@ impl AppView {
     }
 
     fn status_line_work(&self, now: Instant) -> Option<StatusLineWork> {
+        if self.screen_mode.is_reader() {
+            return None;
+        }
         let config = self.status_line_config();
         let Some(resolved) = config.resolve() else {
             // Not throttled, so a config with no visible effect is named on the first tick

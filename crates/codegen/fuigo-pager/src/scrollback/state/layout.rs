@@ -175,7 +175,7 @@ impl ScrollbackState {
     ///
     /// Returns false if the cache is missing or the index is out of bounds
     /// (conservative: treat uncached entries as visible).
-    pub(super) fn is_entry_hidden(&self, idx: usize) -> bool {
+    pub(crate) fn is_entry_hidden(&self, idx: usize) -> bool {
         self.layout_cache
             .as_ref()
             .and_then(|c| c.entries.get(idx))

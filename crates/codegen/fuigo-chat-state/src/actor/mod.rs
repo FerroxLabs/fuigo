@@ -164,34 +164,24 @@ impl ChatStateActor {
                 commit,
                 reply,
             } => {
+                use crate::commands::CompactionCommitError;
                 let result = if epoch != self.compaction_epoch {
-                    Err(std::io::Error::other(
+                    Err(CompactionCommitError::NotCommitted(std::io::Error::other(
                         crate::commands::StaleCompactionCandidate,
-                    ))
+                    )))
                 } else if cancel.is_cancelled() {
-                    Err(std::io::Error::other(
+                    Err(CompactionCommitError::NotCommitted(std::io::Error::other(
                         "stale or cancelled compaction candidate",
-                    ))
+                    )))
                 } else {
-                    // Hold serialization through disk acknowledgement. Commands
-                    // arriving during I/O apply afterwards to the new projection.
-                    match commit.await {
-                        Ok(()) => {
-                            self.state.last_compaction_prompt_index = Some(self.state.prompt_index);
-                            self.replace_conversation(items, true);
-                            self.compaction_epoch = self.compaction_epoch.wrapping_add(1);
-                            Ok(())
-                        }
-                        Err(crate::commands::CompactionCommitError::Committed(error)) => {
-                            self.state.last_compaction_prompt_index = Some(self.state.prompt_index);
-                            self.replace_conversation(items, true);
-                            self.compaction_epoch = self.compaction_epoch.wrapping_add(1);
-                            Err(error)
-                        }
-                        Err(crate::commands::CompactionCommitError::NotCommitted(error)) => {
-                            Err(error)
-                        }
+                    // Hold serialization through disk acknowledgement. Later commands apply to the new projection.
+                    let result = commit.await;
+                    if matches!(&result, Ok(()) | Err(CompactionCommitError::Committed(_))) {
+                        self.state.last_compaction_prompt_index = Some(self.state.prompt_index);
+                        self.replace_conversation(items, true);
+                        self.compaction_epoch = self.compaction_epoch.wrapping_add(1);
                     }
+                    result
                 };
                 let _ = reply.send(result);
             }
@@ -276,13 +266,8 @@ impl ChatStateActor {
             ChatStateCommand::RecordLastAttemptUsage { usage } => {
                 self.state.last_attempt_usage = usage;
             }
-            ChatStateCommand::RecordModelCallUsage {
-                model_id,
-                usage,
-                api_duration_ms,
-                cost_usd_ticks,
-            } => {
-                self.record_model_call_usage(model_id, &usage, api_duration_ms, cost_usd_ticks);
+            ChatStateCommand::RecordModelCallUsage { model_id, totals } => {
+                self.record_model_call_usage(model_id, &totals);
             }
             ChatStateCommand::RecordCutModelCall {
                 model_id,
@@ -290,14 +275,16 @@ impl ChatStateActor {
             } => {
                 self.record_cut_model_call(model_id, unrecorded.as_ref());
             }
-            ChatStateCommand::RecordSubagentUsage {
+            ChatStateCommand::FoldUsage {
                 by_model,
                 attribute_to_prompt,
                 incomplete,
                 reply,
             } => {
-                self.record_subagent_usage(&by_model, attribute_to_prompt, incomplete);
-                let _ = reply.send(());
+                self.fold_usage(&by_model, attribute_to_prompt, incomplete);
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                }
             }
             ChatStateCommand::MarkUsageIncomplete {
                 prompt,
@@ -388,8 +375,12 @@ impl ChatStateActor {
                 };
                 let _ = reply.send(result);
             }
-            ChatStateCommand::StripConversationImages { urls, reply } => {
-                match self.strip_conversation_images(&urls) {
+            ChatStateCommand::StripConversationImages {
+                urls,
+                omit_only,
+                reply,
+            } => {
+                match self.strip_conversation_images(&urls, omit_only) {
                     None => {
                         let _ = reply.send(crate::StripOutcome::NoMatch);
                     }

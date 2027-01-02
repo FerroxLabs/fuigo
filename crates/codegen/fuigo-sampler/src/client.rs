@@ -399,24 +399,34 @@ fn apply_terminal_event_overrides(event: &mut rs::ResponseStreamEvent, data: &st
     let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
         return;
     };
-    // Stash cost ticks in metadata for stream_responses.
-    if let Some(ticks) = fuigo_sampling_types::reported_cost_ticks(
+    let cost = fuigo_sampling_types::reported_cost_ticks(
         value
             .pointer("/response/usage/cost_in_usd_ticks")
             .and_then(|v| v.as_i64()),
-    ) {
+    );
+    if let Some(ticks) = cost {
         response
             .metadata
             .get_or_insert_with(Default::default)
             .insert(COST_USD_TICKS_METADATA_KEY.to_owned(), ticks.to_string());
     }
-    let Some(usage) = response.usage.as_mut() else {
-        return;
-    };
-    let Some(total) = extract_context_total(&value) else {
-        return;
-    };
-    usage.total_tokens = total;
+    if let Some(usage) = response.usage.as_mut()
+        && let Some(total) = extract_context_total(&value)
+    {
+        usage.total_tokens = total;
+    }
+    let tokens = value
+        .pointer("/response/usage")
+        .and_then(crate::request_accounting::responses_usage)
+        .map(|mut tokens| {
+            if let Some(usage) = &response.usage {
+                tokens.total_tokens = usage.total_tokens;
+            }
+            tokens
+        });
+    if tokens.is_some() || cost.is_some() {
+        crate::request_accounting::observe(Some(&response.model), tokens.as_ref(), cost, true);
+    }
 }
 
 /// Metadata key that carries cost ticks through the typed Response events, which have no field for them.
@@ -1081,9 +1091,31 @@ pub fn user_agent_string_for(origin: &OriginClientInfo) -> String {
     }
 }
 
+tokio::task_local! {
+    static RETRY_VETO: std::cell::Cell<bool>;
+}
+
+/// Captures a provider veto while a caller opens and reads one streaming attempt.
+pub async fn with_retry_veto<F: std::future::Future>(attempt: F) -> (F::Output, bool) {
+    let (result, veto) = RETRY_VETO
+        .scope(std::cell::Cell::new(false), async {
+            let result = attempt.await;
+            (result, RETRY_VETO.with(std::cell::Cell::get))
+        })
+        .await;
+    if veto {
+        let _ = RETRY_VETO.try_with(|outer| outer.set(true));
+    }
+    (result, veto)
+}
+
 pub(crate) fn upstream_headers(headers: &HeaderMap) -> fuigo_sampling_types::error::UpstreamError {
+    let stream_should_retry = extract_should_retry(headers);
+    if stream_should_retry == Some(false) {
+        let _ = RETRY_VETO.try_with(|veto| veto.set(true));
+    }
     fuigo_sampling_types::error::UpstreamError {
-        stream_should_retry: extract_should_retry(headers),
+        stream_should_retry,
         hold_reason: headers
             .get("x-flux-hold-reason")
             .and_then(|v| v.to_str().ok())
@@ -2105,7 +2137,20 @@ impl SamplingClient {
                             Some(
                                 serde_json::from_str::<ChatCompletionChunk>(data)
                                     .inspect(|chunk| {
-                                        if chunk.choices.iter().any(|c| c.finish_reason.is_some()) {
+                                        let finished =
+                                            chunk.choices.iter().any(|c| c.finish_reason.is_some());
+                                        if let Some(usage) = &chunk.usage {
+                                            let complete = finished
+                                                || ended_in
+                                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                            crate::request_accounting::observe(
+                                                Some(&chunk.model),
+                                                Some(&usage.clone().into()),
+                                                usage.cost_in_usd_ticks,
+                                                complete,
+                                            );
+                                        }
+                                        if finished {
                                             ended_in
                                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                                         }
@@ -2913,6 +2958,7 @@ impl SamplingClient {
         let event_stream = byte_stream.eventsource();
         let refusal_gate = self.dispatch_gate.clone();
 
+        let mut usage = messages::MessagesUsage::default();
         // Map SSE events into MessageStreamEvent.
         // Uses `scan` so transport errors terminate the stream after the first error (same pattern as `chat_completion_stream`)
         // The scan item is an `Option`: `Some(None)` skips an event type this client does not model
@@ -2951,7 +2997,12 @@ impl SamplingClient {
                             // corrupt `message_stop` would hang the turn instead of erroring.
                             match parse_sse_event::<messages::MessageStreamEvent>("messages", data)
                             {
-                                Ok(Some(event)) => Some(Some(Ok(event))),
+                                Ok(Some(event)) => {
+                                    crate::request_accounting::observe_message_usage(
+                                        &event, &mut usage,
+                                    );
+                                    Some(Some(Ok(event)))
+                                }
                                 Ok(None) => Some(None),
                                 Err(e)
                                     if e.is_eof()
@@ -3017,6 +3068,73 @@ impl SamplingClient {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn image_at_parameter(
+        &self,
+        request: &ConversationRequest,
+        parameter: &str,
+    ) -> Option<std::sync::Arc<str>> {
+        use fuigo_sampling_types::{ContentPart, ConversationItem};
+
+        let mut request = request.clone();
+        self.apply_conversation_defaults(&mut request).ok()?;
+        let mut originals = Vec::new();
+        // Let the backend's converter resolve the wire coordinates, including merged messages.
+        for item in &mut request.items {
+            let parts = match item {
+                ConversationItem::User(user) => &mut user.content,
+                ConversationItem::ToolResult(result) => &mut result.images,
+                _ => continue,
+            };
+            for part in parts {
+                if let ContentPart::Image { url } = part
+                    && (url.starts_with("https://")
+                        || url.starts_with("http://")
+                        || (url.starts_with("data:") && url.contains(',')))
+                {
+                    let marker = format!("https://image.test/{}", originals.len());
+                    originals.push(std::mem::replace(url, marker.into()));
+                }
+            }
+        }
+        if originals.is_empty() {
+            return None;
+        }
+        let mut wire = match self.api_backend() {
+            ApiBackend::Responses => {
+                serde_json::to_value(rs::CreateResponse::from(&request)).map(|mut body| {
+                    fuigo_sampling_types::patch_reasoning_text_types(&mut body);
+                    fuigo_sampling_types::patch_request_body(&mut body);
+                    body
+                })
+            }
+            ApiBackend::Messages => serde_json::to_value(build_messages_request(&request)),
+            ApiBackend::ChatCompletions => {
+                serde_json::to_value(ChatCompletionRequest::from(request))
+            }
+        }
+        .ok()?;
+        if let Some(kind) = self.subscription {
+            crate::subscription::adapt_body(kind, &mut wire).ok()?;
+        }
+        let block = wire.pointer(parameter)?;
+        let url = match block["type"].as_str()? {
+            "input_image" => block["image_url"].as_str(),
+            "image_url" => block["image_url"]["url"].as_str(),
+            "image" => block["source"]["url"].as_str(),
+            _ => None,
+        }?;
+        let index = url
+            .strip_prefix("https://image.test/")?
+            .parse::<usize>()
+            .ok()?;
+        let image = originals.get(index)?;
+        originals
+            .iter()
+            .enumerate()
+            .all(|(other, url)| other == index || !std::sync::Arc::ptr_eq(image, url))
+            .then(|| image.clone())
     }
 
     /// Send a conversation request using the Chat Completions API (streaming).
@@ -3255,7 +3373,8 @@ impl SamplingClient {
     ) -> Result<ConversationResponse> {
         let request_id = crate::types::RequestId::random();
         let receipt = crate::request_accounting::Attempt::new(&request, request_id.as_str(), 1);
-        let collect = async {
+        // Boxed: every wrapper and caller would otherwise carry the whole call by value on the session thread's stack.
+        let collect = Box::pin(async {
             let length_policy = request.length_policy;
             let result = match self.api_backend() {
                 ApiBackend::ChatCompletions => {
@@ -3289,17 +3408,18 @@ impl SamplingClient {
             let response = result
                 .map(|(response, _metrics)| response)
                 .map_err(stream_collect_error)?;
-            if let Some(usage) = &response.usage {
-                let model = response.assistant().and_then(|a| a.model_id.as_deref());
-                crate::request_accounting::observe_usage(
-                    model.unwrap_or_default(),
-                    usage,
-                    response.cost_usd_ticks,
-                );
-            }
             apply_length_policy(length_policy, response)
-        };
-        let result = receipt.scope(collect).await;
+        });
+        let (result, veto) = with_retry_veto(receipt.scope(collect)).await;
+        let result = result.map_err(|error| {
+            if veto && !error.forbids_resubmit() && !error.is_terminal_refusal() {
+                let mut info = SamplingErrorInfo::from(&error);
+                info.should_retry = Some(false);
+                stream_collect_error(info)
+            } else {
+                error
+            }
+        });
         match &result {
             Ok(response) => receipt.finish(
                 crate::request_accounting::Outcome::Completed,
@@ -3744,6 +3864,45 @@ mod tests {
         let mut body = serde_json::json!({ "tools": [{ "type": "function" }] });
         splice_extra_tool_entries(&mut body, vec![]);
         assert_eq!(body["tools"], serde_json::json!([{ "type": "function" }]));
+    }
+
+    #[test]
+    fn indexed_refusal_selects_one_of_two_attachments_with_the_same_url() {
+        use fuigo_sampling_types::ConversationItem;
+
+        let mut config = minimal_config();
+        config.api_backend = ApiBackend::Responses;
+        let client = SamplingClient::new(config).unwrap();
+        let ConversationItem::User(mut user) = ConversationItem::user("two attachments") else {
+            unreachable!();
+        };
+        let url = "data:image/png;base64,cGljdHVyZQ==";
+        user.add_image(url);
+        user.add_image(url);
+        let mut request = ConversationRequest::from_items(vec![
+            ConversationItem::system("instructions"),
+            ConversationItem::User(user),
+        ]);
+        let refusal = fuigo_sampling_types::error::UpstreamError::default().with_body(
+            403,
+            br#"{"error":{"param":"input[1].content[2].image_url","message":"Image refused"}}"#,
+        );
+        let image = client
+            .image_at_parameter(&request, refusal.image_parameter.as_deref().unwrap())
+            .unwrap();
+        request.strip_image_instances(&[image]);
+
+        let wire = serde_json::to_value(rs::CreateResponse::from(&request)).unwrap();
+        assert_eq!(
+            wire.pointer("/input/1/content/1/image_url")
+                .and_then(|v| v.as_str()),
+            Some(url)
+        );
+        assert_eq!(
+            wire.pointer("/input/1/content/2/type")
+                .and_then(|v| v.as_str()),
+            Some("input_text")
+        );
     }
 
     #[test]
@@ -5899,6 +6058,50 @@ mod tests {
         assert_eq!(usage.total_tokens, 5_593);
     }
 
+    #[tokio::test]
+    async fn dropping_a_responses_stream_during_terminal_drain_keeps_latest_bill() {
+        let client = SamplingClient::new(SamplerConfig {
+            api_backend: ApiBackend::Responses,
+            ..minimal_config()
+        })
+        .unwrap();
+        let frames = fuigo_test_support::sse::responses_api_script_exact("answer", "test");
+        let mut terminal: serde_json::Value = serde_json::from_str(&frames[2].data).unwrap();
+        terminal["response"]["usage"]["cost_in_usd_ticks"] = 7.into();
+        let first = terminal.to_string();
+        terminal["response"]["usage"]["cost_in_usd_ticks"] = 9.into();
+        terminal["response"]["usage"]["output_tokens"] = 6.into();
+        let last = terminal.to_string();
+        let raw = futures_util::stream::iter([first, last])
+            .map(|frame| Ok(deserialize_response_event(&frame).unwrap().unwrap()))
+            .chain(futures_util::stream::pending())
+            .boxed();
+        let events = crate::stream::stream_responses(
+            raw,
+            None,
+            crate::types::RequestId::random(),
+            std::time::Duration::from_secs(30),
+            None,
+            crate::stream::ClientTools::of_request(&[]),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut call = Box::pin(client.scope_usage(
+                "test".into(),
+                false,
+                move |_, usage, cost, _| {
+                    let _ = tx.send((usage.cloned(), cost));
+                },
+                crate::stream::collect_response(events),
+            ));
+            // The body is held open after both receipts, so the accepted answer is still pending.
+            assert!(futures_util::poll!(call.as_mut()).is_pending());
+        }
+        let (usage, cost) = rx.try_recv().expect("receipt on drop");
+        assert_eq!(usage.unwrap().completion_tokens, 6);
+        assert_eq!(cost, Some(9));
+    }
+
     #[test]
     fn deserialize_response_event_stashes_cost_in_metadata() {
         let make = |ticks: i64| {
@@ -6277,25 +6480,32 @@ fn parse_boundary_stream_error(
         headers.flux_routed,
         chatgpt,
     )?;
-    if error.is_overloaded() {
-        match &mut error {
-            SamplingError::StreamError { upstream, .. } => {
+    let overloaded = error.is_overloaded();
+    match &mut error {
+        SamplingError::StreamError { upstream, .. } => {
+            if overloaded || headers.stream_should_retry == Some(false) {
                 upstream.stream_should_retry = headers.stream_should_retry;
+            }
+            if overloaded {
                 upstream.limit_retry_after_s = headers
                     .limit_retry_after_s
                     .or(headers.retry_after_s)
                     .or(upstream.limit_retry_after_s);
             }
-            SamplingError::Api {
-                retry_after_secs,
-                should_retry,
-                ..
-            } => {
-                *retry_after_secs = stream_retry_after_secs(headers);
+        }
+        SamplingError::Api {
+            retry_after_secs,
+            should_retry,
+            ..
+        } => {
+            if overloaded || headers.stream_should_retry == Some(false) {
                 *should_retry = headers.stream_should_retry;
             }
-            _ => {}
+            if overloaded {
+                *retry_after_secs = stream_retry_after_secs(headers);
+            }
         }
+        _ => {}
     }
     crate::request_accounting::observe_error_usage(data.as_bytes());
     error.assert_boundary_classified();

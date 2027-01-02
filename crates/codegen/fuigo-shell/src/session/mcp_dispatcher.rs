@@ -28,9 +28,11 @@ use std::time::Duration;
 
 use agent_client_protocol as acp;
 use fuigo_mcp::servers::{
-    McpClientEvent, McpClientEventKind, McpServerName, McpState, mcp_server_name, mcp_transport_str,
+    McpClientEvent, McpClientEventKind, McpEventSource, McpServerName, McpState, mcp_server_name,
+    mcp_transport_str,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -191,6 +193,10 @@ pub(crate) struct CoalescedWindow {
     pub buf: HashMap<(McpServerName, McpClientEventKind), McpClientEvent>,
     /// All `TransportClosed` client identities per server seen in the window.
     pub closed: HashMap<McpServerName, HashSet<u64>>,
+    owned: HashMap<(McpServerName, McpClientEventKind, McpEventSource), McpClientEvent>,
+    retained_cached: HashSet<McpServerName>,
+    tool_notices: HashMap<(McpServerName, McpEventSource), Box<RawValue>>,
+    removed_in_backoff: HashSet<McpServerName>,
     pub completes: Vec<(McpServerName, String)>,
 }
 
@@ -222,7 +228,33 @@ pub(crate) async fn collect_window(
 /// The rest of the pipeline then only handles per-server entries.
 fn insert_event(win: &mut CoalescedWindow, ev: McpClientEvent) {
     match ev {
-        McpClientEvent::ConfigDiff { added, removed } => {
+        McpClientEvent::Owned { source, event } => {
+            if let Some(name) = event.server_name() {
+                let key = (name.to_owned(), kind_of(&event), source);
+                let mut event = *event;
+                if let McpClientEvent::ToolsAvailable { notice, .. } = &mut event
+                    && let Some(notice) = notice.take()
+                {
+                    win.tool_notices.insert((key.0.clone(), source), notice);
+                }
+                if !matches!(event, McpClientEvent::ToolsAvailable { .. })
+                    || !matches!(
+                        win.owned.get(&key),
+                        Some(McpClientEvent::ToolsChanged { .. })
+                    )
+                {
+                    win.owned.insert(key, event);
+                }
+            }
+        }
+        McpClientEvent::ConfigDiff {
+            added,
+            removed,
+            retained_cached,
+            removed_in_backoff,
+        } => {
+            win.retained_cached.extend(retained_cached);
+            win.removed_in_backoff.extend(removed_in_backoff);
             for name in added {
                 win.buf.insert(
                     (name.clone(), McpClientEventKind::ConfigAdded),
@@ -263,9 +295,12 @@ fn insert_event(win: &mut CoalescedWindow, ev: McpClientEvent) {
 /// Used as the second half of the coalescing key.
 fn kind_of(ev: &McpClientEvent) -> McpClientEventKind {
     match ev {
+        McpClientEvent::Owned { event, .. } => kind_of(event),
         McpClientEvent::TransportClosed { .. } => McpClientEventKind::TransportClosed,
         McpClientEvent::HandshakeFailed { .. } => McpClientEventKind::HandshakeFailed,
-        McpClientEvent::ToolsChanged { .. } => McpClientEventKind::ToolsChanged,
+        McpClientEvent::ToolsChanged { .. } | McpClientEvent::ToolsAvailable { .. } => {
+            McpClientEventKind::ToolsChanged
+        }
         McpClientEvent::ResourcesChanged { .. } => McpClientEventKind::ResourcesChanged,
         McpClientEvent::ElicitationComplete { .. } => McpClientEventKind::ElicitationComplete,
         McpClientEvent::Ready { .. } => McpClientEventKind::Ready,
@@ -365,11 +400,20 @@ pub(crate) fn build_payload(
 /// - emit one ACP `fuigo/mcp/server_status` push per surviving buffer entry, via the provided gateway.
 ///
 /// Failures are logged and dropped; the dispatcher must not block the session actor.
+#[cfg(test)]
 pub(crate) fn flush_window(
     session_id: &str,
     buf: HashMap<(McpServerName, McpClientEventKind), McpClientEvent>,
     shutdown: &SharedShutdownState,
     gateway: &fuigo_acp_lib::AcpAgentGatewaySender,
+) {
+    mark_shutdown(&buf, shutdown);
+    send_window(session_id, buf, gateway);
+}
+
+fn mark_shutdown(
+    buf: &HashMap<(McpServerName, McpClientEventKind), McpClientEvent>,
+    shutdown: &SharedShutdownState,
 ) {
     // Recover from poisoning rather than cascade-panicking: `flush_window` does non-trivial work under this lock
     // A single panic while holding it would otherwise turn every future restart-task check and dispatcher window into a panic
@@ -392,6 +436,13 @@ pub(crate) fn flush_window(
             shutdown_guard.forget(server);
         }
     }
+}
+
+fn send_window(
+    session_id: &str,
+    buf: HashMap<(McpServerName, McpClientEventKind), McpClientEvent>,
+    gateway: &fuigo_acp_lib::AcpAgentGatewaySender,
+) {
     for (key, event) in buf {
         let (server, _) = &key;
         let payload = build_payload(session_id, &key, &event);
@@ -528,7 +579,7 @@ pub(crate) async fn drop_dead_clients(
     }
     let mut state = mcp_state.lock().await;
     for d in dead {
-        let Some(current) = state.owned_clients.get(&d.server) else {
+        let Some(current) = state.owned_clients.get(&d.server).cloned() else {
             // Nothing registered: nothing to evict, and the death status is still accurate, so don't mark stale
             continue;
         };
@@ -536,6 +587,7 @@ pub(crate) async fn drop_dead_clients(
             if current.died_soon_after_revival() {
                 flapping.insert(d.server.clone());
             }
+            state.note_server_death(&d.server, &current);
             state.owned_clients.remove(&d.server);
             tracing::info!(
                 server = %d.server,
@@ -601,7 +653,7 @@ pub(crate) async fn run_dispatcher_with_relist(
     shutdown: SharedShutdownState,
     restart_actions: Option<Rc<dyn crate::session::mcp_restart::RestartActions>>,
     cwd: std::path::PathBuf,
-    relist_tx: Option<tokio::sync::mpsc::UnboundedSender<McpServerName>>,
+    relist_tx: Option<tokio::sync::mpsc::UnboundedSender<fuigo_mcp::servers::McpRelist>>,
 ) {
     // Cancellation source for spawned `auto_restart_stdio` tasks
     // The dispatcher exiting (channel closed) means the session is shutting down, so we cancel
@@ -616,10 +668,20 @@ pub(crate) async fn run_dispatcher_with_relist(
             );
             break;
         };
+        let mut sources = HashMap::new();
+        if !win.owned.is_empty() {
+            let state = mcp_state.lock().await;
+            for ((name, kind, source), event) in std::mem::take(&mut win.owned) {
+                if state.accepts_client_event(&name, source) {
+                    sources.insert((name, kind), source);
+                    insert_event(&mut win, event);
+                }
+            }
+        }
         let completes = std::mem::take(&mut win.completes);
         // Completes are independent fire-and-forget notifications, so they flush here regardless of whether any status entries survive below
         flush_elicitation_completes(&session_id, completes, &gateway);
-        if win.buf.is_empty() {
+        if win.buf.is_empty() && win.retained_cached.is_empty() {
             continue;
         }
         let has_transport_closed = win
@@ -663,13 +725,20 @@ pub(crate) async fn run_dispatcher_with_relist(
             win.buf
                 .remove(&(server.clone(), McpClientEventKind::TransportClosed));
         }
-        let buf = win.buf;
-        if buf.is_empty() {
+        let mut buf = win.buf;
+        if buf.is_empty() && win.retained_cached.is_empty() {
             continue;
         }
         // Capture restart/recovery candidates BEFORE flush_window consumes `buf` so we don't need to clone events
         //
         // stdio respawn: `TransportClosed` (non-HTTP) and `HandshakeFailed`
+        use crate::session::mcp_restart::{RestartOrigin, forward_status, status_payload};
+        let spawn_failure = |server: &str, kind| {
+            kind == McpClientEventKind::HandshakeFailed
+                && sources
+                    .get(&(server.to_owned(), kind))
+                    .is_some_and(|source| source.client_id.is_none())
+        };
         let mut restart_keys = Vec::new();
         if restart_actions.is_some() {
             for (server, kind) in buf.keys() {
@@ -688,11 +757,18 @@ pub(crate) async fn run_dispatcher_with_relist(
                     }
                     _ => continue,
                 }
-                restart_keys.push((server.clone(), *kind));
+                let origin = sources
+                    .get(&(server.clone(), *kind))
+                    .map(|source| match kind {
+                        McpClientEventKind::TransportClosed => RestartOrigin::Closed,
+                        _ if source.client_id.is_none() => RestartOrigin::Spawn,
+                        _ => RestartOrigin::Handshake,
+                    });
+                restart_keys.push((server.clone(), *kind, origin));
             }
         }
         // in-place HTTP recovery: `TransportClosed` for HTTP servers.
-        let http_recover: Vec<McpServerName> = if restart_actions.is_some() {
+        let mut http_recover: Vec<McpServerName> = if restart_actions.is_some() {
             collect_http_transport_closed(&buf, &http_servers)
         } else {
             Vec::new()
@@ -718,49 +794,153 @@ pub(crate) async fn run_dispatcher_with_relist(
                 }
             }
         }
-        let mut relist: HashSet<McpServerName> = buf
-            .keys()
-            .filter(|(_, k)| matches!(k, McpClientEventKind::ToolsChanged))
-            .map(|(server, _)| server.clone())
-            .collect();
-        // F2 A2: the first start of a deferred server: reconcile its cached tools with the live list.
-        for (server, _) in buf
-            .keys()
-            .filter(|(_, k)| matches!(k, McpClientEventKind::Ready))
-        {
-            if mcp_state.lock().await.settle_deferred_start(server).await {
-                relist.insert(server.clone());
+        let mut relist = HashMap::new();
+        let server_ids = {
+            let mut state = mcp_state.lock().await;
+            buf.retain(|(server, kind), _| {
+                sources.get(&(server.clone(), *kind)).is_none_or(|source| {
+                    if *kind == McpClientEventKind::TransportClosed {
+                        state.server_id(server) == Some(source.server_id)
+                            && state
+                                .owned_clients
+                                .get(server)
+                                .is_none_or(|client| Some(client.client_id()) == source.client_id)
+                    } else {
+                        state.accepts_client_event(server, *source)
+                    }
+                })
+            });
+            restart_keys.retain(|(server, kind, _)| buf.contains_key(&(server.clone(), *kind)));
+            buf.retain(|(server, kind), _| !spawn_failure(server, *kind));
+            http_recover.retain(|name| {
+                buf.contains_key(&(name.clone(), McpClientEventKind::TransportClosed))
+            });
+            for ((server, kind), event) in &buf {
+                if *kind == McpClientEventKind::Ready
+                    && let Some(client) = state.owned_clients.get(server)
+                    && client.is_http()
+                {
+                    let _ = client
+                        .arm_liveness_watcher(fuigo_mcp::liveness::DEFAULT_POLL_INTERVAL)
+                        .await;
+                }
+                if matches!(event, McpClientEvent::ToolsChanged { .. })
+                    || (*kind == McpClientEventKind::Ready
+                        && state.pending_population(server).is_none()
+                        && state.settle_deferred_start(server).await)
+                {
+                    relist.insert(server.clone(), state.relist_request(server));
+                }
             }
-        }
-        flush_window(&session_id, buf, &shutdown, &gateway);
+            let mut current_http_closes = Vec::new();
+            for server in http_recover.drain(..) {
+                if let Some(client) = state.owned_clients.get(&server).cloned() {
+                    if client.is_healthy().await {
+                        continue;
+                    }
+                    state.note_server_death(&server, &client);
+                }
+                current_http_closes.push(server);
+            }
+            http_recover = current_http_closes;
+            let ids = state.server_ids();
+            mark_shutdown(&buf, &shutdown);
+            for server in win.retained_cached {
+                if state.server_id(&server).is_some() {
+                    buf.entry((server.clone(), McpClientEventKind::ConfigAdded))
+                        .or_insert_with(|| McpClientEvent::ConfigAdded {
+                            server: server.clone(),
+                        });
+                    buf.entry((server.clone(), McpClientEventKind::ConfigRemoved))
+                        .or_insert(McpClientEvent::ConfigRemoved { server });
+                }
+            }
+            send_window(&session_id, buf, &gateway);
+            for ((server, source), notice) in win.tool_notices {
+                if state.accepts_client_event(&server, source) {
+                    gateway.forward_fire_and_forget(acp::ExtNotification::new(
+                        crate::extensions::mcp::mcp_methods::TOOLS_CHANGED,
+                        notice.into(),
+                    ));
+                }
+            }
+            for server in win.removed_in_backoff {
+                if state.server_id(&server).is_none()
+                    && !rx.is_closed()
+                    && !restart_cancel.is_cancelled()
+                {
+                    forward_status(
+                        &gateway,
+                        &status_payload(
+                            &session_id,
+                            &server,
+                            McpServerStatus::Unavailable,
+                            McpServerStatusReason::Disabled,
+                            None,
+                        ),
+                    );
+                }
+            }
+            ids
+        };
         if let Some(tx) = relist_tx.as_ref() {
-            for server in relist {
-                let _ = tx.send(server);
+            for request in relist.into_values() {
+                let _ = tx.send(request);
             }
         }
         if let Some(actions) = restart_actions.as_ref() {
-            for (server, kind) in restart_keys {
-                if matches!(kind, McpClientEventKind::TransportClosed)
-                    && flapping.contains(&server)
-                    && crate::session::mcp_restart::park_again(&**actions, &session_id, &server)
-                        .await
-                {
-                    continue;
-                }
-                let _ = crate::session::mcp_restart::maybe_schedule_restart(
+            use crate::session::mcp_restart::{
+                RestartTarget, schedule_http_recovery, schedule_restart,
+            };
+            for (server, kind, origin) in restart_keys {
+                let id = sources
+                    .get(&(server.clone(), kind))
+                    .map(|source| source.server_id)
+                    .or_else(|| server_ids.get(&server).copied());
+                let target = match id {
+                    Some(id) => {
+                        let Some(target) =
+                            RestartTarget::claim(&mcp_state, &server, id, origin).await
+                        else {
+                            continue;
+                        };
+                        Some(target)
+                    }
+                    None => None,
+                };
+                let cooling = flapping.contains(&server);
+                let _ = schedule_restart(
                     Rc::clone(actions),
                     session_id.clone(),
                     server,
                     kind,
                     restart_cancel.clone(),
+                    target,
+                    cooling,
                 )
                 .await;
             }
             for server in http_recover {
-                let _ = crate::session::mcp_restart::maybe_schedule_http_recovery(
+                let id = sources
+                    .get(&(server.clone(), McpClientEventKind::TransportClosed))
+                    .map(|source| source.server_id)
+                    .or_else(|| server_ids.get(&server).copied());
+                let target = match id {
+                    Some(id) => {
+                        let Some(target) =
+                            RestartTarget::claim(&mcp_state, &server, id, None).await
+                        else {
+                            continue;
+                        };
+                        Some(target)
+                    }
+                    None => None,
+                };
+                let _ = schedule_http_recovery(
                     Rc::clone(actions),
                     server,
                     restart_cancel.clone(),
+                    target,
                 )
                 .await;
             }
@@ -925,7 +1105,14 @@ mod tests {
                 for _ in 0..5 {
                     tokio::task::yield_now().await;
                 }
-                assert_eq!(relist_rx.try_recv().ok().as_deref(), Some("github"));
+                assert_eq!(
+                    relist_rx
+                        .try_recv()
+                        .ok()
+                        .map(|request| request.server)
+                        .as_deref(),
+                    Some("github")
+                );
                 assert!(relist_rx.try_recv().is_err(), "one re-list per burst");
                 dispatcher.abort();
             })
@@ -962,6 +1149,8 @@ mod tests {
         tx.send(McpClientEvent::ConfigDiff {
             added: vec!["new1".to_string(), "new2".to_string()],
             removed: vec!["old".to_string()],
+            retained_cached: Vec::new(),
+            removed_in_backoff: Vec::new(),
         })
         .unwrap();
         drop(tx);
@@ -1237,6 +1426,8 @@ mod tests {
             McpClientEvent::ConfigDiff {
                 added: vec![],
                 removed: vec!["b".to_string()],
+                retained_cached: Vec::new(),
+                removed_in_backoff: Vec::new(),
             },
         );
         insert_event(
@@ -1385,6 +1576,8 @@ mod tests {
             McpClientEvent::ConfigDiff {
                 added: vec![],
                 removed: vec!["http-mcp-server".to_string()],
+                retained_cached: Vec::new(),
+                removed_in_backoff: Vec::new(),
             },
         );
 
@@ -1761,6 +1954,8 @@ mod tests {
         let remove = || McpClientEvent::ConfigDiff {
             added: vec![],
             removed: vec!["srv".to_string()],
+            retained_cached: Vec::new(),
+            removed_in_backoff: Vec::new(),
         };
         let ready = || McpClientEvent::Ready {
             server: "srv".to_string(),

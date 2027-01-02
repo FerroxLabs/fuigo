@@ -19,12 +19,17 @@ use crate::sampling::{
 use crate::session::image_describe::session_assets_dir;
 use crate::session::info::Info;
 use crate::session::persistence::{CHAT_FORMAT_VERSION, Summary};
+use crate::session::plan_mode::{PLAN_MARKDOWN_FILE, PlanModeTracker};
 use crate::session::storage::jsonl::{JsonlStorageAdapter, transform_session_id_in_update};
 use crate::session::storage::{
     BeneathRefusal, CopySessionOptions, CopySessionResult, RewindStep, SessionUpdate,
     SessionUpdateEnvelope, filter_rewind_by, open_beneath_nofollow, rewind_step_for_line,
     truncate_for_prompt_by,
 };
+use crate::tools::todo::{TodoState, todo_item_from_plan_entry};
+use fuigo_tools::persistence::RESOURCES_STATE_FILE;
+use fuigo_tools::types::SessionMode;
+use fuigo_tools::types::resources::{Resources, State};
 
 #[allow(
     clippy::disallowed_methods,
@@ -72,6 +77,8 @@ struct CopiedUpdates {
     count: usize,
     checkpoint_files: BTreeSet<String>,
     first_excluded_at: Option<u64>,
+    last_plan: Option<acp::Plan>,
+    plan_mode_active: bool,
 }
 
 /// Anything past this cap is corruption (e.g. a tail that lost its newlines) and is discarded without being buffered.
@@ -197,7 +204,12 @@ impl<'a> UpdateLineWriter<'a> {
         })
     }
 
-    fn copy_line(&mut self, line: &[u8], assets: Option<&mut ForkAssets<'_>>) -> io::Result<()> {
+    fn copy_line(
+        &mut self,
+        line: &[u8],
+        assets: Option<&mut ForkAssets<'_>>,
+        retain_plan: bool,
+    ) -> io::Result<()> {
         let (mut update, timestamp) =
             match std::str::from_utf8(line).map(SessionUpdateEnvelope::from_str_with_timestamp) {
                 Ok(Ok(update)) => update,
@@ -233,6 +245,16 @@ impl<'a> UpdateLineWriter<'a> {
         // day, so each line goes through the at-rest layer before it is staged.
         self.writer
             .write_all(&fuigo_secrets::at_rest::transform_whole(&line))?;
+        if retain_plan && let SessionUpdate::Acp(notification) = update {
+            match notification.update {
+                acp::SessionUpdate::Plan(plan) => self.copied.last_plan = Some(plan),
+                acp::SessionUpdate::CurrentModeUpdate(mode) => {
+                    self.copied.plan_mode_active =
+                        SessionMode::from_id(mode.current_mode_id.0.as_ref()).is_plan();
+                }
+                _ => {}
+            }
+        }
         self.copied.count += 1;
         Ok(())
     }
@@ -288,7 +310,7 @@ fn copy_updates_streaming(
     match target_prompt_index {
         None => {
             for_each_jsonl_line(BufReader::new(file.take(limit)), |_, line| {
-                writer.copy_line(line, assets.as_deref_mut())?;
+                writer.copy_line(line, assets.as_deref_mut(), false)?;
                 Ok(ControlFlow::Continue(()))
             })?;
         }
@@ -299,7 +321,7 @@ fn copy_updates_streaming(
             let mut survivors = survivors.into_iter().peekable();
             for_each_jsonl_line(BufReader::new(file.take(limit)), |index, line| {
                 if survivors.next_if_eq(&index).is_some() {
-                    writer.copy_line(line, assets.as_deref_mut())?;
+                    writer.copy_line(line, assets.as_deref_mut(), true)?;
                 }
                 if first_excluded == Some(index) {
                     writer.copied.first_excluded_at = std::str::from_utf8(line)
@@ -899,12 +921,56 @@ impl JsonlStorageAdapter {
 
         // Turn counters and tool results hold what came after the cut.
         let whole_session = options.target_prompt_index.is_none();
-        let plan_copied = copy_sidecar_file(
-            target,
-            options.copy_plan_state,
-            &self.plan_file(source_info),
-            &self.plan_file(target_info),
-        )?;
+        let plan_copied = if whole_session {
+            copy_sidecar_file(
+                target,
+                options.copy_plan_state,
+                &self.plan_file(source_info),
+                &self.plan_file(target_info),
+            )?
+        } else if options.copy_plan_state
+            && let Some(plan) = &copied_updates.last_plan
+        {
+            let mut todos = TodoState::default();
+            for (index, entry) in plan.entries.iter().cloned().enumerate() {
+                todos.push((index + 1).to_string(), todo_item_from_plan_entry(entry));
+            }
+            target.replace_atomic_sync(
+                rel_in(target, &self.plan_file(target_info))?,
+                &serde_json::to_vec_pretty(&todos).map_err(invalid_data)?,
+            )?;
+            if options.copy_tool_state {
+                // The live tool list comes from the bridge's resource file on reload.
+                let mut resources = Resources::new();
+                resources.register_state::<TodoState>();
+                resources.insert(State(todos));
+                target.replace_atomic_sync(
+                    RESOURCES_STATE_FILE,
+                    &serde_json::to_vec(&resources.serialize()).map_err(invalid_data)?,
+                )?;
+            }
+            true
+        } else {
+            false
+        };
+        if whole_session
+            && !options.fork_filter
+            && (options.copy_plan_state || options.copy_plan_mode_state)
+        {
+            match open_beneath_nofollow(
+                &self.session_dir(source_info),
+                Path::new(PLAN_MARKDOWN_FILE),
+            ) {
+                Ok(mut file) => {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes)?;
+                    target.replace_atomic_sync(PLAN_MARKDOWN_FILE, &bytes)?;
+                }
+                Err(BeneathRefusal::Refused(_)) => {}
+                Err(BeneathRefusal::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(BeneathRefusal::Io(error)) => return Err(error),
+            }
+        }
         let signals_copied = copy_sidecar_file(
             target,
             whole_session && options.copy_signals,
@@ -944,12 +1010,25 @@ impl JsonlStorageAdapter {
                 &self.signals_file(target_info),
             )?;
         }
-        let plan_mode_state_copied = copy_sidecar_file(
-            target,
-            options.copy_plan_mode_state,
-            &self.plan_mode_state_file(source_info),
-            &self.plan_mode_state_file(target_info),
-        )?;
+        let plan_mode_state_copied = if whole_session {
+            copy_sidecar_file(
+                target,
+                options.copy_plan_mode_state,
+                &self.plan_mode_state_file(source_info),
+                &self.plan_mode_state_file(target_info),
+            )?
+        } else if options.copy_plan_mode_state && copied_updates.plan_mode_active {
+            let mut tracker = PlanModeTracker::new(self.session_dir(target_info));
+            tracker.enter_pending();
+            tracker.activate();
+            target.replace_atomic_sync(
+                rel_in(target, &self.plan_mode_state_file(target_info))?,
+                &serde_json::to_vec_pretty(&tracker.snapshot()).map_err(invalid_data)?,
+            )?;
+            true
+        } else {
+            false
+        };
         let tool_state_copied = copy_sidecar_file(
             target,
             whole_session && options.copy_tool_state,

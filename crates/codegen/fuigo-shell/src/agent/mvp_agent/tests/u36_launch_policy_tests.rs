@@ -1238,7 +1238,6 @@ fn r132_an_auto_capped_selection_stays_capped_after_cold_resume() {
 }
 
 // ---- R-138 -----------------------------------------------------------------------------------------------------
-const R138_SAVED: &str = "r138-saved";
 
 /// The pair's known limit for the session's model (what `window_for_pair` allows a 1M ask).
 async fn r138_limit(agent: &super::MvpAgentHandle, sid: &acp::SessionId) -> u64 {
@@ -1283,132 +1282,6 @@ fn r138_summary(info: &crate::session::info::Info) -> crate::session::persistenc
         .expect("summary")
 }
 
-/// The R-132 row config (visible, 1M) on `key`, plus an optional `allowed_models` list.
-fn r138_config(agent: &super::MvpAgentHandle, keys: &[&str], agent_type: &str, allowed: Option<&[&str]>) -> crate::agent::config::Config {
-    let mut cfg = agent.cfg.borrow().clone();
-    for key in keys {
-        cfg.config_models.insert(
-            (*key).to_owned(),
-            crate::agent::config::ConfigModelOverride {
-                model: Some((*key).to_owned()),
-                context_window: Some(R127_MILLION),
-                context_windows: Some(vec![std::num::NonZeroU64::new(R127_MILLION).expect("non-zero")]),
-                agent_type: Some(agent_type.to_owned()),
-                supported_in_api: Some(true),
-                hidden: Some(false),
-                ..Default::default()
-            },
-        );
-    }
-    cfg.models.allowed_models = allowed.map(|keys| keys.iter().map(|key| (*key).to_owned()).collect());
-    cfg
-}
-
-const R138_FAILED_RESTORE_TEST: &str =
-    "agent::mvp_agent::tests::u36_launch_policy_tests::r138_a_failed_restore_still_caps_the_next_turn";
-
-/// The saved switch origin is loaded before the restore switch. Here the restore cannot run (no model is
-/// selectable at load, so the saved model is kept unverified and is not in the catalog), and the catalog wait does not
-/// settle, so the 1M selection is kept for the next turn. When the catalog arrives, that turn stays capped.
-#[test]
-#[serial_test::serial]
-fn r138_a_failed_restore_still_caps_the_next_turn() {
-    run_with_agent(R138_FAILED_RESTORE_TEST, |agent, fx| async move { r138_failed_restore(agent, fx, false).await });
-}
-
-const R143_FAILED_RESTORE_OVERRIDE_TEST: &str =
-    "agent::mvp_agent::tests::u36_launch_policy_tests::r143_a_failed_restore_caps_a_debug_override_window";
-
-/// The same with `FUIGO_DEBUG_CONTEXT_WINDOW=1000000`; the turn reapply skips an override, so the
-/// load itself caps the current numeric window.
-#[test]
-#[serial_test::serial]
-fn r143_a_failed_restore_caps_a_debug_override_window() {
-    run_with_agent(R143_FAILED_RESTORE_OVERRIDE_TEST, |agent, fx| async move { r138_failed_restore(agent, fx, true).await });
-}
-
-async fn r138_failed_restore(agent: super::MvpAgentHandle, fx: Fixture, debug_override: bool) {
-    {
-        let (sid, agent_type, info) = r138_auto_capped_session(agent, &fx, R138_SAVED).await;
-        let saved = r138_summary(&info);
-        assert!(saved.auto_window, "precondition: the automatic switch is saved");
-        assert_eq!(saved.context_window.map(std::num::NonZeroU64::get), Some(R127_MILLION), "precondition: 1M saved");
-        // A new process: the spawn default's row lists 1M, nothing is selectable, and the saved row is unknown.
-        let agent = initialized_agent().await;
-        let _debug = debug_override.then(|| EnvGuard::set("FUIGO_DEBUG_CONTEXT_WINDOW", "1000000"));
-        let default_key = agent.models_manager.current_model_id().0.to_string();
-        let default_row: &[&str] = &[default_key.as_str()];
-        agent.models_manager.apply_config(r138_config(&agent, default_row, &agent_type, Some(&["r138-nothing"])));
-        assert!(agent.models_manager.available().is_empty(), "precondition: nothing is selectable at load");
-        let call = agent.load_session(acp::LoadSessionRequest::new(sid.clone(), fx.cwd.clone()));
-        tokio::time::timeout(WAIT, call).await.expect("load timed out").expect("cold load");
-        assert_eq!(r127_sampling(&agent, &sid).await.model, default_key, "precondition: the restore did not run");
-        let limit = r138_limit(&agent, &sid).await;
-        assert!(limit < R127_MILLION, "precondition: the pair's known limit ({limit}) is below the row's 1M");
-        // The catalog arrives and still does not name the saved model (a list that names it restores it, and the window
-        // is then the saved model's own): the restore cannot run, and the stand-in keeps the automatic cap.
-        agent.models_manager.apply_config(r138_config(&agent, default_row, &agent_type, None));
-        r127_turn(&agent, &sid).await;
-        assert_eq!(r127_window(&agent, &sid).await, limit, "the next turn keeps the automatic cap");
-    }
-}
-
-const R138_FALLBACK_TEST: &str =
-    "agent::mvp_agent::tests::u36_launch_policy_tests::r138_a_load_fallback_is_an_automatic_switch";
-
-/// An unpinned session whose saved model left the catalog falls back at load; that is an automatic switch,
-/// so a saved 1M selection is capped on the fallback row, and the cap is saved for the next resume.
-#[test]
-#[serial_test::serial]
-fn r138_a_load_fallback_is_an_automatic_switch() {
-    run_with_agent(R138_FALLBACK_TEST, |agent, fx| async move {
-        let (sid, agent_type) = r127_new_session(&agent, &fx).await;
-        r132_add_row(&agent, "r138-gone", &agent_type);
-        // A session-setup switch (no origin): neither a user pick nor an automatic switch.
-        crate::agent::handlers::model_switch::apply(
-            &agent,
-            acp::SetSessionModelRequest::new(sid.clone(), acp::ModelId::new("r138-gone")),
-            crate::agent::handlers::model_switch::SwitchEffort::Preserve,
-            crate::agent::handlers::model_switch::SwitchContextWindow::Set(std::num::NonZeroU64::new(R127_MILLION)),
-            crate::agent::handlers::model_switch::ConfigNotice::Skip,
-            None,
-        )
-        .await
-        .expect("the switch");
-        let info = agent.resident_handle(&sid).expect("resident").info.clone();
-        agent.close_session(acp::CloseSessionRequest::new(sid.clone())).await.expect("close");
-        drop(agent);
-        let saved = r138_summary(&info);
-        assert_eq!(saved.current_model_id.0.as_ref(), "r138-gone", "precondition: the saved model");
-        assert_eq!(saved.context_window.map(std::num::NonZeroU64::get), Some(R127_MILLION), "precondition: 1M saved");
-        assert!(!saved.auto_window && !saved.model_pinned, "precondition: no automatic switch, no pin");
-        let mut seen: Vec<(&str, u64)> = Vec::new();
-        let mut limits = Vec::new();
-        for step in ["resume", "resume 2"] {
-            // A new process: `r138-gone` left the catalog; the only selectable row is the 1M `flux-fast` row.
-            let agent = initialized_agent().await;
-            agent.models_manager.mark_real_catalog();
-            agent.models_manager.apply_config(r138_config(&agent, &[R132_ROW], &agent_type, Some(&[R132_ROW])));
-            let call = agent.load_session(acp::LoadSessionRequest::new(sid.clone(), fx.cwd.clone()));
-            tokio::time::timeout(WAIT, call).await.expect("load timed out").expect("cold load");
-            assert_eq!(r127_sampling(&agent, &sid).await.model, R132_ROW, "the load fell back to the row");
-            let limit = r138_limit(&agent, &sid).await;
-            assert!(limit < R127_MILLION, "precondition: the pair's known limit ({limit}) is below the row's 1M");
-            limits.push(limit);
-            seen.push((step, r127_window(&agent, &sid).await));
-            r127_turn(&agent, &sid).await;
-            seen.push(("+prompt", r127_window(&agent, &sid).await));
-            agent.close_session(acp::CloseSessionRequest::new(sid.clone())).await.expect("close");
-            drop(agent);
-        }
-        let limit = limits.first().copied().expect("a limit");
-        let expected: Vec<(&str, u64)> =
-            vec![("resume", limit), ("+prompt", limit), ("resume 2", limit), ("+prompt", limit)];
-        assert_eq!(seen, expected, "a load fallback is capped like an automatic switch");
-        assert!(r138_summary(&info).auto_window, "the fallback is saved as an automatic switch");
-    });
-}
-
 const R138_FORK_TEST: &str = "agent::mvp_agent::tests::u36_launch_policy_tests::r138_a_forked_child_keeps_the_cap";
 
 /// A `session/fork` child is a copy on disk that the client then loads, so it goes through the same restore;
@@ -1441,56 +1314,6 @@ fn r138_a_forked_child_keeps_the_cap() {
     });
 }
 
-const R143_GONE: &str = "fuigo-build-r143-gone";
-const R143_BLOCKED_TEST: &str =
-    "agent::mvp_agent::tests::u36_launch_policy_tests::r143_a_blocked_restore_onto_a_fallback_row_is_saved_automatic";
-
-/// A saved model that left the catalog with no same-family row restores onto the first available row
-/// (prompts are blocked); that is an automatic switch and is saved, so the second cold resume (which finds the row, so
-/// is not blocked) keeps the cap instead of applying a saved 1M.
-#[test]
-#[serial_test::serial]
-fn r143_a_blocked_restore_onto_a_fallback_row_is_saved_automatic() {
-    run_with_agent(R143_BLOCKED_TEST, |agent, fx| async move {
-        let (sid, agent_type) = r127_new_session(&agent, &fx).await;
-        r132_add_row(&agent, R143_GONE, &agent_type);
-        crate::agent::handlers::model_switch::apply(
-            &agent,
-            acp::SetSessionModelRequest::new(sid.clone(), acp::ModelId::new(R143_GONE)),
-            crate::agent::handlers::model_switch::SwitchEffort::Preserve,
-            crate::agent::handlers::model_switch::SwitchContextWindow::Set(std::num::NonZeroU64::new(R127_MILLION)),
-            crate::agent::handlers::model_switch::ConfigNotice::Skip,
-            None,
-        )
-        .await
-        .expect("the switch");
-        let info = agent.resident_handle(&sid).expect("resident").info.clone();
-        agent.close_session(acp::CloseSessionRequest::new(sid.clone())).await.expect("close");
-        drop(agent);
-        let saved = r138_summary(&info);
-        assert!(!saved.auto_window && !saved.model_pinned, "precondition: no automatic switch, no pin");
-        let mut seen: Vec<(&str, u64)> = Vec::new();
-        let mut limits = Vec::new();
-        for step in ["resume", "resume 2"] {
-            // A new process: `fuigo-build-r143-gone` left the catalog; the only selectable row is not a `fuigo-build` row (another family).
-            let agent = initialized_agent().await;
-            agent.models_manager.mark_real_catalog();
-            agent.models_manager.apply_config(r138_config(&agent, &[R132_ROW], &agent_type, Some(&[R132_ROW])));
-            let call = agent.load_session(acp::LoadSessionRequest::new(sid.clone(), fx.cwd.clone()));
-            tokio::time::timeout(WAIT, call).await.expect("load timed out").expect("cold load");
-            assert_eq!(r127_sampling(&agent, &sid).await.model, R132_ROW, "the load restored onto the row");
-            let limit = r138_limit(&agent, &sid).await;
-            assert!(limit < R127_MILLION, "precondition: the pair's known limit ({limit}) is below the row's 1M");
-            limits.push(limit);
-            seen.push((step, r127_window(&agent, &sid).await));
-            agent.close_session(acp::CloseSessionRequest::new(sid.clone())).await.expect("close");
-            drop(agent);
-        }
-        let limit = limits.first().copied().expect("a limit");
-        assert_eq!(seen, vec![("resume", limit), ("resume 2", limit)], "a blocked restore is capped like an automatic switch");
-        assert!(r138_summary(&info).auto_window, "the fallback is saved as an automatic switch");
-    });
-}
 #[test]
 #[serial_test::serial]
 fn missing_profile_stays_toolless_on_cold_resume() {

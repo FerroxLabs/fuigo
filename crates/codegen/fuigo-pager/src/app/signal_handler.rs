@@ -22,8 +22,9 @@ use agent_client_protocol as acp;
 use super::ScreenMode;
 use crate::signal_streams::SignalStreams;
 
-/// Whether the active screen mode is fullscreen. Set by [`install`].
-static SCREEN_MODE_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+/// Active screen mode for teardown in the signal path.
+static SCREEN_MODE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(ScreenMode::INITIAL_U8);
 
 /// Most recently active session ID for signal-handler cleanup.
 /// `parking_lot::Mutex` avoids poisoning in the `-> !` exit path.
@@ -55,7 +56,7 @@ static TERMINAL_OWNED: AtomicBool = AtomicBool::new(false);
 
 /// Mode-only update for in-process switches; never re-run [`install`] (it would spawn a second signal task).
 pub(crate) fn set_mode(mode: ScreenMode) {
-    SCREEN_MODE_FULLSCREEN.store(mode.is_fullscreen(), Ordering::Release);
+    SCREEN_MODE.store(mode.to_u8(), Ordering::Release);
 }
 
 /// Install signal handlers for the TUI lifecycle. Call after `init_terminal`.
@@ -217,11 +218,7 @@ fn shutdown_with_terminal_restore(exit_code: i32) -> ! {
     if !TERMINAL_OWNED.load(Ordering::Acquire) {
         flush_telemetry_and_exit(exit_code);
     }
-    let mode = if SCREEN_MODE_FULLSCREEN.load(Ordering::Acquire) {
-        ScreenMode::Fullscreen
-    } else {
-        ScreenMode::Inline
-    };
+    let mode = ScreenMode::from_u8(SCREEN_MODE.load(Ordering::Acquire));
     // Signal-path shutdown has no terminal handle, so fall back to the screen bottom for the final cursor position
     crate::app::terminal_restore::emit_terminal_teardown_sequences(mode, None);
     let _ = crossterm::terminal::disable_raw_mode();

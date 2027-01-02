@@ -160,6 +160,7 @@ async fn screen_view_is_private_to_the_approved_session_and_provider() {
                     85.into(),
                     Default::default(),
                     None,
+                    None,
                 )
                 .await
                 .unwrap();

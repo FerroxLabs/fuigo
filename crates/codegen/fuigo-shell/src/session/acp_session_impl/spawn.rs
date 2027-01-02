@@ -2143,21 +2143,18 @@ pub(crate) async fn spawn_session_actor(
     if let Some(screen) = &mut screen {
         screen.commands = Some(cmd_tx.downgrade());
     }
-    let screen_off = if startup_hints.host_owns_screen {
+    let (detached, hosted) = {
+        let control = client_caps.screen.lock();
+        (control.detached, control.host_owns_screen == Some(true))
+    };
+    let screen_off = if hosted {
         Some("the host controls the screen")
-    } else if initial_client_mcp_servers.servers().iter().any(|s| {
-        matches!(
-            crate::session::managed_mcp::mcp_server_name(s),
-            "browser" | "computer"
-        )
-    }) {
-        Some("the host gave a computer or browser server")
     } else if !effective_config.toolset.screen {
         Some("not switched on")
     } else if configured && screen.is_none() {
         Some("not in the allowed tools")
     } else {
-        screen.is_none().then_some("not Fuigo's own terminal app")
+        (detached || screen.is_none()).then_some("not Fuigo's own terminal app")
     };
     fuigo_telemetry::unified_log::info(
         "shell.screen.computer_control",
@@ -3371,9 +3368,16 @@ impl crate::session::mcp_restart::RestartActions for SessionRestartActions {
     }
     #[tracing::instrument(level = "debug", skip_all)]
     async fn respawn_stdio(&self, server: &str) -> Result<(), String> {
-        self.session.respawn_stdio(server).await
+        self.session.respawn_stdio(server, None).await.map(|_| ())
     }
     #[tracing::instrument(level = "debug", skip_all)]
+    async fn respawn_owned_stdio(
+        &self,
+        server: &str,
+        id: u64,
+    ) -> Result<Option<fuigo_mcp::servers::McpClientEvent>, String> {
+        self.session.respawn_stdio(server, Some(id)).await
+    }
     async fn is_http_server_configured(&self, server: &str) -> bool {
         self.session.is_http_server_configured(server).await
     }

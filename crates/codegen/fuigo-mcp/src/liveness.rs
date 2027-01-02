@@ -60,10 +60,14 @@ pub(crate) type SharedLivenessSlot = Arc<parking_lot::Mutex<Option<TransportLive
 ///
 /// Both watcher-exit arms (transport closed, transient state drift) clear the slot.
 /// A later [`McpClient::arm_liveness_watcher`] can then install a fresh handle.
-/// The taken handle is dropped outside the critical section; the lock is held for nanoseconds.
-fn clear_liveness_slot(slot: &SharedLivenessSlot) {
-    let stale_handle = slot.lock().take();
-    drop(stale_handle);
+/// The token identifies the watcher that still owns the slot.
+fn clear_liveness_slot(slot: &SharedLivenessSlot, token: &CancellationToken) -> bool {
+    let mut slot = slot.lock();
+    if token.is_cancelled() {
+        return false;
+    }
+    drop(slot.take());
+    true
 }
 
 /// RAII handle for the per-client liveness task.
@@ -149,6 +153,7 @@ pub fn spawn_transport_liveness(
                     match client.liveness_check().await {
                         LivenessCheck::Healthy => continue,
                         LivenessCheck::TransportClosed => {
+                            client.note_transport_closed();
                             tracing::info!(
                                 server = %server_name_for_task,
                                 "transport liveness watcher detected closed transport",
@@ -159,15 +164,17 @@ pub fn spawn_transport_liveness(
                             // Its `DropGuard` cancels the very `CancellationToken` this task is `select!`ing on
                             // That is benign because we `return` immediately
                             // But DO NOT add any post-`return` work that re-enters the `select!`; it would race this self-cancel
-                            clear_liveness_slot(&liveness_slot);
+                            if !clear_liveness_slot(&liveness_slot, &token) {
+                                return;
+                            }
 
                             if on_event
-                                .send(McpClientEvent::TransportClosed {
+                                .send(client.owned_event(McpClientEvent::TransportClosed {
                                     server: server_name_for_task.clone(),
                                     // Bind the event to THIS client instance
                                     // The dispatcher can then skip evicting a replacement registered under the same name
                                     client_id: client.client_id(),
-                                })
+                                }))
                                 .is_err()
                             {
                                 tracing::debug!(
@@ -185,7 +192,7 @@ pub fn spawn_transport_liveness(
                                 server = %server_name_for_task,
                                 "transport liveness watcher: state drifted out of Ready, exiting silently",
                             );
-                            clear_liveness_slot(&liveness_slot);
+                            clear_liveness_slot(&liveness_slot, &token);
                             return;
                         }
                     }

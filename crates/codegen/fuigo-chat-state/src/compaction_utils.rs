@@ -20,7 +20,8 @@ pub struct ModelRequestHistory(Vec<ConversationItem>);
 /// They are persisted state, never model input: every path that turns history into a model request or a summarizer, segment,
 /// recap or dream input goes through this (directly or via [`ModelRequestHistory::from_raw`] / the `prepare_conversation_*`
 /// functions). Stored history is NOT touched by it; compaction carries the markers forward separately.
-pub fn drop_peer_state_markers(conversation: Vec<ConversationItem>) -> Vec<ConversationItem> {
+pub fn drop_peer_state_markers(mut conversation: Vec<ConversationItem>) -> Vec<ConversationItem> {
+    ConversationItem::omit_rejected_images(&mut conversation);
     conversation
         .into_iter()
         .filter(|item| !item.is_peer_influence_marker())
@@ -866,6 +867,7 @@ pub fn extract_messages_since_last_user(
         .filter_map(|item| match item {
             ConversationItem::Assistant(a) => Some(ConversationItem::Assistant(a.clone())),
             ConversationItem::ToolResult(t) => Some(ConversationItem::ToolResult(ToolResultItem {
+                rejected_image_parts: Vec::new(),
                 screen: None,
                 tool_call_id: t.tool_call_id.clone(),
                 content: std::sync::Arc::<str>::from("Tool call omitted..."),
@@ -905,6 +907,7 @@ pub fn extract_messages_since_last_real_user(
         .filter_map(|item| match item {
             ConversationItem::Assistant(a) => Some(ConversationItem::Assistant(a.clone())),
             ConversationItem::ToolResult(t) => Some(ConversationItem::ToolResult(ToolResultItem {
+                rejected_image_parts: Vec::new(),
                 screen: None,
                 tool_call_id: t.tool_call_id.clone(),
                 content: std::sync::Arc::<str>::from("Tool call omitted..."),
@@ -979,6 +982,7 @@ fn extract_messages_since_last_compaction_anchor(
             }
             ConversationItem::ToolResult(result) => {
                 Some(ConversationItem::ToolResult(ToolResultItem {
+                    rejected_image_parts: Vec::new(),
                     screen: None,
                     tool_call_id: result.tool_call_id.clone(),
                     content: std::sync::Arc::<str>::from("Tool call omitted..."),

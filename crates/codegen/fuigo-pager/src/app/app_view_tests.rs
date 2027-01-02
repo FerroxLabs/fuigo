@@ -91,6 +91,7 @@ pub(crate) fn test_app() -> AppView {
     AppView {
         pending_startup: None,
         active_view: ActiveView::Welcome,
+        reader: None,
         auth_return_view: None,
         agents: indexmap::IndexMap::new(),
         next_agent_id: 0,
@@ -2342,7 +2343,7 @@ fn minimal_toggle_queue_chord_shows_queue_block() {
         "full TUI must keep the queue-pane toggle, got {out:?}"
     );
 }
-fn welcome_session_entry(id: &str) -> SessionPickerEntry {
+pub(in crate::app) fn welcome_session_entry(id: &str) -> SessionPickerEntry {
     SessionPickerEntry {
         id: id.into(),
         summary: id.into(),

@@ -62,6 +62,54 @@ pub struct SessionNotification {
     pub meta: Option<serde_json::Value>,
 }
 
+pub const NATIVE_STORE_TIMEOUT_NOTICE: &str = "Fuigo couldn't read this computer's certificates in time and started without them. If you need a company certificate, restart Fuigo.";
+
+pub(crate) static NATIVE_STORE_NOTICE_SENT: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+pub(crate) fn send_native_store_notice(
+    sent: &std::sync::Mutex<bool>,
+    session_id: acp::SessionId,
+    send: impl FnOnce(SessionNotification) -> bool,
+) -> bool {
+    let mut sent = sent.lock().unwrap_or_else(|error| error.into_inner());
+    if !*sent {
+        let mut meta = acp::Meta::new();
+        fuigo_acp_lib::prompt_scope::PromptScope::session().stamp(&mut meta);
+        *sent = send(SessionNotification {
+            session_id,
+            update: SessionUpdate::ConfigNotice {
+                message: NATIVE_STORE_TIMEOUT_NOTICE.into(),
+            },
+            meta: Some(serde_json::Value::Object(meta)),
+        });
+    }
+    *sent
+}
+
+pub(crate) fn native_store_notice_line(notice: SessionNotification) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "_fuigo/session_notification",
+        "params": { "method": "fuigo/session_notification", "params": notice },
+    })
+    .to_string()
+}
+
+pub(crate) fn notify_native_store_timeout(
+    gateway: &fuigo_acp_lib::AcpAgentGatewaySender,
+    session_id: acp::SessionId,
+    sent: &std::sync::Mutex<bool>,
+) {
+    send_native_store_notice(sent, session_id, |notice| {
+        serde_json::value::to_raw_value(&notice).is_ok_and(|params| {
+            gateway.forward_fire_and_forget(acp::ExtNotification::new(
+                "fuigo/session_notification",
+                params.into(),
+            ))
+        })
+    });
+}
+
 /// Wire usage for ACP `_meta.usage` and `TurnCompleted.usage`.
 ///
 /// # Wire contract (ACP vs headless)

@@ -2462,17 +2462,21 @@ pub trait StorageAdapter: Send + Sync {
     /// Read-modify-write the session's `usage.json` under an exclusive lock on a sidecar `usage.json.lock`.
     /// Two processes that both append turns to one session (a leader and an attached client, a resume racing a live
     /// session) lose none of them, because the lock spans the whole read-modify-write.
-    /// Returns the file that was written.
+    /// Returns the written file and any error syncing its directory after replacement.
     async fn update_usage(
         &self,
         info: &Info,
+        switch: Option<std::sync::Arc<crate::agent::credential_scrub::SwitchControl>>,
         update: Box<
             dyn FnOnce(
                     Option<crate::session::usage_file::SessionUsageFile>,
                 ) -> crate::session::usage_file::SessionUsageFile
                 + Send,
         >,
-    ) -> io::Result<crate::session::usage_file::SessionUsageFile>;
+    ) -> io::Result<(
+        crate::session::usage_file::SessionUsageFile,
+        Option<io::Error>,
+    )>;
 
     async fn write_usage(
         &self,

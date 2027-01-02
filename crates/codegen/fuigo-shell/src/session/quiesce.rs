@@ -580,11 +580,34 @@ pub(crate) fn entry(session_id: &str) -> Option<ParkEntry> {
     lock().parked.get(session_id).cloned()
 }
 
+/// Loaded sessions whose actor still runs a model in place of their own. They start no turn and make no side call: it would
+/// be paid for on a model nobody chose.
+static STAND_INS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn hold_for_own_model(session_id: &str) {
+    STAND_INS.lock().insert(session_id.to_owned());
+}
+
+pub(crate) fn awaits_own_model(session_id: &str) -> bool {
+    STAND_INS.lock().contains(session_id)
+}
+
+/// Whether the session was held.
+pub(crate) fn release_for_own_model(session_id: &str) -> bool {
+    let held = STAND_INS.lock().remove(session_id);
+    if held {
+        // A paused workflow run looks again.
+        crate::session::acp_session::sampler_turn::user_turn_cleared_hold();
+    }
+    held
+}
+
 /// `session_id` itself is parking or parked: it starts no turn, drains no notifications and runs no
 /// post-turn side work. A subagent of a parked root is not held here: its turn may be admitted (so its
 /// spawner's admission wait never times out) and then blocks at its first model call ([`is_parked`]).
 pub(crate) fn is_self_quiesced(session_id: &str) -> bool {
-    lock().parked.contains_key(session_id)
+    awaits_own_model(session_id) || lock().parked.contains_key(session_id)
 }
 
 impl Inner {

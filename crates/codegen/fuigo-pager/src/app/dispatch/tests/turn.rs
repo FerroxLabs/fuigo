@@ -1839,13 +1839,16 @@ fn reconcile_applies_stashed_running_adoption() {
     // The leader's running_prompt_id broadcast arrived mid-teardown and was stashed (same as the PromptResponse path)
     app.pending_running_adoptions.insert(
         id,
-        crate::app::acp_handler::PendingRunningAdoption {
+        [crate::app::acp_handler::PendingRunningAdoption {
             prompt_id: "pid-next".into(),
             text: Some("queued prompt".into()),
             combined_texts: None,
             kind: "prompt".into(),
             turn_ended: false,
-        },
+            terminal: None,
+            scope: None,
+        }]
+        .into(),
     );
     arm_reconcile(
         &mut app,

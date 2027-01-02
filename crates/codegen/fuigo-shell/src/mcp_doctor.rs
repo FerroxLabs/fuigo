@@ -772,7 +772,7 @@ pub async fn list_tools(cwd: &Path, name: &str) -> Result<ServerTools, Check> {
     use crate::session::acp_session::mcp::{tool_cache_enabled, write_tool_cache};
 
     let server = startable_server(cwd, name, &session_compat())?;
-    let stamp = mcp_approvals::read_stamp(&server);
+    let stamp = mcp_approvals::read_tool_cache_stamp(&server);
     let client = connect_standalone(server, cwd).await?;
     let state = mcp_servers::McpState::new(Vec::new());
     let (tools, _) = client
@@ -781,6 +781,7 @@ pub async fn list_tools(cwd: &Path, name: &str) -> Result<ServerTools, Check> {
         .map_err(|e| format_mcp_error("tools/list failed", &e))?;
     if let Some(stamp) = stamp
         && tool_cache_enabled()
+        && !client.has_auth()
         && client.launch_digest() == Some(stamp.digest.as_str())
     {
         let instructions = client.live_instructions().await;
@@ -857,7 +858,9 @@ pub fn forget_cached_tools(config_path: &Path, name: &str) {
         let dir = config_path.parent().and_then(Path::parent);
         DefinitionOrigin::project_dir(dir.unwrap_or(config_path), config_path)
     };
-    fuigo_mcp::tool_cache::remove(&origin.key(name));
+    let key = origin.key(name);
+    fuigo_mcp::tool_cache::remove(&key);
+    fuigo_mcp::tool_cache::remove(&mcp_approvals::lazy_cache_key(&key));
 }
 
 // ── Entry point ─────────────────────────────────────────────────

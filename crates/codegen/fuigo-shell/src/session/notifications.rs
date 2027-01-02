@@ -20,6 +20,8 @@ pub const INLINE_IMAGE_PREVIEWS_ON_METHOD: &str = "fuigo/inline_image_previews_o
 #[derive(Default)]
 pub(crate) struct ScreenControl {
     pub detached: bool,
+    pub leader: bool,
+    pub host_owns_screen: Option<bool>,
     pub active: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -27,7 +29,6 @@ pub(crate) struct ScreenControl {
 #[derive(Clone)]
 pub(crate) struct SessionClientCaps {
     pub status_line: Arc<AtomicBool>,
-    pub host_owns_screen: Arc<AtomicBool>,
     pub screen: Arc<parking_lot::Mutex<ScreenControl>>,
     pub user_message_echo: Arc<AtomicBool>,
     pub pager_dream: Arc<AtomicBool>,
@@ -45,7 +46,6 @@ impl SessionClientCaps {
     pub(crate) fn new(status_line: bool, user_message_echo: bool) -> Self {
         Self {
             status_line: Arc::new(AtomicBool::new(status_line)),
-            host_owns_screen: Arc::default(),
             screen: Arc::default(),
             user_message_echo: Arc::new(AtomicBool::new(user_message_echo)),
             pager_dream: Arc::default(),

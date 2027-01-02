@@ -725,9 +725,15 @@ impl SessionActor {
         };
         let chat = self.chat_state_handle.clone();
         let response = sampling_client
-            .conversation_collect_with_usage(request, move |model, usage, cost| {
-                chat.record_model_call_usage(Some(model), usage, None, cost);
-            })
+            .conversation_collect_with_usage(
+                request,
+                std::time::Duration::from_secs(300),
+                move |model, usage, cost, _| {
+                    if let Some(usage) = usage {
+                        chat.record_model_call_usage(Some(model), usage, None, cost);
+                    }
+                },
+            )
             .await
             .map_err(|e| {
                 crate::acp_error::internal_error(format!("dream model call failed: {e}"))

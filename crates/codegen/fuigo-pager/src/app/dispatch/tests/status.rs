@@ -1226,7 +1226,7 @@ fn dispatch_reset_session_title_clears_titles_and_emits_effect() {
         ] => {
             assert_eq!(*agent_id, AgentId(0));
             assert_eq!(session_id.0.as_ref(), "test-session");
-            assert_eq!(cwd, std::path::Path::new("/tmp"));
+            assert_eq!(cwd, &agent.session.cwd);
             assert_eq!(
                 *kind,
                 fuigo_shell::session::unified_list::SessionKind::Build

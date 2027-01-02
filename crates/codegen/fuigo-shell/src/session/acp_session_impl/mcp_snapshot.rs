@@ -3,8 +3,6 @@
 
 use super::*;
 
-pub(super) const MCP_INIT_CANCELLED_CONFIG_CHANGED: &str = "config_changed";
-
 impl McpReminderMode {
     pub(super) fn from_env() -> Self {
         match std::env::var("MCP_REMINDER_MODE")
@@ -48,6 +46,7 @@ pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder_with(
         ServerMetadata, ToolMetadata, extract_parameter_names, split_qualified_name,
     };
 
+    let revision = mcp_state.lock().await.invalidate_tool_snapshot();
     let all_defs = tool_bridge.tool_definitions().await;
     let mut seen_tools = std::collections::HashSet::new();
     let mut mcp_tools: Vec<ToolMetadata> = all_defs
@@ -125,11 +124,14 @@ pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder_with(
     let servers_with_tools: std::collections::HashSet<&str> =
         mcp_tools.iter().map(|t| t.server_name.as_str()).collect();
 
+    let state = mcp_state.lock().await;
+    if state.tool_snapshot_revision() != revision {
+        return;
+    }
     let server_metadata: Vec<ServerMetadata> = {
-        let mcp_state = mcp_state.lock().await;
         let mut metadata = Vec::new();
         // Pooled servers ship instructions too; reading them sends nothing.
-        for (name, client) in mcp_state.session_clients() {
+        for (name, client) in state.session_clients() {
             if servers_with_tools.contains(name.as_str()) {
                 metadata.push(ServerMetadata {
                     description: client.server_instructions().await,
@@ -148,6 +150,8 @@ pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder_with(
         snapshot.servers = server_metadata;
         snapshot.mcp_initialized = mcp_initialized;
     }
+
+    drop(state);
 
     tool_bridge
         .update_resource(fuigo_tools::types::resources::ManagedGatewayToolCatalog(
@@ -193,8 +197,9 @@ pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder_with(
         crate::session::mcp_descriptors::materialize_descriptors_for_clients(&mcps_root, clients)
             .await;
         for (name, _) in pooled {
+            let id = mcp_state.lock().await.server_id(&name);
             let Some(Ok((client, call, deadline))) =
-                fuigo_mcp::servers::start_gated_pooled_call(&mcp_state, &name, None).await
+                fuigo_mcp::servers::start_gated_pooled_call(&mcp_state, &name, None, id).await
             else {
                 continue;
             };
@@ -383,6 +388,7 @@ impl SessionActor {
     /// Per-server `list_tools` failures are logged and skipped.
     /// Afterwards the tool metadata snapshot is refreshed so `search_tool` stays accurate.
     pub(super) async fn re_register_mcp_tools_on_rebuilt_bridge(&self) {
+        self.mcp_state.lock().await.invalidate_tool_snapshot();
         // F2-SHARE: pooled servers list again through their leases, onto the new bridge.
         // Boxed: a model switch awaits this inline on the session thread (8 MB stack).
         Box::pin(self.relist_leases()).await;
@@ -408,71 +414,38 @@ impl SessionActor {
             "re_register_mcp_tools_on_rebuilt_bridge: re-registering MCP tools from existing clients"
         );
 
-        let mcp_state_arc = std::sync::Arc::clone(&self.mcp_state);
-        let mut all_ui_tools: std::collections::HashMap<
-            String,
-            Vec<crate::extensions::mcp::McpToolEntry>,
-        > = std::collections::HashMap::new();
-
-        for (server_name, client) in &clients {
-            // A server still `cached` gets its cached list now instead of parking on its handshake, and a
-            // re-list is queued for its settle (which re-registers here when the live list differs).
+        for (server_name, client) in clients {
             let cached_tools = {
                 let st = self.mcp_state.lock().await;
                 st.cached
-                    .contains(server_name.as_str())
-                    .then(|| st.listed_tools.get(server_name).cloned())
+                    .contains(&server_name)
+                    .then(|| st.listed_tools.get(&server_name).cloned())
                     .flatten()
             };
             if let Some(tools) = cached_tools {
                 let registrations = client
-                    .registrations_from_tools(tools, std::sync::Arc::clone(&mcp_state_arc))
+                    .registrations_from_tools(tools.clone(), Arc::clone(&self.mcp_state))
                     .await;
                 let mut st = self.mcp_state.lock().await;
-                if st.cached.contains(server_name.as_str()) {
-                    st.relist_after_settle.insert(server_name.clone());
-                    for reg in registrations {
-                        self.register_mcp_tool(server_name, reg, &mut st, &mut all_ui_tools)
-                            .await;
-                    }
+                if !st
+                    .get_client(&server_name)
+                    .is_some_and(|c| Arc::ptr_eq(c, &client))
+                {
                     continue;
                 }
-                // Settled meanwhile: the live list below no longer parks.
+                if st.cached.contains(&server_name) {
+                    let ui_tools = self
+                        .replace_server_tools(&server_name, tools, registrations, &mut st)
+                        .await;
+                    self.emit_mcp_tools_changed_notifications(ui_tools);
+                    continue;
+                }
             }
-            let (tools, registrations) = match client
-                .get_tools_and_registrations(std::sync::Arc::clone(&mcp_state_arc))
-                .await
-            {
-                Ok(regs) => regs,
-                Err(e) => {
-                    tracing::warn!(
-                        session_id = %self.session_info.id.0,
-                        server = %server_name,
-                        error = %e,
-                        "re_register_mcp_tools_on_rebuilt_bridge: failed to list tools, skipping server"
-                    );
-                    continue;
-                }
-            };
-
-            let tool_count = registrations.len();
-            let mcp_state = self.mcp_state.lock().await;
-            let ui_tools = self
-                .register_live_tools(server_name, client, tools, registrations, mcp_state)
+            self.relist_mcp_server_tools_bounded(&server_name, None, None, true, None)
                 .await;
-            all_ui_tools.extend(ui_tools);
-
-            tracing::info!(
-                session_id = %self.session_info.id.0,
-                server = %server_name,
-                tool_count,
-                "re_register_mcp_tools_on_rebuilt_bridge: re-registered tools"
-            );
         }
 
-        // Refresh the snapshot so search_tool returns accurate results against the newly-registered tools
         self.refresh_mcp_snapshot_and_schedule_reminder().await;
-        self.emit_mcp_tools_changed_notifications(all_ui_tools);
     }
 }
 

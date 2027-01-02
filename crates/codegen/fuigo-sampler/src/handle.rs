@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use tokio::sync::{mpsc, oneshot};
 
 use fuigo_sampling_types::{ConversationRequest, ConversationResponse, SamplingError};
@@ -26,6 +28,8 @@ pub struct CollectedSamplingResult {
     pub doom_loop_recovery_attempts: Vec<DoomLoopRecoveryAttempt>,
     /// Calls made for this request so far, resends and doom-loop resamples included.
     pub attempts: u32,
+    /// A response header ruled out resending the same payload.
+    pub provider_veto: bool,
     /// Usage and cost of every attempt; `unknown_liability` when one was sent, not refused, and ended without a usage report.
     pub accounting: fuigo_sampling_types::AttemptAccounting,
 }
@@ -75,6 +79,7 @@ impl SamplerHandle {
             request: Box::new(request),
             config: None,
             completion_tx: None,
+            accounting: None,
         });
     }
 
@@ -91,6 +96,7 @@ impl SamplerHandle {
             request: Box::new(request),
             config: Some(Box::new(config)),
             completion_tx: None,
+            accounting: None,
         });
     }
 
@@ -147,6 +153,17 @@ impl SamplerHandle {
         request_id: RequestId,
         request: ConversationRequest,
     ) -> CollectedSamplingResult {
+        self.submit_and_collect_with_accounting(request_id, request, None)
+            .await
+    }
+
+    /// Shares the request's latest receipt even when the caller stops awaiting completion.
+    pub async fn submit_and_collect_with_accounting(
+        &self,
+        request_id: RequestId,
+        request: ConversationRequest,
+        accounting: Option<Arc<Mutex<crate::AccountingLedger>>>,
+    ) -> CollectedSamplingResult {
         let (completion_tx, completion_rx) = oneshot::channel();
         let step = crate::retry::StepSends::submission(request.prior_sends);
         // Cancel even a queued request without waiting for another actor command.
@@ -157,6 +174,7 @@ impl SamplerHandle {
             request: Box::new(request),
             config: None,
             completion_tx: Some(completion_tx),
+            accounting,
         });
         let result = completion_rx.await;
         let _ = guard.disarm();
@@ -168,6 +186,7 @@ impl SamplerHandle {
             doom_loop_signals: Vec::new(),
             doom_loop_recovery_attempts: Vec::new(),
             attempts: 0,
+            provider_veto: false,
             accounting: Default::default(),
         })
     }

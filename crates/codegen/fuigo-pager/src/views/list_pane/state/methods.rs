@@ -153,6 +153,16 @@ impl ListPaneState {
         items.get(pi)
     }
 
+    pub(crate) fn reader_row<'a, T: ListItem>(&self, items: &'a [T]) -> (&'a str, usize, usize) {
+        let i = self.selected_index().unwrap_or(0);
+        let text = self
+            .selected_index()
+            .and_then(|i| self.item_at(i, items))
+            .map(ListItem::search_text)
+            .unwrap_or_default();
+        (text, i, self.visible_count())
+    }
+
     /// Total height in visual lines (from the layout cache).
     pub fn total_height(&self) -> usize {
         self.layout.total_height()

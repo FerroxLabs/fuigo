@@ -274,7 +274,7 @@ async fn clear_replace_and_drop_release_only_the_local_membership() {
         let view = reservation.ready().await.expect("A ready");
         let mut a = McpState::new(vec![acp::McpServer::Stdio(fixture.server())]);
         a.publish_shared(
-            a.generation(),
+            a.server_id(NAME).expect("configured"),
             NAME.to_owned(),
             reservation,
             &view,
@@ -571,7 +571,14 @@ async fn a_new_source_revision_invalidates_the_prepared_winner_before_spawn() {
     fixture.revision.store(2, Ordering::SeqCst);
     let fresh = fixture.prepare(&pool).await;
     let winner = pool
-        .reserve(old, SessionIncarnation(1), fixture.endpoint(), WAIT, false)
+        .reserve(
+            old,
+            SessionIncarnation(1),
+            fixture.endpoint(),
+            WAIT,
+            false,
+            false,
+        )
         .await
         .unwrap();
     tokio::task::spawn_blocking(move || rx.recv_timeout(WAIT).unwrap())
@@ -582,7 +589,7 @@ async fn a_new_source_revision_invalidates_the_prepared_winner_before_spawn() {
         let pool = pool.clone();
         let endpoint = fixture.endpoint();
         async move {
-            pool.reserve(fresh, SessionIncarnation(2), endpoint, WAIT, false)
+            pool.reserve(fresh, SessionIncarnation(2), endpoint, WAIT, false, false)
                 .await
                 .unwrap()
         }
@@ -818,6 +825,43 @@ async fn failed_handshakes_continue_the_ladder_until_reconnect() {
         .await,
         Err(ShareError::Unavailable)
     ));
+    let hold = f.hold("initialize");
+    let (a, b) = tokio::join!(
+        pool.reserve(
+            f.prepare(&pool).await,
+            SessionIncarnation(1),
+            f.endpoint(),
+            WAIT,
+            true,
+            true
+        ),
+        pool.reserve(
+            f.prepare(&pool).await,
+            SessionIncarnation(2),
+            f.endpoint(),
+            WAIT,
+            true,
+            true
+        ),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    f.saw("method", "initialize", 5).await;
+    std::fs::remove_file(hold).unwrap();
+    let (a, b) = tokio::join!(a.ready(), b.ready());
+    assert!(matches!(a, Err(ShareError::Start)) && matches!(b, Err(ShareError::Start)));
+    assert_eq!(f.count("event", "start"), 5);
+    assert!(matches!(
+        pool.attach(
+            f.prepare(&pool).await,
+            SessionIncarnation(1),
+            f.endpoint(),
+            WAIT,
+            true
+        )
+        .await,
+        Err(ShareError::Unavailable)
+    ));
+
     std::fs::remove_file(marker).unwrap();
     let fresh = f.prepare(&pool).await;
     pool.reconnect(&fresh);
@@ -828,7 +872,7 @@ async fn failed_handshakes_continue_the_ladder_until_reconnect() {
     )
     .await;
     assert!(lease.current().is_ok());
-    assert_eq!(f.count("event", "start"), 5);
+    assert_eq!(f.count("event", "start"), 6);
     host.close().await.unwrap();
 }
 

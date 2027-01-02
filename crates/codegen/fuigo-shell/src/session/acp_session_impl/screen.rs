@@ -33,7 +33,6 @@ pub(crate) struct Screen {
     disabled: Vec<String>,
     instructions: String,
     task: TokioMutex<Task>,
-    target: Arc<TokioMutex<desktop::Target>>,
     cancel: RefCell<CancellationToken>,
     correction: RefCell<CancellationToken>,
     pub(super) followup: Cell<Option<String>>,
@@ -72,12 +71,11 @@ impl Screen {
         hints: &crate::session::StartupHints,
         config: &crate::tools::ShellToolsetConfig,
     ) -> Option<Self> {
-        caps.host_owns_screen
-            .store(hints.host_owns_screen, std::sync::atomic::Ordering::Release);
-        if hints.is_subagent
-            || hints.hook_agent
-            || !(hints.host_owns_screen || local_client(client, origin))
-        {
+        let control = caps.screen.lock();
+        let eligible = control.leader
+            || control.host_owns_screen == Some(true)
+            || local_client(client, origin);
+        if hints.is_subagent || hints.hook_agent || !eligible {
             return None;
         }
         Self::from_config(config)
@@ -144,6 +142,11 @@ impl Screen {
                         t["inputSchema"]["properties"]["actions"]["items"]["properties"]["hover"]
                             ["description"] =
                             json!("Requires foreground input. For tooltips use wait_ms:2000.");
+                        // Enter opens the name in a window of its own that takes no input from us.
+                        t["description"] = json!(format!(
+                            "{} In Finder rename with set on the item's name, never with Enter.",
+                            t["description"].as_str().unwrap_or_default()
+                        ));
                     }
                     // Typing "a.txt" while extensions are hidden creates "a.txt.txt", and the window still shows "a.txt".
                     if cfg!(windows) && t["name"] == "computer" {
@@ -160,7 +163,6 @@ impl Screen {
             tools,
             instructions: catalog["instructions"].as_str()?.into(),
             task: TokioMutex::default(),
-            target: Default::default(),
             cancel: RefCell::default(),
             correction: RefCell::default(),
             followup: Cell::default(),
@@ -180,15 +182,21 @@ impl Screen {
         let task = self.task.try_lock().ok();
         if task
             .as_ref()
-            .is_some_and(|t| matches!(t.approval, Some(None | Some(false))))
+            .is_some_and(|t| matches!(t.continuation, Some(None | Some(false))))
         {
             return;
         }
+        let browser_denied = task
+            .as_ref()
+            .is_some_and(|t| matches!(t.browser_approval, Some(None | Some(false))));
         // Switching to discovery order after startup invalidates the provider's cached prefix.
         for t in &self.tools {
             let Some(name) = t["name"].as_str().filter(|name| self.has(name)) else {
                 continue;
             };
+            if browser_denied && name.starts_with("agent_browser_") {
+                continue;
+            }
             tools.push(
                 ToolDefinition::function(name, t["description"].as_str(), t["inputSchema"].clone())
                     .into(),
@@ -275,23 +283,27 @@ impl SessionActor {
     }
 
     pub(super) fn host_controls_screen(&self) -> bool {
-        self.notifications
-            .client_caps
-            .host_owns_screen
-            .load(std::sync::atomic::Ordering::Acquire)
-            || self
-                .initial_client_mcp_servers
+        self.screen_client_gate().1
+    }
+
+    fn screen_client_gate(&self) -> (bool, bool) {
+        let control = self.notifications.client_caps.screen.lock();
+        let hosted = control.host_owns_screen.unwrap_or_else(|| {
+            self.initial_client_mcp_servers
                 .borrow()
                 .servers()
                 .iter()
                 .any(|s| matches!(mcp_server_name(s), "browser" | "computer"))
+        });
+        (control.detached, hosted)
     }
 
     pub(super) fn local_screen(&self) -> Option<&Screen> {
         let screen = self.screen.as_ref()?;
+        let (detached, hosted) = self.screen_client_gate();
         if screen.cancel.borrow().is_cancelled()
-            || self.notifications.client_caps.screen.lock().detached
-            || self.host_controls_screen()
+            || detached
+            || hosted
             || self.permissions.is_peer_influenced()
             || self.peer_admission.gate().turn_tools_sealed()
             || self.plan_mode.lock().is_active()
@@ -305,7 +317,10 @@ impl SessionActor {
 
 #[derive(Default)]
 struct Task {
-    approval: Option<Option<bool>>,
+    browser_approval: Option<Option<bool>>,
+    continuation: Option<Option<bool>>,
+    front: Option<bool>,
+    in_front: bool,
     turns: usize,
     counted: bool,
     recheck: bool,
@@ -319,6 +334,7 @@ struct Task {
     web: Option<web::Web>,
     web_driver: Option<Running>,
     target: Target,
+    desktop_target: Arc<TokioMutex<desktop::Target>>,
     photos: [Photos; 2],
     source: usize,
 }
@@ -373,7 +389,10 @@ impl Photos {
             });
         let (ext, bytes) = image.unwrap_or_else(|| {
             let reason = format!("No picture for {moment}. The driver supplied no usable image.");
-            actor.tell_config_notice(reason.clone());
+            // Before the first look there is no picture yet, which is not worth a notice.
+            if data.is_some() || self.last.is_some() {
+                actor.tell_config_notice(reason.clone());
+            }
             ("txt", reason.into_bytes())
         });
         let name = if self.name.is_empty() {
@@ -429,7 +448,11 @@ struct Target {
 }
 
 impl Target {
-    fn driver_points(&self, args: &mut Value) -> Result<()> {
+    fn prepare_input(&self, args: &mut Value) -> Result<()> {
+        ensure!(
+            self.view.is_some() || args["actions"].as_array().is_none_or(Vec::is_empty),
+            "No actions sent. Observe with {{}} before acting."
+        );
         let (Some(info), Some(view)) = (self.resize, self.view) else {
             return Ok(());
         };
@@ -941,6 +964,7 @@ impl Task {
         actor: &SessionActor,
         pid: Option<u64>,
         access: &Access<'_>,
+        starting: &Cell<bool>,
         cancel: &CancellationToken,
     ) -> Result<Option<Value>> {
         let screen = actor.local_screen().context("Screen control unavailable")?;
@@ -953,11 +977,16 @@ impl Task {
             .as_ref()
             .context("Missing screen lock")?
             .scratch_dir();
-        let session = Session::start_cancellable(driver.path(), dir, true, cancel.clone())
-            .await
+        starting.set(true);
+        let session =
+            Session::start_cancellable(driver.path(), dir, self.in_front, cancel.clone()).await;
+        starting.set(false);
+        let session = session
             .inspect_err(|_| self.lock = None)
             .context("Could not restart desktop. Last action uncertain.")?;
-        let session = self.desktop.insert(session.with_target(&screen.target));
+        let session = self
+            .desktop
+            .insert(session.with_target(&self.desktop_target));
         self.refreshed = true;
         let Some(pid) = pid else { return Ok(None) };
         let fresh = self
@@ -984,7 +1013,7 @@ impl Task {
         starting: &Cell<bool>,
         cancel: &CancellationToken,
     ) -> Result<Option<Value>> {
-        if let Some(answer) = self.approval {
+        if let Some(answer) = self.continuation {
             approved(answer)?;
         }
         if std::mem::replace(&mut self.counted, true) {
@@ -1009,7 +1038,7 @@ impl Task {
                 .screen_question(id, &mut self.photos[self.source], question)
                 .await?;
             self.turns += 1;
-            self.approval = Some(answer);
+            self.continuation = Some(answer);
             approved(answer)?;
             self.recheck = self.desktop_driver.is_some();
         }
@@ -1020,7 +1049,7 @@ impl Task {
         self.lock = Some(self.take_screen_lock(actor, id, access).await?);
         let previous = std::mem::take(&mut self.target);
         let resumed = self
-            .restart(actor, previous.pid, access, cancel)
+            .restart(actor, previous.pid, access, starting, cancel)
             .await
             .inspect_err(|_| {
                 if !cancel.is_cancelled() {
@@ -1057,8 +1086,36 @@ impl Task {
             .screen_question(id, &mut self.photos[0], question)
             .await
             .inspect_err(|_| self.target = previous)?;
-        self.approval = Some(answer);
+        self.continuation = Some(answer);
         approved(answer)
+    }
+
+    fn front_allowed(&self, access: &Access<'_>) -> bool {
+        self.front
+            .unwrap_or_else(|| access.mode.is_always_approve() || !access.can_ask)
+    }
+
+    async fn lend_front(
+        &mut self,
+        actor: &SessionActor,
+        id: &acp::ToolCallId,
+        access: &Access<'_>,
+        app: &str,
+    ) -> Result<()> {
+        if self.front.is_none() && !self.front_allowed(access) {
+            self.target.view = None;
+            let question = format!(
+                "Let Fuigo bring {app} to the front and use your pointer and keyboard?\nThis lasts for the rest of the task in every app you allow. What you type can mix with its input. Fuigo can touch and show what lies over the window."
+            );
+            self.front = Some(
+                actor
+                    .screen_question(id, &mut self.photos[0], question)
+                    .await?
+                    == Some(true),
+            );
+        }
+        ensure!(self.front_allowed(access), "Stay behind or stop.");
+        Ok(())
     }
 
     async fn authorize<'a>(
@@ -1068,12 +1125,18 @@ impl Task {
         provider: &'a str,
     ) -> Result<Access<'a>> {
         let mut access = actor.screen_access(call, provider).await?;
-        if !access.mode.is_always_approve() && (self.approval.is_none() || !access.can_ask) {
+        let browser = call.tool_name.starts_with("agent_browser_");
+        if !access.mode.is_always_approve()
+            && (!access.can_ask || browser && self.browser_approval.is_none())
+        {
             let id = &call.tool_call_id;
             match desktop::permission(&access, "none") {
-                desktop::Decision::Ask(card) => {
-                    let photos = &mut self.photos[self.source];
-                    self.approval = Some(actor.screen_question(id, photos, card).await?);
+                desktop::Decision::Ask(_) => {
+                    let card = format!(
+                        "Use the clean browser for this task? Screen content goes to {provider}."
+                    );
+                    let photos = &mut self.photos[1];
+                    self.browser_approval = Some(actor.screen_question(id, photos, card).await?);
                 }
                 desktop::Decision::Refuse(reason) => {
                     let update = acp::ToolCallUpdate::new(
@@ -1101,7 +1164,7 @@ impl Task {
                 desktop::Decision::Go => {}
             }
         }
-        if let Some(answer) = self.approval {
+        if browser && let Some(answer) = self.browser_approval {
             approved(answer)?;
         }
         access.task_yes = true;
@@ -1138,8 +1201,22 @@ impl Task {
         let provider = url::Url::parse(&config.base_url)?;
         let provider = provider.host_str().context("Missing model provider")?;
         let web_tool = name.strip_prefix("agent_browser_");
-        let shown = std::mem::replace(&mut self.source, usize::from(web_tool.is_some()));
         let access = actor.screen_access(call, provider).await?;
+        if web_tool.is_some()
+            && let Some(answer) = self.browser_approval
+        {
+            approved(answer)?;
+        }
+        let shown = std::mem::replace(&mut self.source, usize::from(web_tool.is_some()));
+        if self.in_front && !self.front_allowed(&access) {
+            self.in_front = false;
+            self.target = Target::default();
+            if self.desktop.is_some() {
+                self.stop_desktop(starting, cancel).await?;
+                self.restart(actor, None, &access, starting, cancel).await?;
+                self.refreshed = false;
+            }
+        }
         let resumed = self
             .check_turn(actor, id, &access, starting, cancel)
             .await?;
@@ -1205,20 +1282,21 @@ impl Task {
                     !self.refreshed,
                     "Last desktop action uncertain. Look at the screen first."
                 );
-                let screen = actor.local_screen().context("Screen control unavailable")?;
+                actor.local_screen().context("Screen control unavailable")?;
                 self.target = Target::default();
                 starting.set(true);
                 #[cfg(target_os = "macos")]
                 check_mac_permissions(actor);
+                let front = self.in_front;
                 let (session, driver) = actor
                     .launch_driver(install, async |path| {
-                        Session::start_cancellable(path, lock.scratch_dir(), true, cancel.clone())
+                        Session::start_cancellable(path, lock.scratch_dir(), front, cancel.clone())
                             .await
                     })
                     .await?;
                 self.desktop_driver = Some(driver);
                 self.lock = Some(lock);
-                self.desktop = Some(session.with_target(&screen.target));
+                self.desktop = Some(session.with_target(&self.desktop_target));
             }
         }
         starting.set(false);
@@ -1293,16 +1371,41 @@ impl Task {
         }
         let selection = name == "apps"
             && (!call.parsed_args["select"].is_null() || !call.parsed_args["launch"].is_null());
+        if selection && args["focus"] == true && !self.in_front {
+            if self.front.is_some() {
+                self.target.view = None;
+                bail!("Stay behind or stop.");
+            }
+            let photos = &mut self.photos[0];
+            let app = self
+                .desktop
+                .as_ref()
+                .unwrap()
+                .desktop()
+                .approve_focus(&args, &access, async |card| {
+                    actor
+                        .screen_question(id, photos, card)
+                        .await
+                        .unwrap_or(None)
+                })
+                .await
+                .inspect_err(|_| self.target.view = None)?;
+            if let Some(app) = app {
+                self.lend_front(actor, id, &access, &app).await?;
+                ensure!(!correction.is_cancelled(), CORRECTED);
+                self.stop_desktop(starting, cancel).await?;
+                self.target = Target::default();
+                self.in_front = true;
+                self.restart(actor, None, &access, starting, cancel).await?;
+                self.refreshed = false;
+            }
+        }
         if selection {
             self.target.view = None;
         }
         let session = self.desktop.as_ref().unwrap();
         if name == "computer" {
-            ensure!(
-                self.target.view.is_some() || args["actions"].as_array().is_none_or(Vec::is_empty),
-                "No actions sent. Observe with {{}} before acting."
-            );
-            self.target.driver_points(&mut args)?;
+            self.target.prepare_input(&mut args)?;
         }
         let control = call.parsed_args["actions"]
             .as_array()
@@ -1349,7 +1452,7 @@ impl Task {
         }
         if corrected {
             self.stop_desktop(starting, cancel).await?;
-            reply = self.restart(actor, self.target.pid, &access, cancel).await?
+            reply = self.restart(actor, self.target.pid, &access, starting, cancel).await?
                 .context("User correction. Last action uncertain. Select a program and check the screen.")?;
             let notice =
                 "User correction. Last action uncertain. Check the fresh view before continuing.";
@@ -1419,16 +1522,32 @@ impl Screen {
         if reply.is_some() && std::mem::take(&mut task.photos[source].asked) {
             task.photos[source].save(actor, "after", None).await;
         }
-        if matches!(task.approval, Some(None | Some(false)))
+        if matches!(task.continuation, Some(None | Some(false)))
             && (task.desktop_driver.is_some() || task.desktop.is_some() || task.web.is_some())
         {
-            let approval = task.approval;
+            let continuation = task.continuation;
             actor
                 .close_screen_task(std::future::ready(std::mem::take(&mut *task)), false)
                 .await;
-            task.approval = approval;
+            task.continuation = continuation;
+        } else if matches!(task.browser_approval, Some(None | Some(false))) {
+            if task.web.is_some() {
+                let browser = Task {
+                    web: task.web.take(),
+                    web_driver: task.web_driver.take(),
+                    browser_uncertain: std::mem::take(&mut task.browser_uncertain),
+                    photos: [Photos::default(), std::mem::take(&mut task.photos[1])],
+                    source: 1,
+                    ..Task::default()
+                };
+                actor
+                    .close_screen_task(std::future::ready(browser), false)
+                    .await;
+            }
+            task.source = 0;
         }
-        if task.desktop.is_none() && task.web.is_none() && task.approval != Some(Some(true)) {
+        if task.desktop.is_none() && task.web.is_none() && task.browser_approval != Some(Some(true))
+        {
             actor.notifications.client_caps.screen.lock().active = None;
         }
         drop(task);

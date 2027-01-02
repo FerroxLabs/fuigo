@@ -222,10 +222,10 @@ async fn a_saved_key_starts_on_the_asked_and_the_saved_model() {
     }
 }
 
-/// The list never arrives: the loaded session falls back for this process, and its file keeps the saved model. An effort
-/// given with the load is kept too. The next load with a list is on the saved model again.
+/// The list never arrives: the loaded session refuses its prompts, asks no other model, and its file keeps the saved
+/// model. An effort given with the load is kept too. The next load with a list is on the saved model again.
 #[tokio::test(flavor = "current_thread")]
-async fn a_fallback_without_the_list_is_not_saved() {
+async fn without_the_list_the_saved_model_is_kept() {
     let home = Home::new().await;
     let mut first = home.start(&["-m", LISTED], false, List::AtOnce, None).await;
     assert_eq!(first.prompt("PROMPT-FIRST").await, [LISTED]);
@@ -242,13 +242,17 @@ async fn a_fallback_without_the_list_is_not_saved() {
         let mut lost = home
             .start(&[], false, List::Never, Some((&sid, meta)))
             .await;
-        let ran = lost.prompt(text).await;
-        assert!(
-            !ran.contains(&LISTED.to_owned()),
-            "precondition: the fallback ran: {ran:?}"
+        let prompt = json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": text }] });
+        let reply = lost.call("session/prompt", prompt).await;
+        assert_eq!(
+            reply["error"]["data"]["code"], "model_list_unavailable",
+            "{reply}"
         );
-        // The answer names the model that ran.
-        assert_eq!(ran, [lost.current.clone()], "{text}");
+        let sent = home.server.request_bodies();
+        assert!(
+            !sent.iter().any(|body| body.to_string().contains(text)),
+            "nothing is sent"
+        );
         drop(lost);
         assert_eq!(home.saved(&sid), [json!(LISTED), json!("high")], "{text}");
     }
@@ -260,7 +264,7 @@ async fn a_fallback_without_the_list_is_not_saved() {
 
 /// The same for a model the bundled list has but hides.
 #[tokio::test(flavor = "current_thread")]
-async fn a_fallback_from_a_hidden_model_is_not_saved() {
+async fn a_hidden_model_is_kept_without_the_list() {
     let home = Home::new().await;
     let mut first = home.start(&["-m", HIDDEN], false, List::AtOnce, None).await;
     assert_eq!(first.current, HIDDEN);
@@ -311,14 +315,15 @@ async fn a_hidden_model_loaded_again_without_the_list_is_kept() {
     assert_eq!(home.saved(&sid)[0], HIDDEN);
 }
 
-/// Without a key and a sign-in no list can come, so a fallback is final: the first load says the model is gone and saves
-/// the fallback, the second one is quiet. With and without a custom models address.
+/// Without a key and a sign-in no list can come, so a missing model is final: prompts, side questions and summaries are
+/// refused, nothing is sent and the saved model stays. Once the model is back the session runs on it. With and without a
+/// custom models address.
 #[tokio::test(flavor = "current_thread")]
 #[allow(
     clippy::disallowed_methods,
     reason = "test code: writes files of the test-owned FUIGO_HOME; no product session writer runs there"
 )]
-async fn without_a_credential_a_fallback_is_saved() {
+async fn a_session_whose_model_is_gone_never_runs_on_another() {
     for custom in [false, true] {
         let home = Home::new().await;
         std::fs::remove_file(home.dir.path().join("auth.json")).expect("no saved key");
@@ -341,24 +346,63 @@ async fn without_a_credential_a_fallback_is_saved() {
         assert_eq!(home.saved(&sid)[0], "mine");
 
         config(&["other"]);
-        for notices in [1, 0] {
+        for _ in 0..2 {
             let load = Some((sid.as_str(), json!({})));
             let mut next = home.start(&[], custom, List::Never, load).await;
-            // The file is written just after the answer: a whole turn, then wait for it, before the process is stopped.
-            next.prompt("PROMPT-FALLBACK").await;
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while home.saved(&sid)[0] == "mine" {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the fallback is saved, custom={custom}"
+            let before = home.server.request_bodies().len();
+            let text = json!([{ "type": "text", "text": "PROMPT-GONE" }]);
+            for (method, params) in [
+                (
+                    "session/prompt",
+                    json!({ "sessionId": sid, "prompt": text }),
+                ),
+                (
+                    "_fuigo/btw",
+                    json!({ "sessionId": sid, "question": "PROMPT-GONE" }),
+                ),
+                ("_fuigo/compact_conversation", json!({ "sessionId": sid })),
+            ] {
+                let reply = next.call(method, params).await;
+                assert_eq!(
+                    reply["error"]["data"]["code"], "model_unavailable",
+                    "{method}, custom={custom}: {reply}"
                 );
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            assert_eq!(
+                home.server.request_bodies().len(),
+                before,
+                "nothing is sent, custom={custom}"
+            );
             let said = next.client.transcript();
             let said = said.iter().filter(|l| l.contains("model_auto_switched"));
-            assert_eq!(said.count(), notices, "custom={custom}");
+            assert_eq!(said.count(), 1, "custom={custom}");
             drop(next);
-            assert_ne!(home.saved(&sid)[0], "mine", "custom={custom}");
+            assert_eq!(home.saved(&sid)[0], "mine", "custom={custom}");
         }
+
+        config(&["mine", "other"]);
+        let load = Some((sid.as_str(), json!({})));
+        let mut back = home.start(&[], custom, List::Never, load).await;
+        assert_eq!(
+            back.prompt("PROMPT-BACK").await,
+            ["mine"],
+            "custom={custom}"
+        );
+        drop(back);
+
+        // Another model chosen in the blocked session runs, and is the saved one from then on.
+        config(&["other"]);
+        let load = Some((sid.as_str(), json!({})));
+        let mut moved = home.start(&[], custom, List::Never, load).await;
+        let pick = json!({ "sessionId": sid, "modelId": "other" });
+        let reply = moved.call("session/set_model", pick).await;
+        assert!(reply.get("result").is_some(), "custom={custom}: {reply}");
+        assert_eq!(
+            moved.prompt("PROMPT-CHOSEN").await,
+            ["other"],
+            "custom={custom}"
+        );
+        drop(moved);
+        assert_eq!(home.saved(&sid)[0], "other", "custom={custom}");
     }
 }

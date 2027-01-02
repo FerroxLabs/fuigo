@@ -116,7 +116,7 @@ impl SessionActor {
         if !self.idle_compaction_enabled_now() {
             return Some("skipped_feature_off");
         }
-        if crate::session::quiesce::is_parked(self.session_info.id.0.as_ref()) {
+        if crate::session::quiesce::is_self_quiesced(self.session_info.id.0.as_ref()) {
             return Some("skipped_parked");
         }
         if idle.interruptions.get() != idle.attempt_interruptions.get() {
@@ -270,7 +270,7 @@ impl SessionActor {
         {
             return Skipped("skipped_suppressed");
         }
-        if crate::session::quiesce::is_parked(self.session_info.id.0.as_ref()) {
+        if crate::session::quiesce::is_self_quiesced(self.session_info.id.0.as_ref()) {
             return Skipped("skipped_parked");
         }
         // Read before the busy check and the awaits after it: a turn starting in between is then counted, and pass one

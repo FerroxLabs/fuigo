@@ -368,7 +368,8 @@ const EXPECTED: &[(&str, usize)] = &[
     // REM/R3 s10: +2 in-process tab keys in the restored-plan-review reconnect test's `AgentLoadOutcome` literals.
     // REM/R3 s13: +2 in-process tab keys in the plan-turn reload test's `SessionLoaded` and `AgentLoadOutcome` literals.
     // +1 in-process tab key in the `AgentLoadOutcome` literal of the reconnect test for an owed folder-trust reload.
-    ("crates/codegen/fuigo-pager/src/app/event_loop.rs", 24), // R-415: +4 `agent_id` fields in the lost-history reconnect test literals (pager-local tab id, in-process, never a request body). P66 (97efd30a) deleted the dead local-workspace feature; pager-local, no body site (re-pinned by P54-K, R080 §11) 1.0.58: +2 `agent_id:` fields (pager-local tab id, in-process). Keep.
+    // +1 in-process tab key in the clean-exit queue test.
+    ("crates/codegen/fuigo-pager/src/app/event_loop.rs", 25), // R-415: +4 `agent_id` fields in the lost-history reconnect test literals (pager-local tab id, in-process, never a request body). P66 (97efd30a) deleted the dead local-workspace feature; pager-local, no body site (re-pinned by P54-K, R080 §11) 1.0.58: +2 `agent_id:` fields (pager-local tab id, in-process). Keep.
     ("crates/codegen/fuigo-pager/src/app/external_editor.rs", 10),
     (
         "crates/codegen/fuigo-pager/src/app/folder_trust_reload.rs",
@@ -377,6 +378,8 @@ const EXPECTED: &[(&str, usize)] = &[
     ("crates/codegen/fuigo-pager/src/app/foreign_sessions.rs", 2), // P77: `hostname: None` rows; local UI
     ("crates/codegen/fuigo-pager/src/app/modals.rs", 1), // P77: `hostname: None` row; local UI
     ("crates/codegen/fuigo-pager/src/app/queue_edit.rs", 1),
+    ("crates/codegen/fuigo-pager/src/app/reader/focus.rs", 1),
+    ("crates/codegen/fuigo-pager/src/app/reader/mod.rs", 8),
     (
         "crates/codegen/fuigo-pager/src/app/session_load_barrier.rs",
         3,
@@ -385,6 +388,7 @@ const EXPECTED: &[(&str, usize)] = &[
         "crates/codegen/fuigo-pager/src/app/status_line_policy.rs",
         4,
     ),
+    ("crates/codegen/fuigo-pager/src/app/subagent_tests.rs", 1),
     ("crates/codegen/fuigo-pager/src/app/turn_completion.rs", 1),
     ("crates/codegen/fuigo-pager/src/phone/tests/pairing.rs", 1), // REM/R3 ext: a synthetic phone in a temporary device store (Device literal), no request body. Keep.
     ("crates/codegen/fuigo-pager/src/phone/tests/xpeer.rs", 1), // XP/X3: the same synthetic phone (Device literal) in a temporary device store, no request body. Keep.
@@ -608,6 +612,10 @@ const EXPECTED: &[(&str, usize)] = &[
     ),
     (
         "crates/codegen/fuigo-shell/src/session/goal_evaluator.rs",
+        1,
+    ),
+    (
+        "crates/codegen/fuigo-shell/src/session/helpers/full_replace_compaction.rs",
         1,
     ),
     (

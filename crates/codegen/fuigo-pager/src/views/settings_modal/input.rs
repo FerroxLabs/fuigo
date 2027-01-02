@@ -24,6 +24,14 @@ use crate::settings::{
 /// The sub-modes handle it locally: FilterFocused clears the query, PickingEnum reverts the preview, EditingValue cancels.
 /// Space/Enter Repeat events are suppressed to avoid per-tick disk writes.
 pub fn handle_settings_key(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyOutcome {
+    handle_settings_key_with_decision(state, key, true)
+}
+
+pub(crate) fn handle_settings_key_with_decision(
+    state: &mut SettingsModalState,
+    key: &KeyEvent,
+    ready: bool,
+) -> SettingsKeyOutcome {
     if key.kind == KeyEventKind::Release {
         return SettingsKeyOutcome::Unchanged;
     }
@@ -38,12 +46,12 @@ pub fn handle_settings_key(state: &mut SettingsModalState, key: &KeyEvent) -> Se
     }
 
     match state.state.mode_kind() {
-        SettingsModeKind::Browse => handle_browse(state, key),
+        SettingsModeKind::Browse => handle_browse(state, key, ready),
         SettingsModeKind::FilterFocused => handle_filter_focused(state, key),
-        SettingsModeKind::PickingEnum => handle_picking_enum(state, key),
-        SettingsModeKind::PickingGroup => handle_picking_group(state, key),
+        SettingsModeKind::PickingEnum => handle_picking_enum(state, key, ready),
+        SettingsModeKind::PickingGroup => handle_picking_group(state, key, ready),
         SettingsModeKind::EditingString | SettingsModeKind::EditingInt => {
-            handle_editing_value(state, key)
+            handle_editing_value(state, key, ready)
         }
     }
 }
@@ -77,7 +85,11 @@ pub fn handle_settings_paste(state: &mut SettingsModalState, text: &str) -> Sett
 }
 
 /// Key routing for the enum chooser: Up/Down dispatches preview actions, Enter commits the current choice, Esc reverts to the original value.
-fn handle_picking_enum(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyOutcome {
+fn handle_picking_enum(
+    state: &mut SettingsModalState,
+    key: &KeyEvent,
+    ready: bool,
+) -> SettingsKeyOutcome {
     let (setting_key, choices_idx, original_value, supports_preview) = match &state.state.mode {
         SettingsMode::PickingEnum {
             key,
@@ -119,7 +131,7 @@ fn handle_picking_enum(state: &mut SettingsModalState, key: &KeyEvent) -> Settin
                 supports_preview,
             )
         }
-        KeyCode::Enter => {
+        KeyCode::Enter if ready => {
             // Commit the focused choice; this is the only point in a picker's open-to-close cycle that fires `Effect::PersistSetting`
             // The latest preview from Up/Down already changed the live visuals; the commit's setter is idempotent on that
             //
@@ -192,7 +204,11 @@ fn handle_picking_enum(state: &mut SettingsModalState, key: &KeyEvent) -> Settin
 
 /// Key routing for the group sub-sheet.
 /// Up/Down moves between the child toggles; Space/Enter toggles the focused child in place (the sheet stays open); Esc returns to Browse.
-fn handle_picking_group(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyOutcome {
+fn handle_picking_group(
+    state: &mut SettingsModalState,
+    key: &KeyEvent,
+    ready: bool,
+) -> SettingsKeyOutcome {
     let (group_key, child_idx) = match &state.state.mode {
         SettingsMode::PickingGroup { key, child_idx } => (*key, *child_idx),
         _ => unreachable!("group handler requires PickingGroup state"),
@@ -221,7 +237,7 @@ fn handle_picking_group(state: &mut SettingsModalState, key: &KeyEvent) -> Setti
         }
         // Space/Enter toggle the focused child Bool and stay in the sheet so the user can flip several tips in a row
         // The dispatcher refreshes the modal snapshot, so the new value paints on the next frame
-        KeyCode::Char(' ') | KeyCode::Enter => {
+        KeyCode::Char(' ') | KeyCode::Enter if ready => {
             let Some(child_key) = children.get(child_idx).copied() else {
                 return SettingsKeyOutcome::Unchanged;
             };
@@ -273,7 +289,11 @@ pub(super) fn set_picker_idx(
 /// Key routing for the inline string/int editor. Esc cancels, Enter commits.
 /// String mode is free-form text with a cursor.
 /// Int mode is a range-aware stepper (Up/Down small, Left/Right large; see [`int_step_sizes`]), clamped to [min,max].
-fn handle_editing_value(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyOutcome {
+fn handle_editing_value(
+    state: &mut SettingsModalState,
+    key: &KeyEvent,
+    ready: bool,
+) -> SettingsKeyOutcome {
     // Int settings dispatch through a stepper-only handler
     // Char input, cursor panning, Backspace, Delete, Home, and End are rejected; only Up/Down/Left/Right (and j/k/h/l), Enter, and Esc do anything
     if let SettingsMode::EditingInt {
@@ -285,7 +305,7 @@ fn handle_editing_value(state: &mut SettingsModalState, key: &KeyEvent) -> Setti
     {
         let setting_key = *setting_key;
         let buffer = buffer.clone();
-        return handle_int_stepper(state, key, setting_key, &buffer, *min, *max);
+        return handle_int_stepper(state, key, setting_key, &buffer, *min, *max, ready);
     }
 
     let (setting_key, validator) = match &state.state.mode {
@@ -294,6 +314,9 @@ fn handle_editing_value(state: &mut SettingsModalState, key: &KeyEvent) -> Setti
     };
 
     if key.code == KeyCode::Enter {
+        if !ready {
+            return SettingsKeyOutcome::Unchanged;
+        }
         let SettingsMode::EditingString { editor, .. } = &state.state.mode else {
             unreachable!("String editor state changed during commit");
         };
@@ -390,6 +413,7 @@ fn handle_int_stepper(
     buffer: &str,
     min: i64,
     max: i64,
+    ready: bool,
 ) -> SettingsKeyOutcome {
     let (small_step, large_step) = int_step_sizes(min, max);
     let step_delta = |dir: i64, large: bool| -> i64 {
@@ -421,7 +445,7 @@ fn handle_int_stepper(
             state.transition_to_browse();
             SettingsKeyOutcome::Changed
         }
-        KeyCode::Enter => {
+        KeyCode::Enter if ready => {
             // Commit. The buffer is guaranteed in range by the clamp on every step; parse it and dispatch.
             let action_opt = buffer
                 .parse::<i64>()
@@ -566,7 +590,11 @@ fn upgrade_if_breadcrumb_flipped(
     }
 }
 
-fn handle_browse(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyOutcome {
+fn handle_browse(
+    state: &mut SettingsModalState,
+    key: &KeyEvent,
+    ready: bool,
+) -> SettingsKeyOutcome {
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => changed_if(state.advance_next()),
         KeyCode::Up | KeyCode::Char('k') => changed_if(state.advance_prev()),
@@ -634,7 +662,7 @@ fn handle_browse(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyO
             }
             SettingsKeyOutcome::Unchanged
         }
-        KeyCode::Char(' ') => {
+        KeyCode::Char(' ') if ready => {
             if let Some(action) = state.toggle_focused_bool() {
                 SettingsKeyOutcome::Action(action)
             } else {
@@ -648,7 +676,11 @@ fn handle_browse(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyO
             }
             // For Bool, Enter behaves like Space: both keys toggle
             if let Some(action) = state.toggle_focused_bool() {
-                return SettingsKeyOutcome::Action(action);
+                return if ready {
+                    SettingsKeyOutcome::Action(action)
+                } else {
+                    SettingsKeyOutcome::Unchanged
+                };
             }
             // An Enum row enters PickingEnum mode; the picker sub-pane takes over rendering and key routing from here
             if state.try_enter_picking_enum() {
@@ -810,13 +842,13 @@ pub fn handle_settings_mouse(
         let synthetic = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         match state.state.mode_kind() {
             SettingsModeKind::PickingEnum => {
-                return handle_picking_enum(state, &synthetic);
+                return handle_picking_enum(state, &synthetic, true);
             }
             SettingsModeKind::PickingGroup => {
-                return handle_picking_group(state, &synthetic);
+                return handle_picking_group(state, &synthetic, true);
             }
             SettingsModeKind::EditingString | SettingsModeKind::EditingInt => {
-                return handle_editing_value(state, &synthetic);
+                return handle_editing_value(state, &synthetic, true);
             }
             _ => {}
         }
@@ -1030,7 +1062,7 @@ fn handle_picker_mouse(
     if picker_click_is_double(state, target_idx) && target_idx == current_idx {
         state.picker_last_click = None;
         let synthetic = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        return handle_picking_enum(state, &synthetic);
+        return handle_picking_enum(state, &synthetic, true);
     }
     let outcome = if target_idx == current_idx {
         // Already focused: a single re-click is a no-op; commit fires on Enter or a double-click
@@ -1132,7 +1164,7 @@ fn handle_editor_mouse(
         },
         KeyModifiers::NONE,
     );
-    handle_editing_value(state, &synthetic)
+    handle_editing_value(state, &synthetic, true)
 }
 
 /// Direction tag for turning the Int editor's spinner clicks into key events; internal to `handle_editor_mouse`.

@@ -55,6 +55,9 @@ use crate::slash::command::{CommandExecCtx, CommandResult, SlashCommand, slash_m
 
 pub struct ProviderCommand;
 
+pub(crate) const PROVIDER_KEY_NOTICE: &str = "Nothing was done: that looks like a key. Put a key in an environment variable and give \
+     /provider the variable's NAME. Now that it was typed here, consider replacing the key.";
+
 impl SlashCommand for ProviderCommand {
     slash_meta! {
         name: "provider",
@@ -70,11 +73,7 @@ impl SlashCommand for ProviderCommand {
     fn run(&self, ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
         // Before anything that could repeat an argument.
         if SecretDetector::load().hits_any(args) {
-            return CommandResult::Error(
-                "Nothing was done: that looks like a key. Put a key in an environment variable and give \
-                 /provider the variable's NAME. Now that it was typed here, consider replacing the key."
-                    .into(),
-            );
+            return CommandResult::Error(PROVIDER_KEY_NOTICE.into());
         }
         let mut parts = args.split_whitespace();
         let Some(id) = parts.next() else {

@@ -134,8 +134,8 @@ impl LengthSalvage {
     }
 
     /// Advance the state machine for a `Length`-stopped response.
-    pub(super) fn on_length_stop(&mut self) -> SalvageStep {
-        if self.continues < self.budget() && !fuigo_sampler::retry::StepSends::exhausted() {
+    pub(super) fn on_length_stop(&mut self, can_continue: bool) -> SalvageStep {
+        if can_continue && self.continues < self.budget() {
             self.continues += 1;
             self.awaiting_continuation = true;
             let inject_reminder = self.reminder_armed;
@@ -231,22 +231,22 @@ mod tests {
     fn continues_until_budget_then_exhausts_once() {
         let mut s = LengthSalvage::new(Some(2));
         assert!(matches!(
-            s.on_length_stop(),
+            s.on_length_stop(true),
             SalvageStep::Continue {
                 inject_reminder: true
             }
         ));
         assert!(matches!(
-            s.on_length_stop(),
+            s.on_length_stop(true),
             SalvageStep::Continue {
                 inject_reminder: false
             }
         ));
         assert!(!s.is_truncated());
-        assert!(matches!(s.on_length_stop(), SalvageStep::Exhaust));
+        assert!(matches!(s.on_length_stop(true), SalvageStep::Exhaust));
         assert!(s.is_truncated());
         // Truncation is sticky within the round and exhaustion reports once.
-        assert!(matches!(s.on_length_stop(), SalvageStep::None));
+        assert!(matches!(s.on_length_stop(true), SalvageStep::None));
         assert!(s.is_truncated());
         assert!(s.any_continues());
     }
@@ -254,14 +254,17 @@ mod tests {
     #[test]
     fn round_boundary_clears_the_mark_but_not_the_spent_budget() {
         let mut s = LengthSalvage::new(Some(1));
-        assert!(matches!(s.on_length_stop(), SalvageStep::Continue { .. }));
-        assert!(matches!(s.on_length_stop(), SalvageStep::Exhaust));
+        assert!(matches!(
+            s.on_length_stop(true),
+            SalvageStep::Continue { .. }
+        ));
+        assert!(matches!(s.on_length_stop(true), SalvageStep::Exhaust));
         assert!(s.is_truncated());
         // A stop-hook, goal, or recovery round that finishes the cut work cleanly must report EndTurn again...
         s.round_boundary();
         assert!(!s.is_truncated());
         // ...but the budget stays spent and the exhaustion event stays reported: a new cut re-marks silently
-        assert!(matches!(s.on_length_stop(), SalvageStep::None));
+        assert!(matches!(s.on_length_stop(true), SalvageStep::None));
         assert!(s.is_truncated());
     }
 
@@ -269,13 +272,13 @@ mod tests {
     fn step_boundary_rearms_the_reminder_for_a_new_run() {
         let mut s = LengthSalvage::new(Some(3));
         assert!(matches!(
-            s.on_length_stop(),
+            s.on_length_stop(true),
             SalvageStep::Continue {
                 inject_reminder: true
             }
         ));
         assert!(matches!(
-            s.on_length_stop(),
+            s.on_length_stop(true),
             SalvageStep::Continue {
                 inject_reminder: false
             }
@@ -283,7 +286,7 @@ mod tests {
         s.step_boundary();
         assert!(
             matches!(
-                s.on_length_stop(),
+                s.on_length_stop(true),
                 SalvageStep::Continue {
                     inject_reminder: true
                 }
@@ -296,7 +299,10 @@ mod tests {
     fn awaiting_continuation_tracks_the_in_flight_sample() {
         let mut s = LengthSalvage::new(Some(2));
         assert!(!s.awaiting_continuation());
-        assert!(matches!(s.on_length_stop(), SalvageStep::Continue { .. }));
+        assert!(matches!(
+            s.on_length_stop(true),
+            SalvageStep::Continue { .. }
+        ));
         assert!(s.awaiting_continuation());
         s.response_arrived();
         assert!(!s.awaiting_continuation(), "served continuations clear it");
@@ -312,7 +318,7 @@ mod tests {
     fn disabled_leak_marks_truncated_without_exhaustion_report() {
         let mut s = LengthSalvage::new(None);
         assert!(!s.enabled());
-        assert!(matches!(s.on_length_stop(), SalvageStep::None));
+        assert!(matches!(s.on_length_stop(true), SalvageStep::None));
         assert!(s.is_truncated());
         assert!(!s.any_continues());
     }

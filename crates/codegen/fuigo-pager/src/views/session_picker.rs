@@ -142,6 +142,7 @@ pub(crate) fn pending_delete_from_selection(
 pub(crate) fn handle_pending_delete_key(
     pending: &mut Option<PendingDelete>,
     ev: &crossterm::event::Event,
+    decision_ready: bool,
 ) -> PendingDeleteKey {
     use crossterm::event::{Event, KeyCode, KeyEventKind};
     if pending.is_none() {
@@ -154,6 +155,7 @@ pub(crate) fn handle_pending_delete_key(
         return PendingDeleteKey::NotArmed;
     }
     match k.code {
+        KeyCode::Char('y') if !decision_ready => PendingDeleteKey::Cancel,
         KeyCode::Char('y') => pending
             .take()
             .map(PendingDeleteKey::Confirm)

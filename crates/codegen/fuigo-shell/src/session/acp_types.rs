@@ -641,10 +641,6 @@ pub struct StartupHints {
     /// S1 (1.0.47): the host declared `fuigo/permissionPrompts` at initialize. Stamped by the agent, never from session meta.
     #[serde(skip)]
     pub(crate) client_prompts: bool,
-    /// The host declared `fuigo/hostOwnsScreen` in its client capabilities, so it controls the screen and Fuigo offers
-    /// no computer control on this connection. Stamped by the agent, never from session meta.
-    #[serde(skip)]
-    pub(crate) host_owns_screen: bool,
     /// A foreign connection's load spawned the session. It runs its default but never writes the
     /// stored mode at start. Stamped by the agent from the leader's verdict, never from client metadata.
     #[serde(skip)]

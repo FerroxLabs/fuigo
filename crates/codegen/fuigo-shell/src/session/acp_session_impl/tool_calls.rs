@@ -1291,6 +1291,7 @@ impl SessionActor {
                 && p.parsed_args.get("scope").and_then(|v| v.as_str()) != Some("native")
         }) {
             self.retry_auth_required_servers().await;
+            Box::pin(self.discover_idle_mcp()).await;
         }
         if mcp_surface_requested {
             self.retry_unreachable_servers().await;

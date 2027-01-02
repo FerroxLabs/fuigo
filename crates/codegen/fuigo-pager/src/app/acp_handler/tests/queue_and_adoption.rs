@@ -158,6 +158,110 @@
         );
     }
 
+    #[test]
+    fn peer_removal_keeps_both_drafts() {
+        use crate::app::agent_view::StashCause;
+
+        for (attach, occupied, changed) in [(false, false, false), (false, false, true),
+            (true, false, true), (true, true, true)] {
+            let mut app = make_app_with_agent("sess-1");
+            handle_ext_notification(&queue_changed_ext("sess-1", &["row"]), &mut app);
+            let agent = &mut app.agents[&AgentId(0)];
+            if occupied {
+                agent.prompt.set_text("earlier stash");
+                agent.stash_prompt_draft(StashCause::Chord);
+            }
+            agent.prompt.set_text("original draft");
+            agent.sync_queue_pane();
+            let id = agent.queue.entry_ids()[0];
+            agent.enter_queue_edit(id, true, agent.queue.row_ref(id));
+            if changed {
+                agent.prompt.set_text("revised question");
+            }
+            if attach {
+                agent.prompt.set_cursor(agent.prompt.text().len());
+                let image = crate::app::agent_view::test_fixtures::test_pasted_image();
+                agent.prompt.insert_image(image).unwrap();
+            }
+            let edit = agent.prompt.text().to_owned();
+            let arrived = (!changed).then_some("row");
+            handle_ext_notification(&queue_changed_running("sess-1", &[], arrived), &mut app);
+
+            let agent = &mut app.agents[&AgentId(0)];
+            assert!(matches!(agent.prompt_mode, crate::app::agent_view::PromptMode::Normal));
+            if occupied {
+                assert_eq!(agent.prompt.text(), edit);
+                assert!(!agent.prompt.images.is_empty());
+                agent.prompt.set_text("");
+                agent.auto_restore_stash_after_send();
+                assert_eq!(agent.prompt.text(), "original draft");
+                assert_eq!(agent.prompt_stash.as_ref().unwrap().prompt.text, "earlier stash");
+            } else {
+                assert_eq!(agent.prompt.text(), "original draft");
+                if attach {
+                    let recovered = &agent.prompt_stash.as_ref().unwrap().prompt;
+                    assert_eq!(recovered.text, edit);
+                    assert!(!recovered.images.is_empty());
+                } else {
+                    assert_eq!(agent.session.prompt_history.contains(&edit), changed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn last_shared_removed_wakes_local() {
+        use crate::app::actions::{Action, Effect, TaskResult};
+        use crate::app::dispatch::dispatch;
+        for (response_first, running, stopped, reconnecting) in [
+            (false, None, false, false),
+            (true, None, false, false),
+            (true, None, true, false),
+            (true, Some("another"), false, false),
+            (true, None, false, true),
+        ] {
+            let mut app = make_app_with_agent("sess-1");
+            handle_ext_notification(&queue_changed_ext("sess-1", &["shared"]), &mut app);
+            let agent_id = AgentId(0);
+            app.agents[&agent_id].session.enqueue_prompt("local question".into());
+            app.active_view = crate::app::app_view::ActiveView::Welcome;
+            app.reconnect_pending = reconnecting;
+            let cancelled = Action::TaskComplete(TaskResult::PromptResponse {
+                agent_id,
+                result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
+                http_status: None,
+                verdicts: None,
+                prompt_id: Some("shared".into()),
+            });
+            let cancelled = if response_first {
+                assert!(dispatch(cancelled, &mut app).is_empty());
+                None
+            } else {
+                Some(cancelled)
+            };
+            let params = serde_json::json!({
+                "sessionId": "sess-1", "entries": [], "runningPromptId": running, "stopped": stopped,
+            });
+            let snapshot = acp::ExtNotification::new(
+                "fuigo/queue/changed", serde_json::value::to_raw_value(&params).unwrap().into(),
+            );
+            handle_ext_notification(&snapshot, &mut app);
+            let effects = std::mem::take(&mut app.pending_effects);
+            if running.is_none() && !stopped && !reconnecting {
+                assert!(matches!(effects.as_slice(),
+                    [Effect::SendPrompt { agent_id: sender, text, .. }] if *sender == agent_id && text.text == "local question"));
+            } else {
+                assert!(effects.is_empty());
+                assert_eq!(app.agents[&agent_id].session.pending_prompts.front().unwrap().text.text, "local question");
+            }
+            if let Some(cancelled) = cancelled {
+                assert!(dispatch(cancelled, &mut app).is_empty());
+            }
+            handle_ext_notification(&snapshot, &mut app);
+            assert!(app.pending_effects.is_empty());
+        }
+    }
+
     /// When a server-origin row being edited is STILL in the broadcast, the editor is preserved.
     /// The row's contents may have changed; last-writer-wins handles that on the next submit.
     #[test]
@@ -622,6 +726,76 @@
     }
 
     #[test]
+    fn reopen_parked_edit_before_echo() {
+        use crate::app::actions::Effect;
+        use crate::app::app_view::InputOutcome;
+        use crate::app::dispatch::dispatch;
+        use crate::views::prompt_widget::StashedPrompt;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use fuigo_shell::extensions::prompt_meta::PromptText;
+
+        for version in [2, 3] {
+            let mut app = make_app_with_agent("sess-1");
+            let blocker = park_send_now_on_optimistic_bash_row(&mut app);
+            let snapshot = |v| queue_changed_versioned(
+                "sess-1", &[("shared", v, "prompt")], Some("running-turn"),
+            );
+            handle_ext_notification(&snapshot(2), &mut app);
+            let id = AgentId(0);
+            let open = |agent: &mut AgentView| {
+                agent.sync_queue_pane();
+                let row = agent.queue.entry_ids().into_iter().find(|id|
+                    agent.queue.row_ref(*id).is_some_and(|row| row.server_id.as_deref() == Some("shared"))
+                ).unwrap();
+                agent.enter_queue_edit(row, true, agent.queue.row_ref(row));
+            };
+            let agent = &mut app.agents[&id];
+            agent.prompt.set_text("previous draft");
+            open(agent);
+            agent.prompt.restore(StashedPrompt::from_prompt_text(
+                PromptText::literal("/edited text".into()), Vec::new(), Vec::new(),
+            ));
+            let Some(InputOutcome::Action(action)) = agent.interject_editing_queued_intercept() else {
+                panic!("expected edited Send Now");
+            };
+            agent.pending_effects.clear();
+            assert!(dispatch(action, &mut app).is_empty());
+            let lookalike = serde_json::json!({
+                "sessionId": "sess-1", "runningPromptId": "running-turn",
+                "entries": [
+                    {"id": "other", "version": 1, "kind": "bash", "text": "echo hi", "position": 0},
+                    {"id": "shared", "version": version, "kind": "prompt", "text": "text shared", "position": 1},
+                ],
+            });
+            handle_ext_notification(
+                &acp::ExtNotification::new("fuigo/queue/changed", serde_json::value::to_raw_value(&lookalike).unwrap().into()),
+                &mut app,
+            );
+            assert!(app.pending_effects.is_empty());
+            let agent = &mut app.agents[&id];
+            open(agent);
+            assert_eq!(agent.prompt.submission(agent.prompt.text().to_owned()), PromptText::literal("/edited text".into()));
+            if version == 2 {
+                assert!(matches!(&agent.prompt_mode, crate::app::agent_view::PromptMode::EditingQueued { original, .. }
+                    if original.text == "text shared"));
+                assert!(matches!(agent.handle_editing_queued_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                    Some(InputOutcome::Action(crate::app::actions::Action::DrainQueue))));
+                assert_eq!(agent.prompt.text(), "previous draft");
+            } else {
+                assert!(matches!(agent.prompt_mode, crate::app::agent_view::PromptMode::Normal));
+                assert_eq!(agent.stashed_prompt.as_ref().unwrap().text, "previous draft");
+            }
+            assert!(matches!(agent.pending_effects.as_slice(), [Effect::QueueReleaseEdit { id, .. }] if id == "shared"));
+            handle_ext_notification(
+                &queue_changed_versioned("sess-1", &[(&blocker, 1, "bash"), ("shared", version, "prompt")],
+                    Some("running-turn")),
+                &mut app,
+            );
+            assert!(matches!(app.pending_effects.as_slice(), [Effect::QueueInterject { id, .. }] if id == &blocker));
+        }
+    }
+
+    #[test]
     fn second_parked_shared_send_now_uses_latest_edit_and_version() {
         use crate::app::actions::Effect;
         use crate::app::app_view::InputOutcome;
@@ -629,11 +803,11 @@
 
         let mut app = make_app_with_agent("sess-1");
         let echo_id = park_send_now_on_optimistic_bash_row(&mut app);
-        for (version, edit) in [(2, "first edit"), (5, "latest edit")] {
+        for edit in ["first edit", "latest edit"] {
             handle_ext_notification(
                 &queue_changed_versioned(
                     "sess-1",
-                    &[("shared", version, "prompt")],
+                    &[("shared", 5, "prompt")],
                     Some("running-turn"),
                 ),
                 &mut app,
@@ -2058,13 +2232,15 @@
         }
         app.pending_running_adoptions.insert(
             id,
-            crate::app::acp_handler::PendingRunningAdoption {
+            [crate::app::acp_handler::PendingRunningAdoption {
                 prompt_id: "p1".to_string(),
                 text: Some("first".into()),
                 combined_texts: None,
                 kind: "prompt".to_string(),
                 turn_ended: false,
-            },
+                terminal: None,
+                scope: None,
+            }].into(),
         );
 
         prompt_response(&mut app, "p1");
@@ -2105,9 +2281,8 @@
         );
     }
 
-    /// A viewer's `prompt_complete` finalize discards the stash and buffer.
     #[test]
-    fn viewer_finalize_discards_adoption_buffer() {
+    fn viewer_finalize_replays_the_successors_buffer() {
         let mut app = app_with_running_p1_and_stashed_b1();
         let id = AgentId(0);
         send_tool_call_update(&mut app, "b1", "bash-mode-1", None);
@@ -2125,12 +2300,10 @@
         handle_prompt_complete(&notif, &mut app);
 
         let agent = app.agents.get(&id).unwrap();
-        assert!(agent.session.state.is_idle(), "viewer turn finalized");
-        assert!(!app.pending_running_adoptions.contains_key(&id));
-        assert!(
-            agent.pending_adoption_updates.is_empty(),
-            "viewer finalize must discard the buffered updates"
-        );
+        assert_eq!(agent.session.current_prompt_id.as_deref(), Some("b1"));
+        assert!(agent.session.state.is_turn_running());
+        assert_eq!(tool_call_block_count(agent), 1);
+        assert!(agent.pending_adoption_updates.is_empty());
     }
 
     /// The credit-limit early return discards the popped adoption's buffer.

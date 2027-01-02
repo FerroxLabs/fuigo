@@ -31,6 +31,7 @@ pub(crate) fn reseed_screen_mode(app: &mut AppView, mode: ScreenMode) {
 
     app.note_screen_disturbed();
     app.screen_mode = mode;
+    app.reader = None;
     app.registry = crate::actions::ActionRegistry::defaults_with_config_for(
         mode,
         super::mouse_reporting_toggle_enabled(),
@@ -44,7 +45,12 @@ pub(crate) fn reseed_screen_mode(app: &mut AppView, mode: ScreenMode) {
 }
 
 fn reseed_agent_screen_mode(agent: &mut AgentView, mode: ScreenMode) {
+    if agent.prompt.slash_controller.screen_mode().is_reader() {
+        agent.clear_painted_rows();
+        agent.painted_card = None;
+    }
     agent.prompt.set_screen_mode(mode);
+    agent.scrollback.set_reader(mode.is_reader());
     agent.clear_pointer_hover();
     if !mode.is_minimal() {
         agent.scrollback.reapply_thinking_fold_policy();
@@ -114,6 +120,51 @@ fn perform_screen_transition(
     to: ScreenMode,
     minimal_live_rows: u16,
 ) -> ModeSwitchOutcome {
+    if from.is_reader() {
+        let viewport = match to {
+            ScreenMode::Minimal => {
+                let rows = crossterm::terminal::size().map(|(_, r)| r).unwrap_or(24);
+                ratatui::Viewport::Inline(minimal_live_rows.clamp(3, rows.saturating_sub(1).max(3)))
+            }
+            ScreenMode::Fullscreen => ratatui::Viewport::Fullscreen,
+            _ => return ModeSwitchOutcome::Aborted("Choose /minimal or /fullscreen".into()),
+        };
+        let saved = terminal.viewport_area();
+        // Probe before installing visual input modes. A failed set leaves the fixed viewport intact.
+        if let Err(error) = terminal.set_viewport(viewport) {
+            terminal.backend_mut().writer_mut().discard();
+            return ModeSwitchOutcome::Aborted(format!(
+                "Could not open the visual viewport: {error}"
+            ));
+        }
+        let installed = fuigo_shell::util::with_locked_stderr(|stderr| {
+            if to.is_fullscreen() {
+                execute!(stderr, EnterAlternateScreen, event::EnableMouseCapture)?;
+            }
+            execute!(stderr, event::EnableFocusChange)
+        });
+        if let Err(error) = installed {
+            terminal.backend_mut().writer_mut().discard();
+            let _ = terminal.set_viewport(ratatui::Viewport::Fixed(saved));
+            fuigo_shell::util::with_locked_stderr(|stderr| {
+                let _ = execute!(stderr, event::DisableFocusChange);
+                if to.is_fullscreen() {
+                    let _ = execute!(stderr, event::DisableMouseCapture, LeaveAlternateScreen);
+                }
+            });
+            return ModeSwitchOutcome::Aborted(format!(
+                "Could not install visual input modes: {error}"
+            ));
+        }
+        super::set_current_screen_mode(to);
+        fuigo_crash_handler::terminal::set_paste_only_restore(false);
+        super::MOUSE_CAPTURE_ENABLED.store(to.is_fullscreen(), Ordering::Release);
+        #[cfg(windows)]
+        if to.is_minimal() {
+            super::win_native_selection::enable_native_selection();
+        }
+        return ModeSwitchOutcome::Switched;
+    }
     match to {
         ScreenMode::Minimal => {
             let mouse_was_captured = super::MOUSE_CAPTURE_ENABLED.swap(false, Ordering::AcqRel);
@@ -194,7 +245,7 @@ fn perform_screen_transition(
                 )),
             }
         }
-        ScreenMode::Inline => {
+        ScreenMode::Inline | ScreenMode::Reader => {
             ModeSwitchOutcome::Aborted("inline is not a switch target".to_owned())
         }
     }

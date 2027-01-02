@@ -57,6 +57,7 @@ pub enum CompactionSampleError {
     /// payload limit). Deterministic; hosts with an input ladder step down
     /// instead of retrying.
     ContextOverflow(String),
+    RetryVeto(String),
     /// Anything else — classified by string matching for backward
     /// compatibility with samplers that pre-date the structured variants.
     Other(anyhow::Error),
@@ -87,7 +88,7 @@ impl std::fmt::Display for CompactionSampleError {
                 write!(f, "Compaction sampler returned no response channel content")
             }
             // Verbatim: callers surface this to users and telemetry.
-            Self::ContextOverflow(msg) => write!(f, "{msg}"),
+            Self::ContextOverflow(msg) | Self::RetryVeto(msg) => write!(f, "{msg}"),
             Self::Other(e) => write!(f, "{}", e),
         }
     }
@@ -105,7 +106,7 @@ impl CompactionSampleError {
     pub fn is_deterministic(&self) -> bool {
         match self {
             Self::Timeout { .. } | Self::EmptyResponse => false,
-            Self::Build(_) | Self::Start(_) | Self::ContextOverflow(_) => true,
+            Self::Build(_) | Self::Start(_) | Self::ContextOverflow(_) | Self::RetryVeto(_) => true,
             Self::Other(err) => {
                 let msg = err.to_string();
                 msg.contains("Failed to build AgenticScheduler")

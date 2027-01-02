@@ -1,6 +1,7 @@
 use super::mcp_failed_reminder::{classify_failed_servers, render_failed_section};
 use super::*;
 use crate::session::mcp_servers::McpOauthDiscovery;
+use fuigo_mcp::servers::McpClientEvent;
 use fuigo_telemetry::instrument_task;
 use fuigo_telemetry::region::Parent;
 /// Wire the session's elicitation inbox into a freshly built client so its `elicitation/create` requests reach the coordinator.
@@ -116,7 +117,8 @@ async fn register_server_tools(
         Vec<crate::extensions::mcp::McpToolEntry>,
     >,
 ) {
-    for reg in registrations {
+    for mut reg in registrations {
+        reg.tool.bind_server(mcp_state.server_id(server_name));
         let qualified_name = reg.name.clone();
         let prefix = format!(
             "{}{}",
@@ -192,17 +194,24 @@ async fn register_server_tools(
     }
 }
 
-/// F2 A2: `server_name` was inherited before its first start: its tools are the cached `tools` until
-/// [`SessionActor::reconcile_inherited_servers`] sees it running.
-fn note_inherited_idle(
-    mcp_state: &mut crate::session::mcp_servers::McpState,
+fn withdraw_ui_tools(
     server_name: &str,
-    tools: Vec<fuigo_mcp::tool_cache::Tool>,
+    state: &crate::session::mcp_servers::McpState,
+    changes: &mut std::collections::HashMap<String, Vec<crate::extensions::mcp::McpToolEntry>>,
 ) {
-    mcp_state.cached.insert(server_name.to_string());
-    mcp_state
-        .listed_tools
-        .insert(server_name.to_string(), tools);
+    let prefix = format!(
+        "{server_name}{}",
+        fuigo_mcp::servers::MCP_TOOL_NAME_DELIMITER
+    );
+    if state.mcp_tool_meta.iter().any(|(name, meta)| {
+        name.starts_with(&prefix)
+            && meta
+                .get("ui")
+                .and_then(|ui| ui.get("resourceUri"))
+                .is_some()
+    }) {
+        changes.entry(server_name.to_owned()).or_default();
+    }
 }
 
 /// F2 A1: remove a server's cached tools before its live list replaces them (or after its handshake failed).
@@ -217,6 +226,10 @@ pub(super) fn drop_server_tools(
         crate::session::mcp_servers::MCP_TOOL_NAME_DELIMITER
     );
     tool_bridge.unregister_tools_by_prefix(&prefix);
+    mcp_state.invalidate_tool_snapshot();
+    mcp_state
+        .mcp_tool_icons
+        .retain(|k, _| !k.starts_with(&prefix));
     mcp_state
         .mcp_tool_meta
         .retain(|k, _| !k.starts_with(&prefix));
@@ -303,10 +316,32 @@ type CacheKeys =
 type CacheHits =
     std::collections::HashMap<String, (Vec<fuigo_mcp::tool_cache::Tool>, Option<String>)>;
 
+fn cache_write_stamp(
+    server: &acp::McpServer,
+) -> Option<crate::util::config::mcp_approvals::AdmissionStamp> {
+    use crate::util::config::mcp_approvals::{read_stamp, read_tool_cache_stamp};
+    if matches!(server, acp::McpServer::Stdio(_)) {
+        read_stamp(server)
+    } else {
+        read_tool_cache_stamp(server)
+    }
+}
+
 /// F2 A1 step 6: seal first, then write the file only if the seal write succeeded, so a failed seal never leaves a
 /// good entry replaced by unsealed bytes. Every failure is non-fatal (a Linux sandbox cannot write the store).
 pub(crate) fn write_tool_cache(
     key: &str,
+    digest: &str,
+    server: &str,
+    tools: Vec<fuigo_mcp::tool_cache::Tool>,
+    instructions: Option<String>,
+) {
+    write_sealed_tool_cache(key, key, digest, server, tools, instructions);
+}
+
+fn write_sealed_tool_cache(
+    key: &str,
+    cache_key: &str,
     digest: &str,
     server: &str,
     tools: Vec<fuigo_mcp::tool_cache::Tool>,
@@ -324,13 +359,13 @@ pub(crate) fn write_tool_cache(
     };
     // Nothing is written when the sealed entry on disk already holds these bytes.
     let store = crate::util::config::mcp_approvals::load_store();
-    if store.tool_cache_seal(key) == Some(seal.as_str())
-        && fuigo_mcp::tool_cache::load(key, digest, Some(&seal)).is_some()
+    if store.tool_cache_seal(cache_key) == Some(seal.as_str())
+        && fuigo_mcp::tool_cache::load(cache_key, digest, Some(&seal)).is_some()
     {
         return;
     }
-    match crate::util::config::mcp_approvals::seal_tool_cache(key, digest, &seal) {
-        Ok(_) => fuigo_mcp::tool_cache::write(key, &bytes),
+    match crate::util::config::mcp_approvals::seal_tool_cache(key, cache_key, digest, &seal) {
+        Ok(_) => fuigo_mcp::tool_cache::write(cache_key, &bytes),
         Err(e) => tracing::info!(server, error = %e, "MCP tool cache not written"),
     }
 }
@@ -350,14 +385,6 @@ thread_local! {
 static TOOL_CACHE_ORDER: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
     std::sync::LazyLock::new(Arc::default);
 
-/// How long [`SessionActor::park_deferred`] waits for a tool-cache write under way.
-/// Short on the session's MCP dispatcher, which parks a server that stopped again (`cooling`); the restart ladder has
-/// its own task.
-fn park_write_wait(cooling: bool) -> std::time::Duration {
-    let dispatcher = if cfg!(test) { 5 } else { 2 };
-    std::time::Duration::from_secs(if cooling { dispatcher } else { 60 })
-}
-
 /// [`write_tool_cache`] on the blocking pool, for a caller on the session thread: the seal waits for the approvals-store
 /// lock (up to 10 s for each writer ahead) and syncs the file. Writes run one at a time, in the order they were asked for.
 /// A write that waited for its turn is dropped when this session's server was removed, disabled or redefined meanwhile, or
@@ -369,26 +396,38 @@ async fn write_tool_cache_off_reactor(
     server: String,
     tools: Vec<fuigo_mcp::tool_cache::Tool>,
     instructions: Option<String>,
+    owner: (Option<u64>, u64, Option<u64>),
 ) {
     let turn = Arc::clone(&TOOL_CACHE_ORDER).lock_owned().await;
-    {
+    let timing_only = {
         // The state lock is released before the blocking write starts.
         let st = state.lock().await;
-        let current = st
-            .configs
-            .iter()
-            .find(|c| mcp_server_name(c) == server)
-            .and_then(crate::util::config::mcp_approvals::read_stamp)
+        let current = st.configs.iter().find(|c| mcp_server_name(c) == server);
+        let valid = current
+            .and_then(cache_write_stamp)
             .is_some_and(|s| s.key == key && s.digest == digest);
+        let client = st.get_client(&server);
+        let live_owner = (
+            st.server_id(&server),
+            st.accepted_tool_list(&server),
+            client.map(|c| c.client_id()),
+        );
         let listed = st
             .listed_tools
             .get(&server)
             .is_some_and(|l| fuigo_mcp::tool_cache::same_tools(l, &tools));
-        if !current || !listed {
+        if !valid || !listed || live_owner != owner {
             tracing::info!(server = %server, "MCP server changed while its tool cache waited; not written");
             return;
         }
-    }
+        let timing_only = current
+            .and_then(crate::util::config::mcp_approvals::read_tool_cache_stamp)
+            .is_none();
+        if timing_only && client.is_none_or(|c| c.launch_digest() != Some(digest.as_str())) {
+            return;
+        }
+        timing_only
+    };
     // Test seam: a write failure injected on the session thread goes along to the pool thread.
     #[cfg(test)]
     use fuigo_config::fs_atomic::stage_fault::FAIL_WRITE;
@@ -398,7 +437,12 @@ async fn write_tool_cache_off_reactor(
         let _turn = turn;
         #[cfg(test)]
         FAIL_WRITE.with(|c| c.set(fail));
-        write_tool_cache(&key, &digest, &server, tools, instructions);
+        if timing_only {
+            let cache_key = crate::util::config::mcp_approvals::lazy_cache_key(&key);
+            write_sealed_tool_cache(&key, &cache_key, &digest, &server, Vec::new(), None);
+        } else {
+            write_tool_cache(&key, &digest, &server, tools, instructions);
+        }
         #[cfg(test)]
         FAIL_WRITE.with(|c| c.set(false));
     });
@@ -620,7 +664,6 @@ mod oauth_lock_tests {
     }
 
     /// The sign-in error says what the helper did this time: a failing helper is not reported as "ran again".
-    #[cfg(unix)]
     #[tokio::test]
     async fn auth_trigger_wording_follows_the_helper_outcome() {
         tokio::task::LocalSet::new()
@@ -654,6 +697,7 @@ mod oauth_lock_tests {
                 .expect("bounded")
                 .unwrap_err();
                 assert!(err.contains("headers helper failed"), "{err}");
+                assert!(err.contains("headers_helper exited with code 1"), "{err}");
                 assert!(!err.contains("ran again"), "{err}");
             })
             .await;
@@ -814,10 +858,92 @@ mod stale_generation_init_tests {
             .await;
     }
 }
+async fn await_population(
+    state: &tokio::sync::Mutex<crate::session::mcp_servers::McpState>,
+    generation: u64,
+) -> bool {
+    let pending = {
+        let state = state.lock().await;
+        if state.generation() != generation {
+            return false;
+        }
+        state.pending_populations()
+    };
+    futures::future::join_all(pending.values().map(|done| done.cancelled())).await;
+    true
+}
+
+async fn announce_mcp_population(
+    state: &tokio::sync::Mutex<crate::session::mcp_servers::McpState>,
+    gateway: &fuigo_acp_lib::AcpAgentGatewaySender,
+    handshakes_done: &tokio::sync::Notify,
+    session_id: &str,
+    bridge: &fuigo_tools::bridge::ToolBridge,
+    generation: u64,
+    elapsed: std::time::Duration,
+    empty_work: bool,
+) -> bool {
+    loop {
+        let revision = {
+            let state = state.lock().await;
+            if state.generation() != generation || !state.is_initialized() {
+                return false;
+            }
+            state.tool_snapshot_revision()
+        };
+        let tool_count = bridge
+            .tool_definitions()
+            .await
+            .iter()
+            .filter(|tool| tool.function.name.contains("__"))
+            .count();
+        let mut state = state.lock().await;
+        if state.generation() != generation || !state.is_initialized() {
+            return false;
+        }
+        if revision != state.tool_snapshot_revision() {
+            continue;
+        }
+        let first = state.claim_population_completion(generation);
+        let replies = std::mem::take(&mut state.pending_list_replies);
+        let count = if empty_work && first && replies == 1 {
+            0
+        } else {
+            tool_count
+        };
+        for _ in 0..replies {
+            emit_initialized(gateway, session_id, count, elapsed);
+        }
+        if first {
+            handshakes_done.notify_waiters();
+        }
+        return first || replies != 0;
+    }
+}
+
+fn emit_initialized(
+    gateway: &fuigo_acp_lib::AcpAgentGatewaySender,
+    session_id: &str,
+    tool_count: usize,
+    elapsed: std::time::Duration,
+) {
+    if let Ok(params) = serde_json::value::to_raw_value(&serde_json::json!({
+        "sessionId": session_id,
+        "mcpToolCount": tool_count,
+        "elapsedMs": elapsed.as_millis() as u64,
+    })) {
+        gateway.forward_fire_and_forget(acp::ExtNotification::new(
+            "fuigo/mcp_initialized",
+            params.into(),
+        ));
+    }
+}
+
 impl SessionActor {
-    /// If initialization is in progress by another task, this polls until complete.
+    /// If initialization is in progress by another task, wait for the next settlement.
     pub(super) async fn wait_for_mcp_initialized(&self) {
         loop {
+            let settled = self.mcp_handshakes_done.notified();
             {
                 let mcp_state = self.mcp_state.lock().await;
                 // R-131 (1), L-265: a server still handshaking whose tools came from the tool cache does not hold the
@@ -833,7 +959,7 @@ impl SessionActor {
                     break;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            settled.await;
         }
         self.ensure_mcp_tools_initialized().await;
     }
@@ -858,134 +984,81 @@ impl SessionActor {
         self.register_inherited_tools(shared_clients).await;
     }
 
+    async fn register_inherited_with_startup_bound(&self) {
+        {
+            let state = self.mcp_state.lock().await;
+            if state.shared_clients.is_empty() && state.inherited_lease_names().is_empty() {
+                return;
+            }
+        }
+        let finished = if let Some(actor) = self.me.upgrade() {
+            let mut registration = tokio::task::spawn_local(async move {
+                Box::pin(actor.register_shared_client_tools()).await;
+            });
+            tokio::time::timeout(INHERITED_REGISTER_BOUND, &mut registration)
+                .await
+                .is_ok()
+        } else {
+            Box::pin(self.register_shared_client_tools()).await;
+            true
+        };
+        if !finished {
+            tracing::warn!(
+                session_id = %self.session_info.id.0,
+                waited_secs = INHERITED_REGISTER_BOUND.as_secs(),
+                "an inherited MCP server did not list its tools in time; the turn starts without them and they follow"
+            );
+        }
+    }
+
     async fn register_inherited_tools(
         &self,
         shared_clients: Vec<(String, Arc<crate::session::mcp_servers::McpClient>)>,
     ) {
-        tracing::info!(
-            session_id = %self.session_info.id.0,
-            count = shared_clients.len(),
-            "Registering tools from shared MCP clients"
-        );
-        let mcp_state_arc = std::sync::Arc::clone(&self.mcp_state);
-        let mut ui_tools: std::collections::HashMap<
-            String,
-            Vec<crate::extensions::mcp::McpToolEntry>,
-        > = std::collections::HashMap::new();
-        for (server_name, client) in &shared_clients {
+        for (server_name, client) in shared_clients {
+            let sequence = {
+                let mut state = self.mcp_state.lock().await;
+                if !state
+                    .get_client(&server_name)
+                    .is_some_and(|current| Arc::ptr_eq(current, &client))
+                {
+                    continue;
+                }
+                state.start_tool_list(&server_name)
+            };
             let idle = client.is_deferred().await;
-            let (tools, regs) = match client
-                .get_tools_and_registrations(std::sync::Arc::clone(&mcp_state_arc))
-                .await
+            let listing = client
+                .get_tools_and_registrations(self.mcp_state.clone())
+                .await;
+            let mut state = self.mcp_state.lock().await;
+            if client.is_retired()
+                || !state
+                    .get_client(&server_name)
+                    .is_some_and(|current| Arc::ptr_eq(current, &client))
+                || !state.settle_tool_list(&server_name, sequence, listing.is_ok(), false)
             {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(
-                        server = %server_name,
-                        error = %e,
-                        "Failed to list tools from shared MCP client, skipping"
-                    );
+                continue;
+            }
+            let (tools, regs) = match listing {
+                Ok(listing) => listing,
+                Err(error) => {
+                    tracing::warn!(server = %server_name, error = %error.safe_detail(), "Failed to list tools from shared MCP client, skipping");
                     continue;
                 }
             };
-            let mut mcp_state = self.mcp_state.lock().await;
-            if client.is_retired() {
-                continue;
-            }
             if idle {
-                note_inherited_idle(&mut mcp_state, server_name, tools);
+                state.cached.insert(server_name.clone());
             }
-            for reg in regs {
-                self.register_mcp_tool(server_name, reg, &mut mcp_state, &mut ui_tools)
+            if !self.has_registered(&server_name, &tools, &regs, &state) {
+                let ui_tools = self
+                    .replace_server_tools(&server_name, tools, regs, &mut state)
                     .await;
+                self.emit_mcp_tools_changed_notifications(ui_tools);
             }
         }
         self.refresh_mcp_snapshot_and_schedule_reminder().await;
-        if !ui_tools.is_empty() {
-            self.emit_mcp_tools_changed_notifications(ui_tools);
-        }
     }
-    pub(super) async fn register_mcp_tool(
-        &self,
-        server_name: &str,
-        reg: crate::session::mcp_servers::McpToolRegistration,
-        mcp_state: &mut crate::session::mcp_servers::McpState,
-        ui_tools_by_server: &mut std::collections::HashMap<
-            String,
-            Vec<crate::extensions::mcp::McpToolEntry>,
-        >,
-    ) {
-        let qualified_name = reg.name.clone();
-        let prefix = format!(
-            "{}{}",
-            server_name,
-            crate::session::mcp_servers::MCP_TOOL_NAME_DELIMITER
-        );
-        let unqualified = qualified_name
-            .strip_prefix(&prefix)
-            .unwrap_or(&qualified_name)
-            .to_string();
-        mcp_state.record_tool_icons(qualified_name.clone(), reg.icons.clone());
-        if let Some(meta) = reg.meta.as_ref() {
-            mcp_state
-                .mcp_tool_meta
-                .insert(qualified_name.clone(), meta.clone());
-            if meta
-                .get("ui")
-                .and_then(|ui| ui.get("resourceUri"))
-                .is_some()
-            {
-                ui_tools_by_server
-                    .entry(server_name.to_string())
-                    .or_default()
-                    .push(crate::extensions::mcp::McpToolEntry {
-                        name: unqualified.clone(),
-                        display_name: None,
-                        description: Some(reg.description.clone()),
-                        meta: Some(meta.clone()),
-                        icons: reg.icons.clone(),
-                        enabled: !mcp_state.is_tool_disabled(server_name, &unqualified),
-                    });
-            }
-        }
-        if mcp_state.is_tool_disabled(server_name, &unqualified) {
-            tracing::info!(
-                "Stashing disabled MCP tool '{}' from '{}'",
-                qualified_name,
-                server_name
-            );
-            mcp_state
-                .disabled_tool_registrations
-                .insert(qualified_name, reg);
-            return;
-        }
-        if reg.model_visible {
-            if let Err(e) = self
-                .tool_bridge_handle()
-                .register_mcp_tools(reg.name, reg.tool, Some(reg.input_schema))
-                .await
-            {
-                tracing::warn!(
-                    "Failed to register tool '{}' from MCP server '{}': {}",
-                    qualified_name,
-                    server_name,
-                    e
-                );
-            } else {
-                tracing::debug!(
-                    "Registered MCP tool '{}' from server '{}'",
-                    qualified_name,
-                    server_name
-                );
-            }
-        } else {
-            tracing::debug!(
-                "Skipping app-only MCP tool '{}' from '{}'",
-                qualified_name,
-                server_name
-            );
-        }
-    }
+
     /// Emit per-server `fuigo/mcp/tools_changed` notifications.
     ///
     /// Each emission carries the owning `sessionId` so the pager can route via `find_session_match` instead of falling back to `app.active_view`.
@@ -1022,52 +1095,103 @@ impl SessionActor {
         server_name: &str,
         request_id: uuid::Uuid,
     ) -> Result<(), String> {
-        let existing_client = self.mcp_state.lock().await.get_client(server_name).cloned();
-        let client = match existing_client {
-            Some(c) if c.has_auth() || c.has_headers_helper() => c,
-            _ => {
-                self.rebuild_http_client_with_oauth(server_name, McpOauthDiscovery::Network)
-                    .await?
-            }
+        let (existing_client, id) = {
+            let mut state = self.mcp_state.lock().await;
+            let id = state.configured_server_id(server_name);
+            (state.get_client(server_name).cloned(), id)
         };
-        if client.has_headers_helper() {
-            // L-229: a `headers_helper` is this server's sign-in. A rebuild runs it again; OAuth never opens.
-            let _ = client.take_headers_helper_outcome();
-            if let Err(reason) = client.recover().await {
-                // Say what the helper did on this attempt.
-                let helper = match client.take_headers_helper_outcome() {
-                    None => "the headers helper did not run",
-                    Some(Err(_)) => "the headers helper failed",
-                    Some(Ok(())) => "the headers helper ran again",
-                };
+        let replaced = !existing_client
+            .as_ref()
+            .is_some_and(|client| client.has_auth() || client.has_headers_helper());
+        let client = if replaced {
+            self.rebuild_http_client_with_oauth(server_name, id, McpOauthDiscovery::Network)
+                .await?
+        } else {
+            existing_client.expect("sign-in client")
+        };
+        let sign_in = async {
+            if client.has_headers_helper() {
+                let _ = client.take_headers_helper_outcome();
+                if let Err(error) = client.recover().await {
+                    let reason = error.safe_detail();
+                    // Say what the helper did on this attempt.
+                    let helper = match client.take_headers_helper_outcome() {
+                        None => "the headers helper did not run",
+                        Some(Err(_)) => "the headers helper failed",
+                        Some(Ok(())) => "the headers helper ran again",
+                    };
+                    return Err(format!(
+                        "Sign-in failed for MCP server '{server_name}' ({helper}): {reason}"
+                    ));
+                }
+            } else if let Err(reason) = fuigo_mcp::oauth::with_auth_url_sink(
+                self.auth_url_sink(server_name, request_id),
+                client.force_reauth_with_reason(true),
+            )
+            .await
+            {
+                // P151: the editor/TUI gets the reason (a refused token endpoint, a refused redirect, ...), not only the log.
                 return Err(format!(
-                    "Sign-in failed for MCP server '{server_name}' ({helper}): {reason}"
+                    "Authentication failed for MCP server '{server_name}': {reason}"
                 ));
             }
-        } else if let Err(reason) = fuigo_mcp::oauth::with_auth_url_sink(
-            self.auth_url_sink(server_name, request_id),
-            client.force_reauth_with_reason(true),
-        )
-        .await
-        {
-            // P151: the editor/TUI gets the reason (a refused token endpoint, a refused redirect, ...), not only the log.
-            return Err(format!(
-                "Authentication failed for MCP server '{server_name}': {reason}"
-            ));
+            Ok(())
+        };
+        let signed_in = tokio::select! {
+            biased;
+            _ = client.retired() => return Err(format!("MCP server '{server_name}' changed during sign-in")),
+            result = sign_in => result,
+        };
+        if let Err(error) = signed_in {
+            if replaced {
+                self.settle_replaced_initial_list(server_name, &client)
+                    .await;
+            }
+            return Err(error);
         }
-        let mcp_state_arc = self.mcp_state.clone();
-        let (tools, registrations) = client
-            .get_tools_and_registrations(mcp_state_arc)
+        let sequence = {
+            let mut state = self.mcp_state.lock().await;
+            if !state
+                .get_client(server_name)
+                .is_some_and(|current| Arc::ptr_eq(current, &client))
+            {
+                return Err(format!("MCP server '{server_name}' changed during sign-in"));
+            }
+            state.start_tool_list(server_name)
+        };
+        let (tools, registrations) = match client
+            .get_tools_and_registrations(Arc::clone(&self.mcp_state))
             .await
-            .map_err(|e| format!("Failed to get tools after auth: {}", e))?;
-        let mut mcp_state = self.mcp_state.lock().await;
-        mcp_state.auth_required.remove(server_name);
-        mcp_state.clear_init_failed(server_name);
-        let ui_tools = self
-            .register_live_tools(server_name, &client, tools, registrations, mcp_state)
-            .await;
+        {
+            Ok(listing) => listing,
+            Err(error) => {
+                if replaced {
+                    self.settle_replaced_initial_list(server_name, &client)
+                        .await;
+                }
+                return Err(format!(
+                    "Failed to get tools after auth: {}",
+                    error.safe_detail()
+                ));
+            }
+        };
+        let mcp_state = self.mcp_state.lock().await;
+        if !mcp_state
+            .get_client(server_name)
+            .is_some_and(|current| Arc::ptr_eq(current, &client))
+        {
+            return Err(format!("MCP server '{server_name}' changed during sign-in"));
+        }
+        self.register_live_tools(
+            server_name,
+            &client,
+            sequence,
+            tools,
+            registrations,
+            mcp_state,
+        )
+        .await;
         self.refresh_mcp_snapshot_and_schedule_reminder().await;
-        self.emit_mcp_tools_changed_notifications(ui_tools);
         self.refresh_goal_harness_enabled().await;
         tracing::info!(
             server = server_name,
@@ -1091,10 +1215,11 @@ impl SessionActor {
     async fn rebuild_http_client_with_oauth(
         &self,
         server_name: &str,
+        expected_id: Option<u64>,
         discovery: McpOauthDiscovery,
     ) -> Result<std::sync::Arc<crate::session::mcp_servers::McpClient>, String> {
-        let (server_config, meta_config, event_tx) = {
-            let mcp_state = self.mcp_state.lock().await;
+        let (server_config, meta_config, event_tx, id, incumbent) = {
+            let mut mcp_state = self.mcp_state.lock().await;
             let server_config = mcp_state
                 .configs
                 .iter()
@@ -1109,7 +1234,16 @@ impl SessionActor {
             }
             let meta_config = mcp_state.meta_config_map.get(server_name).cloned();
             let event_tx = mcp_state.client_event_tx();
-            (server_config, meta_config, event_tx)
+            let id = mcp_state
+                .configured_server_id(server_name)
+                .expect("configured server");
+            if Some(id) != expected_id {
+                return Err(format!("MCP server '{server_name}' changed during sign-in"));
+            }
+            let incumbent = mcp_state
+                .get_client(server_name)
+                .map(|client| client.client_id());
+            (server_config, meta_config, event_tx, id, incumbent)
         };
         let cwd: &std::path::Path = &self.session_info.cwd_path();
         let session_id = self.session_info.id.0.as_ref();
@@ -1120,7 +1254,11 @@ impl SessionActor {
             crate::session::mcp_servers::OauthInteractivity::Interactive,
             self.tool_context.process_scope.as_ref(),
         )
-        .with_oauth_discovery(discovery);
+        .with_oauth_discovery(discovery)
+        .with_server_scopes(
+            &*self.mcp_state.lock().await,
+            &std::collections::HashMap::from([(server_name.to_owned(), id)]),
+        );
         let new_client = crate::session::mcp_oauth::prepare_oauth_client(
             &server_config,
             cwd,
@@ -1137,14 +1275,24 @@ impl SessionActor {
         let arc = std::sync::Arc::new(new_client);
         {
             let mut mcp_state = self.mcp_state.lock().await;
-            mcp_state
-                .owned_clients
-                .insert(server_name.to_string(), arc.clone());
-            // A helper server never waits on OAuth: keep it out of the stored-credential retry.
-            if arc.has_auth() {
-                mcp_state.auth_required.insert(server_name.to_string());
+            if mcp_state.server_id(server_name) != Some(id)
+                || mcp_state
+                    .get_client(server_name)
+                    .map(|client| client.client_id())
+                    != incumbent
+            {
+                return Err(format!("MCP server '{server_name}' changed during sign-in"));
             }
-            mcp_state.clear_init_failed(server_name);
+            if let Some(old) = mcp_state
+                .owned_clients
+                .insert(server_name.to_string(), arc.clone())
+            {
+                old.invalidate_client();
+            }
+            // The replacement owns sign-in, even while its first list is pending.
+            if arc.has_auth() {
+                mcp_state.record_init_failure(server_name, true, None);
+            }
         }
         tracing::info!(
             server = server_name,
@@ -1154,43 +1302,58 @@ impl SessionActor {
         Ok(arc)
     }
     pub(super) async fn retry_auth_required_servers(&self) {
-        let servers_to_retry: Vec<String> = {
-            let state = self.mcp_state.lock().await;
-            state.auth_required.iter().cloned().collect()
+        let servers_to_retry: Vec<_> = {
+            let mut state = self.mcp_state.lock().await;
+            let names: Vec<_> = state.auth_required.iter().cloned().collect();
+            names
+                .into_iter()
+                .map(|name| (state.configured_server_id(&name), name))
+                .collect()
         };
         if servers_to_retry.is_empty() {
             return;
         }
         let mut recovered = false;
-        let mut all_ui_tools: std::collections::HashMap<
-            String,
-            Vec<crate::extensions::mcp::McpToolEntry>,
-        > = std::collections::HashMap::new();
-        for server_name in &servers_to_retry {
-            let existing = self.mcp_state.lock().await.get_client(server_name).cloned();
-            let client = match existing {
+        for (id, server_name) in &servers_to_retry {
+            let existing = {
+                let state = self.mcp_state.lock().await;
+                if state.server_id(server_name) != *id {
+                    continue;
+                }
+                state.get_client(server_name).cloned()
+            };
+            let (client, replaced) = match existing {
                 Some(c) if c.has_auth() => {
                     if !c.try_reauth_from_disk().await {
                         continue;
                     }
-                    c
+                    (c, false)
                 }
                 _ => {
                     match self
-                        .rebuild_http_client_with_oauth(server_name, McpOauthDiscovery::Disk)
+                        .rebuild_http_client_with_oauth(server_name, *id, McpOauthDiscovery::Disk)
                         .await
                     {
-                        Ok(c) => c,
-                        Err(e) => {
+                        Ok(c) => (c, true),
+                        Err(_) => {
                             tracing::debug!(
                                 server = server_name.as_str(),
-                                %e,
                                 "retry_auth_required: no stored-credential rebuild"
                             );
                             continue;
                         }
                     }
                 }
+            };
+            let sequence = {
+                let mut state = self.mcp_state.lock().await;
+                if !state
+                    .get_client(server_name)
+                    .is_some_and(|current| Arc::ptr_eq(current, &client))
+                {
+                    continue;
+                }
+                state.start_tool_list(server_name)
             };
             let mcp_state_arc = self.mcp_state.clone();
             // `get_tool_registrations` bounds itself (handshake worst case + the first
@@ -1203,18 +1366,26 @@ impl SessionActor {
                     Err(e) => {
                         tracing::debug!(
                             server = server_name.as_str(),
-                            %e,
+                            error = %e.safe_detail(),
                             "retry_auth_required: handshake still failing"
                         );
+                        if replaced {
+                            self.settle_replaced_initial_list(server_name, &client)
+                                .await;
+                        }
                         continue;
                     }
                 };
-            let mut mcp_state = self.mcp_state.lock().await;
-            mcp_state.auth_required.remove(server_name);
-            let ui_tools = self
-                .register_live_tools(server_name, &client, tools, registrations, mcp_state)
-                .await;
-            all_ui_tools.extend(ui_tools);
+            let mcp_state = self.mcp_state.lock().await;
+            self.register_live_tools(
+                server_name,
+                &client,
+                sequence,
+                tools,
+                registrations,
+                mcp_state,
+            )
+            .await;
             tracing::info!(
                 server = server_name.as_str(),
                 "MCP server recovered via retry_auth_required (tokens found on disk)"
@@ -1223,7 +1394,6 @@ impl SessionActor {
         }
         if recovered {
             self.refresh_mcp_snapshot_and_schedule_reminder().await;
-            self.emit_mcp_tools_changed_notifications(all_ui_tools);
         }
     }
     /// The OAuth config map every spawn path must use.
@@ -1269,18 +1439,134 @@ impl SessionActor {
         );
         oauth_config_map
     }
-    /// Attempt to respawn MCP servers whose last spawn failed as unreachable ([`fuigo_mcp::servers::McpError::Unreachable`]).
-    /// A transient connectivity loss during one startup probe must not strip the session of the server's tools for its remaining lifetime.
-    /// Init runs once per config generation, so nothing else ever re-attempts the spawn.
-    ///
-    /// Runs on MCP-surface tool batches, `fuigo/mcp/list` refreshes, and the explicit retry command.
-    /// Concurrency and staleness are governed by the attempt-token protocol in `McpState`.
-    /// `take_unreachable_retry_candidates` hands each due server to exactly one attempt; in-flight servers are not candidates.
-    /// Every settle requires the token, and config teardown invalidates it.
-    /// Parallel triggers therefore cannot double-spawn, and a stale attempt cannot overwrite a newer client or re-pollute cleaned records.
-    /// The next cooldown starts when an attempt settles as failed.
+    pub(super) async fn discover_idle_mcp(&self) {
+        let _ = tokio::time::timeout(
+            INHERITED_REGISTER_BOUND,
+            self.recover_mcp_servers(None, false),
+        )
+        .await;
+    }
+
+    pub(super) async fn renew_mcp_recovery(&self) {
+        self.recover_mcp_servers(None, true).await;
+    }
+
+    pub(super) async fn call_mcp_tool(
+        &self,
+        server_name: &str,
+        server_url: Option<&str>,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<crate::extensions::mcp::McpCallResponse, String> {
+        use crate::extensions::mcp::{call_mcp_tool, call_mcp_tool_for};
+        if server_url.is_some() {
+            return call_mcp_tool(
+                &self.mcp_state,
+                server_name,
+                server_url,
+                tool_name,
+                arguments,
+            )
+            .await;
+        }
+        let id = self.mcp_state.lock().await.server_id(server_name);
+        self.recover_mcp_servers(Some(server_name), false).await;
+        call_mcp_tool_for(&self.mcp_state, server_name, id, tool_name, arguments)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) async fn recover_mcp_servers(&self, only: Option<&str>, renew: bool) {
+        use fuigo_mcp::servers::LivenessCheck;
+        let has_pool = self.share_pool().is_some();
+        let auto_restart = (renew || has_pool)
+            && tokio::task::spawn_blocking(super::mcp_share::auto_restart)
+                .await
+                .unwrap_or(false);
+        let shared = auto_restart && has_pool;
+        let pending = {
+            let mut state = self.mcp_state.lock().await;
+            if state.client_event_tx().is_none() {
+                return;
+            }
+            if renew && auto_restart {
+                state.renew_unreachable_spawns();
+            }
+            let mut pending = Vec::new();
+            for (name, id) in state.server_ids() {
+                if only.is_some_and(|target| {
+                    target != name.as_str() || state.get_client(&name).is_some()
+                }) {
+                    continue;
+                }
+                if let Some(done) = state.pending_population(&name) {
+                    if renew || !state.is_server_handshaking(&name) {
+                        pending.push(done);
+                    }
+                    continue;
+                }
+                let client = state.owned_clients.get(&name).cloned();
+                let (list, share_claim) = if let Some(client) = &client {
+                    let list = !state.listed_tools.contains_key(&name)
+                        && ((!renew && client.starts_on_first_use())
+                            || client.liveness_check().await == LivenessCheck::Healthy);
+                    if only.is_some()
+                        || (!renew && state.relist_tx.is_none())
+                        || !(list
+                            || (renew
+                                && auto_restart
+                                && (client.is_http() || client.starts_on_first_use())))
+                    {
+                        continue;
+                    }
+                    (list, None)
+                } else {
+                    if !shared {
+                        continue;
+                    }
+                    let Some((_, claim)) = state.claim_share_retry(&name, renew) else {
+                        continue;
+                    };
+                    (false, Some(claim))
+                };
+                let done = state.start_population_work(&name, false);
+                pending.push(done.clone());
+                let me = self.me.clone();
+                tokio::task::spawn_local(async move {
+                    let _done = done.clone().drop_guard();
+                    let _claim = share_claim;
+                    let Some(actor) = me.upgrade() else { return };
+                    tokio::select! {
+                        biased;
+                        _ = done.cancelled() => (),
+                        _ = async {
+                            let Some(client) = client else {
+                                actor.recover_shared(&name, id, renew).await;
+                                return;
+                            };
+                            let enabled = if list {
+                                false
+                            } else if client.is_http() {
+                                actor.is_http_server_configured(&name).await
+                            } else {
+                                actor.is_stdio_server_configured(&name).await
+                            };
+                            if (list || (enabled && client.renew_transport_retry().await))
+                                && client.ensure_initialized().await.is_ok()
+                            {
+                                actor.register_recovered_mcp(&name, id, &client, None).await;
+                            }
+                        } => (),
+                    }
+                });
+            }
+            pending
+        };
+        futures::future::join_all(pending.iter().map(|done| done.cancelled())).await;
+    }
+
     pub(super) async fn retry_unreachable_servers(&self) {
-        let (attempts, meta_config_map, configs, generation) = {
+        let (attempts, meta_config_map, configs, server_ids, incumbents) = {
             let mut state = self.mcp_state.lock().await;
             let attempts = state.take_unreachable_retry_candidates();
             let configs: Vec<acp::McpServer> = state
@@ -1289,11 +1575,21 @@ impl SessionActor {
                 .filter(|c| attempts.iter().any(|(n, _)| n == mcp_server_name(c)))
                 .cloned()
                 .collect();
+            let incumbents: std::collections::HashMap<_, _> = attempts
+                .iter()
+                .map(|(name, _)| {
+                    (
+                        name.clone(),
+                        state.get_client(name).map(|client| client.client_id()),
+                    )
+                })
+                .collect();
             (
                 attempts,
                 state.meta_config_map.clone(),
                 configs,
-                state.generation(),
+                state.server_ids(),
+                incumbents,
             )
         };
         if attempts.is_empty() || configs.is_empty() {
@@ -1315,21 +1611,9 @@ impl SessionActor {
             self.tool_context.process_scope.as_ref(),
         );
         let launches = crate::session::mcp_admission::admit_installed(&configs);
-        let ctx = ctx.with_deferred_check(self.stdio_start_check(&launches));
-        let ctx = {
-            let mut state = self.mcp_state.lock().await;
-            let Some(ctx) = ctx.with_stdio_scopes(&mut state, generation) else {
-                for (name, token) in attempt_tokens {
-                    state.settle_unreachable_attempt_failed(
-                        &name,
-                        token,
-                        "MCP configuration changed before retry".to_string(),
-                    );
-                }
-                return;
-            };
-            ctx
-        };
+        let ctx = ctx
+            .with_deferred_check(self.stdio_start_check(&launches))
+            .with_server_scopes(&*self.mcp_state.lock().await, &server_ids);
         let results = crate::session::mcp_servers::start_mcp_servers(
             launches,
             Some(cwd),
@@ -1339,10 +1623,6 @@ impl SessionActor {
         )
         .await;
         let mut recovered = false;
-        let mut all_ui_tools: std::collections::HashMap<
-            String,
-            Vec<crate::extensions::mcp::McpToolEntry>,
-        > = std::collections::HashMap::new();
         for result in results {
             match result {
                 Ok(client) => {
@@ -1351,13 +1631,18 @@ impl SessionActor {
                         continue;
                     };
                     unsettled.remove(&server_name);
-                    {
-                        let state = self.mcp_state.lock().await;
+                    let sequence = {
+                        let mut state = self.mcp_state.lock().await;
+                        if state.server_id(&server_name) != server_ids.get(&server_name).copied() {
+                            continue;
+                        }
+                        state.note_starting_client(&client);
                         if let Some(tx) = state.client_event_tx() {
                             client.set_event_tx(Some(tx));
                         }
                         attach_elicitation_tx(&state, &client);
-                    }
+                        state.start_tool_list(&server_name)
+                    };
                     let arc = std::sync::Arc::new(client);
                     // Bounded inside `get_tool_registrations`; see the note on the retry_auth_required path.
                     let (tools, registrations) = match arc
@@ -1368,7 +1653,7 @@ impl SessionActor {
                         Err(e) => {
                             tracing::debug!(
                                 server = server_name.as_str(),
-                                %e,
+                                error = %e.safe_detail(),
                                 "retry_unreachable: handshake still failing"
                             );
                             self.settle_failed_unreachable_attempt(
@@ -1385,20 +1670,33 @@ impl SessionActor {
                         .arm_liveness_watcher(fuigo_mcp::liveness::DEFAULT_POLL_INTERVAL)
                         .await;
                     let mut mcp_state = self.mcp_state.lock().await;
-                    if !mcp_state.finish_unreachable_attempt(&server_name, token) {
+                    if mcp_state
+                        .get_client(&server_name)
+                        .map(|client| client.client_id())
+                        != incumbents[&server_name]
+                        || !mcp_state.finish_unreachable_attempt(&server_name, token)
+                    {
                         tracing::info!(
                             server = server_name.as_str(),
                             "retry_unreachable: attempt token stale; discarding client"
                         );
                         continue;
                     }
-                    mcp_state
+                    if let Some(old) = mcp_state
                         .owned_clients
-                        .insert(server_name.clone(), arc.clone());
-                    let ui_tools = self
-                        .register_live_tools(&server_name, &arc, tools, registrations, mcp_state)
-                        .await;
-                    all_ui_tools.extend(ui_tools);
+                        .insert(server_name.clone(), arc.clone())
+                    {
+                        old.invalidate_client();
+                    }
+                    self.register_live_tools(
+                        &server_name,
+                        &arc,
+                        sequence,
+                        tools,
+                        registrations,
+                        mcp_state,
+                    )
+                    .await;
                     tracing::info!(
                         server = server_name.as_str(),
                         "MCP server recovered via retry_unreachable (respawn succeeded)"
@@ -1415,7 +1713,7 @@ impl SessionActor {
                     unsettled.remove(&sname);
                     tracing::debug!(
                         server = sname.as_str(),
-                        %e,
+                        error = %e.safe_detail(),
                         "retry_unreachable: spawn still failing"
                     );
                     self.settle_failed_unreachable_attempt(&sname, token, &e, None)
@@ -1439,7 +1737,6 @@ impl SessionActor {
         }
         if recovered {
             self.refresh_mcp_snapshot_and_schedule_reminder().await;
-            self.emit_mcp_tools_changed_notifications(all_ui_tools);
         }
     }
     /// Settle a failed respawn attempt by error class:
@@ -1457,8 +1754,7 @@ impl SessionActor {
         error: &crate::session::mcp_servers::McpError,
         client_for_auth: Option<std::sync::Arc<crate::session::mcp_servers::McpClient>>,
     ) {
-        let detail =
-            || fuigo_tools::util::truncate_str_with_marker(&error.to_string(), 200).into_owned();
+        let detail = || error.safe_detail();
         let mut state = self.mcp_state.lock().await;
         if error.is_auth_rejection() {
             if !state.settle_unreachable_attempt_unretryable(server_name, token) {
@@ -1708,13 +2004,19 @@ impl SessionActor {
             .configs
             .iter()
             .find(|c| matches!(c, acp::McpServer::Stdio(s) if s.name == server))?;
+        let id = state.server_id(server)?;
         let launches = crate::session::mcp_admission::admit_installed(std::slice::from_ref(config));
         let check = self.stdio_start_check(&launches);
         let name = server.to_owned();
-        tokio::task::spawn_blocking(move || check(&name).is_none())
+        drop(state);
+        if !tokio::task::spawn_blocking(move || check(&name).is_none())
             .await
             .ok()?
-            .then_some(state)
+        {
+            return None;
+        }
+        let state = self.mcp_state.lock().await;
+        (state.server_id(server) == Some(id)).then_some(state)
     }
     /// HTTP analog of [`Self::is_stdio_server_configured`]: `true` iff `server` has an enabled `Http` / `Sse` config entry.
     /// Gates [`crate::session::mcp_restart::maybe_schedule_http_recovery`].
@@ -1756,7 +2058,12 @@ impl SessionActor {
         if !client.is_http() {
             return Err(format!("server '{server}' is not an HTTP client"));
         }
-        client.recover().await.map_err(|e| e.to_string())?;
+        if !client.is_healthy().await {
+            client
+                .service_for_call()
+                .await
+                .map_err(|e| e.safe_detail())?;
+        }
         let still_current = {
             let mcp_state = self.mcp_state.lock().await;
             mcp_state
@@ -1775,7 +2082,7 @@ impl SessionActor {
     /// `false`, and nothing is dropped, when a config change gave `server` a new client meanwhile.
     pub(crate) async fn unregister_server_tools(&self, server: &str) -> bool {
         let st = self.mcp_state.lock().await;
-        if st.owned_clients.contains_key(server) || st.shared_lease(server).is_some() {
+        if st.shared_lease(server).is_some() || st.owned_clients.contains_key(server) {
             return false;
         }
         let prefix = format!(
@@ -1797,71 +2104,104 @@ impl SessionActor {
         }
         true
     }
-    /// Re-run [`crate::session::mcp_servers::start_mcp_server`] against the current config entry for `server`.
-    /// Drives the handshake, starts the liveness watcher, and atomically installs the resulting `Arc<McpClient>` into [`McpState::owned_clients`].
-    ///
-    /// **Stdio-only.** Callers must gate on [`Self::is_stdio_server_configured`] first.
-    /// This function returns `Err` for HTTP / HttpAuth or unknown servers.
-    ///
-    /// Failure modes (returned as a stringified, sanitized `Err`):
-    /// - No matching stdio entry in `McpState::configs` (the entry was removed mid-restart).
-    /// - `start_mcp_server` failed (spawn / OAuth-discovery / transport-build failure).
-    /// - `ensure_initialized` returned `Err` (handshake failure).
-    ///
-    /// On success the new `Arc<McpClient>` is in `mcp_state.owned_clients[server]` with `ClientState::Ready`.
-    /// The dispatcher's `notify_tx` is wired to its `FuigoClientHandler`, and the liveness watcher is running.
-    /// This matches the post-handshake state [`Self::ensure_mcp_tools_initialized`] produces for a fresh server.
-    ///
-    /// Tools previously registered against this server remain in `ToolBridge` and resolve transparently through `McpTool::mcp_state`.
-    /// There is no per-tool re-registration step.
-    /// `tools/list_changed` notifications from the respawned server flow through the normal dispatcher path.
-    ///
-    /// ## Event-tx wiring order
-    ///
-    /// The first-time handshake path wires `set_event_tx` before `ensure_initialized` so the dispatcher gets the `Ready → Initialized` push.
-    /// The **restart** path instead wires `set_event_tx` after `ensure_initialized`.
-    /// The auto-restart task is the SOLE emitter of restart status; it pushes `Reason::RestartSucceeded` directly.
-    /// If `ensure_initialized` also emitted `McpClientEvent::Ready`, one restart would produce two wire pushes.
-    /// The dispatcher's mapping would push `Reason::Initialized` on top of the restart task's `Reason::RestartSucceeded`.
-    ///
-    /// The `FuigoClientHandler` constructed inside `try_handshake` holds the shared `Arc<Mutex<Option<Sender>>>` slot (`SharedEventTx`).
-    /// Wiring the sender after the handshake still routes later `tools/list_changed` / `resources/list_changed` pushes through the dispatcher.
-    /// The handler re-reads the slot on every emit.
-    ///
-    /// **Contract:** the [`fuigo_mcp::servers`] test `client_handler_observes_post_handshake_set_event_tx` covers this.
-    /// It builds a handler from a client whose slot is `None`, then installs a sender via `client.set_event_tx(Some(_))`.
-    /// The next emit must reach the new receiver.
-    /// If a future refactor snapshots `notify_tx` at handler construction instead of re-reading via the `Arc<Mutex<_>>`, that test regresses.
-    /// The restart path here would then silently fail to deliver `tools/list_changed` for respawned servers.
-    /// Keep that test and this comment together.
-    ///
-    /// ## TOCTOU re-check
-    ///
-    /// `start_mcp_server` plus `ensure_initialized` can take seconds (npm package fetch, OAuth flow, handshake).
-    /// A concurrent `ToggleMcpServer enabled=false` or config-diff removal can land during that window.
-    /// It must not result in a freshly installed client for a server the user just disabled.
-    /// After `ensure_initialized` succeeds and before the `owned_clients.insert`, this function re-checks [`Self::is_stdio_server_configured`].
-    /// On `false` it drops the new `Arc<McpClient>`; `kill_on_drop(true)` then SIGKILLs the spawned child.
-    /// It returns an explicit error so the auto-restart loop can emit `Reason::Disabled`.
-    pub(crate) async fn respawn_stdio(&self, server: &str) -> Result<(), String> {
-        let (server_config, meta_config, event_tx, generation) = {
-            let mcp_state = self.mcp_state.lock().await;
-            // F2-SHARE (REVIEW-2 item 7): a server this session holds through a lease starts no private copy at all;
-            // the check after the handshake below covers a lease published meanwhile.
-            if mcp_state.shared_lease(server).is_some() {
-                return Err(format!("server '{server}' is shared in this session"));
+    pub(crate) async fn respawn_stdio(
+        &self,
+        server: &str,
+        id: Option<u64>,
+    ) -> Result<Option<McpClientEvent>, String> {
+        let defer_notice = id.is_some();
+        let id = match id {
+            Some(id) => id,
+            None => self
+                .mcp_state
+                .lock()
+                .await
+                .server_id(server)
+                .ok_or_else(|| format!("no stdio config entry for server '{server}'"))?,
+        };
+        let _done = loop {
+            let mut state = self.mcp_state.lock().await;
+            if state.server_id(server) != Some(id) {
+                return Err(format!(
+                    "config for server '{server}' changed before respawn"
+                ));
             }
-            let server_config = mcp_state
+            let Some(pending) = state.pending_population(server) else {
+                break state.start_population_work(server, false).drop_guard();
+            };
+            drop(state);
+            pending.cancelled().await;
+        };
+        self.recover_private_stdio(server, id, defer_notice).await
+    }
+
+    pub(super) async fn recover_private_stdio(
+        &self,
+        server: &str,
+        id: u64,
+        defer_notice: bool,
+    ) -> Result<Option<McpClientEvent>, String> {
+        let client = self
+            .start_private_stdio(server, id, defer_notice)
+            .await
+            .map_err(|e| match e {
+                fuigo_mcp::servers::McpError::ClientError(reason) => reason,
+                e => e.safe_detail(),
+            })?;
+        let mut notice = None;
+        self.register_recovered_mcp(server, id, &client, defer_notice.then_some(&mut notice))
+            .await;
+        if client.liveness_check().await == fuigo_mcp::servers::LivenessCheck::TransportClosed {
+            let mut state = self.mcp_state.lock().await;
+            if state.server_id(server) == Some(id)
+                && state
+                    .owned_clients
+                    .get(server)
+                    .is_some_and(|c| Arc::ptr_eq(c, &client))
+            {
+                client.set_liveness_handle(None);
+                state.owned_clients.remove(server);
+            }
+            return Err("the server exited before answering".to_owned());
+        }
+        Ok(defer_notice.then(|| {
+            client.owned_event(McpClientEvent::ToolsAvailable {
+                server: server.to_owned(),
+                notice,
+            })
+        }))
+    }
+
+    pub(super) async fn start_private_stdio(
+        &self,
+        server: &str,
+        id: u64,
+        defer_notice: bool,
+    ) -> Result<Arc<crate::session::mcp_servers::McpClient>, fuigo_mcp::servers::McpError> {
+        use fuigo_mcp::servers::McpError::ClientError;
+        let (server_config, meta_config, event_tx) = {
+            let state = self.mcp_state.lock().await;
+            if state.server_id(server) != Some(id)
+                || state.shared_lease(server).is_some()
+                || state.owned_clients.contains_key(server)
+            {
+                return Err(ClientError(format!(
+                    "config for server '{server}' changed before respawn"
+                )));
+            }
+            let server_config = state
                 .configs
                 .iter()
-                .find(|c| {
-                    matches!(c, acp::McpServer::Stdio(acp::McpServerStdio { name, .. }) if name == server)
-                })
+                .find(|c| matches!(c, acp::McpServer::Stdio(s) if s.name == server))
                 .cloned()
-                .ok_or_else(|| format!("no stdio config entry for server '{server}'"))?;
-            let meta_config = mcp_state.meta_config_map.get(server).cloned();
-            let event_tx = mcp_state.client_event_tx();
-            (server_config, meta_config, event_tx, mcp_state.generation())
+                .ok_or_else(|| {
+                    ClientError(format!("no stdio config entry for server '{server}'"))
+                })?;
+            (
+                server_config,
+                state.meta_config_map.get(server).cloned(),
+                state.client_event_tx(),
+            )
         };
         let cwd: &std::path::Path = &self.session_info.cwd_path();
         let session_id = self.session_info.id.0.as_ref();
@@ -1871,9 +2211,9 @@ impl SessionActor {
         ))
         .pop()
         .ok_or_else(|| {
-            format!(
+            ClientError(format!(
                 "server '{server}' was not started: its definition is held until you approve it"
-            )
+            ))
         })?;
         let event_writer = self.events.writer();
         let ctx = crate::session::mcp_servers::McpSpawnCtx::for_session(
@@ -1883,8 +2223,10 @@ impl SessionActor {
             self.tool_context.process_scope.as_ref(),
         )
         .with_deferred_check(self.stdio_start_check(std::slice::from_ref(&admitted)))
-        .with_stdio_scopes(&mut *self.mcp_state.lock().await, generation)
-        .ok_or_else(|| format!("config for server '{server}' changed before respawn"))?;
+        .with_server_scopes(
+            &*self.mcp_state.lock().await,
+            &std::collections::HashMap::from([(server.to_owned(), id)]),
+        );
         let new_client = crate::session::mcp_servers::start_mcp_server(
             admitted,
             Some(cwd),
@@ -1892,101 +2234,93 @@ impl SessionActor {
             None,
             &ctx,
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         attach_elicitation_tx(&*self.mcp_state.lock().await, &new_client);
-        new_client
-            .ensure_initialized()
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut state = self
-            .enabled_stdio_state(server)
-            .await
-            .ok_or_else(|| format!("server '{server}' was disabled or removed during respawn"))?;
+        new_client.ensure_initialized().await?;
+        let mut state = self.enabled_stdio_state(server).await.ok_or_else(|| {
+            ClientError(format!(
+                "server '{server}' was disabled or removed during respawn"
+            ))
+        })?;
         let arc_client = Arc::new(new_client);
         // F2-SHARE: never a private copy beside a lease of this session.
-        if arc_client.is_retired()
+        if state.server_id(server) != Some(id)
+            || arc_client.is_retired()
             || state.owned_clients.contains_key(server)
             || state.shared_lease(server).is_some()
         {
-            return Err(format!(
+            return Err(ClientError(format!(
                 "config for server '{server}' changed during respawn"
-            ));
-        }
-        if let Some(tx) = event_tx {
-            arc_client.set_event_tx(Some(tx.clone()));
-            let _ = tx.send(fuigo_mcp::servers::McpClientEvent::ToolsChanged {
-                server: server.to_string(),
-            });
+            )));
         }
         state
             .owned_clients
-            .insert(server.to_string(), arc_client.clone());
-        let _ = arc_client
-            .arm_liveness_watcher(fuigo_mcp::liveness::DEFAULT_POLL_INTERVAL)
-            .await;
-        Ok(())
-    }
-    /// F2 A2 (P-89): park a stdio server whose auto-restart is exhausted: its registered tools stay, and the installed
-    /// client starts it on the next tool call. `false` (nothing changed) when its tools are not registered, it has no
-    /// sealed tool list for its current definition, it was disabled or removed, or another path revived it. It offers
-    /// the tools of the sealed entry, like a server that has not run yet; its next start reconciles them. `cooling`:
-    /// see [`fuigo_mcp::servers::McpClient::mark_parked`].
-    pub(crate) async fn park_deferred(&self, server: &str, cooling: bool) -> bool {
-        if !tool_cache_enabled() {
-            return false;
+            .insert(server.to_owned(), arc_client.clone());
+        if let Some(tx) = event_tx {
+            arc_client.set_event_tx(Some(tx.clone()));
+            if !defer_notice {
+                let _ = tx.send(arc_client.owned_event(McpClientEvent::ToolsAvailable {
+                    server: server.to_owned(),
+                    notice: None,
+                }));
+            }
         }
-        let (config, meta_config, generation) = {
-            let st = self.mcp_state.lock().await;
-            let Some(config) = st.configs.iter().find(|c| mcp_server_name(c) == server) else {
+        Ok(arc_client)
+    }
+
+    async fn register_recovered_mcp(
+        &self,
+        server: &str,
+        id: u64,
+        client: &crate::session::mcp_servers::McpClient,
+        notice: Option<&mut Option<Box<serde_json::value::RawValue>>>,
+    ) {
+        let source = fuigo_mcp::servers::McpEventSource {
+            server_id: id,
+            client_id: Some(client.client_id()),
+        };
+        self.relist_mcp_server_tools_bounded(server, None, Some(source), false, notice)
+            .await;
+    }
+
+    pub(crate) async fn park_deferred(&self, server: &str, cooling: bool) -> bool {
+        let (config, meta_config, id, listed) = {
+            let state = self.mcp_state.lock().await;
+            let Some(config) = state.configs.iter().find(|c| mcp_server_name(c) == server) else {
                 return false;
             };
-            if !st.listed_tools.contains_key(server) {
+            let Some(id) = state.server_id(server) else {
                 return false;
-            }
-            (config.clone(), st.meta_config_map.clone(), st.generation())
-        };
-        let load = || {
-            let stamp = crate::util::config::mcp_approvals::read_stamp(&config)?;
-            let store = crate::util::config::mcp_approvals::load_store();
-            fuigo_mcp::tool_cache::load(
-                &stamp.key,
-                &stamp.digest,
-                store.tool_cache_seal(&stamp.key),
+            };
+            (
+                config.clone(),
+                state.meta_config_map.clone(),
+                id,
+                state.listed_tools.get(server).cloned(),
             )
         };
-        let mut entry = load();
-        if entry.is_none() {
-            // A write under way saves the seal before the file, so the two do not match until it is done.
-            // Bounded: another session's write may hold the turn for long.
-            let _turn =
-                tokio::time::timeout(park_write_wait(cooling), TOOL_CACHE_ORDER.lock()).await;
-            entry = load();
-        }
-        let Some(entry) = entry else {
-            return false;
-        };
+        let tools = listed.clone().unwrap_or_default();
         let admitted = crate::session::mcp_admission::admit_installed(&[config]);
         let Some(client) = self
             .build_deferred_clients(
                 admitted,
-                std::collections::HashMap::from([(server.to_string(), entry.tools.clone())]),
+                std::collections::HashMap::from([(server.to_string(), tools.clone())]),
                 &meta_config,
+                &std::collections::HashMap::from([(server.to_string(), id)]),
             )
             .await
             .pop()
         else {
             return false;
         };
-        client.set_cached_instructions(entry.instructions);
         client.mark_parked(cooling);
         let registrations = client
-            .registrations_from_tools(entry.tools.clone(), Arc::clone(&self.mcp_state))
+            .registrations_from_tools(tools.clone(), Arc::clone(&self.mcp_state))
             .await;
         let Some(mut st) = self.enabled_stdio_state(server).await else {
             return false;
         };
-        if st.generation() != generation
+        if st.server_id(server) != Some(id)
             || st.owned_clients.contains_key(server)
             || st.shared_lease(server).is_some()
         {
@@ -1998,20 +2332,66 @@ impl SessionActor {
         attach_elicitation_tx(&st, &client);
         st.owned_clients.insert(server.to_string(), client);
         st.cached.insert(server.to_string());
-        // The live list differs when it could not be sealed.
-        if !self.has_registered(server, &entry.tools, &registrations, &st) {
-            let ui_tools = self
-                .replace_server_tools(server, entry.tools, registrations, &mut st)
+        if listed.is_some() && !self.has_registered(server, &tools, &registrations, &st) {
+            self.replace_server_tools(server, tools, registrations, &mut st)
                 .await;
             drop(st);
             self.refresh_mcp_snapshot_and_schedule_reminder().await;
-            self.emit_mcp_tools_changed_notifications(ui_tools);
         }
-        tracing::info!(
-            server,
-            "MCP server parked after auto-restart exhaustion; its next call starts it"
-        );
         true
+    }
+
+    pub(crate) async fn parked_status_eligible(
+        state: &tokio::sync::Mutex<crate::session::mcp_servers::McpState>,
+        server: &str,
+        id: u64,
+        quick_death: bool,
+    ) -> Option<bool> {
+        let (config, client, listed) = {
+            let state = state.lock().await;
+            if state.server_id(server) != Some(id) || state.shared_lease(server).is_some() {
+                return None;
+            }
+            (
+                state
+                    .configs
+                    .iter()
+                    .find(|c| mcp_server_name(c) == server)?
+                    .clone(),
+                state.owned_clients.get(server)?.clone(),
+                state.listed_tools.contains_key(server),
+            )
+        };
+        let load = || {
+            let stamp = crate::util::config::mcp_approvals::read_stamp(&config)?;
+            let store = crate::util::config::mcp_approvals::load_store();
+            fuigo_mcp::tool_cache::load(
+                &stamp.key,
+                &stamp.digest,
+                store.tool_cache_seal(&stamp.key),
+            )
+        };
+        let mut sealed = false;
+        if listed && tool_cache_enabled() {
+            sealed = load().is_some();
+            if !sealed {
+                let wait = std::time::Duration::from_secs(if quick_death { 2 } else { 60 });
+                let _turn = tokio::time::timeout(wait, TOOL_CACHE_ORDER.lock()).await;
+                sealed = load().is_some();
+            }
+        }
+        let state = state.lock().await;
+        if state.server_id(server) != Some(id)
+            || state.shared_lease(server).is_some()
+            || !state
+                .owned_clients
+                .get(server)
+                .is_some_and(|current| Arc::ptr_eq(current, &client))
+            || !client.is_deferred().await
+        {
+            return None;
+        }
+        Some(sealed)
     }
 
     /// Reapply the child's own declarations against the parent's admitted merge. Revocation can only remove.
@@ -2045,12 +2425,13 @@ impl SessionActor {
         })
         .await
         .unwrap_or_default();
-        let changed = self.swap_mcp_servers(desired, vec![]).await;
+        let changed = self.swap_mcp_servers(desired, vec![], true).await;
         drop(turn);
         if changed {
             self.ensure_mcp_tools_initialized().await;
         }
         self.reconcile_inherited_servers().await;
+        self.flush_mcp_list_replies().await;
     }
 
     /// Bind ownership to the admitted definition, even if its file changes before launch.
@@ -2081,6 +2462,7 @@ impl SessionActor {
         launches: Vec<crate::session::mcp_servers::AdmittedMcpLaunch>,
         tools: std::collections::HashMap<String, Vec<fuigo_mcp::tool_cache::Tool>>,
         meta_config_map: &crate::session::mcp_servers::McpMetaConfigMap,
+        server_ids: &std::collections::HashMap<String, u64>,
     ) -> Vec<std::sync::Arc<crate::session::mcp_servers::McpClient>> {
         let event_writer = self.events.writer();
         let ctx = crate::session::mcp_servers::McpSpawnCtx::for_session(
@@ -2090,7 +2472,8 @@ impl SessionActor {
             self.tool_context.process_scope.as_ref(),
         )
         .with_deferred(tools)
-        .with_deferred_check(self.stdio_start_check(&launches));
+        .with_deferred_check(self.stdio_start_check(&launches))
+        .with_server_scopes(&*self.mcp_state.lock().await, server_ids);
         crate::session::mcp_servers::start_mcp_servers(
             launches,
             Some(&self.session_info.cwd_path()),
@@ -2226,51 +2609,59 @@ impl SessionActor {
     /// Whether the model was told about the servers then raced the `tools/list` round trip.
     ///
     /// The registration can outlast a config change.
-    /// A stale `generation` means a newer init owns the state, the snapshot, the progress notification and the waiters:
-    /// this returns without finishing or cancelling init, without `fuigo/mcp_initialized`, and without waking `mcp_handshakes_done`.
-    /// (A config change already reset init progress when it bumped the generation, so there is nothing to cancel either.)
-    ///
-    /// One write does happen before the check, deliberately: `register_shared_client_tools` ends with a snapshot refresh.
-    /// That refresh recomputes the model-visible snapshot from the session's CURRENT tool bridge and clients, and the shared (inherited) clients it registers are not generation-scoped (a config change clears owned clients only).
-    /// A stale caller therefore writes the same snapshot the newer init would, never an old one.
-    /// That refresh is also what marks the reminder dirty before `finish_init`, which the deterministic child notice relies on.
-    /// Returns whether this call finished init.
     pub(super) async fn complete_empty_mcp_init(&self, generation: u64) -> bool {
-        self.register_shared_client_tools().await;
+        Box::pin(self.register_inherited_with_startup_bound()).await;
         {
-            let mut mcp_state = self.mcp_state.lock().await;
-            if mcp_state.generation() != generation {
-                self.events
-                    .emit(fuigo_session_events::Event::McpInitCancelled {
-                        reason: MCP_INIT_CANCELLED_CONFIG_CHANGED.to_string(),
-                    });
+            let mut state = self.mcp_state.lock().await;
+            if state.generation() != generation {
                 return false;
             }
-            mcp_state.finish_init();
+            state.finish_init();
         }
-        self.refresh_mcp_snapshot_and_schedule_reminder().await;
-        // The refresh awaits; a config change during it supersedes this completion, so announce only if the generation still holds,
-        // and hold the state lock across the (synchronous) notification and wake so no change can slip between check and announce
-        let mcp_state = self.mcp_state.lock().await;
-        if mcp_state.generation() != generation {
+        self.finish_mcp_population(generation, std::time::Duration::ZERO, true)
+            .await
+    }
+
+    async fn finish_mcp_population(
+        &self,
+        generation: u64,
+        elapsed: std::time::Duration,
+        empty_work: bool,
+    ) -> bool {
+        if !await_population(&self.mcp_state, generation).await {
             return false;
         }
-        if let Ok(params) = serde_json::value::to_raw_value(&serde_json::json!({
-            "sessionId": self.session_info.id.0.as_ref(),
-            "mcpToolCount": 0_u32,
-            "elapsedMs": 0_u64,
-        })) {
-            self.notifications
-                .gateway
-                .forward_fire_and_forget(acp::ExtNotification::new(
-                    "fuigo/mcp_initialized",
-                    params.into(),
-                ));
-        }
-        self.mcp_handshakes_done.notify_waiters();
-        drop(mcp_state);
-        true
+        self.refresh_mcp_snapshot_and_schedule_reminder().await;
+        announce_mcp_population(
+            &self.mcp_state,
+            &self.notifications.gateway,
+            &self.mcp_handshakes_done,
+            self.session_info.id.0.as_ref(),
+            &self.tool_bridge_handle(),
+            generation,
+            elapsed,
+            empty_work,
+        )
+        .await
     }
+
+    pub(super) async fn flush_mcp_list_replies(&self) {
+        let generation = {
+            let state = self.mcp_state.lock().await;
+            if !state.population_was_announced() || state.pending_list_replies == 0 {
+                return;
+            }
+            state.generation()
+        };
+        self.finish_mcp_population(generation, std::time::Duration::ZERO, false)
+            .await;
+    }
+
+    pub(super) async fn finish_mcp_list_request(&self) {
+        self.mcp_state.lock().await.queue_list_reply();
+        self.flush_mcp_list_replies().await;
+    }
+
     /// Fan a config diff out to the status dispatcher and drop the removed servers' tools from the live bridge.
     pub(super) fn apply_mcp_config_diff(
         &self,
@@ -2279,13 +2670,24 @@ impl SessionActor {
             tokio::sync::mpsc::UnboundedSender<fuigo_mcp::servers::McpClientEvent>,
         >,
     ) {
-        if (!diff.added.is_empty() || !diff.removed.is_empty())
+        if (!diff.added.is_empty() || !diff.removed.is_empty() || !diff.retained_cached.is_empty())
             && let Some(tx) = dispatch_event_tx
         {
             let _ = tx.send(fuigo_mcp::servers::McpClientEvent::ConfigDiff {
                 added: diff.added.clone(),
                 removed: diff.removed.clone(),
+                retained_cached: diff.retained_cached.clone(),
+                removed_in_backoff: diff.removed_in_backoff.clone(),
             });
+        }
+        if !diff.removed.is_empty() {
+            let mut snapshot = self.tool_metadata_snapshot.lock().unwrap();
+            snapshot
+                .tools
+                .retain(|tool| !diff.removed.contains(&tool.server_name));
+            snapshot
+                .servers
+                .retain(|server| !diff.removed.contains(&server.name));
         }
         for name in &diff.removed {
             let prefix = format!(
@@ -2347,7 +2749,7 @@ impl SessionActor {
         let live = self.mcp_state.lock().await.configs.clone();
         let desired =
             crate::session::agent_mcp::fold_live_servers(desired, &live, previous_mcp_servers);
-        let changed = self.swap_mcp_servers(desired, notices).await;
+        let changed = self.swap_mcp_servers(desired, notices, false).await;
         drop(turn);
         if changed {
             self.ensure_mcp_tools_initialized().await;
@@ -2391,6 +2793,7 @@ impl SessionActor {
         &self,
         desired: Vec<acp::McpServer>,
         notices: Vec<String>,
+        report_unchanged: bool,
     ) -> bool {
         for notice in notices {
             self.tell_config_notice(notice);
@@ -2405,6 +2808,9 @@ impl SessionActor {
             let mut mcp_state = self.mcp_state.lock().await;
             let diff =
                 mcp_state.update_configs_diff(self.installable_mcp_servers(admission.servers()));
+            if diff.is_some() || report_unchanged {
+                mcp_state.queue_list_reply();
+            }
             let tx = mcp_state.client_event_tx();
             (diff, tx)
         };
@@ -2427,7 +2833,7 @@ impl SessionActor {
         &self,
         clients: &[std::sync::Arc<crate::session::mcp_servers::McpClient>],
         cache_keys: &CacheKeys,
-        generation: u64,
+        server_ids: &std::collections::HashMap<String, u64>,
     ) -> CacheHits {
         if cache_keys.is_empty() {
             return CacheHits::new();
@@ -2436,16 +2842,18 @@ impl SessionActor {
         let entries = clients
             .iter()
             .filter_map(|client| {
-                let stamp = cache_keys.get(client.server_name())?;
+                let stamp = cache_keys
+                    .get(client.server_name())
+                    .filter(|_| !client.has_auth())?;
                 let entry = fuigo_mcp::tool_cache::load(
                     &stamp.key,
                     &stamp.digest,
                     store.tool_cache_seal(&stamp.key),
                 )?;
-                Some((client.server_name().to_string(), entry))
+                Some((client.server_name().to_string(), Some(entry)))
             })
             .collect();
-        self.publish_cached_clients(clients, entries, generation)
+        self.publish_cached_clients(clients, entries, server_ids)
             .await
     }
 
@@ -2453,38 +2861,53 @@ impl SessionActor {
     async fn publish_cached_clients(
         &self,
         clients: &[std::sync::Arc<crate::session::mcp_servers::McpClient>],
-        mut entries: std::collections::HashMap<String, fuigo_mcp::tool_cache::ToolCacheEntry>,
-        generation: u64,
+        mut entries: std::collections::HashMap<
+            String,
+            Option<fuigo_mcp::tool_cache::ToolCacheEntry>,
+        >,
+        server_ids: &std::collections::HashMap<String, u64>,
     ) -> CacheHits {
         let mut hits = CacheHits::new();
+        let mut published = false;
         let event_tx = self.mcp_state.lock().await.client_event_tx();
-        let tool_bridge = self.agent.borrow().tool_bridge().clone();
         let mut ui_tools_by_server = std::collections::HashMap::new();
         for client in clients {
             let name = client.server_name().to_string();
             let Some(entry) = entries.remove(&name) else {
                 continue;
             };
-            client.set_cached_instructions(entry.instructions.clone());
             if let Some(tx) = &event_tx {
                 client.set_event_tx(Some(tx.clone()));
             }
-            let registrations = client
-                .registrations_from_tools(entry.tools.clone(), Arc::clone(&self.mcp_state))
-                .await;
+            let registrations = if let Some(entry) = &entry {
+                client.set_cached_instructions(entry.instructions.clone());
+                client
+                    .registrations_from_tools(entry.tools.clone(), Arc::clone(&self.mcp_state))
+                    .await
+            } else {
+                Vec::new()
+            };
             let mut mcp_state = self.mcp_state.lock().await;
-            // A config change since this init's generation check owns the servers now; a stale
-            // publication here would make the next init skip them.
-            if mcp_state.generation() != generation {
-                break;
+            if mcp_state.server_id(&name) != server_ids.get(&name).copied()
+                || mcp_state.owned_clients.contains_key(&name)
+                || mcp_state.shared_lease(&name).is_some()
+            {
+                continue;
             }
+            let tool_bridge = self.tool_bridge_handle();
             attach_elicitation_tx(&mcp_state, client);
             mcp_state
                 .owned_clients
                 .insert(name.clone(), Arc::clone(client));
+            mcp_state.invalidate_tool_snapshot();
             mcp_state.cached.insert(name.clone());
             // A deferred server skips `mark_servers_initializing`, which forgets an earlier failure.
             mcp_state.clear_init_failed(&name);
+            published = true;
+            if client.starts_on_first_use() {
+                mcp_state.mark_server_ready(&name);
+            }
+            let Some(entry) = entry else { continue };
             mcp_state
                 .listed_tools
                 .insert(name.clone(), entry.tools.clone());
@@ -2499,13 +2922,18 @@ impl SessionActor {
             )
             .await;
             tracing::info!(server = %name, tools = entry.tools.len(), "registered MCP tools from the tool cache");
+            if let Some(tools) = ui_tools_by_server.remove(&name) {
+                self.emit_mcp_tools_changed_notifications(std::collections::HashMap::from([(
+                    name.clone(),
+                    tools,
+                )]));
+            }
             hits.insert(name, (entry.tools, entry.instructions));
         }
-        if hits.is_empty() {
+        if !published {
             return hits;
         }
         self.refresh_mcp_snapshot_and_schedule_reminder().await;
-        self.emit_mcp_tools_changed_notifications(ui_tools_by_server);
         // L-265: release a Blocking wait that is only waiting on cached servers.
         if self.mcp_state.lock().await.all_handshaking_cached() {
             self.mcp_handshakes_done.notify_waiters();
@@ -2513,8 +2941,7 @@ impl SessionActor {
         hits
     }
 
-    /// F2 A2 (P-66): take out of `launches` the servers that start on first use: stdio, lazy, and with a sealed tool
-    /// list for the admitted definition (without one there is nothing to offer the model, so it starts now).
+    /// Separate lazy timing from permission to publish a saved list.
     async fn take_deferred_launches(
         &self,
         launches: &mut Vec<crate::session::mcp_servers::AdmittedMcpLaunch>,
@@ -2522,12 +2949,12 @@ impl SessionActor {
         cache_keys: &CacheKeys,
     ) -> Vec<(
         crate::session::mcp_servers::AdmittedMcpLaunch,
-        fuigo_mcp::tool_cache::ToolCacheEntry,
+        Option<fuigo_mcp::tool_cache::ToolCacheEntry>,
     )> {
-        // Its first start is reconciled by the status dispatcher, which a subagent does not run: there, start now.
+        use crate::util::config::mcp_approvals::{lazy_cache_key, load_store, read_stamp};
         {
             let st = self.mcp_state.lock().await;
-            if st.client_event_tx().is_none() || st.relist_tx.is_none() {
+            if !layers.tool_cache() || st.client_event_tx().is_none() || st.relist_tx.is_none() {
                 return Vec::new();
             }
         }
@@ -2535,29 +2962,28 @@ impl SessionActor {
         let mut store = None;
         let mut lazily = None;
         launches.retain(|launch| {
-            let entry = (|| {
-                if !matches!(launch.server(), acp::McpServer::Stdio(_)) {
-                    return None;
-                }
-                let stamp = cache_keys.get(launch.name())?;
-                if !lazily.get_or_insert_with(|| starts_lazily(layers))(stamp.lazy) {
-                    return None;
-                }
-                let store =
-                    store.get_or_insert_with(crate::util::config::mcp_approvals::load_store);
-                fuigo_mcp::tool_cache::load(
-                    &stamp.key,
-                    &stamp.digest,
-                    store.tool_cache_seal(&stamp.key),
-                )
-            })();
-            match entry {
-                Some(entry) => {
-                    deferred.push((launch.clone(), entry));
-                    false
-                }
-                None => true,
+            if !matches!(launch.server(), acp::McpServer::Stdio(_)) {
+                return true;
             }
+            let Some(stamp) = read_stamp(launch.server()) else {
+                return true;
+            };
+            if !lazily.get_or_insert_with(|| starts_lazily(layers))(stamp.lazy) {
+                return true;
+            }
+            let store = store.get_or_insert_with(load_store);
+            let load = |key: &str| {
+                fuigo_mcp::tool_cache::load(key, &stamp.digest, store.tool_cache_seal(key))
+            };
+            let saved = load(&stamp.key);
+            if saved.is_none() && load(&lazy_cache_key(&stamp.key)).is_none() {
+                return true;
+            }
+            deferred.push((
+                launch.clone(),
+                saved.filter(|_| cache_keys.contains_key(launch.name())),
+            ));
+            false
         });
         deferred
     }
@@ -2567,10 +2993,10 @@ impl SessionActor {
         &self,
         deferred: Vec<(
             crate::session::mcp_servers::AdmittedMcpLaunch,
-            fuigo_mcp::tool_cache::ToolCacheEntry,
+            Option<fuigo_mcp::tool_cache::ToolCacheEntry>,
         )>,
         meta_config_map: &crate::session::mcp_servers::McpMetaConfigMap,
-        generation: u64,
+        server_ids: &std::collections::HashMap<String, u64>,
     ) {
         if deferred.is_empty() {
             return;
@@ -2580,22 +3006,44 @@ impl SessionActor {
         let mut launches = Vec::new();
         for (launch, entry) in deferred {
             let name = launch.name().to_string();
-            tools.insert(name.clone(), entry.tools.clone());
+            tools.insert(
+                name.clone(),
+                entry
+                    .as_ref()
+                    .map_or_else(Vec::new, |entry| entry.tools.clone()),
+            );
             entries.insert(name, entry);
             launches.push(launch);
         }
+        let deferred_names: Vec<_> = launches
+            .iter()
+            .map(|launch| launch.name().to_owned())
+            .collect();
         let clients = self
-            .build_deferred_clients(launches, tools, meta_config_map)
+            .build_deferred_clients(launches, tools, meta_config_map, server_ids)
             .await;
-        let published = self
-            .publish_cached_clients(&clients, entries, generation)
+        self.publish_cached_clients(&clients, entries, server_ids)
             .await;
-        for name in published.keys() {
-            push_deferred_status(
-                &self.notifications.gateway,
-                self.session_info.id.0.as_ref(),
-                name,
-            );
+        let mut state = self.mcp_state.lock().await;
+        for name in deferred_names {
+            if state.server_id(&name) == server_ids.get(&name).copied() {
+                state.mark_server_ready(&name);
+            }
+        }
+        for client in clients {
+            let name = client.server_name();
+            if state
+                .owned_clients
+                .get(name)
+                .is_some_and(|c| Arc::ptr_eq(c, &client))
+                && client.is_deferred().await
+            {
+                push_deferred_status(
+                    &self.notifications.gateway,
+                    self.session_info.id.0.as_ref(),
+                    name,
+                );
+            }
         }
     }
 
@@ -2647,17 +3095,31 @@ impl SessionActor {
         client: &crate::session::mcp_servers::McpClient,
         tools: Vec<fuigo_mcp::tool_cache::Tool>,
     ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>> {
-        if !tool_cache_enabled() {
+        if !tool_cache_enabled() || client.has_auth() {
             return None;
         }
-        let stamp = {
+        let (stamp, owner) = {
             let st = self.mcp_state.lock().await;
-            st.configs
+            if st
+                .get_client(server_name)
+                .is_none_or(|current| current.client_id() != client.client_id())
+            {
+                return None;
+            }
+            let stamp = st
+                .configs
                 .iter()
                 .find(|c| mcp_server_name(c) == server_name)
-                .and_then(crate::util::config::mcp_approvals::read_stamp)
+                .and_then(cache_write_stamp)?;
+            (
+                stamp,
+                (
+                    st.server_id(server_name),
+                    st.accepted_tool_list(server_name),
+                    Some(client.client_id()),
+                ),
+            )
         };
-        let stamp = stamp?;
         if client.launch_digest() != Some(stamp.digest.as_str()) {
             tracing::info!(
                 server = server_name,
@@ -2676,77 +3138,92 @@ impl SessionActor {
                 server,
                 tools,
                 instructions,
+                owner,
             )
             .await;
         }))
     }
 
-    /// Register a live list on the caller's held state guard, release it, then write the tool cache. Shared by the
-    /// auth trigger, the auth retry, the unreachable retry and the bridge rebuild, so each of them writes the cache
-    /// .
+    async fn settle_replaced_initial_list(
+        &self,
+        server_name: &str,
+        client: &Arc<crate::session::mcp_servers::McpClient>,
+    ) {
+        let healthy = client.is_healthy().await;
+        let mut state = self.mcp_state.lock().await;
+        if !state
+            .get_client(server_name)
+            .is_some_and(|current| Arc::ptr_eq(current, client))
+            || !state.settle_initial_tool_list(server_name)
+        {
+            return;
+        }
+        if !healthy && state.accepted_tool_list(server_name) == 0 {
+            let mut changes = std::collections::HashMap::new();
+            withdraw_ui_tools(server_name, &state, &mut changes);
+            drop_server_tools(server_name, &mut state, &self.tool_bridge_handle());
+            state.listed_tools.remove(server_name);
+            self.emit_mcp_tools_changed_notifications(changes);
+        }
+        if state.all_handshaking_cached() {
+            self.mcp_handshakes_done.notify_waiters();
+        }
+    }
+
+    /// Commit the listing before releasing the guard so a queued notification cannot outlive its owner.
     pub(super) async fn register_live_tools(
         &self,
         server_name: &str,
         client: &crate::session::mcp_servers::McpClient,
+        sequence: u64,
         tools: Vec<fuigo_mcp::tool_cache::Tool>,
         registrations: Vec<crate::session::mcp_servers::McpToolRegistration>,
         mut mcp_state: tokio::sync::MutexGuard<'_, crate::session::mcp_servers::McpState>,
-    ) -> std::collections::HashMap<String, Vec<crate::extensions::mcp::McpToolEntry>> {
-        let mut ui_tools = std::collections::HashMap::new();
-        for reg in registrations {
-            self.register_mcp_tool(server_name, reg, &mut mcp_state, &mut ui_tools)
-                .await;
+    ) {
+        if mcp_state
+            .get_client(server_name)
+            .is_none_or(|current| current.client_id() != client.client_id())
+            || !mcp_state.settle_tool_list(server_name, sequence, true, true)
+        {
+            return;
         }
-        mcp_state
-            .listed_tools
-            .insert(server_name.to_string(), tools.clone());
+        mcp_state.auth_required.remove(server_name);
+        mcp_state.clear_init_failed(server_name);
+        if mcp_state.all_handshaking_cached() {
+            self.mcp_handshakes_done.notify_waiters();
+        }
+        let ui_tools = self
+            .replace_server_tools(server_name, tools.clone(), registrations, &mut mcp_state)
+            .await;
+        self.emit_mcp_tools_changed_notifications(ui_tools);
         drop(mcp_state);
         self.queue_tool_cache_write_from_live(server_name, client, tools)
             .await;
-        ui_tools
     }
 
-    /// Unregister `server_name`'s tools from the LIVE bridge (the one the session holds now, not the one an init task
-    /// captured at its start) and refresh the snapshot.
-    async fn drop_live_server_tools(&self, server_name: &str) {
-        let bridge = self.agent.borrow().tool_bridge().clone();
-        let mut st = self.mcp_state.lock().await;
-        drop_server_tools(server_name, &mut st, &bridge);
-        drop(st);
-        self.refresh_mcp_snapshot_and_schedule_reminder().await;
-    }
-
-    /// Whether `server_name`'s last list is `tools` and they are still on the live bridge: a re-list without a client
-    /// drops them there, and a rebuilt bridge starts without the tools of a server that is down. A list of which nothing
-    /// is offered to the model has nothing there.
-    fn has_registered(
+    /// A rebuilt bridge may need the accepted list even when the server reports the same tools.
+    pub(super) fn has_registered(
         &self,
         server_name: &str,
         tools: &[fuigo_mcp::tool_cache::Tool],
         registrations: &[crate::session::mcp_servers::McpToolRegistration],
         st: &crate::session::mcp_servers::McpState,
     ) -> bool {
-        let prefix = format!(
-            "{}{}",
-            server_name,
-            crate::session::mcp_servers::MCP_TOOL_NAME_DELIMITER
-        );
+        let toolset = self.tool_bridge_handle().toolset();
         st.listed_tools
             .get(server_name)
             .is_some_and(|l| fuigo_mcp::tool_cache::same_tools(l, tools))
-            && (!registrations
+            && registrations
                 .iter()
-                .any(|r| r.model_visible && !st.disabled_tool_registrations.contains_key(&r.name))
-                || self
-                    .agent
-                    .borrow()
-                    .tool_bridge()
-                    .has_tools_with_prefix(&prefix))
+                .filter(|r| {
+                    r.model_visible && !st.disabled_tool_registrations.contains_key(&r.name)
+                })
+                .all(|r| toolset.get_tool_metadata(&r.name).is_some())
     }
 
     /// Replace `server_name`'s registered tools, and the list they are compared with later, by `tools`. Returns what
     /// the client is told, for the caller to send after it released the state.
-    async fn replace_server_tools(
+    pub(super) async fn replace_server_tools(
         &self,
         server_name: &str,
         tools: Vec<fuigo_mcp::tool_cache::Tool>,
@@ -2755,9 +3232,10 @@ impl SessionActor {
     ) -> std::collections::HashMap<String, Vec<crate::extensions::mcp::McpToolEntry>> {
         let tool_bridge = self.agent.borrow().tool_bridge().clone();
         let event_writer = st.event_writer().clone();
+        let mut ui_tools = std::collections::HashMap::new();
+        withdraw_ui_tools(server_name, st, &mut ui_tools);
         drop_server_tools(server_name, st, &tool_bridge);
         st.listed_tools.insert(server_name.to_string(), tools);
-        let mut ui_tools = std::collections::HashMap::from([(server_name.to_string(), Vec::new())]);
         register_server_tools(
             server_name,
             registrations,
@@ -2802,7 +3280,7 @@ impl SessionActor {
         }
         for name in started {
             if !self
-                .relist_mcp_server_tools_bounded(&name, Some(BOUND))
+                .relist_mcp_server_tools_bounded(&name, Some(BOUND), None, false, None)
                 .await
             {
                 self.mcp_state.lock().await.cached.insert(name);
@@ -2814,56 +3292,68 @@ impl SessionActor {
     /// the one this session last registered (`McpState::listed_tools`), its tools are replaced and pushed once; the cache is then
     /// written (a no-op when the sealed entry already matches). A server still `cached` is queued (once) for init to
     /// re-list after its reconcile.
-    pub(super) async fn relist_mcp_server_tools(&self, server_name: &str) {
-        self.relist_mcp_server_tools_bounded(server_name, None)
+    #[cfg(test)]
+    async fn relist_mcp_server_tools(&self, server_name: &str) {
+        self.relist_mcp_server_tools_bounded(server_name, None, None, false, None)
             .await;
     }
 
-    /// [`Self::relist_mcp_server_tools`] with `bound` on the client steps (arm the watcher, list): `false` when they ran
-    /// past it. The cache write after them waits for the approvals store and is not part of the bound.
-    async fn relist_mcp_server_tools_bounded(
+    pub(super) async fn relist_mcp_request(&self, request: fuigo_mcp::servers::McpRelist) {
+        let _done = loop {
+            let mut state = self.mcp_state.lock().await;
+            if state.is_server_handshaking(&request.server)
+                || state.server_id(&request.server).is_none()
+            {
+                break None;
+            }
+            let Some(done) = state.pending_population(&request.server) else {
+                break Some(
+                    state
+                        .start_population_work(&request.server, false)
+                        .drop_guard(),
+                );
+            };
+            drop(state);
+            done.cancelled().await;
+        };
+        self.relist_mcp_server_tools_bounded(&request.server, None, request.source, false, None)
+            .await;
+    }
+
+    /// Return false if the listing exceeds `bound`. Registration and cache writes run after the list settles.
+    pub(super) async fn relist_mcp_server_tools_bounded(
         &self,
         server_name: &str,
         bound: Option<std::time::Duration>,
+        source: Option<fuigo_mcp::servers::McpEventSource>,
+        rebuilding: bool,
+        notice: Option<&mut Option<Box<serde_json::value::RawValue>>>,
     ) -> bool {
-        let (client, owned, generation, listed_before) = {
+        let (client, owned, id, sequence) = {
             let mut st = self.mcp_state.lock().await;
-            let client = st.get_client(server_name).cloned();
-            // An uncached server whose list is in but not yet settled (no client published) queues too.
-            if st.cached.contains(server_name)
-                || (client.is_none() && st.is_server_handshaking(server_name))
+            if source.is_some_and(|source| !st.accepts_client_event(server_name, source))
+                || st.shared_lease(server_name).is_some()
             {
-                st.relist_after_settle.insert(server_name.to_string());
                 return true;
             }
-            let Some(client) = client else {
-                // A failed cached handshake leaves no client: its cached tools must not stay on the live bridge. The
-                // state stays locked: parking may install a client at any time.
-                let bridge = self.agent.borrow().tool_bridge().clone();
-                drop_server_tools(server_name, &mut st, &bridge);
-                drop(st);
-                self.refresh_mcp_snapshot_and_schedule_reminder().await;
+            if st.is_server_handshaking(server_name)
+                || (st.cached.contains(server_name) && !st.settle_deferred_start(server_name).await)
+            {
+                st.queue_relist(server_name);
+                return true;
+            }
+            let Some(client) = st.get_client(server_name).cloned() else {
                 return true;
             };
+            let sequence = st.start_tool_list(server_name);
             (
                 client,
                 st.owned_clients.contains_key(server_name),
-                st.generation(),
-                st.listed_tools.contains_key(server_name),
+                st.server_id(server_name),
+                sequence,
             )
         };
-        // F2 A2: a server started by a call has no init task to watch it. A no-op for a client already watched. Only its
-        // owner arms it: the watcher keeps the client alive, and only leaving `owned_clients` cancels it.
-        let list = async {
-            if owned {
-                let _ = client
-                    .arm_liveness_watcher(fuigo_mcp::liveness::DEFAULT_POLL_INTERVAL)
-                    .await;
-            }
-            client
-                .get_tools_and_registrations(Arc::clone(&self.mcp_state))
-                .await
-        };
+        let list = client.get_tools_and_registrations(Arc::clone(&self.mcp_state));
         let listed = match bound {
             Some(b) => match tokio::time::timeout(b, list).await {
                 Ok(listed) => listed,
@@ -2871,36 +3361,61 @@ impl SessionActor {
             },
             None => list.await,
         };
+        let mut st = self.mcp_state.lock().await;
+        if st.server_id(server_name) != id
+            || !st
+                .get_client(server_name)
+                .is_some_and(|current| Arc::ptr_eq(current, &client))
+        {
+            return true;
+        }
+        if owned {
+            let _ = client
+                .arm_liveness_watcher(fuigo_mcp::liveness::DEFAULT_POLL_INTERVAL)
+                .await;
+        }
+        if !st.settle_tool_list(server_name, sequence, listed.is_ok(), false) {
+            return true;
+        }
         let (tools, registrations) = match listed {
             Ok(listed) => listed,
             Err(e) => {
-                tracing::debug!(server = server_name, %e, "tools/list_changed: re-list failed");
-                if !listed_before {
-                    self.drop_live_server_tools(server_name).await;
-                }
+                tracing::debug!(server = server_name, error = %e.safe_detail(), "tools/list_changed: re-list failed");
                 return true;
             }
         };
-        let mut ui_tools = None;
-        {
-            let mut st = self.mcp_state.lock().await;
-            // A config change or a replaced client during the re-list owns the server now.
-            let same_client = st
-                .get_client(server_name)
-                .is_some_and(|c| Arc::ptr_eq(c, &client));
-            if st.generation() != generation || !same_client {
-                return true;
+        let had_failure =
+            st.auth_required.remove(server_name) || st.init_failed.contains_key(server_name);
+        st.clear_init_failed(server_name);
+        let changed_registration = !self.has_registered(server_name, &tools, &registrations, &st);
+        if changed_registration {
+            let changed = !rebuilding
+                || !st
+                    .listed_tools
+                    .get(server_name)
+                    .is_some_and(|old| fuigo_mcp::tool_cache::same_tools(old, &tools));
+            let mut ui_tools = self
+                .replace_server_tools(server_name, tools.clone(), registrations, &mut st)
+                .await;
+            if changed {
+                ui_tools.entry(server_name.to_owned()).or_default();
             }
-            if !self.has_registered(server_name, &tools, &registrations, &st) {
-                ui_tools = Some(
-                    self.replace_server_tools(server_name, tools.clone(), registrations, &mut st)
-                        .await,
-                );
+            if let Some(notice) = notice {
+                *notice = ui_tools.remove(server_name).and_then(|tools| {
+                    serde_json::value::to_raw_value(&crate::extensions::mcp::McpToolsChanged {
+                        session_id: self.session_id_string(),
+                        server_name: server_name.to_owned(),
+                        tools,
+                    })
+                    .ok()
+                });
+            } else {
+                self.emit_mcp_tools_changed_notifications(ui_tools);
             }
         }
-        if let Some(ui_tools) = ui_tools {
+        drop(st);
+        if changed_registration || had_failure {
             self.refresh_mcp_snapshot_and_schedule_reminder().await;
-            self.emit_mcp_tools_changed_notifications(ui_tools);
         }
         self.queue_tool_cache_write_from_live(server_name, &client, tools)
             .await;
@@ -2908,14 +3423,17 @@ impl SessionActor {
     }
 
     pub(super) async fn ensure_mcp_tools_initialized(&self) {
-        let tool_bridge = self.agent.borrow().tool_bridge().clone();
         let (
             mcp_server_configs,
             meta_config_map,
             generation,
             existing_client_names,
             has_acp,
-            retained_leases,
+            server_ids,
+            list_sequences,
+            replaced_names,
+            retained_work,
+            acp_pending_names,
         ) = {
             let mut mcp_state = self.mcp_state.lock().await;
             if !mcp_state.try_start_init() {
@@ -2942,48 +3460,52 @@ impl SessionActor {
                     mcp_state.disabled_tools = dt;
                 }
             }
-            // F2-SHARE: a lease kept across a config change is renewed, never only counted. A dead one is
-            // released here and reserved afresh below; a live one lists again through itself after this lock.
-            let dead: Vec<String> = mcp_state
-                .shared_lease_names()
-                .filter(|name| {
-                    mcp_state
-                        .shared_lease(name)
-                        .is_some_and(|lease| lease.current().is_err())
-                })
-                .map(str::to_string)
-                .collect();
-            for name in &dead {
-                mcp_state.release_shared(name);
-                drop_server_tools(name, &mut mcp_state, &tool_bridge);
-            }
-            let retained: Vec<String> =
-                mcp_state.shared_lease_names().map(str::to_string).collect();
+            let retained_work = mcp_state.pending_populations();
             let existing: std::collections::HashSet<String> = mcp_state
                 .owned_clients
                 .keys()
-                .cloned()
-                .chain(retained.iter().cloned())
+                .map(String::as_str)
+                .chain(mcp_state.shared_lease_names())
+                .chain(mcp_state.populated_servers())
+                .map(str::to_owned)
                 .collect();
+            let acp_pending_names: Vec<_> = mcp_state
+                .pending_acp_server_names()
+                .into_iter()
+                .filter(|name| !existing.contains(name))
+                .collect();
+            let claimed: Vec<_> = mcp_state
+                .configs
+                .iter()
+                .map(mcp_server_name)
+                .filter(|name| !existing.contains(*name))
+                .map(str::to_owned)
+                .chain(acp_pending_names.iter().cloned())
+                .collect();
+            let list_sequences: std::collections::HashMap<_, _> = claimed
+                .iter()
+                .map(|name| {
+                    mcp_state.start_population_work(name, true);
+                    (name.clone(), mcp_state.start_tool_list(name))
+                })
+                .collect();
+            mcp_state.mark_servers_initializing(claimed);
             (
                 mcp_state.configs.clone(),
                 mcp_state.meta_config_map.clone(),
                 mcp_state.generation(),
                 existing,
                 mcp_state.has_acp_servers(),
-                retained,
+                mcp_state.server_ids(),
+                list_sequences,
+                mcp_state
+                    .replaced_servers()
+                    .map(str::to_owned)
+                    .collect::<std::collections::HashSet<_>>(),
+                retained_work,
+                acp_pending_names,
             )
         };
-        // A listing the previous init held back is lost with its batch when the config changed.
-        if !retained_leases.is_empty() {
-            let me = self.me.clone();
-            tokio::task::spawn_local(async move {
-                let Some(actor) = me.upgrade() else { return };
-                for name in retained_leases {
-                    actor.relist_shared(&name, generation).await;
-                }
-            });
-        }
         if mcp_server_configs.is_empty() && !has_acp {
             self.complete_empty_mcp_init(generation).await;
             return;
@@ -3005,26 +3527,39 @@ impl SessionActor {
         let mut configs_to_start =
             crate::session::mcp_admission::admit_installed(&configs_to_start);
         // F2-SHARE: opted-in servers reserved in the host's pool leave the private path (cache, lazy start, spawn).
-        let shared_reserved = self.reserve_shared(&mut configs_to_start).await;
+        let shared_reserved = self
+            .reserve_shared(&mut configs_to_start, &server_ids, generation == 0)
+            .await;
         let layers = McpLayers::load();
         // F2 A1: only covered (stamped) launches get a tool cache; uncovered sources have no digest to key it.
         let cache_keys: CacheKeys = if layers.tool_cache() {
             configs_to_start
                 .iter()
                 .filter_map(|a| {
-                    let stamp = crate::util::config::mcp_approvals::read_stamp(a.server())?;
+                    let stamp = cache_write_stamp(a.server())?;
                     Some((a.name().to_string(), stamp))
                 })
                 .collect()
         } else {
             std::collections::HashMap::new()
         };
+        let read_cache_keys: CacheKeys = configs_to_start
+            .iter()
+            .filter(|launch| {
+                cache_keys.contains_key(launch.name()) && !replaced_names.contains(launch.name())
+            })
+            .filter_map(|launch| {
+                Some((
+                    launch.name().to_owned(),
+                    crate::util::config::mcp_approvals::read_tool_cache_stamp(launch.server())?,
+                ))
+            })
+            .collect();
         let deferred = self
-            .take_deferred_launches(&mut configs_to_start, &layers, &cache_keys)
+            .take_deferred_launches(&mut configs_to_start, &layers, &read_cache_keys)
             .await;
-        let (acp_pending_names, server_count) = {
+        let server_count = {
             let st = self.mcp_state.lock().await;
-            let acp = st.pending_acp_server_names();
             // Count before publication, since a tool call can start an idle server during init.
             let idle = st
                 .owned_clients
@@ -3032,20 +3567,16 @@ impl SessionActor {
                 .filter(|(name, c)| c.starts_on_first_use() && st.cached.contains(*name))
                 .count()
                 + deferred.len();
-            let count = (mcp_server_configs.len() + acp.len()).saturating_sub(idle);
-            (acp, count as u32)
+            (mcp_server_configs.len() + acp_pending_names.len()).saturating_sub(idle) as u32
         };
-        let init_total =
-            (configs_to_start.len() + shared_reserved.len() + acp_pending_names.len()) as u32;
         let progress_gateway = self.notifications.gateway.clone();
         let progress_session = self.session_info.id.0.clone();
-        let progress = move |state: &crate::session::mcp_servers::McpState, connected: u32| {
-            let pending: Vec<_> = state
-                .handshaking_servers_iter()
-                .filter(|name| !state.cached.contains(*name))
-                .collect();
+        let progress = move |state: &crate::session::mcp_servers::McpState| {
+            let Some((total, connected, pending)) = state.population_progress() else {
+                return;
+            };
             if let Ok(params) = serde_json::value::to_raw_value(&serde_json::json!({
-                "total": init_total,
+                "total": total,
                 "connected": connected,
                 "pending": pending,
                 "sessionId": progress_session.as_ref(),
@@ -3058,23 +3589,42 @@ impl SessionActor {
         };
         {
             let mut mcp_state = self.mcp_state.lock().await;
-            let names: Vec<String> = configs_to_start
+            mcp_state.set_population_work(
+                generation,
+                configs_to_start
+                    .iter()
+                    .map(|launch| launch.name().to_owned())
+                    .chain(shared_reserved.iter().map(|(name, _)| name.clone()))
+                    .chain(acp_pending_names.iter().cloned())
+                    .chain(retained_work.keys().cloned()),
+            );
+            let scheduled: std::collections::HashSet<&str> = configs_to_start
                 .iter()
-                .map(|c| c.name().to_string())
-                .chain(shared_reserved.iter().map(|(name, _)| name.clone()))
-                .chain(acp_pending_names.iter().cloned())
+                .map(|c| c.name())
+                .chain(shared_reserved.iter().map(|(name, _)| name.as_str()))
+                .chain(acp_pending_names.iter().map(String::as_str))
+                .chain(deferred.iter().map(|(launch, _)| launch.name()))
                 .collect();
-            for name in &names {
-                tracing::info!(server = %name, "Added server to handshaking set");
+            for config in &mcp_server_configs {
+                let name = mcp_server_name(config);
+                if !existing_client_names.contains(name)
+                    && !scheduled.contains(name)
+                    && mcp_state.server_id(name) == server_ids.get(name).copied()
+                {
+                    mcp_state.mark_server_ready(name);
+                }
             }
-            mcp_state.mark_servers_initializing(names);
-            progress(&mcp_state, 0);
+            if mcp_state.generation() == generation {
+                progress(&mcp_state);
+            }
         }
         self.mcp_connecting_reminder_injected.set(false);
-        // After the eager servers are named, so a Blocking wait is not released while they are still to come.
-        self.publish_deferred_servers(deferred, &meta_config_map, generation)
+        self.publish_deferred_servers(deferred, &meta_config_map, &server_ids)
             .await;
-        if configs_to_start.is_empty() && shared_reserved.is_empty() && acp_pending_names.is_empty()
+        if configs_to_start.is_empty()
+            && shared_reserved.is_empty()
+            && acp_pending_names.is_empty()
+            && retained_work.is_empty()
         {
             self.complete_empty_mcp_init(generation).await;
             return;
@@ -3103,15 +3653,17 @@ impl SessionActor {
             OauthInteractivity::from_non_interactive(self.attach_non_interactive.get()),
             self.tool_context.process_scope.as_ref(),
         );
-        let Some(ctx) = ctx
+        let ctx = ctx
             .with_deferred_check(self.stdio_start_check(&configs_to_start))
-            .with_stdio_scopes(&mut *self.mcp_state.lock().await, generation)
-        else {
-            return;
-        };
+            .with_server_scopes(&*self.mcp_state.lock().await, &server_ids);
+        let start_names: Vec<_> = configs_to_start
+            .iter()
+            .map(|launch| launch.name().to_owned())
+            .collect();
         let mcp_results = build_pending_clients(
             &self.mcp_state,
             configs_to_start,
+            &acp_pending_names,
             Some(cwd),
             &meta_config_map,
             &oauth_config_map,
@@ -3119,54 +3671,70 @@ impl SessionActor {
         )
         .await;
         tokio::task::yield_now().await;
-        let mut spawn_auth_failures: Vec<String> = Vec::new();
-        let mut spawn_unreachable_failures: Vec<(String, String)> = Vec::new();
-        // P152: every other spawn failure keeps its cause too, so `/mcps` can say why the server is unavailable.
-        let mut spawn_other_failures: Vec<(String, String)> = Vec::new();
+        let mut mcp_state = self.mcp_state.lock().await;
+        let mut spawn_failed = false;
         let mcp_clients: Vec<_> = mcp_results
             .into_iter()
-            .filter_map(|result| match result {
+            .enumerate()
+            .filter_map(|(index, result)| match result {
                 Ok(client) => {
                     tracing::debug!("MCP server '{}' spawned", client.server_name());
                     Some(client)
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to spawn MCP server: {}", e);
-                    let sname = e.server_name().unwrap_or("unknown").to_string();
-                    // A spawn failure (missing binary) never reaches the handshake, so the dispatcher has no event for it
-                    if !e.is_auth_rejection() && sname != "unknown" {
-                        push_start_failed_status(
-                            &self.notifications.gateway,
-                            session_id,
-                            &sname,
-                            Some(&fuigo_tools::util::truncate_str_with_marker(
-                                &e.to_string(),
-                                200,
-                            )),
-                            e.failure_kind(),
-                        );
-                    }
-                    if e.is_auth_rejection() && sname != "unknown" {
-                        spawn_auth_failures.push(sname.clone());
-                    } else if e.is_unreachable() && sname != "unknown" {
-                        spawn_unreachable_failures.push((sname.clone(), e.to_string()));
-                    } else if sname != "unknown" {
-                        spawn_other_failures.push((
-                            sname.clone(),
-                            fuigo_tools::util::truncate_str_with_marker(&e.to_string(), 200)
-                                .into_owned(),
-                        ));
+                    let name = start_names.get(index)?;
+                    let id = server_ids[name];
+                    if mcp_state.server_id(name) != Some(id) {
+                        return None;
                     }
                     let cfg = mcp_server_configs
                         .iter()
-                        .find(|c| mcp_server_name(c) == sname.as_str());
+                        .find(|c| mcp_server_name(c) == name);
+                    let detail = e.safe_detail();
+                    let kind = e.failure_kind();
+                    if e.is_auth_rejection() {
+                        mcp_state.record_init_failure(name, true, None);
+                    } else {
+                        if e.is_unreachable() {
+                            mcp_state.record_unreachable_failure(name, detail.clone());
+                        } else {
+                            mcp_state.record_init_failure(name, false, Some(detail.clone()));
+                        }
+                        let stdio_dispatcher = cfg
+                            .is_some_and(|c| matches!(c, acp::McpServer::Stdio(_)))
+                            .then(|| mcp_state.client_event_tx())
+                            .flatten();
+                        push_start_failed_status(
+                            &self.notifications.gateway,
+                            session_id,
+                            name,
+                            Some(&detail),
+                            kind,
+                        );
+                        if let Some(tx) = stdio_dispatcher {
+                            use fuigo_mcp::servers::{McpClientEvent, McpEventSource};
+                            let _ = tx.send(McpClientEvent::Owned {
+                                source: McpEventSource {
+                                    server_id: id,
+                                    client_id: None,
+                                },
+                                event: Box::new(McpClientEvent::HandshakeFailed {
+                                    server: name.clone(),
+                                    reason: detail,
+                                    failure: kind,
+                                }),
+                            });
+                        }
+                    }
+                    mcp_state.mark_server_ready(name);
+                    spawn_failed = true;
                     self.events
                         .emit(fuigo_session_events::Event::McpServerFailed {
-                            server_name: sname,
+                            server_name: name.clone(),
                             transport: cfg.map(|c| mcp_transport_str(c).to_string()),
                             target: cfg.map(mcp_target_str),
                             error_type: e.error_category(),
-                            error_message: e.to_string(),
+                            error_message: e.safe_detail(),
                             duration_ms: None,
                             timeout_sec: None,
                         });
@@ -3174,93 +3742,36 @@ impl SessionActor {
                 }
             })
             .collect();
-        let spawned_names: std::collections::HashSet<String> = mcp_clients
-            .iter()
-            .map(|c| c.server_name().to_string())
-            .chain(shared_reserved.iter().map(|(name, _)| name.clone()))
-            .collect();
-        {
-            let mut mcp_state = self.mcp_state.lock().await;
-            if mcp_state.generation() != generation {
-                mcp_state.cancel_init();
-                self.events
-                    .emit(fuigo_session_events::Event::McpInitCancelled {
-                        reason: MCP_INIT_CANCELLED_CONFIG_CHANGED.to_string(),
-                    });
-                return;
-            }
-            let failed_spawns: Vec<String> = mcp_state
-                .handshaking_servers_iter()
-                .filter(|name| !spawned_names.contains(name.as_str()))
-                .cloned()
-                .collect();
-            for name in &failed_spawns {
-                tracing::warn!(
-                    server = name.as_str(),
-                    "MCP server spawn failed, removing from initializing set"
-                );
-                if spawn_auth_failures.iter().any(|n| n == name) {
-                    mcp_state.record_init_failure(name, true, None);
-                } else if let Some((_, detail)) =
-                    spawn_unreachable_failures.iter().find(|(n, _)| n == name)
-                {
-                    mcp_state.record_unreachable_failure(name, detail.clone());
-                } else if let Some((_, detail)) =
-                    spawn_other_failures.iter().find(|(n, _)| n == name)
-                {
-                    mcp_state.record_init_failure(name, false, Some(detail.clone()));
-                }
-                mcp_state.mark_server_ready(name);
-            }
-            if !failed_spawns.is_empty() {
-                progress(&mcp_state, 0);
-            }
-            mcp_state.finish_init();
+        if spawn_failed && mcp_state.generation() == generation {
+            progress(&mcp_state);
         }
+        drop(mcp_state);
         let mcp_clients: Vec<std::sync::Arc<crate::session::mcp_servers::McpClient>> =
             mcp_clients.into_iter().map(std::sync::Arc::new).collect();
         // The inherited tools go on the bridge before anything can wake a turn: a cached own server releases a waiting
         // turn at once (`wait_for_mcp_initialized`), so they cannot wait for the handshakes. A slow or dead inherited
         // server is bounded as a relist is; the background task then registers what is left, as before.
-        let inherited_registered = tokio::time::timeout(
-            INHERITED_REGISTER_BOUND,
-            Box::pin(self.register_shared_client_tools()),
-        )
-        .await
-        .is_ok();
-        if !inherited_registered {
-            tracing::warn!(
-                session_id = %self.session_info.id.0,
-                waited_secs = INHERITED_REGISTER_BOUND.as_secs(),
-                "an inherited MCP server did not list its tools in time; the turn starts without them and they follow"
-            );
-        }
+        Box::pin(self.register_inherited_with_startup_bound()).await;
         let cache_hits = self
-            .register_cached_tools(&mcp_clients, &cache_keys, generation)
+            .register_cached_tools(&mcp_clients, &read_cache_keys, &server_ids)
             .await;
-        let shared_clients_for_bg: Vec<(
-            String,
-            std::sync::Arc<crate::session::mcp_servers::McpClient>,
-        )> = if inherited_registered {
-            Vec::new()
-        } else {
-            let st = self.mcp_state.lock().await;
-            st.shared_clients
-                .iter()
-                .map(|(n, c)| (n.clone(), std::sync::Arc::clone(c)))
-                .collect()
-        };
+        {
+            let mut state = self.mcp_state.lock().await;
+            if state.generation() == generation {
+                state.finish_init();
+            }
+        }
+        #[cfg(test)]
+        let fallback = (
+            self.tool_bridge_handle(),
+            self.managed_mcp_handle.clone(),
+            self.tool_metadata_snapshot.clone(),
+            Arc::clone(&self.mcp_reminder_dirty),
+        );
         let mcp_state_bg = std::sync::Arc::clone(&self.mcp_state);
-        let tool_bridge = self.agent.borrow().tool_bridge().clone();
         let gateway = self.notifications.gateway.clone();
-        let tool_snapshot = self.tool_metadata_snapshot.clone();
-        let managed_mcp_handle = self.managed_mcp_handle.clone();
-        let mcp_reminder_dirty = Arc::clone(&self.mcp_reminder_dirty);
         let mcp_handshakes_done = Arc::clone(&self.mcp_handshakes_done);
         let session_id_owned = self.session_info.id.0.clone();
-        let mcps_root_bg = self.cursor_mcps_root();
-        let disabled_gateway_tools_bg =
-            crate::util::config::get_all_mcp_disabled_tools(&self.session_info.cwd_path());
         let server_transport_map: std::collections::HashMap<String, &'static str> =
             mcp_server_configs
                 .iter()
@@ -3295,7 +3806,7 @@ impl SessionActor {
                 let dispatcher_event_tx = {
                     let state = mcp_state_bg.lock().await;
                     if !cache_hits.is_empty() && state.generation() == generation {
-                        progress(&state, 0);
+                        progress(&state);
                     }
                     state.client_event_tx()
                 };
@@ -3332,11 +3843,15 @@ impl SessionActor {
                             });
                             // Must precede the handshake: the handler built during it snapshots this slot.
                             // A client published from the tool cache got its senders then (F2 A1).
-                            if !pre_published {
-                                if let Some(tx) = task_event_tx {
-                                    client.set_event_tx(Some(tx));
+                            {
+                                let mut state = mcp_state.lock().await;
+                                state.note_starting_client(client);
+                                if !pre_published {
+                                    if let Some(tx) = task_event_tx {
+                                        client.set_event_tx(Some(tx));
+                                    }
+                                    attach_elicitation_tx(&state, client);
                                 }
-                                attach_elicitation_tx(&*mcp_state.lock().await, client);
                             }
                             // The progress loop below only finishes once every future resolves, so one
                             // hung server must not hold up the others' completion signal — a server
@@ -3346,8 +3861,12 @@ impl SessionActor {
                             // case (probe phase, protocol-version fallback, OAuth refresh retry) plus
                             // the first `tools/list`. A `timeout_sec`-derived wrapper here cannot see
                             // any of those and would cut a legitimate handshake short.
-                            let registrations = client.get_tools_and_registrations(mcp_state).await;
-                            match registrations {
+                            let registrations = tokio::select! {
+                                biased;
+                                _ = client.retired() => return None,
+                                result = client.get_tools_and_registrations(mcp_state) => result,
+                            };
+                            Some(match registrations {
                                 Ok(handles) => {
                                     Ok((server_name, handles, server_start.elapsed(), timeout_sec))
                                 }
@@ -3360,7 +3879,7 @@ impl SessionActor {
                                         server = server_name.as_str(),
                                         elapsed_ms = server_start.elapsed().as_millis() as u64,
                                         timeout_sec,
-                                        error = %e,
+                                        error = %e.safe_detail(),
                                         needs_auth,
                                         ?failure_kind,
                                         "MCP server failed to initialize"
@@ -3374,13 +3893,12 @@ impl SessionActor {
                                         timeout_sec,
                                     ))
                                 }
-                            }
+                            })
                         }
                         .boxed_local(),
                     );
                 }
                 // F2-SHARE: a reserved server settles like the others; one whose sharing fails starts privately here.
-                let shared_count = shared_reserved.len();
                 // A shared server's watch starts once the settle below installed its listing: a change the watch
                 // relists before that would be replaced by this older listing.
                 let pending_watches: std::rc::Rc<
@@ -3390,16 +3908,17 @@ impl SessionActor {
                     let mcp_state = std::sync::Arc::clone(&mcp_state_bg);
                     let me = me_bg.clone();
                     let pending_watches = pending_watches.clone();
+                    let id = server_ids[&server_name];
                     futs.push(async move {
                         let server_start = std::time::Instant::now();
-                        let shared = super::mcp_share::publish_reserved(
-                            &me,
-                            &mcp_state,
-                            generation,
-                            &server_name,
-                            reservation,
-                        )
-                        .await;
+                        let lifetime = mcp_state.lock().await.server_lifetime(&server_name, id)?;
+                        let shared = tokio::select! {
+                            biased;
+                            _ = lifetime.cancelled() => return None,
+                            result = super::mcp_share::publish_reserved(
+                                &me, &mcp_state, id, &server_name, reservation,
+                            ) => result,
+                        };
                         let actor = me.upgrade();
                         let result = match (shared, actor.as_ref()) {
                             (Ok((listing, watch)), Some(_)) => {
@@ -3409,19 +3928,22 @@ impl SessionActor {
                             (Ok((listing, _)), None) => Ok(listing),
                             (Err(reason), Some(actor)) => {
                                 tracing::info!(server = %server_name, %reason, "MCP server runs privately");
-                                actor.start_shared_privately(&server_name, generation).await
+                                tokio::select! {
+                                    biased;
+                                    _ = lifetime.cancelled() => return None,
+                                    result = actor.start_shared_privately(&server_name, id) => result,
+                                }
                             }
-                            (Err(reason), None) => Err(reason),
+                            (Err(reason), None) => Err(fuigo_mcp::servers::McpError::ClientError(reason)),
                         };
                         let timeout_sec = crate::util::config::resolved_mcp_startup_timeout_secs();
-                        match result {
+                        Some(match result {
                             Ok(listing) => Ok((server_name, listing, server_start.elapsed(), timeout_sec)),
-                            Err(reason) => {
-                                let e = fuigo_mcp::servers::McpError::ClientError(reason);
+                            Err(e) => {
                                 let kind = fuigo_mcp::servers::stdio_start_failure_kind(&e);
                                 Err((server_name, e, false, kind, server_start.elapsed(), timeout_sec))
                             }
-                        }
+                        })
                     }.boxed_local());
                 }
 
@@ -3463,18 +3985,12 @@ impl SessionActor {
                     }
                 };
                 let mut handle_results = Vec::with_capacity(futs.len());
-                let mut connected: u32 = 0;
                 // Each server settles (registered, published, announced to clients) as soon as it answers, so a slow or
                 // silent one does not hold back the others' tools. Results that are ready together settle together:
                 // one tool-list change for them, not one each. Waiters (a Blocking turn and the prompt-prefix wait of its
                 // first request) are woken only once no uncached server is still handshaking, as before: a Blocking turn
                 // still waits for every server (or its timeout), so its first request carries the full, stable list. Only
                 // a turn that does not wait (Progressive) can see a list that grows, once per answering batch.
-                let mut uncached_pending = mcp_clients
-                    .iter()
-                    .filter(|c| !cache_hits.contains_key(c.server_name()))
-                    .count()
-                    + shared_count;
                 let mut live_instructions = std::collections::HashMap::new();
                 let mut cache_writes: Vec<(String, Vec<fuigo_mcp::tool_cache::Tool>)> = Vec::new();
 
@@ -3494,517 +4010,412 @@ impl SessionActor {
                     while !finished && let Some(Some(r)) = futs.next().now_or_never() {
                         arrived.push(r);
                     }
-                    for result in arrived {
+                    for result in arrived.into_iter().flatten() {
                         let (Ok((name, ..)) | Err((name, ..))) = &result;
-                        if !cache_hits.contains_key(name) {
-                            uncached_pending = uncached_pending.saturating_sub(1);
-                        }
                         if cache_keys.contains_key(name)
                             && let Some(c) = mcp_clients.iter().find(|c| c.server_name() == name)
                         {
                             live_instructions.insert(name.clone(), c.live_instructions().await);
                         }
                         handle_results.push(result);
-                        connected += 1;
                     }
                     if !finished && futs.is_empty() {
                         continue;
                     }
-                    let batch = std::mem::take(&mut handle_results);
-                    let batch_names: std::collections::HashSet<String> = batch
-                        .iter()
-                        .map(|r| {
-                            let (Ok((name, ..)) | Err((name, ..))) = r;
-                            name.clone()
-                        })
-                        .collect();
-                    {
-                        let mut mcp_state = mcp_state_bg.lock().await;
-
-                        if mcp_state.generation() != generation {
-                            tracing::info!(
-                                "MCP configs changed during background handshakes (gen {} -> {}), discarding",
-                                generation,
-                                mcp_state.generation()
-                            );
-                            event_writer.emit(fuigo_session_events::Event::McpInitCancelled {
-                                reason: MCP_INIT_CANCELLED_CONFIG_CHANGED.to_string(),
-                            });
-                            return;
+                    let actor = me_bg.upgrade();
+                    let mut batch_names = std::collections::HashSet::new();
+                    let mut mcp_state = mcp_state_bg.lock().await;
+                    let tool_bridge = match actor.as_ref() {
+                        Some(actor) => actor.tool_bridge_handle(),
+                        #[cfg(test)]
+                        None => fallback.0.clone(),
+                        #[cfg(not(test))]
+                        None => return,
+                    };
+                    let mut returned = false;
+                    for result in std::mem::take(&mut handle_results) {
+                        let (Ok((name, ..)) | Err((name, ..))) = &result;
+                        if mcp_state.server_id(name) != server_ids.get(name).copied() {
+                            continue;
                         }
-
-                        for result in batch {
-                            match result {
-                                Ok((
-                                    server_name,
-                                    (live_tools, registrations),
-                                    elapsed,
-                                    timeout_sec,
-                                )) => {
-                                    // F2 A1 reconcile: an identical live list re-registers and re-announces nothing;
-                                    // a different one replaces the cached tools and pushes once.
-                                    let cached = cache_hits.get(&server_name);
-                                    let tools_unchanged = cached.is_some_and(|(tools, _)| {
-                                        fuigo_mcp::tool_cache::same_tools(tools, &live_tools)
-                                    });
-                                    mcp_state
-                                        .listed_tools
-                                        .insert(server_name.clone(), live_tools.clone());
-                                    // A `list_changed` that came before the settle is re-listed
-                                    // once now. a bridge rebuilt meanwhile holds the cached list, so a
-                                    // changed one drops the baseline and the re-list re-registers on the current bridge.
-                                    if mcp_state.relist_after_settle.remove(&server_name)
-                                        && let Some(tx) = mcp_state.relist_tx.clone()
-                                    {
-                                        if cached.is_some() && !tools_unchanged {
-                                            mcp_state.listed_tools.remove(&server_name);
-                                        }
-                                        let _ = tx.send(server_name.clone());
-                                    }
+                        if let Some(expected) = mcp_clients
+                            .iter()
+                            .find(|client| client.server_name() == name)
+                            && mcp_state
+                                .owned_clients
+                                .get(name)
+                                .is_some_and(|current| !Arc::ptr_eq(current, expected))
+                        {
+                            continue;
+                        }
+                        returned |= mcp_state.tracks_population_progress(name);
+                        match result {
+                            Ok((
+                                server_name,
+                                (live_tools, registrations),
+                                elapsed,
+                                timeout_sec,
+                            )) => {
+                                if !mcp_state.settle_tool_list(
+                                    &server_name,
+                                    list_sequences[&server_name],
+                                    true,
+                                    true,
+                                ) {
+                                    continue;
+                                }
+                                batch_names.insert(server_name.clone());
+                                mcp_state.auth_required.remove(&server_name);
+                                mcp_state.clear_init_failed(&server_name);
+                                let cached = cache_hits.get(&server_name);
+                                let tools_unchanged = cached.is_some_and(|(tools, _)| {
+                                    fuigo_mcp::tool_cache::same_tools(tools, &live_tools)
+                                });
+                                if !tools_unchanged {
                                     if cached.is_some() {
-                                        mcp_state.cached.remove(&server_name);
-                                        if !tools_unchanged {
-                                            drop_server_tools(
-                                                &server_name,
-                                                &mut mcp_state,
-                                                &tool_bridge,
-                                            );
-                                            ui_tools_by_server
-                                                .entry(server_name.clone())
-                                                .or_default();
-                                        }
+                                        ui_tools_by_server.entry(server_name.clone()).or_default();
                                     }
-                                    let live_instr =
-                                        live_instructions.get(&server_name).cloned().flatten();
-                                    let entry_unchanged = tools_unchanged
-                                        && cached.is_some_and(|(_, instr)| *instr == live_instr);
-                                    if cache_keys.contains_key(&server_name) && !entry_unchanged {
-                                        cache_writes.push((server_name.clone(), live_tools));
-                                    }
-                                    tracing::info!(
-                                        server = %server_name,
-                                        elapsed_ms = elapsed.as_millis() as u64,
-                                        timeout_sec,
-                                        tool_count = registrations.len(),
-                                        "MCP handshake succeeded",
-                                    );
-                                    let tool_count = registrations.len() as u32;
-                                    let registered_tool_names: Vec<String> = registrations
-                                        .iter()
-                                        .map(|r| {
-                                            let prefix = format!(
+                                    drop_server_tools(&server_name, &mut mcp_state, &tool_bridge);
+                                }
+                                mcp_state
+                                    .listed_tools
+                                    .insert(server_name.clone(), live_tools.clone());
+                                let live_instr =
+                                    live_instructions.get(&server_name).cloned().flatten();
+                                let entry_unchanged = tools_unchanged
+                                    && cached.is_some_and(|(_, instr)| *instr == live_instr);
+                                if !entry_unchanged
+                                    && cache_keys.contains_key(&server_name)
+                                    && mcp_clients.iter().any(|client| {
+                                        client.server_name() == server_name && !client.has_auth()
+                                    })
+                                {
+                                    cache_writes.push((server_name.clone(), live_tools));
+                                }
+                                tracing::info!(
+                                    server = %server_name,
+                                    elapsed_ms = elapsed.as_millis() as u64,
+                                    timeout_sec,
+                                    tool_count = registrations.len(),
+                                    "MCP handshake succeeded",
+                                );
+                                let tool_count = registrations.len() as u32;
+                                let registered_tool_names: Vec<String> = registrations
+                                    .iter()
+                                    .map(|r| {
+                                        let prefix = format!(
                                             "{}{}",
                                             server_name,
                                             crate::session::mcp_servers::MCP_TOOL_NAME_DELIMITER
                                         );
-                                            r.name
-                                                .strip_prefix(&prefix)
-                                                .unwrap_or(&r.name)
-                                                .to_string()
-                                        })
-                                        .collect();
-                                    if tools_unchanged {
-                                        tracing::debug!(
-                                            server = %server_name,
-                                            "MCP live tool list matches the cache; nothing re-registered"
-                                        );
-                                    } else {
-                                        register_server_tools(
-                                            &server_name,
-                                            registrations,
-                                            &mut mcp_state,
-                                            &tool_bridge,
-                                            &event_writer,
-                                            &mut ui_tools_by_server,
-                                        )
-                                        .await;
-                                    }
-                                    let transport_enum = match server_transport_map
-                                        .get(server_name.as_str())
-                                        .copied()
-                                        .unwrap_or("unknown")
-                                    {
-                                        "stdio" => fuigo_telemetry::events::McpTransport::Stdio,
-                                        "sse" => fuigo_telemetry::events::McpTransport::Sse,
-                                        _ => fuigo_telemetry::events::McpTransport::Http,
-                                    };
-                                    debug_assert!(
-                                        fuigo_telemetry::activity::MCP_SERVERS_CONNECTED.get() >= 1,
-                                        "McpServerConnected must stamp a self-inclusive count"
+                                        r.name.strip_prefix(&prefix).unwrap_or(&r.name).to_string()
+                                    })
+                                    .collect();
+                                if tools_unchanged {
+                                    tracing::debug!(
+                                        server = %server_name,
+                                        "MCP live tool list matches the cache; nothing re-registered"
                                     );
-                                    fuigo_telemetry::session_ctx::log_event(
-                                        fuigo_telemetry::events::McpServerConnected {
-                                            server_name: server_name.clone(),
-                                            tool_count,
-                                            transport: transport_enum,
-                                            duration_ms: elapsed.as_millis() as u64,
-                                        },
-                                    );
-                                    let transport_str = server_transport_map
-                                        .get(server_name.as_str())
-                                        .copied()
-                                        .unwrap_or("unknown");
-                                    event_writer.emit(
-                                        fuigo_session_events::Event::McpServerConnected {
-                                            server_name: server_name.clone(),
-                                            transport: transport_str.to_string(),
-                                            tool_count,
-                                            duration_ms: elapsed.as_millis() as u64,
-                                            tools: registered_tool_names,
-                                        },
-                                    );
-                                    crate::session::telemetry::emit_mcp_connection_span(
-                                        "connected",
-                                        server_name.as_str(),
-                                        transport_str,
-                                        server_scope_map
-                                            .get(server_name.as_str())
-                                            .copied()
-                                            .unwrap_or("unknown"),
-                                        Some(elapsed.as_millis() as i64),
-                                        Some(tool_count as i64),
-                                        None,
-                                    );
-                                    servers_succeeded += 1;
-                                    total_tools_registered += tool_count;
-                                    mcp_state.mark_server_ready(&server_name);
+                                } else {
+                                    register_server_tools(
+                                        &server_name,
+                                        registrations,
+                                        &mut mcp_state,
+                                        &tool_bridge,
+                                        &event_writer,
+                                        &mut ui_tools_by_server,
+                                    )
+                                    .await;
                                 }
-                                Err((
-                                    server_name,
-                                    ref e,
-                                    needs_auth,
-                                    failure_kind,
-                                    elapsed,
-                                    timeout_sec,
-                                )) => {
-                                    let error_cat = if needs_auth {
-                                        fuigo_session_events::McpErrorCategory::AuthRequired
-                                    } else {
-                                        e.error_category()
-                                    };
-                                    let error_type_label = match error_cat {
-                                        fuigo_session_events::McpErrorCategory::AuthRequired => {
-                                            fuigo_telemetry::events::McpErrorType::Auth
-                                        }
-                                        fuigo_session_events::McpErrorCategory::Timeout => {
-                                            fuigo_telemetry::events::McpErrorType::Timeout
-                                        }
-                                        _ => fuigo_telemetry::events::McpErrorType::HandshakeFailed,
-                                    };
-                                    fuigo_telemetry::session_ctx::log_event(
-                                        fuigo_telemetry::events::McpServerFailed {
-                                            server_name: server_name.clone(),
-                                            error_type: error_type_label,
-                                            duration_ms: elapsed.as_millis() as u64,
-                                            timeout_sec,
-                                        },
-                                    );
-                                    let transport_str = server_transport_map
+                                let transport_enum = match server_transport_map
+                                    .get(server_name.as_str())
+                                    .copied()
+                                    .unwrap_or("unknown")
+                                {
+                                    "stdio" => fuigo_telemetry::events::McpTransport::Stdio,
+                                    "sse" => fuigo_telemetry::events::McpTransport::Sse,
+                                    _ => fuigo_telemetry::events::McpTransport::Http,
+                                };
+                                debug_assert!(
+                                    fuigo_telemetry::activity::MCP_SERVERS_CONNECTED.get() >= 1,
+                                    "McpServerConnected must stamp a self-inclusive count"
+                                );
+                                fuigo_telemetry::session_ctx::log_event(
+                                    fuigo_telemetry::events::McpServerConnected {
+                                        server_name: server_name.clone(),
+                                        tool_count,
+                                        transport: transport_enum,
+                                        duration_ms: elapsed.as_millis() as u64,
+                                    },
+                                );
+                                let transport_str = server_transport_map
+                                    .get(server_name.as_str())
+                                    .copied()
+                                    .unwrap_or("unknown");
+                                event_writer.emit(
+                                    fuigo_session_events::Event::McpServerConnected {
+                                        server_name: server_name.clone(),
+                                        transport: transport_str.to_string(),
+                                        tool_count,
+                                        duration_ms: elapsed.as_millis() as u64,
+                                        tools: registered_tool_names,
+                                    },
+                                );
+                                crate::session::telemetry::emit_mcp_connection_span(
+                                    "connected",
+                                    server_name.as_str(),
+                                    transport_str,
+                                    server_scope_map
                                         .get(server_name.as_str())
                                         .copied()
-                                        .unwrap_or("unknown");
-                                    crate::session::telemetry::emit_mcp_connection_span(
-                                        "failed",
-                                        server_name.as_str(),
-                                        transport_str,
-                                        server_scope_map
-                                            .get(server_name.as_str())
-                                            .copied()
-                                            .unwrap_or("unknown"),
-                                        Some(elapsed.as_millis() as i64),
-                                        None,
-                                        Some(error_type_label.as_str()),
-                                    );
-                                    event_writer.emit(
-                                        fuigo_session_events::Event::McpServerFailed {
-                                            server_name: server_name.clone(),
-                                            transport: Some(transport_str.to_string()),
-                                            target: server_target_map
-                                                .get(server_name.as_str())
-                                                .cloned(),
-                                            error_type: error_cat,
-                                            error_message: e.to_string(),
-                                            duration_ms: Some(elapsed.as_millis() as u64),
-                                            timeout_sec: Some(timeout_sec),
-                                        },
-                                    );
-                                    servers_failed += 1;
-                                    failed_server_names.push(server_name.clone());
-                                    // R-149 (3), (5): a failed server keeps no baseline and no queued re-list.
-                                    let rebuild_queued =
-                                        mcp_state.relist_after_settle.remove(&server_name);
+                                        .unwrap_or("unknown"),
+                                    Some(elapsed.as_millis() as i64),
+                                    Some(tool_count as i64),
+                                    None,
+                                );
+                                servers_succeeded += 1;
+                                total_tools_registered += tool_count;
+                            }
+                            Err((
+                                server_name,
+                                ref e,
+                                needs_auth,
+                                failure_kind,
+                                elapsed,
+                                timeout_sec,
+                            )) => {
+                                if !mcp_state.settle_tool_list(
+                                    &server_name,
+                                    list_sequences[&server_name],
+                                    false,
+                                    true,
+                                ) {
+                                    continue;
+                                }
+                                use fuigo_mcp::servers::LivenessCheck;
+                                let initial =
+                                    mcp_clients.iter().find(|c| c.server_name() == server_name);
+                                let client =
+                                    initial.or_else(|| mcp_state.owned_clients.get(&server_name));
+                                let ready = if let Some(client) = client {
+                                    let live = client.liveness_check().await;
+                                    live == LivenessCheck::Healthy
+                                        || (initial.is_some()
+                                            && live == LivenessCheck::TransportClosed)
+                                } else {
+                                    false
+                                };
+                                if ready
+                                    || needs_auth
+                                    || client.is_some_and(|client| client.is_http())
+                                {
+                                    batch_names.insert(server_name.clone());
+                                } else {
+                                    if mcp_state.owned_clients.remove(&server_name).is_some()
+                                        && initial.is_none()
+                                    {
+                                        mcp_state.pause_share_retry(
+                                            &server_name,
+                                            server_ids[&server_name],
+                                        );
+                                    }
+                                }
+                                let error_cat = if needs_auth {
+                                    fuigo_session_events::McpErrorCategory::AuthRequired
+                                } else {
+                                    e.error_category()
+                                };
+                                let error_type_label = match error_cat {
+                                    fuigo_session_events::McpErrorCategory::AuthRequired => {
+                                        fuigo_telemetry::events::McpErrorType::Auth
+                                    }
+                                    fuigo_session_events::McpErrorCategory::Timeout => {
+                                        fuigo_telemetry::events::McpErrorType::Timeout
+                                    }
+                                    _ => fuigo_telemetry::events::McpErrorType::HandshakeFailed,
+                                };
+                                fuigo_telemetry::session_ctx::log_event(
+                                    fuigo_telemetry::events::McpServerFailed {
+                                        server_name: server_name.clone(),
+                                        error_type: error_type_label,
+                                        duration_ms: elapsed.as_millis() as u64,
+                                        timeout_sec,
+                                    },
+                                );
+                                let transport_str = server_transport_map
+                                    .get(server_name.as_str())
+                                    .copied()
+                                    .unwrap_or("unknown");
+                                crate::session::telemetry::emit_mcp_connection_span(
+                                    "failed",
+                                    server_name.as_str(),
+                                    transport_str,
+                                    server_scope_map
+                                        .get(server_name.as_str())
+                                        .copied()
+                                        .unwrap_or("unknown"),
+                                    Some(elapsed.as_millis() as i64),
+                                    None,
+                                    Some(error_type_label.as_str()),
+                                );
+                                event_writer.emit(fuigo_session_events::Event::McpServerFailed {
+                                    server_name: server_name.clone(),
+                                    transport: Some(transport_str.to_string()),
+                                    target: server_target_map.get(server_name.as_str()).cloned(),
+                                    error_type: error_cat,
+                                    error_message: e.safe_detail(),
+                                    duration_ms: Some(elapsed.as_millis() as u64),
+                                    timeout_sec: Some(timeout_sec),
+                                });
+                                servers_failed += 1;
+                                failed_server_names.push(server_name.clone());
+                                if cache_hits.contains_key(&server_name) {
+                                    ui_tools_by_server.entry(server_name.clone()).or_default();
+                                    drop_server_tools(&server_name, &mut mcp_state, &tool_bridge);
                                     mcp_state.listed_tools.remove(&server_name);
-                                    if cache_hits.contains_key(&server_name) {
-                                        mcp_state.cached.remove(&server_name);
-                                        drop_server_tools(
-                                            &server_name,
-                                            &mut mcp_state,
-                                            &tool_bridge,
-                                        );
-                                        // A bridge rebuild put the cached tools on a newer bridge than `tool_bridge`
-                                        // (it queued this server): the re-list drops them from the live bridge.
-                                        if rebuild_queued
-                                            && let Some(tx) = mcp_state.relist_tx.clone()
-                                        {
-                                            let _ = tx.send(server_name.clone());
-                                        }
-                                        // The UI drops the cached tools too.
-                                        ui_tools_by_server.entry(server_name.clone()).or_default();
-                                    }
-                                    if needs_auth {
-                                        servers_auth_required += 1;
-                                    }
-                                    // Record the failure for status reporting
-                                    // Auth failures are owned by `auth_required`; the auth recovery path clears them
-                                    // Every other failure, including a handshake that succeeded but timed out on `tools/list`, goes to `init_failed`
-                                    // Those servers surface as Unavailable
-                                    // Keeping the two disjoint means a server that later authenticates is not left stuck Unavailable with zero tools
-                                    // Stash the real cause for the model-facing MCP reminder rather than a bare "connection failed"
-                                    let detail = (!needs_auth).then(|| {
-                                        fuigo_tools::util::truncate_str_with_marker(
-                                            &e.to_string(),
-                                            200,
-                                        )
-                                        .into_owned()
-                                    });
-                                    // A failed start is also pushed as a server_status delta from here: the dispatcher only
-                                    // pushes one when the failure reaches `ensure_initialized` (a spawn failure may not), and a
-                                    // headless run has no `/mcps` modal to read `init_failed` from. A repeat of the
-                                    // dispatcher's push is harmless: clients patch the same row, headless reports a name once.
-                                    // Gated on the typed kind, not on `needs_auth`: an HTTP error that only reads like auth is
-                                    // `needs_auth` for the sign-in flow but still gets its (sixth-reason) line.
-                                    if failure_kind != fuigo_mcp::servers::McpFailureKind::NeedsAuth
-                                    {
-                                        let push_detail = detail.clone().unwrap_or_else(|| {
-                                            fuigo_tools::util::truncate_str_with_marker(
-                                                &e.to_string(),
-                                                200,
-                                            )
-                                            .into_owned()
-                                        });
-                                        push_start_failed_status(
-                                            &gateway,
-                                            session_id_owned.as_ref(),
-                                            &server_name,
-                                            Some(push_detail.as_str()),
-                                            failure_kind,
-                                        );
-                                    }
-                                    if !needs_auth && e.is_connect_failure() {
-                                        // Disk-only spawn can't observe connectivity; the unreachable-retry schedule starts here
-                                        mcp_state.record_unreachable_failure(
-                                            &server_name,
-                                            detail.unwrap_or_default(),
-                                        );
-                                    } else {
-                                        mcp_state.record_init_failure(
-                                            &server_name,
-                                            needs_auth,
-                                            detail,
-                                        );
-                                    }
-                                    mcp_state.mark_server_ready(&server_name);
+                                }
+                                if needs_auth {
+                                    servers_auth_required += 1;
+                                }
+                                // Record the failure for status reporting
+                                // Auth failures are owned by `auth_required`; the auth recovery path clears them
+                                // Every other failure, including a handshake that succeeded but timed out on `tools/list`, goes to `init_failed`
+                                // Those servers surface as Unavailable
+                                // Keeping the two disjoint means a server that later authenticates is not left stuck Unavailable with zero tools
+                                // Stash the real cause for the model-facing MCP reminder rather than a bare "connection failed"
+                                let detail = e.safe_detail();
+                                // A failed start is also pushed as a server_status delta from here: the dispatcher only
+                                // pushes one when the failure reaches `ensure_initialized` (a spawn failure may not), and a
+                                // headless run has no `/mcps` modal to read `init_failed` from. A repeat of the
+                                // dispatcher's push is harmless: clients patch the same row, headless reports a name once.
+                                // Gated on the typed kind, not on `needs_auth`: an HTTP error that only reads like auth is
+                                // `needs_auth` for the sign-in flow but still gets its (sixth-reason) line.
+                                if failure_kind != fuigo_mcp::servers::McpFailureKind::NeedsAuth {
+                                    push_start_failed_status(
+                                        &gateway,
+                                        session_id_owned.as_ref(),
+                                        &server_name,
+                                        Some(&detail),
+                                        failure_kind,
+                                    );
+                                }
+                                if !needs_auth && e.is_connect_failure() {
+                                    // Disk-only spawn can't observe connectivity; the unreachable-retry schedule starts here
+                                    mcp_state.record_unreachable_failure(&server_name, detail);
+                                } else {
+                                    mcp_state.record_init_failure(
+                                        &server_name,
+                                        needs_auth,
+                                        Some(detail),
+                                    );
                                 }
                             }
                         }
-
-                        progress(&mcp_state, connected);
-
-                        // The clone already carries the sender wired earlier.
-                        for arc in mcp_clients
-                            .iter()
-                            .filter(|c| batch_names.contains(c.server_name()))
-                        {
-                            // `arm_liveness_watcher` does nothing when the client is not `Ready`, already has a watcher, or is ACP
-                            let _ = arc
-                                .arm_liveness_watcher(fuigo_mcp::liveness::DEFAULT_POLL_INTERVAL)
-                                .await;
-                            // A client published from the tool cache is already in place; re-inserting would cancel the
-                            // watcher just armed.
-                            if !cache_hits.contains_key(arc.server_name()) {
-                                mcp_state
-                                    .owned_clients
-                                    .insert(arc.server_name().to_string(), Arc::clone(arc));
-                            }
-                        }
-                        if !finished {
-                            // L-265: release a Blocking wait that only cached servers still hold.
-                            if uncached_pending == 0 {
-                                mcp_handshakes_done.notify_waiters();
-                            }
-                            drop(mcp_state);
-                            refresh_mcp_snapshot_and_schedule_reminder_with(
-                                tool_bridge.clone(),
-                                Arc::clone(&mcp_state_bg),
-                                managed_mcp_handle.clone(),
-                                tool_snapshot.clone(),
-                                Arc::clone(&mcp_reminder_dirty),
-                                false,
-                                &disabled_gateway_tools_bg,
-                                mcps_root_bg.clone(),
-                            )
-                            .await;
-                            emit_tools_changed(std::mem::take(&mut ui_tools_by_server));
-                            start_watches(&batch_names).await;
-                            continue;
-                        }
-                        let inserted_names: Vec<String> = mcp_clients
-                            .iter()
-                            .map(|c| c.server_name().to_string())
-                            .collect();
-                        mcp_state.mark_all_servers_ready();
-                        tracing::info!(
-                            session_id = %session_id_owned,
-                            inserted = ?inserted_names,
-                            total_clients = mcp_state.owned_clients.len() + mcp_state.shared_clients.len(),
-                            elapsed_ms = handshake_start.elapsed().as_millis() as u64,
-                            "mcp_bg_handshake: clients inserted, calling notify_waiters"
-                        );
-                        // Wake `wait_for_mcp_templated_prefix_ready`.
-                        mcp_handshakes_done.notify_waiters();
-
-                        fuigo_telemetry::session_ctx::log_event(
-                            fuigo_telemetry::events::McpInitCompleted {
-                                total_duration_ms: handshake_start.elapsed().as_millis() as u64,
-                                server_count,
-                                servers_succeeded,
-                                servers_failed,
-                                servers_auth_required,
-                                total_tools_registered,
-                                strategy: mcp_strategy,
-                                is_reinit,
-                            },
-                        );
-                        event_writer.emit(fuigo_session_events::Event::McpInitCompleted {
-                            total_servers: server_count,
-                            succeeded: servers_succeeded,
-                            failed: servers_failed,
-                            auth_required: servers_auth_required,
-                            total_tools: total_tools_registered,
-                            duration_ms: handshake_start.elapsed().as_millis() as u64,
-                            is_reinit,
-                            failed_servers: failed_server_names,
-                        });
                     }
+
+                    if returned {
+                        progress(&mcp_state);
+                    }
+
+                    // The clone already carries the sender wired earlier.
+                    for name in &batch_names {
+                        let client = mcp_clients
+                            .iter()
+                            .find(|c| c.server_name() == name)
+                            .or_else(|| mcp_state.owned_clients.get(name))
+                            .cloned();
+                        let Some(arc) = client else { continue };
+                        // Publish first so an already closed Ready transport has an owner for its watcher event.
+                        if !cache_hits.contains_key(name) {
+                            mcp_state.owned_clients.insert(name.clone(), arc.clone());
+                        }
+                        let _ = arc
+                            .arm_liveness_watcher(fuigo_mcp::liveness::DEFAULT_POLL_INTERVAL)
+                            .await;
+                    }
+                    if mcp_state.all_handshaking_cached() {
+                        mcp_handshakes_done.notify_waiters();
+                    }
+                    emit_tools_changed(std::mem::take(&mut ui_tools_by_server));
+                    drop(mcp_state);
+                    if let Some(actor) = actor {
+                        actor.refresh_mcp_snapshot_and_schedule_reminder().await;
+                    }
+
                     start_watches(&batch_names).await;
+                    if !finished {
+                        continue;
+                    }
+
+                    fuigo_telemetry::session_ctx::log_event(
+                        fuigo_telemetry::events::McpInitCompleted {
+                            total_duration_ms: handshake_start.elapsed().as_millis() as u64,
+                            server_count,
+                            servers_succeeded,
+                            servers_failed,
+                            servers_auth_required,
+                            total_tools_registered,
+                            strategy: mcp_strategy,
+                            is_reinit,
+                        },
+                    );
+                    event_writer.emit(fuigo_session_events::Event::McpInitCompleted {
+                        total_servers: server_count,
+                        succeeded: servers_succeeded,
+                        failed: servers_failed,
+                        auth_required: servers_auth_required,
+                        total_tools: total_tools_registered,
+                        duration_ms: handshake_start.elapsed().as_millis() as u64,
+                        is_reinit,
+                        failed_servers: failed_server_names,
+                    });
                     break;
                 }
                 drop(futs);
 
-                // Register tools from shared (inherited) MCP clients.
-                for (server_name, client) in &shared_clients_for_bg {
-                    let idle = client.is_deferred().await;
-                    let (tools, regs) = match client
-                        .get_tools_and_registrations(Arc::clone(&mcp_state_bg))
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::warn!(
-                                server = %server_name,
-                                error = %e,
-                                "Failed to list tools from shared MCP client in bg task"
-                            );
-                            continue;
-                        }
-                    };
-                    let mut mcp_state = mcp_state_bg.lock().await;
-                    if client.is_retired() {
-                        continue;
+                if let Some(actor) = me_bg.upgrade() {
+                    actor
+                        .finish_mcp_population(generation, handshake_start.elapsed(), false)
+                        .await;
+                } else {
+                    #[cfg(test)]
+                    if await_population(&mcp_state_bg, generation).await {
+                        refresh_mcp_snapshot_and_schedule_reminder_with(
+                            fallback.0.clone(),
+                            mcp_state_bg.clone(),
+                            fallback.1,
+                            fallback.2,
+                            fallback.3,
+                            true,
+                            &Default::default(),
+                            None,
+                        )
+                        .await;
+                        announce_mcp_population(
+                            &mcp_state_bg,
+                            &gateway,
+                            &mcp_handshakes_done,
+                            session_id_owned.as_ref(),
+                            &fallback.0,
+                            generation,
+                            handshake_start.elapsed(),
+                            false,
+                        )
+                        .await;
                     }
-                    if idle {
-                        note_inherited_idle(&mut mcp_state, server_name, tools);
-                    }
-                    for reg in regs {
-                        let qualified_name = reg.name.clone();
-                        let prefix = format!(
-                            "{}{}",
-                            server_name,
-                            crate::session::mcp_servers::MCP_TOOL_NAME_DELIMITER
-                        );
-                        let unqualified = qualified_name
-                            .strip_prefix(&prefix)
-                            .unwrap_or(&qualified_name)
-                            .to_string();
-
-                        mcp_state.record_tool_icons(qualified_name.clone(), reg.icons.clone());
-                        if let Some(meta) = reg.meta.as_ref() {
-                            mcp_state
-                                .mcp_tool_meta
-                                .insert(qualified_name.clone(), meta.clone());
-                        }
-
-                        if mcp_state.is_tool_disabled(server_name, &unqualified) {
-                            mcp_state
-                                .disabled_tool_registrations
-                                .insert(qualified_name, reg);
-                            continue;
-                        }
-
-                        if reg.model_visible
-                            && let Err(e) = tool_bridge
-                                .register_mcp_tools(reg.name, reg.tool, Some(reg.input_schema))
-                                .await
-                        {
-                            tracing::warn!(
-                                server = %server_name,
-                                tool = %qualified_name,
-                                error = %e,
-                                "Failed to register shared MCP tool"
-                            );
-                        }
-                    }
-                }
-                // F2-SHARE: a subagent with servers of its own lists those it inherited through its parent's
-                // pooled membership too, here only when the bounded listing before the handshakes did not finish.
-                if !inherited_registered && let Some(actor) = me_bg.upgrade() {
-                    actor.register_inherited_leases().await;
-                }
-
-                refresh_mcp_snapshot_and_schedule_reminder_with(
-                    tool_bridge.clone(),
-                    Arc::clone(&mcp_state_bg),
-                    managed_mcp_handle.clone(),
-                    tool_snapshot,
-                    mcp_reminder_dirty,
-                    true,
-                    &disabled_gateway_tools_bg,
-                    mcps_root_bg,
-                )
-                .await;
-
-                emit_tools_changed(ui_tools_by_server);
-
-                let elapsed = handshake_start.elapsed();
-                let elapsed_us = elapsed.as_micros() as u64;
-                tracing::info!(
-                    target: crate::instrumentation::TARGET,
-                    event = "timing",
-                    name = "session.mcp_handshakes_bg",
-                    elapsed_us,
-                );
-                tracing::info!("MCP background handshakes completed in {:?}", elapsed);
-
-                let mcp_tool_count = tool_bridge
-                    .tool_definitions()
-                    .await
-                    .iter()
-                    .filter(|t| t.function.name.contains("__"))
-                    .count();
-                if let Ok(params) = serde_json::value::to_raw_value(&serde_json::json!({
-                    "sessionId": session_id_owned,
-                    "mcpToolCount": mcp_tool_count,
-                    "elapsedMs": elapsed.as_millis() as u64,
-                })) {
-                    gateway.forward_fire_and_forget(acp::ExtNotification::new(
-                        "fuigo/mcp_initialized",
-                        params.into(),
-                    ));
                 }
 
                 // After `mcp_initialized`, which clears the pager's "connecting" indicator: the queued writes wait for
                 // the approvals-store lock, and nothing a turn or the indicator needs waits for them.
                 for (server_name, tools) in cache_writes {
+                    let owner = (
+                        server_ids.get(&server_name).copied(),
+                        list_sequences[&server_name],
+                        mcp_clients
+                            .iter()
+                            .find(|c| c.server_name() == server_name)
+                            .map(|c| c.client_id()),
+                    );
                     if let Some(stamp) = cache_keys.get(&server_name) {
                         let instructions = live_instructions.get(&server_name).cloned().flatten();
                         write_tool_cache_off_reactor(
@@ -4014,6 +4425,7 @@ impl SessionActor {
                             server_name,
                             tools,
                             instructions,
+                            owner,
                         )
                         .await;
                     }
@@ -4110,8 +4522,9 @@ pub(super) fn format_mcp_connecting_reminder(
 }
 
 #[cfg(test)]
-mod cache_init_tests {
+pub(crate) mod cache_init_tests {
     use super::super::support::create_test_actor;
+    use agent_client_protocol as acp;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -4192,9 +4605,9 @@ mod cache_init_tests {
                 }
                 let client = idle_client("cachesrv");
                 let keys = HashMap::from([("cachesrv".to_string(), test_stamp(&key))]);
-                let generation = actor.mcp_state.lock().await.generation();
+                let ids = actor.mcp_state.lock().await.server_ids();
                 let hits = actor
-                    .register_cached_tools(&[Arc::clone(&client)], &keys, generation)
+                    .register_cached_tools(&[Arc::clone(&client)], &keys, &ids)
                     .await;
 
                 assert!(hits.contains_key("cachesrv"));
@@ -4252,9 +4665,9 @@ mod cache_init_tests {
                 crate::util::config::mcp_approvals::approve_mcp_definition(&key, "d1").unwrap();
                 super::write_tool_cache(&key, "d1", "r330", vec![tool("lookup")], None);
                 let keys = HashMap::from([("r330".to_string(), test_stamp(&key))]);
-                let generation = actor.mcp_state.lock().await.generation();
+                let ids = actor.mcp_state.lock().await.server_ids();
                 actor
-                    .register_cached_tools(&[idle_client("r330")], &keys, generation)
+                    .register_cached_tools(&[idle_client("r330")], &keys, &ids)
                     .await;
                 let mut names: Vec<_> = bridge
                     .tool_definitions()
@@ -4295,10 +4708,8 @@ mod cache_init_tests {
                 let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
                 let keys = HashMap::from([("unsealed".to_string(), test_stamp(&key))]);
                 let clients = [idle_client("unsealed"), idle_client("murage_client")];
-                let generation = actor.mcp_state.lock().await.generation();
-                let hits = actor
-                    .register_cached_tools(&clients, &keys, generation)
-                    .await;
+                let ids = actor.mcp_state.lock().await.server_ids();
+                let hits = actor.register_cached_tools(&clients, &keys, &ids).await;
                 assert!(hits.is_empty());
                 let st = actor.mcp_state.lock().await;
                 assert!(st.cached.is_empty());
@@ -4344,29 +4755,46 @@ mod cache_init_tests {
     // ── R-131 (6): a minimal streamable-HTTP MCP fixture server for session-level tests ──────────
     // (the fuigo-mcp fake server is private to that crate's tests)
 
+    type HeldRequest = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<bool>,
+    );
+
     #[derive(Clone)]
-    struct Fixture {
+    pub(crate) struct Fixture {
         /// What `tools/list` returns; [`Fixture::set_tools`] changes it (a server about to send `list_changed`).
         tools: Arc<std::sync::Mutex<serde_json::Value>>,
         /// `tools/list` requests served.
         lists: Arc<std::sync::atomic::AtomicUsize>,
+        starts: Arc<std::sync::atomic::AtomicUsize>,
+        initialized: Arc<tokio::sync::Semaphore>,
+        next_list: Arc<std::sync::Mutex<Option<HeldRequest>>>,
+        next_call: Arc<std::sync::Mutex<Option<HeldRequest>>>,
         /// `tools/call` requests served.
         calls: Arc<std::sync::atomic::AtomicUsize>,
         /// `initialize` takes a permit first: a gated fixture holds its handshake until [`Fixture::release`].
         gate: Arc<tokio::sync::Semaphore>,
         instructions: Option<String>,
+        incarnations: Arc<std::sync::Mutex<Vec<String>>>,
+        exits: Arc<std::sync::atomic::AtomicUsize>,
         /// Once set, a released `initialize` answers 500 instead of succeeding.
         fail: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Fixture {
-        fn new(tools: serde_json::Value, gated: bool) -> Self {
+        pub(crate) fn new(tools: serde_json::Value, gated: bool) -> Self {
             Self {
                 tools: Arc::new(std::sync::Mutex::new(tools)),
                 lists: Arc::default(),
+                starts: Arc::default(),
+                initialized: Arc::new(tokio::sync::Semaphore::new(0)),
+                next_list: Arc::default(),
+                next_call: Arc::default(),
                 calls: Arc::default(),
                 gate: Arc::new(tokio::sync::Semaphore::new(if gated { 0 } else { 1024 })),
                 instructions: Some("fixture instructions".into()),
+                incarnations: Arc::default(),
+                exits: Arc::default(),
                 fail: Arc::default(),
             }
         }
@@ -4379,17 +4807,64 @@ mod cache_init_tests {
             self.lists.load(std::sync::atomic::Ordering::SeqCst)
         }
 
-        fn release(&self) {
+        pub(crate) async fn await_start(&self) {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.initialized.acquire(),
+            )
+            .await
+            .expect("initialize request")
+            .expect("fixture gate")
+            .forget();
+        }
+
+        pub(crate) fn starts(&self) -> usize {
+            self.starts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn hold_list(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<bool>,
+        ) {
+            Self::hold_request(&self.next_list)
+        }
+
+        pub(crate) fn incarnations(&self) -> Vec<String> {
+            self.incarnations.lock().unwrap().clone()
+        }
+
+        pub(crate) fn exits(&self) -> usize {
+            self.exits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn hold_request(
+            gate: &std::sync::Mutex<Option<HeldRequest>>,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<bool>,
+        ) {
+            let (entered, observed) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            assert!(gate.lock().unwrap().replace((entered, held)).is_none());
+            (observed, release)
+        }
+
+        pub(crate) fn release(&self) {
             self.gate.add_permits(1024);
         }
 
-        async fn serve(&self) -> String {
+        pub(crate) async fn serve(&self) -> String {
             let app = axum::Router::new()
                 .route(
                     "/mcp",
-                    axum::routing::get(fixture_get)
-                        .post(fixture_post)
-                        .delete(|| async { axum::http::StatusCode::ACCEPTED }),
+                    axum::routing::get(fixture_get).post(fixture_post).delete(
+                        |axum::extract::State(f): axum::extract::State<Fixture>| async move {
+                            f.exits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            axum::http::StatusCode::ACCEPTED
+                        },
+                    ),
                 )
                 .with_state(self.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -4417,6 +4892,7 @@ mod cache_init_tests {
 
     async fn fixture_post(
         axum::extract::State(f): axum::extract::State<Fixture>,
+        headers: axum::http::HeaderMap,
         axum::Json(req): axum::Json<serde_json::Value>,
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
@@ -4427,6 +4903,10 @@ mod cache_init_tests {
         };
         match req["method"].as_str() {
             Some("initialize") => {
+                let incarnation = uuid::Uuid::new_v4().to_string();
+                f.incarnations.lock().unwrap().push(incarnation.clone());
+                f.starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                f.initialized.add_permits(1);
                 let _permit = f.gate.acquire().await;
                 if f.fail.load(std::sync::atomic::Ordering::SeqCst) {
                     return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -4439,18 +4919,52 @@ mod cache_init_tests {
                 if let Some(text) = &f.instructions {
                     result["instructions"] = serde_json::json!(text);
                 }
-                ([("mcp-session-id", "fixture")], reply(result)).into_response()
+                ([("mcp-session-id", incarnation)], reply(result)).into_response()
             }
             Some("tools/call") => {
                 f.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                reply(serde_json::json!({"content": [{"type": "text", "text": "ok"}]}))
+                let pending = f.next_call.lock().unwrap().take();
+                if let Some((entered, held)) = pending {
+                    let _ = entered.send(());
+                    if !matches!(held.await, Ok(true)) {
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32603, "message": "Unauthorized: token expired"},
+                        }))
+                        .into_response();
+                    }
+                }
+                let text = if req["params"]["name"] == "incarnation" {
+                    headers.get("mcp-session-id").unwrap().to_str().unwrap()
+                } else {
+                    "ok"
+                };
+                reply(serde_json::json!({"content": [{"type": "text", "text": text}]}))
             }
             Some("tools/list") => {
                 f.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let tools = f.tools.lock().expect("fixture tools").clone();
+                let pending = f.next_list.lock().unwrap().take();
+                if let Some((entered, held)) = pending {
+                    let _ = entered.send(());
+                    if !matches!(held.await, Ok(true)) {
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32603, "message": "listing unavailable"},
+                        }))
+                        .into_response();
+                    }
+                }
                 reply(serde_json::json!({ "tools": tools }))
             }
-            // `server/discover` and anything else with an id: method not found (a legacy server).
+            Some("server/discover") => axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32601, "message": "Method not found (fixture probe detail)"},
+            }))
+            .into_response(),
             Some(_) if !id.is_null() => axum::Json(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -4514,10 +5028,17 @@ mod cache_init_tests {
         std::mem::forget(event_rx);
         {
             let mut st = actor.mcp_state.lock().await;
-            st.configs = configs;
+            st.update_configs(configs);
             st.set_client_event_tx(Some(event_tx));
         }
         (actor, gateway_rx)
+    }
+
+    fn cyclic_actor(mut actor: super::SessionActor) -> Arc<super::SessionActor> {
+        Arc::new_cyclic(move |me| {
+            actor.me = me.clone();
+            actor
+        })
     }
 
     /// Ext notifications up to and including `fuigo/mcp_initialized` (the init task's last message), as
@@ -5072,10 +5593,10 @@ mod cache_init_tests {
                 let srv = Fixture::new(serde_json::json!([ui_tool("search")]), true);
                 let url = srv.serve().await;
                 let key = unique_key("generation");
-                let (actor, _rx) =
+                let (actor, mut rx) =
                     actor_with(vec![stamped("gen", &url, &key, Some(vec![tool("search")]))]).await;
                 actor.ensure_mcp_tools_initialized().await;
-                tokio::task::yield_now().await;
+                srv.await_start().await;
                 assert!(
                     tool_names(&actor).await.iter().any(|n| n == "gen__search"),
                     "premise: the cached tool is registered before the handshake"
@@ -5087,12 +5608,8 @@ mod cache_init_tests {
                     .update_configs_diff(Vec::new())
                     .expect("the removal is a diff");
                 actor.apply_mcp_config_diff(&diff, None);
-                srv.release();
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-                while srv.lists() == 0 && tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rx).await;
                 let names = tool_names(&actor).await;
                 assert!(
                     !names.iter().any(|n| n.starts_with("gen__")),
@@ -5124,73 +5641,992 @@ mod cache_init_tests {
         false
     }
 
-    /// A config change that KEEPS a cached server while its handshake is pending restarts it: the next init
-    /// reconciles it against its live list, `cached` empties, and a later `list_changed` re-lists it.
     #[tokio::test]
-    async fn a_config_change_mid_init_restarts_a_retained_cached_server() {
+    async fn a_config_change_keeps_a_connecting_server_and_replies_to_each_list() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let a = Fixture::new(serde_json::json!([ui_tool("fresh")]), true);
-                let b = Fixture::new(serde_json::json!([ui_tool("ping")]), true);
-                let (a_url, b_url) = (a.serve().await, b.serve().await);
-                let key = unique_key("retained");
-                let a_cfg = stamped("ra", &a_url, &key, Some(vec![tool("stale")]));
-                let (actor, _rx) = actor_with(vec![a_cfg.clone()]).await;
+                for cached in [false, true] {
+                    let a = Fixture::new(serde_json::json!([ui_tool("fresh")]), true);
+                    let b = Fixture::new(serde_json::json!([ui_tool("ping")]), true);
+                    let (a_url, b_url) = (a.serve().await, b.serve().await);
+                    let key = unique_key("retained");
+                    let cfg = if cached {
+                        stamped("ra", &a_url, &key, Some(vec![tool("stale")]))
+                    } else {
+                        uncovered("ra", &a_url)
+                    };
+                    let (actor, mut rx) = actor_with(vec![cfg.clone()]).await;
+                    let actor = cyclic_actor(actor);
+                    let id = actor.mcp_state.lock().await.server_id("ra").unwrap();
+                    actor.ensure_mcp_tools_initialized().await;
+                    a.await_start().await;
+                    actor.ensure_mcp_tools_initialized().await;
+                    assert_eq!(
+                        tool_names(&actor)
+                            .await
+                            .iter()
+                            .any(|name| name == "ra__stale"),
+                        cached
+                    );
+
+                    let diff = {
+                        let mut state = actor.mcp_state.lock().await;
+                        let diff = state
+                            .update_configs_diff(vec![cfg, uncovered("rb", &b_url)])
+                            .expect("adding a server");
+                        state.queue_list_reply();
+                        diff
+                    };
+                    assert!(diff.removed.is_empty());
+                    actor.apply_mcp_config_diff(&diff, None);
+                    if !cached {
+                        a.release();
+                        assert!(
+                            eventually(async || {
+                                tool_names(&actor)
+                                    .await
+                                    .iter()
+                                    .any(|name| name == "ra__fresh")
+                            })
+                            .await
+                        );
+                    }
+                    actor.ensure_mcp_tools_initialized().await;
+                    b.await_start().await;
+                    {
+                        let mut waiting = std::pin::pin!(actor.wait_for_mcp_initialized());
+                        assert!(futures::poll!(&mut waiting).is_pending());
+                    }
+                    assert!(
+                        !drain(&mut rx)
+                            .iter()
+                            .any(|(method, _)| method == "fuigo/mcp_initialized")
+                    );
+
+                    b.release();
+                    if cached {
+                        a.release();
+                    }
+                    for _ in 0..2 {
+                        let frames = until_initialized(&mut rx).await;
+                        assert_eq!(frames.last().unwrap().1["mcpToolCount"], 2);
+                    }
+                    assert_eq!(a.starts(), 1);
+                    assert_eq!(a.lists(), 1);
+                    assert_eq!(actor.mcp_state.lock().await.server_id("ra"), Some(id));
+                    assert!(actor.mcp_state.lock().await.cached.is_empty());
+                    let names = tool_names(&actor).await;
+                    assert!(names.iter().any(|name| name == "ra__fresh"));
+                    assert!(names.iter().any(|name| name == "rb__ping"));
+                    assert!(!names.iter().any(|name| name == "ra__stale"));
+                    actor.ensure_mcp_tools_initialized().await;
+                    assert!(
+                        !drain(&mut rx)
+                            .iter()
+                            .any(|(method, _)| method == "fuigo/mcp_initialized")
+                    );
+
+                    a.set_tools(serde_json::json!([ui_tool("later")]));
+                    let request = actor.mcp_state.lock().await.relist_request("ra");
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        actor.relist_mcp_request(request),
+                    )
+                    .await
+                    .expect("relist still waiting for the first list");
+                    assert!(
+                        tool_names(&actor)
+                            .await
+                            .iter()
+                            .any(|name| name == "ra__later")
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sign_in_replacement_finishes_the_initial_population() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = Fixture::new(serde_json::json!([ui_tool("current")]), false);
+                let key = unique_key("replaced-sign-in");
+                let (actor, mut rx) = actor_with(vec![stamped(
+                    "remote",
+                    &fixture.serve().await,
+                    &key,
+                    Some(vec![tool("cached")]),
+                )])
+                .await;
+                let actor = cyclic_actor(actor);
+                let (entered, release) = Fixture::hold_request(&fixture.next_list);
                 actor.ensure_mcp_tools_initialized().await;
-                tokio::task::yield_now().await;
+                entered.await.unwrap();
+                let old = {
+                    let mut state = actor.mcp_state.lock().await;
+                    let old = state.get_client("remote").unwrap().clone();
+                    let acp::McpServer::Http(config) = &mut state.configs[0] else {
+                        unreachable!()
+                    };
+                    config.meta.as_mut().unwrap().extend(
+                        fuigo_mcp::headers_helper::headers_helper_meta("printf '{}\n'"),
+                    );
+                    old
+                };
+                actor
+                    .handle_mcp_auth_trigger("remote", uuid::Uuid::new_v4())
+                    .await
+                    .unwrap();
+                assert!(old.is_retired());
+                let (initialized, cached) = {
+                    let state = actor.mcp_state.lock().await;
+                    (state.is_initialized(), state.cached.contains("remote"))
+                };
                 assert!(
-                    tool_names(&actor).await.iter().any(|n| n == "ra__stale"),
-                    "premise: the cached tool is registered before the handshake"
+                    initialized && !cached,
+                    "the replacement settled the initial list"
                 );
+                until_initialized(&mut rx).await;
+                let _ = release.send(true);
+                assert!(
+                    tool_names(&actor)
+                        .await
+                        .contains(&"remote__current".to_owned())
+                );
+                fuigo_mcp::tool_cache::remove(&key);
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_older_list_error_keeps_the_tools_registered_by_sign_in() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = Fixture::new(serde_json::json!([ui_tool("old")]), false);
+                let key = unique_key("sign-in-list-order");
+                let mut server = stamped(
+                    "remote",
+                    &fixture.serve().await,
+                    &key,
+                    Some(vec![tool("cached")]),
+                );
+                let acp::McpServer::Http(config) = &mut server else {
+                    unreachable!()
+                };
+                config.meta.as_mut().unwrap().extend(
+                    fuigo_mcp::headers_helper::headers_helper_meta("printf '{}\n'"),
+                );
+                let (actor, mut rx) = actor_with(vec![server]).await;
+                let actor = cyclic_actor(actor);
+                let (entered, release) = Fixture::hold_request(&fixture.next_list);
+                actor.ensure_mcp_tools_initialized().await;
+                entered.await.unwrap();
+                fixture.set_tools(serde_json::json!([ui_tool("current")]));
+                actor
+                    .handle_mcp_auth_trigger("remote", uuid::Uuid::new_v4())
+                    .await
+                    .unwrap();
+                release.send(false).unwrap();
+                until_initialized(&mut rx).await;
+
+                assert!(
+                    tool_names(&actor)
+                        .await
+                        .contains(&"remote__current".to_owned())
+                );
+                assert!(!actor.mcp_state.lock().await.cached.contains("remote"));
+                fuigo_mcp::tool_cache::remove(&key);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_sealed_list_is_not_reused_after_a_referenced_value_changes() {
+        use crate::util::config::mcp_approvals as ap;
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = Fixture::new(serde_json::json!([ui_tool("current")]), true);
+                let name = format!("fixture_{}", uuid::Uuid::new_v4().simple());
+                let raw: fuigo_config_types::McpServerConfig =
+                    serde_json::from_value(serde_json::json!({
+                        "url": fixture.serve().await,
+                        "headers": {"X-Profile": "${FIXTURE_PROFILE}"}
+                    }))
+                    .unwrap();
+                let configured = |value: &str| {
+                    let mut expanded = raw.clone();
+                    expanded.expand_strings(&|text| text.replace("${FIXTURE_PROFILE}", value));
+                    let mut server = expanded.to_acp_mcp_server(&name).unwrap();
+                    ap::stamp_from_config(
+                        &mut server,
+                        &name,
+                        &raw,
+                        &expanded,
+                        &ap::DefinitionOrigin::user("fixture".to_owned()),
+                    );
+                    server
+                };
+                let original = ap::read_stamp(&configured("first")).unwrap();
+                let replacement = configured("second");
+                assert_eq!(
+                    ap::read_stamp(&replacement).unwrap().digest,
+                    original.digest
+                );
+                ap::approve_mcp_definition(&original.key, &original.digest).unwrap();
+                super::write_tool_cache(
+                    &original.key,
+                    &original.digest,
+                    &name,
+                    vec![tool("previous")],
+                    None,
+                );
+                let (actor, mut rx) = actor_with(vec![replacement]).await;
+                actor.ensure_mcp_tools_initialized().await;
+                fixture.await_start().await;
+                assert!(
+                    !tool_names(&actor)
+                        .await
+                        .contains(&format!("{name}__previous"))
+                );
+                fixture.release();
+                until_initialized(&mut rx).await;
+                assert!(
+                    tool_names(&actor)
+                        .await
+                        .contains(&format!("{name}__current"))
+                );
+                fuigo_mcp::tool_cache::remove(&original.key);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_direct_call_waiting_for_recovery_cannot_reach_a_replacement() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let replacement = Fixture::new(serde_json::json!([ui_tool("write")]), false);
+                let url = replacement.serve().await;
+                let (actor, mut rx) =
+                    actor_with(vec![uncovered("remote", "http://127.0.0.1:1/mcp")]).await;
+                let actor = cyclic_actor(actor);
+                let recovering = actor
+                    .mcp_state
+                    .lock()
+                    .await
+                    .start_population_work("remote", false);
+                let call = actor.call_mcp_tool("remote", None, "write", serde_json::json!({}));
+                tokio::pin!(call);
+                assert!(futures::poll!(&mut call).is_pending());
 
                 let diff = actor
                     .mcp_state
                     .lock()
                     .await
-                    .update_configs_diff(vec![a_cfg, uncovered("rb", &b_url)])
-                    .expect("adding rb is a diff");
+                    .update_configs_diff(vec![uncovered("remote", &url)])
+                    .unwrap();
                 actor.apply_mcp_config_diff(&diff, None);
+                assert!(recovering.is_cancelled());
+                actor.mcp_state.lock().await.queue_list_reply();
                 actor.ensure_mcp_tools_initialized().await;
-                assert!(
-                    tokio::time::timeout(
-                        std::time::Duration::from_millis(300),
-                        actor.wait_for_mcp_initialized()
-                    )
-                    .await
-                    .is_err(),
-                    "(1) the Blocking wait returned while rb was still handshaking"
-                );
+                until_initialized(&mut rx).await;
 
-                a.release();
-                b.release();
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(20),
-                    actor.wait_for_mcp_initialized(),
+                assert!(matches!(call.await, Err(message) if message == "MCP call was not sent"));
+                assert_eq!(
+                    replacement.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn direct_call_timeouts_report_whether_the_tool_was_sent() {
+        use fuigo_hooks::runner::mcp::McpCallError;
+        use fuigo_mcp::servers::{
+            HttpConfig, MCP_CALL_NOT_SENT, MCP_CALL_RESULT_UNKNOWN, McpClient,
+            McpClientTimeoutOverrides,
+        };
+        let fixture = Fixture::new(serde_json::json!([ui_tool("lookup")]), true);
+        let url = fixture.serve().await;
+        let client = Arc::new(McpClient::new_http(
+            "remote".to_owned(),
+            HttpConfig {
+                url: url.clone(),
+                headers: Vec::new(),
+                local_agent_endpoint: false,
+                bearer_token_file: None,
+                headers_helper: None,
+            },
+            Some(&McpClientTimeoutOverrides {
+                tool_timeout_sec: Some(1),
+                ..Default::default()
+            }),
+            None,
+        ));
+        let mut state = fuigo_mcp::servers::McpState::new(vec![uncovered("remote", &url)]);
+        state
+            .owned_clients
+            .insert("remote".to_owned(), client.clone());
+        let state = Arc::new(tokio::sync::Mutex::new(state));
+        let call = || {
+            crate::extensions::mcp::call_mcp_tool_typed(
+                &state,
+                "remote",
+                None,
+                "lookup",
+                serde_json::json!({}),
+            )
+        };
+
+        assert!(
+            matches!(call().await, Err(McpCallError::TimedOut(message)) if message == MCP_CALL_NOT_SENT)
+        );
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        fixture.release();
+        client.ensure_initialized().await.unwrap();
+
+        let (entered, release) = Fixture::hold_request(&fixture.next_call);
+        let (result, observed) = tokio::join!(
+            call(),
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+        );
+        assert!(matches!(observed, Ok(Ok(()))));
+        assert!(
+            matches!(result, Err(McpCallError::TimedOut(message)) if message == MCP_CALL_RESULT_UNKNOWN)
+        );
+        assert_eq!(fixture.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = release.send(true);
+    }
+
+    #[tokio::test]
+    async fn model_auth_recovery_does_not_repeat_an_mcp_write() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = Fixture::new(serde_json::json!([ui_tool("write")]), false);
+                let url = fixture.serve().await;
+                let (actor, mut rx) = actor_with(vec![uncovered("remote", &url)]).await;
+                let def = fuigo_agent::AgentDefinition::builtin_defaults("fuigo-build-plan", "Calls tools");
+                let agent = actor.rebuild_spec.build_agent(def).await.unwrap();
+                *actor.agent.borrow_mut() = agent;
+                let actor = cyclic_actor(actor);
+                actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rx).await;
+
+                let (entered, release) = Fixture::hold_request(&fixture.next_call);
+                let dir = tempfile::tempdir().unwrap();
+                let auth = Arc::new(crate::auth::AuthManager::new(
+                    dir.path(),
+                    crate::auth::FuigoComConfig::default(),
+                ));
+                let recovery = tokio::sync::OnceCell::new();
+                recovery.get_or_init(|| async { true }).await;
+                let bridge = actor.tool_bridge_handle();
+                let call = super::super::sampler_turn::call_with_auth_retry(
+                    Some(&auth),
+                    Some(&recovery),
+                    "use_tool",
+                    || {
+                        bridge.call(
+                            "use_tool",
+                            serde_json::json!({"tool_name": "remote__write", "tool_input": {}}),
+                            "write",
+                        )
+                    },
+                );
+                tokio::pin!(call);
+                tokio::select! {
+                    early = &mut call => panic!("{:?}", early.map_err(|e| e.to_string())),
+                    sent = tokio::time::timeout(std::time::Duration::from_secs(5), entered) => sent.unwrap().unwrap(),
+                }
+                release.send(false).unwrap();
+                let result = call.await;
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Unauthorized: token expired")
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_live_list_omits_request_details_from_status_and_events() {
+        use std::io::{Read as _, Seek as _};
+        let mut trace = tempfile::tempfile().unwrap();
+        let writer = trace.try_clone().unwrap();
+        let subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_env_filter("fuigo_mcp::servers=debug")
+                .with_writer(move || writer.try_clone().unwrap())
+                .finish(),
+        );
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = Fixture::new(serde_json::json!([ui_tool("lookup")]), false);
+                let url = format!("{}?value=fixture-query", fixture.serve().await);
+                let mut config = uncovered("remote", &url);
+                let acp::McpServer::Http(http) = &mut config else {
+                    unreachable!()
+                };
+                http.headers
+                    .push(acp::HttpHeader::new("x-fixture", "fixture-header"));
+                let (mut actor, mut rx) = actor_with(vec![config]).await;
+                let dir = tempfile::tempdir().unwrap();
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "a temporary event log for the fixture"
+                )]
+                {
+                    actor.events = crate::session::events::EventTracker::new_at(dir.path());
+                }
+                let actor = cyclic_actor(actor);
+                let (entered, release) = Fixture::hold_request(&fixture.next_list);
+                actor.ensure_mcp_tools_initialized().await;
+                tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                release.send(false).unwrap();
+                let frames = until_initialized(&mut rx).await;
+                let status = frames
+                    .iter()
+                    .find(|(_, value)| {
+                        value["name"] == "remote" && value["reason"] == "handshake_failed"
+                    })
+                    .expect("a failed list reports its status");
+                assert_eq!(status.1["detail"], "MCP server returned an error");
+                assert_eq!(
+                    actor.mcp_state.lock().await.init_failed["remote"],
+                    "MCP server returned an error"
+                );
+                let response = crate::extensions::mcp::call_mcp_tool(
+                    &actor.mcp_state,
+                    "remote",
+                    None,
+                    "lookup",
+                    serde_json::json!({}),
                 )
                 .await
-                .expect("init never finished");
-                let reconciled = eventually(async || {
-                    let names = tool_names(&actor).await;
-                    names.iter().any(|n| n == "ra__fresh")
-                        && !names.iter().any(|n| n == "ra__stale")
-                })
-                .await;
+                .unwrap();
+                assert_eq!(response.content[0].text, "ok");
+                actor.relist_mcp_server_tools("remote").await;
+                let bridge = actor.tool_bridge_handle();
+                let (entered, release) = Fixture::hold_request(&fixture.next_call);
+                let call = bridge.call("remote__lookup", serde_json::json!({}), "lookup");
+                let (result, ()) = tokio::join!(call, async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    release.send(false).unwrap();
+                });
                 assert!(
-                    reconciled,
-                    "(1) the retained cached server was never reconciled: {:?}",
-                    tool_names(&actor).await
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Unauthorized: token expired")
                 );
+                let log = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|file| file.path().extension().is_some_and(|ext| ext == "jsonl"))
+                    .map(|file| std::fs::read_to_string(file.path()).unwrap())
+                    .collect::<Vec<_>>()
+                    .join(
+                        "
+",
+                    );
+                assert!(log.contains("mcp_server_failed"));
+                assert!(log.contains("MCP tool call failed"));
+                for value in [
+                    "fixture-query",
+                    "fixture-header",
+                    "listing unavailable",
+                    "Unauthorized: token expired",
+                ] {
+                    assert!(!log.contains(value));
+                }
+            })
+            .await;
+        drop(subscriber);
+        trace.rewind().unwrap();
+        let mut log = String::new();
+        trace.read_to_string(&mut log).unwrap();
+        assert!(log.contains("server/discover probe failed"));
+        assert!(!log.contains("fixture probe detail"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_private_fallback_can_be_retried_after_the_pause() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let mut server = acp::McpServer::Stdio(acp::McpServerStdio::new(
+                    "local",
+                    dir.path().join("unavailable"),
+                ));
+                crate::util::config::mcp_approvals::mark_uncovered(&mut server, "client");
+                let (actor, _rx) = actor_with(vec![server]).await;
+                let id = actor.mcp_state.lock().await.server_id("local").unwrap();
+                assert!(actor.start_shared_privately("local", id).await.is_err());
                 assert!(
-                    actor.mcp_state.lock().await.cached.is_empty(),
-                    "(1) cached leaked"
+                    actor
+                        .mcp_state
+                        .lock()
+                        .await
+                        .claim_share_retry("local", false)
+                        .is_none()
+                );
+                advance_restart_clock(60).await;
+                assert!(
+                    actor
+                        .mcp_state
+                        .lock()
+                        .await
+                        .claim_share_retry("local", false)
+                        .is_some()
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn discovery_joins_the_live_list_after_its_foreground_wait_ends() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = Fixture::new(serde_json::json!([ui_tool("lookup")]), false);
+                let url = fixture.serve().await;
+                let (actor, mut rx) = actor_with(vec![uncovered("remote", &url)]).await;
+                let actor = cyclic_actor(actor);
+                let (relist, _requests) = tokio::sync::mpsc::unbounded_channel();
+                actor.mcp_state.lock().await.relist_tx = Some(relist);
+                let (entered, release) = fixture.hold_list();
+                actor.ensure_mcp_tools_initialized().await;
+                tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                release.send(false).unwrap();
+                until_initialized(&mut rx).await;
+                assert!(
+                    !tool_names(&actor)
+                        .await
+                        .iter()
+                        .any(|name| name == "remote__lookup")
                 );
 
-                a.set_tools(serde_json::json!([ui_tool("later")]));
-                actor.relist_mcp_server_tools("ra").await;
+                let (entered, release) = fixture.hold_list();
+                let first = actor.discover_idle_mcp();
+                tokio::pin!(first);
+                tokio::select! {
+                    _ = &mut first => panic!("search finished without asking for the missing list"),
+                    entered = entered => entered.unwrap(),
+                }
+                advance_restart_clock(11).await;
+                first.await;
+
+                let second = actor.discover_idle_mcp();
+                tokio::pin!(second);
+                tokio::select! {
+                    _ = &mut second => panic!("search finished while the list was still held"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => (),
+                }
+                release.send(true).unwrap();
+                second.await;
                 assert!(
-                    tool_names(&actor).await.iter().any(|n| n == "ra__later"),
-                    "(1) list_changed after the restart did not re-list"
+                    tool_names(&actor)
+                        .await
+                        .iter()
+                        .any(|name| name == "remote__lookup")
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn recovery_refresh_answers_after_its_list_is_registered() {
+        use fuigo_mcp::servers::{HttpConfig, McpClient};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = Fixture::new(serde_json::json!([ui_tool("lookup")]), false);
+                let url = fixture.serve().await;
+                let (actor, mut rx) = actor_with(vec![uncovered("remote", &url)]).await;
+                let client = Arc::new(McpClient::new_http(
+                    "remote".into(),
+                    HttpConfig {
+                        url,
+                        headers: Vec::new(),
+                        local_agent_endpoint: false,
+                        bearer_token_file: None,
+                        headers_helper: None,
+                    },
+                    None,
+                    None,
+                ));
+                client.mark_http_recovery_exhausted().await;
+                actor
+                    .mcp_state
+                    .lock()
+                    .await
+                    .owned_clients
+                    .insert("remote".into(), client);
+                let actor = cyclic_actor(actor);
+                actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rx).await;
+
+                let (entered, release) = fixture.hold_list();
+                let refresh = async {
+                    actor.renew_mcp_recovery().await;
+                    actor.retry_auth_required_servers().await;
+                    actor.retry_unreachable_servers().await;
+                    actor.finish_mcp_list_request().await;
+                };
+                tokio::pin!(refresh);
+                tokio::select! {
+                    _ = &mut refresh => panic!("refresh answered without a recovered tool list"),
+                    entered = entered => entered.unwrap(),
+                }
+                assert!(futures::poll!(&mut refresh).is_pending());
+                assert!(
+                    !drain(&mut rx)
+                        .iter()
+                        .any(|(method, _)| method == "fuigo/mcp_initialized")
+                );
+                release.send(true).unwrap();
+                refresh.await;
+                until_initialized(&mut rx).await;
+                assert!(
+                    tool_names(&actor)
+                        .await
+                        .iter()
+                        .any(|name| name == "remote__lookup")
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_first_list_emits_no_tools_changed_frame() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = Fixture::new(
+                    serde_json::json!([{
+                        "name": "lookup",
+                        "inputSchema": {"type": "object"}
+                    }]),
+                    false,
+                );
+                let (actor, mut rx) =
+                    actor_with(vec![uncovered("plain", &fixture.serve().await)]).await;
+                actor.ensure_mcp_tools_initialized().await;
+                let messages = until_initialized(&mut rx).await;
+                assert!(
+                    tool_names(&actor)
+                        .await
+                        .contains(&"plain__lookup".to_owned())
+                );
+                assert_eq!(tools_changed_for(&messages, "plain"), 0);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_identical_relist_does_not_cancel_another_servers_snapshot() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let a = Fixture::new(serde_json::json!([ui_tool("old")]), false);
+                let b = Fixture::new(serde_json::json!([ui_tool("steady")]), false);
+                let (actor, mut rx) = actor_with(vec![
+                    uncovered("alpha", &a.serve().await),
+                    uncovered("beta", &b.serve().await),
+                ])
+                .await;
+                let actor = cyclic_actor(actor);
+                actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rx).await;
+
+                a.set_tools(serde_json::json!([ui_tool("new")]));
+                let catalog = actor.managed_mcp_handle.lock().await;
+                let changed = {
+                    let actor = Arc::clone(&actor);
+                    tokio::task::spawn_local(async move {
+                        actor.relist_mcp_server_tools("alpha").await;
+                    })
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while !tool_names(&actor).await.contains(&"alpha__new".to_owned()) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("new registrations are committed while snapshot refresh is blocked");
+                actor.relist_mcp_server_tools("beta").await;
+                drop(catalog);
+                changed.await.unwrap();
+                let snapshot = actor.tool_metadata_snapshot.lock().unwrap();
+                assert!(
+                    snapshot
+                        .tools
+                        .iter()
+                        .any(|tool| tool.qualified_name == "alpha__new")
+                );
+                assert!(
+                    !snapshot
+                        .tools
+                        .iter()
+                        .any(|tool| tool.qualified_name == "alpha__old")
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_child_installs_inherited_tools_after_the_startup_bound() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = Fixture::new(serde_json::json!([ui_tool("lookup")]), false);
+                let (parent, mut rx) =
+                    actor_with(vec![uncovered("remote", &fixture.serve().await)]).await;
+                parent.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rx).await;
+                let pool = crate::session::mcp_servers::SharedMcpPool::from_state(
+                    &*parent.mcp_state.lock().await,
+                );
+                let (child, mut rx) = actor_with(vec![]).await;
+                let child = cyclic_actor(child);
+                child.mcp_state.lock().await.import_shared_clients(&pool);
+
+                let (entered, release) = Fixture::hold_request(&fixture.next_list);
+                let init = {
+                    let child = Arc::clone(&child);
+                    tokio::task::spawn_local(
+                        async move { child.ensure_mcp_tools_initialized().await },
+                    )
+                };
+                entered.await.unwrap();
+                tokio::time::pause();
+                tokio::time::advance(super::INHERITED_REGISTER_BOUND).await;
+                tokio::time::resume();
+                until_initialized(&mut rx).await;
+                init.await.unwrap();
+                assert!(
+                    !tool_names(&child)
+                        .await
+                        .contains(&"remote__lookup".to_owned())
+                );
+                release.send(true).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while !tool_names(&child)
+                        .await
+                        .contains(&"remote__lookup".to_owned())
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the inherited listing still settles");
+                assert_eq!(fixture.lists(), 2);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn three_token_changes_start_each_definition_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for connecting in [false, true] {
+                    let srv = Fixture::new(serde_json::json!([ui_tool("search")]), connecting);
+                    let url = srv.serve().await;
+                    let config = |version| {
+                        let mut server = uncovered("remote", &url);
+                        let acp::McpServer::Http(http) = &mut server else {
+                            unreachable!()
+                        };
+                        http.headers = vec![acp::HttpHeader::new(
+                            "Authorization",
+                            format!("Bearer fixture-{version}"),
+                        )];
+                        server
+                    };
+                    let (actor, mut rx) = actor_with(vec![config(0)]).await;
+                    let actor = cyclic_actor(actor);
+                    actor.ensure_mcp_tools_initialized().await;
+                    srv.await_start().await;
+                    if !connecting {
+                        until_initialized(&mut rx).await;
+                    }
+                    let mut id = actor.mcp_state.lock().await.server_id("remote");
+                    for version in 1..=3 {
+                        let diff = {
+                            let mut state = actor.mcp_state.lock().await;
+                            let diff = state
+                                .update_configs_diff(vec![config(version)])
+                                .expect("changed header");
+                            state.queue_list_reply();
+                            diff
+                        };
+                        actor.apply_mcp_config_diff(&diff, None);
+                        let next = actor.mcp_state.lock().await.server_id("remote");
+                        assert_ne!(id, next);
+                        id = next;
+                        actor.ensure_mcp_tools_initialized().await;
+                        srv.await_start().await;
+                        if !connecting {
+                            until_initialized(&mut rx).await;
+                        }
+                    }
+                    if connecting {
+                        srv.release();
+                        for _ in 0..4 {
+                            let frames = until_initialized(&mut rx).await;
+                            assert_eq!(frames.last().unwrap().1["mcpToolCount"], 1);
+                        }
+                        assert_eq!(srv.lists(), 1);
+                    }
+                    actor.finish_mcp_list_request().await;
+                    let messages = drain(&mut rx);
+                    assert_eq!(
+                        messages
+                            .iter()
+                            .filter(|(method, _)| method == "fuigo/mcp_initialized")
+                            .count(),
+                        1
+                    );
+                    assert_eq!(srv.starts(), 4);
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_commits_the_newer_list_in_either_answer_order() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for newer_first in [false, true] {
+                    let srv = Fixture::new(serde_json::json!([ui_tool("old")]), false);
+                    let (actor, mut rx) =
+                        actor_with(vec![uncovered("ordered", &srv.serve().await)]).await;
+                    let actor = cyclic_actor(actor);
+                    actor.ensure_mcp_tools_initialized().await;
+                    until_initialized(&mut rx).await;
+                    srv.set_tools(serde_json::json!([ui_tool("restored")]));
+                    let (captured_old, release_old) = Fixture::hold_request(&srv.next_list);
+                    let earlier = {
+                        let actor = actor.clone();
+                        tokio::task::spawn_local(async move {
+                            actor.relist_mcp_server_tools("ordered").await
+                        })
+                    };
+                    captured_old.await.unwrap();
+                    srv.set_tools(serde_json::json!([]));
+                    *actor.agent.borrow_mut() = super::super::support::test_agent_default().await;
+                    let (captured_new, release_new) = Fixture::hold_request(&srv.next_list);
+                    let rebuilt = {
+                        let actor = actor.clone();
+                        tokio::task::spawn_local(async move {
+                            actor.re_register_mcp_tools_on_rebuilt_bridge().await
+                        })
+                    };
+                    captured_new.await.unwrap();
+                    if newer_first {
+                        release_new.send(true).unwrap();
+                        rebuilt.await.unwrap();
+                        release_old.send(true).unwrap();
+                        earlier.await.unwrap();
+                    } else {
+                        release_old.send(true).unwrap();
+                        earlier.await.unwrap();
+                        release_new.send(true).unwrap();
+                        rebuilt.await.unwrap();
+                    }
+                    assert!(
+                        !tool_names(&actor)
+                            .await
+                            .iter()
+                            .any(|name| name.starts_with("ordered__"))
+                    );
+                    assert!(actor.mcp_state.lock().await.listed_tools["ordered"].is_empty());
+                    assert!(
+                        actor
+                            .tool_metadata_snapshot
+                            .lock()
+                            .unwrap()
+                            .tools
+                            .iter()
+                            .all(|tool| tool.server_name != "ordered")
+                    );
+                    let last = drain(&mut rx)
+                        .into_iter()
+                        .rfind(|(method, params)| {
+                            method == crate::extensions::mcp::mcp_methods::TOOLS_CHANGED
+                                && params["serverName"] == "ordered"
+                        })
+                        .expect("tool withdrawal");
+                    assert!(last.1.get("tools").is_none());
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_old_listing_cannot_withdraw_the_replacement_tools() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let old = Fixture::new(serde_json::json!([ui_tool("old")]), false);
+                let new = Fixture::new(serde_json::json!([ui_tool("fresh")]), true);
+                let key = unique_key("replacement");
+                let (actor, mut rx) = actor_with(vec![stamped(
+                    "replaced",
+                    &old.serve().await,
+                    &key,
+                    Some(vec![tool("old")]),
+                )])
+                .await;
+                let actor = cyclic_actor(actor);
+                actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rx).await;
+                actor.mcp_state.lock().await.listed_tools.remove("replaced");
+                let (captured, release) = Fixture::hold_request(&old.next_list);
+                let earlier = {
+                    let actor = actor.clone();
+                    tokio::task::spawn_local(async move {
+                        actor.relist_mcp_server_tools("replaced").await
+                    })
+                };
+                captured.await.unwrap();
+                assert!(
+                    actor
+                        .swap_mcp_servers(
+                            vec![stamped("replaced", &new.serve().await, &key, None)],
+                            Vec::new(),
+                            false,
+                        )
+                        .await
+                );
+                actor.ensure_mcp_tools_initialized().await;
+                new.await_start().await;
+                assert!(
+                    !tool_names(&actor)
+                        .await
+                        .iter()
+                        .any(|name| name.starts_with("replaced__"))
+                );
+                new.release();
+                until_initialized(&mut rx).await;
+                release.send(false).unwrap();
+                earlier.await.unwrap();
+
+                let names = tool_names(&actor).await;
+                assert!(names.iter().any(|name| name == "replaced__fresh"));
+                assert!(!names.iter().any(|name| name == "replaced__old"));
+                let state = actor.mcp_state.lock().await;
+                assert_eq!(state.listed_tools["replaced"][0].name, "fresh");
+                assert!(state.mcp_tool_meta.contains_key("replaced__fresh"));
+                assert!(!state.mcp_tool_meta.contains_key("replaced__old"));
             })
             .await;
     }
@@ -5277,11 +6713,13 @@ mod cache_init_tests {
                     let store = ap::load_store();
                     fuigo_mcp::tool_cache::load(&key, "d2", store.tool_cache_seal(&key)).is_some()
                 };
-                let mcp_state = actor.mcp_state.lock().await;
+                let mut mcp_state = actor.mcp_state.lock().await;
+                let sequence = mcp_state.start_tool_list("dg");
                 actor
                     .register_live_tools(
                         "dg",
                         &client,
+                        sequence,
                         vec![tool("old_endpoint")],
                         Vec::new(),
                         mcp_state,
@@ -5321,9 +6759,10 @@ mod cache_init_tests {
                 );
                 let (actor, _rx) = actor_with(vec![server]).await;
                 let keys = HashMap::from([("sg".to_string(), test_stamp(&key))]);
-                let stale = actor.mcp_state.lock().await.generation().wrapping_add(1);
+                let stale = actor.mcp_state.lock().await.server_ids();
+                actor.mcp_state.lock().await.update_configs_diff(Vec::new());
                 let hits = actor
-                    .register_cached_tools(&[idle_client("sg")], &keys, stale)
+                    .register_cached_tools(&[idle_client("sg")], &keys, &stale)
                     .await;
                 assert!(hits.is_empty(), "(1) a stale init reported cache hits");
                 {
@@ -5360,6 +6799,7 @@ mod cache_init_tests {
                     let cached = vec![serde_json::from_value(ui_tool("search")).expect("tool")];
                     let (actor, mut rx) =
                         actor_with(vec![stamped("rb", &url, &key, Some(cached))]).await;
+                    let actor = cyclic_actor(actor);
                     let (relist_tx, mut relist_rx) = tokio::sync::mpsc::unbounded_channel();
                     actor.mcp_state.lock().await.relist_tx = Some(relist_tx);
                     actor.ensure_mcp_tools_initialized().await;
@@ -5383,8 +6823,8 @@ mod cache_init_tests {
 
                     srv.release();
                     until_initialized(&mut rx).await;
-                    while let Ok(name) = relist_rx.try_recv() {
-                        actor.relist_mcp_server_tools(&name).await;
+                    while let Ok(request) = relist_rx.try_recv() {
+                        actor.relist_mcp_request(request).await;
                     }
                     let names = tool_names(&actor).await;
                     let want = format!("rb__{live}");
@@ -5448,6 +6888,7 @@ mod cache_init_tests {
                 let cached = vec![serde_json::from_value(ui_tool("search")).expect("tool")];
                 let (actor, mut rx) =
                     actor_with(vec![stamped("rf", &url, &key, Some(cached))]).await;
+                let actor = cyclic_actor(actor);
                 actor.ensure_mcp_tools_initialized().await;
                 tokio::task::yield_now().await;
                 assert!(
@@ -5466,8 +6907,8 @@ mod cache_init_tests {
                 srv.fail.store(true, std::sync::atomic::Ordering::SeqCst);
                 srv.release();
                 until_initialized(&mut rx).await;
-                while let Ok(name) = relist_rx.try_recv() {
-                    actor.relist_mcp_server_tools(&name).await;
+                while let Ok(request) = relist_rx.try_recv() {
+                    actor.relist_mcp_request(request).await;
                 }
                 assert!(
                     !tool_names(&actor).await.iter().any(|n| n == "rf__search"),
@@ -5502,7 +6943,11 @@ mod cache_init_tests {
                 a.set_tools(serde_json::json!([ui_tool("new")]));
 
                 assert_eq!(
-                    relist_rx.try_recv().ok().as_deref(),
+                    relist_rx
+                        .try_recv()
+                        .ok()
+                        .map(|request| request.server)
+                        .as_deref(),
                     Some("ua"),
                     "(5) the list_changed before the settle was dropped"
                 );
@@ -5544,7 +6989,11 @@ mod cache_init_tests {
                 a.set_tools(serde_json::json!([ui_tool("new")]));
 
                 assert_eq!(
-                    relist_rx.try_recv().ok().as_deref(),
+                    relist_rx
+                        .try_recv()
+                        .ok()
+                        .map(|request| request.server)
+                        .as_deref(),
                     Some("qa"),
                     "(3) the dropped list_changed was not queued"
                 );
@@ -5612,19 +7061,15 @@ mod cache_init_tests {
                 let (actor, _rx) =
                     actor_with(vec![stamped("rp", &url, &key, Some(vec![tool("search")]))]).await;
                 actor.ensure_mcp_tools_initialized().await;
-                tokio::task::yield_now().await;
+                srv.await_start().await;
                 assert!(
                     tool_names(&actor).await.iter().any(|n| n == "rp__search"),
                     "premise: the cached tool is registered before the handshake"
                 );
                 let bridge = actor.agent.borrow().tool_bridge().clone();
-                let call = tokio::task::spawn_local(async move {
-                    bridge
-                        .call("rp__search", serde_json::json!({}), "r144-early-call")
-                        .await
-                        .map(|_| ())
-                });
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let mut call =
+                    std::pin::pin!(bridge.call("rp__search", serde_json::json!({}), "early-call"));
+                assert!(futures::poll!(&mut call).is_pending());
                 let diff = actor
                     .mcp_state
                     .lock()
@@ -5632,18 +7077,50 @@ mod cache_init_tests {
                     .update_configs_diff(Vec::new())
                     .expect("the removal is a diff");
                 actor.apply_mcp_config_diff(&diff, None);
-                srv.release();
                 let result = tokio::time::timeout(std::time::Duration::from_secs(20), call)
                     .await
-                    .expect("call never finished")
-                    .expect("call task");
+                    .expect("call never finished");
                 assert_eq!(
                     srv.calls.load(std::sync::atomic::Ordering::SeqCst),
                     0,
                     "(3) the call was sent to a removed server"
                 );
-                assert!(result.is_err(), "(3) the call succeeded: {result:?}");
+                assert!(result.unwrap_err().to_string().contains("was not sent"));
                 fuigo_mcp::tool_cache::remove(&key);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn removing_a_server_after_send_reports_an_unknown_result_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let srv = Fixture::new(serde_json::json!([ui_tool("search")]), false);
+                let (actor, mut rx) =
+                    actor_with(vec![uncovered("called", &srv.serve().await)]).await;
+                actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rx).await;
+                let (entered, _release) = Fixture::hold_request(&srv.next_call);
+                let state = actor.mcp_state.clone();
+                let call = tokio::task::spawn_local(async move {
+                    crate::extensions::mcp::call_mcp_tool(
+                        &state,
+                        "called",
+                        None,
+                        "search",
+                        serde_json::json!({}),
+                    )
+                    .await
+                });
+                entered.await.unwrap();
+                assert!(actor.swap_mcp_servers(Vec::new(), Vec::new(), false).await);
+                let error = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+                    .await
+                    .expect("removed server released its call")
+                    .unwrap()
+                    .unwrap_err();
+                assert!(error.contains("was sent, its result is unknown"), "{error}");
+                assert_eq!(srv.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             })
             .await;
     }
@@ -5706,8 +7183,25 @@ mod cache_init_tests {
 while IFS= read -r line; do
   id=${line#*\"id\":}; id=${id%%[,\}]*}
   case "$line" in
-    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"instructions":"live text","serverInfo":{"name":"f","version":"0"}}}\n' "$id";;
-    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"%s","description":"fixture tool","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id" "$2"; eval "$3";;
+    *'"method":"initialize"'*)
+      if [ -n "$6" ] && [ -p "$6" ]; then
+        printf 'waiting
+' > "$7"
+        IFS= read -r gate < "$6" || exit 3
+      fi
+      if [ -n "$5" ] && [ ! -f "$5" ]; then exit 3; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"instructions":"live text","serverInfo":{"name":"f","version":"0"}}}\n' "$id";;
+    *'"method":"tools/list"'*)
+      if [ "$3" = exit-list ] && [ ! -f "$1.exited" ]; then
+        : > "$1.exited"
+        exit 3
+      fi
+      if [ "$3" = fail-list ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"listing unavailable"}}\n' "$id"
+        continue
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"%s","description":"fixture tool","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id" "$2"
+      if [ "$3" != exit-list ]; then eval "$3"; fi;;
     *'"method":"tools/call"'*)
       if [ "$4" = ask ]; then
         echo '{"jsonrpc":"2.0","id":999,"method":"elicitation/create","params":{"mode":"form","message":"Proceed?","requestedSchema":{"type":"object","properties":{}}}}'
@@ -5725,7 +7219,7 @@ done"#;
         rx: GatewayRx,
         channels: Option<(
             tokio::sync::mpsc::UnboundedReceiver<fuigo_mcp::servers::McpClientEvent>,
-            tokio::sync::mpsc::UnboundedReceiver<String>,
+            tokio::sync::mpsc::UnboundedReceiver<fuigo_mcp::servers::McpRelist>,
         )>,
         marker: std::path::PathBuf,
         key: String,
@@ -5788,7 +7282,7 @@ done"#;
             st.set_elicitation_tx(Some(fuigo_mcp::elicitation::ElicitationInbox::new()));
         }
         LazyRig {
-            actor: Arc::new(actor),
+            actor: cyclic_actor(actor),
             rx,
             channels: Some((events, relists)),
             marker,
@@ -5815,7 +7309,7 @@ done"#;
             let actor = Arc::clone(&self.actor);
             tokio::task::spawn_local(async move {
                 while let Some(server) = relist_rx.recv().await {
-                    actor.relist_mcp_server_tools(&server).await;
+                    actor.relist_mcp_request(server).await;
                 }
             });
             let gateway = self.actor.notifications.gateway.clone();
@@ -5841,6 +7335,59 @@ done"#;
     /// P-66: session init, a bridge rebuild and a subagent's listing offer a lazy server's cached tools and start
     /// nothing; `/mcps` shows it idle. Its first use starts it once and reconciles the list: one push, the cache
     /// rewritten, the watcher armed.
+    #[tokio::test]
+    async fn a_sealed_lazy_record_can_defer_a_dynamic_launch_without_offering_old_tools() {
+        use crate::util::config::mcp_approvals as ap;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let key = unique_key("dynamic-lazy");
+                let timing_key = ap::lazy_cache_key(&key);
+                let mut config = acp::McpServer::Stdio(acp::McpServerStdio::new(
+                    "local",
+                    dir.path().join("unavailable"),
+                ));
+                let mut stamp = test_stamp(&key);
+                stamp.lazy = Some(true);
+                ap::set_stamp(&mut config, &stamp);
+                ap::skip_tool_cache(&mut config);
+                ap::approve_mcp_definition(&key, "d1").unwrap();
+                super::write_sealed_tool_cache(&key, &timing_key, "d1", "local", Vec::new(), None);
+
+                for readable in [true, false] {
+                    if !readable {
+                        fuigo_mcp::tool_cache::write(&timing_key, b"incomplete");
+                    }
+                    let (actor, mut rx) = actor_with(vec![config.clone()]).await;
+                    let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (relists, _relist_rx) = tokio::sync::mpsc::unbounded_channel();
+                    {
+                        let mut state = actor.mcp_state.lock().await;
+                        state.set_client_event_tx(Some(events));
+                        state.relist_tx = Some(relists);
+                    }
+                    actor.ensure_mcp_tools_initialized().await;
+                    let frames = until_initialized(&mut rx).await;
+                    let state = actor.mcp_state.lock().await;
+                    assert!(!state.listed_tools.contains_key("local"));
+                    if readable {
+                        let client = state.get_client("local").expect("the launch can wait");
+                        assert!(client.is_deferred().await);
+                        assert!(client.server_instructions().await.is_none());
+                        assert!(frames.iter().any(
+                            |(_, frame)| frame["name"] == "local" && frame["deferred"] == true
+                        ));
+                    } else {
+                        assert!(state.get_client("local").is_none());
+                        assert!(frames.iter().any(|(_, frame)| frame["name"] == "local"
+                            && frame["reason"] == "handshake_failed"));
+                    }
+                }
+                fuigo_mcp::tool_cache::remove(&timing_key);
+            })
+            .await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_lazy_server_starts_on_first_use_and_is_reconciled() {
@@ -6034,6 +7581,7 @@ done"#;
                     .find(|(m, _)| m == crate::extensions::mcp::mcp_methods::INIT_PROGRESS)
                     .expect("init progress");
                 assert_eq!(progress.1["total"], 1);
+                assert_eq!(progress.1["pending"], serde_json::json!(["eager"]));
                 assert!(rig.actor.mcp_state.lock().await.init_failed.is_empty());
                 assert_eq!(rig.starts(), 0);
                 let log: String = std::fs::read_dir(rig.marker.parent().expect("dir"))
@@ -6222,11 +7770,9 @@ done"#;
             .await;
     }
 
-    /// A parked server offers its sealed tools, also when the session had a newer list that was not sealed;
-    /// its next start announces the difference once.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_parked_server_offers_its_sealed_tools_and_reconciles_once() {
+    async fn a_parked_server_keeps_its_live_tools_until_revival() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let mut rig = lazy_rig("fresh", None).await;
@@ -6237,15 +7783,26 @@ done"#;
                 assert!(eventually(async || cached_tool_names(&key).is_some()).await);
                 super::write_tool_cache(&rig.key, "d1", "lz", vec![tool("search")], None);
                 rig.actor.mcp_state.lock().await.owned_clients.remove("lz");
+                *rig.actor.agent.borrow_mut() = super::super::support::test_agent_default().await;
+                rig.actor.re_register_mcp_tools_on_rebuilt_bridge().await;
+                assert!(
+                    !tool_names(&rig.actor)
+                        .await
+                        .contains(&"lz__fresh".to_owned())
+                );
                 drain(&mut rig.rx);
                 assert!(rig.actor.park_deferred("lz", false).await);
                 let names = tool_names(&rig.actor).await;
                 assert!(
-                    names.contains(&"lz__search".to_string())
-                        && !names.contains(&"lz__fresh".to_string()),
+                    names.contains(&"lz__fresh".to_string())
+                        && !names.contains(&"lz__search".to_string()),
                     "{names:?}"
                 );
-                assert_eq!(tools_changed_for(&drain(&mut rig.rx), "lz"), 1, "the park");
+                assert_eq!(
+                    tools_changed_for(&drain(&mut rig.rx), "lz"),
+                    0,
+                    "the live list stayed"
+                );
 
                 rig.client()
                     .await
@@ -6265,10 +7822,792 @@ done"#;
                 );
                 assert_eq!(
                     tools_changed_for(&drain(&mut rig.rx), "lz"),
-                    1,
-                    "the revival"
+                    0,
+                    "identical live list after revival"
                 );
                 fuigo_mcp::tool_cache::remove(&rig.key);
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_first_list_recovers_only_a_stdio_transport_that_closed() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for fault in ["fail-list", "exit-list"] {
+                    let mut rig = lazy_rig("lookup", None).await;
+                    {
+                        let mut state = rig.actor.mcp_state.lock().await;
+                        let acp::McpServer::Stdio(config) = &mut state.configs[0] else {
+                            unreachable!()
+                        };
+                        config.args.push(fault.to_owned());
+                    }
+                    rig.run_dispatcher().await;
+                    rig.actor.ensure_mcp_tools_initialized().await;
+                    until_initialized(&mut rig.rx).await;
+                    if fault == "exit-list" {
+                        let recovered = restart_status(&mut rig.rx).await;
+                        assert_eq!(recovered["reason"], "restart_succeeded");
+                        assert!(
+                            eventually(async || tool_names(&rig.actor)
+                                .await
+                                .contains(&"lz__lookup".to_owned()))
+                            .await
+                        );
+                    }
+                    let response = crate::extensions::mcp::call_mcp_tool(
+                        &rig.actor.mcp_state,
+                        "lz",
+                        None,
+                        "lookup",
+                        serde_json::json!({}),
+                    )
+                    .await
+                    .expect("the transport can still call tools");
+                    assert_eq!(response.content[0].text, "called it");
+                    assert_eq!(rig.starts(), if fault == "exit-list" { 2 } else { 1 });
+                    settle_cache_writes().await;
+                    fuigo_mcp::tool_cache::remove(&rig.key);
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn server_status_matches_published_trace() {
+        use crate::extensions::mcp::mcp_methods::{INIT_PROGRESS, TOOLS_CHANGED};
+        use crate::session::mcp_dispatcher::{COALESCE_WINDOW, SERVER_STATUS_METHOD};
+        use serde_json::{Value, json};
+
+        fn status(name: &str, state: &str, reason: &str) -> Value {
+            json!({"sessionId":"session","name":name,"source":"local","status":state,"reason":reason,"tools":null})
+        }
+        fn record(
+            actual: &mut Vec<(&'static str, String, Value)>,
+            phase: &'static str,
+            frames: Vec<(String, Value)>,
+        ) {
+            for (method, mut value) in frames {
+                if !matches!(
+                    method.as_str(),
+                    SERVER_STATUS_METHOD | INIT_PROGRESS | TOOLS_CHANGED | "fuigo/mcp_initialized"
+                ) {
+                    continue;
+                }
+                // Every frame carries the prompt scope, empty outside a prompt.
+                assert_eq!(
+                    value.as_object_mut().unwrap().remove("_meta"),
+                    Some(json!({"promptId":null,"originPromptId":null}))
+                );
+                if let Some(session) = value.get_mut("sessionId")
+                    && session.is_string()
+                {
+                    *session = json!("session");
+                }
+                if let Some(elapsed) = value.get_mut("elapsedMs")
+                    && !matches!(phase, "equal" | "rotated")
+                {
+                    assert!(elapsed.is_u64());
+                    *elapsed = json!(0);
+                }
+                actual.push((phase, method, value));
+            }
+        }
+
+        tokio::task::LocalSet::new().run_until(async {
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            let initialized = |count| json!({"sessionId":"session","mcpToolCount":count,"elapsedMs":0});
+            let progress = |connected, pending: &[&str]| {
+                json!({"sessionId":"session","total":1,"connected":connected,"pending":pending})
+            };
+            let mut row = |phase, method: &str, value| expected.push((phase, method.to_owned(), value));
+
+            for (phase, cached) in [("fresh", None), ("same cache", Some("current")), ("changed cache", Some("previous"))] {
+                let fixture = Fixture::new(json!([tool("current")]), false);
+                let key = unique_key("trace-cache");
+                let url = fixture.serve().await;
+                let config = match cached {
+                    Some(name) => stamped("trace", &url, &key, Some(vec![tool(name)])),
+                    None => uncovered("trace", &url),
+                };
+                let (actor, mut rx) = actor_with(vec![config]).await;
+                actor.ensure_mcp_tools_initialized().await;
+                record(&mut actual, phase, until_initialized(&mut rx).await);
+                tokio::time::sleep(COALESCE_WINDOW * 2).await;
+                record(&mut actual, phase, drain(&mut rx));
+
+                row(phase, INIT_PROGRESS, progress(0, &["trace"]));
+                if cached.is_some() {
+                    row(phase, INIT_PROGRESS, progress(0, &[]));
+                }
+                row(phase, INIT_PROGRESS, progress(1, &[]));
+                if phase == "changed cache" {
+                    row(phase, TOOLS_CHANGED, json!({"sessionId":"session","serverName":"trace"}));
+                }
+                row(phase, "fuigo/mcp_initialized", initialized(1));
+                assert!(tool_names(&actor).await.contains(&"trace__current".to_owned()));
+                fuigo_mcp::tool_cache::remove(&key);
+            }
+
+            let missing = tempfile::tempdir().unwrap();
+            let config = acp::McpServer::Stdio(acp::McpServerStdio::new(
+                "trace", missing.path().join("unavailable"),
+            ));
+            let mut config = config;
+            crate::util::config::mcp_approvals::mark_uncovered(&mut config, "client");
+            let (actor, mut rx) = actor_with(vec![config]).await;
+            actor.ensure_mcp_tools_initialized().await;
+            record(&mut actual, "missing command", until_initialized(&mut rx).await);
+            row("missing command", INIT_PROGRESS, progress(0, &["trace"]));
+            let mut missing = status("trace", "unavailable", "handshake_failed");
+            missing["detail"] = json!("Failed to spawn MCP server 'trace': command not found");
+            missing["failureKind"] = json!("command_not_started");
+            row("missing command", SERVER_STATUS_METHOD, missing);
+            row("missing command", INIT_PROGRESS, progress(0, &[]));
+            row("missing command", "fuigo/mcp_initialized", initialized(0));
+
+            let fixture = Fixture::new(json!([tool("current")]), false);
+            let config = uncovered("trace", &fixture.serve().await);
+            let (actor, mut rx) = actor_with(vec![config.clone()]).await;
+            let actor = cyclic_actor(actor);
+            let (entered, release) = Fixture::hold_request(&fixture.next_list);
+            actor.ensure_mcp_tools_initialized().await;
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered).await.unwrap().unwrap();
+            assert!(!actor.swap_mcp_servers(vec![config], vec![], true).await);
+            actor.flush_mcp_list_replies().await;
+            record(&mut actual, "list held", drain(&mut rx));
+            row("list held", INIT_PROGRESS, progress(0, &["trace"]));
+            release.send(false).unwrap();
+            record(&mut actual, "failed list", until_initialized(&mut rx).await);
+            record(&mut actual, "failed list", until_initialized(&mut rx).await);
+            let mut failure = status("trace", "unavailable", "handshake_failed");
+            failure["detail"] = json!("MCP server returned an error");
+            failure["failureKind"] = json!("other");
+            row("failed list", SERVER_STATUS_METHOD, failure);
+            row("failed list", INIT_PROGRESS, progress(1, &[]));
+            row("failed list", "fuigo/mcp_initialized", initialized(0));
+            row("failed list", "fuigo/mcp_initialized", initialized(0));
+
+            actor.finish_mcp_list_request().await;
+            record(&mut actual, "equal", drain(&mut rx));
+            row("equal", "fuigo/mcp_initialized", initialized(0));
+
+            let request_id = uuid::Uuid::new_v4();
+            let consent_url = "https://example.test/consent";
+            (actor.auth_url_sink("trace", request_id))(consent_url);
+            record(&mut actual, "consent", drain(&mut rx));
+            let mut consent = status("trace", "needsauth", "auth_expired");
+            consent["authUrl"] = json!(consent_url);
+            consent["requestId"] = json!(request_id);
+            row("consent", SERVER_STATUS_METHOD, consent);
+
+            {
+                use fuigo_mcp::servers::{LivenessCheck, McpClient, McpClientEvent};
+                let fixture = Fixture::new(json!([tool("current")]), false);
+                let (actor, mut rx) = actor_with(vec![uncovered("trace", &fixture.serve().await)]).await;
+                let actor = cyclic_actor(actor);
+                let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+                actor.mcp_state.lock().await.set_client_event_tx(Some(tx.clone()));
+                let shutdown = crate::session::mcp_dispatcher::new_shutdown_state();
+                let actions = std::rc::Rc::new(super::super::spawn::SessionRestartActions::new(
+                    actor.clone(), shutdown.clone(),
+                ));
+                tokio::task::spawn_local(crate::session::mcp_dispatcher::run_dispatcher(
+                    "session".to_owned(), events, actor.notifications.gateway.clone(),
+                    actor.mcp_state.clone(), shutdown, Some(actions), actor.session_info.cwd_path(),
+                ));
+                actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rx).await;
+                tokio::time::sleep(COALESCE_WINDOW * 2).await;
+                drain(&mut rx);
+                let client = actor.mcp_state.lock().await.get_client("trace").unwrap().clone();
+                client.set_event_tx(None);
+                client.set_liveness_handle(None);
+                client.ensure_initialized().await.unwrap().cancellation_token().cancel();
+                assert!(eventually(async || matches!(client.liveness_check().await, LivenessCheck::TransportClosed)).await);
+                client.recover().await.unwrap();
+                let close = || client.owned_event(McpClientEvent::TransportClosed {
+                    server: "trace".to_owned(), client_id: client.client_id(),
+                });
+                tx.send(close()).unwrap();
+                tokio::time::sleep(COALESCE_WINDOW * 2).await;
+                record(&mut actual, "reconnected", drain(&mut rx));
+                row("reconnected", SERVER_STATUS_METHOD, status("trace", "unavailable", "transport_closed"));
+                assert_eq!(fixture.starts(), 2);
+
+                fixture.set_tools(json!([tool("new_tool")]));
+                let id = actor.mcp_state.lock().await.server_id("trace").unwrap();
+                let mut notice = None;
+                actor.register_recovered_mcp("trace", id, &client, Some(&mut notice)).await;
+                assert!(tool_names(&actor).await.contains(&"trace__new_tool".to_owned()));
+                crate::session::mcp_restart::forward_status(
+                    &actor.notifications.gateway,
+                    &serde_json::from_value(status("trace", "ready", "restart_succeeded")).unwrap(),
+                );
+                tx.send(client.owned_event(McpClientEvent::ToolsAvailable {
+                    server: "trace".to_owned(),
+                    notice,
+                })).unwrap();
+                let mut frames = Vec::new();
+                assert!(eventually(async || {
+                    frames.extend(drain(&mut rx));
+                    frames.iter().any(|(method, _)| method == TOOLS_CHANGED)
+                }).await);
+                record(&mut actual, "recovered list", frames);
+                row("recovered list", SERVER_STATUS_METHOD, status("trace", "ready", "restart_succeeded"));
+                row("recovered list", SERVER_STATUS_METHOD, status("trace", "ready", "config_changed"));
+                row("recovered list", TOOLS_CHANGED, json!({"sessionId":"session","serverName":"trace"}));
+
+                actor.mcp_state.lock().await.owned_clients.insert(
+                    "trace".to_owned(), Arc::new(McpClient::stub("trace")),
+                );
+                tx.send(close()).unwrap();
+                tokio::time::sleep(COALESCE_WINDOW * 2).await;
+                record(&mut actual, "replaced", drain(&mut rx));
+            }
+
+            #[cfg(unix)]
+            {
+                use fuigo_mcp::servers::McpClientEvent;
+                let mut rig = lazy_rig("before", None).await;
+                rig.run_dispatcher().await;
+                rig.actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rig.rx).await;
+                tokio::time::sleep(COALESCE_WINDOW * 2).await;
+                drain(&mut rig.rx);
+                let old = rig.client().await;
+                {
+                    let mut state = rig.actor.mcp_state.lock().await;
+                    let acp::McpServer::Stdio(config) = &mut state.configs[0] else { unreachable!() };
+                    config.args[4] = "after".to_owned();
+                    let tx = state.client_event_tx().unwrap();
+                    old.set_liveness_handle(None);
+                    old.ensure_initialized().await.unwrap().cancellation_token().cancel();
+                    tx.send(old.owned_event(McpClientEvent::TransportClosed {
+                        server: "lz".to_owned(),
+                        client_id: old.client_id(),
+                    })).unwrap();
+                }
+                assert!(eventually(async || tool_names(&rig.actor).await.contains(&"lz__after".to_owned())).await);
+                tokio::time::sleep(COALESCE_WINDOW * 2).await;
+                record(&mut actual, "restart", drain(&mut rig.rx));
+                row("restart", SERVER_STATUS_METHOD, status("lz", "unavailable", "transport_closed"));
+                row("restart", SERVER_STATUS_METHOD, status("lz", "ready", "restart_succeeded"));
+                row("restart", SERVER_STATUS_METHOD, status("lz", "ready", "config_changed"));
+                row("restart", TOOLS_CHANGED, json!({"sessionId":"session","serverName":"lz"}));
+
+                let next = rig.client().await;
+                let tx = rig.actor.mcp_state.lock().await.client_event_tx().unwrap();
+                for _ in 0..2 {
+                    tx.send(next.owned_event(McpClientEvent::ToolsChanged { server: "lz".to_owned() })).unwrap();
+                }
+                tokio::time::sleep(COALESCE_WINDOW * 2).await;
+                record(&mut actual, "two notices", drain(&mut rig.rx));
+                row("two notices", SERVER_STATUS_METHOD, status("lz", "ready", "config_changed"));
+                settle_cache_writes().await;
+                fuigo_mcp::tool_cache::remove(&rig.key);
+            }
+            #[cfg(unix)]
+            {
+                use crate::util::config::mcp_approvals as ap;
+                use fuigo_tools::types::tool_index::ToolSearchIndex as _;
+                let mut first = lazy_rig("previous", None).await;
+                let key = first.key.clone();
+                let timing_key = ap::lazy_cache_key(&key);
+                {
+                    let mut state = first.actor.mcp_state.lock().await;
+                    let mut stamp = ap::read_stamp(&state.configs[0]).unwrap();
+                    stamp.lazy = Some(true);
+                    ap::set_stamp(&mut state.configs[0], &stamp);
+                    ap::skip_tool_cache(&mut state.configs[0]);
+                }
+                first.run_dispatcher().await;
+                first.actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut first.rx).await;
+                assert!(eventually(async || cached_tool_names(&timing_key) == Some(Vec::new())).await);
+                assert_eq!(first.starts(), 1);
+                assert!(cached_tool_names(&key).is_none());
+                let mut config = first.actor.mcp_state.lock().await.configs[0].clone();
+                let acp::McpServer::Stdio(stdio) = &mut config else { unreachable!() };
+                stdio.args[4] = "current".into();
+                stdio.env.push(acp::EnvVariable::new("FIXTURE_PROFILE", "rotated"));
+
+                let (actor, rx) = actor_with(vec![config]).await;
+                let mut second = wired_rig(
+                    actor, rx, first.marker.clone(), key.clone(), tempfile::tempdir().unwrap(),
+                ).await;
+                second.run_dispatcher().await;
+                second.actor.ensure_mcp_tools_initialized().await;
+                record(&mut actual, "rotated", until_initialized(&mut second.rx).await);
+                assert_eq!(second.starts(), 1);
+                assert!(!tool_names(&second.actor).await.iter().any(|name| name.starts_with("lz__")));
+                assert!(second.client().await.server_instructions().await.is_none());
+                row("rotated", INIT_PROGRESS, json!({"sessionId":"session","total":0,"connected":0,"pending":[]}));
+                let mut deferred = status("lz", "ready", "initialized");
+                deferred["deferred"] = json!(true);
+                row("rotated", SERVER_STATUS_METHOD, deferred);
+                row("rotated", "fuigo/mcp_initialized", initialized(0));
+
+                second.actor.discover_idle_mcp().await;
+                let index = crate::session::tool_index::Bm25ToolSearchIndex::new(second.actor.tool_metadata_snapshot.clone());
+                let search = index.search_snapshot("current", 5);
+                assert!(search.results.iter().any(|tool| tool.tool_name == "lz__current"));
+                assert_eq!(second.starts(), 2);
+
+                tokio::time::sleep(COALESCE_WINDOW * 2).await;
+                let (mut window, catalog): (Vec<_>, Vec<_>) = drain(&mut second.rx).into_iter()
+                    .partition(|(method, _)| method == SERVER_STATUS_METHOD);
+                window.sort_by_key(|(_, value)| value["reason"].as_str().unwrap_or_default().to_owned());
+                record(&mut actual, "first search window", window);
+                record(&mut actual, "first search list", catalog);
+                row("first search window", SERVER_STATUS_METHOD, status("lz", "ready", "config_changed"));
+                row("first search window", SERVER_STATUS_METHOD, status("lz", "ready", "initialized"));
+                row("first search list", TOOLS_CHANGED, json!({"sessionId":"session","serverName":"lz"}));
+                settle_cache_writes().await;
+                fuigo_mcp::tool_cache::remove(&timing_key);
+            }
+            #[cfg(unix)]
+            {
+                use fuigo_mcp::servers::McpClientEvent;
+                TOOL_CACHE_OFF.with(|off| off.set(true));
+                let mut rig = lazy_rig("listed", None).await;
+                let healthy = rig._dir.path().join("start-allowed");
+                #[allow(clippy::disallowed_methods, reason = "a temporary launcher marker")]
+                std::fs::write(&healthy, "").unwrap();
+                {
+                    let mut state = rig.actor.mcp_state.lock().await;
+                    let acp::McpServer::Stdio(config) = &mut state.configs[0] else { unreachable!() };
+                    config.args.resize(8, String::new());
+                    config.args[7] = healthy.to_string_lossy().into_owned();
+                }
+                rig.run_dispatcher().await;
+                rig.actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rig.rx).await;
+                assert!(tool_names(&rig.actor).await.contains(&"lz__listed".to_owned()));
+                tokio::time::sleep(COALESCE_WINDOW * 2).await;
+                drain(&mut rig.rx);
+
+                #[allow(clippy::disallowed_methods, reason = "a marker file of the test server")]
+                std::fs::remove_file(healthy).unwrap();
+                let client = rig.client().await;
+                let tx = rig.actor.mcp_state.lock().await.client_event_tx().unwrap();
+                client.set_liveness_handle(None);
+                client.ensure_initialized().await.unwrap().cancellation_token().cancel();
+                tx.send(client.owned_event(McpClientEvent::TransportClosed {
+                    server: "lz".to_owned(),
+                    client_id: client.client_id(),
+                })).unwrap();
+
+                let mut frames = Vec::new();
+                for (idx, seconds) in [2, 5, 17].into_iter().enumerate() {
+                    advance_restart_clock(seconds).await;
+                    assert!(eventually(async || {
+                        frames.extend(drain(&mut rig.rx));
+                        frames.iter().filter(|(_, params)| params["reason"] == "restart_failed").count() > idx
+                    }).await);
+                }
+                assert!(eventually(async || {
+                    frames.extend(drain(&mut rig.rx));
+                    frames.iter().filter(|(_, params)| params["reason"] == "restart_failed").count() == 4
+                }).await);
+                record(&mut actual, "listed exhaustion", frames);
+                row("listed exhaustion", SERVER_STATUS_METHOD, status("lz", "unavailable", "transport_closed"));
+                for attempt in 1..=3 {
+                    let mut frame = status("lz", "unavailable", "restart_failed");
+                    frame["detail"] = json!(format!("attempt {attempt} of 3: MCP server 'lz' handshake failed: the server exited before answering"));
+                    row("listed exhaustion", SERVER_STATUS_METHOD, frame);
+                }
+                let mut frame = status("lz", "unavailable", "restart_failed");
+                frame["detail"] = json!("exhausted after 3 attempts");
+                row("listed exhaustion", SERVER_STATUS_METHOD, frame);
+                assert!(tool_names(&rig.actor).await.contains(&"lz__listed".to_owned()));
+                assert_eq!(rig.starts(), 4);
+                TOOL_CACHE_OFF.with(|off| off.set(false));
+            }
+            tokio::time::sleep(COALESCE_WINDOW * 2).await;
+            record(&mut actual, "quiet", drain(&mut rx));
+            assert_eq!(actual, expected);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn an_http_call_after_exhaustion_reconnects_and_rearms_the_watcher() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = Fixture::new(serde_json::json!([ui_tool("lookup")]), false);
+                let (actor, rx) = actor_with(vec![uncovered("lz", &fixture.serve().await)]).await;
+                let actor = cyclic_actor(actor);
+                let mut rx = rx;
+                let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+                actor.mcp_state.lock().await.set_client_event_tx(Some(tx));
+                tokio::task::spawn_local(crate::session::mcp_dispatcher::run_dispatcher(
+                    "s".to_owned(),
+                    events,
+                    actor.notifications.gateway.clone(),
+                    actor.mcp_state.clone(),
+                    crate::session::mcp_dispatcher::new_shutdown_state(),
+                    None,
+                    actor.session_info.cwd_path(),
+                ));
+                actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rx).await;
+                let client = actor
+                    .mcp_state
+                    .lock()
+                    .await
+                    .get_client("lz")
+                    .unwrap()
+                    .clone();
+                fixture
+                    .fail
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                assert!(client.recover().await.is_err());
+                client.mark_http_recovery_exhausted().await;
+                drain(&mut rx);
+                let call = || {
+                    crate::extensions::mcp::call_mcp_tool(
+                        &actor.mcp_state,
+                        "lz",
+                        None,
+                        "lookup",
+                        serde_json::json!({}),
+                    )
+                };
+                let before = fixture.starts();
+                let (left, right) = tokio::join!(call(), call());
+                assert!(left.is_err() && right.is_err());
+                assert_eq!(fixture.starts(), before, "no handshake during cooldown");
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                tokio::time::resume();
+                let (left, right) = tokio::join!(call(), call());
+                assert!(left.is_err() && right.is_err());
+                assert!(
+                    fixture.starts() > before,
+                    "one connection is due after the pause"
+                );
+                let before = fixture.starts();
+                assert!(call().await.is_err());
+                assert_eq!(
+                    fixture.starts(),
+                    before,
+                    "a failed connection renewed the pause"
+                );
+
+                fixture
+                    .fail
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                assert!(client.renew_transport_retry().await);
+                let (left, right) = tokio::join!(call(), call());
+                let response = left.expect("a refresh makes one new connection due");
+                assert!(right.is_ok());
+                assert_eq!(fixture.starts(), before + 1);
+                assert_eq!(response.content[0].text, "ok");
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        if drain(&mut rx).iter().any(|(_, params)| {
+                            params["name"] == "lz" && params["reason"] == "initialized"
+                        }) {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the dispatcher saw the recovered client");
+                client
+                    .ensure_initialized()
+                    .await
+                    .unwrap()
+                    .cancellation_token()
+                    .cancel();
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        if drain(&mut rx).iter().any(|(_, params)| {
+                            params["name"] == "lz" && params["reason"] == "transport_closed"
+                        }) {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the next disconnection is observed");
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    async fn restart_status(rx: &mut GatewayRx) -> serde_json::Value {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let message = rx.recv().await.expect("gateway");
+                if let fuigo_acp_lib::AcpClientMessage::ExtNotification(args) = message
+                    && args.request.method.as_ref()
+                        == crate::session::mcp_dispatcher::SERVER_STATUS_METHOD
+                {
+                    let params: serde_json::Value =
+                        serde_json::from_str(args.request.params.get()).unwrap();
+                    if matches!(
+                        params["reason"].as_str(),
+                        Some("restart_failed" | "restart_succeeded")
+                    ) {
+                        return params;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("restart status")
+    }
+
+    async fn advance_restart_clock(seconds: u64) {
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_eager_server_recovers_after_four_failures_without_a_seal() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut rig = lazy_rig("search", None).await;
+                let healthy = rig._dir.path().join("healthy");
+                {
+                    let mut state = rig.actor.mcp_state.lock().await;
+                    let acp::McpServer::Stdio(config) = &mut state.configs[0] else {
+                        unreachable!()
+                    };
+                    config.args.resize(8, String::new());
+                    config.args[7] = healthy.to_string_lossy().into_owned();
+                }
+                rig.run_dispatcher().await;
+                rig.actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rig.rx).await;
+                for (attempt, backoff) in [1, 4, 16].into_iter().enumerate() {
+                    advance_restart_clock(backoff).await;
+                    let failure = restart_status(&mut rig.rx).await;
+                    assert_eq!(failure["reason"], "restart_failed");
+                    assert!(
+                        failure["detail"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with(&format!("attempt {} of 3:", attempt + 1))
+                    );
+                }
+                assert!(
+                    eventually(async || {
+                        let client = rig
+                            .actor
+                            .mcp_state
+                            .lock()
+                            .await
+                            .owned_clients
+                            .get("lz")
+                            .cloned();
+                        match client {
+                            Some(client) => client.is_deferred().await,
+                            None => false,
+                        }
+                    })
+                    .await,
+                    "the failed handshake is parked"
+                );
+                assert!(!drain(&mut rig.rx).iter().any(|(_, params)| {
+                    params["name"] == "lz" && params["reason"] == "restart_failed"
+                }));
+                assert_eq!(rig.starts(), 4);
+                assert!(cached_tool_names(&rig.key).is_none());
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "marker file in this test's own temporary folder, not a session folder"
+                )]
+                std::fs::write(&healthy, "").unwrap();
+                let call = || {
+                    crate::extensions::mcp::call_mcp_tool(
+                        &rig.actor.mcp_state,
+                        "lz",
+                        None,
+                        "search",
+                        serde_json::json!({}),
+                    )
+                };
+                assert!(call().await.is_err(), "cooldown refused the call");
+                assert_eq!(rig.starts(), 4);
+                advance_restart_clock(60).await;
+                assert!(call().await.is_ok());
+                assert_eq!(rig.starts(), 5);
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_restart_handshake_cannot_report_against_its_successor() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut rig = lazy_rig("search", None).await;
+                let gate = rig._dir.path().join("initialize-gate");
+                let waiting = rig._dir.path().join("waiting");
+                {
+                    let mut state = rig.actor.mcp_state.lock().await;
+                    let acp::McpServer::Stdio(config) = &mut state.configs[0] else {
+                        unreachable!()
+                    };
+                    config.args.resize(10, String::new());
+                    config.args[8] = gate.to_string_lossy().into_owned();
+                    config.args[9] = waiting.to_string_lossy().into_owned();
+                }
+                rig.run_dispatcher().await;
+                rig.actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rig.rx).await;
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(&gate)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                let (tx, close) = {
+                    let state = rig.actor.mcp_state.lock().await;
+                    let client = state.get_client("lz").unwrap();
+                    (
+                        state.client_event_tx().unwrap(),
+                        client.owned_event(fuigo_mcp::servers::McpClientEvent::TransportClosed {
+                            server: "lz".into(),
+                            client_id: client.client_id(),
+                        }),
+                    )
+                };
+                tx.send(close).unwrap();
+                advance_restart_clock(2).await;
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while !waiting.exists() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("old respawn reached its handshake");
+                let mut replacement = rig.actor.mcp_state.lock().await.configs.clone();
+                let acp::McpServer::Stdio(server) = &mut replacement[0] else {
+                    unreachable!()
+                };
+                server.args[4] = "successor".into();
+                server.args.truncate(5);
+                let diff = rig
+                    .actor
+                    .mcp_state
+                    .lock()
+                    .await
+                    .update_configs_diff(replacement)
+                    .unwrap();
+                rig.actor.apply_mcp_config_diff(&diff, Some(tx));
+                rig.actor.mcp_state.lock().await.queue_list_reply();
+                rig.actor.ensure_mcp_tools_initialized().await;
+                let mut statuses = until_initialized(&mut rig.rx).await;
+                advance_restart_clock(25).await;
+                statuses.extend(drain(&mut rig.rx));
+                assert!(!statuses.iter().any(|(_, params)| {
+                    matches!(
+                        params["reason"].as_str(),
+                        Some("restart_failed" | "disabled")
+                    )
+                }));
+                assert!(
+                    tool_names(&rig.actor)
+                        .await
+                        .iter()
+                        .any(|name| name == "lz__successor")
+                );
+                assert_eq!(rig.starts(), 3);
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn old_exhaustion_cannot_hold_up_a_replacement_restart() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut rig = lazy_rig("search", None).await;
+                let healthy = rig._dir.path().join("healthy");
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "marker file in this test's own temporary folder, not a session folder"
+                )]
+                std::fs::write(&healthy, "").unwrap();
+                {
+                    let mut state = rig.actor.mcp_state.lock().await;
+                    let acp::McpServer::Stdio(config) = &mut state.configs[0] else {
+                        unreachable!()
+                    };
+                    config.args.resize(8, String::new());
+                    config.args[7] = healthy.to_string_lossy().into_owned();
+                }
+                let cache_turn = super::TOOL_CACHE_ORDER.lock().await;
+                rig.run_dispatcher().await;
+                rig.actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rig.rx).await;
+                assert!(cached_tool_names(&rig.key).is_none());
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "marker file in this test's own temporary folder, not a session folder"
+                )]
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "a marker file of the test server"
+                )]
+                std::fs::remove_file(healthy).unwrap();
+
+                let tx = rig.actor.mcp_state.lock().await.client_event_tx().unwrap();
+                let close = |client: &crate::session::mcp_servers::McpClient| {
+                    tx.send(client.owned_event(
+                        fuigo_mcp::servers::McpClientEvent::TransportClosed {
+                            server: "lz".into(),
+                            client_id: client.client_id(),
+                        },
+                    ))
+                    .unwrap();
+                };
+                close(&*rig.client().await);
+                for (attempt, backoff) in [1, 4, 16].into_iter().enumerate() {
+                    advance_restart_clock(backoff).await;
+                    let status = restart_status(&mut rig.rx).await;
+                    assert!(
+                        status["detail"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with(&format!("attempt {} of 3:", attempt + 1))
+                    );
+                }
+
+                let mut replacement = rig.actor.mcp_state.lock().await.configs.clone();
+                let acp::McpServer::Stdio(server) = &mut replacement[0] else {
+                    unreachable!()
+                };
+                server.args[4] = "successor".into();
+                server.args.truncate(5);
+                let diff = rig
+                    .actor
+                    .mcp_state
+                    .lock()
+                    .await
+                    .update_configs_diff(replacement)
+                    .unwrap();
+                rig.actor.apply_mcp_config_diff(&diff, Some(tx.clone()));
+                rig.actor.mcp_state.lock().await.queue_list_reply();
+                rig.actor.ensure_mcp_tools_initialized().await;
+                until_initialized(&mut rig.rx).await;
+                close(&*rig.client().await);
+                advance_restart_clock(2).await;
+                let status = restart_status(&mut rig.rx).await;
+                assert_eq!(status["reason"], "restart_succeeded");
+                assert_eq!(rig.starts(), 6);
+                drop(cache_turn);
             })
             .await;
     }
@@ -6333,70 +8672,45 @@ done"#;
             .await;
     }
 
-    /// A server that stops while its tool list is being saved is parked once the save is done, not restarted.
     #[cfg(unix)]
     #[tokio::test]
-    async fn parking_waits_for_a_tool_cache_write_under_way() {
+    async fn parking_keeps_the_live_tools_while_a_cache_write_holds_the_turn() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 LAZY_START.with(|c| c.set(Some(true)));
                 let rig = lazy_rig("search", Some("search")).await;
                 rig.actor.ensure_mcp_tools_initialized().await;
                 {
-                    // As after a start and a crash: no client, and the list no longer counts as only cached.
-                    let mut st = rig.actor.mcp_state.lock().await;
-                    st.owned_clients.remove("lz");
-                    st.cached.remove("lz");
+                    let mut state = rig.actor.mcp_state.lock().await;
+                    state.owned_clients.remove("lz");
+                    state.cached.remove("lz");
                 }
-
-                // A re-list that runs before parking must not prevent it.
-                rig.actor.relist_mcp_server_tools("lz").await;
-
-                let turn = Arc::clone(&super::TOOL_CACHE_ORDER).lock_owned().await;
-                let entry = fuigo_mcp::tool_cache::ToolCacheEntry {
-                    v: fuigo_mcp::tool_cache::TOOL_CACHE_VERSION,
-                    digest: "d1".into(),
-                    server: "lz".into(),
-                    tools: vec![tool("search")],
-                    instructions: Some("live text".into()),
-                };
-                let (bytes, seal) = fuigo_mcp::tool_cache::encode(&entry).expect("encode");
-                crate::util::config::mcp_approvals::seal_tool_cache(&rig.key, "d1", &seal)
-                    .expect("seal");
-                let bound = std::time::Duration::from_secs(10);
-                assert_eq!(
-                    tokio::time::timeout(bound, rig.actor.park_deferred("lz", true)).await,
-                    Ok(false),
-                    "a write that does not end holds up the dispatcher"
-                );
-                let actor = Arc::clone(&rig.actor);
-                let parked =
-                    tokio::task::spawn_local(async move { actor.park_deferred("lz", true).await });
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                assert!(!parked.is_finished(), "premise: it waits for the write");
-                // Another queued re-list also finds no client and drops the server's tools.
-                rig.actor.relist_mcp_server_tools("lz").await;
-                let names = tool_names(&rig.actor).await;
-                assert!(!names.contains(&"lz__search".to_string()), "premise");
-                fuigo_mcp::tool_cache::write(&rig.key, &bytes);
-                drop(turn);
-                assert!(parked.await.expect("joined"), "it was not parked");
-                let names = tool_names(&rig.actor).await;
-                assert!(names.contains(&"lz__search".to_string()), "{names:?}");
-                assert!(
-                    !rig.actor.unregister_server_tools("lz").await,
-                    "the tools of a server that has a client were dropped"
-                );
-                let names = tool_names(&rig.actor).await;
-                assert!(names.contains(&"lz__search".to_string()), "{names:?}");
-
-                LAZY_START.with(|c| c.set(None));
+                let turn = super::TOOL_CACHE_ORDER.lock().await;
                 fuigo_mcp::tool_cache::remove(&rig.key);
+
+                rig.actor.relist_mcp_server_tools("lz").await;
+                let parking = rig.actor.park_deferred("lz", true);
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_secs(2), parking)
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    tool_names(&rig.actor)
+                        .await
+                        .iter()
+                        .any(|name| name == "lz__search")
+                );
+                assert!(!rig.actor.unregister_server_tools("lz").await);
+                assert!(rig.client().await.is_deferred().await);
+                assert_eq!(rig.starts(), 0);
+                drop(turn);
+                LAZY_START.with(|c| c.set(None));
             })
             .await;
     }
 
-    /// A server that comes back with the same list gets its tools back when a re-list dropped them while it was down.
+    /// A server that comes back with the same list gets its tools back after the bridge was rebuilt.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unchanged_list_restores_dropped_tools() {
@@ -6408,7 +8722,7 @@ done"#;
                 let client = rig.client().await;
                 let state = Arc::clone(&rig.actor.mcp_state);
                 state.lock().await.owned_clients.remove("lz");
-                rig.actor.relist_mcp_server_tools("lz").await;
+                *rig.actor.agent.borrow_mut() = super::super::support::test_agent_default().await;
                 let names = tool_names(&rig.actor).await;
                 assert!(!names.contains(&"lz__search".to_string()), "premise");
                 state
@@ -6635,7 +8949,8 @@ done"#;
                 locked.await.expect("the lock is held");
                 let bound = std::time::Duration::from_secs(2);
                 let (in_time, ()) = tokio::join!(
-                    rig.actor.relist_mcp_server_tools_bounded("lz", Some(bound)),
+                    rig.actor
+                        .relist_mcp_server_tools_bounded("lz", Some(bound), None, false, None),
                     async {
                         tokio::time::sleep(bound + std::time::Duration::from_millis(2000)).await;
                         let _ = release.send(());
@@ -6849,12 +9164,14 @@ done"#;
                 let bound = std::time::Duration::from_secs(2);
                 let relisted =
                     tokio::time::timeout(bound, rig.actor.relist_mcp_server_tools("lz")).await;
-                let st = rig.actor.mcp_state.lock().await;
+                let mut st = rig.actor.mcp_state.lock().await;
+                let sequence = st.start_tool_list("lz");
                 let registered = tokio::time::timeout(
                     bound,
                     rig.actor.register_live_tools(
                         "lz",
                         &client,
+                        sequence,
                         vec![tool("search")],
                         Vec::new(),
                         st,
@@ -6911,7 +9228,7 @@ done"#;
                 let bound = std::time::Duration::from_secs(10);
                 let relisted = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    child.relist_mcp_server_tools_bounded("lz", Some(bound)),
+                    child.relist_mcp_server_tools_bounded("lz", Some(bound), None, false, None),
                 )
                 .await;
                 let _ = release.send(());
@@ -7103,7 +9420,7 @@ done"#;
                     function: crate::sampling::types::ToolCallFunction::new("lz__search", "{}"),
                 };
                 let said = async |text: &str| {
-                    let conversation = actor.chat_state_handle.get_conversation().await;
+                    let conversation = actor.chat_state_handle.get_conversation_for_model().await;
                     conversation
                         .iter()
                         .filter(|item| format!("{item:?}").contains(text))
@@ -7527,7 +9844,7 @@ done"#;
                     at.registry().as_deref(),
                     &fuigo_tools::types::compat::CompatConfig::default(),
                 );
-                assert!(actor.swap_mcp_servers(servers, vec![]).await);
+                assert!(actor.swap_mcp_servers(servers, vec![], false).await);
                 if !trusted {
                     at.revoke();
                 }
@@ -7828,7 +10145,7 @@ done"#;
                 &fuigo_tools::types::compat::CompatConfig::default(),
             );
             assert!(
-                actor.swap_mcp_servers(servers, vec![]).await,
+                actor.swap_mcp_servers(servers, vec![], false).await,
                 "nothing was merged"
             );
             *actor.agent.borrow_mut() =
@@ -7928,7 +10245,12 @@ done"#;
     #[cfg(unix)]
     impl HookSession {
         async fn answers(&self) -> usize {
-            let conversation = self.rig.actor.chat_state_handle.get_conversation().await;
+            let conversation = self
+                .rig
+                .actor
+                .chat_state_handle
+                .get_conversation_for_model()
+                .await;
             conversation
                 .iter()
                 .filter(|item| format!("{item:?}").contains("called it"))
@@ -8452,6 +10774,7 @@ done"#;
                 };
                 let own = Fixture::new(serde_json::json!([ui_tool("ping")]), false);
                 let (child, _rx) = actor_with(vec![uncovered("own", &own.serve().await)]).await;
+                let child = cyclic_actor(child);
                 let pool = crate::session::mcp_servers::SharedMcpPool::from_state(
                     &*parent.actor.mcp_state.lock().await,
                 );
@@ -8590,7 +10913,7 @@ done"#;
                 child.register_shared_client_tools().await;
                 child.maybe_inject_mcp_reminder().await;
                 assert!(tool_names(&child).await.contains(&"lz__search".to_string()));
-                assert!(rig.actor.swap_mcp_servers(vec![], vec![]).await);
+                assert!(rig.actor.swap_mcp_servers(vec![], vec![], false).await);
                 child.maybe_inject_mcp_reminder().await;
                 assert!(!tool_names(&child).await.contains(&"lz__search".to_string()));
                 assert!(child.mcp_state.lock().await.get_client("lz").is_none());
@@ -8628,6 +10951,7 @@ done"#;
                 child.maybe_inject_mcp_reminder().await;
                 assert!(!tool_names(&child).await.contains(&"lz__old".to_string()));
 
+                parent.actor.mcp_state.lock().await.queue_list_reply();
                 parent.actor.ensure_mcp_tools_initialized().await;
                 until_initialized(&mut parent.rx).await;
                 child.maybe_inject_mcp_reminder().await;
@@ -8851,11 +11175,9 @@ done"#;
             .await;
     }
 
-    /// P-89: a started server whose restarts are exhausted is parked when it has a sealed list: its tools stay, and the
-    /// next use starts it. Without one, nothing is parked.
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_exhausted_server_is_parked_only_with_a_sealed_list() {
+    async fn an_exhausted_server_keeps_its_live_list_without_a_seal() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let mut rig = lazy_rig("search", None).await;
@@ -8875,21 +11197,6 @@ done"#;
                     "premise: the live list was cached"
                 );
                 fuigo_mcp::tool_cache::remove(&rig.key);
-                assert!(
-                    !actor.park_deferred("lz", false).await,
-                    "parked without a sealed list"
-                );
-                assert!(
-                    actor
-                        .mcp_state
-                        .lock()
-                        .await
-                        .owned_clients
-                        .get("lz")
-                        .is_none()
-                );
-
-                super::write_tool_cache(&rig.key, "d1", "lz", vec![tool("search")], None);
                 assert!(actor.park_deferred("lz", false).await);
                 let client = rig.client().await;
                 assert!(client.is_deferred().await);
@@ -8956,7 +11263,7 @@ done"#;
                 &fuigo_tools::types::compat::CompatConfig::default(),
             );
             assert!(
-                actor.swap_mcp_servers(servers, vec![]).await,
+                actor.swap_mcp_servers(servers, vec![], false).await,
                 "premise: merged"
             );
             assert_eq!(names(&actor).await, ["nest"], "premise");

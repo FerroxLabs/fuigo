@@ -49,7 +49,7 @@ pub struct UsageTotals {
 }
 
 impl UsageTotals {
-    fn from_call(
+    pub(crate) fn from_call(
         usage: &TokenUsage,
         api_duration_ms: Option<u64>,
         cost_usd_ticks: Option<i64>,
@@ -67,6 +67,16 @@ impl UsageTotals {
             cost_missing_calls: u64::from(cost_usd_ticks.is_none()),
             cut: None,
         }
+    }
+
+    pub(crate) fn from_accounting(
+        accounting: &AttemptAccounting,
+        api_duration_ms: Option<u64>,
+    ) -> Self {
+        let usage = accounting.usage.clone().unwrap_or_default();
+        let mut totals = Self::from_call(&usage, api_duration_ms, accounting.cost_usd_ticks);
+        totals.cost_missing_calls = totals.cost_missing_calls.max(accounting.cost_missing_calls);
+        totals
     }
 
     /// Whether nothing but cut calls was recorded here.
@@ -155,16 +165,32 @@ impl UsageLedger {
         cost_usd_ticks: Option<i64>,
     ) {
         let call = UsageTotals::from_call(usage, api_duration_ms, cost_usd_ticks);
+        self.record_billed_main_loop_call(model_id, &call);
+    }
+
+    pub(crate) fn record_billed_main_loop_call(&mut self, model_id: &str, call: &UsageTotals) {
         self.main_loop_model_calls = self.main_loop_model_calls.saturating_add(1);
-        self.fold_entry(model_id, &call);
+        self.fold_entry(model_id, call);
+    }
+
+    pub fn record_side_call(
+        &mut self,
+        model_id: &str,
+        usage: &TokenUsage,
+        api_duration_ms: u64,
+        cost_usd_ticks: Option<i64>,
+    ) {
+        self.fold_entry(
+            model_id,
+            &UsageTotals::from_call(usage, Some(api_duration_ms), cost_usd_ticks),
+        );
     }
 
     /// Record one cut main-loop call. `unrecorded` is what it reported, or `None` when that is already in the totals
     /// (a cut attempt whose retry succeeded).
     pub fn record_cut_call(&mut self, model_id: &str, unrecorded: Option<&AttemptAccounting>) {
         let cut = unrecorded.map_or_else(UsageTotals::default, |known| {
-            let usage = known.usage.clone().unwrap_or_default();
-            UsageTotals::from_call(&usage, None, known.cost_usd_ticks)
+            UsageTotals::from_accounting(known, None)
         });
         self.fold_entry(
             model_id,
@@ -269,6 +295,7 @@ mod tests {
                 usage: Some(tu(7, 3)),
                 cost_usd_ticks: Some(5),
                 unknown_liability: true,
+                ..Default::default()
             }),
         );
         assert!(ledger.is_only_cut());

@@ -81,6 +81,7 @@ pub(crate) const SEND_METHODS: &[&str] = &[
     "wait_for_terminal_exit",
     "kill_terminal",
     "call_tool",
+    "call_tool_with_delivery",
     "session_notification",
     "ext_notification",
     "send_notification",
@@ -254,6 +255,11 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
         ),
     ),
     (
+        "fuigo-shell/src/extensions/notification.rs",
+        1,
+        Coverage::Session("native certificate store timeout"),
+    ),
+    (
         "fuigo-shell/src/extensions/peer.rs",
         1,
         Coverage::Session("peer messages from other sessions"),
@@ -305,7 +311,7 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
     ),
     (
         "fuigo-shell/src/session/acp_session_impl/mcp.rs",
-        9,
+        8,
         Coverage::Session("MCP server status and tool registration, plus two test-only tool calls"),
     ),
     (
@@ -364,7 +370,7 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
     ),
     (
         "fuigo-shell/src/session/mcp_dispatcher.rs",
-        2,
+        3,
         Coverage::Session("MCP status and elicitation-complete flush"),
     ),
     (

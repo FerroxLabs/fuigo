@@ -310,6 +310,7 @@ fn replay_inherited_updates(
     #[cfg(test)]
     test_support::record_transcript_read();
 
+    let reader_silent = std::mem::replace(&mut child_view.scrollback.reader_silent, true);
     child_view.scrollback.begin_batch();
     let outcome = stream_replay_updates_at_hinted(child_session_id, &home, hint, |update| {
         match update {
@@ -335,6 +336,7 @@ fn replay_inherited_updates(
         }
     });
     child_view.scrollback.end_batch();
+    child_view.scrollback.reader_silent = reader_silent;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -563,6 +565,7 @@ fn restore_or_finalize_after_replay(
         .get(child_sid)
         .and_then(|info| info.tokens_used);
     if let Some(child_view) = parent.subagent_views.get_mut(child_sid) {
+        let reader_silent = std::mem::replace(&mut child_view.scrollback.reader_silent, true);
         match finished_elapsed {
             // No footer on a failed rebuild (retry re-applies it) or restored content (already stamped; appending doubles it)
             Some(elapsed) if outcome.is_ok() && !restored => {
@@ -575,6 +578,7 @@ fn restore_or_finalize_after_replay(
             }
             None => {}
         }
+        child_view.scrollback.reader_silent = reader_silent;
     }
 }
 

@@ -336,10 +336,10 @@ async fn try_token_refresh(
             );
             true
         }
-        Err(e) => {
+        Err(_) => {
             tracing::info!(
                 server = server_name,
-                error = %crate::http_policy::explain_token_error(&e, refusal.as_deref()),
+                error = crate::http_policy::explain_token_error(refusal.as_deref()),
                 "Token refresh failed, falling through to browser auth"
             );
             false
@@ -369,7 +369,6 @@ pub(crate) async fn ensure_oauth_ready(
         Err(e) => {
             tracing::warn!(
                 server = server_name,
-                %e,
                 "OAuth metadata discovery failed; continuing with existing metadata"
             );
             Err(e)
@@ -393,8 +392,8 @@ pub(crate) async fn ensure_oauth_ready(
     let hydrated =
         match tokio::time::timeout(OAUTH_DISCOVERY_TIMEOUT, mgr.initialize_from_store()).await {
             Ok(Ok(hydrated)) => hydrated,
-            Ok(Err(e)) => {
-                tracing::warn!(server = server_name, %e, "OAuth client hydration failed");
+            Ok(Err(_)) => {
+                tracing::warn!(server = server_name, "OAuth client hydration failed");
                 false
             }
             Err(_) => {
@@ -495,12 +494,11 @@ fn announce_consent_url(auth_url: &str) -> Result<(), String> {
 fn open_consent_browser(server_name: &str, auth_url: &str) -> Result<(), String> {
     announce_consent_url(auth_url)?;
     tracing::info!(server = server_name, "Opening browser for OAuth consent");
-    if let Err(e) = webbrowser::open(auth_url) {
+    if webbrowser::open(auth_url).is_err() {
         // eprintln! corrupts the TUI alternate screen (in-process, fd 2); the URL sink shows it instead.
         // The URL itself is never logged, and an automatic re-sign-in has no sink: say where to get one.
         tracing::warn!(
             server = server_name,
-            %e,
             "Failed to open browser for MCP OAuth; run `fuigo mcp login {}` or sign in from /mcps",
             server_name.escape_debug()
         );
@@ -517,7 +515,6 @@ async fn wait_for_disk_token(
     if url::Url::parse(&server_url).is_err() {
         tracing::warn!(
             server = server_name,
-            url = server_url,
             "could not parse server URL for credential-store poll; falling back to callback-only auth-completion detection"
         );
         std::future::pending::<()>().await;
@@ -551,8 +548,7 @@ async fn await_callback_or_disk_token(
     tokio::select! {
         result = callback_rx => {
             let callback = result
-                .map_err(|_| "Callback channel dropped".to_string())?
-                .map_err(|e| format!("OAuth callback failed: {e}"))?;
+                .map_err(|_| "Callback channel dropped".to_string())??;
 
             let mgr = auth_manager.lock().await;
             exchange_callback(&mgr, &callback).await?;
@@ -602,21 +598,15 @@ async fn exchange_callback(
             callback.issuer.as_deref(),
         ))
         .await;
-    result.map(|_| ()).map_err(|e| {
+    result.map(|_| ()).map_err(|_| {
         format!(
             "Token exchange failed: {}",
-            crate::http_policy::explain_token_error(&e, refusal.as_deref())
+            crate::http_policy::explain_token_error(refusal.as_deref())
         )
     })
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
+pub(crate) const CONSENT_REFUSED: &str = "the sign-in was refused in the browser";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OAuthCallbackPayload {
@@ -630,11 +620,11 @@ fn parse_oauth_callback_params(
     params: &HashMap<String, String>,
 ) -> Result<OAuthCallbackPayload, String> {
     if let Some(error) = params.get("error") {
-        let desc = params
-            .get("error_description")
-            .cloned()
-            .unwrap_or_else(|| "Unknown error".to_string());
-        return Err(format!("OAuth error: {error} - {desc}"));
+        return Err(if error == "access_denied" {
+            CONSENT_REFUSED.to_owned()
+        } else {
+            "OAuth authorization failed".to_owned()
+        });
     }
     let code = params
         .get("code")
@@ -683,8 +673,7 @@ fn start_oauth_callback_server(
                     <script>window.close();</script></body></html>"#
                             .to_string()
                     }
-                    Err(e) => {
-                        let msg = html_escape(e);
+                    Err(msg) => {
                         format!(
                             r#"<!DOCTYPE html><html><head><title>Authorization Failed</title></head>
                             <body style="font-family: sans-serif; text-align: center; padding: 50px;">
@@ -764,8 +753,7 @@ mod tests {
             ("error_description", "user said no"),
         ]);
         let err = parse_oauth_callback_params(&p).unwrap_err();
-        assert!(err.contains("access_denied"));
-        assert!(err.contains("user said no"));
+        assert_eq!(err, "the sign-in was refused in the browser");
     }
 
     /// L-260: the consent URL reaches the sink only when the URL policy allows it. (`fuigo mcp login`'s own test runs
@@ -1157,10 +1145,8 @@ mod tests {
         rig.hostile.store(true, Ordering::SeqCst);
         configure_from_discovery(&mut mgr).await;
         let (refreshed, refusal) = crate::http_policy::capture_refusal(mgr.refresh_token()).await;
-        let err = crate::http_policy::explain_token_error(
-            &refreshed.expect_err("hostile metadata must not receive the refresh token"),
-            refusal.as_deref(),
-        );
+        refreshed.expect_err("hostile metadata must not receive the refresh token");
+        let err = crate::http_policy::explain_token_error(refusal.as_deref());
         assert_eq!(
             rig.recorder_hits.load(Ordering::SeqCst),
             0,

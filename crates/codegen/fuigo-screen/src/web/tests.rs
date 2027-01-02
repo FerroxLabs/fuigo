@@ -88,11 +88,12 @@ mod job {
             mcp,
             children,
         };
-        let error = timeout(GRACE * 4, session.shutdown())
+        timeout(GRACE * 4, session.shutdown())
             .await
             .unwrap()
-            .unwrap_err();
-        assert!(error.to_string().contains("uncertain"));
+            .unwrap();
+        assert!(session.daemon.try_wait().unwrap().is_some());
+        assert!(session.mcp.try_wait().unwrap().is_some());
         assert!(session.children.sweep(false).await.unwrap());
         assert!(other.try_wait().unwrap().is_none());
         other.kill().await.unwrap();
@@ -402,6 +403,7 @@ mod process {
     #[tokio::test]
     async fn stop_during_startup_reaps_the_driver() {
         let f = Fixture::new();
+        let other = f.start("other", CancellationToken::new()).await.unwrap();
         let stop = CancellationToken::new();
         let (result, ()) = tokio::join!(f.start("starting", stop.clone()), async {
             f.wait("starting.daemon").await;
@@ -412,6 +414,11 @@ mod process {
         f.gone("starting.daemon");
         f.gone("starting.server");
         assert!(!Path::new(&fs::read_to_string(f.path("starting.root")).unwrap()).exists());
+        other
+            .call("agent_browser_get_url", plain(), yes)
+            .await
+            .unwrap();
+        other.close().await.unwrap();
     }
 
     #[tokio::test]

@@ -31,7 +31,8 @@ const PERMISSION_TYPING_WINDOW: std::time::Duration = std::time::Duration::from_
 const PERMISSION_TYPING_HELD_NOTICE: &str =
     "Typing paused: answer the permission prompt with the arrow keys and Enter";
 /// How long a card must have been on the screen before a key can be an answer to it, when the last key went elsewhere.
-const CARD_REACTION_TIME: std::time::Duration = std::time::Duration::from_millis(300);
+pub(in crate::app) const CARD_REACTION_TIME: std::time::Duration =
+    std::time::Duration::from_millis(300);
 const _: () = assert!(MULTI_CLICK_TIMEOUT_MS <= CARD_REACTION_TIME.as_millis());
 /// Shown when a key or click meant for what was there before arrived at a card that had just opened or come to the front.
 const CARD_HELD_NOTICE: &str = "This card just opened: pause a moment, then answer it";
@@ -276,6 +277,9 @@ impl AgentView {
     /// it, never answers it. Typed text still opens the typing window. Returns whether the input is dropped.
     pub(super) fn holds_early_card_input(&mut self, ev: &crossterm::event::Event) -> bool {
         use crossterm::event::{Event, KeyEventKind};
+        if self.prompt.slash_controller.screen_mode().is_reader() {
+            return false;
+        }
         let Some(card) = self.front_card() else {
             return false;
         };
@@ -381,6 +385,11 @@ impl AgentView {
             InputOutcome::Action(Action::SetYoloMode(true)) => (None, false),
             _ => return outcome,
         };
+        if !self.decision_ready()
+            && !matches!(&outcome, InputOutcome::Action(Action::PermissionCancel))
+        {
+            return InputOutcome::Changed;
+        }
         let arrived = self.arrived();
         let yolo = matches!(outcome, InputOutcome::Action(Action::SetYoloMode(_)));
         let painted = self.painted_card.as_ref().and_then(|(card, since)| {
@@ -604,7 +613,10 @@ impl AgentView {
                     // P152: a digit never picks a broad grant (the global always-approve row or an
                     // "allow always" row). A message that starts with `1` or `2` must not grant beyond this one call;
                     // such a row takes the arrow keys and Enter (the digit only moves the cursor there), or Ctrl+O.
-                    if perm.options.get(idx).is_some_and(is_broad_grant) {
+                    if perm.options.get(idx).is_some_and(|option| {
+                        is_broad_grant(option)
+                            || self.reader_decision.is_some() && idx != perm.active_idx
+                    }) {
                         perm.active_idx = idx;
                         return InputOutcome::Changed;
                     }
@@ -749,6 +761,7 @@ impl AgentView {
         if let Some(outcome) = self.card_swallows_send_now(key) {
             return outcome;
         }
+        let ready = self.decision_ready();
         let Some(ctv) = self.cancel_turn_view.as_mut() else {
             return InputOutcome::Unchanged;
         };
@@ -769,14 +782,20 @@ impl AgentView {
                 ctv.active_idx = ctv.active_idx.saturating_sub(1);
                 InputOutcome::Changed
             }
-            KeyCode::Enter => {
+            KeyCode::Enter if ready => {
                 let choice = CancelTurnChoice::ALL[ctv.active_idx];
                 InputOutcome::Action(Action::CancelTurnChoice(choice))
             }
             KeyCode::Char(c @ '1'..='4') => {
                 let idx = (c as usize) - ('1' as usize);
-                let choice = CancelTurnChoice::ALL[idx];
-                InputOutcome::Action(Action::CancelTurnChoice(choice))
+                if self.reader_decision.is_some() && ctv.active_idx != idx {
+                    ctv.active_idx = idx;
+                    InputOutcome::Changed
+                } else if ready {
+                    InputOutcome::Action(Action::CancelTurnChoice(CancelTurnChoice::ALL[idx]))
+                } else {
+                    InputOutcome::Changed
+                }
             }
             _ => InputOutcome::Unchanged,
         }
@@ -860,6 +879,7 @@ impl AgentView {
     /// - **InputMode**: all keys go to the prompt widget; Esc exits input mode.
     pub(super) fn handle_question_key(&mut self, key: &KeyEvent) -> InputOutcome {
         use crate::views::question_view::{CursorMotion, QuestionFocus};
+        let ready = self.decision_ready();
         if key.code == KeyCode::Esc {
             self.question_burst = None;
             return self.handle_card_esc();
@@ -937,6 +957,13 @@ impl AgentView {
                         return InputOutcome::Changed;
                     }
                     EnterOutcome::Submit => {
+                        if !ready
+                            && self.question_view.as_ref().is_some_and(|qv| {
+                                qv.is_feedback_report() || qv.active_tab + 1 >= qv.questions.len()
+                            })
+                        {
+                            return InputOutcome::Changed;
+                        }
                         if self.paste_probe_in_flight > 0
                             && self.question_view.as_ref().is_some_and(
                                 crate::views::question_view::QuestionViewState::is_feedback_report,
@@ -1070,6 +1097,9 @@ impl AgentView {
                         } else {
                             let cursor = qv.cursor();
                             let active = qv.active_tab;
+                            if !ready && active + 1 >= qv.questions.len() {
+                                return InputOutcome::Changed;
+                            }
                             qv.select_option(active, cursor);
                             if let Some(sel) = qv.per_question_freeform_selected.get_mut(active) {
                                 *sel = false;
@@ -1120,6 +1150,14 @@ impl AgentView {
                             qv.set_cursor(idx);
                             needs_scroll_update = true;
                         } else if idx < opt_count {
+                            if self.reader_decision.is_some()
+                                && active + 1 >= qv.questions.len()
+                                && (!ready || qv.cursor() != idx)
+                            {
+                                qv.set_cursor(idx);
+                                self.ensure_question_cursor_visible();
+                                return InputOutcome::Changed;
+                            }
                             qv.set_cursor(idx);
                             qv.select_option(active, idx);
                             if let Some(sel) = qv.per_question_freeform_selected.get_mut(active) {

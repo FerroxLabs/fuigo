@@ -1202,8 +1202,8 @@ fn bundled_flux_resume_keeps_a_saved_pin() {
     let available = available_models(&catalog, false);
     let saved = acp::ModelId::new("flux-pinned-claude-opus-5");
     assert_eq!(
-        fallback_for_unavailable(&saved, &catalog, &available),
-        Fallback::Keep(acp::ModelId::new("claude-opus"))
+        selectable_catalog_key_for_persisted(&catalog, &available, &saved),
+        Some(acp::ModelId::new("claude-opus"))
     );
 }
 
@@ -2827,8 +2827,8 @@ fn persisted_slug_prefers_subscription_row_over_later_key_row() {
 
     let persisted = acp::ModelId::new("gpt-6.2-astra");
     assert_eq!(
-        fallback_for_unavailable(&persisted, &models, &available),
-        Fallback::Keep(acp::ModelId::new("chatgpt/gpt-6.2-astra"))
+        selectable_catalog_key_for_persisted(&models, &available, &persisted),
+        Some(acp::ModelId::new("chatgpt/gpt-6.2-astra"))
     );
 }
 
@@ -2843,8 +2843,8 @@ fn persisted_slug_keeps_key_row_without_subscription_row() {
 
     let persisted = acp::ModelId::new("gpt-6.2-astra");
     assert_eq!(
-        fallback_for_unavailable(&persisted, &models, &available),
-        Fallback::Keep(acp::ModelId::new("openai-key/gpt-6.2-astra"))
+        selectable_catalog_key_for_persisted(&models, &available, &persisted),
+        Some(acp::ModelId::new("openai-key/gpt-6.2-astra"))
     );
 }
 
@@ -3815,57 +3815,6 @@ async fn config_provider_lists_models_without_login() {
     let cache = std::fs::read_to_string(home.path().join("provider-keys").join("models-gw.json"))
         .expect("ids cached next to the provider keys");
     assert!(!cache.contains(SECRET), "{cache}");
-}
-
-/// W-CLI-07: what a session whose model is no longer selectable moves to.
-#[test]
-fn fallback_for_unavailable_keeps_then_same_family_then_blocks() {
-    let available = |ids: &[&str]| -> IndexMap<acp::ModelId, acp::ModelInfo> {
-        ids.iter()
-            .map(|id| {
-                (
-                    acp::ModelId::new(*id),
-                    acp::ModelInfo::new(acp::ModelId::new(*id), id.to_string()),
-                )
-            })
-            .collect()
-    };
-    let models = make_prefetched(&["fuigo-build-new", "grok-other"]);
-    let current = acp::ModelId::new("fuigo-build-old");
-    assert_eq!(
-        fallback_for_unavailable(
-            &acp::ModelId::new("grok-other"),
-            &models,
-            &available(&["grok-other"])
-        ),
-        Fallback::Keep(acp::ModelId::new("grok-other"))
-    );
-    assert_eq!(
-        fallback_for_unavailable(&current, &models, &available(&[])),
-        Fallback::Unverified,
-        "an empty catalog (a fetch in flight) proves nothing"
-    );
-    assert_eq!(
-        fallback_for_unavailable(
-            &current,
-            &models,
-            &available(&["grok-other", "fuigo-build-new"])
-        ),
-        Fallback::SameFamily(acp::ModelId::new("fuigo-build-new"))
-    );
-    assert_eq!(
-        fallback_for_unavailable(&current, &models, &available(&["grok-other"])),
-        Fallback::Blocked(acp::ModelId::new("grok-other"))
-    );
-    assert_eq!(
-        fallback_for_unavailable(
-            &acp::ModelId::new("grok-gone"),
-            &models,
-            &available(&["fuigo-build-new", "grok-other"])
-        ),
-        Fallback::SameFamily(acp::ModelId::new("grok-other")),
-        "a non-`fuigo-build` model falls back to the first non-`fuigo-build` model"
-    );
 }
 
 /// `revalidate` sends the cached validators (`If-None-Match`, `If-Modified-Since`); a 304 renews the disk

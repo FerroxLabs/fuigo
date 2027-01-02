@@ -551,23 +551,46 @@ impl SamplingError {
         )
     }
 
+    pub fn has_image_rejection_code(&self) -> bool {
+        matches!(self, Self::Api {
+            status,
+            error_code: Some(ApiErrorCode::InvalidImage),
+            ..
+        } if matches!(status.as_u16(), 400 | 403 | 422))
+    }
+
+    pub fn image_parameter(&self) -> Option<&str> {
+        match self {
+            Self::Api {
+                upstream_details, ..
+            } => upstream_details.image_parameter.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn explicitly_rejects_image_in_message(&self) -> bool {
+        matches!(self, Self::Api { status, message, .. }
+            if matches!(status.as_u16(), 400 | 422 | 500)
+                && message.contains("Could not process image"))
+    }
+
     /// The server rejected the request because an image could not be processed.
     /// [`INVALID_IMAGE_ERROR_CODE`] is the signal.
     /// The legacy phrase match covers servers that predate the code and relayed provider messages carrying the same wording.
     /// Relayed messages arrive as `Api` errors, so the phrase arm applies to them too.
     /// Some provider passthroughs stamp neither, keying image rejections on the [`IMAGE_CONTENT_PATH_MARKER`] content path instead.
-    /// The `400 | 500` gate is deliberate insurance against a mis-stamping server.
-    /// Recovery destroys request images, so unexpected statuses (422, 415, ...) fail closed.
     pub fn is_image_processing_error(&self) -> bool {
+        if self.has_image_rejection_code() || self.explicitly_rejects_image_in_message() {
+            return true;
+        }
         match self {
             SamplingError::Api {
                 status,
                 message,
                 error_code,
                 ..
-            } if matches!(status.as_u16(), 400 | 500) => {
+            } if matches!(status.as_u16(), 400 | 422 | 500) => {
                 *error_code == Some(ApiErrorCode::InvalidImage)
-                    || message.contains("Could not process image")
                     || message.contains(IMAGE_CONTENT_PATH_MARKER)
             }
             SamplingError::StreamError { code, .. } => *code == Some(ApiErrorCode::InvalidImage),
@@ -1018,6 +1041,8 @@ pub struct UpstreamError {
     pub limit_retry_after_s: Option<u64>,
     #[serde(skip)]
     pub stream_should_retry: Option<bool>,
+    #[serde(skip)]
+    pub image_parameter: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_reset",
@@ -1267,8 +1292,13 @@ impl UpstreamError {
             u.client_hold.code = u.client_hold.code.or(named);
         }
         let long_wait = self.limit_retry_after_s;
+        let should_retry = self.stream_should_retry;
         self = u;
         self.limit_retry_after_s = long_wait.or(self.limit_retry_after_s);
+        self.stream_should_retry = should_retry;
+        if matches!(status, 400 | 403 | 422) {
+            self.image_parameter = image_parameter(&body);
+        }
         self.flux_routed = flux_routed;
         self.state = self.state.or_else(|| parse_error_state(bytes));
         self.error_type = self.error_type.or_else(|| parse_error_type(bytes));
@@ -1317,6 +1347,36 @@ impl UpstreamError {
         self
     }
 }
+fn image_parameter(body: &serde_json::Value) -> Option<String> {
+    static IMAGE_PARAMETER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(input|messages)(?:\[|\.\[?)([0-9]{1,9})\]?\.(content|output)(?:\[|\.\[?)([0-9]{1,9})\]?(?:\.content(?:\[|\.\[?)([0-9]{1,9})\]?)?(?:\.(?:image_url(?:\.url)?|image\.source(?:\.base64)?\.(?:data|url)|source\.(?:data|url)))?$",
+        )
+        .expect("image parameter")
+    });
+    let error = &body["error"];
+    let parameter = error["param"]
+        .as_str()
+        .or_else(|| error["field"].as_str())
+        .or_else(|| body["param"].as_str())
+        .or_else(|| {
+            error["message"]
+                .as_str()?
+                .split_once(": ")
+                .map(|(field, _)| field)
+        })?;
+    let fields = IMAGE_PARAMETER.captures(parameter)?;
+    let mut path = format!(
+        "/{}/{}/{}/{}",
+        &fields[1], &fields[2], &fields[3], &fields[4],
+    );
+    if let Some(part) = fields.get(5) {
+        path.push_str("/content/");
+        path.push_str(part.as_str());
+    }
+    Some(path)
+}
+
 fn deserialize_upstream_wait<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<u64>, D::Error> {

@@ -238,9 +238,16 @@ impl ChatStateActor {
     pub(super) fn strip_conversation_images(
         &mut self,
         urls: &[std::sync::Arc<str>],
+        omit_only: bool,
     ) -> Option<(usize, tokio::sync::oneshot::Receiver<std::io::Result<()>>)> {
         let (stripped, disk_ack) =
             self.rewrite_history(HistoryRewrite::ImageStrip, |conversation| {
+                if omit_only {
+                    return conversation
+                        .iter_mut()
+                        .map(|item| item.mark_rejected_images(urls))
+                        .sum();
+                }
                 let stripped = fuigo_sampling_types::strip_images_by_url(conversation, urls);
                 if stripped > 0 {
                     tracing::warn!(
@@ -531,21 +538,16 @@ impl ChatStateActor {
     pub(super) fn record_model_call_usage(
         &mut self,
         model_id: Option<String>,
-        usage: &fuigo_sampling_types::TokenUsage,
-        api_duration_ms: Option<u64>,
-        cost_usd_ticks: Option<i64>,
+        totals: &crate::usage::UsageTotals,
     ) {
         let model_key = self.usage_model_key(model_id);
         self.state
             .prompt_usage
             .get_or_insert_default()
-            .record_main_loop_call(&model_key, usage, api_duration_ms, cost_usd_ticks);
-        self.state.session_usage.record_main_loop_call(
-            &model_key,
-            usage,
-            api_duration_ms,
-            cost_usd_ticks,
-        );
+            .record_billed_main_loop_call(&model_key, totals);
+        self.state
+            .session_usage
+            .record_billed_main_loop_call(&model_key, totals);
     }
 
     fn usage_model_key(&self, model_id: Option<String>) -> String {
@@ -569,7 +571,7 @@ impl ChatStateActor {
             .record_cut_call(&model_key, unrecorded);
     }
 
-    pub(super) fn record_subagent_usage(
+    pub(super) fn fold_usage(
         &mut self,
         by_model: &[(String, crate::usage::UsageTotals)],
         attribute_to_prompt: bool,

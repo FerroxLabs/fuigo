@@ -106,6 +106,52 @@ async fn parked_session_starts_no_self_started_turn_until_unpark() {
         .await;
 }
 
+/// A loaded session that still runs a model in place of its own starts no turn by itself until its own model is set.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stand_in_starts_no_turn_by_itself() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let actor = test_actor().await;
+            let session_id = actor.session_info.id.0.to_string();
+            quiesce::hold_for_own_model(&session_id);
+            actor.state.lock().await.pending_inputs.push_back(wake(
+                "scheduler-fired-loop-1",
+                crate::session::PromptOrigin::SchedulerFired,
+            ));
+            let (completion_tx, _completion_rx) = tokio::sync::mpsc::unbounded_channel();
+            SessionActor::maybe_start_running_task(actor.clone(), completion_tx.clone()).await;
+            assert!(
+                actor.state.lock().await.running_task.is_none(),
+                "a turn on the stand-in"
+            );
+            let side_call = actor
+                .prepare_chat_completion(false, crate::session::acp_session::CallRole::Side)
+                .await;
+            assert!(
+                side_call.is_err(),
+                "a memory or recap request on the stand-in"
+            );
+            use crate::session::acp_session::{CallRole, ParkGate};
+            use fuigo_sampling_types::DispatchGate as _;
+            let gate =
+                |pick| ParkGate::new(session_id.clone(), CallRole::Side, None).for_pick(pick);
+            assert!(gate(false).check_open().is_err());
+            assert!(
+                gate(true).check_open().is_ok(),
+                "the summary for the user's own pick"
+            );
+            assert!(quiesce::release_for_own_model(&session_id));
+            assert!(gate(false).check_open().is_ok());
+            SessionActor::maybe_start_running_task(actor.clone(), completion_tx).await;
+            assert_eq!(
+                actor.state.lock().await.running_prompt_id(),
+                Some("scheduler-fired-loop-1")
+            );
+        })
+        .await;
+}
+
 /// A monitor event held by the park becomes the usual drain turn after unpark.
 #[tokio::test(flavor = "current_thread")]
 async fn held_monitor_event_drains_after_unpark() {

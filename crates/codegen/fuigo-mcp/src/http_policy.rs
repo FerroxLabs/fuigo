@@ -292,9 +292,9 @@ fn forget_refusal(server_url: &str) {
     }
 }
 
-/// The text a user should see: the specific refusal when there was one, else rmcp's own error.
-pub(crate) fn explain_token_error(error: &dyn std::fmt::Display, refusal: Option<&str>) -> String {
-    refusal.map_or_else(|| error.to_string(), str::to_string)
+/// The refusal comes from the local network policy and can be shown to the user.
+pub(crate) fn explain_token_error(refusal: Option<&str>) -> &str {
+    refusal.unwrap_or("Request failed")
 }
 
 /// `refresh_token()` for callers that only need a verdict: a refused token endpoint is logged with its reason.
@@ -302,8 +302,12 @@ pub(crate) async fn refresh_logged(manager: &AuthorizationManager, server: &str)
     let (outcome, refusal) = capture_refusal(manager.refresh_token()).await;
     match outcome {
         Ok(_) => true,
-        Err(error) => {
-            tracing::warn!(server, error = %explain_token_error(&error, refusal.as_deref()), "OAuth token refresh failed");
+        Err(_) => {
+            tracing::warn!(
+                server,
+                error = explain_token_error(refusal.as_deref()),
+                "OAuth token refresh failed"
+            );
             false
         }
     }
@@ -1311,14 +1315,8 @@ mod tests {
             "{error}"
         );
         let refusal = refusal.expect("the refusal reaches the caller past rmcp's opaque error");
-        assert_eq!(
-            explain_token_error(&"Request failed", Some(&refusal)),
-            refusal
-        );
-        assert_eq!(
-            explain_token_error(&"Request failed", None),
-            "Request failed"
-        );
+        assert_eq!(explain_token_error(Some(&refusal)), refusal);
+        assert_eq!(explain_token_error(None), "Request failed");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 

@@ -123,6 +123,7 @@ impl UsageSummary {
     }
 
     fn saturating_add_row(&self, other: &Self) -> Self {
+        let cost_usd_ticks = merge_cost_ticks(self.cost_usd_ticks, other.cost_usd_ticks);
         Self {
             input_tokens: self.input_tokens.saturating_add(other.input_tokens),
             output_tokens: self.output_tokens.saturating_add(other.output_tokens),
@@ -135,8 +136,13 @@ impl UsageSummary {
             reasoning_tokens: self.reasoning_tokens.saturating_add(other.reasoning_tokens),
             total_tokens: self.total_tokens.saturating_add(other.total_tokens),
             model_calls: self.model_calls.saturating_add(other.model_calls),
-            cost_usd_ticks: merge_cost_ticks(self.cost_usd_ticks, other.cost_usd_ticks),
-            cost_is_partial: self.cost_is_partial || other.cost_is_partial,
+            cost_usd_ticks,
+            cost_is_partial: self.cost_is_partial
+                || other.cost_is_partial
+                || (cost_usd_ticks.is_some()
+                    && [self, other].into_iter().any(|row| {
+                        row.model_calls > 0 && reported_cost_ticks(row.cost_usd_ticks).is_none()
+                    })),
             usage_is_incomplete: self.usage_is_incomplete || other.usage_is_incomplete,
             turn_count: 0,
             primary_model_id: None,
@@ -253,7 +259,18 @@ impl SessionUsageFile {
         Ok(())
     }
 
+    pub(crate) fn apply_switch_usage(&mut self, delta: &UsageSummary) {
+        self.updated_at = chrono::Utc::now().to_rfc3339();
+        if let Some(turn) = self.turns.last_mut() {
+            turn.usage = turn.usage.saturating_add(delta);
+        }
+        self.session = self.session.saturating_add(delta);
+    }
+
     pub fn retain_turns_through(&mut self, max_turn: u32) {
+        if self.turns.is_empty() && self.session.turn_count == 0 {
+            return;
+        }
         if self.session.turn_count > self.turns.len() as u64 {
             // Older rows were capped away (F4): their usage lives only in `session`, so subtract the dropped later rows.
             let mut session = self.session.clone();
@@ -360,10 +377,15 @@ impl SessionUsageFile {
         turn_usage.turn_count = 1;
         turn_usage.primary_model_id = primary_model(&turn_usage.model_usage);
 
+        let row_usage = if self.turns.is_empty() && self.session.turn_count == 0 {
+            self.session.saturating_add(&turn_usage)
+        } else {
+            turn_usage.clone()
+        };
         self.turns.push(TurnUsage {
             turn_number,
             ended_at,
-            usage: turn_usage.clone(),
+            usage: row_usage,
         });
 
         let turn_count = (self.session.turn_count + 1).max(self.turns.len() as u64);

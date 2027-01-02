@@ -547,7 +547,7 @@ fn relay_initialize_does_not_replace_a_windows_post_turn_declaration() {
 async fn resident_screen_ownership_follows_the_loading_connection() {
     tokio::task::LocalSet::new().run_until(async {
         let agent = leader_agent();
-        for (connection, owns) in [(4, false), (5, true)] {
+        for (connection, owns) in [(5, true), (4, false)] {
             let meta = json!({ LEADER_CONNECTION_ID_KEY: connection });
             let caps = json!({ "fuigo/hostOwnsScreen": owns });
             agent.initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1)
@@ -557,10 +557,22 @@ async fn resident_screen_ownership_follows_the_loading_connection() {
         let (id, _rx) = resident(&agent, "screen");
         let init = agent.initialize_request.get().unwrap();
         let handle = agent.resident_handle(&id).unwrap();
-        for (connection, foreign, expected) in [(5, false, true), (4, true, true), (4, false, false)] {
-            let request = load_request("screen", connection, foreign, json!({}));
+        for (connection, foreign, client, expected, detached) in [
+            (5, false, "host", Some(true), true),
+            (4, true, "fuigo-pager", Some(true), true),
+            (4, false, "fuigo-pager", Some(false), false),
+            (6, false, "host", None, true),
+        ] {
+            let request = load_request("screen", connection, foreign, json!({"clientIdentifier":client}));
+            if !foreign {
+                let fresh = crate::session::notifications::SessionClientCaps::new(false, false);
+                agent.set_screen_client(&fresh, request.meta.as_ref(), init);
+                let screen = fresh.screen.lock();
+                assert_eq!((screen.host_owns_screen, screen.detached), (expected, detached));
+            }
             agent.attach_user_message_echo(&id, request.meta.as_ref(), init);
-            assert_eq!(handle.client_caps.host_owns_screen.load(std::sync::atomic::Ordering::Acquire), expected);
+            let screen = handle.client_caps.screen.lock();
+            assert_eq!((screen.host_owns_screen, screen.detached), (expected, detached));
         }
     }).await;
 }

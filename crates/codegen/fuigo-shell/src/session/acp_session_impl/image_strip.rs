@@ -1,7 +1,7 @@
 //! Shell policy for sampler image strips: which strips may rewrite stored history, when, and what the user is told.
 //!
-//! - Only `ServerRejected` with unambiguous blame (exactly one unique URL in the rejected request) may touch history.
-//!   The server's verdict names the request, not an image.
+//! - `RefusedImage` omits the submitted image from future requests while keeping the attachment.
+//! - `ServerRejected` with one distinct URL can also rewrite the model history after a successful retry.
 //! - The rewrite is deferred until that request's `Completed` proves the strip helped; `Failed` drops the buffer.
 //! - The write is gated on a backup and acknowledged from disk ([`StripOutcome`]); only `Applied` claims the stored conversation changed.
 //! - Scope: `chat_history.jsonl` only.
@@ -158,6 +158,39 @@ impl SessionActor {
         reason: StripReason,
     ) {
         let stripped = stripped_urls.len();
+        if reason == StripReason::RefusedImage {
+            let _guard = self.image_strip_rewrite_barrier.lock_strip().await;
+            if !self.turn_stream_drained.lock().contains_key(&request_id) {
+                return;
+            }
+            let outcome = self
+                .chat_state_handle
+                .omit_conversation_images(stripped_urls)
+                .await;
+            let note = if stripped == 1 {
+                "The provider refused an image. It is still in the chat and will be left out of future requests."
+            } else {
+                "The provider refused the request over one or more images. The affected images are still in the chat and will be left out of future requests."
+            };
+            let note = match outcome {
+                StripOutcome::Applied { .. } => {
+                    let not_saved =
+                        crate::session::storage::jsonl::load_repair::image_strip_not_saved_note(
+                            &self.session_info,
+                            self.rebuild_spec.session_writer.as_ref(),
+                        );
+                    not_saved
+                        .map_or_else(|| note.to_string(), |warning| format!("{note} {warning}"))
+                }
+                StripOutcome::WriteFailed { .. } => {
+                    format!("{note} The change could not be saved.")
+                }
+                StripOutcome::NoMatch | StripOutcome::ActorUnavailable => return,
+            };
+            self.send_fuigo_notification(FuigoSessionUpdate::ImageDropped { notes: vec![note] })
+                .await;
+            return;
+        }
         // Blame is judged on unique URLs: the same image attached twice is still one suspect
         // Distinct images are ambiguous, so the strip stays request-local
         let persist_deferred = Self::should_defer_image_strip(&stripped_urls, &reason);

@@ -155,7 +155,9 @@ where
                 // Retry-After is not in Display, so a rendered 429 must not let
                 // size wording re-flag overflow.
                 let context_overflow = e.is_context_overflow()
-                    || (is_context_length_error(&message) && !is_rendered_http_429(&message));
+                    || (!matches!(e, crate::CompactionSampleError::RetryVeto(_))
+                        && is_context_length_error(&message)
+                        && !is_rendered_http_429(&message));
                 // A context overflow is deterministic for *this* input — retrying
                 // the same payload cannot help.
                 let deterministic = e.is_deterministic() || context_overflow;

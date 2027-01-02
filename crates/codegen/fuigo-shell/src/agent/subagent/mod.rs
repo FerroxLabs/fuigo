@@ -2135,6 +2135,7 @@ pub(crate) async fn approve_workflow_failover(
     if !allowed()
         || child
             .send(SessionCommand::PreModelSwitch {
+                cancellable: false,
                 switch: switch(),
                 responds_to,
             })

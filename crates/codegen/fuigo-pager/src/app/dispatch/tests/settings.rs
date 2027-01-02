@@ -1746,7 +1746,7 @@ fn set_simple_mode_propagates_to_every_agent() {
             models: ModelState::default(),
             state: AgentState::Idle,
             tracker: AcpUpdateTracker::new(),
-            cwd: PathBuf::from("/tmp"),
+            cwd: app.cwd.clone(),
             is_worktree: false,
             forked_from: None,
             pending_prompts: std::collections::VecDeque::new(),

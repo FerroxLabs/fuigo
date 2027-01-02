@@ -1,5 +1,7 @@
 # Getting Started
 
+Use `fuigo --screen-reader` for [Screen reader (preview)](32-screen-reader.md), with labeled lines in your terminal history.
+
 Fuigo is a terminal-based AI coding assistant from Ferrox Labs. It runs as a TUI (Terminal User Interface) that understands your codebase, executes shell commands, edits files, searches the web, and manages tasks.
 
 You can use it interactively as a full-screen TUI, run it headlessly for scripting and CI/CD, or integrate it into editors via the Agent Client Protocol (ACP).

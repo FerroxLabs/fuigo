@@ -53,6 +53,7 @@ pub struct PlanComment {
 }
 
 pub struct PlanApprovalViewState {
+    pub(crate) reader_id: u64,
     pub tool_call_id: String,
     pub has_plan: bool,
     pub plan_content: Option<String>,
@@ -97,6 +98,7 @@ impl PlanApprovalViewState {
         let plan_content = request.plan_content.filter(|s| !s.trim().is_empty());
         let has_plan = plan_content.is_some();
         Self {
+            reader_id: crate::app::reader::next_card_id(),
             tool_call_id: request.tool_call_id,
             has_plan,
             plan_content,

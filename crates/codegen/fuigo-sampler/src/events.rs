@@ -23,6 +23,8 @@ pub enum SamplingChannel {
 pub enum StripReason {
     /// A 400 stamped with the invalid-image code: the server's deterministic verdict on this exact payload.
     ServerRejected,
+    /// An image was identified in the sent payload, or the repaired payload succeeded.
+    RefusedImage,
     /// A size/transport heuristic (413, connection reset on upload) or a non-deterministic rejection.
     /// Non-deterministic covers a proxy-wrapped 500, a legacy phrase match, or a mid-stream error.
     /// The failure may be transient and blames no particular image.
@@ -34,6 +36,7 @@ impl StripReason {
     pub fn as_str(self) -> &'static str {
         match self {
             StripReason::ServerRejected => "server_rejected",
+            StripReason::RefusedImage => "refused_image",
             StripReason::PayloadHeuristic => "payload_heuristic",
         }
     }

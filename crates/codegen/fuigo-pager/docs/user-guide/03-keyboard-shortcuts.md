@@ -1,5 +1,7 @@
 # Keyboard Shortcuts
 
+In [Screen reader (preview)](32-screen-reader.md), F6 repeats focus and F7 opens transcript review.
+
 Reference for key bindings in the Fuigo TUI. Bindings are built in and cannot currently be remapped.
 
 ---

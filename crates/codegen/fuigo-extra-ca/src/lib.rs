@@ -5,7 +5,10 @@
 
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::OnceLock;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
@@ -129,13 +132,23 @@ pub fn build_blocking_reqwest_client(
 #[cfg(test)]
 static NATIVE_ROOT_LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+static NATIVE_STORE_TIMED_OUT: LazyLock<tokio::sync::watch::Sender<Option<bool>>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(None));
+
+/// Waits for the first native store read to finish or reach its deadline without starting a read.
+pub async fn native_store_timed_out() -> bool {
+    let mut status = NATIVE_STORE_TIMED_OUT.subscribe();
+    let result = status.wait_for(Option::is_some).await;
+    result.is_ok_and(|value| *value == Some(true))
+}
+
 /// The OS store and extra roots as reqwest certificates, parsed once per process.
 /// Mozilla roots come from reqwest's built-in webpki bundle.
 fn shared_reqwest_roots() -> impl Iterator<Item = reqwest::Certificate> {
     static ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
     ROOTS
         .get_or_init(|| {
-            cached_native_der()
+            native_root_ders()
                 .iter()
                 .map(|der| &der[..])
                 .chain(extra_root_ders().iter().map(|der| &der[..]))
@@ -152,13 +165,25 @@ fn shared_reqwest_roots() -> impl Iterator<Item = reqwest::Certificate> {
         .cloned()
 }
 
-/// The OS trust store certificates, read once per process.
-fn cached_native_der() -> &'static [CertificateDer<'static>] {
+/// Validated OS trust store certificates, read once per process with a deadline.
+pub fn native_root_ders() -> &'static [CertificateDer<'static>] {
     static CERTS: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
     CERTS.get_or_init(|| {
         #[cfg(test)]
         NATIVE_ROOT_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let native = rustls_native_certs::load_native_certs();
+        let native = read_native_store(
+            Duration::from_secs(8),
+            rustls_native_certs::load_native_certs,
+        );
+        NATIVE_STORE_TIMED_OUT
+            .send_replace(Some(matches!(&native, Err(RecvTimeoutError::Timeout))));
+        let native = match native {
+            Ok(native) => native,
+            Err(error) => {
+                tracing::warn!(%error, "system certificate read did not complete");
+                return Vec::new();
+            }
+        };
         if !native.errors.is_empty() {
             tracing::warn!(
                 native_root_error_count = native.errors.len(),
@@ -177,11 +202,27 @@ fn cached_native_der() -> &'static [CertificateDer<'static>] {
     })
 }
 
+fn read_native_store(
+    limit: Duration,
+    load: impl FnOnce() -> rustls_native_certs::CertificateResult + Send + 'static,
+) -> Result<rustls_native_certs::CertificateResult, RecvTimeoutError> {
+    let (send, receive) = std::sync::mpsc::channel();
+    let deadline = std::time::Instant::now() + limit;
+    std::thread::Builder::new()
+        .name("native-certificates".into())
+        .spawn(move || {
+            let _ = send.send(load());
+        })
+        .map_err(|_| RecvTimeoutError::Disconnected)?;
+    // Dropping the handle lets a stuck system call outlive the wait without holding up exit.
+    receive.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+}
+
 /// A rustls config over the process-wide roots: OS store, Mozilla bundle, extra.
 fn client_config_with_shared_roots() -> rustls::ClientConfig {
     ensure_default_crypto_provider();
     let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(cached_native_der().iter().cloned());
+    roots.add_parsable_certificates(native_root_ders().iter().cloned());
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     roots.add_parsable_certificates(extra_root_ders().iter().cloned().map(CertificateDer::from));
     // Must stay on builder(): naming a provider here would bypass the per-target choice in ensure_default_crypto_provider.

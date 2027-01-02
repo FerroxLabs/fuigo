@@ -977,6 +977,7 @@ fn slash_new_dispatches_new_session() {
 #[test]
 fn new_session_falls_back_to_app_cwd_on_welcome_screen() {
     let mut app = test_app();
+    let expected_cwd = app.cwd.clone();
     assert!(matches!(app.active_view, ActiveView::Welcome));
     let effects = dispatch(Action::NewSession, &mut app);
     let create = effects
@@ -984,7 +985,7 @@ fn new_session_falls_back_to_app_cwd_on_welcome_screen() {
         .find(|e| matches!(e, Effect::CreateSession { .. }));
     assert!(create.is_some(), "expected CreateSession effect");
     match create.unwrap() {
-        Effect::CreateSession { cwd, .. } => assert_eq!(cwd, &PathBuf::from("/tmp")),
+        Effect::CreateSession { cwd, .. } => assert_eq!(cwd, &expected_cwd),
         _ => unreachable!(),
     }
     let new_id = AgentId(0);

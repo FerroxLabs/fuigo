@@ -10,7 +10,7 @@ use super::state::check_elicit_url;
 use super::*;
 use crate::theme::Theme;
 
-fn form_req() -> McpElicitExtRequest {
+pub(crate) fn form_req() -> McpElicitExtRequest {
     McpElicitExtRequest {
         session_id: "s".into(),
         tool_call_id: "mcp-elicit-1".into(),
@@ -458,7 +458,7 @@ fn url_accept_transitions_to_waiting_and_keeps_id() {
 
 // ── multi-select ───────────────────────────────────────────────────────────
 
-fn multi_select_req() -> McpElicitExtRequest {
+pub(crate) fn multi_select_req() -> McpElicitExtRequest {
     let mut req = form_req();
     req.mode = McpElicitModeFields::Form {
         requested_schema: Some(json!({

@@ -148,6 +148,22 @@ pub struct CancelTurnViewState {
     pub active_idx: usize,
     pub running_count: usize,
 }
+pub(crate) fn filter_doc_entries<'a>(
+    entries: &'a [DocEntry],
+    query: &str,
+) -> Vec<(usize, &'a DocEntry)> {
+    let query = query.to_lowercase();
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            query.is_empty()
+                || entry.title.to_lowercase().contains(&query)
+                || entry.description.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
 /// Returns a ready-to-open DocPicker modal for the how-to guides list.
 ///
 /// `previous_palette` is the saved command-palette state.

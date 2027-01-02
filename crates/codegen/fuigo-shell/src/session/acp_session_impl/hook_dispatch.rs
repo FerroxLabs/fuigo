@@ -772,6 +772,8 @@ impl SessionActor {
         let cancel_token = tokio_util::sync::CancellationToken::new();
         // Dropped with this future (the hook timed out, or the turn was cancelled), so no child outlives its hook.
         let _cancel_on_drop = cancel_token.clone().drop_guard();
+        super::sampler_turn::check_own_model(&self.session_info.id.0)
+            .map_err(|error| ModelHookError::Failed(error.to_string()))?;
         super::sampler_turn::check_refusal_dispatch(&self.session_info.id.0)
             .map_err(|error| ModelHookError::Failed(error.to_string()))?;
         let result = ChannelBackend::new(event_tx)

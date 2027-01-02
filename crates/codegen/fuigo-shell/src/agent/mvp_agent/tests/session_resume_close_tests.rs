@@ -23,7 +23,7 @@ fn mcp_servers() -> Vec<acp::McpServer> {
 fn resume_request(meta: serde_json::Value) -> acp::ResumeSessionRequest {
     acp::ResumeSessionRequest::new(
         acp::SessionId::new("sess-resume"),
-        std::path::PathBuf::from("/tmp/proj"),
+        crate::test_support::abs_tmp().join("proj"),
     )
     .mcp_servers(mcp_servers())
     .meta(meta_of(meta))
@@ -39,7 +39,7 @@ async fn exited_thread() -> crate::session::SessionThread {
 fn expected_load(meta: serde_json::Value) -> acp::LoadSessionRequest {
     acp::LoadSessionRequest::new(
         acp::SessionId::new("sess-resume"),
-        std::path::PathBuf::from("/tmp/proj"),
+        crate::test_support::abs_tmp().join("proj"),
     )
     .mcp_servers(mcp_servers())
     .meta(meta_of(meta))
@@ -53,7 +53,7 @@ fn resume_refuses_additional_directories_it_cannot_honor() {
         let err = super::build_minimal_agent_for_tests()
             .resume_session(
                 resume_request(json!({}))
-                    .additional_directories(vec![std::path::PathBuf::from("/tmp/extra")]),
+                    .additional_directories(vec![crate::test_support::abs_tmp().join("extra")]),
             )
             .await
             .expect_err("resume must refuse roots it drops");
@@ -208,7 +208,7 @@ fn attaching_to_a_resident_session_does_not_wait_on_its_live_thread() {
         );
         let mut attach = std::pin::pin!(agent.load_session(acp::LoadSessionRequest::new(
             sid.clone(),
-            std::path::PathBuf::from("/tmp/proj"),
+            crate::test_support::abs_tmp().join("proj"),
         )));
         assert!(
             futures::poll!(attach.as_mut()).is_ready(),

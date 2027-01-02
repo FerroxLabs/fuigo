@@ -651,12 +651,8 @@ impl AgentView {
                     let text = self.prompt.text().trim().to_string();
                     let can_send_now = self.can_send_now();
                     // A pager slash command is a command, not an interjection: run it (or queue it behind the running turn) as Enter would
-                    if self.prompt_input_mode == PromptInputMode::Normal
-                        && !self.prompt.has_submission_mark()
-                        && crate::slash::is_complete_builtin_invocation(
-                            &text,
-                            self.prompt.slash_controller.registry(),
-                        )
+                    if !self.prompt.has_submission_mark()
+                        && self.composer_has_builtin(&text)
                         && let Some(text) = self.prompt.try_send()
                     {
                         return InputOutcome::Action(self.prompt_input_mode.send_action(text));

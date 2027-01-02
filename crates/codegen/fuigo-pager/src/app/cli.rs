@@ -1152,7 +1152,10 @@ pub struct PagerArgs {
     /// To default plain `fuigo` to minimal, set `[ui] screen_mode = "minimal"` in ~/.fuigo/config.toml.
     #[arg(long = "minimal")]
     pub minimal: bool,
-    /// Open in the standard fullscreen TUI for this session, overriding a config `[ui] screen_mode = "minimal"` preference.
+    /// Use Screen reader (preview), with linear text in terminal history.
+    #[arg(long, conflicts_with_all = ["minimal", "fullscreen"])]
+    pub screen_reader: bool,
+    /// Open in the standard fullscreen TUI for this session, overriding a saved screen mode preference.
     /// Session-scoped only, does not write config.
     /// Fullscreen-vs-inline still follows the alt-screen policy (--no-alt-screen, [terminal] alt_screen, terminal auto-detection).
     #[arg(long = "fullscreen", conflicts_with = "minimal")]
@@ -2158,16 +2161,23 @@ mod tests {
         assert!(PagerArgs::try_parse_cli_from(["fuigo", "--fork", "a", "-r", "b"]).is_err());
         assert!(PagerArgs::try_parse_cli_from(["fuigo", "--fork", "a", "-c"]).is_err());
     }
-    /// The screen-mode flags are mutually exclusive.
-    /// The pair exists so one can override the other's sticky config value; accepting both in one invocation would be ambiguous.
     #[test]
-    fn minimal_and_fullscreen_flags_conflict() {
+    fn screen_mode_flags_conflict() {
         let args = PagerArgs::try_parse_from(["fuigo", "--minimal"]).unwrap();
         assert!(args.minimal && !args.fullscreen);
         let args = PagerArgs::try_parse_from(["fuigo", "--fullscreen"]).unwrap();
         assert!(args.fullscreen && !args.minimal);
-        let err = PagerArgs::try_parse_from(["fuigo", "--minimal", "--fullscreen"]).unwrap_err();
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let args =
+            PagerArgs::try_parse_from(["fuigo", "--screen-reader", "--no-alt-screen"]).unwrap();
+        assert!(args.screen_reader && args.no_alt_screen);
+        for (one, other) in [
+            ("--minimal", "--fullscreen"),
+            ("--screen-reader", "--minimal"),
+            ("--screen-reader", "--fullscreen"),
+        ] {
+            let err = PagerArgs::try_parse_from(["fuigo", one, other]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
     #[test]
     fn agent_plugin_dir_repeatable_and_canonicalized() {

@@ -85,6 +85,7 @@ fn test_app() -> AppView {
     AppView {
         pending_startup: None,
         active_view: ActiveView::Welcome,
+        reader: None,
         auth_return_view: None,
         agents: IndexMap::new(),
         next_agent_id: 0,
@@ -92,7 +93,7 @@ fn test_app() -> AppView {
         registry: crate::actions::ActionRegistry::defaults(),
         settings_registry: std::sync::Arc::new(crate::settings::SettingsRegistry::defaults()),
         current_ui: fuigo_shell::agent::config::UiConfig::default(),
-        cwd: PathBuf::from("/tmp"),
+        cwd: std::env::temp_dir(),
         cwd_has_git_ancestor: false,
         acp_tx: tx,
         scratch: crate::scrollback::render::ScratchBuffer::new(),
@@ -375,7 +376,7 @@ fn make_test_agent_session(app: &AppView, id: AgentId, sid: &str) -> AgentSessio
         models: ModelState::default(),
         state: AgentState::Idle,
         tracker: AcpUpdateTracker::new(),
-        cwd: PathBuf::from("/tmp"),
+        cwd: app.cwd.clone(),
         is_worktree: false,
         forked_from: None,
         pending_prompts: std::collections::VecDeque::new(),
@@ -611,10 +612,9 @@ pub(super) fn end_turn() -> Action {
 }
 /// Plant a Build session under the process `fuigo_home()` (OnceLock-cached; do not rely on setting `FUIGO_HOME` mid-process).
 /// Caller must remove `sess_dir`.
-fn plant_local_build_session(cwd: &std::path::Path, session_id: &str) -> std::path::PathBuf {
-    let home = fuigo_shell::util::fuigo_home::fuigo_home();
-    let encoded = fuigo_shell::util::fuigo_home::encode_cwd_dirname(&cwd.to_string_lossy());
-    let sess_dir = home.join("sessions").join(encoded).join(session_id);
+#[allow(clippy::disallowed_methods)] // test fixture
+fn plant_local_build_session(cwd: &std::path::Path, session_id: &str) -> PathBuf {
+    let sess_dir = fuigo_config::sessions_cwd_dir(&fuigo_paths::path_key(cwd)).join(session_id);
     std::fs::create_dir_all(&sess_dir).expect("plant session dir");
     std::fs::write(sess_dir.join("summary.json"), b"{}").expect("plant summary");
     sess_dir
@@ -652,7 +652,7 @@ fn insert_placeholder_agent(app: &mut AppView, id: AgentId) {
             models: ModelState::default(),
             state: AgentState::Idle,
             tracker: AcpUpdateTracker::new(),
-            cwd: PathBuf::from("/tmp"),
+            cwd: app.cwd.clone(),
             is_worktree: false,
             forked_from: None,
             pending_prompts: std::collections::VecDeque::new(),
@@ -813,7 +813,7 @@ fn two_agent_app_with_bg_task() -> AppView {
             models: ModelState::default(),
             state: AgentState::Idle,
             tracker: AcpUpdateTracker::new(),
-            cwd: PathBuf::from("/tmp"),
+            cwd: app.cwd.clone(),
             is_worktree: false,
             forked_from: None,
             pending_prompts: std::collections::VecDeque::new(),

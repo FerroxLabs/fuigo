@@ -273,6 +273,79 @@ pub(crate) fn read_stamp(server: &acp::McpServer) -> Option<AdmissionStamp> {
     serde_json::from_value(meta_ref(server)?.get(ADMISSION_META_KEY)?.clone()).ok()
 }
 
+pub(crate) fn read_tool_cache_stamp(server: &acp::McpServer) -> Option<AdmissionStamp> {
+    let stamp = read_stamp(server)?;
+    let mark = meta_ref(server)?.get(ADMISSION_META_KEY)?;
+    if mark
+        .get("skipToolCache")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return None;
+    }
+    let late_value = |value: &str| {
+        value.contains(fuigo_config::FIRST_PARTY_KEY_ENV_VAR)
+            || value.contains("${session_id}")
+            || value.contains("{{session_id}}")
+    };
+    let headers_are_static =
+        |headers: &[acp::HttpHeader]| headers.iter().all(|header| !late_value(&header.value));
+    let static_values = match server {
+        acp::McpServer::Stdio(s) => {
+            !s.args.iter().any(|arg| late_value(arg))
+                && !s.env.iter().any(|env| late_value(&env.value))
+        }
+        acp::McpServer::Http(s) => headers_are_static(&s.headers),
+        acp::McpServer::Sse(s) => headers_are_static(&s.headers),
+        _ => false,
+    };
+    static_values.then_some(stamp)
+}
+
+pub(crate) fn skip_tool_cache(server: &mut acp::McpServer) {
+    if let Some(mark) = meta_mut(server)
+        .and_then(|meta| meta.as_mut()?.get_mut(ADMISSION_META_KEY))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        mark.insert("skipToolCache".to_owned(), true.into());
+    }
+}
+
+pub(crate) fn has_external_tool_cache_values(config: &McpServerConfig) -> bool {
+    let has_reference = |value: &str| value.contains('$');
+    let values_have_references = |values: &Option<std::collections::HashMap<String, String>>| {
+        values
+            .as_ref()
+            .is_some_and(|values| values.values().any(|value| has_reference(value)))
+    };
+    match &config.transport {
+        McpServerTransportConfig::Stdio {
+            command, args, env, ..
+        } => {
+            has_reference(command)
+                || args.iter().any(|arg| has_reference(arg))
+                || values_have_references(env)
+        }
+        McpServerTransportConfig::StreamableHttp {
+            url,
+            headers,
+            bearer_token_env_var,
+            bearer_token_file,
+            headers_helper,
+            oauth_client_secret_env_var,
+            ..
+        } => {
+            has_reference(url)
+                || values_have_references(headers)
+                || bearer_token_env_var.is_some()
+                || bearer_token_file.is_some()
+                || headers_helper.is_some()
+                || oauth_client_secret_env_var.is_some()
+                || config.oauth.is_some()
+        }
+    }
+}
+
 /// Mark `server` as built by an uncovered source (`plugin`, `client` or `managed`): the gate admits it without a check.
 /// Every other launch object must carry a stamp; one with neither is held (fail closed: a covered loader that lost its
 /// stamp never starts silently). The mark lives under the stamp's key, so whatever strips a stamp strips it too.
@@ -466,6 +539,9 @@ pub(crate) fn stamp_from_config(
         oauth: oauth_source(expanded),
     };
     set_stamp(server, &stamp);
+    if resolved.transport != expanded.transport || has_external_tool_cache_values(resolved) {
+        skip_tool_cache(server);
+    }
 }
 
 // ── store ────────────────────────────────────────────────────────────
@@ -767,19 +843,26 @@ fn with_session_approvals(mut file: StoreFile) -> StoreFile {
 /// unless `digest` is in `key`'s approved set; never changes that set. `Ok(false)` when the seal was already `seal`
 /// (nothing written). An Unavailable store is refused like every write; under a Linux sandbox the store is
 /// read-only and the write fails. Callers write the cache file only after `Ok`.
-pub(crate) fn seal_tool_cache_at(path: &Path, key: &str, digest: &str, seal: &str) -> Result<bool> {
+pub(crate) fn seal_tool_cache_at(
+    path: &Path,
+    approved_key: &str,
+    cache_key: &str,
+    digest: &str,
+    seal: &str,
+) -> Result<bool> {
     let approved = store_edit(path, |file| {
         if !file
             .servers
-            .get(key)
+            .get(approved_key)
             .is_some_and(|set| set.iter().any(|d| d == digest))
         {
             return (false, None);
         }
-        if file.tool_cache.get(key).is_some_and(|s| s == seal) {
+        if file.tool_cache.get(cache_key).is_some_and(|s| s == seal) {
             return (false, Some(false));
         }
-        file.tool_cache.insert(key.to_owned(), seal.to_owned());
+        file.tool_cache
+            .insert(cache_key.to_owned(), seal.to_owned());
         (true, Some(true))
     })?;
     approved.ok_or_else(|| {
@@ -787,8 +870,17 @@ pub(crate) fn seal_tool_cache_at(path: &Path, key: &str, digest: &str, seal: &st
     })
 }
 
-pub(crate) fn seal_tool_cache(key: &str, digest: &str, seal: &str) -> Result<bool> {
-    seal_tool_cache_at(&store_path(), key, digest, seal)
+pub(crate) fn seal_tool_cache(
+    key: &str,
+    cache_key: &str,
+    digest: &str,
+    seal: &str,
+) -> Result<bool> {
+    seal_tool_cache_at(&store_path(), key, cache_key, digest, seal)
+}
+
+pub(crate) fn lazy_cache_key(key: &str) -> String {
+    format!("mcp-lazy-v1\0{key}")
 }
 
 /// `fuigo mcp approvals reset`: rename the store aside (`.bad-<UTC>`), so the next launch bootstraps and records every

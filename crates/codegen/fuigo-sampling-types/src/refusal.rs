@@ -676,6 +676,7 @@ pub fn fuigo_upstream(status: u16, headers: &Value, body: &Value) -> UpstreamErr
         flux_routed: true,
         classification: None,
         stream_should_retry: None,
+        image_parameter: None,
         client_hold: {
             let hold = ClientHold {
                 code: named.clone(),

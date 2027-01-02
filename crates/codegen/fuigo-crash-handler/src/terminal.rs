@@ -45,23 +45,40 @@ pub const MOUSE_PASTE_RESET: &[u8] =
 pub const RESTORE_SEQ: &[u8] =
     b"\x1b[?2026l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[?1049l";
 
+static PASTE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_paste_only_restore(enabled: bool) {
+    PASTE_ONLY.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(any(unix, windows))]
+fn restore_bytes() -> &'static [u8] {
+    if PASTE_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        b"\r\n\x1b[?2004l"
+    } else {
+        RESTORE_SEQ
+    }
+}
+
 /// Write terminal restore sequences to stderr using raw `libc::write`.
 ///
 /// This is async-signal-safe: it only calls `write(2)` on fd 2 (stderr).
 /// Called from the signal handler after writing the crash blob.
 #[cfg(unix)]
 pub fn restore_in_signal_handler() {
+    let bytes = restore_bytes();
     unsafe {
         libc::write(
             2, // stderr
-            RESTORE_SEQ.as_ptr() as *const libc::c_void,
-            RESTORE_SEQ.len(),
+            bytes.as_ptr() as *const libc::c_void,
+            bytes.len(),
         );
     }
 }
 
 #[cfg(windows)]
 pub fn restore_in_signal_handler() {
+    let bytes = restore_bytes();
     unsafe {
         let stderr = windows_sys::Win32::System::Console::GetStdHandle(
             windows_sys::Win32::System::Console::STD_ERROR_HANDLE,
@@ -70,8 +87,8 @@ pub fn restore_in_signal_handler() {
             let mut written: u32 = 0;
             windows_sys::Win32::Storage::FileSystem::WriteFile(
                 stderr,
-                RESTORE_SEQ.as_ptr(),
-                RESTORE_SEQ.len() as u32,
+                bytes.as_ptr(),
+                bytes.len() as u32,
                 &mut written,
                 std::ptr::null_mut(),
             );

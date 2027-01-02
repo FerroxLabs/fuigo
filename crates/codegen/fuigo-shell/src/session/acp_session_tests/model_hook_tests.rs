@@ -169,6 +169,36 @@ async fn a_model_the_session_does_not_have_is_never_replaced() {
         .await;
 }
 
+/// A session whose own model is gone sends no hook input to the model it runs meanwhile.
+#[tokio::test(flavor = "current_thread")]
+async fn a_hook_sends_nothing_on_a_stand_in() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            for (session, kind) in [("h2-stand-in-p", "prompt"), ("h2-stand-in-a", "agent")] {
+                let (tx, mut rx) = mpsc::unbounded_channel::<SubagentEvent>();
+                let hook = serde_json::json!({ "type": kind, "prompt": "ok?" });
+                let actor = actor_on(server.url(), session, hooks(hook), Some(tx)).await;
+                crate::session::quiesce::hold_for_own_model(session);
+                let result = pre_tool_use(&actor).await;
+                crate::session::quiesce::release_for_own_model(session);
+                assert!(
+                    matches!(&result.results[0], HookRunResult::Failed { error, .. } if error.contains("choose a model")),
+                    "{:?}",
+                    result.results
+                );
+                assert!(rx.try_recv().is_err(), "a child on the stand-in");
+            }
+            assert!(server.request_bodies().is_empty());
+        })
+        .await;
+}
+
 /// An agent hook asks for a foreground, unsurfaced child; when the hook times out the child is cancelled.
 #[tokio::test(flavor = "current_thread")]
 async fn a_timed_out_agent_hook_cancels_its_child() {

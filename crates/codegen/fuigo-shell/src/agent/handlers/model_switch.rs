@@ -74,8 +74,20 @@ pub(crate) async fn apply_pick(
         .await
         .ok_or_else(|| crate::acp_error::invalid_params("unknown session id"))?;
     let mut config_guard = Some(agent.config_mutation_lock(&session_id).lock_owned().await);
+    let control = pick.and_then(|pick| pick.control.as_ref());
+    let catalog_generation = control.map(|_| agent.models_manager.catalog_reload_generation());
     pick.map_or(Ok(()), |pick| pick.still_wanted())?;
     let handle = agent.resident_handle(&session_id).unwrap_or(handle);
+    // The restore may have waited for the list or for this lock while the user chose another model.
+    if matches!(
+        hooks,
+        Some(crate::session::ModelSwitchOrigin::Restore { .. })
+    ) && agent.left_saved_model(&session_id, &model_id)
+    {
+        return Err(crate::acp_error::invalid_request(
+            "the user chose another model; the saved one is not restored",
+        ));
+    }
     let auto = matches!(hooks, Some(crate::session::ModelSwitchOrigin::Auto));
     let check_parent = || {
         if auto
@@ -292,6 +304,7 @@ pub(crate) async fn apply_pick(
         let (pre_tx, pre_rx) = oneshot::channel();
         let _ = handle.cmd_tx.send(SessionCommand::PreModelSwitch {
             switch: hook_switch(origin),
+            cancellable: pick.is_some_and(|pick| pick.control.is_some()),
             responds_to: pre_tx,
         });
         // The hook may run for its whole timeout and may call back into this session: do not hold the config lock.
@@ -301,10 +314,13 @@ pub(crate) async fn apply_pick(
             .map_err(|_| crate::acp_error::session_unavailable("PreModelSwitch: actor closed"))??;
         config_guard = Some(agent.config_mutation_lock(&session_id).lock_owned().await);
         pick.map_or(Ok(()), |pick| pick.still_wanted())?;
-        if agent
-            .resident_handle(&session_id)
-            .is_none_or(|now| now.model_id != handle.model_id)
-        {
+        if agent.resident_handle(&session_id).is_none_or(|now| {
+            now.model_id != handle.model_id
+                || catalog_generation.is_some_and(|generation| {
+                    !now.cmd_tx.same_channel(&handle.cmd_tx)
+                        || generation != agent.models_manager.catalog_reload_generation()
+                })
+        }) {
             return Err(crate::acp_error::invalid_request(
                 "the session's model changed while the PreModelSwitch hook ran; retry the switch",
             ));
@@ -361,11 +377,17 @@ pub(crate) async fn apply_pick(
     // The window is computed once, by the actor's `effective_window`, for automatic and user switches alike
     // (never above `window_for_pair`). the actor caps the debug `context_window_override` on `auto`.
     let rebuilt_tools = if let Some(def) = pending_rebuild_definition {
+        if let Some(control) = control {
+            control
+                .dispatched
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let (rebuild_tx, rebuild_rx) = oneshot::channel();
         let _ = handle
             .cmd_tx
             .send(SessionCommand::RebuildAgentForDefinition {
                 definition: def,
+                control: control.cloned(),
                 responds_to: rebuild_tx,
             });
         let rebuild_result = rebuild_rx
@@ -406,7 +428,14 @@ pub(crate) async fn apply_pick(
         Some(model.info()),
     );
     let summary_primary = model_sampling.clone();
-    pick.map_or(Ok(()), |pick| pick.still_wanted())?;
+    if !did_rebuild || control.is_none() {
+        pick.map_or(Ok(()), |pick| pick.still_wanted())?;
+    }
+    if let Some(control) = control {
+        control
+            .dispatched
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let (tx, rx) = oneshot::channel();
     let _ = handle.cmd_tx.send(SessionCommand::SetSessionModel {
         sampling_config: model_sampling,
@@ -420,6 +449,7 @@ pub(crate) async fn apply_pick(
         auto,
         origin_auto,
         catalog_key: variant.is_none().then(|| to_model.clone()),
+        control: control.filter(|_| !did_rebuild).cloned(),
         responds_to: tx,
     });
     let updated_model = rx
@@ -470,7 +500,9 @@ pub(crate) async fn apply_pick(
     }
     // A later pick replaced this one while the session changed its model. The session runs it until that one lands,
     // as told above, but it is not the user's choice any more.
-    pick.map_or(Ok(()), |pick| pick.still_wanted())?;
+    if control.is_none() {
+        pick.map_or(Ok(()), |pick| pick.still_wanted())?;
+    }
     if user_pick {
         agent.pin_session_model(&session_id).await;
     }

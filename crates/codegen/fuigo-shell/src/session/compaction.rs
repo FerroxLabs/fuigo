@@ -3,7 +3,8 @@
 //! These methods form a second `impl SessionActor` block that lives alongside the primary one in `acp_session.rs`.
 use super::SessionActor;
 use super::is_project_instructions;
-use crate::session::acp_session::CallRole;
+use crate::agent::credential_scrub::{SwitchControl, switch_summary_error};
+use crate::session::acp_session::{CallRole, switch_outcome_unknown};
 use crate::session::compaction_config::{
     AsyncCompactionCache, CompactionKey, MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS, SUPPRESS_AUTH,
     SUPPRESS_NONE, SUPPRESS_STICKY, SUPPRESS_TURN, SUPPRESS_UNTIL_SUCCESS,
@@ -17,6 +18,7 @@ use crate::session::helpers::session_compact::{
     retain_session_asset_files,
 };
 use crate::session::persistence::PersistenceMsg;
+use crate::session::quiesce;
 use crate::session::two_pass::{
     TWO_PASS_DEFAULT_SPLIT_FRACTION, build_two_pass_pass1_history, build_two_pass_pass2_history,
     note_for_two_pass_pass2, split_conversation_for_two_pass,
@@ -95,8 +97,14 @@ fn fingerprint_prefix(items: &[ConversationItem]) -> u64 {
                 }
                 &[]
             }
-            ConversationItem::User(u) => &u.content,
-            ConversationItem::ToolResult(t) => &t.images,
+            ConversationItem::User(u) => {
+                u.rejected_image_parts.hash(&mut h);
+                &u.content
+            }
+            ConversationItem::ToolResult(t) => {
+                t.rejected_image_parts.hash(&mut h);
+                &t.images
+            }
             _ => &[],
         };
         for part in images {
@@ -164,8 +172,18 @@ pub(super) struct CompactionSettings {
     summary_limit: u64,
     request_limit: u64,
     flux_trims: bool,
+    switch: Option<SwitchSummary>,
+    pub(super) legacy_family_switch: bool,
     /// The server just refused the question itself for its size (413).
     size_refused: bool,
+}
+
+#[derive(Clone)]
+struct SwitchSummary {
+    sampler: Box<fuigo_sampler::SamplerConfig>,
+    control: Arc<SwitchControl>,
+    credentials_revision: u64,
+    template: Option<String>,
 }
 
 pub(super) struct AutoCompactAttempt {
@@ -174,6 +192,26 @@ pub(super) struct AutoCompactAttempt {
 }
 
 impl SessionActor {
+    fn summary_usage_recorder(
+        &self,
+        settings: &CompactionSettings,
+    ) -> crate::session::helpers::full_replace_compaction::SummaryUsageRecorder {
+        if settings.legacy_family_switch {
+            return Arc::new(|_, _, _| {});
+        }
+        let chat = self.chat_state_handle.clone();
+        let current = self.current_prompt_id.clone();
+        let prompt =
+            crate::session::prompt_scope::PromptScope::current().and_then(|scope| scope.prompt_id);
+        Arc::new(move |model, usage, cost| {
+            let current = current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let attributable = prompt.is_some() && prompt == *current;
+            chat.record_side_call_usage(model.to_owned(), usage, cost, attributable);
+        })
+    }
+
     /// Two-pass is active for this session when the flag resolved on at build and the agent is not one that keeps its single short self-summary.
     pub(crate) fn two_pass_active(&self) -> bool {
         let agent = self.agent.borrow();
@@ -230,20 +268,28 @@ impl SessionActor {
         } else {
             cancel
         };
-        match generate_session_compact(
+        let record = self.summary_usage_recorder(settings);
+        let summary = Box::pin(generate_session_compact(
             history,
             compaction_tool_tokens,
             tools,
             hosted_tools,
-            client,
+            client.clone(),
             self.session_info.id.clone(),
             &sampling_config,
             self.inference_idle_timeout,
             wall_clock_budget_secs,
             tool_choice,
             &cancel,
-        )
-        .await
+        ));
+        match client
+            .scope_usage(
+                sampling_config.model.clone(),
+                false,
+                move |model, usage, cost, _| record(model, usage, cost),
+                summary,
+            )
+            .await
         {
             // An idle summary cut off at the output limit is incomplete: it never replaces the conversation.
             Ok(out) if idle && out.truncated => {
@@ -281,7 +327,11 @@ impl SessionActor {
     fn compaction_settings_changed(&self, settings: &CompactionSettings) -> bool {
         self.chat_state_handle.sampling_config_revision() != settings.sampling_revision
             || self.models_manager.catalog_reload_generation() != settings.catalog_revision
-            || *self.compaction.threshold_source.borrow() != settings.key.source
+            || if let Some(switch) = &settings.switch {
+                self.chat_state_handle.credentials_revision() != switch.credentials_revision
+            } else {
+                *self.compaction.threshold_source.borrow() != settings.key.source
+            }
     }
 
     async fn raw_compaction_snapshot(&self) -> Option<(SamplingConfig, u64)> {
@@ -304,8 +354,18 @@ impl SessionActor {
         cfg: SamplingConfig,
         sampling_revision: u64,
     ) -> CompactionSettings {
-        let catalog_revision = self.models_manager.catalog_reload_generation();
         let source = self.compaction.threshold_source.borrow().clone();
+        self.compaction_settings_for(cfg, sampling_revision, source, false)
+    }
+
+    fn compaction_settings_for(
+        &self,
+        cfg: SamplingConfig,
+        sampling_revision: u64,
+        source: crate::session::AutoCompactThreshold,
+        switching: bool,
+    ) -> CompactionSettings {
+        let catalog_revision = self.models_manager.catalog_reload_generation();
         let catalog_key = source.catalog_key.clone().unwrap_or_else(|| {
             let requested = acp::ModelId::new(cfg.model.clone());
             self.models_manager
@@ -322,8 +382,10 @@ impl SessionActor {
         let flux_trims = user_set.is_some();
         let flux_cap = user_set == Some(false);
         let resolved = source.effective(window, self.startup_hints.non_interactive);
-        self.compaction.threshold_percent.set(resolved);
-        self.compaction.flux_cap.set(flux_cap);
+        if !switching {
+            self.compaction.threshold_percent.set(resolved);
+            self.compaction.flux_cap.set(flux_cap);
+        }
         let threshold = if flux_cap {
             resolved.min(crate::util::config::FLUX_AUTO_COMPACT_THRESHOLD_PERCENT)
         } else {
@@ -332,7 +394,7 @@ impl SessionActor {
         let density = self.compaction.density.borrow();
         let (estimate, counted) = density
             .as_ref()
-            .filter(|(model, estimate, _)| cfg.model == *model && *estimate > 0)
+            .filter(|(model, estimate, _)| !switching && cfg.model == *model && *estimate > 0)
             .map_or((1, 1), |(_, estimate, counted)| (*estimate, *counted));
         let request_limit = window.saturating_mul(estimate) / counted.max(estimate).max(1);
         let summary_limit = if flux_trims {
@@ -357,6 +419,8 @@ impl SessionActor {
             summary_limit,
             request_limit,
             flux_trims,
+            switch: None,
+            legacy_family_switch: false,
             size_refused: false,
         }
     }
@@ -369,6 +433,12 @@ impl SessionActor {
         role: CallRole,
         idle: bool,
     ) -> Result<(fuigo_sampler::SamplerConfig, fuigo_sampler::SamplingClient), acp::Error> {
+        if let Some(switch) = &settings.switch {
+            let config = (*switch.sampler).clone();
+            let client = fuigo_sampler::SamplingClient::new(config.clone())
+                .map_err(|error| self.to_acp_error(error))?;
+            return Ok((config, client));
+        }
         let Some(token) = idle.then(|| self.idle_attempt_token()).flatten() else {
             return self.compaction_sampler(settings, role).await;
         };
@@ -413,6 +483,7 @@ impl SessionActor {
                 creds,
                 role,
                 settings.key.threshold,
+                None,
             )
             .await;
         let client =
@@ -1553,16 +1624,18 @@ impl SessionActor {
             tracing::warn!(session_id = %self.session_info.id, %error, "compaction refused");
             return Err(crate::acp_error::compaction(error));
         }
+        let switch = settings.switch.as_ref();
+        let switching = switch.is_some();
         let (cancel, _cancel_scope) = self.compaction.cancel.enter();
         // An idle apply runs on its attempt's own token: it stays cancelled even when a waiter abandoned the shared scope.
         let cancel = match idle.then(|| self.idle_attempt_token()).flatten() {
             Some(token) => token,
-            None => cancel,
+            None => switch.map_or(cancel, |switch| switch.control.cancel.clone()),
         };
         let tokens_before = self.chat_state_handle.get_total_tokens().await;
         tracing::Span::current().record("compaction_tokens_before", tokens_before as i64);
         // An idle attempt counts only once its commit landed: the auto path records it after Ok.
-        if !idle {
+        if !idle && !switching {
             self.signals_handle().record_compaction(tokens_before);
         }
         let trigger_str = match trigger {
@@ -1615,7 +1688,7 @@ impl SessionActor {
             let detail = format!("compaction blocked by PreCompact hook '{hook_name}': {reason}");
             tracing::info!(session_id = %self.session_info.id, %detail, "compaction blocked by hook");
             // An automatic compaction is skipped until the next turn, so a blocked overflow check does not loop on it.
-            if matches!(trigger, fuigo_telemetry::events::CompactionTrigger::Auto) {
+            if !switching && matches!(trigger, fuigo_telemetry::events::CompactionTrigger::Auto) {
                 self.suppress_auto_compaction(
                     SuppressReason::Other,
                     &detail,
@@ -1730,12 +1803,18 @@ If the user refers to it, say that you have not read all of it and ask for it in
             )));
         }
         // The summarization request replays the conversation, so it also replays the tool list the main turn last sent: same cached prefix
-        let compaction_tools: Vec<fuigo_sampling_types::ToolSpec> =
-            self.side_call_tool_specs().await;
+        let compaction_tools = if switching {
+            vec![]
+        } else {
+            self.side_call_tool_specs().await
+        };
         let compaction_tool_tokens =
             fuigo_chat_state::estimate_tool_specs_tokens(&compaction_tools);
-        let compaction_hosted_tools: Vec<fuigo_sampling_types::HostedTool> =
-            self.hosted_tools_for_turn();
+        let compaction_hosted_tools = if switching {
+            vec![]
+        } else {
+            self.hosted_tools_for_turn()
+        };
         let prompt = build_compaction_prompt(user_context.as_deref(), false);
         let prompt_tokens = fuigo_token_estimation::estimate_tokens(&prompt);
         let input_limit = settings.summary_limit;
@@ -1797,20 +1876,28 @@ If the user refers to it, say that you have not read all of it and ask for it in
             .borrow()
             .compaction_policy()
             .wall_clock_budget_secs;
-        let sampler = crate::session::helpers::full_replace_compaction::ShellCompactionSampler::new(
-            use_short_prompt,
-            user_context.clone(),
-            compaction_tools.clone(),
-            compaction_hosted_tools.clone(),
-            compaction_tool_tokens,
-            sampling_client,
-            self.session_info.id.clone(),
-            sampling_config.clone(),
-            self.inference_idle_timeout,
-            wall_clock_budget_secs,
-            self.compaction.tool_choice,
-            cancel.clone(),
-        );
+        let mut sampler =
+            crate::session::helpers::full_replace_compaction::ShellCompactionSampler::new(
+                use_short_prompt,
+                user_context.clone(),
+                compaction_tools.clone(),
+                compaction_hosted_tools.clone(),
+                compaction_tool_tokens,
+                sampling_client,
+                self.summary_usage_recorder(settings),
+                self.session_info.id.clone(),
+                sampling_config.clone(),
+                self.inference_idle_timeout,
+                wall_clock_budget_secs,
+                self.compaction.tool_choice,
+                cancel.clone(),
+            );
+        sampler.switch = switch.map(|switch| switch.control.clone());
+        if switching && StepSends::summary_room() == 0 {
+            return Err(crate::acp_error::compaction(
+                "No model request remains for the history summary.",
+            ));
+        }
         let observer =
             crate::session::helpers::full_replace_compaction::ShellFullReplaceObserver::new(
                 trigger,
@@ -1843,6 +1930,11 @@ If the user refers to it, say that you have not read all of it and ask for it in
                 compaction_tool_tokens,
             );
             if floor > room {
+                if switching {
+                    return Err(crate::acp_error::compaction(
+                        "The latest messages do not fit the target model.",
+                    ));
+                }
                 return Err(self
                     .abort_unseen_messages_do_not_fit(
                         tokens_before,
@@ -1864,14 +1956,22 @@ If the user refers to it, say that you have not read all of it and ask for it in
             request_turns = turns;
         }
         let mut input_overflow_rejections: u32 = 0;
-        let two_pass_output = self
-            .try_two_pass_pass2_apply(
+        let (two_pass_output, veto) = if switching {
+            (None, false)
+        } else {
+            fuigo_sampler::with_retry_veto(Box::pin(self.try_two_pass_pass2_apply(
                 user_context.as_deref(),
                 summary_strips_reasoning,
                 settings,
                 idle,
-            )
-            .await;
+            )))
+            .await
+        };
+        if veto && two_pass_output.is_none() && !cancel.is_cancelled() {
+            return Err(crate::acp_error::compaction(format!(
+                "{COMPACT_FAILED_PREFIX}provider declined a retry"
+            )));
+        }
         let two_pass_used = two_pass_output.is_some();
         // Idle compaction budgets two samples: a missing pass-2 never falls into the single-pass summary.
         if idle && !two_pass_used {
@@ -1896,7 +1996,7 @@ If the user refers to it, say that you have not read all of it and ask for it in
         while compact_summary.is_none() {
             // The last rung always goes out: a session that can never be summarised is worse than a summary Flux cut.
             let over = over_limit(&request_turns);
-            if over && flux_trims && !self.compaction.cut_notice.replace(true) {
+            if !switching && over && flux_trims && !self.compaction.cut_notice.replace(true) {
                 self.send_slash_command_output(
                     "The oldest part of this conversation is left out of its summary: above 85% of the window Flux \
                      drops older messages without saying so, so Fuigo sends at most 80%. If you raised \
@@ -1919,7 +2019,11 @@ If the user refers to it, say that you have not read all of it and ask for it in
                     &request_turns,
                     user_context.as_deref(),
                     &fuigo_compaction::FullReplaceConfig {
-                        max_attempts: SUMMARY_ATTEMPTS.min(StepSends::summary_room()),
+                        max_attempts: if switching {
+                            1
+                        } else {
+                            SUMMARY_ATTEMPTS.min(StepSends::summary_room())
+                        },
                         retry_delay_secs,
                         sampling_timeout_secs: 0,
                     },
@@ -1969,10 +2073,12 @@ If the user refers to it, say that you have not read all of it and ask for it in
                             crate::session::helpers::session_compact::COMPACT_CANCELLED_MSG,
                         )
                     {
-                        return self.emit_compact_cancelled(auto_trigger && !idle).await;
+                        return self
+                            .emit_compact_cancelled(auto_trigger && !idle && !switching)
+                            .await;
                     }
                     if context_overflow {
-                        if StepSends::summary_room() == 0 {
+                        if switching || StepSends::summary_room() == 0 {
                             last_failure_outcome = CompactionOutcome::Deterministic;
                             last_error = Some(crate::acp_error::compaction(message));
                             break;
@@ -2057,7 +2163,7 @@ If the user refers to it, say that you have not read all of it and ask for it in
                     }
                     if deterministic {
                         last_failure_outcome = CompactionOutcome::Deterministic;
-                        if auto_trigger {
+                        if auto_trigger && !switching {
                             let reason = Self::classify_suppress_reason(&message);
                             self.suppress_auto_compaction_with(
                                 reason,
@@ -2567,16 +2673,17 @@ If the user refers to it, say that you have not read all of it and ask for it in
                 .is_some(),
             "compaction: last-turn image context"
         );
+        let staged_left_out = switch.map(|_| self.compaction.left_out.clone());
+        let left_out = staged_left_out
+            .as_ref()
+            .unwrap_or(&self.compaction.left_out);
         if !compaction_state_context
             .images
             .last_turn_image_parts
             .is_empty()
         {
             // The smaller request tries the question's images again.
-            self.compaction
-                .left_out
-                .borrow_mut()
-                .remove("questionImages");
+            left_out.borrow_mut().remove("questionImages");
         }
         let mut transcript_hint = self.transcript_hint();
         if !two_pass_used {
@@ -2586,7 +2693,7 @@ If the user refers to it, say that you have not read all of it and ask for it in
                 &unseen.items,
             );
             if any {
-                let mut left_out = self.compaction.left_out.borrow_mut();
+                let mut left_out = left_out.borrow_mut();
                 left_out.insert("history");
                 let note = if unanswered {
                     left_out.insert("unansweredMessage");
@@ -2665,9 +2772,19 @@ If the user refers to it, say that you have not read all of it and ask for it in
                 _ => None,
             });
         if cancel.is_cancelled() {
-            return self.emit_compact_cancelled(auto_trigger && !idle).await;
+            return self
+                .emit_compact_cancelled(auto_trigger && !idle && !switching)
+                .await;
         }
-        let (mut compacted_history, prefix_released) = if prefix_len == 0 {
+        let release_minted = switching
+            && conversation.get(..prefix_len).is_some_and(|prefix| {
+                prefix
+                    .iter()
+                    .any(crate::session::acp_session::is_model_minted)
+            });
+        let (mut compacted_history, prefix_released) = if release_minted {
+            (compacted_history, true)
+        } else if prefix_len == 0 {
             (
                 compacted_history,
                 self.compaction
@@ -2693,10 +2810,18 @@ If the user refers to it, say that you have not read all of it and ask for it in
                 child_files,
             )
         };
+        if let Some(template) = switch.and_then(|switch| switch.template.as_deref()) {
+            self.rewrite_model_switch_system(&mut compacted_history, template);
+        }
         let remaining = unseen_tail_room(settings, &compacted_history, compaction_tool_tokens);
         let Some(tail) =
             fuigo_chat_state::compaction_utils::fit_unseen_tail(pending_exchange, remaining)
         else {
+            if switching {
+                return Err(crate::acp_error::compaction(
+                    "The latest messages do not fit the target model.",
+                ));
+            }
             // Message text is never cut: history stays as it is and the request takes the usual overflow path.
             return Err(self
                 .abort_unseen_messages_do_not_fit(
@@ -2719,7 +2844,24 @@ If the user refers to it, say that you have not read all of it and ask for it in
             &fuigo_chat_state::compaction_utils::drop_peer_state_markers(conversation),
             &[],
         );
-        if *self.compaction.threshold_source.borrow() != settings.key.source {
+        if switching
+            && (fuigo_chat_state::estimate_request_tokens(&compacted_history, &[])
+                > settings.request_limit
+                || settings.sampling.max_request_bytes.is_some_and(|limit| {
+                    fuigo_chat_state::estimate_text_request_bytes(&compacted_history, &[])
+                        > limit.get()
+                }))
+        {
+            return Err(crate::acp_error::compaction(
+                "The compacted history does not fit the target model.",
+            ));
+        }
+        let stale_settings = if switching {
+            self.compaction_settings_changed(settings)
+        } else {
+            *self.compaction.threshold_source.borrow() != settings.key.source
+        };
+        if stale_settings {
             return Err(crate::acp_error::compaction(
                 "stale compaction candidate: settings changed",
             ));
@@ -2741,6 +2883,15 @@ If the user refers to it, say that you have not read all of it and ask for it in
                 let _ = release.await;
             }
         }
+        if let Some(switch) = switch {
+            self.settle_switch_usage(&switch.control).await;
+            switch.control.check()?;
+            if self.compaction_settings_changed(settings) {
+                return Err(crate::acp_error::compaction(
+                    "Compaction settings changed before saving",
+                ));
+            }
+        }
         let segment = self.compaction_segment(segment_messages, &generate_session_compact);
         let segments_queued = u32::from(segment.is_some());
         let committed = self
@@ -2754,6 +2905,7 @@ If the user refers to it, say that you have not read all of it and ask for it in
                 cancel.clone(),
                 if prefix_released { 0 } else { prefix_len },
                 segment,
+                switch.map(|switch| switch.control.clone()),
             )
             .await;
         if let Err(CommitFailure::Stale(_)) = &committed
@@ -2763,6 +2915,10 @@ If the user refers to it, say that you have not read all of it and ask for it in
             self.compaction.idle.skip.set(Some("skipped_stale"));
         }
         committed.map_err(CommitFailure::into_error)?;
+        if let Some(left_out) = staged_left_out {
+            self.compaction.left_out.replace(left_out.into_inner());
+            self.signals_handle().record_compaction(tokens_before);
+        }
         if withheld {
             self.withheld_pending.set(true);
         }
@@ -2774,8 +2930,10 @@ If the user refers to it, say that you have not read all of it and ask for it in
         self.compaction
             .prefix_released
             .store(prefix_released, Relaxed);
-        self.note_size_after_compaction(settings).await;
-        if auto_trigger {
+        if !switching {
+            self.note_size_after_compaction(settings).await;
+        }
+        if auto_trigger && !switching {
             let committed = self.chat_state_handle.get_conversation_for_model().await;
             self.validate_compaction(
                 settings,
@@ -3070,6 +3228,187 @@ If the user refers to it, say that you have not read all of it and ask for it in
             ));
         }
     }
+    pub(super) async fn run_switch_summary(
+        &self,
+        control: &Arc<SwitchControl>,
+        target: &fuigo_sampler::SamplerConfig,
+        config: &SamplingConfig,
+        threshold: &crate::session::AutoCompactThreshold,
+        catalog_key: Option<&str>,
+        template: Option<String>,
+    ) -> Result<fuigo_chat_state::Credentials, acp::Error> {
+        use crate::extensions::notification::SessionUpdate as FuigoSessionUpdate;
+        let session_id = self.session_info.id.0.as_ref();
+        let mut parks = quiesce::subscribe();
+        let parked = async {
+            while !quiesce::is_tree_holding(session_id) {
+                if parks.changed().await.is_err() {
+                    break;
+                }
+            }
+            switch_summary_error(false, "The session is parking. Try again when it resumes.")
+        };
+        let prepare = async {
+            self.abort_and_clear_prefire().await;
+            if self.compaction.cancel.is_held() {
+                return Err(crate::acp_error::compaction(
+                    "A compaction is already running.",
+                ));
+            }
+            let mut settings = self.compaction_settings_for(
+                config.clone(),
+                self.chat_state_handle.sampling_config_revision(),
+                threshold.clone(),
+                true,
+            );
+            let credentials_revision = self.chat_state_handle.credentials_revision();
+            let mut credentials = self.model_switch_credentials(target).await;
+            use crate::agent::auth_method::ModelByok;
+            let (byok, provider) = {
+                let models = self.models_manager.models();
+                let row = catalog_key.and_then(|key| models.get(key)).or_else(|| {
+                    let mut matching = models.values().filter(|row| {
+                        row.info.model == config.model && row.info.base_url == config.base_url
+                    });
+                    let row = matching.next()?;
+                    matching.next().is_none().then_some(row)
+                });
+                let byok = match row {
+                    Some(row) if row.has_own_credentials() => ModelByok::Byok,
+                    Some(_) => ModelByok::NotByok,
+                    None => ModelByok::Unknown,
+                };
+                (
+                    byok,
+                    row.and_then(|row| row.effective_auth_provider()).cloned(),
+                )
+            };
+            if let Some(provider) = provider
+                && let Some(key) = provider
+                    .ensure_fresh_token(credentials.api_key.as_deref())
+                    .await
+                    .rotated()
+            {
+                credentials.api_key = Some(key);
+            }
+            let sampler = self
+                .reconstruct_full_config_from(
+                    config.clone(),
+                    credentials.clone(),
+                    CallRole::Side,
+                    settings.key.threshold,
+                    Some((target, byok)),
+                )
+                .await;
+            settings.switch = Some(SwitchSummary {
+                sampler: Box::new(sampler),
+                control: control.clone(),
+                credentials_revision,
+                template,
+            });
+            let before = self.chat_state_handle.get_total_tokens().await;
+            StepSends::run_compaction(self.run_compact_inner(
+                None,
+                None,
+                fuigo_telemetry::events::CompactionTrigger::Auto,
+                true,
+                &settings,
+                false,
+            ))
+            .await?;
+            self.compaction.count.fetch_add(1, Relaxed);
+            self.send_fuigo_notification(FuigoSessionUpdate::AutoCompactCompleted {
+                tokens_before: Some(before),
+                tokens_after: self.chat_state_handle.get_total_tokens().await,
+                elapsed_ms: None,
+                summary_preview: None,
+            })
+            .await;
+            Ok(credentials)
+        };
+        let result = async {
+            tokio::pin!(prepare);
+            let stop = tokio::select! {
+                biased;
+                error = control.stopped() => error,
+                error = parked => error,
+                result = &mut prepare => return result,
+            };
+            if control.checkpoint.abandon() {
+                control.stop();
+                let settling = control.billing.lock().unwrap().settled;
+                if settling {
+                    let _ = prepare.await;
+                }
+                Err(stop)
+            } else {
+                prepare.await
+            }
+        }
+        .await;
+        self.settle_switch_usage(control).await;
+        result.map_err(|error| {
+            let code = error.data.as_ref().and_then(|data| data["code"].as_str());
+            if code == Some("model_switch_summary") || switch_outcome_unknown(&error) {
+                return error;
+            }
+            if control.checkpoint.abandon() && let Err(stopped) = control.check() {
+                return stopped;
+            }
+            tracing::warn!(error = %crate::sampling::error::acp_error_text(&error), "Model change summary refused");
+            switch_summary_error(false, "The history summary could not be completed or saved. Try again.")
+        })
+    }
+
+    async fn settle_switch_usage(&self, control: &Arc<SwitchControl>) {
+        use crate::extensions::notification::PromptUsage;
+        use crate::session::usage_file::UsageSummary;
+
+        let mut ledger = {
+            let mut bill = control.billing.lock().unwrap();
+            if std::mem::replace(&mut bill.settled, true) {
+                return;
+            }
+            match bill.ledger.take() {
+                Some(ledger) => ledger,
+                None if bill.liable => fuigo_chat_state::UsageLedger {
+                    incomplete: true,
+                    ..Default::default()
+                },
+                None => return,
+            }
+        };
+        let applied = self
+            .chat_state_handle
+            .record_subagent_usage(
+                ledger
+                    .by_model
+                    .iter()
+                    .map(|(model, totals)| (model.clone(), totals.clone()))
+                    .collect(),
+                false,
+                ledger.incomplete,
+            )
+            .await;
+        ledger.incomplete |= !applied;
+        let (respond_to, saved) = tokio::sync::oneshot::channel();
+        let _ = self
+            .notifications
+            .persistence_tx
+            .send(PersistenceMsg::SwitchUsage {
+                delta: UsageSummary::from_ledger(&ledger),
+                control: control.clone(),
+                respond_to,
+            });
+        if !matches!(saved.await, Ok(Ok(()))) {
+            ledger.mark_incomplete();
+            self.emit_switch_warning("Fuigo could not confirm saving the history summary's usage.")
+                .await;
+        }
+        control.billing.lock().unwrap().reply =
+            PromptUsage::project_from_ledger(Some(&ledger), false);
+    }
+
     /// Compact without auto-continue. The outer turn loop rebuilds and retries.
     /// Emits telemetry (`auto_compact_fired`) and UI notifications automatically.
     #[tracing::instrument(
@@ -3307,6 +3646,7 @@ If the user refers to it, say that you have not read all of it and ask for it in
         cancel: tokio_util::sync::CancellationToken,
         inherited_prefix_len: usize,
         segment: Option<crate::extensions::notification::CompactionSegmentFile>,
+        control: Option<Arc<SwitchControl>>,
     ) -> Result<(), CommitFailure> {
         use crate::extensions::notification::{
             CompactionCheckpointFile, CompactionCheckpointInfo, SessionUpdate as FuigoSessionUpdate,
@@ -3342,12 +3682,18 @@ If the user refers to it, say that you have not read all of it and ask for it in
         ));
         let persistence_tx = self.notifications.persistence_tx.clone();
         let persist_cancel = cancel.clone();
-        self.chat_state_handle
+        let switch = control.clone();
+        let switching = switch.is_some();
+        use fuigo_chat_state::commands::CompactionCommitError;
+        let result = self
+            .chat_state_handle
             .commit_compaction(epoch, compacted_history, cancel, async move {
-                use fuigo_chat_state::commands::CompactionCommitError;
-                if let Some(mut segment) = segment {
+                let mut segment = segment.map(|mut segment| {
                     segment.checkpoint =
                         Some((file_data.checkpoint_id.clone(), prompt_index_at_compaction));
+                    segment
+                });
+                if !switching && let Some(segment) = segment.take() {
                     let _ = persistence_tx.send(PersistenceMsg::CompactionSegment(segment));
                 }
                 let (respond_to, ack) = tokio::sync::oneshot::channel();
@@ -3356,6 +3702,7 @@ If the user refers to it, say that you have not read all of it and ask for it in
                         checkpoint: file_data,
                         activation,
                         cancel: persist_cancel,
+                        control,
                         respond_to,
                     })
                     .map_err(|_| {
@@ -3363,22 +3710,60 @@ If the user refers to it, say that you have not read all of it and ask for it in
                             "compaction persistence actor stopped",
                         ))
                     })?;
-                ack.await.map_err(|_| {
-                    CompactionCommitError::NotCommitted(std::io::Error::other(
-                        "compaction persistence acknowledgement lost",
-                    ))
-                })?
+                let result = ack.await.map_err(|_| {
+                    let error =
+                        std::io::Error::other("compaction persistence acknowledgement lost");
+                    if switching {
+                        CompactionCommitError::Indeterminate(error)
+                    } else {
+                        CompactionCommitError::NotCommitted(error)
+                    }
+                })?;
+                if matches!(&result, Ok(()) | Err(CompactionCommitError::Committed(_)))
+                    && let Some(segment) = segment
+                {
+                    let _ = persistence_tx.send(PersistenceMsg::CompactionSegment(segment));
+                }
+                result
             })
-            .await
-            .map_err(|e| {
-                let stale = fuigo_chat_state::commands::StaleCompactionCandidate::is(&e);
-                let error = crate::acp_error::compaction(format!("compaction commit failed: {e}"));
-                if stale {
+            .await;
+        match result {
+            Ok(()) => {}
+            Err(CompactionCommitError::Committed(error)) if switching => {
+                tracing::warn!(%error, "Switch summary committed with a save warning");
+                self.emit_switch_warning(
+                    "The model changed, but saving its history summary reported an error.",
+                )
+                .await;
+            }
+            Err(CompactionCommitError::Indeterminate(error))
+                if switch.is_some_and(|control| !control.checkpoint.abandon()) =>
+            {
+                tracing::warn!(%error, "Switch summary outcome unavailable");
+                let message = "The session closed because Fuigo could not confirm whether the history summary was saved.";
+                return Err(CommitFailure::Other(acp::Error::new(-32603, message).data(
+                    crate::acp_error::error_data_with_fields(
+                        crate::acp_error::AcpErrorKind::Internal,
+                        message,
+                        serde_json::json!({"code": "model_switch_outcome_unknown"}),
+                    ),
+                )));
+            }
+            Err(
+                CompactionCommitError::NotCommitted(error)
+                | CompactionCommitError::Committed(error)
+                | CompactionCommitError::Indeterminate(error),
+            ) => {
+                let stale = fuigo_chat_state::commands::StaleCompactionCandidate::is(&error);
+                let error =
+                    crate::acp_error::compaction(format!("compaction commit failed: {error}"));
+                return Err(if stale {
                     CommitFailure::Stale(error)
                 } else {
                     CommitFailure::Other(error)
-                }
-            })?;
+                });
+            }
+        }
         tracing::info!(
             prompt_index_at_compaction,
             "Persisted compaction checkpoint"

@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, simplex};
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio::time::Duration;
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 const MAX_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 use indexmap::IndexMap;
@@ -140,6 +141,7 @@ fn spawn_agent_local(
     memory_config: Option<crate::config::MemoryConfig>,
     config_watcher_path_tx: Option<mpsc::UnboundedSender<std::path::PathBuf>>,
     share: &crate::agent::HostShare,
+    transport: CancellationToken,
     outgoing: impl futures::AsyncWrite + Unpin + 'static,
     incoming: impl futures::AsyncRead + Unpin + 'static,
 ) -> impl std::future::Future<Output = Result<(), acp::Error>> {
@@ -158,8 +160,12 @@ fn spawn_agent_local(
     // Answers same-user dashboards when this host serves the registry (after the setters, which refuse once work is bound).
     agent.serve_session_registry();
     let park_hold = agent.park_hold.clone();
-    let (conn, handle_io) =
-        crate::agent::credential_scrub::agent_side_connection(agent, outgoing, incoming);
+    use crate::agent::credential_scrub::{ScrubSentCredentials, connect};
+    let (conn, handle_io) = connect(
+        ScrubSentCredentials::new(agent).with_transport(transport, None),
+        outgoing,
+        incoming,
+    );
     tokio::task::spawn_local(
         fuigo_acp_lib::AcpGatewayReceiver::<agent_client_protocol::AgentSide, _>::new(
             gw_rx,
@@ -428,6 +434,8 @@ pub async fn run_stdio_agent(
     let incoming = acp_incoming_rx.compat();
     let acp_incoming_tx = Arc::new(TokioMutex::new(acp_incoming_tx));
     let stdin_tx = acp_incoming_tx.clone();
+    let transport = CancellationToken::new();
+    let stdin_transport = transport.clone();
     let (stdin_closed_tx, stdin_closed_rx) = tokio::sync::oneshot::channel();
     let mut stdin_lines = fuigo_acp_lib::spawn_stdin_line_reader();
     tokio::spawn(async move {
@@ -437,6 +445,7 @@ pub async fn run_stdio_agent(
                 break;
             }
         }
+        stdin_transport.cancel();
         let _ = stdin_closed_tx.send(());
     });
     let _skills_watcher = spawn_skills_file_watcher(&acp_incoming_tx, &agent_config.skills.paths);
@@ -474,6 +483,7 @@ pub async fn run_stdio_agent(
                 memory_config,
                 config_watcher_path_tx,
                 &share,
+                transport,
                 outgoing,
                 incoming,
             );
@@ -599,12 +609,15 @@ pub async fn run_headless(
         }
     });
     let cancel = CancellationToken::new();
-    let (agent_to_ws_tx, _relay_handle) = spawn_headless_relay(
+    let relay_lifetime = crate::agent::credential_scrub::RelaySwitchLifetime::default();
+    let (agent_to_ws_tx, relay_handle) = spawn_headless_relay(
         relay_config,
         ws_to_agent_tx.clone(),
         cancel.clone(),
         Some(on_first_connect),
     )?;
+    watch_relay_link(&relay_handle, None, relay_lifetime.clone());
+    let _relay_handle = relay_handle;
     let local_set = tokio::task::LocalSet::new();
     let agent_config_clone = agent_config.clone();
     let memory_config_for_first = memory_config;
@@ -638,8 +651,10 @@ pub async fn run_headless(
                 crate::peer_inbox::host::arm_peer_host();
                 agent.serve_session_registry();
                 let park_hold = agent.park_hold.clone();
-                let (conn, handle_io) = crate::agent::credential_scrub::agent_side_connection(
-                    agent, outgoing, incoming,
+                use crate::agent::credential_scrub::{ScrubSentCredentials, connect};
+                let (conn, handle_io) = connect(
+                    ScrubSentCredentials::new(agent).with_transport(agent_cancel.child_token(), Some(relay_lifetime)),
+                    outgoing, incoming,
                 );
                 tokio::task::spawn_local(
                     fuigo_acp_lib::AcpGatewayReceiver::<agent_client_protocol::AgentSide, _>::new(
@@ -802,11 +817,16 @@ fn relay_config_for_session(
 /// local claimant, or to the next local load).
 fn watch_relay_link(
     handle: &crate::agent::relay::RelayHandle,
-    board: &crate::leader::RelayRefusalBoard,
+    board: Option<&crate::leader::RelayRefusalBoard>,
+    lifetime: crate::agent::credential_scrub::RelaySwitchLifetime,
 ) {
-    if let Some(owners) = board.owner_board() {
-        handle.on_link_down(std::sync::Arc::new(move || owners.relay_dropped()));
-    }
+    let owners = board.and_then(crate::leader::RelayRefusalBoard::owner_board);
+    handle.on_link_down(Arc::new(move || {
+        std::mem::take(&mut *lifetime.lock()).cancel();
+        if let Some(owners) = &owners {
+            owners.relay_dropped();
+        }
+    }));
 }
 /// Start the leader's grok.com relay connection according to the start policy.
 /// Parks the [`RelayHandle`](crate::agent::relay::RelayHandle) in `slot` once the connection task is running.
@@ -837,6 +857,7 @@ fn spawn_leader_relay(
     agent_to_ws_tx: Rc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     cancel: tokio_util::sync::CancellationToken,
     refusal_board: crate::leader::RelayRefusalBoard,
+    lifetime: crate::agent::credential_scrub::RelaySwitchLifetime,
 ) {
     use crate::agent::relay::spawn_relay_connection;
     // P93: a relay that is not FluxRouter-operated drives the agent like a local client, so the bridge is opened only
@@ -854,7 +875,7 @@ fn spawn_leader_relay(
         let attach = crate::peer_inbox::driver::attach_remote();
         let (tx, mut handle) = spawn_relay_connection(relay_config, ws_to_agent_tx, cancel);
         handle.hold_peer_attach(attach);
-        watch_relay_link(&handle, &refusal_board);
+        watch_relay_link(&handle, Some(&refusal_board), lifetime);
         *agent_to_ws_tx.lock() = Some(tx);
         *slot.borrow_mut() = Some(handle);
         return;
@@ -886,7 +907,7 @@ fn spawn_leader_relay(
         let attach = crate::peer_inbox::driver::attach_remote();
         let (tx, mut handle) = spawn_relay_connection(relay_config, ws_to_agent_tx, cancel);
         handle.hold_peer_attach(attach);
-        watch_relay_link(&handle, &refusal_board);
+        watch_relay_link(&handle, Some(&refusal_board), lifetime);
         *agent_to_ws_tx.lock() = Some(tx);
         *slot_for_task.borrow_mut() = Some(handle);
     });
@@ -901,6 +922,7 @@ fn spawn_leader_relay(
 /// These parts are captured in the no-auth startup path and consumed by the config-update loop.
 /// That happens on the first relay-eligible [`ConfigUpdate::Auth`](crate::config::reloader::ConfigUpdate::Auth).
 struct DeferredRelayArm {
+    lifetime: crate::agent::credential_scrub::RelaySwitchLifetime,
     relay_on_demand: bool,
     relay_demand_rx: tokio::sync::watch::Receiver<bool>,
     ws_to_agent_tx: mpsc::UnboundedSender<String>,
@@ -940,6 +962,7 @@ impl DeferredRelayArm {
             self.agent_to_ws_tx,
             self.cancel,
             self.refusal_board,
+            self.lifetime,
         );
         None
     }
@@ -1195,6 +1218,8 @@ pub async fn run_leader(
             let mut config_watcher_path_rx = config_watcher_path_rx_opt;
             let agent_config_watcher_path_tx = config_watcher_path_tx.clone();
             let agent_activity_for_agent = agent_activity.clone();
+            let relay_lifetime = crate::agent::credential_scrub::RelaySwitchLifetime::default();
+            let agent_relay_lifetime = relay_lifetime.clone();
             // F2-SHARE: closed when the leader loop ends below; a drop on unwind kills shared children.
             let share = crate::agent::HostShare::new();
             let share_pool = share.pool();
@@ -1219,8 +1244,10 @@ pub async fn run_leader(
                 // F1 lane A: same-user dashboards list the leader's sessions (one host, many rows).
                 agent.serve_session_registry();
                 let park_hold = agent.park_hold.clone();
-                let (conn, handle_io) = crate::agent::credential_scrub::leader_agent_side_connection(
-                    agent, outgoing, incoming,
+                use crate::agent::credential_scrub::{ScrubSentCredentials, connect};
+                let (conn, handle_io) = connect(
+                    ScrubSentCredentials::behind_leader(agent).with_transport(CancellationToken::new(), Some(agent_relay_lifetime)),
+                    outgoing, incoming,
                 );
                 tokio::task::spawn_local(
                     fuigo_acp_lib::AcpGatewayReceiver::<agent_client_protocol::AgentSide, _>::new(
@@ -1344,6 +1371,7 @@ pub async fn run_leader(
                     agent_to_ws_tx.clone(),
                     cancel_clone.clone(),
                     relay_refusal_board.clone(),
+                    relay_lifetime,
                 );
             } else {
                 info!(
@@ -1352,6 +1380,7 @@ pub async fn run_leader(
                      token is hot-reloaded"
                 );
                 deferred_relay_arm = Some(DeferredRelayArm {
+                    lifetime: relay_lifetime,
                     relay_on_demand,
                     relay_demand_rx,
                     ws_to_agent_tx: ws_to_agent_tx.clone(),
@@ -1953,6 +1982,7 @@ mod tests {
                     agent_to_ws_tx.clone(),
                     cancel.clone(),
                     crate::leader::RelayRefusalBoard::detached(),
+                    Default::default(),
                 );
                 assert!(
                     slot.borrow().is_some(),
@@ -1997,6 +2027,7 @@ mod tests {
                     agent_to_ws_tx.clone(),
                     cancel.clone(),
                     crate::leader::RelayRefusalBoard::detached(),
+                    Default::default(),
                 );
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 assert_eq!(
@@ -2039,6 +2070,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let auth_manager = Arc::new(AuthManager::new(tmp.path(), fuigo_com_config.clone()));
         let arm = DeferredRelayArm {
+            lifetime: Default::default(),
             relay_on_demand: false,
             relay_demand_rx: demand_rx,
             ws_to_agent_tx,
@@ -2148,6 +2180,7 @@ mod tests {
         let slot = Rc::new(std::cell::RefCell::new(None));
         let cancel = CancellationToken::new();
         let arm = DeferredRelayArm {
+            lifetime: Default::default(),
             relay_on_demand: false,
             relay_demand_rx: demand_rx,
             ws_to_agent_tx,

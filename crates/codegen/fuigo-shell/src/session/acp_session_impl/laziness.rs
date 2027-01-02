@@ -443,6 +443,7 @@ impl SessionActor {
                 content: std::sync::Arc::<str>::from(LAZINESS_CLASSIFIER_PROMPT),
             }),
             ConversationItem::User(fuigo_sampling_types::UserItem {
+                rejected_image_parts: Vec::new(),
                 content: vec![fuigo_sampling_types::ContentPart::Text {
                     text: std::sync::Arc::<str>::from(format!(
                         "{LAZINESS_USER_PREAMBLE}\
