@@ -252,19 +252,6 @@ pub(crate) struct BuiltProviders {
     pub meter_provider: Option<SdkMeterProvider>,
 }
 
-/// TLS configurations to try, in order, when building a gRPC exporter.
-///
-/// `opentelemetry-otlp` 0.32 must be handed an explicit `ClientTlsConfig` for `https://` endpoints.
-/// Its own fallback is `ClientTlsConfig::new()`, whose root store is **empty** in tonic 0.14 (`Endpoint::from_shared` never auto-enables roots).
-/// Every handshake would therefore fail with `UnknownIssuer`.
-///
-/// For https endpoints this returns two candidates:
-/// 1. system CA store and embedded webpki roots (and the customer CA, if any);
-/// 2. embedded webpki roots only (and the customer CA, if any).
-///    Candidate 2 is the fallback for hosts whose native store is missing or unreadable, where tonic fails candidate 1 (`NativeCertsNotFound`).
-///    This keeps parity with the HTTP transport's embedded-roots reqwest client.
-///
-/// For plain `http://` endpoints it returns a single `None` (no TLS).
 /// `true` when the bytes contain at least one PEM certificate block.
 ///
 /// The emptiness gate for fail-closed CA handling: a readable but cert-less bundle must fail exporter construction.
@@ -302,20 +289,18 @@ pub(crate) fn pem_contains_private_key(pem: &[u8]) -> bool {
 
 /// Re-encode validated DER roots as one multi-block PEM string (tonic's `Certificate::from_pem` parses every block in a single certificate).
 /// `None` when `ders` is empty.
-fn ders_to_pem_bundle(ders: &[Vec<u8>]) -> Option<String> {
+fn ders_to_pem_bundle<'a>(ders: impl IntoIterator<Item = &'a [u8]>) -> Option<String> {
     use base64::Engine as _;
-    if ders.is_empty() {
-        return None;
-    }
     let mut pem = String::new();
     for der in ders {
         pem.push_str("-----BEGIN CERTIFICATE-----\n");
         pem.push_str(&base64::engine::general_purpose::STANDARD.encode(der));
         pem.push_str("\n-----END CERTIFICATE-----\n");
     }
-    Some(pem)
+    (!pem.is_empty()).then_some(pem)
 }
 
+/// Try the bounded OS roots first when available, then fall back to the bundled and configured roots.
 fn grpc_tls_candidates(
     endpoint: &str,
     ca_certificate_path: Option<&str>,
@@ -344,7 +329,8 @@ fn grpc_tls_candidates(
         ClientTlsConfig::new().trust_anchors(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // Process-wide `FUIGO_EXTRA_CA_BUNDLE` roots (fail-open by that crate's contract), matching the HTTP transport's client policy
     // The same corporate CA must work on both transports
-    if let Some(extra_pem) = ders_to_pem_bundle(fuigo_extra_ca::extra_root_ders()) {
+    let extra_ders = fuigo_extra_ca::extra_root_ders().iter().map(Vec::as_slice);
+    if let Some(extra_pem) = ders_to_pem_bundle(extra_ders) {
         base = base.ca_certificate(Certificate::from_pem(extra_pem));
     }
     let base = match ca_certificate_path {
@@ -398,7 +384,17 @@ fn grpc_tls_candidates(
             ));
         }
     };
-    Ok(vec![Some(base.clone().with_native_roots()), Some(base)])
+    let native_ders = fuigo_extra_ca::native_root_ders()
+        .iter()
+        .map(|der| &der[..]);
+    let mut candidates = Vec::new();
+    if let Some(pem) = ders_to_pem_bundle(native_ders) {
+        candidates.push(Some(
+            base.clone().ca_certificate(Certificate::from_pem(pem)),
+        ));
+    }
+    candidates.push(Some(base));
+    Ok(candidates)
 }
 
 /// Run `build` with each TLS candidate in order, returning the first success.
@@ -841,19 +837,6 @@ mod tests {
         assert!(candidates[0].is_none());
     }
 
-    #[test]
-    fn grpc_tls_candidates_https_tries_native_then_embedded_roots() {
-        let candidates =
-            grpc_tls_candidates("https://collector.corp.example:4317", None, None, None)
-                .expect("https");
-        assert_eq!(
-            candidates.len(),
-            2,
-            "native-roots candidate + embedded fallback"
-        );
-        assert!(candidates.iter().all(Option::is_some));
-    }
-
     /// Endpoints without a scheme must not get a TLS config: they agree with opentelemetry-otlp's own https detection (parsed scheme).
     /// The exporter rejects them at connect time ("scheme is missing") rather than handshaking with an empty root store.
     #[test]
@@ -870,8 +853,7 @@ mod tests {
         let candidates =
             grpc_tls_candidates("HTTPS://collector.corp.example:4317", None, None, None)
                 .expect("https");
-        assert_eq!(candidates.len(), 2);
-        assert!(candidates.iter().all(Option::is_some));
+        assert!(matches!(candidates.first(), Some(Some(_))));
     }
 
     /// A CA override on an *inactive* signal must not take down the active signal's per-signal HTTP client (and with it the whole stream).
@@ -980,14 +962,14 @@ mod tests {
     /// The DER-to-PEM re-encode used for `FUIGO_EXTRA_CA_BUNDLE` must produce a bundle other PEM parsers can read back, one block per DER.
     #[test]
     fn ders_to_pem_bundle_roundtrips() {
-        assert!(ders_to_pem_bundle(&[]).is_none());
+        assert!(ders_to_pem_bundle(std::iter::empty::<&[u8]>()).is_none());
         let key = rcgen::KeyPair::generate().expect("key");
         let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
             .expect("params")
             .self_signed(&key)
             .expect("cert");
         let der = cert.der().to_vec();
-        let pem = ders_to_pem_bundle(&[der.clone(), der]).expect("bundle");
+        let pem = ders_to_pem_bundle([der.as_slice(), der.as_slice()]).expect("bundle");
         let parsed = reqwest::Certificate::from_pem_bundle(pem.as_bytes()).expect("parse back");
         assert_eq!(parsed.len(), 2);
         assert!(pem_contains_certificate(pem.as_bytes()));
@@ -1052,8 +1034,7 @@ mod tests {
             Some(key_file.path().to_str().expect("utf-8")),
         )
         .expect("valid client identity must build TLS candidates");
-        assert_eq!(candidates.len(), 2);
-        assert!(candidates.iter().all(Option::is_some));
+        assert!(matches!(candidates.first(), Some(Some(_))));
     }
 
     #[test]

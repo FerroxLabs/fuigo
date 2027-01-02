@@ -32,6 +32,9 @@ impl AgentView {
     pub(crate) fn bind_session_id(&mut self, session_id: agent_client_protocol::SessionId) {
         if self.session.session_id.as_ref() != Some(&session_id) {
             self.session_binding_epoch = self.session_binding_epoch.wrapping_add(1);
+            if let Some(reader) = self.scrollback.reader.as_mut() {
+                **reader = Default::default();
+            }
             self.limit_prompt = None;
             self.drop_take_backs();
             self.last_seen_event_id = None;
@@ -429,6 +432,7 @@ impl AgentView {
             permission_typed_at: None,
             typed_at: None,
             input_arrived: None,
+            reader_decision: None,
             ctrl_c_held: false,
             pattern_opened_at: None,
             painted_card: None,
@@ -451,6 +455,7 @@ impl AgentView {
             casual_editing_comment_id: None,
             casual_stashed_prompt: None,
             cancel_turn_view: None,
+            cancel_turn_reader_id: 0,
             cancel_turn_buttons: Vec::new(),
             cancel_subagents_preference: None,
             cancel_trigger_hint: None,
@@ -494,6 +499,7 @@ impl AgentView {
             last_turn_summary: None,
             last_turn_summary_gen: 0,
             pending_effects: Vec::new(),
+            drain_after_queue_edit: false,
             paste_probe_in_flight: 0,
             deferred_send: None,
             pending_turn_end_reconcile: None,
@@ -1453,6 +1459,7 @@ impl AgentView {
         self.set_usage_command_visible(usage_command_visible);
         self.app_chat_mode = chat_mode;
         self.prompt.set_screen_mode(screen_mode);
+        self.scrollback.set_reader(screen_mode.is_reader());
         self.set_dashboard_visible(crate::views::dashboard::dashboard_enabled());
         self.set_has_session_announcements(crate::views::announcements::has_session_announcements(
             announcements,

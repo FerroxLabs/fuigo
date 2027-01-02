@@ -54,6 +54,7 @@ async fn recording_service(
         }
     });
     let handler = FuigoClientHandler {
+        event_source: None,
         info: McpClient::make_client_info(
             "recording",
             /* advertise_elicitation */ false,
@@ -367,6 +368,7 @@ async fn resilient_service(
         }
     });
     let handler = FuigoClientHandler {
+        event_source: None,
         info: McpClient::make_client_info("stalling", false, REQUESTED_PROTOCOL_VERSION),
         server_name: "stalling".to_string(),
         notify_tx: Arc::new(parking_lot::Mutex::new(None)),

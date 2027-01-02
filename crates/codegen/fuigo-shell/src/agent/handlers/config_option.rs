@@ -16,7 +16,7 @@ pub(crate) async fn apply(
         ..
     } = args;
 
-    match config_id.0.as_ref() {
+    let usage = match config_id.0.as_ref() {
         CONFIG_ID_MODEL => {
             let value_id = value
                 .as_value_id()
@@ -25,7 +25,11 @@ pub(crate) async fn apply(
                 session_id.clone(),
                 acp::ModelId::new(value_id.0.clone()),
             );
-            agent.set_model_gated(request, connection).await?;
+            agent
+                .set_model_gated(request, connection)
+                .await?
+                .meta
+                .and_then(|mut meta| meta.remove("usage"))
         }
         CONFIG_ID_REASONING_EFFORT => {
             let value_id = value.as_value_id().ok_or_else(|| {
@@ -40,14 +44,22 @@ pub(crate) async fn apply(
                 ConfigNotice::Send,
             )
             .await?;
+            None
         }
         other => {
             return Err(crate::acp_error::invalid_params(format!(
                 "unknown config option: {other}"
             )));
         }
-    }
+    };
 
     let options = agent.acp_config_options_for_session(&session_id).await;
-    Ok(acp::SetSessionConfigOptionResponse::new(options))
+    let mut response = acp::SetSessionConfigOptionResponse::new(options);
+    if let Some(usage) = usage {
+        response
+            .meta
+            .get_or_insert_with(Default::default)
+            .insert("usage".into(), usage);
+    }
+    Ok(response)
 }

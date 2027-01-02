@@ -130,7 +130,7 @@ pub(super) fn set_screen_mode_inner(app: &mut AppView, canonical: &str) {
     app.current_ui.screen_mode = Some(canonical.to_string());
 }
 
-/// Persist `[ui].screen_mode` (`fullscreen` | `minimal`). Restart-required.
+/// Persist `[ui].screen_mode` (`fullscreen` | `minimal` | `reader`). Restart-required.
 ///
 /// Unset is *displayed* as Fullscreen but is not an explicit on-disk value.
 /// Choosing Fullscreen when missing must still write.
@@ -160,7 +160,7 @@ fn screen_mode_raw_matches_canonical(raw: Option<&str>, canonical: &str) -> bool
         return false;
     };
     match canonical {
-        "minimal" => raw.eq_ignore_ascii_case("minimal"),
+        "minimal" | "reader" => raw.eq_ignore_ascii_case(canonical),
         "fullscreen" => raw.eq_ignore_ascii_case("fullscreen") || raw.eq_ignore_ascii_case("full"),
         _ => false,
     }

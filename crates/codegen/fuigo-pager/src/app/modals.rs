@@ -126,6 +126,8 @@ impl AgentView {
         use crate::views::modal::ActiveModal;
         use crate::views::modal_window::{self as mw, ModalWindowOutcome};
 
+        let reader_decision = self.reader_decision;
+        let decision_ready = self.decision_ready();
         // Peek at the modal type to decide dispatch strategy.
         let Some(ref mut modal) = self.active_modal else {
             return InputOutcome::Changed;
@@ -233,10 +235,18 @@ impl AgentView {
 
             match key.code {
                 KeyCode::Enter => {
-                    return InputOutcome::Action(Action::SaveRememberNoteFromModal);
+                    return if decision_ready {
+                        InputOutcome::Action(Action::SaveRememberNoteFromModal)
+                    } else {
+                        InputOutcome::Changed
+                    };
                 }
                 KeyCode::Char('y') if key.modifiers.is_empty() => {
-                    return InputOutcome::Action(Action::SaveRememberNoteFromModal);
+                    return if decision_ready {
+                        InputOutcome::Action(Action::SaveRememberNoteFromModal)
+                    } else {
+                        InputOutcome::Changed
+                    };
                 }
                 KeyCode::Tab => {
                     if enhanced_content.is_some() {
@@ -381,7 +391,16 @@ impl AgentView {
         // F11: folder trust. Its own handler owns Esc (a pending confirm cancels before the modal closes).
         if let ActiveModal::FolderTrust { state } = modal {
             use crate::views::trust_modal::{self, TrustKeyOutcome};
+            let pending = state.confirm.clone();
             return match trust_modal::handle_trust_key(state, key) {
+                TrustKeyOutcome::Grant
+                | TrustKeyOutcome::RevokeCurrent
+                | TrustKeyOutcome::RevokeOther(_)
+                    if !decision_ready =>
+                {
+                    state.confirm = pending;
+                    InputOutcome::Changed
+                }
                 TrustKeyOutcome::Unchanged => InputOutcome::Unchanged,
                 TrustKeyOutcome::Changed => InputOutcome::Changed,
                 TrustKeyOutcome::Close => {
@@ -411,7 +430,7 @@ impl AgentView {
         if let ActiveModal::MemoryBrowser { state } = modal {
             if let Some(review) = &mut state.review {
                 if key.code != KeyCode::Esc {
-                    review.key(key, self.input_arrived);
+                    review.key(key, self.input_arrived, reader_decision);
                     return InputOutcome::Changed;
                 }
             } else if key.kind == KeyEventKind::Press
@@ -462,7 +481,11 @@ impl AgentView {
                     | crate::views::settings_modal::SettingsModalMode::PickingGroup { .. }
                     | crate::views::settings_modal::SettingsModalMode::EditingValue { .. }
             ) {
-                let out = crate::views::settings_modal::handle_settings_key(state, key);
+                let out = crate::views::settings_modal::handle_settings_key_with_decision(
+                    state,
+                    key,
+                    decision_ready,
+                );
                 return apply_settings_outcome(self, out);
             }
             let chrome_cfg = mw::ModalWindowConfig {
@@ -479,7 +502,11 @@ impl AgentView {
                     return InputOutcome::Changed;
                 }
                 ModalWindowOutcome::Unhandled => {
-                    let out = crate::views::settings_modal::handle_settings_key(state, key);
+                    let out = crate::views::settings_modal::handle_settings_key_with_decision(
+                        state,
+                        key,
+                        decision_ready,
+                    );
                     return apply_settings_outcome(self, out);
                 }
                 _ => return InputOutcome::Changed,
@@ -540,6 +567,9 @@ impl AgentView {
                 _ => None,
             };
             return match resolved {
+                Some(crate::views::modal::ResetSettingsResult::Reset) if !decision_ready => {
+                    InputOutcome::Changed
+                }
                 Some(choice) => InputOutcome::Action(Action::ConfirmResetSetting { choice }),
                 None => InputOutcome::Changed,
             };
@@ -715,13 +745,14 @@ impl AgentView {
             vim_normal_first: crate::appearance::cache::load_vim_mode(),
         };
 
+        let decision_ready = self.decision_ready();
         let step = {
             let Some(ActiveModal::ArgPicker { items, state, .. }) = self.active_modal.as_mut()
             else {
                 return InputOutcome::Changed;
             };
             match handle_picker_input(ev, state, entry_count, &config) {
-                PickerOutcome::Selected(i) => match items.get(i).cloned() {
+                PickerOutcome::Selected(i) if decision_ready => match items.get(i).cloned() {
                     Some(item) => ArgPickerStep::Selected(item),
                     None => return InputOutcome::Changed,
                 },
@@ -833,6 +864,7 @@ impl AgentView {
             return self.handle_arg_picker_input(ev);
         }
 
+        let decision_ready = self.decision_ready();
         let Some(ref mut modal) = self.active_modal else {
             return InputOutcome::Changed;
         };
@@ -878,7 +910,7 @@ impl AgentView {
 
                 match handle_picker_input(ev, state, entry_count, &config) {
                     PickerOutcome::Selected(i) => {
-                        if i >= filtered.len() {
+                        if !decision_ready || i >= filtered.len() {
                             return InputOutcome::Changed;
                         }
                         if matches!(filtered[i].command, PaletteCommand::SectionHeader(_)) {
@@ -1100,8 +1132,9 @@ impl AgentView {
                 };
 
                 let ready = !*loading && !lanes.awaiting_draw;
+                let reader_decision = self.reader_decision;
                 let row_painted = |state: &crate::views::picker::PickerState, i| {
-                    ready && session_picker_row_painted(state, i)
+                    ready && reader_decision.unwrap_or_else(|| session_picker_row_painted(state, i))
                 };
                 let minimal =
                     self.prompt.slash_controller.screen_mode() == crate::app::ScreenMode::Minimal;
@@ -1167,10 +1200,14 @@ impl AgentView {
                     vim_normal_first: crate::appearance::cache::load_vim_mode(),
                 };
 
-                if !row_painted(state, state.selected) {
+                if reader_decision.is_none() && !row_painted(state, state.selected) {
                     *pending_delete = None;
                 }
-                match crate::views::session_picker::handle_pending_delete_key(pending_delete, ev) {
+                match crate::views::session_picker::handle_pending_delete_key(
+                    pending_delete,
+                    ev,
+                    ready && reader_decision.unwrap_or(true),
+                ) {
                     crate::views::session_picker::PendingDeleteKey::Confirm(pd) => {
                         if crate::views::session_picker::pending_delete_from_selection(
                             state.selected,
@@ -1249,7 +1286,11 @@ impl AgentView {
                             None => InputOutcome::Changed,
                         }
                     }
-                    PickerOutcome::SubmitQuery if !*loading && !lanes.foreign_loading => {
+                    PickerOutcome::SubmitQuery
+                        if !*loading
+                            && !lanes.foreign_loading
+                            && reader_decision.unwrap_or(true) =>
+                    {
                         // Free-text load only for a UUID session id.
                         // Own the id before clearing the modal (state is a reborrow of `active_modal`)
                         let load_id =
@@ -1372,7 +1413,9 @@ impl AgentView {
                     PickerOutcome::FilterCycled => {
                         InputOutcome::Action(Action::CycleSessionSourceFilter)
                     }
-                    PickerOutcome::Action('d') if row_painted(state, state.selected) => {
+                    PickerOutcome::Action('d')
+                        if reader_decision.is_some() || row_painted(state, state.selected) =>
+                    {
                         *pending_delete =
                             crate::views::session_picker::pending_delete_from_selection(
                                 state.selected,
@@ -1409,20 +1452,7 @@ impl AgentView {
             ..
         }) = &mut self.active_modal
         {
-            // Filter entries based on search query
-            let filtered: Vec<_> = if state.query().is_empty() {
-                entries.iter().enumerate().collect()
-            } else {
-                let q = state.query().to_lowercase();
-                entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| {
-                        e.title.to_lowercase().contains(&q)
-                            || e.description.to_lowercase().contains(&q)
-                    })
-                    .collect()
-            };
+            let filtered = crate::views::modal::filter_doc_entries(entries, state.query());
             let entry_count = filtered.len();
             let non_sel: Vec<bool> = vec![false; entry_count];
             let _picker_entries: Vec<PickerEntry> = filtered

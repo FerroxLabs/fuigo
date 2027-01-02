@@ -50,7 +50,13 @@ pub(crate) async fn prepare_oauth_client(
         ctx,
     )
     .await
-    .map_err(|e| format!("Failed to prepare OAuth for '{}': {}", server_name, e))?;
+    .map_err(|e| {
+        format!(
+            "Failed to prepare OAuth for '{}': {}",
+            server_name,
+            e.safe_detail()
+        )
+    })?;
     // A `headers_helper` server signs in by running its helper (L-229), not by OAuth.
     if !new_client.has_auth() && !new_client.has_headers_helper() {
         // P151: discovery that was refused (an issuer mismatch, ...) or could not be fetched is said so, instead

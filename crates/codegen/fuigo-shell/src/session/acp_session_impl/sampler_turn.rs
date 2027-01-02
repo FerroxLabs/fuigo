@@ -89,12 +89,16 @@ pub(super) fn transient_backoff_delay(attempts_used: u32) -> std::time::Duration
     )]
 }
 
+fn provider_vetoed(error: &fuigo_sampler::SamplingErrorInfo) -> bool {
+    fuigo_sampling_types::error::provider_forbids_resubmit(
+        error.should_retry,
+        error.error_code.as_ref(),
+    )
+}
+
 fn resubmit_vetoed(error: &fuigo_sampler::SamplingErrorInfo) -> bool {
     error.upstream().classification().is_terminal()
-        || fuigo_sampling_types::error::provider_forbids_resubmit(
-            error.should_retry,
-            error.error_code.as_ref(),
-        )
+        || provider_vetoed(error)
         || error.kind == fuigo_sampler::SamplingErrorKind::Cancelled
         // Bounded refusals already spent their attempts before recovery can restart the turn.
         || fuigo_sampling_types::refusal::bounded_attempts(&error.upstream()).is_some()
@@ -272,7 +276,10 @@ where
 {
     let result = call().await;
     let Err(ref err) = result else { return result };
-    if !is_auth_tool_error(err) {
+    if std::error::Error::source(err)
+        .is_some_and(|source| source.is::<fuigo_mcp::servers::McpToolFailure>())
+        || !is_auth_tool_error(err)
+    {
         return result;
     }
     let Some(am) = auth_manager else {
@@ -860,7 +867,7 @@ impl SessionActor {
                 reasoning_summary: None,
             });
         let creds = self.chat_state_handle.get_credentials().await;
-        self.reconstruct_full_config_from(cfg, creds, role, self.compaction.threshold())
+        self.reconstruct_full_config_from(cfg, creds, role, self.compaction.threshold(), None)
             .await
     }
 
@@ -870,6 +877,7 @@ impl SessionActor {
         creds: fuigo_chat_state::Credentials,
         role: CallRole,
         threshold: u8,
+        switch_target: Option<(&SamplingConfig, crate::agent::auth_method::ModelByok)>,
     ) -> SamplingConfig {
         #[allow(clippy::items_after_statements)]
         #[derive(Debug)]
@@ -884,14 +892,25 @@ impl SessionActor {
             }
         }
 
-        let (mut model_facts, mut selected_provider) = self.model_auth_state(cfg.model.as_str());
-        let by_endpoint =
-            crate::auth::subscription::inference::selected_for_endpoint(&cfg.model, &cfg.base_url);
-        if by_endpoint.is_some() {
-            model_facts.byok = crate::agent::auth_method::ModelByok::Byok;
-        }
-        selected_provider =
-            crate::auth::subscription::inference::turn_provider(by_endpoint, selected_provider);
+        use crate::agent::config::ModelAuthFacts;
+        use crate::auth::subscription::inference::{inherit, selected_for_endpoint, turn_provider};
+        let (model_facts, selected_provider) = if let Some((target, byok)) = switch_target {
+            (
+                ModelAuthFacts {
+                    byok,
+                    auth_scheme: target.auth_scheme,
+                },
+                None,
+            )
+        } else {
+            let (mut facts, provider) = self.model_auth_state(&cfg.model);
+            let by_endpoint = selected_for_endpoint(&cfg.model, &cfg.base_url);
+            if by_endpoint.is_some() {
+                facts.byok = crate::agent::auth_method::ModelByok::Byok;
+            }
+            (facts, turn_provider(by_endpoint, provider))
+        };
+        let target = switch_target.map(|(config, _)| config);
         // Gate on the stable session classifier, not `creds.auth_type`; see `crate::agent::auth_method::session_token_auth_gate`
         // P42: `cfg.base_url` is checked with the one session-delivery predicate for every BYOK status
         let auth_method = self.auth_method_id.load();
@@ -931,8 +950,22 @@ impl SessionActor {
             creds.alpha_test_key.as_deref(),
             &cfg.base_url,
         );
-        let compaction_at_tokens = self.compaction_at_tokens.get();
-        let compactions_remaining = self.compactions_remaining.get();
+        let compaction_at_tokens = target.map_or_else(
+            || self.compaction_at_tokens.get(),
+            |cfg| cfg.compaction_at_tokens,
+        );
+        let compactions_remaining = target.map_or_else(
+            || self.compactions_remaining.get(),
+            |cfg| cfg.compactions_remaining,
+        );
+        let supports_backend_search = target.map_or_else(
+            || self.supports_backend_search.get(),
+            |cfg| cfg.supports_backend_search,
+        );
+        let programmatic_tool_calling = target.map_or_else(
+            || self.programmatic_tool_calling.get(),
+            |cfg| cfg.programmatic_tool_calling,
+        );
         if compactions_remaining.is_some() || compaction_at_tokens.is_some() {
             let has_compaction_summary = self
                 .chat_state_handle
@@ -953,7 +986,7 @@ impl SessionActor {
             }
         }
         let extra_response_includes = crate::agent::config::response_include_extensions(
-            self.supports_backend_search.get(),
+            supports_backend_search,
             &cfg.api_backend,
             &cfg.base_url,
         );
@@ -1004,10 +1037,10 @@ impl SessionActor {
             } else {
                 None
             },
-            supports_backend_search: self.supports_backend_search.get(),
-            programmatic_tool_calling: self.programmatic_tool_calling.get(),
-            compactions_remaining: self.compactions_remaining.get(),
-            compaction_at_tokens: self.compaction_at_tokens.get(),
+            supports_backend_search,
+            programmatic_tool_calling,
+            compactions_remaining,
+            compaction_at_tokens,
             // The sampler sends the opt-in header itself when this is set.
             doom_loop_recovery: self.doom_loop_recovery,
             header_injector: Some(std::sync::Arc::new(TraceContextInjector)),
@@ -1021,6 +1054,7 @@ impl SessionActor {
                         .map(|writer| (self.held_wakes.clone(), writer)),
                 )
                 .for_subagent(self.startup_hints.is_subagent)
+                .for_pick(switch_target.is_some())
                 .with_launch_token(self.auth_manager.as_ref(), model_facts.byok),
             )),
             stated_wait_cap: self
@@ -1034,7 +1068,9 @@ impl SessionActor {
             rate_limit_retry_threshold: cfg.rate_limit_retry_threshold,
             reasoning_summary: cfg.reasoning_summary,
         };
-        if let Some(provider) = selected_provider {
+        if let Some(target) = target {
+            inherit(&mut sampler, target);
+        } else if let Some(provider) = selected_provider {
             crate::auth::subscription::inference::configure(&mut sampler, &provider, false);
         }
         sampler
@@ -1393,6 +1429,12 @@ impl SessionActor {
         force_http1: bool,
         role: CallRole,
     ) -> Result<fuigo_sampler::SamplingClient, acp::Error> {
+        // Not a wait as below: the work (memory, recap) would hold its lock for as long as the model is missing.
+        if crate::session::quiesce::awaits_own_model(self.session_info.id.0.as_ref()) {
+            return Err(crate::acp_error::session_unavailable(
+                "the session's own model is not available yet",
+            ));
+        }
         // P189: every side call (turn summary, title refresh, recap, compaction, memory, goal, laziness) waits while its session tree is parked
         crate::session::quiesce::wait_model_allowed(self.session_info.id.0.as_ref()).await;
         // Check if the JWT token is expired/near-expiration and refresh from config if needed
@@ -1769,8 +1811,12 @@ impl SessionActor {
         };
         let session_withheld =
             self.session_withheld_401(&error, &failed_model_id, &failed_base_url);
-        let refreshable = classification
-            .refresh_eligible(error.upstream().http_status.unwrap_or(0), true)
+        let provider_veto = provider_vetoed(&error);
+        if provider_veto {
+            transient.output_retries.stop();
+        }
+        let refreshable = !provider_veto
+            && classification.refresh_eligible(error.upstream().http_status.unwrap_or(0), true)
             && self.auth_gate(&failed_model_id, &failed_base_url).active();
         let (terminal, wake_exempt) = {
             let mut prompt = self.refusal_prompt.lock().unwrap();
@@ -2407,6 +2453,7 @@ impl SessionActor {
             return match self.submit_turn_request(request).await {
                 Ok(outcome) => Ok(outcome),
                 Err(failed) => {
+                    transient.output_retries.note_sends(failed.attempts);
                     self.recover_from_sampling_failure(
                         failed.info,
                         failed.attempts,
@@ -2436,6 +2483,7 @@ impl SessionActor {
                     return Ok(outcome);
                 }
                 Err(FailedSubmission { info, attempts }) => {
+                    transient.output_retries.note_sends(attempts);
                     // Past the one send budget no wait helps: the failure is final here
                     let decision = if attempts >= transient.send_cap
                         || !StepSends::can_resend(&transient.output_retries)
@@ -2505,16 +2553,14 @@ impl SessionActor {
             };
             gate_span.close();
             let _sampling_span = region!("turn.sampling", Parent::Inherit);
-            self.unaccepted_output.begin_request(request_id.clone());
+            let accounting = self.unaccepted_output.begin_request(request_id.clone());
             self.sampler_handle
-                .submit_and_collect_with_metadata(request_id.clone(), request)
+                .submit_and_collect_with_accounting(request_id.clone(), request, Some(accounting))
                 .await
         };
         let terminal_event_queued = collected.terminal_event_queued;
-        self.unaccepted_output
-            .note_accounting(&request_id, collected.accounting);
         if collected.result.is_err() {
-            self.record_cut_request();
+            self.record_cut_request(Some(&request_id));
         }
         let attempts = collected.attempts;
         let recovery_attempts = collected.doom_loop_recovery_attempts;
@@ -2614,7 +2660,11 @@ impl SessionActor {
             Err(rich_err) => {
                 // Detector labels are already merged from the awaited result.
                 // Wait briefly for the UI/error event rail, then fail open so a stuck drainer cannot prevent recovery or turn teardown
-                let original = fuigo_sampler::SamplingErrorInfo::from(&rich_err);
+                let mut original = fuigo_sampler::SamplingErrorInfo::from(&rich_err);
+                if collected.provider_veto {
+                    original.should_retry = Some(false);
+                    original.is_retryable = false;
+                }
                 let outcome = if terminal_event_queued {
                     self.wait_for_stream_drain(
                         &request_id,
@@ -2985,8 +3035,8 @@ impl SessionActor {
 
     /// Record the request in flight, for a request that ends without a response: failed or cancelled. It counts as cut
     /// if it was sent and not refused, or if a reply that was not accepted reported usage; that usage is recorded too.
-    pub(super) fn record_cut_request(&self) {
-        if let Some(accounting) = self.unaccepted_output.take_request()
+    pub(super) fn record_cut_request(&self, id: Option<&fuigo_sampler::RequestId>) {
+        if let Some(accounting) = self.unaccepted_output.take_request(id)
             && (accounting.unknown_liability
                 || accounting.usage.is_some()
                 || accounting.cost_usd_ticks.is_some())
@@ -3009,18 +3059,26 @@ impl SessionActor {
         api_duration_ms: Option<u64>,
         context_total_tokens: Option<u64>,
     ) {
+        let accounting = self.unaccepted_output.take_request(None);
+        if let Some(total) = context_total_tokens {
+            self.chat_state_handle.record_token_usage(total);
+        }
         if let Some(ref u) = response.usage {
             self.tool_context
                 .record_task_model_output(u64::from(u.completion_tokens));
-            self.chat_state_handle
-                .record_token_usage(context_total_tokens.unwrap_or(u64::from(u.total_tokens)));
             self.chat_state_handle.record_last_turn_usage(u.clone());
-            self.chat_state_handle.record_model_call_usage(
-                response.assistant().and_then(|a| a.model_id.clone()),
-                u.clone(),
-                api_duration_ms,
-                response.cost_usd_ticks,
-            );
+            let model = response.assistant().and_then(|a| a.model_id.clone());
+            if let Some(accounting) = &accounting {
+                self.chat_state_handle
+                    .record_billed_model_call(model, accounting, api_duration_ms);
+            } else {
+                self.chat_state_handle.record_model_call_usage(
+                    model,
+                    u.clone(),
+                    api_duration_ms,
+                    response.cost_usd_ticks,
+                );
+            }
             self.signals_handle()
                 .record_token_usage(u.completion_tokens, u.reasoning_tokens);
         } else if self.tool_context.task_output_token_budget.is_some() {
@@ -3032,8 +3090,9 @@ impl SessionActor {
                 .mark_usage_incomplete_nowait(true, true);
         }
         // After the call itself: an attempt of this request was cut, or the stream ended without usage
-        if let Some(accounting) = self.unaccepted_output.take_request()
-            && accounting.unknown_liability
+        if let Some(accounting) = accounting
+            && (accounting.unknown_liability
+                || (response.usage.is_none() && accounting.cost_usd_ticks.is_some()))
         {
             self.chat_state_handle.record_cut_model_call(
                 response.assistant().and_then(|a| a.model_id.clone()),
@@ -3167,6 +3226,7 @@ pub(crate) struct ParkGate {
     session_id: String,
     role: CallRole,
     subagent: bool,
+    for_pick: bool,
     launch_token: Option<Arc<crate::auth::AuthManager>>,
     durable: Option<(
         Arc<std::sync::Mutex<super::held_wakes::HeldWakes>>,
@@ -3186,9 +3246,15 @@ impl ParkGate {
             session_id,
             role,
             subagent: false,
+            for_pick: false,
             launch_token: None,
             durable,
         }
+    }
+    /// The call runs on the model the user is switching to, so it may pass before the switch lands.
+    pub(crate) fn for_pick(mut self, for_pick: bool) -> Self {
+        self.for_pick = for_pick;
+        self
     }
     pub(crate) fn for_subagent(mut self, subagent: bool) -> Self {
         self.subagent = subagent;
@@ -3255,6 +3321,9 @@ impl fuigo_sampling_types::DispatchGate for ParkGate {
             manager.check_launch_token().map_err(|error| {
                 fuigo_sampling_types::SamplingError::auth_unknown(error.to_string())
             })?;
+        }
+        if !self.for_pick {
+            check_own_model(&self.session_id)?;
         }
         check_refusal_dispatch(&self.session_id)
     }
@@ -3419,6 +3488,7 @@ impl SessionActor {
             .notifications
             .persistence_tx
             .send(PersistenceMsg::CurrentModel {
+                respond_to: None,
                 model_id: None,
                 agent_name: Some(agent_name),
                 reasoning_effort: None,
@@ -3469,6 +3539,23 @@ pub(super) fn check_refusal_dispatch(id: &str) -> fuigo_sampling_types::Result<(
     if terminal_refusal(id) {
         return Err(fuigo_sampling_types::SamplingError::InvalidConfiguration(
             "prompt ended with a terminal upstream refusal",
+        ));
+    }
+    Ok(())
+}
+
+/// Nothing is sent for a session, or a child of one, that still runs a model in place of its own.
+#[allow(
+    clippy::result_large_err,
+    reason = "SamplingError carries the inline upstream classification; boxing it is a separate refactor"
+)]
+pub(super) fn check_own_model(id: &str) -> fuigo_sampling_types::Result<()> {
+    if crate::session::quiesce::ancestors_including_self(id)
+        .iter()
+        .any(|id| crate::session::quiesce::awaits_own_model(id))
+    {
+        return Err(fuigo_sampling_types::SamplingError::InvalidConfiguration(
+            "the model of this chat is not available; choose a model first",
         ));
     }
     Ok(())

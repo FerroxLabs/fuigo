@@ -1372,7 +1372,6 @@ pub(super) fn dispatch_queue_interject_shared(
                     agent.record_prompt_in_history(&text.text);
                 }
                 agent.release_hook_block_hold();
-                agent.note_self_originated_prompt(&id);
                 let optimistic = agent.optimistic_queue_ids.contains(&id);
                 if optimistic || !agent.send_now_awaiting_confirm.is_empty() {
                     agent.park_shared_send_now(

@@ -236,6 +236,7 @@ pub(super) fn spawn_leader(
         sender.clone(),
         cancel.clone(),
         crate::leader::RelayRefusalBoard::detached(),
+        Default::default(),
     );
     LeaderStart {
         slot,
@@ -269,6 +270,7 @@ fn spawn_deferred(relay: (String, String), cancel: &CancellationToken) -> Leader
     let tmp = tempfile::tempdir().unwrap();
     let auth_manager = Arc::new(AuthManager::new(tmp.path(), fuigo_com_config.clone()));
     let arm = DeferredRelayArm {
+        lifetime: Default::default(),
         relay_on_demand: false,
         relay_demand_rx: demand_rx,
         ws_to_agent_tx,

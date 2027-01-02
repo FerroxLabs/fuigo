@@ -65,48 +65,6 @@ pub(crate) fn selectable_catalog_key_for_persisted(
     resolve_catalog_key(models, id).filter(|key| available.contains_key(key))
 }
 
-/// What a session whose model is no longer selectable moves to (W-CLI-07). Decided the same way at load and when a
-/// catalog update drops the model of a live session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Fallback {
-    /// Still selectable, under this catalog key (a routing slug maps to its key).
-    Keep(acp::ModelId),
-    /// The catalog is empty (a fetch may still be in flight): keep the model, unverified.
-    Unverified,
-    /// The first available model of the same family (`fuigo-build` or not).
-    SameFamily(acp::ModelId),
-    /// No same-family model: the session is blocked until its model returns. Carries the model it is left on.
-    Blocked(acp::ModelId),
-}
-
-/// The [`Fallback`] for a session on `current`.
-pub(crate) fn fallback_for_unavailable(
-    current: &acp::ModelId,
-    models: &IndexMap<String, ModelEntry>,
-    available: &IndexMap<acp::ModelId, acp::ModelInfo>,
-) -> Fallback {
-    if let Some(key) = selectable_catalog_key_for_persisted(models, available, current) {
-        return Fallback::Keep(key);
-    }
-    if available.is_empty() {
-        return Fallback::Unverified;
-    }
-    let is_fuigo_build = current.0.starts_with("fuigo-build");
-    match available
-        .keys()
-        .find(|id| id.0.starts_with("fuigo-build") == is_fuigo_build)
-    {
-        Some(same_family) => Fallback::SameFamily(same_family.clone()),
-        None => Fallback::Blocked(
-            available
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| current.clone()),
-        ),
-    }
-}
-
 /// A "campaign-only" preferred flip: the default changed and either side's value is an active campaign default.
 pub(crate) fn is_campaign_only_flip(
     old_preferred: &Option<String>,

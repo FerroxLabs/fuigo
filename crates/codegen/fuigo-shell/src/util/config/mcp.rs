@@ -1630,6 +1630,13 @@ pub(crate) fn stamp_saved_user_definition(
         oauth: super::mcp_approvals::oauth_source(config),
     };
     super::mcp_approvals::set_stamp(server, &stamp);
+    let mut expanded = config.clone();
+    expanded.expand_strings(&fuigo_config::expand_env_vars_in_string);
+    if config.transport != expanded.transport
+        || super::mcp_approvals::has_external_tool_cache_values(config)
+    {
+        super::mcp_approvals::skip_tool_cache(server);
+    }
 }
 
 /// The approval key and digest of `config` saved as `server_name` in the config file `path` (the user's own

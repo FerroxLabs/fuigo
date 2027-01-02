@@ -1834,6 +1834,32 @@ fn strip_invalid_images_heals_tool_result_images() {
         );
 }
 #[test]
+fn loading_a_tool_result_keeps_its_refused_picture_omitted() {
+    let bad = "data:image/png;base64,!!!";
+    let refused = std::sync::Arc::<str>::from("https://example.test/refused.png");
+    let good = "https://example.test/keep.png";
+    let mut result = ConversationItem::tool_result_with_images(
+        "call_1",
+        "Read images",
+        vec![
+            ContentPart::Image { url: bad.into() },
+            ContentPart::Image {
+                url: refused.clone(),
+            },
+            ContentPart::Image { url: good.into() },
+        ],
+    );
+    result.mark_rejected_images(&[refused]);
+    let line = serde_json::to_string(&result).unwrap();
+    let mut loaded = load_lines(&[&line]);
+    ConversationItem::omit_rejected_images(&mut loaded);
+    assert!(matches!(
+        loaded[0].image_parts(),
+        [ContentPart::Image { url }] if url.as_ref() == good
+    ));
+}
+
+#[test]
 fn strip_invalid_images_empty_conversation() {
     let mut items: Vec<ConversationItem> = vec![];
     assert_eq!(strip_invalid_images(&mut items), 0);
@@ -2348,7 +2374,7 @@ async fn withheld_whole_file_stores_read_as_absent() {
     );
     assert!(adapter.read_usage(&info).await.unwrap().is_none());
     let updated = adapter
-        .update_usage(&info, Box::new(|current| {
+        .update_usage(&info, None, Box::new(|current| {
             assert!(current.is_none(), "a withheld usage file starts afresh");
             crate::session::usage_file::SessionUsageFile::default()
         }))
@@ -3028,6 +3054,7 @@ async fn two_writers_updating_usage_keep_every_turn() {
             adapter
                 .update_usage(
                     &info,
+                    None,
                     Box::new(move |file| {
                         let mut file = file.unwrap_or_default();
                         file.apply_turn(turn, "t", &live, None);

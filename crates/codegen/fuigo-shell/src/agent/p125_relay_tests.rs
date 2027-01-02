@@ -136,6 +136,7 @@ fn the_leaders_refusal_is_published_for_its_clients_until_the_relay_is_opted_in(
                         Rc::new(Mutex::new(None)),
                         cancel.clone(),
                         board.clone(),
+                        Default::default(),
                     );
                     let params = refusal_params(&board);
                     assert_eq!(params["origin"], SERVICE_ORIGIN, "on_demand={on_demand}");
@@ -197,6 +198,7 @@ fn a_fluxrouter_relay_publishes_no_refusal() {
                     Rc::new(Mutex::new(None)),
                     cancel.clone(),
                     board.clone(),
+                    Default::default(),
                 );
                 assert!(board.current().is_none());
             })

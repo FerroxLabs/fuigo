@@ -779,11 +779,10 @@ fn suspend_for_child(
         if kitty_pushed {
             let _ = crossterm::execute!(stderr, crossterm::event::PopKeyboardEnhancementFlags);
         }
-        let _ = crossterm::execute!(
-            stderr,
-            crossterm::event::DisableFocusChange,
-            crossterm::event::DisableBracketedPaste,
-        );
+        if !screen_mode.is_reader() {
+            let _ = crossterm::execute!(stderr, crossterm::event::DisableFocusChange);
+        }
+        let _ = crossterm::execute!(stderr, crossterm::event::DisableBracketedPaste);
         if mouse_captured {
             let _ = crossterm::execute!(stderr, crossterm::event::DisableMouseCapture);
         }
@@ -807,11 +806,10 @@ fn suspend_for_child(
                 )
             );
         }
-        let _ = crossterm::execute!(
-            stderr,
-            crossterm::event::EnableFocusChange,
-            crossterm::event::EnableBracketedPaste,
-        );
+        if !screen_mode.is_reader() {
+            let _ = crossterm::execute!(stderr, crossterm::event::EnableFocusChange);
+        }
+        let _ = crossterm::execute!(stderr, crossterm::event::EnableBracketedPaste);
         if mouse_captured {
             let _ = crossterm::execute!(stderr, crossterm::event::EnableMouseCapture);
         }
@@ -926,6 +924,10 @@ impl Presenter {
         let drew = self.try_present(
             queued_before,
             |force| {
+                if app.screen_mode.is_reader() {
+                    app.draw(terminal);
+                    return;
+                }
                 if force {
                     app.note_screen_disturbed();
                     let _ = terminal.clear();
@@ -987,6 +989,9 @@ fn handle_acp(msg: AcpClientMessage, app: &mut AppView, presenter: &mut Presente
         )
     );
     let changed = acp_handler::handle(msg, app);
+    if app.screen_mode.is_reader() {
+        presenter.request(false);
+    }
     if tool_ended && changed {
         presenter.rewrite_on_next_draw();
     }
@@ -1168,6 +1173,13 @@ fn run_pending_suspends(
         return Ok(());
     }
     *suspend_retry_after = None;
+    if app.screen_mode.is_reader() {
+        super::reader::invalidate(app);
+        let writer = terminal.backend_mut().writer_mut();
+        super::reader::end_input(app, writer)?;
+        std::io::Write::write_all(writer, b"Notice Opening external program.\r\n")?;
+        std::io::Write::flush(writer)?;
+    }
 
     // $EDITOR suspend: disable raw mode, spawn the editor, wait for exit, then restore
     // Preparation writes prompt drafts out only immediately before this safe terminal handoff
@@ -1213,6 +1225,9 @@ fn run_pending_suspends(
                     Err(error) => return Err(error.into()),
                 };
                 crate::app::external_editor::finish(app, prepared, editor_result);
+                if app.screen_mode.is_reader() {
+                    app.show_toast("Returned from external editor");
+                }
                 // The child owned the screen; re-anchor if it printed inline
                 // Repaint the full viewport rather than diffing against a screen state we can no longer vouch for
                 restore_after_child(terminal, app.screen_mode, moved_cursor);
@@ -1297,6 +1312,9 @@ fn run_pending_suspends(
             Err(error) => return Err(error.into()),
         };
         let _ = std::fs::remove_file(&path);
+        if app.screen_mode.is_reader() {
+            app.show_toast("Returned from external pager");
+        }
         // The pager owned the screen
         // Re-anchor if it printed inline (cat) and repaint the full viewport rather than diffing against a screen state we can no longer vouch for
         restore_after_child(terminal, app.screen_mode, moved_cursor);
@@ -1309,7 +1327,7 @@ fn run_pending_suspends(
 
 /// The refresh timer's period: set only while a row is drawn.
 pub(crate) fn status_line_refresh_arming(app: &AppView) -> Option<Duration> {
-    if super::status_line::draws_a_row(app.status_line_config()) {
+    if !app.screen_mode.is_reader() && super::status_line::draws_a_row(app.status_line_config()) {
         app.status_line_refresh_interval()
     } else {
         None
@@ -1336,6 +1354,14 @@ fn run_pending_mode_switch(
         return false;
     };
     let from = app.screen_mode;
+    if from.is_reader() {
+        super::reader::invalidate(app);
+        let writer = terminal.backend_mut().writer_mut();
+        let _ = super::reader::end_input(app, writer);
+        let line = format!("Notice Switching to {}.\r\n", target.meta_label());
+        let _ = std::io::Write::write_all(writer, line.as_bytes());
+        let _ = std::io::Write::flush(writer);
+    }
     if target == from {
         return false;
     }
@@ -1389,12 +1415,22 @@ fn run_pending_mode_switch(
                 to = target.meta_label(),
                 "in-process screen-mode switch"
             );
-            presenter.request_presentation(app, terminal, true);
+            let preserve_main_screen = from.is_reader() && target.is_minimal();
+            if preserve_main_screen {
+                presenter.force_full_repaint = false;
+                presenter.rewrite_in_place = false;
+            }
+            presenter.request_presentation(app, terminal, !preserve_main_screen);
             false
         }
         crate::app::mode_switch::ModeSwitchOutcome::Aborted(reason) => {
             tracing::warn!(%reason, "screen-mode switch aborted; staying in current mode");
-            if let ActiveView::Agent(id) = app.active_view
+            if from.is_reader() {
+                app.show_toast(&format!(
+                    "Could not switch to {}. Screen reader resumed. {reason}",
+                    target.meta_label()
+                ));
+            } else if let ActiveView::Agent(id) = app.active_view
                 && let Some(agent) = app.agents.get_mut(&id)
             {
                 // An abort can land mid-turn in minimal too; same stream hazard.
@@ -2199,12 +2235,19 @@ pub(crate) async fn run(
     app.cwd_has_git_ancestor = app.cwd.ancestors().any(|p| p.join(".git").exists());
 
     // Probe / auto-cadence / terminal telemetry; see `display_refresh_startup`
-    let motion = super::display_refresh_startup::start(
-        requirements.as_ref(),
-        user_config.as_ref(),
-        managed_config.as_ref(),
-        remote_settings.as_ref(),
-    );
+    let motion = if app.screen_mode.is_reader() {
+        super::display_refresh_startup::MotionClocks {
+            min_draw_interval: Duration::from_millis(16),
+            scroll_cadence: Duration::from_millis(16),
+        }
+    } else {
+        super::display_refresh_startup::start(
+            requirements.as_ref(),
+            user_config.as_ref(),
+            managed_config.as_ref(),
+            remote_settings.as_ref(),
+        )
+    };
     let min_draw_interval = motion.min_draw_interval;
     let scroll_cadence = motion.scroll_cadence;
 
@@ -2487,7 +2530,9 @@ pub(crate) async fn run(
     // Fire-and-forget XTVERSION query
     // Must sit immediately before the input reader thread is spawned so no earlier stdin consumer eats the reply
     // DA2 shares that constraint but runs earlier, in `init_terminal`, so its version is resolved when the startup telemetry above is emitted
-    crate::terminal::xtversion::probe_at_startup();
+    if !app.screen_mode.is_reader() {
+        crate::terminal::xtversion::probe_at_startup();
+    }
 
     // Read terminal events on a dedicated thread and forward them over an mpsc channel
     // The main `select!` consumes via `input_rx.recv()`, which is cancellation-safe
@@ -2890,6 +2935,9 @@ pub(crate) async fn run(
         super::event_loop_stall::StallRollup::new(super::event_loop_stall::STALL_REPORT_WINDOW);
     let mut previous_direct_owners = std::collections::BTreeMap::<String, bool>::new();
     let loop_entry = std::time::Instant::now();
+    let native_store_read = fuigo_extra_ca::native_store_timed_out();
+    tokio::pin!(native_store_read);
+    let mut native_store_read_finished = false;
 
     loop {
         if connection.direct_machine_peers || connection.machine_owners.is_some() {
@@ -3196,6 +3244,13 @@ pub(crate) async fn run(
                 let effs = dispatch::dispatch(Action::Quit, &mut app);
                 let _ = process_effects(effs, &mut tasks, &mut app, &progress_tx);
                 break;
+            }
+
+            timed_out = &mut native_store_read, if !native_store_read_finished => {
+                native_store_read_finished = true;
+                if timed_out && app.note_native_store_timeout() {
+                    presenter.request(false);
+                }
             }
 
             writer_event = writer_event_rx.recv() => {
@@ -4680,6 +4735,19 @@ async fn drain_and_process(
         }
     }
 
+    let mut wake = Vec::new();
+    for (id, agent) in &mut app.agents {
+        if std::mem::take(&mut agent.drain_after_queue_edit) {
+            wake.push(*id);
+        }
+    }
+    for id in wake {
+        let effects = super::queue_edit::wake_queued_prompts(app, id);
+        needs_draw |= !effects.is_empty();
+        had_non_resize_change |= !effects.is_empty();
+        app.pending_effects.extend(effects);
+    }
+
     Ok(DrainResult {
         needs_draw,
         should_quit: false,
@@ -5342,6 +5410,97 @@ pub(crate) fn process_effects(
 mod tests {
     use super::*;
     use crossterm::event::{KeyEvent, KeyEventState};
+
+    #[tokio::test]
+    async fn clean_focus_exit_straddles_compact() {
+        use crate::app::agent::{AgentCommand, AgentId, AgentState};
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        for (complete_first, failed, reconnecting) in [
+            (true, false, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
+            let mut app = crate::app::app_view::tests::test_app_with_agent();
+            let id = AgentId(0);
+            let agent = &mut app.agents[&id];
+            agent.session.cwd = std::env::temp_dir();
+            agent.session.state = AgentState::CommandRunning {
+                command: AgentCommand::Compact,
+                started_at: std::time::Instant::now(),
+            };
+            let row = agent.session.enqueue_prompt("waiting question".into());
+            agent.enter_queue_edit(row, false, None);
+            agent.pane_areas.scrollback = ratatui::layout::Rect::new(0, 0, 80, 10);
+            app.reconnect_pending = reconnecting;
+
+            let complete = |app: &mut AppView| {
+                dispatch::dispatch(
+                    Action::TaskComplete(TaskResult::CompactComplete {
+                        agent_id: id,
+                        result: if failed {
+                            Err(effects::CompactError {
+                                cancelled: false,
+                                message: "Compaction failed".into(),
+                            })
+                        } else {
+                            Ok(())
+                        },
+                    }),
+                    app,
+                )
+            };
+            if complete_first {
+                assert!(complete(&mut app).is_empty());
+            }
+            drain_and_process(
+                TimedInputEvent::now(Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 3,
+                    modifiers: KeyModifiers::NONE,
+                })),
+                &mut tokio::sync::mpsc::unbounded_channel().1,
+                &mut app,
+                &mut JoinSet::new(),
+                &tokio::sync::mpsc::unbounded_channel().0,
+                &mut super::super::csi_filter::CsiFragmentFilter::new(),
+                &mut super::super::x10_filter::X10ReassemblyFilter::new(),
+                &mut crate::app::xt_filter::XtversionFilter::new(),
+                test_live_input_start(),
+                &mut tokio::sync::mpsc::unbounded_channel().1,
+                &mut Presenter::new(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                app.agents[&id].prompt_mode,
+                crate::app::agent_view::PromptMode::Normal
+            ));
+            let sends = if complete_first {
+                std::mem::take(&mut app.pending_effects)
+            } else {
+                assert!(app.pending_effects.is_empty());
+                complete(&mut app)
+            };
+            if reconnecting {
+                assert!(sends.is_empty());
+                assert_eq!(
+                    app.agents[&id]
+                        .session
+                        .pending_prompts
+                        .front()
+                        .unwrap()
+                        .text
+                        .text,
+                    "waiting question"
+                );
+            } else {
+                assert!(matches!(sends.as_slice(),
+                    [Effect::SendPrompt { text, .. }] if text.text == "waiting question"));
+            }
+        }
+    }
 
     #[test]
     fn k1_flagless_reconnect_keeps_cached_token() {

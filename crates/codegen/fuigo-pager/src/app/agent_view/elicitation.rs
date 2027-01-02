@@ -345,6 +345,9 @@ impl AgentView {
     }
 
     fn resolve_elicitation_accept(&mut self) -> InputOutcome {
+        if !self.decision_ready() {
+            return InputOutcome::Changed;
+        }
         let (is_waiting, is_url_consent, accept_result) = {
             let Some(ev) = self.elicitation_view.as_mut() else {
                 return InputOutcome::Unchanged;
@@ -402,6 +405,9 @@ impl AgentView {
 
     fn resolve_elicitation_decline(&mut self) -> InputOutcome {
         use crate::views::elicitation_view::ElicitationViewState;
+        if !self.decision_ready() {
+            return InputOutcome::Changed;
+        }
         if self
             .elicitation_view
             .as_ref()

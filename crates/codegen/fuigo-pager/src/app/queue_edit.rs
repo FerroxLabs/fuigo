@@ -3,8 +3,6 @@
 //! Extracted from `agent_view.rs` as a sibling `impl AgentView` block (same pattern as fuigo-shell's `compaction.rs`).
 //! Covers entry from the queue pane, editing-mode key intercepts, the dirty-edit focus lock, and the exit/cleanup paths.
 //!
-//! Stash invariant: `stashed_prompt` is set exactly once on entry (`enter_queue_edit`) and `take()`n exactly once on exit.
-//! `exit_editing_mode` is the sole restore owner: every exit (including lost-row cancel) restores the draft exactly once.
 //!
 //! A dirty pane switch is blocked and never arms the undrawn `EditConfirm` modal, which would otherwise capture all input invisibly.
 
@@ -12,12 +10,14 @@ use crossterm::event::{KeyCode, KeyEvent};
 use fuigo_shell::extensions::prompt_meta::PromptText;
 
 use crate::key;
+use crate::slash::commands::provider;
 use crate::views::modal::{ActiveModal, EditConfirmResult, ModalConfirmation};
+use crate::views::prompt_widget::{Dictation, StashedPrompt};
 use crate::views::queue_pane::QueueRowRef;
 
-use super::actions::Action;
-use super::agent_view::{AgentPane, AgentView, PendingSendNow, PromptInputMode};
-use super::app_view::InputOutcome;
+use super::actions::{Action, Effect};
+use super::agent_view::{AgentPane, AgentView, PendingSendNow, PromptInputMode, StashCause};
+use super::app_view::{AppView, InputOutcome};
 
 /// Toast for an edit attempted on an optimistic queue row whose enqueue RPC has not confirmed.
 /// Shared by the keyboard and mouse edit paths, which both funnel through `enter_queue_edit`.
@@ -85,10 +85,31 @@ impl AgentView {
     /// `None` means not editing (no lock); the caller proceeds with the normal pane switch.
     /// `Some(switched)` means the lock handled the switch: `false` when blocked behind the confirm modal, `true` after a clean exit.
     pub(super) fn editing_lock_on_pane_switch(&mut self, target: AgentPane) -> Option<bool> {
-        if let PromptMode::EditingQueued { ref original, .. } = self.prompt_mode
+        if let PromptMode::EditingQueued {
+            id,
+            original,
+            server_id,
+            ..
+        } = &self.prompt_mode
             && target != AgentPane::Prompt
         {
-            let dirty = self.prompt.text() != original.text;
+            let queued_images = self
+                .session
+                .pending_prompts
+                .iter()
+                .find(|row| server_id.is_none() && row.id == *id)
+                .into_iter()
+                .flat_map(|row| row.images.iter());
+            let images_changed = self
+                .prompt
+                .images
+                .iter()
+                .map(|img| img.preview.identity())
+                .ne(queued_images.map(|img| img.preview.identity()));
+            let dirty = self.prompt.text() != original.text
+                || self.prompt.has_submission_mark() != original.is_literal()
+                || self.prompt.dictated() != original.is_dictated()
+                || images_changed;
             if dirty {
                 // Block the switch; never arm `EditConfirm` here (it has no draw arm, so it would capture all input invisibly)
                 // Resolve with Enter/Esc
@@ -105,6 +126,7 @@ impl AgentView {
             }
             // Clean edit: silently exit editing mode
             // With a hook-block hold in place the card comes back (it stays on screen while the user works in the target pane)
+            self.drain_after_queue_edit |= self.drain_blocked();
             self.exit_editing_mode();
             self.active_pane = target;
             crate::app::turn_completion::reopen_blocked_card_if_held(self);
@@ -221,6 +243,10 @@ impl AgentView {
     /// Enter editing mode for the queue row selected via `QueueEvent::EditSelected` (called from `handle_queue_key`).
     pub(super) fn enter_queue_edit(&mut self, id: u64, is_server: bool, row: Option<QueueRowRef>) {
         use crate::app::agent::QueueEntryKind;
+        if self.stashed_prompt.is_some() {
+            self.show_toast("Send the recovered draft to restore your previous draft first");
+            return;
+        }
         // Optimistic echo whose enqueue RPC has not confirmed: the shell has no row to hold yet
         // Toast instead of silently dropping the keypress, and wait for the confirming `fuigo/queue/changed` before allowing the edit
         // Mirrors the send-now park gate in `force_interject_queue_row`
@@ -247,7 +273,7 @@ impl AgentView {
         type QueueEditEntryData = (
             PromptText,
             QueueEntryKind,
-            Option<String>,
+            Option<(String, u64)>,
             Vec<crate::prompt_images::PastedImage>,
             Vec<crate::app::agent::ChipElement>,
         );
@@ -270,7 +296,7 @@ impl AgentView {
                             (
                                 text,
                                 crate::views::queue_pane::kind_from_wire(&w.kind),
-                                Some(server_id),
+                                Some((server_id, w.version)),
                                 Vec::new(),
                                 Vec::new(),
                             )
@@ -287,7 +313,13 @@ impl AgentView {
                         p.text.clone(),
                         p.kind,
                         None,
-                        p.images.clone(),
+                        p.images
+                            .iter()
+                            .map(|image| crate::prompt_images::PastedImage {
+                                staged_temp_path: None,
+                                ..image.clone()
+                            })
+                            .collect(),
                         p.chip_elements.clone(),
                     )
                 })
@@ -299,14 +331,31 @@ impl AgentView {
             );
             return;
         }
-        if let Some((text, kind, server_id, images, chip_elements)) = entry_data {
-            // Opening a row takes back its waiting Send Now, so every way out of the edit is an ordinary one.
-            self.send_now_awaiting_confirm
-                .retain(|intent| match intent {
-                    PendingSendNow::Local(row) => server_id.is_some() || *row != id,
-                    PendingSendNow::Shared { id: row, .. } => server_id.as_ref() != Some(row),
-                    PendingSendNow::DirectInFlight(_) => true,
+        if let Some((text, kind, server, images, chip_elements)) = entry_data {
+            let at = self
+                .send_now_awaiting_confirm
+                .iter()
+                .position(|intent| match intent {
+                    PendingSendNow::Local(row) => server.is_none() && *row == id,
+                    PendingSendNow::Shared { id: row, .. } => {
+                        server.as_ref().is_some_and(|(sid, _)| sid == row)
+                    }
+                    PendingSendNow::DirectInFlight(_) => false,
                 });
+            let (recovered, held, conflict) =
+                match at.and_then(|at| self.send_now_awaiting_confirm.remove(at)) {
+                    Some(PendingSendNow::Shared {
+                        expected_version,
+                        new_text: Some(edit),
+                        ..
+                    }) => {
+                        let conflict = expected_version.is_some()
+                            && expected_version != server.as_ref().map(|(_, version)| *version);
+                        (edit, true, conflict)
+                    }
+                    _ => (text.clone(), false, false),
+                };
+            let server_id = server.map(|(sid, _)| sid);
             self.stashed_prompt = if !self.prompt.has_draft() {
                 None
             } else {
@@ -316,7 +365,7 @@ impl AgentView {
             // Set prompt_input_mode based on entry kind so the prompt renders with the correct visual (yellow `!` prefix for bash entries)
             self.prompt.restore(
                 crate::views::prompt_widget::StashedPrompt::from_prompt_text(
-                    text.clone(),
+                    recovered,
                     images,
                     chip_elements,
                 ),
@@ -333,8 +382,19 @@ impl AgentView {
             } else {
                 PromptInputMode::Normal
             };
+            if conflict {
+                self.release_queued_edit_hold();
+                self.finish_editing_exit();
+                self.set_active_pane(AgentPane::Prompt, true);
+                self.show_toast(
+                    "Queued message changed in another window. Your edit is a separate draft.",
+                );
+                return;
+            }
             self.set_active_pane(AgentPane::Prompt, false);
-            if let (Some(sid), Some(session_id)) = (server_id, self.session.session_id.clone()) {
+            if !held
+                && let (Some(sid), Some(session_id)) = (server_id, self.session.session_id.clone())
+            {
                 self.pending_effects
                     .push(crate::app::actions::Effect::QueueHoldEdit {
                         session_id,
@@ -368,21 +428,7 @@ impl AgentView {
         let Some(submission) = self.edited_queued_prompt() else {
             return InputOutcome::Changed;
         };
-        if !self.load_failed
-            && matches!(
-                self.prompt_mode,
-                PromptMode::EditingQueued {
-                    kind: crate::app::agent::QueueEntryKind::Prompt,
-                    ..
-                }
-            )
-            && self.prompt_input_mode == PromptInputMode::Normal
-            && !submission.is_literal()
-            && crate::slash::is_complete_builtin_invocation(
-                self.prompt.text(),
-                self.prompt.slash_controller.registry(),
-            )
-        {
+        if self.edited_queued_builtin(&submission) {
             let text = self.prompt.text().to_string();
             let minimal = self.is_minimal_mode();
             if crate::slash::parse_invocation(text.trim()).is_some_and(|inv| inv.token == "compact")
@@ -433,6 +479,27 @@ impl AgentView {
         }
     }
 
+    pub(super) fn composer_has_builtin(&self, text: &str) -> bool {
+        self.prompt_input_mode == PromptInputMode::Normal
+            && crate::slash::is_complete_builtin_invocation(
+                text,
+                self.prompt.slash_controller.registry(),
+            )
+    }
+
+    fn edited_queued_builtin(&self, submission: &PromptText) -> bool {
+        !self.load_failed
+            && matches!(
+                self.prompt_mode,
+                PromptMode::EditingQueued {
+                    kind: crate::app::agent::QueueEntryKind::Prompt,
+                    ..
+                }
+            )
+            && !submission.is_literal()
+            && self.composer_has_builtin(self.prompt.text())
+    }
+
     fn edited_queued_prompt(&mut self) -> Option<PromptText> {
         let text = self.prompt.text().to_owned();
         if self.load_failed {
@@ -474,15 +541,7 @@ impl AgentView {
                 && entry.kind == crate::app::agent::QueueEntryKind::Prompt
                 && (entry.text.is_literal()
                     || (!preserve_payload && new_text.trim_start().starts_with(['/', '!'])));
-            let retained: std::collections::HashSet<u64> = images
-                .iter()
-                .map(|image| image.preview.identity())
-                .collect();
-            for old in entry.images.drain(..) {
-                if !retained.contains(&old.preview.identity()) {
-                    crate::prompt_images::cleanup_temp_file(&old);
-                }
-            }
+            transfer_queued_image_staging(&mut entry.images, &mut images);
             if dictated {
                 entry.kind = crate::app::agent::QueueEntryKind::Prompt;
             }
@@ -520,24 +579,30 @@ impl AgentView {
         } = &self.prompt_mode
         {
             let (id, server_id, kind) = (*id, server_id.clone(), *kind);
-            return Some(self.interject_edited_queued(id, server_id, kind));
+            let running = self.session.state.is_turn_running();
+            return Some(self.interject_edited_queued(id, server_id, kind, running));
         }
         None
     }
 
     /// Interject key pressed while editing a queued row.
     /// Turn running: interject the EDITED text and remove the row. Idle: bare-Enter save. Empty composer: no-op, stay in edit mode.
-    fn interject_edited_queued(
+    pub(super) fn interject_edited_queued(
         &mut self,
         id: u64,
         server_id: Option<String>,
         kind: crate::app::agent::QueueEntryKind,
+        can_send_now: bool,
     ) -> InputOutcome {
         let text = self.prompt.text().trim().to_string();
         if text.is_empty() {
             return InputOutcome::Changed;
         }
-        if self.session.loading_replay || !self.session.state.is_turn_running() {
+        if provider::may_hold_a_key(&text) {
+            self.show_toast(provider::PROVIDER_KEY_NOTICE);
+            return InputOutcome::Changed;
+        }
+        if self.session.loading_replay || !can_send_now {
             return self.save_edited_queued_row(id, server_id, true);
         }
         // Non-prompt rows stay queued (see `queue_row_prompt_like`): save the edit.
@@ -553,16 +618,23 @@ impl AgentView {
         let Some(mut submission) = self.edited_queued_prompt() else {
             return InputOutcome::Changed;
         };
+        if self.edited_queued_builtin(&submission) {
+            return self.save_edited_queued_row(id, server_id, true);
+        }
         match server_id {
             Some(server_id) => {
                 // Server rows: the queue wire (`fuigo/queue/interject` newText) is text-only, so composer images can't ride along
                 // Drop them with an accurate toast
                 if !self.prompt.images.is_empty() {
-                    self.prompt.images.clear();
+                    crate::prompt_images::drain_and_cleanup(&mut self.prompt.images);
                     self.show_toast("Images can't be attached when editing a shared queued prompt");
                 }
                 // new_text carries the edit; without it the agent would interject the original server-side text
-                let expected_version = self.queue.row_ref(id).map(|r| r.version);
+                let expected_version = self
+                    .shared_queue
+                    .iter()
+                    .find(|row| row.id == server_id)
+                    .map(|row| row.version);
                 match expected_version {
                     Some(expected_version) => {
                         // Hold until interject clears it; release would re-kick promote of the original text
@@ -585,20 +657,25 @@ impl AgentView {
             }
             None => {
                 submission.text = text;
+                if !self.send_now_awaiting_confirm.is_empty() {
+                    self.save_local_queued_edit(id, Some(submission));
+                    if !self
+                        .send_now_awaiting_confirm
+                        .iter()
+                        .any(|intent| intent.matches_local_id(id))
+                        && self.session.pending_prompts.iter().any(|row| row.id == id)
+                    {
+                        self.send_now_awaiting_confirm
+                            .push_back(PendingSendNow::Local(id));
+                    }
+                    return InputOutcome::Changed;
+                }
                 // Exit before row removal so auto-hide cannot re-enter or strand edit mode.
                 let edited = self.prompt.stash();
-                let (_, images, chip_elements) = edited.into_submission();
+                let (_, mut images, chip_elements) = edited.into_submission();
                 self.exit_editing_mode();
                 if let Some(mut row) = self.remove_local_queue_row(id) {
-                    let retained: std::collections::HashSet<u64> = images
-                        .iter()
-                        .map(|image| image.preview.identity())
-                        .collect();
-                    for old in row.images.drain(..) {
-                        if !retained.contains(&old.preview.identity()) {
-                            crate::prompt_images::cleanup_temp_file(&old);
-                        }
-                    }
+                    transfer_queued_image_staging(&mut row.images, &mut images);
                 }
                 InputOutcome::Action(Action::SendPromptNow {
                     text: submission,
@@ -631,21 +708,74 @@ impl AgentView {
         }
     }
 
-    /// Exit a server-origin queue edit whose row vanished, restoring the pre-edit draft.
     pub(crate) fn cancel_editing_queued_for_lost_row(&mut self) {
-        if !matches!(
-            self.prompt_mode,
-            PromptMode::EditingQueued {
-                server_id: Some(_),
-                ..
-            }
-        ) {
+        let PromptMode::EditingQueued {
+            original,
+            server_id: Some(_),
+            ..
+        } = &self.prompt_mode
+        else {
             return;
+        };
+        let original = original.clone();
+        let card_draft = self.permission_stashed_prompt.as_mut().or_else(|| {
+            self.question_view
+                .as_mut()
+                .map(|view| &mut view.stashed_prompt)
+        });
+        let draft = card_draft
+            .map(std::mem::take)
+            .unwrap_or_else(|| self.prompt.stash());
+        let notice = "Queued prompt is no longer in the queue";
+        let dirty = draft.text != original.text
+            || (draft.dictated != Dictation::None) != original.is_literal()
+            || draft.dictated.is_present() != original.is_dictated()
+            || !draft.images.is_empty()
+            || !draft.chip_elements.is_empty()
+            || !draft.image_undo_stash.is_empty();
+        if dirty
+            && (!draft.text.is_empty()
+                || !draft.images.is_empty()
+                || !draft.image_undo_stash.is_empty())
+        {
+            self.recover_queued_edit(draft, notice);
+        } else {
+            self.exit_editing_mode();
+            self.show_toast(notice);
         }
-        // Restore the pre-edit draft; keeping the orphaned edit text would look "duplicated" (the row is now the running turn)
-        // A concurrent-removal edit is lost
-        self.exit_editing_mode();
-        self.show_toast("Queued prompt is no longer in the queue");
+    }
+
+    fn recover_queued_edit(&mut self, draft: StashedPrompt, notice: &str) {
+        let literal = draft.dictated != Dictation::None;
+        let safe_history = !literal
+            && draft.images.is_empty()
+            && draft.chip_elements.is_empty()
+            && draft.image_undo_stash.is_empty()
+            && !provider::may_hold_a_key(&draft.text);
+        let mode = self.prompt_input_mode;
+        let recovery =
+            if self.stashed_prompt.is_none() || (!safe_history && self.prompt_stash.is_some()) {
+                self.release_queued_edit_hold();
+                self.finish_editing_exit();
+                self.restore_card_prompt(draft);
+                self.prompt_input_mode = mode;
+                self.set_active_pane(AgentPane::Prompt, true);
+                "Edit kept in the prompt box"
+            } else if safe_history {
+                let text = if mode == PromptInputMode::Bash {
+                    super::agent_view::prompt_history_text(&draft.text, mode)
+                } else {
+                    draft.text.clone()
+                };
+                self.record_prompt_in_history(&text);
+                self.exit_editing_mode();
+                "Use prompt history to recall your edit"
+            } else {
+                self.store_prompt_stash(draft, mode, StashCause::ClearedDraft);
+                self.exit_editing_mode();
+                "Use the stash key to restore your edit"
+            };
+        self.show_toast(&format!("{notice}. {recovery}."));
     }
 
     /// Exit editing mode: restore stashed text, clear mode, focus queue pane.
@@ -658,7 +788,7 @@ impl AgentView {
 
     /// Exit editing without emitting `QueueReleaseEdit`; the server-row save path's `QueueEditShared` clears the hold on the shell instead.
     /// Releasing here would flush first (via `pending_effects`) and let combine merge the row on stale text before the edit lands.
-    fn exit_editing_mode_keeping_hold(&mut self) {
+    pub(super) fn exit_editing_mode_keeping_hold(&mut self) {
         self.exit_editing_mode_inner(false);
     }
 
@@ -667,22 +797,26 @@ impl AgentView {
         if !matches!(self.prompt_mode, PromptMode::EditingQueued { .. }) {
             return;
         }
-        if release_hold
-            && let PromptMode::EditingQueued {
-                server_id: Some(sid),
-                ..
-            } = &self.prompt_mode
-            && let Some(session_id) = self.session.session_id.clone()
-        {
-            self.pending_effects
-                .push(crate::app::actions::Effect::QueueReleaseEdit {
-                    session_id,
-                    id: sid.clone(),
-                });
+        if release_hold {
+            self.release_queued_edit_hold();
         }
         let stash = self.stashed_prompt.take().unwrap_or_default();
         self.restore_card_prompt(stash);
         self.finish_editing_exit();
+    }
+
+    fn release_queued_edit_hold(&mut self) {
+        if let PromptMode::EditingQueued {
+            server_id: Some(sid),
+            ..
+        } = &self.prompt_mode
+            && let Some(session_id) = self.session.session_id.clone()
+        {
+            self.pending_effects.push(Effect::QueueReleaseEdit {
+                session_id,
+                id: sid.clone(),
+            });
+        }
     }
 
     /// Shared tail of every edit exit; stash policy stays with the callers.
@@ -702,6 +836,52 @@ impl AgentView {
             self.set_active_pane(AgentPane::Scrollback, true);
         }
     }
+}
+
+fn transfer_queued_image_staging(
+    queued: &mut Vec<crate::prompt_images::PastedImage>,
+    edited: &mut [crate::prompt_images::PastedImage],
+) {
+    for mut old in queued.drain(..) {
+        if let Some(image) = edited
+            .iter_mut()
+            .find(|image| image.preview.identity() == old.preview.identity())
+        {
+            if image.staged_temp_path.is_none() {
+                image.staged_temp_path = old.staged_temp_path.take();
+            }
+            if image.staged_temp_path == old.staged_temp_path {
+                continue;
+            }
+        }
+        crate::prompt_images::cleanup_temp_file(&old);
+    }
+}
+
+pub(super) fn wake_queued_prompts(app: &mut AppView, id: super::agent::AgentId) -> Vec<Effect> {
+    if app.reconnect_pending
+        || app.pending_running_adoptions.contains_key(&id)
+        || !app.agents.get(&id).is_some_and(|agent| {
+            agent.session.state.is_idle()
+                && agent.session.current_prompt_id.is_none()
+                && !agent.wake_turn_active()
+                && agent.shared_queue.is_empty()
+                && !super::dispatch::stopped_server_queue(agent)
+                && agent.queue_take_backs.is_empty()
+                && agent.send_now_awaiting_confirm.is_empty()
+                && !agent.load_failed
+                && !agent.session.loading_replay
+                && !agent.session.model_switch_pending
+                && !agent.session.hook_block_hold
+                && !agent.plan_review_restoring
+                && !agent.plan_resume_pending
+                && agent.plan_approval_view.is_none()
+                && agent.parked_plan_request.is_none()
+        })
+    {
+        return Vec::new();
+    }
+    super::dispatch::maybe_drain_queue_and_note_peek(app, id)
 }
 
 #[cfg(test)]

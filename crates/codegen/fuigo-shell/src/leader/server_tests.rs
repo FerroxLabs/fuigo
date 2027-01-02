@@ -3074,6 +3074,86 @@ async fn set_model_updates_default_model_for_next_session_new() {
 }
 
 #[tokio::test]
+async fn negotiated_model_default_follows_successful_picks_in_request_order() {
+    use serde_json::{Value, json};
+
+    let temp = TempDir::new().unwrap();
+    let (sock_path, cancel, response_tx, mut acp_rx) =
+        setup_persistent_server_with_agent(&temp).await;
+    let stream = LeaderStream::connect(&sock_path).await.unwrap();
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    write_message(
+        &mut writer,
+        &ClientMessage::Register {
+            client_type: "test".into(),
+            mode: ClientMode::Stdio,
+            capabilities: ClientCapabilities {
+                default_model: Some("original".into()),
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let _: ServerMessage = read_message(&mut reader).await.unwrap();
+
+    let initialize = json!({
+        "jsonrpc": "2.0", "id": 0, "method": AGENT_METHOD_NAMES.initialize,
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": { "_meta": { "fuigo/modelSwitchSummary": true } }
+        }
+    });
+    send_acp_payload(&mut writer, initialize.to_string()).await;
+    let forwarded: Value = serde_json::from_str(&acp_rx.recv().await.unwrap()).unwrap();
+    response_tx
+        .send(json!({"jsonrpc": "2.0", "id": forwarded["id"], "result": {}}).to_string())
+        .unwrap();
+    next_acp_payload_matching(&mut reader, "\"result\"")
+        .await
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for (index, model) in ["earlier", "preferred", "cancelled"]
+        .into_iter()
+        .enumerate()
+    {
+        let pick = json!({
+            "jsonrpc": "2.0", "id": index + 1, "method": AGENT_METHOD_NAMES.session_set_model,
+            "params": { "sessionId": "session", "modelId": model }
+        });
+        send_acp_payload(&mut writer, pick.to_string()).await;
+        let forwarded: Value = serde_json::from_str(&acp_rx.recv().await.unwrap()).unwrap();
+        ids.push(forwarded["id"].clone());
+    }
+
+    for (index, expected) in [(2, "original"), (1, "preferred"), (0, "preferred")] {
+        let mut reply = json!({ "jsonrpc": "2.0", "id": ids[index] });
+        if index == 2 {
+            reply["error"] = json!({ "code": -32800, "message": "Cancelled" });
+        } else {
+            reply["result"] = json!({});
+        }
+        response_tx.send(reply.to_string()).unwrap();
+        let reply: Value =
+            serde_json::from_str(&next_acp_payload(&mut reader).await.unwrap()).unwrap();
+        assert_eq!(reply["id"].as_u64(), Some(index as u64 + 1));
+
+        let new_session = json!({
+            "jsonrpc": "2.0", "id": index + 10, "method": AGENT_METHOD_NAMES.session_new,
+            "params": { "cwd": temp.path() }
+        });
+        send_acp_payload(&mut writer, new_session.to_string()).await;
+        let forwarded: Value = serde_json::from_str(&acp_rx.recv().await.unwrap()).unwrap();
+        assert_eq!(
+            forwarded["params"]["_meta"]["modelId"], expected,
+            "{forwarded}"
+        );
+    }
+    cancel.cancel();
+}
+
+#[tokio::test]
 async fn client_count_starts_at_zero() {
     let temp = TempDir::new().unwrap();
     let (_sock_path, cancel, _acp_rx, client_count) =

@@ -46,6 +46,7 @@ async fn fork_reload_second_compaction_preserves_authority() {
                         activation,
                         cancel,
                         respond_to,
+                        ..
                     } => {
                         use fuigo_chat_state::commands::CompactionCommitError;
                         let result = async {
@@ -148,6 +149,7 @@ async fn fork_reload_second_compaction_preserves_authority() {
                         tokio_util::sync::CancellationToken::new(),
                         if release { 0 } else { 3 },
                         None,
+                        None,
                     )
                     .await
                     .unwrap();
@@ -243,6 +245,7 @@ async fn fork_reload_second_compaction_preserves_authority() {
                         false,
                         tokio_util::sync::CancellationToken::new(),
                         if release { 0 } else { 3 },
+                        None,
                         None,
                     )
                     .await
@@ -1236,6 +1239,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
                 }]),
                 ConversationItem::ToolResult(fuigo_sampling_types::ToolResultItem {
+                    rejected_image_parts: Vec::new(),
                     screen: None,
                     tool_call_id: "call_fuigo_minted_id".to_string(),
                     content: std::sync::Arc::<str>::from("file listing"),
@@ -1255,6 +1259,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     true,
                     85.into(),
                     Default::default(),
+                    None,
                     None,
                 )
                 .await
@@ -1416,6 +1421,7 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
                 }]),
                 ConversationItem::ToolResult(fuigo_sampling_types::ToolResultItem {
+                    rejected_image_parts: Vec::new(),
                     screen: None,
                     tool_call_id: "call_1".to_string(),
                     content: std::sync::Arc::<str>::from("file listing"),
@@ -2640,6 +2646,7 @@ async fn actor_with_prepared_client() -> (
             85.into(),
             Default::default(),
             None,
+            None,
         )
         .await
         .expect("switch");
@@ -2727,6 +2734,9 @@ async fn subagent_compaction_retry_is_not_sent_while_the_parent_is_parked() {
                     Vec::new(),
                     0,
                     client,
+                    actor.summary_usage_recorder(
+                        &actor.compaction_sampling_snapshot().await.unwrap(),
+                    ),
                     actor.session_info.id.clone(),
                     sampling_config,
                     std::time::Duration::from_secs(30),
@@ -3141,6 +3151,7 @@ impl Compaction {
                     };
                     history.push(ConversationItem::ToolResult(
                         fuigo_sampling_types::ToolResultItem {
+                            rejected_image_parts: Vec::new(),
                             screen: None,
                             tool_call_id: "shots".to_string(),
                             content: Arc::<str>::from("screenshots"),
@@ -3609,6 +3620,7 @@ async fn fluxfit_a_model_switch_there_and_back_forgets_the_density() {
                         true,
                         85.into(),
                         Default::default(),
+                        None,
                         None,
                     )
                     .await
@@ -4685,4 +4697,319 @@ async fn an_unanswered_message_missing_from_the_summary_is_reported() {
         }
     })
     .await;
+}
+
+async fn switch_actor_fixture(
+    storage: &crate::session::storage::JsonlStorageAdapter,
+    gateway: mpsc::UnboundedSender<fuigo_acp_lib::AcpClientMessage>,
+) -> (
+    Arc<SessionActor>,
+    crate::session::persistence::ActorGuard,
+    Vec<ConversationItem>,
+) {
+    use crate::session::storage::StorageAdapter;
+    let (unused, _rx) = mpsc::unbounded_channel();
+    let mut actor = create_test_actor(0, 200_000, 85, gateway, unused).await;
+    actor.session_info.id = acp::SessionId::new(uuid::Uuid::new_v4().to_string());
+    actor.startup_hints.inherited_prefix_len = Some(3);
+    let history = vec![
+        ConversationItem::system("Follow the workspace instructions."),
+        ConversationItem::user("Read the notes."),
+        ConversationItem::assistant("I found the notes."),
+        ConversationItem::user("Find the latest approval."),
+    ];
+    storage
+        .init_session(&actor.session_info, acp::ModelId::new("test"))
+        .await
+        .unwrap();
+    storage
+        .replace_chat_history(&actor.session_info, &history)
+        .await
+        .unwrap();
+    let mut snapshot = actor.chat_state_handle.snapshot().await.unwrap();
+    snapshot.conversation = history.clone();
+    actor.chat_state_handle.restore_snapshot(snapshot);
+    let persistence = crate::session::persistence::test_session_persistence(
+        actor.session_info.clone(),
+        Arc::new(storage.clone()),
+    );
+    actor.notifications.persistence_tx = persistence.handle.tx.clone();
+    (Arc::new(actor), persistence, history)
+}
+
+fn chat_switch_target(
+    server: &fuigo_test_support::MockInferenceServer,
+) -> fuigo_sampler::SamplerConfig {
+    fuigo_sampler::SamplerConfig {
+        api_backend: fuigo_sampling_types::ApiBackend::ChatCompletions,
+        ..switch_target_config("target-model", server.url())
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn family_switch_deadline_cuts_an_in_progress_summary() {
+    use crate::agent::credential_scrub::SwitchControl;
+    use crate::session::storage::JsonlStorageAdapter;
+    use fuigo_test_support::{
+        InferenceEndpoint, InferenceRequestMatcher, MockInferenceServer, ScriptedResponse,
+    };
+    use std::time::Duration;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+            let (gateway, _rx) = mpsc::unbounded_channel();
+            let (actor, persistence, original) = switch_actor_fixture(&storage, gateway).await;
+            let server = MockInferenceServer::start().await.unwrap();
+            let mut events = fuigo_test_support::sse::chat_completion_script_exact(
+                "The notes have one confirmed approval.",
+                "target-model",
+            );
+            events.truncate(2);
+            let mut summary = server.expect_response_blocked(
+                "slow summary",
+                InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions),
+                ScriptedResponse::sse(events),
+            );
+            let control = SwitchControl::for_test(&actor.session_info.id);
+            let change = actor.handle_set_session_model(
+                chat_switch_target(&server),
+                false,
+                true,
+                true,
+                false,
+                85.into(),
+                Default::default(),
+                None,
+                Some(control),
+            );
+            tokio::pin!(change);
+            tokio::select! {
+                result = &mut change => panic!("summary ended before streaming: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(10), summary.wait_blocked()) => {
+                    result.expect("the first summary chunk reached the stream");
+                }
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(300)).await;
+            let error = change.await.unwrap_err();
+            tokio::time::resume();
+            summary.release();
+            assert_eq!(error.data.as_ref().unwrap()["code"], "model_switch_summary");
+            assert!(
+                error.message.contains("timed out after five minutes"),
+                "{error:?}"
+            );
+            assert_eq!(
+                actor
+                    .chat_state_handle
+                    .get_sampling_config()
+                    .await
+                    .unwrap()
+                    .model,
+                "test"
+            );
+            assert_eq!(
+                serde_json::to_value(actor.chat_state_handle.get_conversation().await).unwrap(),
+                serde_json::to_value(&original).unwrap(),
+            );
+            assert_eq!(
+                serde_json::to_value(
+                    storage
+                        .load_chat_history_from_dir(dir.path(), None)
+                        .unwrap()
+                )
+                .unwrap(),
+                serde_json::to_value(original).unwrap(),
+            );
+            persistence.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stopping_a_switch_with_locked_usage_keeps_the_live_bill() {
+    use crate::agent::credential_scrub::SwitchControl;
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+    use fuigo_test_support::{
+        InferenceEndpoint, InferenceRequestMatcher, MockInferenceServer, ScriptedResponse,
+    };
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+            let (gateway, _rx) = mpsc::unbounded_channel();
+            let (actor, persistence, _) = switch_actor_fixture(&storage, gateway).await;
+            let lock = std::fs::File::create(dir.path().join("usage.json.lock")).unwrap();
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            let server = MockInferenceServer::start().await.unwrap();
+            let text =
+                "The notes contain a confirmed approval, and the user wants its date and author. "
+                    .repeat(9);
+            let summary = server.expect_response(
+                "complete summary with locked usage",
+                InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions),
+                ScriptedResponse::sse(fuigo_test_support::sse::chat_completion_script_exact(
+                    &text,
+                    "target-model",
+                )),
+            );
+            let control = SwitchControl::for_test(&actor.session_info.id);
+            let change = actor.handle_set_session_model(
+                chat_switch_target(&server),
+                false,
+                true,
+                true,
+                false,
+                85.into(),
+                Default::default(),
+                None,
+                Some(control.clone()),
+            );
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let (outcome, ()) = tokio::join!(change, async {
+                    while !control.billing.lock().unwrap().settled {
+                        tokio::task::yield_now().await;
+                    }
+                    control.stop();
+                });
+                outcome
+            })
+            .await;
+            drop(lock);
+            let error = result
+                .expect("Stop must settle with the usage file locked")
+                .unwrap_err();
+            assert!(error.message.contains("cancelled"), "{error:?}");
+            summary.assert_satisfied();
+            assert!(
+                storage
+                    .read_usage(&actor.session_info)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let live = actor
+                .chat_state_handle
+                .try_get_session_usage()
+                .await
+                .unwrap();
+            assert_eq!(live.by_model["target-model"].input_tokens, 10);
+            assert!(
+                control
+                    .billing
+                    .lock()
+                    .unwrap()
+                    .reply
+                    .as_ref()
+                    .unwrap()
+                    .usage_is_incomplete
+            );
+            persistence.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_committed_summary_with_a_save_error_still_installs_the_target() {
+    use crate::agent::credential_scrub::SwitchControl;
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+    use fuigo_test_support::{
+        InferenceEndpoint, InferenceRequestMatcher, MockInferenceServer, ScriptedResponse,
+    };
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let updates = dir.path().join("updates.jsonl");
+            let probing_updates = updates.clone();
+            let storage = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf())
+                .with_file_sync_probe(move || {
+                    if std::fs::read_to_string(&probing_updates)
+                        .is_ok_and(|text| text.contains("compaction_checkpoint"))
+                    {
+                        Err(std::io::Error::other(
+                            "could not sync the saved checkpoint marker",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                });
+            let (gateway, mut rx) = mpsc::unbounded_channel();
+            let (actor, persistence, _) = switch_actor_fixture(&storage, gateway).await;
+            let server = MockInferenceServer::start().await.unwrap();
+            let text =
+                "The notes contain a confirmed approval, and the user wants its date and author. "
+                    .repeat(9);
+            let summary = server.expect_response(
+                "complete summary before save warning",
+                InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions),
+                ScriptedResponse::sse(fuigo_test_support::sse::chat_completion_script_exact(
+                    &text,
+                    "target-model",
+                )),
+            );
+            let result = actor
+                .handle_set_session_model(
+                    chat_switch_target(&server),
+                    false,
+                    true,
+                    true,
+                    false,
+                    85.into(),
+                    Default::default(),
+                    None,
+                    Some(SwitchControl::for_test(&actor.session_info.id)),
+                )
+                .await
+                .unwrap();
+            summary.assert_satisfied();
+            assert_eq!(result.0.as_ref(), "target-model");
+            assert_eq!(
+                actor
+                    .chat_state_handle
+                    .get_sampling_config()
+                    .await
+                    .unwrap()
+                    .model,
+                "target-model"
+            );
+            assert_eq!(
+                storage
+                    .load_summary(&actor.session_info)
+                    .await
+                    .unwrap()
+                    .current_model_id
+                    .0
+                    .as_ref(),
+                "target-model"
+            );
+            assert!(actor.compaction.prefix_released.load(Relaxed));
+            let projection = storage
+                .unapplied_compaction_projection(&actor.session_info)
+                .await
+                .unwrap();
+            assert!(
+                projection
+                    .iter()
+                    .any(|item| item.text_content().contains("confirmed approval"))
+            );
+            let mut warned = false;
+            while let Ok(message) = rx.try_recv() {
+                if let fuigo_acp_lib::AcpClientMessage::SessionNotification(frame) = message
+                    && let acp::SessionUpdate::AgentMessageChunk(chunk) = frame.request.update
+                    && let acp::ContentBlock::Text(text) = chunk.content
+                    && text
+                        .text
+                        .contains("saving its history summary reported an error")
+                {
+                    warned = true;
+                }
+            }
+            assert!(warned, "the host must see the save warning");
+            persistence.stop().await;
+        })
+        .await;
 }

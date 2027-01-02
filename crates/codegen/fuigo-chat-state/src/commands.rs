@@ -59,6 +59,7 @@ pub enum CompactionCommitError {
     /// Marker bytes landed, but stable-media acknowledgement failed. Converge
     /// live authority while returning the failure; this is never a success receipt.
     Committed(std::io::Error),
+    Indeterminate(std::io::Error),
 }
 
 /// A compaction commit refused because the history changed after the candidate's snapshot: nothing was written.
@@ -123,7 +124,7 @@ pub enum ChatStateCommand {
         commit: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), CompactionCommitError>> + Send>,
         >,
-        reply: oneshot::Sender<std::io::Result<()>>,
+        reply: oneshot::Sender<Result<(), CompactionCommitError>>,
     },
     // ═══ Mutations (fire-and-forget) ═══
     /// Push a user message into the conversation.
@@ -184,9 +185,7 @@ pub enum ChatStateCommand {
 
     RecordModelCallUsage {
         model_id: Option<String>,
-        usage: TokenUsage,
-        api_duration_ms: Option<u64>,
-        cost_usd_ticks: Option<i64>,
+        totals: crate::usage::UsageTotals,
     },
 
     /// A main-loop model call that was cut (see `UsageLedger::record_cut_call`).
@@ -195,13 +194,13 @@ pub enum ChatStateCommand {
         unrecorded: Option<fuigo_sampling_types::AttemptAccounting>,
     },
 
-    /// Subagent usage into session (and prompt when attributable). Replies when applied.
-    RecordSubagentUsage {
+    /// Fold usage into the session and the prompt when attributable.
+    FoldUsage {
         by_model: Vec<(String, crate::usage::UsageTotals)>,
         attribute_to_prompt: bool,
         /// Nested subagent bill may under-count.
         incomplete: bool,
-        reply: oneshot::Sender<()>,
+        reply: Option<oneshot::Sender<()>>,
     },
 
     /// Mark open prompt and/or session ledgers incomplete.
@@ -273,6 +272,7 @@ pub enum ChatStateCommand {
     /// the caller can honestly claim durable removal.
     StripConversationImages {
         urls: Vec<std::sync::Arc<str>>,
+        omit_only: bool,
         reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
     },
 

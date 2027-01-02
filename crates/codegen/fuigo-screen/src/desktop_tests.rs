@@ -79,7 +79,7 @@ impl Driver {
     }
 }
 
-fn access() -> Access<'static> {
+pub(super) fn access() -> Access<'static> {
     Access {
         task_yes: true,
         mode: PermissionMode::Ask,
@@ -235,8 +235,21 @@ async fn list_keeps_only_selected_titles_and_strips_browser_advice() {
     let (stub, desktop) = driver(json!({"content":[text(LIST)],"isError":false}))
         .open()
         .await;
+    let desktop = desktop.unwrap();
     let reply = desktop
-        .unwrap()
+        .call(
+            "apps",
+            json!({"consequence":"none"}),
+            &mut access(),
+            unexpected,
+            Pictures::Automatic,
+        )
+        .await
+        .unwrap();
+    let clean = reply.result["content"][0]["text"].as_str().unwrap();
+    assert!(clean.contains("Notes") && clean.contains("Web") && !clean.contains("Draft"));
+    desktop.target.lock().await.pid = Some(2);
+    let reply = desktop
         .call(
             "apps",
             json!({"consequence":"none"}),
@@ -267,13 +280,20 @@ async fn selection_and_other_space_guidance_survive_without_browser_access() {
     let message = "Selected Notes (pid 2). Observe it with computer({}).";
     let (stub, desktop) = driver(json!({"content":[text(message)]})).open().await;
     let args = json!({"select":2,"consequence":"none"});
+    let mut access = access();
+    access.mode = PermissionMode::AlwaysApprove;
     let reply = desktop
         .unwrap()
-        .call("apps", args, &mut access(), unexpected, Pictures::Automatic)
+        .call("apps", args, &mut access, unexpected, Pictures::Automatic)
         .await
         .unwrap();
     assert_eq!(
-        stub.calls.lock().unwrap()[0]["arguments"],
+        stub.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|call| call["name"] == "apps")
+            .unwrap()["arguments"],
         json!({"select":2})
     );
     assert_eq!(reply.result["content"][0], text(message));

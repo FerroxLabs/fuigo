@@ -87,7 +87,7 @@ async fn a_non_zero_exit_fails_without_naming_the_output() {
     let err = run_fast(&format!(r#"echo '{{"A":"{MARK}"}}'; exit 3"#))
         .await
         .expect_err("exit 3");
-    assert_eq!(err, HeadersHelperError::Failed);
+    assert_eq!(err, HeadersHelperError::Exit(3));
     assert_quiet(&err);
 }
 

@@ -1019,6 +1019,11 @@ pub(super) fn handle_btw_response(
             tab.state = BtwOverlayState::Error { question, error };
         }
     }
+    if app.screen_mode.is_reader() && !agent.session.loading_replay {
+        app.reader
+            .get_or_insert_with(Default::default)
+            .side_answer(&tab.state);
+    }
     vec![]
 }
 

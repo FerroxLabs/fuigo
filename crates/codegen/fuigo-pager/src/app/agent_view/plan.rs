@@ -606,7 +606,11 @@ impl AgentView {
             && self.prompt.text_without_image_chips().trim().is_empty()
             && !self.prompt.file_search_visible()
         {
-            return self.approve_plan();
+            return if self.decision_ready() {
+                self.approve_plan()
+            } else {
+                InputOutcome::Changed
+            };
         }
         if !is_commenting
             && matches!(key.code, KeyCode::Char(_))
@@ -617,6 +621,9 @@ impl AgentView {
         match self.prompt.route_enter(key) {
             EnterOutcome::NewlineInserted => return InputOutcome::Changed,
             EnterOutcome::Submit => {
+                if !self.decision_ready() {
+                    return InputOutcome::Changed;
+                }
                 if is_commenting {
                     return self.save_plan_comment();
                 }

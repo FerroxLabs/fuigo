@@ -644,6 +644,7 @@ fn check_non_interactive_cap(max_tokens: Option<u64>, expected: u8) {
             if switch {
                 let (responds_to, result) = tokio::sync::oneshot::channel();
                 tx.send(SessionCommand::SetSessionModel {
+                    control: None,
                     sampling_config: fuigo_sampler::SamplerConfig {
                         model: "next".into(),
                         context_window: 1_000_000,

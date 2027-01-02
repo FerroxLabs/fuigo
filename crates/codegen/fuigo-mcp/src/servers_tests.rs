@@ -1,4 +1,5 @@
 use super::*;
+use fuigo_tools::types::output::MCPOutputDetails;
 use rmcp::ServiceExt;
 use std::path::PathBuf;
 
@@ -1774,16 +1775,19 @@ async fn recover_and_retry_surfaces_original_error_when_recover_fails() {
     };
 
     let original = mcp_service_err(-32603);
-    let expected = original.to_string();
+    let expected = call_error(&original);
     let params = CallToolRequestParams::new("do_thing");
 
     let mut reconnect_attempted = false;
     let mut is_timeout = false;
     let ew = fuigo_session_events::EventWriter::noop();
 
+    let delivery = CallDelivery::default();
+    delivery.mark_sent();
     let err = tool
         .recover_and_retry(
             &client,
+            None,
             &client.request_tracker.begin_request(),
             params,
             std::time::Duration::from_secs(1),
@@ -1794,6 +1798,7 @@ async fn recover_and_retry_surfaces_original_error_when_recover_fails() {
             &mut is_timeout,
             &mut false,
             &ew,
+            &delivery,
         )
         .await
         .expect_err("recover must fail against an unreachable host");
@@ -1824,6 +1829,7 @@ enum CallToolBehavior {
     ChallengeThenOk,
     /// The first `tools/call` gets a JSON-RPC "Unauthorized" error; later ones succeed.
     UnauthorizedThenOk,
+    HoldCall,
     /// Every `tools/call` succeeds with an empty `content` and only `structuredContent`.
     StructuredOnly,
     /// SEP-2322: first `tools/call` returns `input_required` with a form
@@ -1853,6 +1859,8 @@ struct FakeMcpHandles {
     call_bodies: Arc<parking_lot::Mutex<Vec<serde_json::Value>>>,
     /// `MCP-Protocol-Version` header of each `tools/call`, parallel to `call_bodies`.
     call_version_headers: Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
+    call_gate: Arc<tokio::sync::Semaphore>,
+    call_entered: Arc<tokio::sync::Notify>,
 }
 
 fn header_values(
@@ -1888,6 +1896,7 @@ struct FakeMcpOptions {
     /// When set, `initialize` is rejected with an "Unauthorized" JSON-RPC
     /// error, for asserting that fallback errors keep their auth classification.
     init_unauthorized: bool,
+    init_auth_refusals: usize,
     /// Delay before every `initialize` reply. Lets a legacy phase fail just SHORT of
     /// `startup_timeout_sec`, which is what fires the protocol-version fallback retry
     /// (`serve_legacy` maps a pre-window failure to `HandshakeFailed`, not `Timeout`).
@@ -1960,7 +1969,7 @@ async fn fake_handle_post(
                 ))
                 .await;
             }
-            if state.options.init_unauthorized {
+            if state.options.init_unauthorized || init_n < state.options.init_auth_refusals {
                 return axum::Json(err(-32001, "Unauthorized: token expired".to_string()))
                     .into_response();
             }
@@ -2082,6 +2091,11 @@ async fn fake_handle_post(
                     } else {
                         axum::Json(ok()).into_response()
                     }
+                }
+                CallToolBehavior::HoldCall => {
+                    state.handles.call_entered.notify_one();
+                    state.handles.call_gate.acquire().await.unwrap().forget();
+                    axum::Json(ok()).into_response()
                 }
                 CallToolBehavior::StructuredOnly => axum::Json(serde_json::json!({
                     "jsonrpc": "2.0",
@@ -2231,6 +2245,8 @@ fn fake_mcp_router(
         init_capabilities: Arc::new(parking_lot::Mutex::new(None)),
         call_bodies: Arc::new(parking_lot::Mutex::new(Vec::new())),
         call_version_headers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        call_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        call_entered: Arc::default(),
     };
     let mcp = if options.post_only {
         axum::routing::post(fake_handle_post)
@@ -2930,6 +2946,7 @@ async fn parked_waiter_survives_the_protocol_version_fallback_retry() {
         FakeMcpOptions {
             discover: DiscoverBehavior::Swallow,
             init_unauthorized: true,
+            init_auth_refusals: 0,
             init_delay_ms: 4_000,
             init_hang_from: Some(1),
             list_hang: false,
@@ -3771,13 +3788,13 @@ async fn test_reset_transport_succeeds_for_http_client() {
         headers_helper: None,
     };
     let client = McpClient::new_http("example-mcp".to_string(), config, None, None);
-    assert!(client.reset_transport().await);
+    assert!(client.reset_transport(None).await);
 }
 
 #[tokio::test]
 async fn test_reset_transport_fails_for_stub() {
     let client = McpClient::stub("stdio-srv");
-    assert!(!client.reset_transport().await);
+    assert!(!client.reset_transport(None).await);
 }
 
 #[tokio::test]
@@ -3791,9 +3808,9 @@ async fn test_reset_transport_is_idempotent() {
     };
     let client = McpClient::new_http("example-mcp".to_string(), config, None, None);
 
-    assert!(client.reset_transport().await);
-    assert!(client.reset_transport().await);
-    assert!(client.reset_transport().await);
+    assert!(client.reset_transport(None).await);
+    assert!(client.reset_transport(None).await);
+    assert!(client.reset_transport(None).await);
 }
 
 #[tokio::test]
@@ -3816,7 +3833,7 @@ async fn test_reset_transport_makes_ensure_initialized_retry_handshake() {
         "first init should fail: {err1}"
     );
 
-    assert!(client.reset_transport().await);
+    assert!(client.reset_transport(None).await);
 
     let err2 = client.ensure_initialized().await.unwrap_err();
     assert!(
@@ -3863,7 +3880,7 @@ async fn reset_transport_rebuilds_acp_client() {
         None,
     );
 
-    assert!(client.reset_transport().await);
+    assert!(client.reset_transport(None).await);
     assert!(
         matches!(
             &*client.state.lock().await,
@@ -3949,6 +3966,7 @@ async fn try_call_tool_reconnects_then_succeeds_after_retriable_transport_error(
             }
         });
         let handler = FuigoClientHandler {
+            event_source: None,
             info: McpClient::make_client_info(
                 "dead",
                 /* advertise_elicitation */ true,
@@ -4080,6 +4098,7 @@ async fn watched_live_client(name: &str) -> Arc<McpClient> {
         }
     });
     let handler = FuigoClientHandler {
+        event_source: None,
         info: McpClient::make_client_info(
             name,
             /* advertise_elicitation */ true,
@@ -4800,6 +4819,7 @@ fn acp_zero_ipc_client_info_does_not_advertise_elicitation() {
 async fn client_handler_routes_tools_changed() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<McpClientEvent>();
     let handler = FuigoClientHandler {
+        event_source: None,
         info: McpClient::make_client_info(
             "test",
             /* advertise_elicitation */ true,
@@ -4885,7 +4905,7 @@ fn probe_ctx<'a>(
         send_grok_agent_id_header: false,
         deferred: HashMap::new(),
         deferred_check: None,
-        stdio_scopes: HashMap::new(),
+        server_scopes: HashMap::new(),
     }
 }
 
@@ -6277,13 +6297,8 @@ mod server_name_sanitizing {
     }
 }
 
-/// P113 (CIE-01): a stdio MCP server handed the first-party key through an explicit `${FUIGO_API_KEY}` reference (P70a
-/// records the key as sent) prints a non-JSON line holding it. The decode-error event written to `events.jsonl` holds
-/// `<redacted>` and no part of the key: whole inside the sample, and straddling the sample's character cap. Production
-/// path: the key goes through `send_first_party_key_references`, the line through `ResilientRwTransport`, the event
-/// through a real `EventWriter` on disk.
 #[tokio::test]
-async fn p113_decode_error_sample_with_a_sent_key_is_persisted_redacted() {
+async fn undecodable_stdio_output_is_skipped_without_copying_it_to_events() {
     const KEY: &str = "p113-FAKE-explicit-mcp-key-7f3c9a1e5b";
     let resolved = send_first_party_key_references("--key=${FUIGO_API_KEY}", Some(KEY));
     assert_eq!(
@@ -6305,11 +6320,7 @@ async fn p113_decode_error_sample_with_a_sent_key_is_persisted_redacted() {
 
     let valid = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
     let whole = format!("debug: starting with key {KEY} on stdio, and also {EXPORTED}");
-    // The cap (DECODE_ERROR_SAMPLE_LEN chars) falls ten characters into the key.
-    let straddling = format!(
-        "{}{KEY} trailing text",
-        "x".repeat(DECODE_ERROR_SAMPLE_LEN - 10)
-    );
+    let straddling = format!("{}{KEY} trailing text", "x".repeat(190));
     server_out
         .write_all(format!("{whole}\n{straddling}\n{valid}\n").as_bytes())
         .await
@@ -6328,11 +6339,9 @@ async fn p113_decode_error_sample_with_a_sent_key_is_persisted_redacted() {
         .map(|v| v["sample"].as_str().unwrap_or_default().to_owned())
         .collect();
     assert_eq!(samples.len(), 2, "two decode-error events: {persisted}");
-    assert!(
-        samples[0].contains("<redacted>"),
-        "control: the whole key is replaced: {}",
-        samples[0]
-    );
+    assert!(samples.iter().all(String::is_empty));
+    assert!(!persisted.contains("debug: starting"));
+    assert!(!persisted.contains("trailing text"));
     // No eight-character run of either key survives anywhere in the file.
     for key in [KEY, EXPORTED] {
         let chars: Vec<char> = key.chars().collect();
@@ -7216,27 +7225,52 @@ async fn registrations_from_tools_leaves_listed_tools_alone() {
     assert!(state.lock().await.listed_tools.is_empty());
 }
 
-/// A retained server still `cached` (its handshake not yet reconciled) is restarted by a config diff:
-/// reported removed and added, and forgotten.
 #[test]
-fn a_config_diff_restarts_a_retained_cached_server() {
+fn a_config_diff_keeps_a_retained_cached_server() {
     let a = make_http_server("a", "http://127.0.0.1:9/a");
     let b = make_http_server("b", "http://127.0.0.1:9/b");
     let c = make_http_server("c", "http://127.0.0.1:9/c");
     let mut state = McpState::new(vec![a.clone(), c.clone()]);
     state.cached.insert("a".to_string());
-    state.relist_after_settle.insert("a".to_string());
+    state.queue_relist("a");
+    let id = state.server_id("a");
     let diff = state
         .update_configs_diff(vec![a, b, c])
         .expect("adding b is a diff");
-    assert!(diff.removed.contains(&"a".to_string()), "{diff:?}");
-    assert!(diff.added.contains(&"a".to_string()), "{diff:?}");
-    assert_eq!(diff.retained, vec!["c".to_string()]);
-    assert!(state.cached.is_empty());
-    assert!(state.relist_after_settle.is_empty());
+    assert!(diff.removed.is_empty(), "{diff:?}");
+    assert_eq!(diff.added, ["b"]);
+    assert!(diff.retained.contains(&"a".to_string()));
+    assert!(diff.retained.contains(&"c".to_string()));
+    assert_eq!(state.server_id("a"), id);
+    assert!(state.cached.contains("a"));
+    assert!(state.take_relist("a"));
 }
 
 // ── F2 A2: deferred stdio start ──────────────────────────────────────
+
+#[tokio::test(start_paused = true)]
+async fn readiness_budget_uses_the_time_the_transport_closed() {
+    let mut state = McpState::new(vec![make_stdio_server("ready", "/fixture")]);
+    let id = state.server_id("ready").unwrap();
+    assert!(state.record_restart_attempt("ready", id));
+
+    let short = McpClient::stub("ready");
+    short.mark_parked(false);
+    *short.ready_since.lock() = Some(tokio::time::Instant::now());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    short.note_transport_closed();
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    assert!(short.died_soon_after_revival());
+    state.note_server_death("ready", &short);
+    assert_eq!(state.restart_attempts("ready", id), Some(1));
+
+    let healthy = McpClient::stub("ready");
+    *healthy.ready_since.lock() = Some(tokio::time::Instant::now());
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    healthy.note_transport_closed();
+    state.note_server_death("ready", &healthy);
+    assert_eq!(state.restart_attempts("ready", id), Some(0));
+}
 
 fn deferred_tool(name: &str) -> rmcp::model::Tool {
     serde_json::from_value(serde_json::json!({
@@ -7359,11 +7393,11 @@ async fn a_deferred_server_spawns_once_on_first_use() {
     assert!(matches!(rx.try_recv(), Ok(McpClientEvent::Ready { .. })));
     assert!(matches!(
         rx.try_recv(),
-        Ok(McpClientEvent::ToolsChanged { .. })
+        Ok(McpClientEvent::ToolsAvailable { .. })
     ));
     assert!(
         rx.try_recv().is_err(),
-        "one Ready and one ToolsChanged only"
+        "one Ready and one ToolsAvailable only"
     );
     let (tools, _) = client.get_tools_and_registrations(state).await.unwrap();
     assert_eq!(tools[0].name.as_ref(), "live");
@@ -7620,7 +7654,7 @@ async fn a_parked_client_knows_a_flapping_server() {
         .await
         .expect("the next call starts it");
     assert!(parked.died_soon_after_revival());
-    if let Some(at) = parked.deferred_started.lock().as_mut() {
+    if let Some(at) = parked.ready_since.lock().as_mut() {
         *at -= DEFERRED_RETRY_COOLDOWN;
     }
     assert!(!parked.died_soon_after_revival(), "it was up long enough");
@@ -7866,6 +7900,7 @@ async fn share_pool_clean_exit_survives_group_eperm() {
 async fn fake_oauth_mcp(
     behavior: CallToolBehavior,
     tool_timeout_sec: u64,
+    init_auth_refusals: usize,
 ) -> (Arc<McpClient>, FakeMcpHandles) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -7874,6 +7909,7 @@ async fn fake_oauth_mcp(
         behavior,
         FakeMcpOptions {
             post_only: true,
+            init_auth_refusals,
             ..Default::default()
         },
     );
@@ -7944,7 +7980,8 @@ async fn fake_oauth_mcp(
 #[tokio::test(flavor = "multi_thread")]
 async fn oauth_tool_call_that_times_out_is_not_replayed() {
     use fuigo_tool_runtime::Tool as _;
-    let (client, handles) = fake_oauth_mcp(CallToolBehavior::HangThenOk { hang_ms: 3000 }, 1).await;
+    let (client, handles) =
+        fake_oauth_mcp(CallToolBehavior::HangThenOk { hang_ms: 3000 }, 1, 0).await;
     let out = fake_echo_tool(&client)
         .run(
             fuigo_tool_runtime::ToolCallContext::default(),
@@ -7964,7 +8001,7 @@ async fn oauth_tool_call_that_times_out_is_not_replayed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn oauth_tool_call_refused_for_auth_is_sent_again_after_reauth() {
     use fuigo_tool_runtime::Tool as _;
-    let (client, handles) = fake_oauth_mcp(CallToolBehavior::UnauthorizedThenOk, 5).await;
+    let (client, handles) = fake_oauth_mcp(CallToolBehavior::UnauthorizedThenOk, 5, 0).await;
     let out = fake_echo_tool(&client)
         .run(
             fuigo_tool_runtime::ToolCallContext::default(),
@@ -7977,6 +8014,34 @@ async fn oauth_tool_call_refused_for_auth_is_sent_again_after_reauth() {
         panic!("not an MCP output");
     };
     assert!(mcp.auth_retry_attempted, "the re-auth path ran");
+}
+
+#[tokio::test]
+async fn removing_a_server_after_an_authenticated_retry_keeps_delivery_state() {
+    use fuigo_tool_runtime::Tool as _;
+
+    let (client, handles) = fake_oauth_mcp(CallToolBehavior::HoldCall, 10, 3).await;
+    let tool = fake_echo_tool(&client);
+    let request = tool.run(
+        fuigo_tool_runtime::ToolCallContext::default(),
+        serde_json::json!({}),
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        result = &mut request => panic!("call ended before the retry reached the server: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), handles.call_entered.notified()) => {
+            result.expect("authenticated retry reached the server");
+        }
+    }
+    assert!(handles.inits.load(Ordering::Relaxed) > 3);
+    tool.tool.mcp_state.lock().await.forget_server("fake");
+    let error = request
+        .await
+        .expect_err("the reply is still held")
+        .to_string();
+    assert!(error.contains(MCP_CALL_RESULT_UNKNOWN), "{error}");
+    assert_eq!(handles.calls.load(Ordering::Relaxed), 1);
+    handles.call_gate.add_permits(1);
 }
 
 #[test]
@@ -8018,6 +8083,12 @@ fn request_never_executed_only_for_refusals_and_unsent_requests() {
         timeout: std::time::Duration::from_secs(1),
     }));
     assert!(!is_auth_service_error(&mcp_service_err(-32603)));
+    let ambiguous = ServiceError::McpError(rmcp::ErrorData::new(
+        rmcp::model::ErrorCode(-32001),
+        "The write completed, but authentication failed when sending its receipt",
+        None,
+    ));
+    assert!(!request_never_executed(&ambiguous));
 }
 
 /// A result that carries only `structuredContent` reaches the model as that JSON, not as an empty success.

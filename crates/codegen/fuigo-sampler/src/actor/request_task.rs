@@ -15,9 +15,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use fuigo_sampling_types::{
-    ApiErrorCode, AttemptAccounting, ConversationRequest, ConversationResponse,
-    EmptyResponseContext, OutputRetries, SamplingError, SentCredential, TokenUsage,
-    error::Result as SamplingResult,
+    AttemptAccounting, ConversationRequest, ConversationResponse, EmptyResponseContext,
+    OutputRetries, SamplingError, SentCredential, TokenUsage, error::Result as SamplingResult,
 };
 
 use crate::actor::request_metadata::{
@@ -61,8 +60,8 @@ fn set_think_only_nudge(items: &mut Vec<fuigo_sampling_types::ConversationItem>,
 }
 
 /// Provider reports are cumulative within an attempt, additive between attempts.
-#[derive(Default)]
-pub(crate) struct AccountingLedger {
+#[derive(Debug, Default)]
+pub struct AccountingLedger {
     prior: AttemptAccounting,
     current: AttemptAccounting,
 }
@@ -86,18 +85,30 @@ impl AccountingLedger {
     }
 
     fn terminal(&mut self, response: &ConversationResponse) {
-        self.observe(&AttemptAccounting {
-            usage: response.usage.clone(),
-            cost_usd_ticks: response.cost_usd_ticks,
-            unknown_liability: false,
-        });
+        // A later accounting frame may have arrived while draining after completion.
+        if !crate::request_accounting::observed_wire_accounting() {
+            self.observe(&AttemptAccounting {
+                usage: response.usage.clone(),
+                cost_usd_ticks: response.cost_usd_ticks,
+                ..Default::default()
+            });
+        }
         self.current.unknown_liability = response.usage.is_none();
+        // A finished answer without usage has a price nobody reported. A cut attempt is counted as cut instead.
+        self.current.cost_missing_calls = u64::from(response.usage.is_none());
     }
 
-    pub(crate) fn snapshot(&self) -> AttemptAccounting {
+    pub fn snapshot(&self) -> AttemptAccounting {
         let mut total = self.prior.clone();
         merge_attempt_usage(&mut total.usage, self.current.usage.clone());
         total.cost_usd_ticks = sum_cost_ticks(total.cost_usd_ticks, self.current.cost_usd_ticks);
+        if self.current.cost_usd_ticks.is_none() {
+            total.cost_missing_calls += if self.current.usage.is_some() {
+                1
+            } else {
+                self.current.cost_missing_calls
+            };
+        }
         total.unknown_liability |= self.current.unknown_liability;
         total
     }
@@ -212,8 +223,12 @@ pub(crate) async fn run_request_task(
     event_tx: mpsc::UnboundedSender<SamplingEvent>,
     cancel_token: CancellationToken,
     completion: Option<oneshot::Sender<CollectedSamplingResult>>,
+    accounting: Option<Arc<Mutex<AccountingLedger>>>,
 ) -> RequestId {
-    let event_tx = AccountingEvents::new(event_tx);
+    let mut event_tx = AccountingEvents::new(event_tx);
+    if let Some(accounting) = accounting {
+        event_tx.ledger = accounting;
+    }
     let mut completion = CompletionState::new(completion);
     completion.accounting = Arc::clone(&event_tx.ledger);
     let idle_timeout = Duration::from_secs(
@@ -263,6 +278,7 @@ pub(crate) async fn run_request_task(
         ),
         ..RetryCounts::default()
     };
+    retry_counts.output.apply_image_repair(&mut request);
     // Doom-loop recovery keeps its own resample budget, independent of the transport/empty budget above
     let doom_policy = config.doom_loop_recovery;
     let doom_max_retries = doom_policy.map_or(0, |p| p.max_retries);
@@ -292,24 +308,51 @@ pub(crate) async fn run_request_task(
         let receipt =
             crate::request_accounting::Attempt::new(&request, request_id.as_str(), attempt_number);
         let liability = (event_tx.clone(), request_id.clone());
+        let usage = (event_tx.clone(), request_id.clone());
         let mut streamed = false;
-        let mut outcome = receipt
-            .scope(crate::request_accounting::watch_liability(
+        let (mut outcome, header_veto) = crate::client::with_retry_veto(
+            receipt.scope(crate::request_accounting::watch_liability(
                 move |unknown| liability.0.set_liability(&liability.1, unknown),
-                run_one_attempt(
-                    &client,
-                    request.clone(),
-                    request_id.clone(),
-                    idle_timeout,
-                    &event_tx,
-                    &cancel_token,
-                    doom_check,
-                    Arc::clone(&output_observed),
-                    &mut streamed,
-                )
-                .instrument(sampling_span.clone()),
-            ))
-            .await;
+                client.scope_usage(
+                    request.model.clone().unwrap_or_default(),
+                    true,
+                    move |_, tokens, cost_usd_ticks, _| {
+                        let _ = usage.0.send(SamplingEvent::AttemptAccounting {
+                            request_id: usage.1.clone(),
+                            accounting: AttemptAccounting {
+                                usage: tokens.cloned(),
+                                cost_usd_ticks,
+                                ..Default::default()
+                            },
+                        });
+                    },
+                    // Boxed: every wrapper and caller would otherwise carry the whole call by value on the session thread's stack.
+                    Box::pin(
+                        run_one_attempt(
+                            &client,
+                            request.clone(),
+                            request_id.clone(),
+                            idle_timeout,
+                            &event_tx,
+                            &cancel_token,
+                            doom_check,
+                            Arc::clone(&output_observed),
+                            &mut streamed,
+                        )
+                        .instrument(sampling_span.clone()),
+                    ),
+                ),
+            )),
+        )
+        .await;
+        completion.provider_veto |= header_veto;
+        if completion.provider_veto
+            && !matches!(&outcome, AttemptOutcome::Failed { error, .. }
+                | AttemptOutcome::InitFailed { error }
+                if error.is_fixed_by_image_strip() || error.image_parameter().is_some())
+        {
+            retry_counts.output.stop();
+        }
 
         let attempt_accounting = event_tx
             .ledger
@@ -395,6 +438,10 @@ pub(crate) async fn run_request_task(
                     sampling_span.record("output_tokens", usage.completion_tokens);
                     sampling_span.record("reasoning_tokens", usage.reasoning_tokens);
                 }
+                if !completion.image_probe.is_empty() {
+                    let images = std::mem::take(&mut completion.image_probe);
+                    emit_images_stripped(&event_tx, &request_id, images, StripReason::RefusedImage);
+                }
                 // Emit Completed only after the loop succeeds; the L2 stream's terminal event was suppressed by `run_one_attempt`
                 let terminal_event_queued = event_tx
                     .send(SamplingEvent::Completed {
@@ -470,7 +517,12 @@ pub(crate) async fn run_request_task(
                     );
                     context.attempts = Some(retry_counts.empty_response + 1);
                     let err = SamplingError::EmptyResponse { context };
-                    let terminal_event_queued = emit_failed(&event_tx, &request_id, &err);
+                    let terminal_event_queued = emit_failed_with_veto(
+                        &event_tx,
+                        &request_id,
+                        &err,
+                        completion.provider_veto,
+                    );
                     send_completion(&mut completion, Err(err), terminal_event_queued);
                     hand_off_attempt(false, &receipt, &cancel_token).await;
                     return request_id;
@@ -734,16 +786,56 @@ async fn apply_retry_decision(
         .as_ref()
         .is_some_and(|gate| gate.on_refusal(err));
     let remaining = StepSends::remaining();
+    completion.image_probe.clear();
+    let indexed = err
+        .image_parameter()
+        .and_then(|parameter| client.image_at_parameter(request, parameter));
+    let refused = if prompt_ended || err.is_terminal_refusal() {
+        Vec::new()
+    } else if let Some(image) = &indexed {
+        vec![Arc::clone(image)]
+    } else if err.has_image_rejection_code() {
+        request
+            .items
+            .iter()
+            .flat_map(|item| item.image_parts())
+            .filter_map(|part| match part {
+                fuigo_sampling_types::ContentPart::Image { url } => Some(Arc::clone(url)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !refused.is_empty() {
+        emit_images_stripped(
+            event_tx,
+            request_id,
+            refused.clone(),
+            StripReason::RefusedImage,
+        );
+    }
+    let provider_veto = completion.provider_veto || err.forbids_resubmit();
+    let image_error = err.is_fixed_by_image_strip() || !refused.is_empty();
+    let repeated_image_error =
+        (image_error || err.is_likely_body_rejected()) && retry_counts.output.image_repaired();
     let vetoed = prompt_ended
-        || err.forbids_resubmit() && !err.is_fixed_by_image_strip()
+        || provider_veto && !image_error
+        || repeated_image_error
         || matches!(err, SamplingError::Cancelled);
     if vetoed {
         retry_counts.output.stop();
     }
+    let size_repair = err.is_payload_too_large() || err.is_byte_size_overflow_coded();
     let mut decision = if !retry_counts.can_resend()
-        || (empty_response || stalled) && retry_counts.total + 1 >= configured_max_retries
+        || (empty_response
+            || stalled
+            || (image_error && !size_repair && configured_max_retries > 0))
+            && retry_counts.total + 1 >= configured_max_retries
     {
         RetryDecision::Fatal(clone_error(err))
+    } else if !refused.is_empty() && configured_max_retries > 0 {
+        RetryDecision::RetryWithImageStrip
     } else if stalled {
         classify_error(
             err,
@@ -835,7 +927,7 @@ async fn apply_retry_decision(
             | RetryDecision::RetryWithClientRebuild { .. }
     );
     if will_retry && err.is_likely_body_rejected() {
-        let stripped_urls = request.strip_images();
+        let stripped_urls = retry_counts.output.repair_images(|| request.strip_images());
         if !stripped_urls.is_empty() {
             tracing::warn!(
                 stripped = stripped_urls.len(),
@@ -877,54 +969,56 @@ async fn apply_retry_decision(
         }
         RetryDecision::RetryWithImageStrip => {
             // A body refused as too large loses the oldest pictures only, as many as it takes; any other image error loses all
-            let stripped_urls = if err.is_payload_too_large() || err.is_byte_size_overflow_coded() {
-                let cap = config
-                    .max_request_bytes
-                    .unwrap_or_else(|| config.api_backend.default_max_request_bytes());
-                request.strip_oldest_images_to_fit(usize::try_from(cap.get()).unwrap_or(usize::MAX))
-            } else {
-                request.strip_images()
-            };
+            let stripped_urls = retry_counts.output.repair_images(|| {
+                if !refused.is_empty() {
+                    request.strip_image_instances(&refused)
+                } else if size_repair {
+                    let cap = config
+                        .max_request_bytes
+                        .unwrap_or_else(|| config.api_backend.default_max_request_bytes());
+                    request.strip_oldest_images_to_fit(
+                        usize::try_from(cap.get()).unwrap_or(usize::MAX),
+                    )
+                } else {
+                    request.strip_images()
+                }
+            });
+            if provider_veto {
+                retry_counts.output.stop();
+            }
             if stripped_urls.is_empty() {
                 // Nothing left to strip; upgrade to fatal.
-                let terminal_event_queued = emit_failed(event_tx, request_id, err);
+                let terminal_event_queued =
+                    emit_failed_with_veto(event_tx, request_id, err, completion.provider_veto);
                 send_completion(completion, Err(clone_error(err)), terminal_event_queued);
                 return false;
             }
-            // Only the deterministic signal (a 400 stamped with the invalid-image code) is a server rejection
-            // Everything else that reaches this arm is a heuristic that must stay request-local
-            // That covers 413 body-size verdicts, proxy-wrapped 500s, the legacy phrase match, and coded mid-stream errors
-            // Exhaustive: a new error variant must choose its strip label here instead of silently landing on the heuristic branch
-            let reason = match err {
-                SamplingError::Api {
-                    status,
-                    error_code: Some(ApiErrorCode::InvalidImage),
-                    ..
-                } if status.as_u16() == 400 => StripReason::ServerRejected,
-                SamplingError::Api { .. }
-                | SamplingError::StreamError { .. }
-                | SamplingError::Auth { .. }
-                | SamplingError::InvalidConfiguration(_)
-                | SamplingError::ChatgptRouteClosed(_)
-                | SamplingError::ChatgptSignInRefused(_)
-                | SamplingError::MtlsConfiguration(_)
-                | SamplingError::Http(_)
-                | SamplingError::Serialization(_)
-                | SamplingError::EventStreamError(_)
-                | SamplingError::IdleTimeout { .. }
-                | SamplingError::EmptyResponse { .. }
-                | SamplingError::MaxTokensTruncation
-                | SamplingError::DoomLoopDetected { .. }
-                | SamplingError::Cancelled => StripReason::PayloadHeuristic,
+            let reason = if err.has_image_rejection_code()
+                && indexed.is_none()
+                && err.upstream().http_status == Some(400)
+                && stripped_urls.iter().all(|url| url == &stripped_urls[0])
+            {
+                Some(StripReason::ServerRejected)
+            } else if refused.is_empty() {
+                if !size_repair
+                    && err.explicitly_rejects_image_in_message()
+                    && matches!(err.upstream().http_status, Some(400 | 422))
+                    && stripped_urls.iter().all(|url| url == &stripped_urls[0])
+                {
+                    completion.image_probe.clone_from(&stripped_urls);
+                }
+                Some(StripReason::PayloadHeuristic)
+            } else {
+                None
             };
             tracing::warn!(
                 stripped = stripped_urls.len(),
-                reason = reason.as_str(),
-                error = %err,
                 "stripped {} image(s) after an image-related error; retrying without them",
                 stripped_urls.len()
             );
-            emit_images_stripped(event_tx, request_id, stripped_urls, reason);
+            if let Some(reason) = reason {
+                emit_images_stripped(event_tx, request_id, stripped_urls, reason);
+            }
             announce_resend(
                 retry_counts,
                 empty_response,
@@ -1017,7 +1111,8 @@ async fn apply_retry_decision(
             if let SamplingError::EmptyResponse { context } = &mut fatal_err {
                 context.attempts = Some(retry_counts.empty_response + 1);
             }
-            let terminal_event_queued = emit_failed(event_tx, request_id, &fatal_err);
+            let terminal_event_queued =
+                emit_failed_with_veto(event_tx, request_id, &fatal_err, completion.provider_veto);
             send_completion(completion, Err(fatal_err), terminal_event_queued);
             false
         }
@@ -1514,7 +1609,20 @@ fn build_empty_context(
 }
 
 fn emit_failed(event_tx: &AccountingEvents, request_id: &RequestId, err: &SamplingError) -> bool {
-    let info = SamplingErrorInfo::from(err);
+    emit_failed_with_veto(event_tx, request_id, err, false)
+}
+
+fn emit_failed_with_veto(
+    event_tx: &AccountingEvents,
+    request_id: &RequestId,
+    err: &SamplingError,
+    veto: bool,
+) -> bool {
+    let mut info = SamplingErrorInfo::from(err);
+    if veto {
+        info.should_retry = Some(false);
+        info.is_retryable = false;
+    }
     event_tx
         .send(SamplingEvent::Failed {
             request_id: request_id.clone(),
@@ -1606,6 +1714,72 @@ mod tests {
     use fuigo_sampling_types::ApiErrorCode;
     use futures_util::stream;
 
+    #[tokio::test]
+    async fn failed_http_usage_is_added_to_the_accepted_answer_once() {
+        use axum::{Router, http::StatusCode, routing::post};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let failed = Arc::new(AtomicBool::new(false));
+        let peer = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let failed = Arc::clone(&failed);
+                async move {
+                    if !failed.swap(true, Ordering::Relaxed) {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [("content-type", "application/json"), ("retry-after", "1")],
+                            r#"{"error":{"message":"Temporary failure"},"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15,"cost_in_usd_ticks":9}}"#,
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream"), ("retry-after", "1")],
+                            concat!(
+                                "data: ",
+                                r#"{"id":"answer","object":"chat.completion.chunk","created":0,"model":"local","choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,"cost_in_usd_ticks":16}}"#,
+                                "\n\ndata: [DONE]\n\n",
+                            ),
+                        )
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+        let (events, _rx) = mpsc::unbounded_channel();
+        let sampler = crate::SamplerActor::spawn(
+            SamplerConfig {
+                base_url,
+                model: "local".into(),
+                api_backend: ApiBackend::ChatCompletions,
+                max_retries: Some(2),
+                ..Default::default()
+            },
+            RetryPolicy::default(),
+            events,
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            sampler.submit_and_collect_with_metadata(
+                RequestId::random(),
+                ConversationRequest::from_items(vec![
+                    fuigo_sampling_types::ConversationItem::user("hi"),
+                ]),
+            ),
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let (response, metrics) = result.result.unwrap();
+        assert_eq!(response.usage.unwrap().total_tokens, 40);
+        assert_eq!(response.cost_usd_ticks, Some(25));
+        assert_eq!(metrics.last_attempt_total_tokens, Some(25));
+        assert_eq!(result.accounting.usage.unwrap().total_tokens, 40);
+        assert!(!result.accounting.unknown_liability);
+    }
+
     fn accounting_report(request_id: &RequestId, tokens: u32) -> SamplingEvent {
         SamplingEvent::AttemptAccounting {
             request_id: request_id.clone(),
@@ -1616,6 +1790,7 @@ mod tests {
                 }),
                 cost_usd_ticks: Some(i64::from(tokens)),
                 unknown_liability: true,
+                ..Default::default()
             },
         }
     }

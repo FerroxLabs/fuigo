@@ -820,6 +820,12 @@ impl HeadlessEmitter {
 
     /// Render an `fuigo/*` lifecycle notification for the active format.
     fn on_lifecycle(&mut self, event: Lifecycle) {
+        if matches!(&event, Lifecycle::ConfigNotice { message }
+            if message == fuigo_shell::extensions::notification::NATIVE_STORE_TIMEOUT_NOTICE)
+        {
+            show_native_store_timeout();
+            return;
+        }
         match self.format {
             OutputFormat::Plain => {
                 if let Some(line) =
@@ -2072,16 +2078,41 @@ pub async fn run_single_turn(
     let interrupt = InterruptWatch::global();
     let outcome = {
         let run = run_single_turn_inner(prompt, verbatim, options, &mut emitter, interrupt.clone());
+        let native_store_notice = watch_native_store_timeout();
         tokio::pin!(run);
-        tokio::select! {
-            biased;
-            result = &mut run => Ok(result),
-            code = interrupt.fired_outside_turn() => Err(code),
+        tokio::pin!(native_store_notice);
+        let mut native_store_read_finished = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut native_store_notice, if !native_store_read_finished => {
+                    native_store_read_finished = true;
+                }
+                result = &mut run => break Ok(result),
+                code = interrupt.fired_outside_turn() => break Err(code),
+            }
         }
     };
     match outcome {
         Ok(result) => result,
         Err(code) => Err(interrupted(&mut emitter, code)),
+    }
+}
+
+pub async fn watch_native_store_timeout() {
+    if fuigo_extra_ca::native_store_timed_out().await {
+        show_native_store_timeout();
+    }
+}
+
+fn show_native_store_timeout() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if !SHOWN.swap(true, Ordering::Relaxed) {
+        crate::best_effort_stderr::eprint_line(
+            fuigo_shell::extensions::notification::NATIVE_STORE_TIMEOUT_NOTICE,
+        );
     }
 }
 

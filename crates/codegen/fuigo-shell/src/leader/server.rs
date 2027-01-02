@@ -301,6 +301,8 @@ struct ClientState {
     /// The client's own (un-namespaced) JSON-RPC id of its `initialize` request, while the response still needs `modelState.currentModelId` patched to `default_model`.
     /// Set when the `initialize` is forwarded; cleared only by the response carrying that same id, so an unrelated earlier response cannot consume it.
     patch_initialize_request_id: Option<serde_json::Value>,
+    model_switch_summary: bool,
+    pending_default_models: Vec<(serde_json::Value, String)>,
     /// Whether this client has completed IPC registration.
     /// Only registered clients are counted in `client_count`.
     /// Pre-registration connections (which may time out) must not inflate the count and block auto-updates.
@@ -1859,6 +1861,7 @@ fn stamp_connection_id_into_session_change(
     if method != AGENT_METHOD_NAMES.session_set_mode
         && method != AGENT_METHOD_NAMES.session_set_model
         && method != AGENT_METHOD_NAMES.session_set_config_option
+        && method != "session/cancel"
         && method != "session/close"
         && method.strip_prefix('_').unwrap_or(method) != "fuigo/session/close"
     {
@@ -3154,6 +3157,9 @@ pub async fn run_leader_server(
     let mut had_clients = false;
     let mut pending_requests: usize = 0;
     let relaunching = Arc::new(AtomicBool::new(false));
+    let native_store_read = fuigo_extra_ca::native_store_timed_out();
+    tokio::pin!(native_store_read);
+    let mut native_store_timeout = None;
     loop {
         apply_board_events(
             &acp_tx,
@@ -3163,6 +3169,29 @@ pub async fn run_leader_server(
             &clients,
             &interaction_requests,
         );
+        // A session can show the notice after its open response has been forwarded.
+        if native_store_timeout == Some(true)
+            && let Some((sid, client)) =
+                session_subscribers.iter().find_map(|(sid, subscribers)| {
+                    let id = driver_board.owner_client(sid)?;
+                    let client = clients.get(&id)?;
+                    (subscribers.contains(&id)
+                        && !load_live_buffer.contains_key(&(id, sid.clone())))
+                    .then_some((sid, client))
+                })
+        {
+            use crate::extensions::notification::{
+                NATIVE_STORE_NOTICE_SENT, native_store_notice_line, send_native_store_notice,
+            };
+            if send_native_store_notice(&NATIVE_STORE_NOTICE_SENT, sid.clone().into(), |notice| {
+                client
+                    .tx
+                    .send(ClientOutbound::Acp(native_store_notice_line(notice).into()))
+                    .is_ok()
+            }) {
+                native_store_timeout = Some(false);
+            }
+        }
         let board_deadline = async {
             match driver_board.next_deadline() {
                 Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
@@ -3172,6 +3201,10 @@ pub async fn run_leader_server(
         let poll = tokio::select! {
             biased;
             _ = cancel.cancelled() => LeaderServerPoll::Cancelled,
+            timed_out = &mut native_store_read, if native_store_timeout.is_none() => {
+                native_store_timeout = Some(timed_out);
+                continue;
+            }
             accept_result = listener.accept() => {
                 LeaderServerPoll::Accept(accept_result.map(|(stream, _)| stream))
             }
@@ -3230,6 +3263,8 @@ pub async fn run_leader_server(
                             client_type: String::new(),
                             initialize_seen: false,
                             patch_initialize_request_id: None,
+                            model_switch_summary: false,
+                            pending_default_models: Vec::new(),
                             registered: false,
                             init_startup_hints: None,
                             folder_trust_reopen_notice: false,
@@ -3657,8 +3692,16 @@ pub async fn run_leader_server(
                             );
                         }
                         if let Some(new_model) = extract_model_id_from_set_model(json) {
-                            debug!(client_id = id.0, model = %new_model, "Updated client default_model from session/setModel");
-                            client.capabilities.default_model = Some(new_model);
+                            if client.model_switch_summary {
+                                if let Some(request_id) = json.get("id") {
+                                    client
+                                        .pending_default_models
+                                        .push((request_id.clone(), new_model));
+                                }
+                            } else {
+                                debug!(client_id = id.0, model = %new_model, "Updated client default_model from session/setModel");
+                                client.capabilities.default_model = Some(new_model);
+                            }
                         }
                     }
                     // The client learned after `initialize` that it draws MCP thumbnails (Ghostty over SSH, known by its
@@ -3725,6 +3768,17 @@ pub async fn run_leader_server(
                         }
                         if let Some(opted_in) = initialize_over_cap_data(json) {
                             client.over_cap_data = opted_in;
+                        }
+                        if method_of(json) == Some(AGENT_METHOD_NAMES.initialize) {
+                            client.model_switch_summary = json
+                                .pointer(
+                                    "/params/clientCapabilities/_meta/fuigo~1modelSwitchSummary",
+                                )
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true);
+                            if !client.model_switch_summary {
+                                client.pending_default_models.clear();
+                            }
                         }
                         payload_mutated |=
                             stamp_inbound_client_identity(json, &client.client_type, id);
@@ -4160,6 +4214,19 @@ pub async fn run_leader_server(
                     // failed one gives the claim back, and a foreign one joins the queue to take the session over.
                     let me = super::drivers::Claimer::Client(client_id);
                     let succeeded = json.get("result").is_some_and(|r| r.is_object());
+                    if json.get("method").is_none()
+                        && let Some(index) = client
+                            .pending_default_models
+                            .iter()
+                            .position(|(id, _)| json.get("id") == Some(id))
+                    {
+                        let (_, model) = client.pending_default_models.remove(index);
+                        if succeeded {
+                            // Late replies to earlier picks cannot overwrite a newer successful choice.
+                            drop(client.pending_default_models.drain(..index));
+                            client.capabilities.default_model = Some(model);
+                        }
+                    }
                     let mut now_owned_session: Option<String> = None;
                     // The client's previews notice can arrive while its attach is still with the agent, which then saves
                     // the "off" stamp over it: tell the agent again, now that the attach is done.

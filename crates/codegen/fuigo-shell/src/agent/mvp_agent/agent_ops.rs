@@ -3826,10 +3826,25 @@ impl MvpAgent {
             || (!meta.is_some_and(|m| m.contains_key(crate::leader::protocol::LEADER_CONNECTION_ID_KEY))
                 && self.late_inline_previews.load(std::sync::atomic::Ordering::Relaxed))
     }
-    fn screen_host_for(&self, meta: Option<&acp::Meta>, init: &acp::InitializeRequest) -> bool {
+    pub(super) fn set_screen_client(
+        &self,
+        caps: &crate::session::notifications::SessionClientCaps,
+        meta: Option<&acp::Meta>,
+        init: &acp::InitializeRequest,
+    ) -> bool {
         let connection = super::session_setup::leader_connection_id(meta);
-        self.screen_hosts.borrow().get(&connection).copied()
-            .unwrap_or_else(|| host_owns_screen(init.client_capabilities.meta.as_ref()))
+        let hosted = match self.screen_hosts.borrow().get(&connection) {
+            Some(hosted) => *hosted,
+            None if self.leader_mode || connection.is_some() => None,
+            None => host_owns_screen(init.client_capabilities.meta.as_ref()),
+        };
+        let client = meta.and_then(|m| m.get("clientIdentifier")).and_then(|v| v.as_str());
+        let mut screen = caps.screen.lock();
+        screen.host_owns_screen = hosted;
+        screen.leader = self.leader_mode;
+        screen.detached = self.leader_mode
+            && !matches!(client, Some("fuigo-pager" | "fuigo-tui" | "fuigo-shell"));
+        hosted == Some(true)
     }
 
     /// Assign live prompt echo and MCP image previews for the reused resident actor. Can turn them off.
@@ -3843,15 +3858,11 @@ impl MvpAgent {
             return;
         };
         if !self.is_foreign_driver_meta(meta) {
-            let hosted = self.screen_host_for(meta, init);
+            let hosted = self.set_screen_client(&handle.client_caps, meta, init);
             handle.client_caps.pager_dream.store(
                 crate::session::memory::pager_session(self.embedded_pager || self.leader_mode, meta) && !hosted,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            handle.client_caps.host_owns_screen.store(hosted, std::sync::atomic::Ordering::Release);
-            let client = meta.and_then(|m| m.get("clientIdentifier")).and_then(|v| v.as_str());
-            handle.client_caps.screen.lock().detached = self.leader_mode
-                && !matches!(client, Some("fuigo-pager" | "fuigo-tui" | "fuigo-shell"));
         }
         handle
             .set_user_message_echo_wanted(
@@ -4031,7 +4042,6 @@ impl MvpAgent {
             .into_iter()
             .flatten()
             .any(|m| m.get("fuigo/permissionPrompts").and_then(|v| v.as_bool()) == Some(true));
-        let host_owns_screen = self.screen_host_for(session_meta, init);
         // A TUI launched with a mode flag says so in the session meta; a headless one in its overrides.
         let explicit_permission_mode = session_meta
             .and_then(|m| m.get(super::session_setup::PERMISSION_MODE_FROM_CLI_META))
@@ -4048,7 +4058,6 @@ impl MvpAgent {
                     .feature_sources(crate::agent::config::Feature::IdleCompaction),
             ),
             client_prompts,
-            host_owns_screen,
             foreign_start: self.is_foreign_driver_meta(session_meta),
             explicit_permission_mode,
             ..startup_hints_from_meta(session_meta, init.meta.as_ref())
@@ -4202,8 +4211,14 @@ impl MvpAgent {
         let support_permission = self.cfg.borrow().features.support_permission;
         let telemetry_enabled = self.product_analytics_enabled();
         let origin_client = self.origin_client_info_from_meta(init.meta.as_ref());
-        let sampling_config = self
+        let mut sampling_config = self
             .resolve_sampling_config_for_model(&session_model_id, origin_client.clone());
+        // A request that slips out of a blocked session names its missing model, never the default in its place.
+        if self.session_registry.unavailable_model(&session_info.id).is_some()
+            && self.resolve_model_id(&session_model_id).is_err()
+        {
+            sampling_config.model = session_model_id.0.to_string();
+        }
         if self.auth_method_id.load().is_none() {
             return Err(crate::acp_error::auth_required("no auth method id provided"));
         }
@@ -4676,6 +4691,7 @@ impl MvpAgent {
             let _ = persistence
                 .tx
                 .send(crate::session::persistence::PersistenceMsg::CurrentModel {
+                    respond_to: None,
                     // Never the one that stands in: the file has the model asked for.
                     model_id: (!self.stands_in(&session_info.id)).then_some(saved_model_id),
                     agent_name: Some(agent_definition.name.clone()),
@@ -4697,6 +4713,7 @@ impl MvpAgent {
             )
             .with_inline_image_previews(self.inline_previews_for(session_meta, init))
             .with_folder_trust_grants(self.folder_trust_grant_tx.clone());
+            let host_owns_screen = self.set_screen_client(&client_caps, session_meta, init);
             client_caps.pager_dream.store(
                 crate::session::memory::pager_session(self.embedded_pager || self.leader_mode, session_meta) && !is_headless
                     && !host_owns_screen && !startup_hints.foreign_start,
@@ -5055,26 +5072,25 @@ mod auth_notice_forward_tests {
     }
 }
 
-/// Only the exact value `true` counts, and only in the client capabilities' own `_meta`.
-pub(super) fn host_owns_screen(capabilities_meta: Option<&acp::Meta>) -> bool {
-    capabilities_meta.and_then(|m| m.get("fuigo/hostOwnsScreen")) == Some(&serde_json::Value::Bool(true))
+pub(super) fn host_owns_screen(capabilities_meta: Option<&acp::Meta>) -> Option<bool> {
+    capabilities_meta?.get("fuigo/hostOwnsScreen")?.as_bool()
 }
 
 #[cfg(test)]
 mod host_owns_screen_tests {
     #[test]
-    fn only_the_exact_value_true_counts() {
+    fn only_a_boolean_declares_screen_ownership() {
         let read = |v: serde_json::Value| super::host_owns_screen(v.as_object());
-        assert!(read(serde_json::json!({"fuigo/hostOwnsScreen": true})));
+        assert_eq!(read(serde_json::json!({"fuigo/hostOwnsScreen": true})), Some(true));
+        assert_eq!(read(serde_json::json!({"fuigo/hostOwnsScreen": false})), Some(false));
         for other in [
             serde_json::json!({}),
-            serde_json::json!({"fuigo/hostOwnsScreen": false}),
             serde_json::json!({"fuigo/hostOwnsScreen": "true"}),
             serde_json::json!({"fuigo/hostOwnsScreen": 1}),
             serde_json::json!({"fuigo/permissionPrompts": true}),
         ] {
-            assert!(!read(other));
+            assert_eq!(read(other), None);
         }
-        assert!(!super::host_owns_screen(None));
+        assert_eq!(super::host_owns_screen(None), None);
     }
 }

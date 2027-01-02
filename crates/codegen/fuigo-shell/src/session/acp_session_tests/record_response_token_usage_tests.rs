@@ -95,7 +95,11 @@ async fn response_reasoning_does_not_inflate_model_reported_context() {
                 stop_sequence: None,
             };
 
-            actor.record_response_token_usage(&response, None, None);
+            actor.record_response_token_usage(
+                &response,
+                None,
+                response.usage.as_ref().map(|u| u64::from(u.total_tokens)),
+            );
             let usage_reported = response.usage.is_some();
             actor
                 .record_response_items(response.items, usage_reported)
@@ -170,7 +174,11 @@ async fn response_without_usage_keeps_model_output_as_estimated_growth() {
                 stop_sequence: None,
             };
 
-            actor.record_response_token_usage(&response, None, None);
+            actor.record_response_token_usage(
+                &response,
+                None,
+                response.usage.as_ref().map(|u| u64::from(u.total_tokens)),
+            );
             let usage_reported = response.usage.is_some();
             actor
                 .record_response_items(response.items, usage_reported)
@@ -212,7 +220,7 @@ async fn updates_chat_state_total_tokens_from_response_usage() {
             let _sync = actor.chat_state_handle.get_total_tokens().await;
             assert_eq!(actor.chat_state_handle.get_total_tokens().await, 0);
 
-            actor.record_response_token_usage(&response_with_usage(150_000), None, None);
+            actor.record_response_token_usage(&response_with_usage(150_000), None, Some(150_000));
 
             assert_eq!(actor.chat_state_handle.get_total_tokens().await, 150_000);
             let prompt = actor
@@ -287,7 +295,7 @@ async fn build_session_info_used_reflects_recorded_response() {
                 .push_user_message_and_ack(ConversationItem::user("hello hello hello hello"))
                 .await;
 
-            actor.record_response_token_usage(&response_with_usage(120_000), None, None);
+            actor.record_response_token_usage(&response_with_usage(120_000), None, Some(120_000));
 
             let info = actor.build_session_info().await;
             assert_eq!(info.context.used, 120_000);
@@ -383,7 +391,7 @@ async fn stashes_per_turn_usage_in_chat_state() {
             );
 
             // The fixture splits total 200_000 into prompt 199_950 and completion 50
-            actor.record_response_token_usage(&response_with_usage(200_000), None, None);
+            actor.record_response_token_usage(&response_with_usage(200_000), None, Some(200_000));
 
             let stashed = actor
                 .chat_state_handle

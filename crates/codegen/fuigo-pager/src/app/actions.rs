@@ -479,6 +479,7 @@ pub enum Action {
     /// The inline TUI is suspended for the duration.
     /// The dispatch handler renders and writes the file and arms `AppView::pending_pager_path`; the event loop does the suspend/restore.
     OpenTranscriptPager,
+    ReaderRepeatFocus,
     /// Minimal mode (`fuigo --minimal`): re-print the last committed folded block, fully expanded, into native scrollback below the conversation.
     /// Folded means collapsed reasoning or truncated tool output.
     /// Bound to `Ctrl+E` and the `/expand` command. No-op outside minimal mode or when nothing folded remains to expand.

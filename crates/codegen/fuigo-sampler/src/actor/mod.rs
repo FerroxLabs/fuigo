@@ -89,6 +89,7 @@ impl SamplerActor {
                 step,
                 config,
                 completion_tx,
+                accounting,
             } => {
                 let cancel_token = step.cancel.clone();
                 let active = ActiveRequest {
@@ -112,6 +113,7 @@ impl SamplerActor {
                     event_tx,
                     cancel_token,
                     completion_tx,
+                    accounting,
                 );
                 self.tasks.spawn(step.scope(task));
             }

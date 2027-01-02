@@ -26,6 +26,8 @@ impl AgentView {
     /// Displayed for ~3 seconds (90 ticks at 30fps).
     /// A previous transient toast is replaced; [`Self::sticky_toast`] is preserved and returns after this expires or is dismissed.
     pub fn show_toast(&mut self, msg: &str) {
+        self.scrollback
+            .reader_records(|_, out| crate::app::reader::record(out, "Notice", msg));
         self.toast = Some((crate::glyphs::sanitize_toast_message(msg).into_owned(), 90));
     }
 
@@ -215,6 +217,12 @@ impl AgentView {
 
     /// Set or clear the sticky status banner (process-wide indicators should use [`Self::set_sticky_toast_recursive`] on every agent view).
     pub fn set_sticky_toast(&mut self, msg: Option<&str>) {
+        if let Some(msg) = msg
+            && self.sticky_toast.as_deref() != Some(msg)
+        {
+            self.scrollback
+                .reader_records(|_, out| crate::app::reader::record(out, "Notice", msg));
+        }
         self.sticky_toast = msg.map(|m| crate::glyphs::sanitize_toast_message(m).into_owned());
     }
 
@@ -249,6 +257,8 @@ impl AgentView {
 
     /// Show a toast with an explicit tick duration.
     pub fn show_toast_ticks(&mut self, msg: &str, ticks: u8) {
+        self.scrollback
+            .reader_records(|_, out| crate::app::reader::record(out, "Notice", msg));
         self.toast = Some((
             crate::glyphs::sanitize_toast_message(msg).into_owned(),
             ticks,

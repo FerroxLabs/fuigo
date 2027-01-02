@@ -9,10 +9,13 @@
 use crate::app::error_display::WireErrorType;
 use crate::scrollback::blocks::SessionEvent;
 
+use super::acp_handler::PendingRunningAdoption;
 use super::agent::AgentId;
-use super::agent_view::AgentView;
+use super::agent_view::{AgentView, PendingTurnEnd};
 use super::app_view::AppView;
 use super::cancel_latency::TurnEnd;
+use std::collections::VecDeque;
+use std::time::Instant;
 
 /// `_meta.cancellationCategory` of a hook-denied turn end: renders the "blocked by a hook" marker instead of a cancel banner on every rail.
 pub(crate) const HOOK_DENIED_CATEGORY: &str = fuigo_shell::session::commands::HOOK_DENIED_CATEGORY;
@@ -395,6 +398,54 @@ pub(super) struct TerminalSignal<'a> {
     pub tokens: Option<u64>,
 }
 
+impl TerminalSignal<'_> {
+    fn into_pending(self, prompt_id: String, received_at: Instant) -> PendingTurnEnd {
+        PendingTurnEnd {
+            prompt_id,
+            stop_reason: self.stop_reason.map(str::to_owned),
+            agent_result: self.agent_result.map(str::to_owned),
+            cancel_trigger: self.cancel_trigger.map(str::to_owned),
+            cancellation_category: self.cancellation_category.map(str::to_owned),
+            cancellation_context: self.cancellation_context.cloned(),
+            error_kind: self.error_kind,
+            verdicts: self.verdicts.cloned(),
+            tokens: self.tokens,
+            received_at,
+        }
+    }
+}
+
+pub(super) fn apply_live_terminal(
+    agent: &mut AgentView,
+    pending: Option<&mut VecDeque<PendingRunningAdoption>>,
+    durable: bool,
+    session_id: &str,
+    signal: TerminalSignal<'_>,
+) -> TerminalApply {
+    if let Some(pid) = signal.prompt_id.filter(|pid| !pid.is_empty())
+        && agent
+            .session
+            .session_id
+            .as_ref()
+            .is_some_and(|sid| sid.0.as_ref() == session_id)
+        && let Some(adoption) = pending.and_then(|pending| {
+            pending
+                .iter_mut()
+                .find(|p| p.prompt_id == pid && p.matches_view(agent))
+        })
+    {
+        if adoption.terminal.is_none() || durable {
+            let at = adoption
+                .terminal
+                .as_ref()
+                .map_or_else(Instant::now, |p| p.received_at);
+            adoption.terminal = Some(signal.into_pending(pid.to_owned(), at));
+        }
+        return TerminalApply::Ignored;
+    }
+    finalize_turn_from_terminal(agent, session_id, signal)
+}
+
 /// What applying a terminal turn signal did to one agent.
 pub(super) enum TerminalApply {
     /// No change: a driver turn the signal does not provably match, or a duplicate/stale terminal for an already-finished viewer turn.
@@ -403,7 +454,7 @@ pub(super) enum TerminalApply {
     /// Reported as a state change so the reconcile sweep's animation tick stays scheduled.
     ReconcileArmed,
     /// Viewer: the turn was finished and (for non-rate-limit reasons) a terminal marker pushed.
-    /// The caller drops any stale running-prompt adoption.
+    /// The caller can now adopt the next running prompt.
     ViewerFinalized,
 }
 
@@ -423,13 +474,7 @@ fn arm_driver_turn_end_reconcile(
     let TerminalSignal {
         prompt_id,
         stop_reason,
-        agent_result,
-        cancel_trigger,
-        cancellation_category,
-        cancellation_context,
-        error_kind,
-        verdicts,
-        tokens,
+        ..
     } = signal;
     if agent.session.loading_replay {
         return false;
@@ -465,18 +510,10 @@ fn arm_driver_turn_end_reconcile(
         }
         // Same pid already armed: keep earliest received_at; refresh outcome
         let received_at = pending.received_at;
-        agent.pending_turn_end_reconcile = Some(super::agent_view::PendingTurnEnd {
-            prompt_id: arm_pid.clone(),
-            stop_reason: stop_reason.map(str::to_string),
-            agent_result: agent_result.map(str::to_string),
-            cancel_trigger: cancel_trigger.map(str::to_string),
-            cancellation_category: cancellation_category.map(str::to_string),
-            cancellation_context: cancellation_context.cloned(),
-            error_kind,
-            verdicts: verdicts.cloned(),
-            tokens,
-            received_at,
-        });
+        let mut refreshed = signal.into_pending(arm_pid.clone(), received_at);
+        refreshed.verdicts = refreshed.verdicts.or_else(|| pending.verdicts.clone());
+        refreshed.tokens = refreshed.tokens.or(pending.tokens);
+        agent.pending_turn_end_reconcile = Some(refreshed);
         crate::unified_log::info(
             "turn.end_reconcile.armed",
             Some(session_id),
@@ -501,18 +538,7 @@ fn arm_driver_turn_end_reconcile(
             "stop_reason": stop_reason,
         })),
     );
-    agent.pending_turn_end_reconcile = Some(super::agent_view::PendingTurnEnd {
-        prompt_id: arm_pid,
-        stop_reason: stop_reason.map(str::to_string),
-        agent_result: agent_result.map(str::to_string),
-        cancel_trigger: cancel_trigger.map(str::to_string),
-        cancellation_category: cancellation_category.map(str::to_string),
-        cancellation_context: cancellation_context.cloned(),
-        error_kind,
-        verdicts: verdicts.cloned(),
-        tokens,
-        received_at: std::time::Instant::now(),
-    });
+    agent.pending_turn_end_reconcile = Some(signal.into_pending(arm_pid, Instant::now()));
     true
 }
 
@@ -573,6 +599,13 @@ pub(super) fn finalize_turn_from_terminal(
         return TerminalApply::Ignored;
     }
 
+    if let Some(pid) = prompt_id.filter(|pid| !pid.is_empty())
+        && let Some(current) = agent.session.current_prompt_id.as_deref()
+        && pid != current
+    {
+        return TerminalApply::Ignored;
+    }
+
     // Viewer: the driver's turn ended, exit TurnRunning
     // Only act when a turn is actually in progress so a stray/duplicate signal is harmless
     // A duplicate finds the turn already finished here and pushes no marker
@@ -625,6 +658,63 @@ pub(super) fn finalize_turn_from_terminal(
     TerminalApply::ViewerFinalized
 }
 
+pub(super) fn adopt_pending_running(
+    app: &mut AppView,
+    id: AgentId,
+    mut pending: VecDeque<PendingRunningAdoption>,
+    ended_pid: Option<&str>,
+) -> Option<crate::scrollback::EntryId> {
+    let agent = app.agents.get_mut(&id)?;
+    if agent.session.current_prompt_id.is_some() {
+        app.pending_running_adoptions.insert(id, pending);
+        return None;
+    }
+    let mut page_flip = None;
+    while let Some(p) = pending.pop_front() {
+        if app.reconnect_pending
+            || agent.load_failed
+            || !p.matches_view(agent)
+            || ended_pid == Some(p.prompt_id.as_str())
+            || !agent.should_adopt_running_prompt(&p.prompt_id)
+        {
+            agent.discard_pending_adoption_updates(&p.prompt_id);
+            continue;
+        }
+        page_flip = super::dispatch::apply_turn_start_shim(
+            agent,
+            p.prompt_id,
+            p.text,
+            &p.kind,
+            p.combined_texts,
+        )
+        .or(page_flip);
+        let Some(terminal) = p.terminal else { break };
+        if !agent.attached_as_viewer {
+            agent.pending_turn_end_reconcile = Some(terminal);
+            break;
+        }
+        finalize_turn_from_terminal(
+            agent,
+            "",
+            TerminalSignal {
+                prompt_id: Some(&terminal.prompt_id),
+                stop_reason: terminal.stop_reason.as_deref(),
+                agent_result: terminal.agent_result.as_deref(),
+                cancel_trigger: terminal.cancel_trigger.as_deref(),
+                cancellation_category: terminal.cancellation_category.as_deref(),
+                cancellation_context: terminal.cancellation_context.as_ref(),
+                error_kind: terminal.error_kind,
+                verdicts: terminal.verdicts.as_ref(),
+                tokens: terminal.tokens,
+            },
+        );
+    }
+    if !pending.is_empty() {
+        app.pending_running_adoptions.insert(id, pending);
+    }
+    page_flip
+}
+
 /// Map a [`finalize_turn_from_terminal`] outcome to the redraw/tick bool that BOTH terminal rails RETURN DIRECTLY.
 /// Both rails are `prompt_complete` and the live `TurnCompleted`; the mapping also applies the viewer-finalize side effect.
 /// The live `TurnCompleted` arm must return this instead of routing through `changed && is_active` (see below).
@@ -634,7 +724,7 @@ pub(super) fn finalize_turn_from_terminal(
 ///   The lost-RPC reconcile sweep rides the animation tick, and the event loop only re-arms the tick when a batch reports a change.
 ///   A background-tab driver (`is_active == false`) that armed the reconcile must still report the change.
 ///   Otherwise `reconcile_overdue_turn_ends` never fires and the turn strands on "Waiting…" (the exact bug this rail fixes).
-/// - `ViewerFinalized` returns `true` only when `is_active` (drop pending adoption).
+/// - `ViewerFinalized` applies any pending adoption and keeps its reconcile tick scheduled.
 pub(super) fn apply_terminal_outcome(
     outcome: TerminalApply,
     app: &mut AppView,
@@ -657,14 +747,19 @@ pub(super) fn apply_terminal_outcome(
             true
         }
         TerminalApply::ViewerFinalized => {
-            if let Some(p) = app.pending_running_adoptions.remove(&agent_id)
-                && let Some(agent) = app.agents.get_mut(&agent_id)
-            {
-                agent.discard_pending_adoption_updates(&p.prompt_id);
-            }
-            // P125: a relay refusal that arrived during the turn is shown now that it is over.
+            let pending = app.pending_running_adoptions.remove(&agent_id);
             app.apply_relay_refusal(agent_id);
+            if let Some(pending) = pending {
+                let page = adopt_pending_running(app, agent_id, pending, None);
+                super::dispatch::note_peek_page_flip(app, agent_id, page);
+            }
+            let effects = super::queue_edit::wake_queued_prompts(app, agent_id);
+            app.pending_effects.extend(effects);
             is_active
+                || app
+                    .agents
+                    .get(&agent_id)
+                    .is_some_and(|agent| agent.pending_turn_end_reconcile.is_some())
         }
     }
 }

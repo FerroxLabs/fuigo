@@ -163,9 +163,10 @@ pub(crate) use elicitation::UnansweredElicitation;
 mod input;
 pub(crate) use input::ExternalPromptEditorAccess;
 mod interactions;
+pub(in crate::app) use interactions::CARD_REACTION_TIME;
 mod jump;
 mod key_owner;
-pub(crate) use key_owner::{BlockingCard, EscStep, KeyOwner};
+pub(crate) use key_owner::{BlockingCard, CardId, EscStep, KeyOwner};
 mod links;
 mod media;
 mod modals;
@@ -1622,6 +1623,7 @@ pub struct AgentView {
     /// When the app read the input being handled (the read, not the handling), so that what was typed before a card was
     /// painted is never taken for an answer to it. `None` outside the app's input path: now.
     pub(crate) input_arrived: Option<Instant>,
+    pub(crate) reader_decision: Option<bool>,
     /// Whether the Ctrl+C being handled is a held key (the app decides; see `AppView::note_ctrl_c`).
     pub(crate) ctrl_c_held: bool,
     /// When `e` opened the always-allow pattern editor: text that follows at once is a message that begins with `e`.
@@ -1678,6 +1680,7 @@ pub struct AgentView {
     pub(crate) casual_stashed_prompt: Option<StashedPrompt>,
     /// Non-blocking cancel-turn panel (QA-style, shown when cancelling with running subagents).
     pub(crate) cancel_turn_view: Option<modal::CancelTurnViewState>,
+    pub(crate) cancel_turn_reader_id: u64,
     /// Clickable rects for cancel-turn option rows, populated by
     /// `render_cancel_turn_panel`.
     pub(crate) cancel_turn_buttons: Vec<Rect>,
@@ -1851,6 +1854,7 @@ pub struct AgentView {
     /// Effects queued by input handlers that cannot return `InputOutcome::Action`.
     /// Drained by `AppView.handle_input` after each event.
     pub(crate) pending_effects: Vec<super::actions::Effect>,
+    pub(crate) drain_after_queue_edit: bool,
     /// In-flight deferred clipboard attachment probes for this prompt. A send
     /// while `> 0` is stashed (see `deferred_send`) so a
     /// paste-then-immediate-send never builds content blocks before the image
@@ -2584,6 +2588,8 @@ fn resolve_action(action_id: Option<ActionId>) -> Option<InputOutcome> {
         | ActionId::DashboardOverlayStop
         | ActionId::DashboardToggleAutoApprove
         | ActionId::DashboardOpenLocationPicker
+        | ActionId::ReaderRepeat
+        | ActionId::ReaderReview
         | ActionId::DashboardToggleWorktree => return None,
     };
     Some(InputOutcome::Action(action))

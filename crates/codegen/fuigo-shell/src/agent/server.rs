@@ -109,6 +109,7 @@ fn is_boot_gen(slot: &AgentSlot, boot_id: u64) -> bool {
 
 /// Channels bridging a single WebSocket connection to the agent thread.
 struct NewConnectionChannels {
+    transport: tokio_util::sync::CancellationToken,
     from_ws_rx: mpsc::Receiver<String>,
     to_ws_tx: mpsc::UnboundedSender<String>,
 }
@@ -428,6 +429,8 @@ async fn handle_connection(ws: WebSocket, state: Arc<ServerState>, peer_addr: So
     info!("New WebSocket connection from {}", peer_addr);
 
     let (mut ws_write, mut ws_read) = ws.split();
+    let transport = tokio_util::sync::CancellationToken::new();
+    let _disconnect = transport.clone().drop_guard();
 
     let (to_agent_tx, to_agent_rx) = mpsc::channel::<String>(INBOUND_QUEUE_DEPTH);
     let (from_agent_tx, mut from_agent_rx) = mpsc::unbounded_channel::<String>();
@@ -436,6 +439,7 @@ async fn handle_connection(ws: WebSocket, state: Arc<ServerState>, peer_addr: So
         Some(tx) => {
             let sent = tx
                 .send(NewConnectionChannels {
+                    transport,
                     from_ws_rx: to_agent_rx,
                     to_ws_tx: from_agent_tx,
                 })
@@ -603,6 +607,7 @@ fn setup_acp_connection(
     relay_dest: RelayDest,
 ) {
     let NewConnectionChannels {
+        transport,
         mut from_ws_rx,
         to_ws_tx,
     } = channels;
@@ -619,8 +624,12 @@ fn setup_acp_connection(
 
     // `Agent` is implemented for `Rc<T: Agent>` so this works.
     let park_hold = agent.park_hold.clone();
-    let (conn, handle_io) =
-        crate::agent::credential_scrub::agent_side_connection(agent, outgoing, incoming);
+    use crate::agent::credential_scrub::{ScrubSentCredentials, connect};
+    let (conn, handle_io) = connect(
+        ScrubSentCredentials::new(agent).with_transport(transport, None),
+        outgoing,
+        incoming,
+    );
     tokio::task::spawn_local(
         fuigo_acp_lib::AcpGatewayReceiver::<agent_client_protocol::AgentSide, _>::new(
             conn_gw_rx,

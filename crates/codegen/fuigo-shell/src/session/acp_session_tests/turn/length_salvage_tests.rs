@@ -212,6 +212,38 @@ fn default_agent_gate_off_hard_fails_on_length() {
         });
     });
 }
+#[test]
+fn length_stop_reports_max_tokens_when_no_send_remains() {
+    block_on_session(|| {
+        current_thread_local(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            server.enqueue_response("/v1/chat/completions", length_sse("one, two, three,"));
+            let actor = salvage_test_actor(&server).await;
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.max_retries = Some(1);
+            actor.chat_state_handle.update_sampling_config(cfg);
+
+            let result = actor
+                .process_conversation_turn_with_recovery(
+                    "length-at-send-limit",
+                    None,
+                    None,
+                    None,
+                    &mut length_salvage::LengthSalvage::new(Some(2)),
+                )
+                .await;
+            assert!(matches!(
+                result,
+                Ok(TurnOutcome::Completed {
+                    stop: CompletedStop::MaxTokens,
+                    ..
+                })
+            ));
+            assert_eq!(server.request_count_for("/v1/chat/completions"), 1);
+        });
+    });
+}
+
 /// Terminal error whose metadata reports a tiny context window.
 /// The overflow heuristic compares the token estimate to that window, so it fires for any nonempty history.
 fn error_with_tiny_window(

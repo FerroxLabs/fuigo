@@ -92,6 +92,7 @@ async fn a_switch_saves_the_chosen_key_and_an_effort_change_leaves_it() {
                     85.into(),
                     plain_switch(),
                     Some("openai-key/gpt-6.2-astra".to_owned()),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -108,6 +109,7 @@ async fn a_switch_saves_the_chosen_key_and_an_effort_change_leaves_it() {
                     85.into(),
                     plain_switch(),
                     Some("openai-key-b/gpt-6.2-astra".to_owned()),
+                    None,
                 )
                 .await
                 .expect("switch");
@@ -183,6 +185,7 @@ async fn unpark_cannot_send_a_hidden_answer_to_a_new_endpoint() {
                         85.into(),
                         plain_switch(),
                         None,
+                        None,
                     )
                     .await
                     .unwrap();
@@ -234,6 +237,7 @@ async fn an_effort_change_back_from_a_variant_saves_the_row_in_use() {
                     85.into(),
                     plain_switch(),
                     Some("a/gpt-6.2-astra".to_owned()),
+                    None,
                 )
                 .await
                 .expect("switch");

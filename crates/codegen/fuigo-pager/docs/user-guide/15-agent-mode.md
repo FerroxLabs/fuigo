@@ -279,16 +279,22 @@ blocked and no switch took place. The update names the requested model in `previ
 
 A refused prompt makes no model calls and adds no message to the session history. You can resend it in the same session.
 
+A loaded or resumed session keeps its saved model in the same way, pinned or not. So does an open session whose model
+leaves the list. Fuigo never moves either one to another model: the prompt is refused until the model returns or you
+choose another.
+
 While a choice is pending, `models.currentModelId` names the current model and `_meta["fuigo/pendingModel"]` names the
-requested one. When the choice succeeds, a `model_changed` update arrives before a waiting prompt runs. Unpinned
-defaults from the leader, `-m`, `FUIGO_DEFAULT_MODEL` or `[models] default` can still fall back to another model.
+requested one. When the choice succeeds, a `model_changed` update arrives before a waiting prompt runs. In a new
+session, unpinned defaults from the leader, `-m`, `FUIGO_DEFAULT_MODEL` or `[models] default` can still fall back to
+another model.
 A `model_auto_switched` update with a nonempty `new_model_id` names the replacement.
 
 If only a particular effort level of another model sends the requested name, the agent selects that model and effort.
 `currentModelId` names the parent model. Requests and the `_meta.model` of a `session/set_model` response carry the
 variant's own ID.
 
-Side questions, recaps, suggestions and compaction asked for meanwhile wait as a prompt does. A model set for a subagent
+Side questions, recaps, suggestions and compaction asked for meanwhile wait as a prompt does, and a blocked session
+refuses them with `model_unavailable`. A model set for a subagent
 waits for the lists too. If the model is unavailable, the subagent stops before making a request and the parent
 receives an error naming the model. When only the agent's own file names it, the subagent runs on the parent's model and
 a `model_auto_switched` update on the subagent's session says so.

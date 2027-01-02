@@ -16,11 +16,14 @@ impl SlashCommand for TranscriptCommand {
         name: "transcript",
         aliases: ["log"],
         description: "View the conversation transcript in your pager ($PAGER)",
-        usage: "/transcript",
+        usage: "/transcript [focus]",
         session_scoped: true,
     }
 
-    fn run(&self, ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
+    fn run(&self, ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
+        if ctx.screen_mode.is_reader() && args.trim() == "focus" {
+            return CommandResult::Action(Action::ReaderRepeatFocus);
+        }
         if ctx.session_id.is_none() {
             return CommandResult::Error("No active session to view".to_string());
         }

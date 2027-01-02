@@ -755,70 +755,143 @@ async fn partial_fork_keeps_earlier_checkpoint_without_later_text_or_images() {
 }
 
 #[tokio::test]
-async fn partial_fork_keeps_active_plan_mode_and_plan_state() {
+async fn partial_fork_restores_tasks_and_mode_at_the_cut() {
     use crate::session::plan_mode::{PlanModeState, PlanModeTracker};
+    use crate::tools::todo::todo_item_from_plan_entry;
+    use fuigo_tools::persistence::RESOURCES_STATE_FILE;
+    use fuigo_tools::types::resources::{Resources, State};
 
     let temp_dir = TempDir::new().unwrap();
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
     let source = Info {
         id: acp::SessionId::new("source"),
-        cwd: "/workspace".into(),
+        cwd: temp_dir.path().to_string_lossy().into_owned(),
     };
     adapter
         .init_session(&source, default_model_id())
         .await
         .unwrap();
-    for (index, text) in ["plan the change", "continue"].into_iter().enumerate() {
+    let update = |update| {
+        SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+            source.id.clone(),
+            update,
+        )))
+    };
+    let entry = |text| {
+        acp::PlanEntry::new(
+            text,
+            acp::PlanEntryPriority::High,
+            acp::PlanEntryStatus::Pending,
+        )
+    };
+    for (index, (prompt, mode, entries)) in [
+        ("start", None, vec![]),
+        (
+            "plan the change",
+            Some("plan"),
+            vec![entry("retained task")],
+        ),
+        ("clear the list", Some("default"), vec![]),
+        ("plan more", Some("plan"), vec![entry("later task")]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         adapter
-            .append_update(&source, &prompt_user_chunk(text, index))
+            .append_update(&source, &fork_user_chunk(&source.id.0, prompt, index))
             .await
             .unwrap();
         adapter
-            .append_chat_message(&source, &chat_user(text, index))
+            .append_chat_message(&source, &chat_user(prompt, index))
             .await
             .unwrap();
+        if let Some(mode) = mode {
+            let mode = acp::CurrentModeUpdate::new(acp::SessionModeId::new(mode));
+            adapter
+                .append_update(
+                    &source,
+                    &update(acp::SessionUpdate::CurrentModeUpdate(mode)),
+                )
+                .await
+                .unwrap();
+            adapter
+                .append_update(
+                    &source,
+                    &update(acp::SessionUpdate::Plan(acp::Plan::new(entries))),
+                )
+                .await
+                .unwrap();
+        }
     }
     let mut tracker = PlanModeTracker::new(adapter.session_dir(&source));
     tracker.enter_pending();
     tracker.activate();
+    tracker.set_awaiting_plan_approval(true);
     adapter
         .write_plan_mode_state(&source, &tracker.snapshot())
         .await
         .unwrap();
-    adapter
-        .write_plan_state(&source, &create_test_plan_state())
-        .await
-        .unwrap();
+    std::fs::write(tracker.plan_file_path(), "# Later plan").unwrap();
+    let mut latest = TodoState::default();
+    latest.push(
+        "later".into(),
+        todo_item_from_plan_entry(entry("later task")),
+    );
+    adapter.write_plan_state(&source, &latest).await.unwrap();
 
-    let target = Info {
-        id: acp::SessionId::new("plan-fork"),
-        cwd: source.cwd.clone(),
-    };
-    let copied = adapter
-        .copy_session_data(
-            &source,
-            &target,
-            CopySessionOptions {
-                target_prompt_index: Some(0),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert!(copied.plan_state_copied);
-    let loaded = adapter
-        .load_session(&target, crate::session::storage::Access::Reader)
-        .await
-        .unwrap();
-    let mode = PlanModeTracker::from_snapshot(
-        adapter.session_dir(&target),
-        loaded.plan_mode_state.expect("fork keeps the mode tracker"),
-    );
-    assert_eq!(mode.state(), PlanModeState::Active);
-    assert_eq!(
-        mode.session_prompt_mode(),
-        crate::session::plan_mode::PromptMode::Plan
-    );
+    for (cut, task, expected_mode) in [
+        (0, None, None),
+        (1, Some("retained task"), Some(PlanModeState::Active)),
+        (2, None, None),
+    ] {
+        let target = Info {
+            id: acp::SessionId::new(format!("plan-fork-{cut}")),
+            cwd: source.cwd.clone(),
+        };
+        adapter
+            .copy_session_data(
+                &source,
+                &target,
+                CopySessionOptions {
+                    target_prompt_index: Some(cut),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let loaded = adapter
+            .load_session(&target, crate::session::storage::Access::Reader)
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded.plan_mode_state.map(|snapshot| {
+                assert!(!snapshot.awaiting_plan_approval);
+                snapshot.state
+            }),
+            expected_mode,
+        );
+        let todos = loaded.plan_state.unwrap_or_default();
+        assert!(
+            todos
+                .todo_items()
+                .map(|todo| todo.content.as_str())
+                .eq(task)
+        );
+        let dir = adapter.session_dir(&target);
+        assert!(!dir.join("plan.md").exists());
+        if let Some(text) = task {
+            let data = std::fs::read(dir.join(RESOURCES_STATE_FILE)).unwrap();
+            let mut resources = Resources::new();
+            resources.register_state::<TodoState>();
+            resources.load_from(serde_json::from_slice(&data).unwrap());
+            let todo = &resources.get::<State<TodoState>>().unwrap().0;
+            assert!(
+                todo.todo_items()
+                    .map(|todo| todo.content.as_str())
+                    .eq([text])
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1149,6 +1222,8 @@ async fn copy_session_data_basic() {
         .write_plan_state(&source_info, &plan_state)
         .await
         .unwrap();
+    let plan: &[u8] = b"# Plan\nKeep this draft.\n";
+    std::fs::write(adapter.session_dir(&source_info).join("plan.md"), plan).unwrap();
 
     let target_info = Info {
         id: acp::SessionId::new("fork-source-session-123-abcd1234"),
@@ -1194,6 +1269,10 @@ async fn copy_session_data_basic() {
         _ => panic!("Expected ACP update"),
     }
     assert!(loaded.plan_state.is_some());
+    assert_eq!(
+        std::fs::read(adapter.session_dir(&target_info).join("plan.md")).unwrap(),
+        plan,
+    );
 }
 
 #[tokio::test]
@@ -4773,6 +4852,7 @@ async fn fork_at_an_archived_turn_gets_exact_totals() {
     adapter
         .update_usage(
             &source,
+            None,
             Box::new(move |file| {
                 let mut file = file.unwrap();
                 file.apply_turn(500, "t500", &one(), None);

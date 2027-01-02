@@ -37,11 +37,11 @@ pub mod types;
 
 // Public re-exports: the API consumers see
 pub use actor::SamplerActor;
-pub use actor::request_task::CompletionResult;
+pub use actor::request_task::{AccountingLedger, CompletionResult};
 pub use attribution::{
     Auth401AttributionCallback, BearerFingerprint, SamplingConsumer, SharedAttributionCallback,
 };
-pub use client::{ApiBackend, SamplingClient, user_agent_string_for};
+pub use client::{ApiBackend, SamplingClient, user_agent_string_for, with_retry_veto};
 pub use config::{
     AuthScheme, BearerResolver, HeaderInjector, OriginClientInfo, RetryPolicy, SamplerConfig,
     SharedBearerResolver, SharedHeaderInjector,

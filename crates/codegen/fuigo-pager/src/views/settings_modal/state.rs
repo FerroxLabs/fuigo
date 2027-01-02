@@ -336,6 +336,85 @@ impl SettingsModalState {
         }
     }
 
+    pub(crate) fn reader_focus(&self) -> String {
+        let Some((key, meta)) = self.focused_setting() else {
+            return format!(
+                "Settings. Filter {}. No matching settings. Escape goes back.",
+                self.query()
+            );
+        };
+        let lock = self.row_lock(key);
+        let value = self
+            .value_for(key)
+            .map(|value| super::render::value_display(meta, &value, lock))
+            .unwrap_or_default();
+        let restart = if meta.restart_required {
+            " Restart required."
+        } else {
+            ""
+        };
+        let disabled = lock.map(|lock| lock.reason()).unwrap_or_default();
+        let detail = match &self.state.mode {
+            SettingsMode::PickingEnum { choices_idx, .. } => {
+                let (choice, total) = match &meta.kind {
+                    SettingKind::Enum { choices, .. } => {
+                        let list = effective_enum_choices(key, choices, &self.pager_snapshot);
+                        (
+                            list.get(*choices_idx)
+                                .map(|c| format!("{}. {}", c.display, c.description)),
+                            list.len(),
+                        )
+                    }
+                    SettingKind::DynamicEnum { source, .. } => {
+                        let list = dynamic_enum_choices(*source, &self.pager_snapshot);
+                        (
+                            list.get(*choices_idx)
+                                .map(|c| format!("{}. {}", c.display, c.description)),
+                            list.len(),
+                        )
+                    }
+                    _ => (None, 0),
+                };
+                format!(
+                    " Option {} of {total}. {} Enter saves.",
+                    choices_idx + 1,
+                    choice.unwrap_or_default()
+                )
+            }
+            SettingsMode::PickingGroup { child_idx, .. } => {
+                let children = group_children(self, key);
+                let child = children
+                    .get(*child_idx)
+                    .and_then(|key| self.registry.find(key));
+                format!(
+                    " {}. {} of {}. Enter toggles.",
+                    child.map(|meta| meta.label).unwrap_or_default(),
+                    child_idx + 1,
+                    children.len()
+                )
+            }
+            SettingsMode::EditingString { .. } | SettingsMode::EditingInt { .. } => format!(
+                " Editing {}. {} Enter saves.",
+                self.editing_buffer().unwrap_or_default(),
+                self.editing_validation_error().unwrap_or_default()
+            ),
+            SettingsMode::FilterFocused => format!(" Filter {}.", self.query()),
+            SettingsMode::Browse => " Up and Down choose. Enter changes the value.".into(),
+        };
+        let rows = self
+            .filtered_indices()
+            .iter()
+            .filter(|&&i| matches!(self.rows.get(i), Some(RowEntry::Setting { .. })));
+        let position = rows.clone().take_while(|&&i| i != self.selected).count() + 1;
+        format!(
+            "Settings. {}. {} of {}. {value}. {}{restart} {disabled}{detail} Escape goes back.",
+            meta.label,
+            position,
+            rows.count(),
+            meta.description
+        )
+    }
+
     pub fn mode(&self) -> SettingsModalMode {
         match &self.state.mode {
             SettingsMode::Browse => SettingsModalMode::Browse,

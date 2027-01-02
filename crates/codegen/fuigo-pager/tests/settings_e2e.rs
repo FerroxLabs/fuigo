@@ -5977,7 +5977,7 @@ fn screen_mode_picker_enter_dispatches_set_commit() {
     );
 }
 
-/// The choices catalog is EXACTLY {fullscreen, minimal} in order, the contract with `canonical_screen_mode` and the settings UI labels.
+/// The choices catalog is EXACTLY {fullscreen, minimal, reader} in order, the contract with `canonical_screen_mode` and the settings UI labels.
 #[test]
 fn screen_mode_choices_use_canonical_strings() {
     let reg = SettingsRegistry::defaults();
@@ -5988,8 +5988,8 @@ fn screen_mode_choices_use_canonical_strings() {
     };
     assert_eq!(
         canonicals,
-        vec!["fullscreen", "minimal"],
-        "screen_mode catalog must be exactly [fullscreen, minimal] in order — \
+        vec!["fullscreen", "minimal", "reader"],
+        "screen_mode catalog must be exactly [fullscreen, minimal, reader] in order — \
          changing it requires updating canonical_screen_mode and the chooser",
     );
     match &meta.kind {

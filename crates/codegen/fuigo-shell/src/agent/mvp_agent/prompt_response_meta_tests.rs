@@ -85,6 +85,7 @@ fn enriches_meta_with_camelcase_token_keys() {
     };
     let meta = build_prompt_response_meta(PromptResponseMetaArgs {
         last_turn_usage: Some(&usage),
+        last_attempt_usage: Some(&usage),
         ..args("sess-1", "prompt-1", 1_700, "grok-4.5")
     });
     // Bot's _META_TOKEN_KEY_MAP expects exactly these camelCase keys.
@@ -110,6 +111,7 @@ fn preserves_zero_token_values() {
     };
     let meta = build_prompt_response_meta(PromptResponseMetaArgs {
         last_turn_usage: Some(&usage),
+        last_attempt_usage: Some(&usage),
         ..args("s", "p", 110, "m")
     });
     assert_eq!(meta["cachedReadTokens"], 0);

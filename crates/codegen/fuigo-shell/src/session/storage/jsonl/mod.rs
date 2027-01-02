@@ -17,8 +17,7 @@ use std::path::{Path, PathBuf};
 
 const BTW_HISTORY_FILE: &str = "btw_history.jsonl";
 
-/// How long a rewrite of `rewind_points.jsonl` waits for its append lock before it gives up (`WouldBlock`).
-const REWRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const FILE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Test seam: a shorter wait when a test asks for one.
 #[cfg(test)]
@@ -36,7 +35,7 @@ fn rewrite_lock_wait() -> std::time::Duration {
     if let ms @ 1.. = REWRITE_LOCK_WAIT_OVERRIDE_MS.load(std::sync::atomic::Ordering::Relaxed) {
         return std::time::Duration::from_millis(ms);
     }
-    REWRITE_LOCK_WAIT
+    FILE_LOCK_WAIT
 }
 mod copy;
 
@@ -1015,22 +1014,40 @@ impl JsonlStorageAdapter {
                 return Ok(None);
             }
         };
+        let lock = lock.into();
+        match Self::take_lock_bounded(&lock, path, shared, deadline, || {
+            #[cfg(test)]
+            if !shared {
+                REWRITE_LOCK_CONTENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            false
+        }) {
+            Ok(()) => Ok(Some(HeldLock::new(lock))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(error),
+            Err(error) => {
+                tracing::debug!(%error, path = %lock_path.display(), "rewrite without a lock: it cannot be taken");
+                Ok(None)
+            }
+        }
+    }
+
+    fn take_lock_bounded(
+        lock: &fuigo_session_writer::SessionLock,
+        path: &Path,
+        shared: bool,
+        deadline: std::time::Instant,
+        stopped: impl Fn() -> bool,
+    ) -> io::Result<()> {
         loop {
-            // Append lock: shared, so it keeps every append (an exclusive taker) out for the whole rewrite and does not
-            // wait for readers, which hold it shared too. Rewrite lock: exclusive, so rewriters take turns.
             let taken = if shared {
-                fs2::FileExt::try_lock_shared(&lock)
+                lock.try_lock_shared()
             } else {
-                fs2::FileExt::try_lock_exclusive(&lock)
+                lock.try_lock_exclusive()
             };
             match taken {
-                Ok(()) => return Ok(Some(HeldLock::new(lock))),
+                Ok(()) => return Ok(()),
                 Err(error) if error.kind() == fs2::lock_contended_error().kind() => {
-                    #[cfg(test)]
-                    if !shared {
-                        REWRITE_LOCK_CONTENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    if std::time::Instant::now() >= deadline {
+                    if stopped() || std::time::Instant::now() >= deadline {
                         return Err(io::Error::new(
                             io::ErrorKind::WouldBlock,
                             format!(
@@ -1041,10 +1058,7 @@ impl JsonlStorageAdapter {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                Err(error) => {
-                    tracing::debug!(%error, path = %lock_path.display(), "rewrite without a lock: it cannot be taken");
-                    return Ok(None);
-                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -2160,20 +2174,29 @@ impl StorageAdapter for JsonlStorageAdapter {
     async fn update_usage(
         &self,
         info: &Info,
+        switch: Option<std::sync::Arc<crate::agent::credential_scrub::SwitchControl>>,
         update: Box<
             dyn FnOnce(
                     Option<crate::session::usage_file::SessionUsageFile>,
                 ) -> crate::session::usage_file::SessionUsageFile
                 + Send,
         >,
-    ) -> io::Result<crate::session::usage_file::SessionUsageFile> {
-        use fs2::FileExt;
+    ) -> io::Result<(
+        crate::session::usage_file::SessionUsageFile,
+        Option<io::Error>,
+    )> {
         let path = self.usage_file(info);
         let lock_path = path.with_file_name(format!("{}.lock", super::USAGE_FILE));
         let w = self.owner(info)?;
         tokio::task::spawn_blocking(move || {
             let lock = w.open_lock(w.rel_of(&lock_path)?)?;
-            lock.lock_exclusive()?;
+            // Even a preceding turn's write can hold the persistence queue ahead of a switch.
+            let deadline = std::time::Instant::now() + FILE_LOCK_WAIT;
+            Self::take_lock_bounded(&lock, &path, false, deadline, || {
+                switch
+                    .as_ref()
+                    .is_some_and(|control| control.check().is_err())
+            })?;
             let result = (|| {
                 let current = match std::fs::read(&path) {
                     Ok(data)
@@ -2200,8 +2223,12 @@ impl StorageAdapter for JsonlStorageAdapter {
                 }
                 let json = serde_json::to_vec_pretty(&updated)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                super::write_bytes_atomic_as(&w, &path, &json)?;
-                Ok(updated)
+                let warning = match super::write_bytes_atomic_reporting_as(&w, &path, &json) {
+                    Ok(()) => None,
+                    Err(super::AtomicWriteError::Replaced(error)) => Some(error),
+                    Err(super::AtomicWriteError::NotReplaced(error)) => return Err(error),
+                };
+                Ok((updated, warning))
             })();
             let _ = lock.unlock();
             result
@@ -3110,7 +3137,7 @@ pub(crate) fn strip_invalid_images(items: &mut [ConversationItem]) -> usize {
             }
             ConversationItem::ToolResult(t) => {
                 let before = t.images.len();
-                t.images.retain(|part| !invalid(part));
+                t.retain_images(|_, part| !invalid(part));
                 stripped += before - t.images.len();
             }
             _ => {}

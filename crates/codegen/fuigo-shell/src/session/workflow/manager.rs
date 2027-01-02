@@ -2202,7 +2202,15 @@ mod tests {
                     assert!(commands.try_recv().is_err());
                     assert!(rx.try_recv().is_err());
                     *prompt.lock().unwrap() = PromptSM::new(false);
+                    // A session that lost its own model keeps the run paused until a model is set.
+                    let parent = manager.lock().await.session_id.clone();
+                    crate::session::quiesce::hold_for_own_model(&parent);
                     user_turn_cleared_hold();
+                    for _ in 0..50 {
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(rx.try_recv().is_err(), "a run resumed on a stand-in");
+                    assert!(crate::session::quiesce::release_for_own_model(&parent));
                     let Some(SubagentEvent::Spawn(req)) =
                         tokio::time::timeout(workflow_test_deadline(), rx.recv())
                             .await
@@ -2231,6 +2239,7 @@ mod tests {
                     let Some(SessionCommand::PreModelSwitch {
                         switch,
                         responds_to,
+                        ..
                     }) = command
                     else {
                         panic!()

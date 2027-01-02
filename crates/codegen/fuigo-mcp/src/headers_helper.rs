@@ -30,8 +30,10 @@ pub enum HeadersHelperError {
     Spawn,
     #[error("headers_helper timed out after {0} s")]
     Timeout(u64),
-    #[error("headers_helper exited with a failure status")]
+    #[error("headers_helper failed")]
     Failed,
+    #[error("headers_helper exited with code {0}")]
+    Exit(i32),
     #[error("headers_helper printed more than 16 KiB")]
     TooLarge,
     #[error("headers_helper output is not one JSON object")]
@@ -159,7 +161,9 @@ pub(crate) async fn run_with_timeout(
         }
     };
     if !status.success() {
-        return Err(HeadersHelperError::Failed);
+        return Err(status
+            .code()
+            .map_or(HeadersHelperError::Failed, HeadersHelperError::Exit));
     }
     parse_headers(&buf)
 }

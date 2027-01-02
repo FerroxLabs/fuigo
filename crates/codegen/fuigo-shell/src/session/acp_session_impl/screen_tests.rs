@@ -78,7 +78,7 @@ fn pinned_tools_are_available_before_starting_anything() {
     let mut tools = Vec::new();
     screen.offer(&mut tools);
     let task = screen.task.try_lock().unwrap();
-    assert!(task.desktop.is_none() && task.web.is_none() && task.approval.is_none());
+    assert!(task.desktop.is_none() && task.web.is_none() && task.browser_approval.is_none());
     let web = !cfg!(all(windows, target_arch = "aarch64"));
     assert_eq!(tools.len(), if web { 29 } else { 2 });
     for name in [
@@ -198,14 +198,18 @@ async fn only_enabled_local_screen_calls_carry_the_stop_marker() {
         .await;
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 #[tokio::test]
-async fn ask_once_and_report_a_refusal_to_the_model() {
+async fn clean_browser_asks_once_and_its_refusal_leaves_desktop_available() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let (mut actor, rx) = fixture().await;
             let gateway = actor.notifications.gateway.clone();
             support::install_permission_manager(&mut actor, false, gateway);
-            let prepared = support::prepare_call(&actor, call("apps")).await.unwrap();
+            let prepared = support::prepare_call(&actor, call("agent_browser_open"))
+                .await
+                .unwrap();
+            let desktop = support::prepare_call(&actor, call("apps")).await.unwrap();
             let questions = answer_twice(rx);
             let screen = actor.local_screen().unwrap();
             for _ in 0..2 {
@@ -229,21 +233,25 @@ async fn ask_once_and_report_a_refusal_to_the_model() {
                 .err()
                 .unwrap();
             assert_eq!(error.to_string(), "No");
-            actor
-                .execute_tool_calls_batch(vec![call("apps")], &mut vec![], &mut None, None)
+            let reply = screen.call(&actor, &prepared).await;
+            assert!(reply.prompt_text.ends_with("No"));
+            screen
+                .task
+                .lock()
+                .await
+                .authorize(&actor, &desktop, "Provider")
                 .await
                 .unwrap();
-            assert!(
-                support::tool_result_text(&actor, "view")
-                    .await
-                    .ends_with("No")
-            );
+            let mut tools = Vec::new();
+            screen.offer(&mut tools);
+            assert!(tools.iter().any(|t| t.name == "apps"));
             assert_eq!(questions.get(), 2);
             assert!(screen.task.lock().await.desktop.is_none());
         })
         .await;
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 #[tokio::test]
 async fn turning_off_always_approve_during_download_requires_task_and_step_approval() {
     tokio::task::LocalSet::new()
@@ -251,7 +259,9 @@ async fn turning_off_always_approve_during_download_requires_task_and_step_appro
             let (mut actor, mut rx) = fixture().await;
             let gateway = actor.notifications.gateway.clone();
             support::install_permission_manager(&mut actor, true, gateway);
-            let prepared = support::prepare_call(&actor, call("apps")).await.unwrap();
+            let prepared = support::prepare_call(&actor, call("agent_browser_open"))
+                .await
+                .unwrap();
             let access = actor.screen_access(&prepared, "Provider").await.unwrap();
             assert!(access.mode.is_always_approve());
             let mut task = Task::default();
@@ -308,6 +318,102 @@ fn approved_access() -> Access<'static> {
         window: "",
         control: None,
     }
+}
+
+#[tokio::test]
+async fn foreground_no_lasts_for_the_task_even_after_switching_apps() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (mut actor, mut rx) = fixture().await;
+            let gateway = actor.notifications.gateway.clone();
+            support::install_permission_manager(&mut actor, false, gateway);
+            actor.set_client_mcp_seed(
+                vec![acp::McpServer::Stdio(acp::McpServerStdio::new(
+                    "computer", "fixture",
+                ))]
+                .into(),
+            );
+            actor
+                .notifications
+                .client_caps
+                .screen
+                .lock()
+                .host_owns_screen = Some(false);
+            let mut task = Task::default();
+            task.target.view = Some(3);
+            let access = approved_access();
+            let id = acp::ToolCallId::new("view");
+            let reject = async {
+                while let Some(message) = rx.recv().await {
+                    if let fuigo_acp_lib::AcpClientMessage::RequestPermission(card) = message {
+                        let title = card.request.tool_call.fields.title.as_deref().unwrap();
+                        assert!(title.starts_with(
+                            "Let Fuigo bring Notes to the front and use your pointer and keyboard?"
+                        ));
+                        assert!(title.contains("the rest of the task in every app you allow"));
+                        assert!(title.contains("What you type can mix with its input"));
+                        assert!(
+                            title.contains("Fuigo can touch and show what lies over the window")
+                        );
+                        answer_card(card, "reject-once");
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (answer, ()) =
+                    tokio::join!(task.lend_front(&actor, &id, &access, "Notes"), reject);
+                assert_eq!(answer.unwrap_err().to_string(), "Stay behind or stop.");
+                let mut click = json!({"view":3,"actions":[{"click":1}]});
+                let error = task.target.prepare_input(&mut click).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "No actions sent. Observe with {} before acting."
+                );
+                assert_eq!(
+                    task.lend_front(&actor, &id, &access, "Draw")
+                        .await
+                        .unwrap_err()
+                        .to_string(),
+                    "Stay behind or stop."
+                );
+            })
+            .await
+            .unwrap();
+        })
+        .await;
+}
+
+#[test]
+fn a_menu_anywhere_in_a_batch_needs_the_front() {
+    let batch = |last: Value| json!({"view":1,"actions":[{"click":{"row":30}}, last]});
+    assert!(opens_menu(&batch(json!({"menu":["File","Duplicate"]}))));
+    assert!(opens_menu(&batch(json!({"right_click":{"row":30}}))));
+    assert!(!opens_menu(&batch(
+        json!({"set":{"row":30,"value":"menu"}})
+    )));
+    assert!(!opens_menu(&json!({})));
+}
+
+#[tokio::test]
+async fn always_approve_lends_the_front_without_a_card() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (actor, _rx) = fixture().await;
+            let mut task = Task::default();
+            let mut access = approved_access();
+            access.mode = PermissionMode::AlwaysApprove;
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                task.lend_front(&actor, &acp::ToolCallId::new("view"), &access, "Notes"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(task.front_allowed(&access));
+            assert!(!task.front_allowed(&approved_access()));
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -492,7 +598,7 @@ async fn browser_card_uses_the_current_site_or_unknown_page() {
                 support::install_permission_manager(&mut actor, false, gateway);
                 let screen = actor.local_screen().unwrap();
                 let _dir = fixture_browser(screen, mode).await;
-                screen.task.lock().await.approval = Some(Some(true));
+                screen.task.lock().await.browser_approval = Some(Some(true));
                 let mut open = call("agent_browser_open");
                 open.function.arguments =
                     json!({"url":"https://old.example","consequence":"none"}).to_string();
@@ -530,7 +636,7 @@ async fn timed_out_browser_is_released_before_the_next_call() {
         .run_until(async {
             let (actor, mut rx) = fixture().await;
             let screen = actor.local_screen().unwrap();
-            screen.task.lock().await.approval = Some(Some(true));
+            screen.task.lock().await.browser_approval = Some(Some(true));
             let dir = fixture_browser(screen, "timeout").await;
             let prepared = support::prepare_call(&actor, call("agent_browser_open"))
                 .await
@@ -608,7 +714,9 @@ async fn first_open_after_browser_exit_enters_startup() {
 async fn forced_browser_exit_does_not_block_the_desktop() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let (actor, _rx) = fixture().await;
+            let (mut actor, _rx) = fixture().await;
+            let gateway = actor.notifications.gateway.clone();
+            support::install_permission_manager(&mut actor, true, gateway);
             let screen = actor.local_screen().unwrap();
             let web = fixture_browser(screen, "stuck").await;
             let dir = desktop_fixture();
@@ -617,7 +725,7 @@ async fn forced_browser_exit_does_not_block_the_desktop() {
                 .await
                 .unwrap();
             screen.task.lock().await.desktop = Some(session);
-            screen.task.lock().await.approval = Some(Some(true));
+            screen.task.lock().await.browser_approval = Some(Some(true));
             let open = support::prepare_call(&actor, call("agent_browser_open"))
                 .await
                 .unwrap();
@@ -681,7 +789,7 @@ async fn declining_continuation_closes_the_browser_and_continues_chat() {
                     .await
                     .ends_with("No")
             );
-            assert_eq!(screen.task.lock().await.approval, Some(Some(false)));
+            assert_eq!(screen.task.lock().await.continuation, Some(Some(false)));
         })
         .await;
 }
@@ -702,7 +810,7 @@ async fn steer_during_sampling_stops_the_next_screen_call() {
         .run_until(async {
             let (actor, _rx) = fixture().await;
             let screen = actor.local_screen().unwrap();
-            screen.task.lock().await.approval = Some(Some(true));
+            screen.task.lock().await.browser_approval = Some(Some(true));
             let prepared = support::prepare_call(&actor, call("computer"))
                 .await
                 .unwrap();
@@ -773,7 +881,7 @@ async fn correction_dismisses_continue_without_recording_an_answer() {
             assert!(actor.pending_interactions.lock().unwrap().is_empty());
             answer_card(late, "allow-once");
             let task = screen.task.lock().await;
-            assert_eq!(task.approval, None);
+            assert_eq!(task.continuation, None);
             assert_eq!(task.turns, 120);
             assert!(task.desktop.is_none());
             drop(task);
@@ -820,7 +928,7 @@ async fn correcting_the_window_question_keeps_the_continue_answer() {
             assert_eq!(answer.unwrap_err().to_string(), "No answer");
             answer_card(card, "allow-once");
             assert_eq!(task.turns, 121);
-            assert_eq!(task.approval, Some(Some(true)));
+            assert_eq!(task.continuation, Some(Some(true)));
             assert!(task.recheck);
             assert_eq!(task.target.window_id, Some(7));
         })
@@ -837,7 +945,7 @@ async fn browser_correction_before_approval_preserves_the_page() {
             support::install_permission_manager(&mut actor, false, gateway);
             let screen = actor.local_screen().unwrap();
             let dir = fixture_browser(screen, "draft").await;
-            screen.task.lock().await.approval = Some(Some(true));
+            screen.task.lock().await.browser_approval = Some(Some(true));
             let mut send = call("agent_browser_press");
             send.function.arguments = json!({"key":"Enter","consequence":"Send"}).to_string();
             let correct = async {
@@ -881,7 +989,7 @@ async fn correction_during_site_lookup_keeps_the_unsent_draft() {
             support::install_permission_manager(&mut actor, false, gateway);
             let screen = actor.local_screen().unwrap();
             let dir = fixture_browser(screen, "draft").await;
-            screen.task.lock().await.approval = Some(Some(true));
+            screen.task.lock().await.browser_approval = Some(Some(true));
             let mut fill = call("agent_browser_fill");
             fill.function.arguments =
                 json!({"selector":"input","text":"unsaved","consequence":"none"}).to_string();
@@ -934,7 +1042,7 @@ async fn rejecting_send_with_text_skips_the_remaining_calls() {
             support::install_permission_manager(&mut actor, false, gateway);
             let screen = actor.local_screen().unwrap();
             let dir = fixture_browser(screen, "draft").await;
-            screen.task.lock().await.approval = Some(Some(true));
+            screen.task.lock().await.browser_approval = Some(Some(true));
             let mut send = call("agent_browser_press");
             send.function.arguments = json!({"key":"Enter","consequence":"Send"}).to_string();
             let mut fill = call("agent_browser_fill");
@@ -989,7 +1097,7 @@ async fn correction_during_sampling_skips_the_reply_until_the_words_are_submitte
         .run_until(async {
             let (actor, _rx) = fixture().await;
             let screen = actor.local_screen().unwrap();
-            screen.task.lock().await.approval = Some(Some(true));
+            screen.task.lock().await.browser_approval = Some(Some(true));
             actor.buffer_interjection(PendingInterjection {
                 text: "use the other window".into(),
                 ..Default::default()
@@ -1073,7 +1181,7 @@ async fn busy_window_stops_the_turn_until_new_input() {
             let (tx, mut commands) = mpsc::unbounded_channel();
             actor.screen.as_mut().unwrap().commands = Some(tx.downgrade());
             let screen = actor.local_screen().unwrap();
-            screen.task.lock().await.approval = Some(Some(true));
+            screen.task.lock().await.browser_approval = Some(Some(true));
             let reply = desktop::Reply {
                 paused: true,
                 result: json!({"isError":true,"content":[]}),
@@ -1089,7 +1197,7 @@ async fn busy_window_stops_the_turn_until_new_input() {
                 crate::session::CancelKind::StopGesture
             );
             actor.finish_screen(true).await;
-            assert!(screen.task.lock().await.approval.is_none());
+            assert!(screen.task.lock().await.browser_approval.is_none());
             screen.begin_turn();
             assert!(actor.local_screen().is_some());
         })
@@ -1131,8 +1239,6 @@ for line in sys.stdin:
         if msg['params']['name'] == 'list_apps':
             result = {'content':[],'structuredContent':{'apps':[{'pid':42,'name':'Notes'}]}}
             print(json.dumps(dict(jsonrpc='2.0', id=msg['id'], result=result)), flush=True)
-            if Path('exit').exists():
-                break
             continue
         calls.append((msg['params']['name'],args))
         if Path('pending').exists():
@@ -1154,6 +1260,8 @@ for line in sys.stdin:
         Path('closed').touch()
         result = {'stopped':not Path('uncertain').exists()}
     print(json.dumps(dict(jsonrpc='2.0', id=msg['id'], result=result)), flush=True)
+    if calls and Path('exit').exists():
+        break
 "#,
     )
     .unwrap();
@@ -1212,12 +1320,14 @@ async fn first_call_after_desktop_exit_enters_startup() {
             let session = Session::start(&dir.path().join("driver"), dir.path(), true)
                 .await
                 .unwrap();
+            let mut access = approved_access();
+            access.mode = PermissionMode::AlwaysApprove;
             session
                 .desktop()
                 .call(
                     "apps",
                     json!({"select":42,"consequence":"none"}),
-                    &mut approved_access(),
+                    &mut access,
                     async |_| None,
                     Pictures::Automatic,
                 )
@@ -1246,7 +1356,9 @@ async fn first_call_after_desktop_exit_enters_startup() {
 async fn actions_planned_before_the_first_view_wait_for_the_next_reply() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let (actor, _rx) = fixture().await;
+            let (mut actor, _rx) = fixture().await;
+            let gateway = actor.notifications.gateway.clone();
+            support::install_permission_manager(&mut actor, true, gateway);
             let screen = actor.local_screen().unwrap();
             let dir = desktop_fixture();
             std::fs::write(dir.path().join("idle"), "").unwrap();
@@ -1255,7 +1367,6 @@ async fn actions_planned_before_the_first_view_wait_for_the_next_reply() {
                 .unwrap();
             {
                 let mut task = screen.task.lock().await;
-                task.approval = Some(Some(true));
                 task.desktop = Some(session);
             }
             let run = async |name: &str, args: Value| {
@@ -1437,14 +1548,10 @@ async fn reselect_only_selects_pid_and_observes() {
         .await
         .unwrap();
     let mut target = Target::default();
+    let mut access = approved_access();
+    access.mode = PermissionMode::AlwaysApprove;
     target
-        .reselect(
-            session.desktop(),
-            42,
-            &approved_access(),
-            true,
-            Pictures::Automatic,
-        )
+        .reselect(session.desktop(), 42, &access, true, Pictures::Automatic)
         .await
         .unwrap();
     assert_eq!(target.pid, Some(42));
@@ -1546,36 +1653,44 @@ async fn host_screen_ownership_gates_spawn_and_resident_dispatch() {
                 &toml::from_str("toolset.screen = true").unwrap(),
             )
             .unwrap();
-            let hints = crate::session::StartupHints {
-                host_owns_screen: true,
-                ..Default::default()
-            };
             let (mut actor, _rx) = fixture().await;
+            let caps = actor.notifications.client_caps.clone();
+            caps.screen.lock().leader = true;
             actor.screen = Screen::configured(
-                &actor.notifications.client_caps,
+                &caps,
                 ClientType::Generic,
                 None,
-                &hints,
+                &Default::default(),
                 &config.toolset,
             );
-            assert!(actor.local_screen().is_none());
-            actor.finish_screen(true).await;
-            actor.screen.as_ref().unwrap().begin_turn();
-            assert!(actor.local_screen().is_none());
-            actor
-                .notifications
-                .client_caps
-                .host_owns_screen
-                .store(false, std::sync::atomic::Ordering::Release);
             let mut tools = Vec::new();
             actor.local_screen().unwrap().offer(&mut tools);
             assert!(tools.iter().any(|t| t.name == "computer"));
-            actor
-                .notifications
-                .client_caps
-                .host_owns_screen
-                .store(true, std::sync::atomic::Ordering::Release);
+            caps.screen.lock().host_owns_screen = Some(true);
             assert!(actor.local_screen().is_none());
+            assert!(
+                actor
+                    .screen_question(
+                        &acp::ToolCallId::new("view"),
+                        &mut Photos::default(),
+                        "Use Notes for this task?".into()
+                    )
+                    .await
+                    .is_err()
+            );
+            actor.finish_screen(true).await;
+            actor.screen.as_ref().unwrap().begin_turn();
+            assert!(actor.local_screen().is_none());
+            actor.set_client_mcp_seed(
+                vec![acp::McpServer::Stdio(acp::McpServerStdio::new(
+                    "computer", "fixture",
+                ))]
+                .into(),
+            );
+            caps.screen.lock().host_owns_screen = None;
+            assert!(actor.local_screen().is_none());
+            caps.screen.lock().host_owns_screen = Some(false);
+            assert!(actor.local_screen().is_some());
         })
         .await;
 }
@@ -1725,7 +1840,7 @@ async fn resized_view_maps_input_back_to_the_driver() {
                 {"scroll":["80","25","down",3]},{"double_click":[10,20]}
             ]});
             let task = screen.task.lock().await;
-            task.target.driver_points(&mut args).unwrap();
+            task.target.prepare_input(&mut args).unwrap();
             let steps = &args["actions"];
             assert_eq!(steps[0]["click"]["point"], json!([2000, 500]));
             assert_eq!(steps[1]["drag"], json!([40, 60, 80, 100]));
@@ -1739,7 +1854,7 @@ async fn resized_view_maps_input_back_to_the_driver() {
             assert_eq!(steps[6]["scroll"], json!([160, 50, "down", 3]));
             assert_eq!(steps[7]["double_click"], json!([20, 40]));
             let mut outside = json!({"view":3,"actions":[{"click":{"point":[2000,0]}}]});
-            assert!(task.target.driver_points(&mut outside).is_err());
+            assert!(task.target.prepare_input(&mut outside).is_err());
         })
         .await;
 }
@@ -1783,26 +1898,16 @@ for line in sys.stdin:
         window_id: Some(8),
         ..Default::default()
     };
+    let mut access = approved_access();
+    access.mode = PermissionMode::AlwaysApprove;
     target
-        .reselect(
-            session.desktop(),
-            42,
-            &approved_access(),
-            true,
-            Pictures::Automatic,
-        )
+        .reselect(session.desktop(), 42, &access, true, Pictures::Automatic)
         .await
         .unwrap();
     assert_eq!(target.window_id, Some(8));
     // With `computer` switched off, only the selection comes back.
     let reply = target
-        .reselect(
-            session.desktop(),
-            42,
-            &approved_access(),
-            false,
-            Pictures::Automatic,
-        )
+        .reselect(session.desktop(), 42, &access, false, Pictures::Automatic)
         .await
         .unwrap();
     assert_eq!((target.pid, target.window_id), (Some(42), None));
@@ -1827,7 +1932,7 @@ async fn hung_browser_call_expires_without_manual_stop() {
         .run_until(async {
             let (actor, _rx) = fixture().await;
             let screen = actor.local_screen().unwrap();
-            screen.task.lock().await.approval = Some(Some(true));
+            screen.task.lock().await.browser_approval = Some(Some(true));
             let dir = fixture_browser(screen, "hanging").await;
             let mut open = call("agent_browser_open");
             open.function.arguments = json!({"consequence":"none","timeoutMs":200}).to_string();
@@ -1852,7 +1957,7 @@ async fn stalled_site_lookup_ends_before_the_approval_prompt() {
             let gateway = actor.notifications.gateway.clone();
             support::install_permission_manager(&mut actor, false, gateway);
             let screen = actor.local_screen().unwrap();
-            screen.task.lock().await.approval = Some(Some(true));
+            screen.task.lock().await.browser_approval = Some(Some(true));
             let dir = fixture_browser(screen, "hanging").await;
             let mut send = call("agent_browser_press");
             send.function.arguments =

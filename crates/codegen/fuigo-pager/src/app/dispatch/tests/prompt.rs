@@ -1420,13 +1420,16 @@ fn turn_end_drains_next_queued_prompt() {
     // Model the leader's running=second broadcast arriving before first's PromptResponse: stash the adoption (FIFO handoff race)
     app.pending_running_adoptions.insert(
         id,
-        crate::app::acp_handler::PendingRunningAdoption {
+        [crate::app::acp_handler::PendingRunningAdoption {
             prompt_id: pid_second.clone(),
             text: Some("second".into()),
             combined_texts: None,
             kind: "prompt".to_string(),
             turn_ended: false,
-        },
+            terminal: None,
+            scope: None,
+        }]
+        .into(),
     );
 
     // The turn ends: PromptResponse runs `finish_turn`, clearing current_prompt_id, then the stashed adoption is applied (turn-start shim)
@@ -1470,13 +1473,16 @@ fn prompt_response_fifo_handoff_paints_multi_bubble_combined() {
 
     app.pending_running_adoptions.insert(
         id,
-        crate::app::acp_handler::PendingRunningAdoption {
+        [crate::app::acp_handler::PendingRunningAdoption {
             prompt_id: "p-combo".into(),
             text: Some("alpha\n\nbeta".into()),
             combined_texts: Some(vec!["alpha".into(), "beta".into()]),
             kind: "prompt".into(),
             turn_ended: false,
-        },
+            terminal: None,
+            scope: None,
+        }]
+        .into(),
     );
     dispatch(
         Action::TaskComplete(TaskResult::PromptResponse {
@@ -2400,13 +2406,16 @@ fn turn_complete_notification_suppressed_when_queue_non_empty() {
     // Model the leader's running=second broadcast arriving before first's PromptResponse (a stashed adoption: the next turn is about to start)
     app.pending_running_adoptions.insert(
         id,
-        crate::app::acp_handler::PendingRunningAdoption {
+        [crate::app::acp_handler::PendingRunningAdoption {
             prompt_id: pid_second,
             text: Some("second".into()),
             combined_texts: None,
             kind: "prompt".to_string(),
             turn_ended: false,
-        },
+            terminal: None,
+            scope: None,
+        }]
+        .into(),
     );
 
     // First turn completes; a server prompt is about to start (pending adoption), so the TurnComplete notification must be suppressed
@@ -5630,7 +5639,10 @@ fn queue_interject_shared_arms_expectation_while_running() {
         Some("srv-row-1"),
         "server-row send-now must arm the cancel expectation"
     );
-    assert!(app.agents[&id].is_self_originated_prompt("srv-row-1"));
+    assert!(
+        !app.agents[&id].is_self_originated_prompt("srv-row-1"),
+        "a row queued by another window gets no reply here; its turn ends from the broadcast"
+    );
 }
 
 /// During an active goal the shell promotes a send-now WITHOUT cancelling.
@@ -5752,71 +5764,95 @@ fn goal_send_now_painted_block_survives_removed_from_queue_response() {
     );
 }
 
-/// A `queue/changed` broadcast that no longer lists a CONFIRMED active-goal Send Now row must NOT retire its painted block.
-/// The shell converted it into an interjection and dropped the queue row; the block waits for the interjection notification's claim.
 #[test]
-fn goal_send_now_painted_block_survives_queue_changed_removal() {
+fn goal_send_now_claims_the_painted_row_from_another_window() {
+    use crate::app::app_view::InputOutcome;
     use fuigo_acp_lib::AcpClientMessage;
+
+    let notify = |app: &mut AppView, method: &'static str, params: serde_json::Value| {
+        let (response_tx, _rx) = tokio::sync::oneshot::channel();
+        crate::app::acp_handler::handle(
+            AcpClientMessage::ExtNotification(fuigo_acp_lib::AcpArgs {
+                request: acp::ExtNotification::new(
+                    method,
+                    Arc::from(serde_json::value::to_raw_value(&params).unwrap()),
+                ),
+                response_tx,
+            }),
+            app,
+        );
+    };
 
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     dispatch(Action::SendPrompt("first".into()), &mut app);
-    let running_prompt_id = app.agents[&id].session.current_prompt_id.clone();
-    {
-        let agent = app.agents.get_mut(&id).unwrap();
-        agent.front_message_committed = true;
-        agent.goal_state = Some(crate::app::agent::GoalDisplayState::test_stub());
-    }
+    let agent = &mut app.agents[&id];
+    agent.front_message_committed = true;
+    agent.goal_state = Some(crate::app::agent::GoalDisplayState::test_stub());
+    let running_prompt_id = agent.session.current_prompt_id.clone();
+    let peer_row = "peer-row";
+    let text = "goal steer";
 
-    let effects = dispatch(
-        Action::SendPromptNow {
-            text: "goal steer".into(),
-            images: vec![],
-            chip_elements: Vec::new(),
-            image_notice: None,
-        },
+    notify(
         &mut app,
-    );
-    let painted_pid = match effects.as_slice() {
-        [Effect::SendPromptNow { prompt_id, .. }] => prompt_id.clone(),
-        other => panic!("goal send-now takes the immediate server send, got {other:?}"),
-    };
-    let block_entry = app.agents[&id].send_now_painted_blocks[&painted_pid].0;
-    // Model the row as CONFIRMED shell-side (optimistic echo already cleared)
-    // The race: a confirmed row disappears from a later broadcast when the Send Now is merged as an interjection
-    app.agents
-        .get_mut(&id)
-        .unwrap()
-        .optimistic_queue_ids
-        .remove(&painted_pid);
-    assert!(app.agents[&id].is_send_now_awaiting_interjection_claim(&painted_pid));
-
-    // A broadcast that no longer lists the row, still naming the running goal turn (so no adoption side-effects fire)
-    let params = serde_json::json!({
-        "sessionId": "test-session",
-        "entries": [],
-        "runningPromptId": running_prompt_id,
-    });
-    let (response_tx, _rx) = tokio::sync::oneshot::channel();
-    crate::app::acp_handler::handle(
-        AcpClientMessage::ExtNotification(fuigo_acp_lib::AcpArgs {
-            request: acp::ExtNotification::new(
-                "fuigo/queue/changed",
-                std::sync::Arc::from(serde_json::value::to_raw_value(&params).unwrap()),
-            ),
-            response_tx,
+        "fuigo/queue/changed",
+        serde_json::json!({
+            "sessionId": "test-session",
+            "entries": [{ "id": peer_row, "version": 1, "owner": "peer-window",
+                          "kind": "prompt", "text": text, "position": 0 }],
+            "runningPromptId": running_prompt_id,
         }),
+    );
+    let agent = &mut app.agents[&id];
+    assert!(!agent.is_self_originated_prompt(peer_row));
+    agent.sync_queue_pane();
+    let row = agent.queue.entry_ids()[0];
+    let InputOutcome::Action(action) = agent.force_interject_queue_row(row) else {
+        panic!("the shared row must be sendable");
+    };
+    assert!(matches!(
+        dispatch(action, &mut app).as_slice(),
+        [Effect::QueueInterject { id, expected_version: 1, new_text: None, .. }]
+            if id.as_str() == peer_row
+    ));
+    let entry_id = app.agents[&id].send_now_painted_blocks[peer_row].0;
+
+    // The row can disappear before its interjection notification arrives.
+    notify(
         &mut app,
+        "fuigo/queue/changed",
+        serde_json::json!({
+            "sessionId": "test-session",
+            "entries": [],
+            "runningPromptId": running_prompt_id,
+        }),
+    );
+    assert!(app.agents[&id].scrollback.index_of_id(entry_id).is_some());
+    notify(
+        &mut app,
+        "fuigo/session/interjection",
+        serde_json::json!({
+            "sessionId": "test-session",
+            "text": text,
+            "interjectionId": peer_row,
+        }),
     );
 
     let agent = &app.agents[&id];
+    assert!(!agent.send_now_painted_blocks.contains_key(peer_row));
+    let mut bubbles = agent
+        .scrollback
+        .entries_in_range(0..agent.scrollback.len())
+        .into_iter()
+        .filter(
+            |entry| matches!(&entry.block, RenderBlock::UserPrompt(block) if block.text == text),
+        );
+    let bubble = bubbles.next().expect("the peer message must stay visible");
+    assert_eq!(bubble.id, entry_id);
+    assert!(matches!(&bubble.block, RenderBlock::UserPrompt(block) if block.is_interjection));
     assert!(
-        agent.send_now_painted_blocks.contains_key(&painted_pid),
-        "the confirmed goal Send Now block must survive the row's removal",
-    );
-    assert!(
-        agent.scrollback.index_of_id(block_entry).is_some(),
-        "the block must stay in place for handle_interjection to claim",
+        bubbles.next().is_none(),
+        "the interjection must reuse the painted message"
     );
 }
 

@@ -271,7 +271,7 @@ impl PermissionViewState {
 
     /// The whole text of the option at `idx`, and whether part of it is a scope that a rule is saved for. In the pattern
     /// editor the always-allow row stands for the pattern being edited.
-    fn row_text(&self, idx: usize, pattern: Option<&str>) -> Option<(String, bool)> {
+    pub(crate) fn row_text(&self, idx: usize, pattern: Option<&str>) -> Option<(String, bool)> {
         let option = self.options.get(idx)?;
         if let Some(pattern) = pattern
             && self.focus == PermissionFocus::PatternEdit

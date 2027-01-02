@@ -1675,6 +1675,7 @@ async fn set_session_model_invalidates_byok_memo_for_same_model_id() {
                     85.into(),
                     Default::default(),
                     None,
+                    None,
                 )
                 .await;
 
@@ -1789,6 +1790,7 @@ async fn switch_to_first_party_model_drops_minted_provider_token() {
                     true,
                     85.into(),
                     Default::default(),
+                    None,
                     None,
                 )
                 .await;

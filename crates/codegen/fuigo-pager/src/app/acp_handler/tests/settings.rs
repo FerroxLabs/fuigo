@@ -904,13 +904,15 @@
             app.speaker.enable_for_test(std::sync::Arc::new(crate::voice::speak::SilentPlayer));
             app.pending_running_adoptions.insert(
                 id,
-                crate::app::acp_handler::PendingRunningAdoption {
+                [crate::app::acp_handler::PendingRunningAdoption {
                     prompt_id: "next".into(),
                     text: Some("queued voice prompt".into()),
                     combined_texts: None,
                     kind: "prompt".into(),
                     turn_ended: false,
-                },
+                    terminal: None,
+                    scope: None,
+                }].into(),
             );
             // The queued voice prompt was sent by this client.
             app.agents.get_mut(&id).unwrap().note_self_originated_prompt("next");
@@ -984,13 +986,15 @@
             let adopt = |app: &mut AppView| {
                 app.pending_running_adoptions.insert(
                     id,
-                    crate::app::acp_handler::PendingRunningAdoption {
+                    [crate::app::acp_handler::PendingRunningAdoption {
                         prompt_id: "next".into(),
                         text: Some("queued voice prompt".into()),
                         combined_texts: None,
                         kind: "prompt".into(),
                         turn_ended: false,
-                    },
+                        terminal: None,
+                        scope: None,
+                    }].into(),
                 );
             };
             app.agents.get_mut(&id).unwrap().note_self_originated_prompt("next");

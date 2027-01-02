@@ -106,6 +106,10 @@ impl EscStep {
 }
 
 impl AgentView {
+    pub(in crate::app) fn decision_ready(&self) -> bool {
+        self.reader_decision != Some(false)
+    }
+
     /// The card that is drawn, focused or parked.
     /// Permission first: a permission request interrupts whatever else is waiting.
     pub(crate) fn blocking_card(&self) -> Option<BlockingCard> {
@@ -170,24 +174,42 @@ impl AgentView {
             return None;
         }
         match self.key_owner_when_parked(false) {
-            KeyOwner::Card(BlockingCard::Permission) => self
-                .permission_queue
-                .front()
-                .map(|p| CardId::Permission(p.id)),
-            KeyOwner::Card(BlockingCard::CancelTurn) => Some(CardId::CancelTurn),
-            KeyOwner::Card(BlockingCard::Question) => self
-                .question_view
-                .as_ref()
-                .map(|q| CardId::Question(q.tool_call_id.clone(), q.opened_at)),
-            KeyOwner::Card(BlockingCard::McpElicitation) => self
-                .elicitation_view
-                .as_ref()
-                .map(|e| CardId::McpElicitation(e.tool_call_id.clone())),
+            KeyOwner::Card(card) => self.blocking_card_id(card),
+            KeyOwner::PlanApproval | KeyOwner::LineViewer
+                if self.prompt.slash_controller.screen_mode().is_reader() =>
+            {
+                self.plan_approval_view
+                    .as_ref()
+                    .map(|p| CardId::Plan(p.tool_call_id.clone()))
+            }
             KeyOwner::PlanApproval => self
                 .plan_approval_view
                 .as_ref()
                 .map(|p| CardId::Plan(p.tool_call_id.clone())),
             _ => None,
+        }
+    }
+
+    pub(in crate::app) fn pending_reader_card(&self) -> Option<CardId> {
+        self.blocking_card()
+            .and_then(|card| self.blocking_card_id(card))
+    }
+
+    fn blocking_card_id(&self, card: BlockingCard) -> Option<CardId> {
+        match card {
+            BlockingCard::Permission => self
+                .permission_queue
+                .front()
+                .map(|p| CardId::Permission(p.id)),
+            BlockingCard::CancelTurn => Some(CardId::CancelTurn),
+            BlockingCard::Question => self
+                .question_view
+                .as_ref()
+                .map(|q| CardId::Question(q.tool_call_id.clone(), q.opened_at)),
+            BlockingCard::McpElicitation => self
+                .elicitation_view
+                .as_ref()
+                .map(|e| CardId::McpElicitation(e.tool_call_id.clone())),
         }
     }
 

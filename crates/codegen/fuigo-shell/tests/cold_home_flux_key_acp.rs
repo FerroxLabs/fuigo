@@ -949,7 +949,7 @@ async fn a_default_the_login_is_not_offered_is_announced() {
 
 /// H2: a session saved on a model only the list knows, loaded by a cold start: it is pending until the list names it, and
 /// the next prompt runs on it. With a custom models address (empty catalog), and with the ordinary one (bundled catalog).
-/// When the list fails the session goes on with the notice, and the saved model stays saved.
+/// When the list fails the prompt is refused, no other model is asked, and the saved model stays saved.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_load_runs_the_saved_model() {
     let cases = [
@@ -978,16 +978,17 @@ async fn a_cold_load_runs_the_saved_model() {
         next.never_current(LISTED);
         next.release(status);
         let reply = next.reply(&prompt).await;
-        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
         if status == 200 {
+            assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
             next.only_on(LISTED, "AFTER-THE-LOAD");
             assert_eq!(next.frames(&["model_auto_switched"]), Vec::<usize>::new());
             assert_eq!(next.model(&sid).await, LISTED);
             return;
         }
-        next.only_on(AUTO, "AFTER-THE-LOAD");
-        let notice = next.one_notice(&sid, LISTED, &prompt);
-        assert!(notice.contains("could not be loaded"), "{notice}");
+        assert_eq!(reply["error"]["data"]["reason"], "list_failed", "{reply}");
+        assert_eq!(next.turns_with("AFTER-THE-LOAD"), Vec::<String>::new());
+        let notices = next.frames(&["model_auto_switched", "could not be loaded", &sid]);
+        assert_eq!(notices.len(), 1, "one notice");
         let mut last = next.forget_list_and_restart(remove).await;
         assert_eq!(last.load(&sid).await.1, LISTED, "still the saved model");
         last.release(200);
@@ -1000,7 +1001,7 @@ async fn a_cold_load_runs_the_saved_model() {
 }
 
 /// A start whose model no list could name runs the fallback, and the session keeps the model it was asked for: the
-/// next process, with the list, runs it. With a list that does not come, and with remote fetch off meanwhile.
+/// next process, with the list, runs it. Loaded with remote fetch off meanwhile, it asks no other model.
 #[tokio::test(flavor = "current_thread")]
 async fn a_fallback_is_never_saved() {
     let cases = [false, true];
@@ -1021,8 +1022,16 @@ async fn a_fallback_is_never_saved() {
         let before = std::fs::read_to_string(&config).unwrap_or_default();
         let prompt = cold.prompt_with(&sid, "ON-THE-FALLBACK").await;
         let reply = cold.reply(&prompt).await;
-        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
-        cold.only_on(AUTO, "ON-THE-FALLBACK");
+        if off {
+            assert_eq!(
+                reply["error"]["data"]["code"], "model_unavailable",
+                "{reply}"
+            );
+            assert_eq!(cold.turns_with("ON-THE-FALLBACK"), Vec::<String>::new());
+        } else {
+            assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+            cold.only_on(AUTO, "ON-THE-FALLBACK");
+        }
         // The effort is saved, the model that stands in is not.
         let effort = json!({ "sessionId": sid, "configId": "reasoning_effort", "value": "high" });
         let effort = cold.call("session/set_config_option", effort).await;
@@ -1034,10 +1043,16 @@ async fn a_fallback_is_never_saved() {
                 .turns_with("WITH-AN-EFFORT")
                 .contains(&LISTED.to_owned())
         );
+        // Saved in the background; a refused prompt does not wait for it.
+        cold.until(&sid, "the effort is saved", |cold| {
+            cold.summary(&sid)["reasoning_effort"] == "high"
+        })
+        .await;
         let summary = cold.summary(&sid);
         assert_eq!(summary["current_model_id"], LISTED, "{summary}");
-        assert_eq!(summary["reasoning_effort"], "high", "{summary}");
-        cold.one_notice(&sid, LISTED, &prompt);
+        if !off {
+            cold.one_notice(&sid, LISTED, &prompt);
+        }
         assert_eq!(std::fs::read_to_string(&config).unwrap_or_default(), before);
 
         #[allow(clippy::disallowed_methods, reason = "test-owned home")]

@@ -68,7 +68,7 @@ impl SlashCommand for ScreenModeSwitchCommand {
     }
 
     fn run(&self, ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
-        if ctx.session_id.is_none() {
+        if ctx.session_id.is_none() && !ctx.screen_mode.is_reader() {
             return CommandResult::Error(format!(
                 "No active session to reopen in {} mode",
                 self.target_label(),

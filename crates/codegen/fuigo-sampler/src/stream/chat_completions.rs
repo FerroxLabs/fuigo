@@ -60,6 +60,7 @@ pub fn stream_chat_completions<'a>(
         let mut usage_is_interim = false;
         let mut cost_usd_ticks: Option<i64> = None;
         let mut finish_reason: Option<StopReason> = None;
+        let mut raw_stop_reason = None;
 
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
@@ -125,7 +126,6 @@ pub fn stream_chat_completions<'a>(
                     (prev, None) => prev,
                 };
                 let tokens = TokenUsage::from(u);
-                crate::request_accounting::observe_usage(&model, &tokens, cost_usd_ticks);
                 usage = Some(tokens);
                 usage_is_interim = false;
                 yield SamplingEvent::AttemptAccounting {
@@ -134,6 +134,7 @@ pub fn stream_chat_completions<'a>(
                         usage: usage.clone(),
                         cost_usd_ticks,
                         unknown_liability: true,
+                        ..Default::default()
                     },
                 };
             }
@@ -145,6 +146,7 @@ pub fn stream_chat_completions<'a>(
             for choice in chunk.choices.into_iter() {
                 first_choice_seen = true;
                 if let Some(fr) = choice.finish_reason {
+                    raw_stop_reason = Some(fr.wire_str());
                     finish_reason = Some(fr.into());
                     chunk_has_content = true;
                 }
@@ -304,7 +306,7 @@ pub fn stream_chat_completions<'a>(
             doom_loop_signals: Vec::new(),
             stop_message: None,
             message_id: None,
-            raw_stop_reason: None,
+            raw_stop_reason,
             stop_sequence: None,
         };
 

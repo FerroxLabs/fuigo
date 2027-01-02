@@ -1365,6 +1365,14 @@ impl BlockViewerPane {
 
     /// The text a bare Enter quotes into the composer: the drag selection, else the visual range, else the current line
     /// (in follow mode, the last visible body line).
+    pub(crate) fn prepare_reader(&mut self, height: u16) {
+        self.list_state.prepare_layout(&self.items, 80, height);
+    }
+
+    pub(crate) fn reader_row(&self) -> (&str, usize, usize) {
+        self.list_state.reader_row(&self.items)
+    }
+
     pub fn selected_plain_text(&self) -> String {
         if let Some(drag) = self.text_drag
             && drag.covers_text()

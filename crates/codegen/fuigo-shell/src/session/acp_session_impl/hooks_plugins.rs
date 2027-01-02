@@ -1469,14 +1469,14 @@ impl SessionActor {
     /// agent's own servers) and install the difference: an unchanged server keeps running, a removed one is retired, its
     /// tools go and its process stops. Returns whether anything changed.
     pub(super) async fn remerge_mcp_servers(&self) -> bool {
-        let changed = self.remerge_and_swap_mcp_servers().await;
+        let changed = self.remerge_and_swap_mcp_servers(false).await;
         if changed {
             self.ensure_mcp_tools_initialized().await;
         }
         changed
     }
 
-    async fn remerge_and_swap_mcp_servers(&self) -> bool {
+    async fn remerge_and_swap_mcp_servers(&self, report_unchanged: bool) -> bool {
         let _turn = self.mcp_merge.turn.lock().await;
         // The merge records held campaign definitions in the approvals store: blocking file I/O, off the session thread.
         let seed = self.initial_client_mcp_servers.borrow().clone();
@@ -1504,7 +1504,7 @@ impl SessionActor {
             tracing::warn!("MCP re-merge not applied: the blocking pool did not run the merge");
             return false;
         };
-        self.swap_mcp_servers(new_mcp_servers, overlay_notices)
+        self.swap_mcp_servers(new_mcp_servers, overlay_notices, report_unchanged)
             .await
     }
 
@@ -1522,7 +1522,11 @@ impl SessionActor {
             .await;
             return;
         }
-        self.remerge_mcp_servers().await;
+        if self.remerge_and_swap_mcp_servers(true).await {
+            self.ensure_mcp_tools_initialized().await;
+        } else {
+            self.flush_mcp_list_replies().await;
+        }
         self.notifications
             .client_caps
             .update_child_mcp_servers(&self.mcp_state.lock().await.configs);

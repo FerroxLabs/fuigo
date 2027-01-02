@@ -394,10 +394,7 @@ fn mcp_frames() -> Vec<(&'static str, String, String)> {
             .replace(r#","command":"/usr/bin/plain""#, "")
             .replace(r#","command":"/usr/bin/github-mcp""#, "")
             .replace(r#","url":"https://mcp.example/sse?api_key=<redacted>""#, "")
-            .replace(
-                &format!(r#","args":["--stdio","--token={MCP_SECRET}"]"#),
-                "",
-            )
+            .replace(r#","args":["--stdio","<redacted>"]"#, "")
             // The catalog itself already sends `<redacted>` for every environment value and URL secret.
             .replace(
                 r#"{"name":"LOG","value":"<redacted>"}"#,

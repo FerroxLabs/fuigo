@@ -37,6 +37,7 @@ enum Wire {
     /// `_fuigo/session_notification` `retry_state`.
     Retry(RetryState),
     AutoRecoveryStarted,
+    ImageDropped(Vec<String>),
     /// `tool_call` (P201): a row the client now shows, with its status.
     ToolCall {
         id: String,
@@ -103,6 +104,10 @@ fn capture(
                             update: SessionUpdate::AutoRecoveryStarted { .. },
                             ..
                         }) => Some(Wire::AutoRecoveryStarted),
+                        Ok(SessionNotification {
+                            update: SessionUpdate::ImageDropped { notes },
+                            ..
+                        }) => Some(Wire::ImageDropped(notes)),
                         _ => None,
                     }
                 }
@@ -563,7 +568,7 @@ fn required_tool_recovery_honors_the_stream_retry_veto() {
                 "model": "test",
                 "status": "failed",
                 "output": [],
-                "error": {"code": "server_error", "message": "Model is at capacity"}
+                "error": {"code": "server_error", "message": "The reply could not finish"}
             }
         })
         .to_string(),
@@ -571,7 +576,48 @@ fn required_tool_recovery_honors_the_stream_retry_veto() {
     reply
         .headers
         .push(("x-should-retry".into(), "false".into()));
-    assert_required_tool_recovery_respects_refusal(reply, "at capacity");
+    assert_required_tool_recovery_respects_refusal(reply, "reply could not finish");
+}
+
+#[test]
+fn required_tool_recovery_honors_the_veto_after_a_cut() {
+    let mut reply = truncated("cut answer");
+    reply
+        .headers
+        .push(("x-should-retry".into(), "false".into()));
+    assert_required_tool_recovery_respects_refusal(reply, "ResponseCompleted");
+}
+
+#[test]
+fn required_tool_recovery_cannot_buy_another_send_after_a_retry() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            server.enqueue_response("/v1/responses", truncated("cut answer"));
+            server.enqueue_response("/v1/responses", complete("accepted without the tool"));
+            server.enqueue_response("/v1/responses", complete("extra answer"));
+            let (actor, captured) = actor_under_test_with_event_pump(
+                &server,
+                SessionKind::Main,
+                fuigo_sampler::RetryPolicy::default(),
+                true,
+                capture,
+            )
+            .await;
+            let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            config.max_retries = Some(2);
+            actor.chat_state_handle.update_sampling_config(config);
+            *actor.agent.borrow_mut() = test_agent_with_completion_requirement("finish", 1).await;
+
+            let (outcome, wire) = drive_turn(&actor, captured, Duration::from_secs(900)).await;
+
+            assert!(outcome.is_ok());
+            assert_eq!(visible_reply(&wire), "accepted without the tool");
+            assert!(!wire.contains(&Wire::AutoRecoveryStarted));
+        })
+    });
 }
 
 #[test]
@@ -581,6 +627,87 @@ fn required_tool_recovery_keeps_an_unavailable_model_terminal() {
         serde_json::json!({"code": "model_unavailable", "error": "Model not available"}),
     );
     assert_required_tool_recovery_respects_refusal(reply, "Model not available");
+}
+
+#[test]
+fn refused_picture_stays_in_history_and_is_left_out_of_later_requests() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            use fuigo_sampling_types::{ContentPart, ConversationItem};
+
+            const PICTURE: &str = "data:image/png;base64,cGljdHVyZQ==";
+            for status in [400, 403, 422] {
+                let server =
+                    MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                        .await
+                        .expect("mock inference server");
+                server.enqueue_response(
+                    "/v1/responses",
+                    ScriptedResponse::json(
+                        status,
+                        serde_json::json!({
+                            "error": {"code": "invalid_image", "message": "Image rejected"}
+                        }),
+                    ),
+                );
+                server.enqueue_response("/v1/responses", complete("accepted without the picture"));
+                server.enqueue_response("/v1/responses", complete("accepted after reopening"));
+                let (actor, captured) = actor_under_test_with_event_pump(
+                    &server,
+                    SessionKind::Main,
+                    fuigo_sampler::RetryPolicy {
+                        max_retries: 0,
+                        ..Default::default()
+                    },
+                    true,
+                    capture,
+                )
+                .await;
+                let ConversationItem::User(mut user) = ConversationItem::user("see picture") else {
+                    unreachable!();
+                };
+                user.add_image(PICTURE);
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::User(user));
+
+                let (first, wire) =
+                    drive_turn(&actor, captured.clone(), Duration::from_secs(900)).await;
+                assert!(first.is_err());
+                assert!(
+                    wire.iter()
+                        .any(|frame| matches!(frame, Wire::ImageDropped(notes)
+                    if notes.iter().any(|note| note.contains("left out of future requests"))))
+                );
+                let initial = server.request_bodies().pop().unwrap().to_string();
+                assert!(initial.contains(PICTURE));
+
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::user("without it"));
+                let (second, _) =
+                    drive_turn(&actor, captured.clone(), Duration::from_secs(900)).await;
+                assert!(second.is_ok());
+                let follow_up = server.request_bodies().pop().unwrap().to_string();
+                assert!(!follow_up.contains(PICTURE));
+
+                let saved = actor.chat_state_handle.get_conversation().await;
+                assert!(saved.iter().flat_map(ConversationItem::image_parts).any(
+                    |part| matches!(part, ContentPart::Image { url } if url.as_ref() == PICTURE)
+                ));
+                let reopened =
+                    serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+                actor.chat_state_handle.replace_conversation(reopened);
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::user("after reopening"));
+                let (third, _) = drive_turn(&actor, captured, Duration::from_secs(900)).await;
+                assert!(third.is_ok());
+                let follow_up = server.request_bodies().pop().unwrap().to_string();
+                assert!(!follow_up.contains(PICTURE));
+            }
+        })
+    });
 }
 
 #[test]

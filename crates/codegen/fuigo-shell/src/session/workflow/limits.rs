@@ -153,7 +153,9 @@ impl LimitTimers {
             {
                 return None;
             }
-            if terminal_refusal(&handle.session_id) {
+            if terminal_refusal(&handle.session_id)
+                || crate::session::quiesce::awaits_own_model(&handle.session_id)
+            {
                 if !state
                     .pause_message
                     .as_deref()

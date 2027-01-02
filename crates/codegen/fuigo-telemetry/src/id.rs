@@ -7,7 +7,7 @@ static AGENT_ID: OnceLock<String> = OnceLock::new();
 static AGENT_INSTANCE_ID: OnceLock<String> = OnceLock::new();
 
 /// Returns the stable agent ID: `FUIGO_AGENT_ID` if set, else the value cached in `$FUIGO_HOME/agent_id`.
-/// Otherwise a machine-derived UUID is computed once and persisted there.
+/// Otherwise a UUID is made once, from the machine where that is quick, and persisted there.
 /// The first call in a process may block while the computation runs; [`prefetch_agent_id`] starts it early.
 pub fn agent_id() -> String {
     AGENT_ID.get_or_init(load_or_compute_agent_id).clone()
@@ -68,15 +68,17 @@ fn load_or_compute_agent_id() -> String {
 
     let hash = compute_machine_hash();
     let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, hash.as_bytes()).to_string();
-    let _ = write_agent_id_cache(&cache_path, &id);
-    id
+    write_agent_id_cache(&cache_path, &id).unwrap_or(id)
 }
 
 /// - macOS: mid uses unique hardware IDs (serial, UUID, SEID).
 /// - Linux: /etc/machine-id is shared across containers from the same base image, so include $HOSTNAME (container/host name) for uniqueness.
+/// - Windows: random. mid asks PowerShell for four hardware serials, which takes 15 to 45 s on a fresh machine, and ACP `initialize` waits for the ID.
 /// - Fallback: random UUIDv4 if mid or hostname are unavailable.
 fn compute_machine_hash() -> String {
-    if cfg!(target_os = "linux") {
+    if cfg!(windows) {
+        uuid::Uuid::new_v4().to_string()
+    } else if cfg!(target_os = "linux") {
         match std::env::var("HOSTNAME") {
             Ok(hostname) if !hostname.is_empty() => {
                 let key = format!("agent_id:{hostname}");
@@ -89,12 +91,26 @@ fn compute_machine_hash() -> String {
     }
 }
 
-/// Owner-only and atomic: the id is a stable device identifier, and rewriting an older world-readable cache must not keep the loose mode.
-fn write_agent_id_cache(path: &std::path::Path, id: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Recheck under the writer lock so a process that lost the race uses the published ID.
+fn write_agent_id_cache(path: &std::path::Path, id: &str) -> std::io::Result<String> {
+    use std::io::ErrorKind;
+
+    let _lock = fuigo_config::fs_atomic::lock_config_for_write(path)?;
+    match std::fs::read_to_string(path) {
+        Ok(cached) if !cached.trim().is_empty() => {
+            tighten_agent_id_cache_perms(path);
+            return Ok(cached.trim().to_owned());
+        }
+        Ok(_) => {}
+        Err(err)
+            if err.kind() == ErrorKind::NotFound
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|err| err.kind() == ErrorKind::NotFound) => {}
+        Err(err) => return Err(err),
     }
-    fuigo_config::fs_atomic::write_atomically(path, id, Some(0o600))
+    fuigo_config::fs_atomic::write_atomically(path, id, Some(0o600))?;
+    Ok(id.to_owned())
 }
 
 /// Best effort: tightens caches written world-readable by older builds.
@@ -106,6 +122,21 @@ fn tighten_agent_id_cache_perms(path: &std::path::Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+#[cfg(test)]
+#[test]
+fn agent_id_cache_keeps_the_first_writer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("installation-id");
+    let first = write_agent_id_cache(&path, "first-id").expect("first write");
+    let second = write_agent_id_cache(&path, "second-id").expect("second writer");
+    assert_eq!(first, second);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "first-id");
+
+    std::fs::write(&path, [0xff]).unwrap();
+    assert!(write_agent_id_cache(&path, "third-id").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
 }
 
 #[cfg(all(test, unix))]

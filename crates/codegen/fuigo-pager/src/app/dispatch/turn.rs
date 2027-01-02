@@ -2,7 +2,7 @@
 
 use super::ctx::{active_subagent_view_mut, find_agent_by_session_id};
 use super::permissions::{drain_permission_queue, drain_permission_queue_at_turn_end};
-use super::queue::{apply_turn_start_shim, maybe_drain_queue, note_peek_page_flip};
+use super::queue::{maybe_drain_queue_and_note_peek, note_peek_page_flip};
 use crate::app::actions::Effect;
 use crate::app::agent::AgentId;
 use crate::app::agent_view::{ActivePane, AgentView};
@@ -190,6 +190,9 @@ pub(super) fn cancel_top_level_turn(app: &mut AppView, id: AgentId, ask: bool) -
                 .filter(|s| s.is_running() && s.workflow_run_id.is_none())
                 .count();
             if running_count > 0 && agent.cancel_turn_view.is_none() {
+                if agent.prompt.slash_controller.screen_mode().is_reader() {
+                    agent.cancel_turn_reader_id = crate::app::reader::next_card_id();
+                }
                 agent.cancel_turn_view = Some(crate::views::modal::CancelTurnViewState {
                     active_idx: 0,
                     running_count,
@@ -577,7 +580,7 @@ pub(crate) fn stale_request_keys(app: &AppView) -> Vec<StaleRequestKey> {
             }
         }
         if let Some(p) = a.pending_turn_end_reconcile.as_ref()
-            && p.received_at.elapsed() >= TURN_END_RECONCILE_GRACE
+            && turn_end_due(a, p)
         {
             keys.push(StaleRequestKey {
                 kind: StaleKind::TurnEnd,
@@ -637,12 +640,17 @@ fn overdue_cancel_for_agent(agent: &mut AgentView) -> Option<Effect> {
 /// An expiry means the response is genuinely lost, not merely slow.
 pub(crate) const TURN_END_RECONCILE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+fn turn_end_due(agent: &AgentView, pending: &crate::app::agent_view::PendingTurnEnd) -> bool {
+    pending.received_at.elapsed() >= TURN_END_RECONCILE_GRACE
+        || agent.has_stopped_prompt_response(&pending.prompt_id)
+}
+
 /// Read-only twin of [`reconcile_overdue_turn_ends`]: whether any turn-end marker is past its grace right now.
 pub(crate) fn turn_end_reconcile_due(app: &AppView) -> bool {
     app.agents.values().any(|a| {
         a.pending_turn_end_reconcile
             .as_ref()
-            .is_some_and(|p| p.received_at.elapsed() >= TURN_END_RECONCILE_GRACE)
+            .is_some_and(|p| turn_end_due(a, p))
     })
 }
 
@@ -662,7 +670,7 @@ pub(crate) fn reconcile_overdue_turn_ends(app: &mut AppView) -> Option<Vec<Effec
         .filter(|(_, a)| {
             a.pending_turn_end_reconcile
                 .as_ref()
-                .is_some_and(|p| p.received_at.elapsed() >= TURN_END_RECONCILE_GRACE)
+                .is_some_and(|p| turn_end_due(a, p))
         })
         .map(|(id, _)| *id)
         .collect();
@@ -672,10 +680,7 @@ pub(crate) fn reconcile_overdue_turn_ends(app: &mut AppView) -> Option<Vec<Effec
 pub(crate) fn reconcile_turn_ends(app: &mut AppView, ids: Vec<AgentId>) -> Option<Vec<Effect>> {
     let mut fired = false;
     let mut effects = Vec::new();
-    let mut drained_ids = Vec::new();
     for id in ids {
-        // Take the stashed adoption before borrowing the agent (disjoint `app` fields; same pattern as the PromptResponse arm)
-        let pending_adoption = app.pending_running_adoptions.remove(&id);
         let Some(agent) = app.agents.get_mut(&id) else {
             continue;
         };
@@ -687,11 +692,6 @@ pub(crate) fn reconcile_turn_ends(app: &mut AppView, ids: Vec<AgentId>) -> Optio
             agent.session.current_prompt_id.as_deref() == Some(pending.prompt_id.as_str());
         let busy = agent.session.state.is_turn_running() || agent.session.state.is_cancelling();
         if !still_ours || !busy {
-            // The turn already resolved through the normal path (or a new turn was adopted); the marker is stale
-            // Restore the adoption for the path that owns it
-            if let Some(p) = pending_adoption {
-                app.pending_running_adoptions.insert(id, p);
-            }
             continue;
         }
 
@@ -766,25 +766,18 @@ pub(crate) fn reconcile_turn_ends(app: &mut AppView, ids: Vec<AgentId>) -> Optio
         }
         agent.cron_task_id = None;
 
-        // FIFO handoff (mirrors the PromptResponse arm): adopt the next server-authoritative running prompt now that the slot is free
-        let adopted_page_flip = if let Some(p) = pending_adoption
-            && agent.session.current_prompt_id.is_none()
-        {
-            if p.prompt_id != pending.prompt_id && agent.should_adopt_running_prompt(&p.prompt_id) {
-                apply_turn_start_shim(agent, p.prompt_id, p.text, &p.kind, p.combined_texts)
-            } else {
-                agent.discard_pending_adoption_updates(&p.prompt_id);
-                None
-            }
-        } else {
-            None
-        };
-        let drain = maybe_drain_queue(agent, &mut app.pending_image_notices);
-        effects.extend(drain.effects);
-        drained_ids.push((id, adopted_page_flip.or(drain.page_flip_entry)));
-    }
-    for (id, page_flip_entry) in drained_ids {
-        note_peek_page_flip(app, id, page_flip_entry);
+        if let Some(adoptions) = app.pending_running_adoptions.remove(&id) {
+            let page = crate::app::turn_completion::adopt_pending_running(
+                app,
+                id,
+                adoptions,
+                Some(&pending.prompt_id),
+            );
+            note_peek_page_flip(app, id, page);
+        }
+        if !app.reconnect_pending {
+            effects.extend(maybe_drain_queue_and_note_peek(app, id));
+        }
     }
     fired.then_some(effects)
 }

@@ -167,6 +167,26 @@ impl std::fmt::Debug for McpServerConfig {
 /// What the catalog sends in place of an MCP server's environment value.
 const REDACTED_ENV_VALUE: &str = "<redacted>";
 
+/// A server's arguments for the catalog: one that holds a credential, alone or as the value of the flag before it
+/// (`--api-key VALUE`), is hidden.
+fn catalog_args(args: &[String]) -> Vec<String> {
+    let secret = |text: &str| fuigo_secrets::redact_secrets(text) != text;
+    args.iter()
+        .enumerate()
+        .map(|(i, arg)| {
+            let flag = i
+                .checked_sub(1)
+                .map(|i| &args[i])
+                .filter(|f| f.starts_with('-'));
+            if secret(arg) || flag.is_some_and(|flag| secret(&format!("{flag}={arg}"))) {
+                REDACTED_ENV_VALUE.to_owned()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone, Serialize)]
 pub struct McpEnvVar {
     pub name: String,
@@ -606,7 +626,7 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
                     command, args, env, ..
                 }) => McpServerConfig::Stdio {
                     command: command.clone(),
-                    args: args.clone(),
+                    args: catalog_args(args),
                     env: env
                         .iter()
                         .map(|e| McpEnvVar {
@@ -984,19 +1004,25 @@ pub(crate) async fn init_agent_mcp_pool(
 ) {
     use crate::session::mcp_servers::start_mcp_servers;
 
-    let configs = {
+    let (configs, server_ids, generation) = {
         let mut state = mcp_state.lock().await;
         if !state.try_start_init() {
             return;
         }
-        state.configs.clone()
+        (
+            state.configs.clone(),
+            state.server_ids(),
+            state.generation(),
+        )
     };
 
     let configs = agent_pool_spawnable(configs, cwd);
 
     if configs.is_empty() {
         let mut state = mcp_state.lock().await;
-        state.finish_init();
+        if state.generation() == generation {
+            state.finish_init();
+        }
         return;
     }
 
@@ -1006,11 +1032,13 @@ pub(crate) async fn init_agent_mcp_pool(
     let meta = Default::default();
     let oauth = Default::default();
     let launches = crate::session::mcp_admission::admit_installed(&configs);
-    let ctx = ctx.with_deferred_check(crate::session::mcp_servers::stdio_start_check(
-        cwd.to_path_buf(),
-        &launches,
-        Default::default(),
-    ));
+    let ctx = ctx
+        .with_deferred_check(crate::session::mcp_servers::stdio_start_check(
+            cwd.to_path_buf(),
+            &launches,
+            Default::default(),
+        ))
+        .with_server_scopes(&*mcp_state.lock().await, &server_ids);
     let results = start_mcp_servers(launches, Some(cwd), &meta, &oauth, &ctx).await;
     let clients: fuigo_mcp::owned_clients::OwnedClients = results
         .into_iter()
@@ -1028,6 +1056,9 @@ pub(crate) async fn init_agent_mcp_pool(
         .collect();
 
     let mut state = mcp_state.lock().await;
+    if state.generation() != generation {
+        return;
+    }
     state.owned_clients = clients;
     state.finish_init();
     tracing::info!(
@@ -1058,8 +1089,7 @@ pub async fn call_mcp_tool_typed(
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> Result<McpCallResponse, fuigo_hooks::runner::mcp::McpCallError> {
-    use fuigo_hooks::runner::mcp::McpCallError;
-    let (client, target) = {
+    let (id, target) = {
         let state = mcp_state.lock().await;
 
         // Resolve: (name + url) > url-only > name-only.
@@ -1086,34 +1116,46 @@ pub async fn call_mcp_tool_typed(
             server_name.to_string()
         };
 
-        (state.get_client(&target).cloned(), target)
+        (state.server_id(&target), target)
     };
+    call_mcp_tool_for(mcp_state, &target, id, tool_name, arguments).await
+}
+
+pub(crate) async fn call_mcp_tool_for(
+    mcp_state: &Arc<TokioMutex<McpState>>,
+    target: &str,
+    id: Option<u64>,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> Result<McpCallResponse, fuigo_hooks::runner::mcp::McpCallError> {
+    use fuigo_hooks::runner::mcp::McpCallError;
+    let client = McpState::client_for_call(mcp_state, target, id)
+        .await
+        .map_err(|message| McpCallError::Failed(message.into()))?;
     let Some(client) = client else {
         // F2-SHARE: a server this session holds through the host's pool, gated and counted like a call
         // of the model's.
         let (_, call, deadline) =
-            fuigo_mcp::servers::start_gated_pooled_call(mcp_state, &target, Some(tool_name))
+            fuigo_mcp::servers::start_gated_pooled_call(mcp_state, target, Some(tool_name), id)
                 .await
-                .ok_or_else(|| McpCallError::Failed(format!("server '{}' not found", target)))?
+                .ok_or_else(|| McpCallError::Failed(fuigo_mcp::servers::MCP_CALL_NOT_SENT.into()))?
                 .map_err(McpCallError::Failed)?;
         let result = call
             .call_tool(tool_name, arguments, deadline)
             .await
-            .map_err(client_call_error)?;
+            .map_err(|error| client_call_error(error, call.lost_call_message()))?;
         return Ok(call_response(result));
     };
 
-    let tool_timeout_sec = client.tool_timeout_for(tool_name);
-    let timeout = std::time::Duration::from_secs(tool_timeout_sec);
-    let result = tokio::time::timeout(timeout, client.call_tool(tool_name, arguments))
-        .await
-        .map_err(|_| {
-            McpCallError::TimedOut(format!(
-                "tool '{}' timed out after {}s",
-                tool_name, tool_timeout_sec
-            ))
-        })?
-        .map_err(client_call_error)?;
+    let delivery = fuigo_mcp::servers::CallDelivery::default();
+    let timeout = std::time::Duration::from_secs(client.tool_timeout_for(tool_name));
+    let result = tokio::time::timeout(
+        timeout,
+        client.call_tool_with_delivery(tool_name, arguments, &delivery),
+    )
+    .await
+    .map_err(|_| McpCallError::TimedOut(delivery.lost_message().into()))?
+    .map_err(|error| client_call_error(error, delivery.lost_message()))?;
     Ok(call_response(result))
 }
 
@@ -1147,14 +1189,29 @@ fn call_response(result: rmcp::model::CallToolResult) -> McpCallResponse {
 /// `mcp_tool` hook on it blocks the switch; any other client error is a plain failure.
 fn client_call_error(
     error: crate::session::mcp_servers::McpError,
+    delivery: &str,
 ) -> fuigo_hooks::runner::mcp::McpCallError {
     use fuigo_hooks::runner::mcp::McpCallError;
-    let message = format!("tool call failed: {}", error);
+    use fuigo_mcp::servers::{MCP_CALL_NOT_SENT, MCP_CALL_RESULT_UNKNOWN, McpError};
     if error.is_timeout() {
-        McpCallError::TimedOut(message)
-    } else {
-        McpCallError::Failed(message)
+        return McpCallError::TimedOut(delivery.into());
     }
+    let message = match &error {
+        McpError::ClientError(message)
+            if matches!(
+                message.as_str(),
+                MCP_CALL_NOT_SENT | MCP_CALL_RESULT_UNKNOWN
+            ) =>
+        {
+            message.clone()
+        }
+        _ if delivery == MCP_CALL_NOT_SENT => format!("{delivery}: {}", error.safe_detail()),
+        McpError::ServiceError(rmcp::ServiceError::McpError(_)) => {
+            format!("tool call failed: {error}")
+        }
+        _ => error.safe_detail(),
+    };
+    McpCallError::Failed(message)
 }
 
 // ── mcp/list handler ────────────────────────────────────────────────
@@ -1549,11 +1606,21 @@ async fn request_client(
         String,
     >,
 > {
-    let private = mcp_state.lock().await.get_client(server).cloned();
+    let id = {
+        let state = mcp_state.lock().await;
+        if let Some(client) = state.get_client(server) {
+            return Some(Ok((client.clone(), None)));
+        }
+        state.server_id(server)
+    };
+    let private = match McpState::client_for_call(mcp_state, server, id).await {
+        Ok(client) => client,
+        Err(error) => return Some(Err(error.into())),
+    };
     if let Some(client) = private {
         return Some(Ok((client, None)));
     }
-    let started = fuigo_mcp::servers::start_gated_pooled_call(mcp_state, server, None).await?;
+    let started = fuigo_mcp::servers::start_gated_pooled_call(mcp_state, server, None, id).await?;
     Some(started.map(|(client, call, deadline)| (client, Some((call, deadline)))))
 }
 
@@ -1568,6 +1635,26 @@ async fn within_call<T: Send>(
     }
 }
 
+async fn read_resource_from(
+    client: &McpClient,
+    shared: Option<(fuigo_mcp::share_pool::ShareCall, tokio::time::Instant)>,
+    uri: &str,
+) -> Result<rmcp::model::ReadResourceResult, String> {
+    let Some((call, deadline)) = shared else {
+        return client.read_resource_for_call(uri, None).await;
+    };
+    let result = call
+        .request(deadline, client.read_resource_for_call(uri, Some(&call)))
+        .await;
+    result.map_err(|error| {
+        if call.is_live() {
+            error
+        } else {
+            call.lost_call_message().into()
+        }
+    })
+}
+
 pub(crate) async fn read_mcp_resource(
     mcp_state: &Arc<TokioMutex<McpState>>,
     server_name: &str,
@@ -1577,17 +1664,7 @@ pub(crate) async fn read_mcp_resource(
         .await
         .ok_or_else(|| format!("server '{}' not found", server_name))??;
 
-    let result = within_call(shared, async {
-        let mcp_service = client
-            .ensure_initialized()
-            .await
-            .map_err(|e| format!("MCP init failed: {}", e))?;
-        mcp_service
-            .read_resource(rmcp::model::ReadResourceRequestParams::new(uri))
-            .await
-            .map_err(|e| format!("resource read failed: {}", e))
-    })
-    .await?;
+    let result = read_resource_from(&client, shared, uri).await?;
 
     if result.contents.is_empty() {
         return Err("empty resource".to_string());
@@ -1760,17 +1837,7 @@ impl fuigo_tools::types::resources::McpResourceProvider for McpStateResourceProv
         // `RunningService::read_resource` (not `Peer::read_resource`) drives SEP-2322
         // `input_required` rounds through the client handler, so elicitation requests on
         // resource reads reach the HITL bridge like tool calls do.
-        let result = within_call(shared, async {
-            let mcp_service = client
-                .ensure_initialized()
-                .await
-                .map_err(|e| format!("MCP init failed: {e}"))?;
-            mcp_service
-                .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.clone()))
-                .await
-                .map_err(|e| format!("resource read failed: {e}"))
-        })
-        .await?;
+        let result = read_resource_from(&client, shared, &uri).await?;
 
         if result.contents.is_empty() {
             return Err(format!("Resource not found: {uri}"));
@@ -2882,11 +2949,14 @@ mod tests {
             timeout_secs: 1,
         };
         assert!(matches!(
-            client_call_error(timeout),
+            client_call_error(timeout, fuigo_mcp::servers::MCP_CALL_NOT_SENT),
             McpCallError::TimedOut(_)
         ));
         let other = crate::session::mcp_servers::McpError::ClientError("boom".into());
-        assert!(matches!(client_call_error(other), McpCallError::Failed(_)));
+        assert_eq!(
+            client_call_error(other, fuigo_mcp::servers::MCP_CALL_NOT_SENT),
+            McpCallError::Failed("MCP call was not sent: MCP client request failed".into())
+        );
     }
 
     /// MC-03 (L8): an empty or blank `digest` is invalid, not "none".
@@ -3384,6 +3454,16 @@ mod tests {
             )),
             acp::McpServer::Stdio(
                 acp::McpServerStdio::new("github", "/usr/bin/github-mcp")
+                    .args(
+                        [
+                            "--root",
+                            "/home",
+                            "--api-key",
+                            "FAKEargument0123456789abcdef",
+                        ]
+                        .map(String::from)
+                        .to_vec(),
+                    )
                     .env(vec![acp::EnvVariable::new("GITHUB_TOKEN", "FAKEtoken")]),
             ),
         ]);
@@ -3391,6 +3471,10 @@ mod tests {
         assert!(!wire.contains("FAKE"), "{wire}");
         assert!(
             wire.contains(r#"{"name":"GITHUB_TOKEN","value":"<redacted>"}"#),
+            "{wire}"
+        );
+        assert!(
+            wire.contains(r#"["--root","/home","--api-key","<redacted>"]"#),
             "{wire}"
         );
         assert!(

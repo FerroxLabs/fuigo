@@ -68,11 +68,6 @@ impl SessionActor {
                 request_id,
                 accounting,
             } => {
-                // Attempt accounting is deliberately independent of accepted output.
-                // The accepted aggregate is recorded through `Completed`; partial attempts
-                // remain observable here even when cancellation makes a response impossible.
-                self.unaccepted_output
-                    .note_accounting(&request_id, accounting.clone());
                 fuigo_telemetry::unified_log::info(
                     "shell.turn.attempt_accounting",
                     Some(self.session_info.id.0.as_ref()),

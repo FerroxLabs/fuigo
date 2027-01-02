@@ -266,13 +266,13 @@ pub(crate) async fn handle_btw(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
     let (tx, rx) = oneshot::channel();
     let in_flight = req.request_id.map(InFlight::register);
     let answer = async {
-        agent.side_call_pick_settled(&sid).await;
+        agent.side_call_pick_settled(&sid).await?;
         let _ = session.cmd_tx.send(SessionCommand::SideQuestion {
             question,
             images,
             respond_to: tx,
         });
-        rx.await
+        Ok::<_, acp::Error>(rx.await)
     };
     let result = match &in_flight {
         Some(in_flight) => tokio::select! {
@@ -285,7 +285,7 @@ pub(crate) async fn handle_btw(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
             }
         },
         None => answer.await,
-    }
+    }?
     .map_err(|_| crate::acp_error::session_unavailable("session failed to respond"))?;
     match result {
         Ok(answer) => super::to_ext_response(Ok(serde_json::json!({

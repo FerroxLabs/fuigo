@@ -499,7 +499,7 @@ pub(crate) struct PromptResponseMetaArgs<'a> {
     pub total_tokens: u64,
     pub model_id: &'a str,
     pub last_turn_usage: Option<&'a fuigo_sampling_types::TokenUsage>,
-    /// The last attempt of that call; `None` falls back to `last_turn_usage`.
+    /// Provider usage for the accepted attempt.
     pub last_attempt_usage: Option<&'a fuigo_sampling_types::TokenUsage>,
     pub prompt_usage: Option<crate::extensions::notification::PromptUsage>,
     pub cancellation_category: Option<String>,
@@ -535,7 +535,7 @@ pub(crate) fn build_prompt_response_meta(
         Some(Err(error)) => (None, Some(error)),
         None => (None, None),
     };
-    let attempt = last_attempt_usage.or(last_turn_usage);
+    let attempt = last_attempt_usage;
     let meta = PromptResponseMeta {
         session_id: session_id.to_string(),
         request_id: prompt_id.to_string(),
@@ -715,7 +715,7 @@ pub struct MvpAgent {
     /// Lets the synchronous roster deltas reuse both instead of emitting empty ones; `resident_roster_entry` can't read disk.
     resident_roster_titles: RefCell<RosterDisplayCache>,
     pub(crate) initialize_request: OnceLock<acp::InitializeRequest>,
-    pub(crate) screen_hosts: RefCell<HashMap<Option<u64>, bool>>,
+    pub(crate) screen_hosts: RefCell<HashMap<Option<u64>, Option<bool>>>,
     /// Set when a client without a leader says, after `initialize`, that it draws MCP image thumbnails; sessions created
     /// later start with previews on. Under a leader each request carries its own answer instead.
     pub(crate) late_inline_previews: std::sync::atomic::AtomicBool,

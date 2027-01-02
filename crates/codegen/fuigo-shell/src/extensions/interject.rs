@@ -35,6 +35,11 @@ pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
         )));
     };
 
+    // With no turn running it starts one of its own, which waits for the session's model as a prompt does.
+    if agent.stands_in(&sid) {
+        agent.side_call_pick_settled(&sid).await?;
+    }
+
     let mut text = super::prompt_meta::PromptText::from_blocks(req.text, &req.content);
     let (text_override, images) = super::content::split_content(req.content);
     if let Some(text_override) = text_override {

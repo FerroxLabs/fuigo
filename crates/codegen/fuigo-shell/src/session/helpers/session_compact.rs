@@ -273,13 +273,13 @@ async fn is_real_dir_chain(sessions_root: &Path, assets_dir: &Path) -> bool {
 /// Size overflows (HTTP 413 by status, or size-worded error text) classify as [`CompactFailure::Overflow`] so the caller's input ladder engages.
 /// `Auth`, `InvalidConfiguration`, `Serialization` and `IdleTimeout` are all deterministic by construction.
 /// Re-issuing the same request cannot change the outcome: auth state, config, payload shape, and stuck-model conditions all persist.
-fn classify_sampling_error(err: SamplingError) -> CompactFailure {
+pub(super) fn classify_sampling_error(err: SamplingError) -> CompactFailure {
     let mut acp_err = crate::acp_error::compaction(format!("{COMPACT_FAILED_PREFIX}{err}"));
     if let Some(data) = acp_err.data.as_mut() {
         crate::sampling::error::add_upstream_data(data, &err.upstream());
     }
     // A boundary STOP/PAUSE also vetoes the size ladder, before any retry decision.
-    if err.is_terminal_refusal() {
+    if err.is_terminal_refusal() || err.forbids_resubmit() {
         return CompactFailure::Deterministic(acp_err);
     }
     // Size beats the generic 4xx rule so the input ladder sees it; 413

@@ -1234,6 +1234,37 @@ pub(super) fn default_actions(
         });
     }
 
+    if screen_mode.is_reader() {
+        for (id, label, description, default_key) in [
+            (
+                ActionId::ReaderRepeat,
+                "Repeat focus",
+                "Screen reader (preview): repeat the focused prompt, menu or question",
+                key!(F(6)),
+            ),
+            (
+                ActionId::ReaderReview,
+                "Review transcript",
+                "Screen reader (preview): review conversation lines (also /transcript)",
+                key!(F(7)),
+            ),
+        ] {
+            actions.push(ActionDef {
+                id,
+                label,
+                description,
+                default_key,
+                long_help: None,
+                alt_keys: vec![],
+                category: Category::ConversationNav,
+                context: When::Always,
+                hint_priority: None,
+                hint_key_display: None,
+                requires_confirmation: false,
+            });
+        }
+    }
+
     actions
 }
 

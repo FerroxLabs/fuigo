@@ -4,6 +4,7 @@ Each release has its own notes under `docs/`. Binaries and npm platform packages
 
 | Version | Notes | Highlights |
 | --- | --- | --- |
+| 1.0.59 | [release notes](docs/release-notes-1.0.59.md) | Computer control asks once per app and can work behind your windows; tool servers start and restart on their own; a summary before you switch to another kind of model; usage counts failed requests; screen-reader mode (preview). |
 | 1.0.58 | [release notes](docs/release-notes-1.0.58.md) | Fewer model requests in apps that run Fuigo; model lists appear as they arrive; overloaded models are waited out; Send Now also works while a conversation is summarized; drafts, pictures and queued messages are kept when you stop, fork or reopen a chat. |
 | 1.0.57 | [release notes](docs/release-notes-1.0.57.md) | Computer and browser control, off by default (`/computer`); a sub-agent stops with an error when its model is not available; a context size you set applies everywhere; more dependable summaries of long conversations; a reconnect keeps waiting questions and the approval mode. |
 | 1.0.56 | [release notes](docs/release-notes-1.0.56.md) | `write` no longer overwrites a file that changed outside Fuigo; an app that chose a model gets that model or a clear refusal; PDFs are read in a separate helper process; web search and memory dreams count in `/usage`; `FUIGO_PATH_PREPEND` puts your own tool folders first in the PATH of commands. |

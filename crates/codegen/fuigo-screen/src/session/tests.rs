@@ -205,10 +205,22 @@ time.sleep(20)
         let closed = session.close().await;
         assert!(closed.certain && closed.free);
         assert!(f.gone());
-        assert!(f.start(true).await.close().await.certain);
+        let front = f.start(true).await;
+        let (result, stop) = timeout(Duration::from_secs(4), async {
+            tokio::join!(call(&front, true), async {
+                while !f.events().contains("front\ncall\n") {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                front.stop().await
+            })
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err() && stop.certain && stop.free);
+        assert!(front.close().await.certain && f.gone());
         assert_eq!(
             f.events(),
-            "background\ncall\nstop\nrelease\nfront\nstop\nrelease\n"
+            "background\ncall\nstop\nrelease\nfront\ncall\nstop\nrelease\n"
         );
     }
 
@@ -232,13 +244,11 @@ time.sleep(20)
     }
 
     #[tokio::test]
-    async fn an_unconfirmed_background_stop_requires_isolated_input_to_continue() {
+    async fn an_unconfirmed_background_stop_reports_uncertainty() {
         let f = Fixture::new();
         fs::write(f.0.path().join("refused"), "").unwrap();
         let stopped = f.start(false).await.close().await;
-        assert!(!stopped.certain);
-        assert_eq!(stopped.free, cfg!(target_os = "macos"));
-        assert_eq!(stopped.warning().is_some(), !stopped.free);
+        assert!(!stopped.certain && !stopped.free && stopped.warning().is_some());
         assert!(f.gone());
     }
 

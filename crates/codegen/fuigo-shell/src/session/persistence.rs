@@ -16,6 +16,7 @@
 use super::tool_policy::ToolPolicy;
 use chrono::{DateTime, Utc};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,6 +33,7 @@ use fuigo_workspace::session::file_state::RewindPoint;
 use crate::session::signals::SessionSignals;
 use crate::session::storage::relocation::{RelocationError, RelocationView};
 use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+use crate::session::usage_file::UsageSummary;
 use crate::session::visibility::ClassifiedSessionKind;
 use crate::tools::todo::TodoState;
 use crate::util::fuigo_home::fuigo_home;
@@ -367,6 +369,7 @@ pub enum PersistenceMsg {
         checkpoint: crate::extensions::notification::CompactionCheckpointFile,
         activation: SessionUpdate,
         cancel: tokio_util::sync::CancellationToken,
+        control: Option<std::sync::Arc<crate::agent::credential_scrub::SwitchControl>>,
         respond_to: tokio::sync::oneshot::Sender<
             Result<(), fuigo_chat_state::commands::CompactionCommitError>,
         >,
@@ -422,6 +425,7 @@ pub enum PersistenceMsg {
         reasoning_effort: Option<Option<ReasoningEffort>>,
         /// `Some(None)` clears the saved context window selection; `None` leaves it as is.
         context_window: Option<Option<std::num::NonZeroU64>>,
+        respond_to: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
     },
     PlanState(TodoState),
     PlanModeState(crate::session::plan_mode::PlanModeSnapshot),
@@ -478,6 +482,11 @@ pub enum PersistenceMsg {
     UsageTurn {
         turn_number: u32,
         live: crate::session::usage_file::UsageSummary,
+    },
+    SwitchUsage {
+        delta: crate::session::usage_file::UsageSummary,
+        control: Arc<crate::agent::credential_scrub::SwitchControl>,
+        respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
     },
     /// Persist announcement tracking state (MCP and skill announcement dedup).
     AnnouncementState(crate::session::announcement_state::AnnouncementState),
@@ -608,6 +617,7 @@ pub(crate) fn compaction_fixture_persistence_in(
                     checkpoint,
                     activation,
                     cancel,
+                    control,
                     respond_to,
                 } => {
                     use fuigo_chat_state::commands::CompactionCommitError;
@@ -621,6 +631,14 @@ pub(crate) fn compaction_fixture_persistence_in(
                             .write_compaction_checkpoint(&info, &checkpoint)
                             .await
                             .map_err(CompactionCommitError::NotCommitted)?;
+                        if let Some(control) = &control
+                            && (crate::session::quiesce::is_tree_holding(info.id.0.as_ref())
+                                || control.claim().is_err())
+                        {
+                            return Err(CompactionCommitError::NotCommitted(io::Error::other(
+                                "model switch cancelled before activation",
+                            )));
+                        }
                         storage
                             .append_update_durable_commit_aware(&info, &activation)
                             .await
@@ -2821,6 +2839,7 @@ impl SessionPersistence {
     }
 
     async fn run(mut self) {
+        let mut pending_usage = VecDeque::new();
         // Persistence traffic counts as worktree activity, debounced to avoid per-message DB writes
         // Long-resident sessions (leader/remote, active for days without a re-open) thus stay out of gc expiry
         // The constructors fire the t=0 touch, so this starts at now().
@@ -2863,15 +2882,22 @@ impl SessionPersistence {
                     self.upgrade_to_writeback(auth_manager).await;
                 }
                 PersistenceMsg::Flush => {
+                    let _ = self
+                        .flush_usage_turns(&mut pending_usage, None, false)
+                        .await;
                     let _ = self.flush_pending().await;
                 }
                 PersistenceMsg::ReleaseWriter => {
+                    let _ = self.flush_usage_turns(&mut pending_usage, None, true).await;
                     let _ = self.flush_pending().await;
                     self.flush_summary().await;
                     self.storage.release_writer();
                     break;
                 }
                 PersistenceMsg::FlushAndAck { respond_to } => {
+                    let _ = self
+                        .flush_usage_turns(&mut pending_usage, None, false)
+                        .await;
                     let result = self.flush_and_sync().await;
                     let _ = respond_to.send(result);
                 }
@@ -3058,8 +3084,9 @@ impl SessionPersistence {
                     agent_name,
                     reasoning_effort,
                     context_window,
+                    respond_to,
                 } => {
-                    if let Err(e) = self
+                    let result = self
                         .storage
                         .update_current_model_and_agent(
                             &self.info,
@@ -3068,9 +3095,12 @@ impl SessionPersistence {
                             reasoning_effort,
                             context_window,
                         )
-                        .await
-                    {
+                        .await;
+                    if let Err(e) = &result {
                         tracing::warn!(?e, "failed to update current model");
+                    }
+                    if let Some(respond_to) = respond_to {
+                        let _ = respond_to.send(result);
                     }
                     if let Some(sync) = &self.remote_sync {
                         match self.storage.load_summary(&self.info).await {
@@ -3354,9 +3384,27 @@ impl SessionPersistence {
                     }
                 }
                 PersistenceMsg::UsageTurn { turn_number, live } => {
-                    if let Err(e) = self.persist_usage_turn(turn_number, &live).await {
-                        tracing::warn!(?e, turn_number, "failed to write session usage");
+                    pending_usage.push_back((turn_number, live));
+                    let _ = self
+                        .flush_usage_turns(&mut pending_usage, None, false)
+                        .await;
+                }
+                PersistenceMsg::SwitchUsage {
+                    delta,
+                    control,
+                    respond_to,
+                } => {
+                    let result = match self
+                        .flush_usage_turns(&mut pending_usage, Some(&control), false)
+                        .await
+                    {
+                        Ok(()) => self.persist_switch_usage(delta, control).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(e) = &result {
+                        tracing::warn!(?e, "failed to save model switch usage");
                     }
+                    let _ = respond_to.send(result);
                 }
                 PersistenceMsg::AnnouncementState(state) => {
                     if let Err(e) = self
@@ -3411,6 +3459,7 @@ impl SessionPersistence {
                     checkpoint,
                     activation,
                     cancel,
+                    control,
                     respond_to,
                 } => {
                     use fuigo_chat_state::commands::CompactionCommitError;
@@ -3442,6 +3491,14 @@ impl SessionPersistence {
                             .write_compaction_witness(&self.info, &checkpoint)
                             .await
                             .map_err(CompactionCommitError::NotCommitted)?;
+                        if let Some(control) = &control
+                            && (crate::session::quiesce::is_tree_holding(self.info.id.0.as_ref())
+                                || control.claim().is_err())
+                        {
+                            return Err(CompactionCommitError::NotCommitted(io::Error::other(
+                                "model switch cancelled before activation",
+                            )));
+                        }
                         self.handle_durable_append(activation)
                             .await
                             .map_err(|error| match error {
@@ -3505,6 +3562,7 @@ impl SessionPersistence {
             }
         }
 
+        let _ = self.flush_usage_turns(&mut pending_usage, None, true).await;
         let _ = self.flush_pending().await;
         self.flush_summary().await;
     }
@@ -3572,41 +3630,101 @@ impl SessionPersistence {
 }
 
 impl SessionPersistence {
-    async fn persist_usage_turn(
+    async fn flush_usage_turns(
         &mut self,
-        turn_number: u32,
-        live: &crate::session::usage_file::UsageSummary,
+        pending: &mut VecDeque<(u32, UsageSummary)>,
+        switch: Option<&Arc<crate::agent::credential_scrub::SwitchControl>>,
+        closing: bool,
     ) -> io::Result<()> {
+        while let Some((turn_number, live)) = pending.front() {
+            let turn_number = *turn_number;
+            match self
+                .persist_usage_turn(turn_number, live, switch.cloned())
+                .await
+            {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if closing {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(error) => tracing::warn!(?error, turn_number, "failed to write session usage"),
+                Ok(()) => {}
+            }
+            pending.pop_front();
+        }
+        Ok(())
+    }
+
+    async fn update_usage(
+        &mut self,
+        switch: Option<Arc<crate::agent::credential_scrub::SwitchControl>>,
+        update: impl FnOnce(&mut crate::session::usage_file::SessionUsageFile) + Send + 'static,
+    ) -> io::Result<(
+        crate::session::usage_file::SessionUsageFile,
+        Option<io::Error>,
+    )> {
         let session_id = self.info.id.to_string();
-        let live_now = live.clone();
-        let prev_live = self.last_usage_live.clone();
-        let (incoming_cursor, written_cursor) = (self.last_incoming_turn, self.last_usage_turn);
-        let file = self
-            .storage
+        self.storage
             .update_usage(
                 &self.info,
+                switch,
                 Box::new(move |file| {
-                    let mut file = file.unwrap_or_else(|| {
-                        crate::session::usage_file::SessionUsageFile::new(session_id.clone())
-                    });
-                    // Fork copies parent usage.json verbatim; always restamp so the child is not attributed to the parent after new turns
+                    let mut file = file.unwrap_or_default();
+                    // A fork can have its parent's usage file until its first update.
                     file.session_id = session_id;
-                    file.restore_apply_cursor(incoming_cursor, written_cursor);
-                    file.apply_turn(
-                        turn_number,
-                        Utc::now().to_rfc3339(),
-                        &live_now,
-                        prev_live.as_ref(),
-                    );
+                    update(&mut file);
                     file
                 }),
             )
+            .await
+    }
+
+    async fn persist_usage_turn(
+        &mut self,
+        turn_number: u32,
+        live: &UsageSummary,
+        switch: Option<Arc<crate::agent::credential_scrub::SwitchControl>>,
+    ) -> io::Result<()> {
+        let live_now = live.clone();
+        let prev_live = self.last_usage_live.clone();
+        let (incoming_cursor, written_cursor) = (self.last_incoming_turn, self.last_usage_turn);
+        let (file, warning) = self
+            .update_usage(switch, move |file| {
+                file.restore_apply_cursor(incoming_cursor, written_cursor);
+                file.apply_turn(
+                    turn_number,
+                    Utc::now().to_rfc3339(),
+                    &live_now,
+                    prev_live.as_ref(),
+                );
+            })
             .await?;
+        if let Some(error) = warning {
+            tracing::warn!(?error, turn_number, "failed to sync session usage");
+        }
         let (incoming, written) = file.apply_cursor();
         self.last_usage_live = Some(live.clone());
         self.last_incoming_turn = incoming;
         self.last_usage_turn = written;
         Ok(())
+    }
+
+    async fn persist_switch_usage(
+        &mut self,
+        delta: crate::session::usage_file::UsageSummary,
+        control: Arc<crate::agent::credential_scrub::SwitchControl>,
+    ) -> io::Result<()> {
+        let live = self
+            .last_usage_live
+            .as_ref()
+            .map_or_else(|| delta.clone(), |previous| previous.saturating_add(&delta));
+        let (_, warning) = self
+            .update_usage(Some(control), move |file| file.apply_switch_usage(&delta))
+            .await?;
+        // A failed directory sync still replaced the file. The next turn must subtract this delta.
+        self.last_usage_live = Some(live);
+        warning.map_or(Ok(()), Err)
     }
 }
 
@@ -4839,6 +4957,10 @@ fn classify_remote_delete(
 #[cfg(test)]
 #[path = "persistence_tests.rs"]
 mod durable_update_tests;
+#[cfg(test)]
+pub(in crate::session) use durable_update_tests::{
+    ActorGuard, test_actor as test_session_persistence,
+};
 
 #[allow(
     clippy::disallowed_methods,

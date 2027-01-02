@@ -278,9 +278,7 @@ impl Session {
         };
         desktop.stopped = stop.clone();
         let (report, stopped) = oneshot::channel();
-        // Only macOS confines strict background input to the target PID.
-        let isolated = !front && cfg!(target_os = "macos");
-        let lock = ScreenLock::watch_input(isolated)?;
+        let lock = ScreenLock::watch_input(false)?;
         let child = Arc::new(Mutex::new(child));
         let process = child.clone();
         tokio::spawn(async move {
@@ -288,19 +286,18 @@ impl Session {
             let _job = job;
             driver.stop.cancelled().await;
             let mut child = process.lock().await;
-            let (exited, certain) = if child.id().is_none() {
-                (true, false)
+            let certain = if child.id().is_none() {
+                false
             } else {
                 let answer = timeout(Duration::from_secs(1), driver.request_stop()).await;
                 if answer.is_ok() {
                     sleep(Duration::from_millis(150)).await;
                 }
-                let exited = child.kill().await.is_ok();
-                (exited, exited && matches!(answer, Ok(Ok(()))))
+                child.kill().await.is_ok() && matches!(answer, Ok(Ok(())))
             };
             let free = match lock {
-                Some(lock) if !isolated => lock.finish(certain),
-                _ => certain || (isolated && exited),
+                Some(lock) => lock.finish(certain),
+                None => certain,
             };
             let _ = report.send(Stopped { certain, free });
         });

@@ -906,6 +906,7 @@ impl AcpUpdateTracker {
             self.pending_edit_hl.push(id);
         }
         scrollback.finish_running(id);
+        scrollback.reader_records(|sb, out| crate::app::reader::tool_status(sb, out, id, true));
         // Before coalescing: held hook runs land on this call's row first, and a row carrying hooks is never merged away
         note_tool_entry_in(
             &mut self.tool_entry_ids,
@@ -1077,6 +1078,8 @@ impl AcpUpdateTracker {
         if fuigo_shell::extensions::notification::is_retry_status_update(&update) {
             return false;
         }
+        let reader_silent = scrollback.reader_silent;
+        scrollback.reader_silent |= meta.is_replay;
         if !meta.is_replay {
             debug!(
                 target: crate::tracing::ACP_UPDATE_TARGET,
@@ -1165,6 +1168,7 @@ impl AcpUpdateTracker {
             acp::SessionUpdate::Plan(_) | acp::SessionUpdate::CurrentModeUpdate(_) => false,
             _ => false,
         };
+        scrollback.reader_silent = reader_silent;
         if is_agent_output && changed && !meta.is_replay {
             self.bump_agent_output_epoch();
         }
@@ -1230,7 +1234,14 @@ impl AcpUpdateTracker {
         self.current_thinking = None;
         self.last_thinking_elapsed_ms = None;
         for id in std::mem::take(&mut self.stream_rows) {
-            changed |= scrollback.remove_entry(id);
+            if scrollback.remove_entry(id) {
+                changed = true;
+                if !scrollback.reader_silent
+                    && let Some(reader) = scrollback.reader.as_mut()
+                {
+                    reader.push(crate::app::reader::Delta::Discard(id));
+                }
+            }
         }
         self.writing_tool_call = None;
         self.writing_tool_names.clear();
@@ -1708,6 +1719,9 @@ impl AcpUpdateTracker {
                 }
                 scrollback.claim_previews(entry_id, is_replay);
                 scrollback.finish_running(entry_id);
+                scrollback.reader_records(|sb, out| {
+                    crate::app::reader::tool_status(sb, out, entry_id, true)
+                });
                 self.try_coalesce_edit(entry_id, scrollback, is_replay);
             } else {
                 self.finish_completed_tool(&tc_id, block, scrollback, is_replay);
